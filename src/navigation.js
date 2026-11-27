@@ -27,12 +27,18 @@ export function describePort({ body }) {
 /** Load port identities and links from the discovered controller entry point. */
 export async function discoverConsole(api, href, signal) {
   const entry = await api.get(href, { signal });
-  const [site, collection, status] = await Promise.all([
+  const [site, ports, status] = await Promise.all([
     api.follow(entry, "rpt:site", { signal }),
-    api.follow(entry, "rpt:ports", { signal }),
+    discoverPorts(api, entry, signal),
     api.follow(entry, "rpt:status", { signal }),
   ]);
-  const ports = collection
+  return { entry, site, ports, status };
+}
+
+/** Resolve the advertised port collection and its still-visible members. */
+export async function discoverPorts(api, entry, signal) {
+  const collection = await api.follow(entry, "rpt:ports", { signal });
+  return collection
     ? (await Promise.all(api.links(collection, "item").map(async (target) => {
       try {
         return await api.get(target, { signal });
@@ -42,5 +48,4 @@ export async function discoverConsole(api, href, signal) {
       }
     }))).filter((port) => resourceId.test(port?.body?.id))
     : [];
-  return { entry, site, ports, status };
 }

@@ -6,7 +6,7 @@ import { RadioConnection } from "./webrtc/index.jsx";
 import { createLocalization } from "./localization.js";
 import { browserIceServers } from "./ice-config.js";
 import { accountLink, browserCsrfToken } from "./browser-auth.js";
-import { describePort, discoverConsole, locationFor, readLocation, VIEWS } from "./navigation.js";
+import { describePort, discoverConsole, discoverPorts, locationFor, readLocation, VIEWS } from "./navigation.js";
 import mapping from "./generated/mapping.js";
 import "./styles.css";
 
@@ -93,19 +93,31 @@ function Console() {
     setFocusRevision((revision) => revision + 1);
   }, []);
 
-  const retirePort = useCallback((id, view) => {
+  const forgetPort = useCallback((id) => {
     setResources((current) => current && {
       ...current,
       ports: current.ports.filter(({ body }) => body.id !== id),
     });
     setPortStatus((current) => current?.scope === id ? null : current);
+  }, []);
+
+  const retirePort = useCallback((id, view) => {
+    forgetPort(id);
     setPortUnavailable(true);
     move({ view, scope: "site" }, true);
-  }, [move]);
+  }, [forgetPort, move]);
+
+  const entry = resources?.entry;
+  const refreshPorts = useCallback(async (signal) => {
+    const ports = await discoverPorts(api, entry, signal);
+    signal.throwIfAborted();
+    setResources((current) => current?.entry === entry ? { ...current, ports } : current);
+    return ports.map(({ body }) => body.id);
+  }, [api, entry]);
 
   const { view, scope } = route;
   const port = resources?.ports.find(({ body }) => body.id === scope);
-  const summaryPorts = useMemo(() => resources?.ports.map(({ body }) => body.id), [resources]);
+  const summaryPorts = useMemo(() => resources?.ports.map(({ body }) => body.id).sort(), [resources]);
   useEffect(() => {
     if (resources && scope !== "site" && !port) {
       setPortUnavailable(true);
@@ -145,7 +157,7 @@ function Console() {
     portId: port?.body.id,
     portIds: scope === "site" && view === "overview" ? summaryPorts : undefined,
     view: signedOut ? null : view,
-    onUnauthorized,
+    onUnauthorized, onPortRemoved: forgetPort, refreshPorts,
   });
   useEffect(() => {
     if (activity.phase === "removed" && port) retirePort(scope, view);

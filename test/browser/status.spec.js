@@ -169,6 +169,98 @@ test("the live feed retires a selected port while its observations are paused", 
   await expect(page.getByRole("button", { name: "Resume status updates" })).toHaveCount(0);
 });
 
+const otherPort = "d74a271e-a87c-4218-8c90-f23c39451ab5";
+const portCollection = "/api/v1/configuration/ports/";
+
+async function aggregateStatus(page) {
+  const streams = [];
+  let snapshot;
+  let retired = false;
+  let failCollection = false;
+  let failedReads = 0;
+  await page.routeWebSocket("**" + streamHref + "**", (socket) => {
+    streams.push(socket);
+    socket.send(JSON.stringify({ boot_id: "test-boot", type: "snapshot", seq: "1", data: snapshot }));
+  });
+  await installFixture(page, {
+    resources: {
+      [portCollection + otherPort + "/"]: {
+        id: otherPort, key: "70cm", configuration: { name: "70 cm repeater" },
+      },
+    },
+    statusSnapshot: (selection, cut) => {
+      snapshot = {
+        ...cut,
+        _links: { "rpt:status-stream": { href: streamHref } },
+        status: {
+          site: { identity: { active_revision: retired ? "after-retirement" : "before-retirement" } },
+          ports: Object.fromEntries(selection.ports.map((id) => [id, {
+            identity: { id, key: id === port ? "two-meters" : "70cm", generation: "12" },
+          }])),
+        },
+      };
+      return snapshot;
+    },
+  });
+  await page.route("**" + portCollection, (route) => {
+    if (failCollection) {
+      failedReads++;
+      return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    }
+    const ids = retired ? [otherPort] : [port, otherPort];
+    return route.fulfill({ json: { _links: { item: ids.map((id) => ({ href: portCollection + id + "/" })) } } });
+  });
+  await page.route("**/api/v1/status/snapshot/**", (route) => {
+    const selection = new URL(route.request().url()).searchParams;
+    return retired && selection.getAll("port").includes(port)
+      ? route.fulfill({ status: 404, json: { error: "not_found" } })
+      : route.fallback();
+  });
+  await page.goto("/");
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+  return {
+    streams,
+    retire: () => { retired = true; },
+    failReads: (fail) => { failCollection = fail; },
+    failedReads: () => failedReads,
+  };
+}
+
+test("site Overview drops a retired port announced by its status stream", async ({ page }) => {
+  const { streams, retire } = await aggregateStatus(page);
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(1);
+
+  retire();
+  sendStatusEvent(streams[0], {
+    scope: { port_id: port }, subject: { type: "port", id: port, generation: "12" },
+    operation: "remove", kind: "port.removed", data: { id: port, reason: "retired" },
+  });
+  await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
+  await expect(scope).toHaveValue("site");
+  await expect(scope.locator("option", { hasText: "70 cm repeater" })).toHaveCount(1);
+  await expect(page.getByText("after-retirement", { exact: true })).toBeVisible();
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+});
+
+test("site Overview recovers a missed retirement through the advertised port collection", async ({ page }) => {
+  const { streams, retire, failReads, failedReads } = await aggregateStatus(page);
+  retire();
+  failReads(true);
+  await streams[0].close({ code: 1001 });
+  await expect.poll(failedReads).toBe(1);
+  await expect(page.getByRole("alert")).toContainText("Status feed interrupted");
+  await expect(page.getByText("before-retirement", { exact: true })).toBeVisible();
+
+  failReads(false);
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
+  await expect(scope.locator("option", { hasText: "70 cm repeater" })).toHaveCount(1);
+  await expect(page.getByText("after-retirement", { exact: true })).toBeVisible();
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+});
+
 test("expired authorization clears the paused observations and moves focus to sign-in", async ({ page }) => {
   const { streams } = await liveStatus(page);
   await page.goto("/?port=" + port);
