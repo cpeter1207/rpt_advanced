@@ -136,6 +136,73 @@ test("denied transmit admission closes the peer before asking for a microphone",
   }
 })
 
+test("invalid admission cannot apply an answer or use an unverified close link", async (t) => {
+  const invalidFields = {
+    session_id: undefined, port_id: "other-port", ice_generation: "2", phase: "expired",
+  }
+  const requiredLinks = ["self", "rpt:webrtc-candidates", "rpt:close"]
+  for (const [name, change] of [
+    ...Object.entries(invalidFields).map(([field, value]) => [field, body => { body[field] = value }]),
+    ...requiredLinks.map(rel => [rel, body => { delete body._links[rel] }]),
+  ]) {
+    await t.test(name, async () => {
+      const { owner, peer, writes, microphones } = fixture()
+      const write = owner.api.write
+      owner.api.write = async (...args) => {
+        const result = await write(...args)
+        if (args[1] === "/sessions/" && args[2] === "POST") {
+          result.body.answer = "unverified-answer"
+          change(result.body)
+        }
+        return result
+      }
+      try {
+        await owner.connect("transceive")
+        assert.equal(owner.view().phase, "unavailable")
+        assert.equal(peer.remoteDescription, undefined)
+        assert.equal(peer.closed, true)
+        assert.equal(microphones(), 0)
+        assert.deepEqual(writes.map(({ method }) => method), ["POST"])
+      } finally {
+        owner.close()
+      }
+    })
+  }
+})
+
+test("an invalid restart retires only the previously verified owner", async (t) => {
+  for (const [name, change] of [
+    ["different session ID", body => { body.session_id = "other-session" }],
+    ["different member link", body => { body._links.self.href = "/other-session/" }],
+  ]) {
+    await t.test(name, async () => {
+      const { owner, peer, writes } = fixture()
+      const write = owner.api.write
+      owner.api.write = async (...args) => {
+        const result = await write(...args)
+        if (args[3].body?.action === "restart") {
+          result.body._links["rpt:close"].href = "/other-session/?ice_generation=2"
+          change(result.body)
+        }
+        return result
+      }
+      try {
+        await owner.connect("receive_only")
+        await until(() => peer.remoteDescription)
+        const verifiedAnswer = peer.remoteDescription
+        await owner.restart()
+        assert.equal(owner.view().phase, "unavailable")
+        assert.equal(peer.remoteDescription, verifiedAnswer)
+        assert.equal(peer.closed, true)
+        assert.deepEqual(writes.filter(({ method }) => method === "DELETE").map(({ target }) => target),
+          ["/session/?ice_generation=1"])
+      } finally {
+        owner.close()
+      }
+    })
+  }
+})
+
 test("an admitted session without Ready expires and retires its precise close link", async (t) => {
   let now = 0
   t.mock.method(performance, "now", () => now)
@@ -465,6 +532,56 @@ test("suspending active media stops leases and releases PTT whenever the control
         owner.close()
       }
     })
+  }
+})
+
+test("terminal ICE closure releases a lease and retires its session", async () => {
+  const state = fixture()
+  const { owner, peer, track, writes } = state
+  try {
+    const { control, timing } = await leaseTalk(state)
+    const lastLease = timing.sent.length
+    peer.iceConnectionState = "closed"
+    peer.dispatchEvent(new Event("iceconnectionstatechange"))
+    assert.equal(owner.view().phase, "lost")
+    assert.equal(owner.view().closed, true)
+    assert.equal(owner.view().canRestart, false)
+    assert.equal(track.enabled, false)
+    assert.equal(track.readyState, "ended")
+    assert.equal(peer.sending, null)
+    assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+    assert.deepEqual(writes.filter(({ method }) => method === "DELETE").map(({ target }) => target),
+      ["/session/?ice_generation=1"])
+    control.finishClosing()
+    assert.equal(peer.closed, true)
+    await pause(35)
+    assert.equal(timing.sent.length, lastLease)
+  } finally {
+    owner.close()
+    peer.channels.control?.finishClosing()
+  }
+})
+
+test("a late grant releases if the microphone ended before its event", async () => {
+  const { owner, peer, track } = fixture()
+  try {
+    await owner.connect("transceive")
+    await until(() => peer.remoteDescription)
+    const { control, timing } = peer.channels
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => owner.view().canTalk)
+    owner.startTalk()
+    assert.equal(owner.view().talk, "requested")
+    track.readyState = "ended"
+    control.receive({ type: "talk_granted", grant: "1", epoch: "1" })
+    assert.equal(owner.view().talk, "idle")
+    assert.equal(track.enabled, false)
+    assert.equal(peer.sending, undefined)
+    assert.equal(timing.sent.length, 0)
+    assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+  } finally {
+    owner.close()
+    peer.channels.control?.finishClosing()
   }
 })
 

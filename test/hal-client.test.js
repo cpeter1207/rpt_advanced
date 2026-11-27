@@ -50,6 +50,43 @@ test('writes enforce the current advertised method, media and precondition', asy
   assert.equal(updates.length, 1);
 });
 
+test('request schema discovery retries the same HAL entry after a temporary OpenAPI failure', async () => {
+  const entry = { body: { _links: { describedby: { href: 'openapi.json' } } }, url: origin + '/api/' };
+  const schema = { type: 'object', required: ['configuration'] };
+  let attempts = 0;
+  const api = createHalClient({ origin, fetcher: async (url) => {
+    assert.equal(url, origin + '/api/openapi.json');
+    if (++attempts === 1) return reply({ error: 'unavailable' }, { status: 503 });
+    return reply({ servers: [{ url: '/api' }], paths: {
+      '/ports/': { post: { requestBody: { content: { 'application/hal+json': { schema } } } } },
+    } });
+  } });
+  await assert.rejects(api.requestSchema(entry, '/api/ports/', 'POST'), { status: 503 });
+  assert.deepEqual(await api.requestSchema(entry, '/api/ports/', 'POST'), schema);
+  assert.equal(attempts, 2);
+});
+
+test('a write body needs an advertised media type before any mutation is sent', async () => {
+  const entry = { body: { _links: { describedby: { href: 'openapi.json' } } }, url: origin + '/api/' };
+  const requests = [];
+  const api = createHalClient({ origin, fetcher: async (url, init) => {
+    requests.push([url, init.method]);
+    if (url === origin + '/api/openapi.json') {
+      return reply({ servers: [{ url: '/api' }], paths: {
+        '/ports/{port}/': { patch: {
+          parameters: [{ in: 'header', name: 'If-Match', required: true }],
+          requestBody: { required: true, content: {} },
+        } },
+      } });
+    }
+    return reply({}, { status: 202 });
+  } });
+  const body = [{ op: 'replace', path: '/configuration/enabled', value: false }];
+  await assert.rejects(api.write(entry, '/api/ports/fixture/', 'PATCH', { etag: '"v1"', body }),
+    { code: 'media_unavailable' });
+  assert.deepEqual(requests, [[origin + '/api/openapi.json', 'GET']]);
+});
+
 test('login responses retire the current authorization without following redirects', async () => {
   for (const status of [401, 302]) {
     let expired = 0;

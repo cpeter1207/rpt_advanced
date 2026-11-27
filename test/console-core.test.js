@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { compileMapping } from "../scripts/compile-mapping.js";
 import { createLocalization } from "../src/localization.js";
-import { locationFor, readLocation, discoverConsole, describePort } from "../src/navigation.js";
+import { createHalClient } from "../src/hal/client.js";
+import { locationFor, readLocation, discoverConsole, discoverPorts, describePort } from "../src/navigation.js";
 
 const mappingSource = readFileSync(new URL("../contracts/controller-react-fluent-mapping.tsv", import.meta.url), "utf8");
 const schema = JSON.parse(readFileSync(new URL("../contracts/repeater-management.schema.json", import.meta.url), "utf8"));
@@ -61,6 +62,28 @@ test("console discovery follows HAL rather than synthesizing URLs", async () => 
   assert.deepEqual(result.ports.map((port) => port.body.id), [uuid]);
   assert.equal(result.status.url, "observe");
   assert.deepEqual(describePort(result.ports[0]), { id: uuid, name: "2 m repeater", identity: "studio" });
+});
+
+test("port discovery retires missing members and reports denied members", async () => {
+  const origin = "https://console.test";
+  const entry = { url: origin + "/api/v1/", body: { _links: { "rpt:ports": { href: "ports/" } } } };
+  let unavailable = 404;
+  const api = createHalClient({ origin, fetcher: async (url) => {
+    switch (new URL(url).pathname) {
+      case "/api/v1/ports/":
+        return Response.json({ _links: { item: [{ href: "available/" }, { href: "other/" }] } });
+      case "/api/v1/ports/available/":
+        return Response.json({ id: uuid, configuration: { name: "Test radio" } });
+      case "/api/v1/ports/other/":
+        return Response.json({ error: unavailable === 404 ? "missing" : "forbidden" }, { status: unavailable });
+      default:
+        assert.fail("Unexpected port discovery URI " + url);
+    }
+  } });
+  const roster = await discoverPorts(api, entry);
+  assert.deepEqual(roster.map(port => port.body.id), [uuid]);
+  unavailable = 403;
+  await assert.rejects(discoverPorts(api, entry), { status: 403, code: "forbidden" });
 });
 
 test("port display names use public metadata while retaining the internal resource UUID", () => {
