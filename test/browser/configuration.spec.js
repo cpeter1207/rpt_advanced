@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runner.js';
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';

@@ -6,6 +6,9 @@ if (!["chromium", "firefox", "webkit"].includes(browserName)) throw new Error("I
 const port = Number(process.env.RPT_CONSOLE_TEST_PORT ?? 4173);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("Invalid console test port");
 const baseURL = "http://127.0.0.1:" + port;
+const command = process.env.RPT_CONSOLE_BROWSER_COVERAGE
+  ? "python3 -m http.server " + port + " --bind 127.0.0.1 --directory dist"
+  : "npm run dev -- --port " + port + " --strictPort";
 export default defineConfig({
   testDir: "./test/browser",
   use: {
@@ -14,7 +17,7 @@ export default defineConfig({
     launchOptions: executablePath ? { executablePath } : {},
   },
   webServer: {
-    command: "npm run dev -- --port " + port + " --strictPort",
+    command,
     url: baseURL,
   },
 });

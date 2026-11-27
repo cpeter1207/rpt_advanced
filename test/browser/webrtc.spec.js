@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./runner.js"
 import { installFixture, port } from "./fixture.js"
 
 const collection = "/api/v1/webrtc/ports/" + port + "/sessions/"

@@ -4,3 +4,4 @@ tar-ignore = dist
 tar-ignore = src/generated
 tar-ignore = test-results
 tar-ignore = playwright-report
+tar-ignore = coverage

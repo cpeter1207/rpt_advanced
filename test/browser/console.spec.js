@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./runner.js";
 import AxeBuilder from "@axe-core/playwright";
 
 import { installFixture, port } from "./fixture.js";
