@@ -296,6 +296,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const [secretVersion, setSecretVersion] = useState(0);
   const [draftVersion, setDraftVersion] = useState(0);
   const [remove, setRemove] = useState(false);
+  const removeButton = useRef(null);
   const action = useRef(null);
   const settings = useRef(null);
   const restoreFocus = useRef(false);
@@ -544,11 +545,14 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     </form>
     {canRemove && <div>
       {remove && <p>{t('config-delete-confirm')}</p>}
-      <button type="button" disabled={busy || lifecycleBlocked} onClick={() => {
+      <button ref={removeButton} type="button" disabled={busy || lifecycleBlocked} onClick={() => {
         if (remove) void submit('DELETE');
         else setRemove(true);
       }}>{t(remove ? 'config-delete-confirm-button' : 'config-delete')}</button>
-      {remove && <button type="button" onClick={() => setRemove(false)}>{t('config-cancel')}</button>}
+      {remove && <button type="button" onClick={() => {
+        setRemove(false);
+        removeButton.current?.focus();
+      }}>{t('config-cancel')}</button>}
     </div>}
   </>;
 }

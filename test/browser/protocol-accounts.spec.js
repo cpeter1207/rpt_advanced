@@ -187,9 +187,20 @@ test('service account setup is port-only and site permanent links remain availab
   });
   await expect(edited.getByRole('textbox', { name: 'Location', exact: true })).toHaveValue('County Dispatch');
   expect(requested.some(path => path.includes('/site/protocol-defaults/'))).toBe(false);
-  await edited.getByRole('button', { name: 'Remove resource', exact: true }).press('Enter');
+  const remove = edited.getByRole('button', { name: 'Remove resource', exact: true });
+  const confirm = edited.getByRole('button', { name: 'Confirm resource removal', exact: true });
+  await remove.press('Enter');
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(edited.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(remove).toBeFocused();
+  await expect(confirm).toHaveCount(0);
   expect(writes).toHaveLength(1);
-  await edited.getByRole('button', { name: 'Confirm resource removal', exact: true }).press('Enter');
+
+  await page.keyboard.press('Enter');
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press('Enter');
   await expect(accountHeading).toHaveCount(0);
   await expect(accountsPanel.getByRole('heading', { name: 'EchoLink', exact: true })).toBeFocused();
   expect(writes[1]).toEqual({ method: 'DELETE', path: member, etag: validator(2) });
