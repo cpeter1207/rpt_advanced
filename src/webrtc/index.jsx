@@ -7,6 +7,7 @@ const live = new Set(["connecting", "connected", "restarting", "lost"])
 /** Interactive browser audio and PTT for the currently selected HAL port. */
 export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, onUnauthorized, getIceServers }) {
   const owner = useRef(null)
+  const pressedEnter = useRef(null)
   const audio = useRef(null)
   const title = useId()
   const [state, setState] = useState(idle)
@@ -117,7 +118,24 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
           {t("radio-enable-microphone")}
         </button></p>}
         <p><button type="button" aria-disabled={!canToggle}
-          onClick={() => stop ? owner.current?.stopTalk() : state.canTalk && owner.current?.startTalk()}>
+          onKeyDown={event => {
+            if (event.key !== "Enter") return
+            event.preventDefault()
+            if (!event.repeat && canToggle) pressedEnter.current = { session: owner.current, stop }
+          }}
+          onKeyUp={event => {
+            if (event.key !== "Enter") return
+            event.preventDefault()
+            const pressed = pressedEnter.current
+            pressedEnter.current = null
+            if (canToggle && pressed?.session === owner.current && pressed.stop === stop) event.currentTarget.click()
+          }}
+          onBlur={() => { pressedEnter.current = null }}
+          onClick={() => {
+            pressedEnter.current = null
+            if (stop) owner.current?.stopTalk()
+            else if (state.canTalk) owner.current?.startTalk()
+          }}>
           {t(stop ? "radio-stop-transmitting" : "radio-start-transmitting")}
         </button></p>
       </>}
