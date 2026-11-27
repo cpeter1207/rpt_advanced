@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { RadioSession } from "../src/webrtc/session.js"
+import { createHalClient } from "../src/hal/client.js"
 
 class Channel extends EventTarget {
   readyState = "connecting"
@@ -98,6 +99,57 @@ function fixture(getIceServers) {
   })
   return { owner, writes, peer, track, page, microphones: () => microphones, hold: pending => { hold = pending } }
 }
+
+test("initial radio setup settles on a deadline or disconnect before a peer exists", async (t) => {
+  for (const stage of ["discovery", "credentials"]) {
+    for (const cancel of [false, true]) {
+      await t.test(stage + (cancel ? " disconnect" : " timeout"), async (t) => {
+        const timeout = new AbortController()
+        t.mock.method(AbortSignal, "timeout", () => timeout.signal)
+        const delayed = Promise.withResolvers()
+        const entered = Promise.withResolvers()
+        let credentials = 0
+        const { owner, peer, microphones, writes } = fixture(() => {
+          credentials++
+          entered.resolve()
+          return delayed.promise
+        })
+        let shared
+        if (stage === "discovery") {
+          owner.api = createHalClient({ origin: "https://console.test", fetcher: () => {
+            entered.resolve()
+            return delayed.promise
+          } })
+          owner.entry = { body: { _links: { describedby: { href: "/openapi" } } } }
+          shared = owner.api.methods(owner.entry, "/sessions/")
+        }
+        let settled = false
+        const connection = owner.connect("transceive").then(() => { settled = true })
+        try {
+          await entered.promise
+          if (cancel) owner.close()
+          else timeout.abort(new DOMException("Setup timed out", "TimeoutError"))
+          await new Promise(setImmediate)
+          assert.equal(owner.view().phase, cancel ? "idle" : "unavailable")
+          assert.equal(settled, true, "the radio must settle independently of the stalled dependency")
+        } finally {
+          owner.close()
+          delayed.resolve(stage === "discovery" ? Response.json({ paths: { "/sessions/": { post: {
+            requestBody: { content: { "application/json": { schema: { properties: {
+              direction: { enum: ["transceive"] },
+            } } } } },
+          } } } }) : [])
+          await connection
+        }
+        if (shared) assert.deepEqual(await shared, new Set(["POST"]))
+        assert.equal(credentials, stage === "credentials" ? 1 : 0)
+        assert.equal(peer.direction, null)
+        assert.equal(microphones(), 0)
+        assert.deepEqual(writes, [])
+      })
+    }
+  }
+})
 
 test("receive-only handles a pending owner response and ordered trickle ICE without a microphone", async () => {
   const { owner, writes, peer, microphones } = fixture()

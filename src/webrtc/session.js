@@ -74,15 +74,29 @@ export class RadioSession {
     }
   }
 
+  async #initialIceServers(direction) {
+    const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(HANDSHAKE_TIMEOUT)])
+    // Other views can share HAL discovery. Cancel this radio's wait independently.
+    const aborted = new Promise((_, reject) => { signal.onabort = () => reject(signal.reason) })
+    try {
+      signal.throwIfAborted()
+      const schema = await Promise.race([
+        this.api.requestSchema(this.entry, this.sessionsHref, "POST", { signal }), aborted,
+      ])
+      if (!schema?.properties?.direction?.enum?.includes(direction)) throw new Error("direction-unavailable")
+      return await Promise.race([this.getIceServers?.({ scope: this.scope, signal }), aborted])
+    } finally {
+      signal.onabort = null
+    }
+  }
+
   async connect(direction) {
     this.#direction = direction
     this.#emit()
     const { page, window, mediaDevices, createPeer } = this.browser
     const { signal } = this.#lifetime
     try {
-      const schema = await this.api.requestSchema(this.entry, this.sessionsHref, "POST", { signal })
-      if (!schema?.properties?.direction?.enum?.includes(direction)) throw new Error("direction-unavailable")
-      const iceServers = await this.getIceServers?.({ scope: this.scope, signal })
+      const iceServers = await this.#initialIceServers(direction)
       if (this.#closed) return
       this.#peer = createPeer({ iceServers })
       this.#audio = this.#peer.addTransceiver("audio", {
