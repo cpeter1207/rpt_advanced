@@ -372,6 +372,7 @@ const credentialSlot = '/configuration/credentials/password';
 
 async function installPortManagement(page, syntheticReplacement) {
   let revision = 1;
+  let ownerGeneration = 3;
   let configured = true;
   const credentials = [];
   const operations = [];
@@ -417,7 +418,7 @@ async function installPortManagement(page, syntheticReplacement) {
     [schemaPath('echolink-credentials')]: () => configuration(object({
       credentials: object({ password: { type: 'string', writeOnly: true } }),
     })),
-    [statusPath]: () => ({ status: { active_revision: 'fixture-' + revision, owner_generation: 3 },
+    [statusPath]: () => ({ status: { active_revision: 'fixture-' + revision, owner_generation: ownerGeneration },
       _links: { 'rpt:peers': link(statusPath + 'peers/'), 'rpt:calls': link(statusPath + 'calls/') } }),
     [statusPath + 'peers/']: () => ({ _embedded: { item: [{ type: 'echolink', node: '000521', muted: false, active: true }] } }),
     [statusPath + 'calls/']: () => ({ _embedded: { item: [] } }),
@@ -461,7 +462,11 @@ async function installPortManagement(page, syntheticReplacement) {
     }
     return route.fulfill({ status: 405, json: { error: 'method_not_allowed' } });
   });
-  return { credentials, credentialReads, operations };
+  function updateOwner({ revision: activeRevision, generation }) {
+    revision = activeRevision;
+    ownerGeneration = generation;
+  }
+  return { credentials, credentialReads, operations, updateOwner };
 }
 
 test('credential edits omit, mask, replace and clear while refreshing the validator', async ({ page }) => {
@@ -531,4 +536,35 @@ test('live connection actions preserve the typed target and follow the receipt',
   await expect(page.getByRole('alert')).toContainText('controller denied this request');
   await expect(page.getByText(/Operation state.*Completed/)).toHaveCount(0);
   expect(operations).toHaveLength(2);
+});
+
+test('live actions require a new review when the active revision or owner changes', async ({ page }) => {
+  const { operations, updateOwner } = await installPortManagement(page);
+  await page.goto('/?view=connections&port=' + portId);
+  await page.getByRole('combobox', { name: 'Action', exact: true }).selectOption('connect');
+  const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
+  await parameter.fill('000521');
+  const review = page.getByRole('button', { name: 'Review action', exact: true });
+  const submit = page.getByRole('button', { name: 'Submit action', exact: true });
+  const conflict = page.getByRole('alert');
+  for (const change of [{ revision: 2, generation: 3 }, { revision: 2, generation: 4 }]) {
+    await review.press('Enter');
+    await expect(submit).toBeFocused();
+    updateOwner(change);
+    await submit.press('Enter');
+    await expect(conflict).toContainText('the active configuration changed');
+    await expect(parameter).toHaveValue('000521');
+    expect(operations).toHaveLength(0);
+    await expect(review).toBeVisible();
+  }
+
+  await review.press('Enter');
+  expect(operations).toHaveLength(0);
+  await submit.press('Enter');
+  await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  expect(operations).toHaveLength(1);
+  expect(operations[0].body).toEqual({
+    submitted: true, action: { action: 'connect', parameter: '000521' },
+    targets: [portId], expected_active_revision: 'fixture-2',
+  });
 });

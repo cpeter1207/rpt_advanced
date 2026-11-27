@@ -179,29 +179,40 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
   const [receipt, setReceipt] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [reviewed, setReviewed] = useState(null);
   const action = useRef(null);
+  const submitButton = useRef(null);
   useEffect(() => () => action.current?.abort(), []);
+  useEffect(() => {
+    const button = submitButton.current;
+    if (!busy && reviewed && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
+      button.focus();
+    }
+  }, [busy, reviewed]);
   const submit = async event => {
     event.preventDefault();
     if (!draft.action?.action || busy) return;
-    if (!confirm) {
-      setConfirm(true);
-      return;
-    }
     const controller = new AbortController();
     const { signal } = controller;
     action.current = controller;
     setBusy(true);
     setError(null);
-    setReceipt(null);
-    setConfirm(false);
+    if (reviewed) {
+      setReviewed(null);
+      setReceipt(null);
+    }
     try {
       const freshStatus = await api.get(status.url, { signal });
       const active = freshStatus.body.status;
-      if (!active?.active_revision || active.owner_generation !== status.body.status.owner_generation ||
-        active.active_revision !== status.body.status.active_revision) {
+      if (!active?.active_revision || active.owner_generation == null ||
+        (reviewed && (active.owner_generation !== reviewed.owner_generation ||
+          active.active_revision !== reviewed.active_revision))) {
+        setError({ status: 409 });
         onComplete();
+        return;
+      }
+      if (!reviewed) {
+        setReviewed({ owner_generation: active.owner_generation, active_revision: active.active_revision });
         return;
       }
       const request = globalThis.crypto.randomUUID();
@@ -239,14 +250,14 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
         <legend>{t('connections-operation')}</legend>
         <ProfileFields schema={controls.schema} draft={draft} profile="operation" t={t} label={label}
           api={api} base={status.url} editableAll update={(path, value) => {
-            setConfirm(false);
+            setReviewed(null);
             setDraft(current => setField(current, path, value));
           }} />
-        {confirm && <p>{t('connections-operation-confirm')}</p>}
-        <button type="submit" disabled={!draft.action?.action}>
-          {t(confirm ? 'connections-action-submit' : 'connections-action-review')}
+        {reviewed && <p>{t('connections-operation-confirm')}</p>}
+        <button ref={submitButton} type="submit" disabled={!draft.action?.action}>
+          {t(reviewed ? 'connections-action-submit' : 'connections-action-review')}
         </button>
-        {confirm && <button type="button" onClick={() => setConfirm(false)}>{t('config-cancel')}</button>}
+        {reviewed && <button type="button" onClick={() => setReviewed(null)}>{t('config-cancel')}</button>}
       </fieldset>
     </form>
   </section>;
