@@ -59,3 +59,79 @@ test('login responses retire the current authorization without following redirec
     assert.equal(expired, 1);
   }
 });
+
+test('HAL creation follows the advertised schema and deletes an empty response with its validator', async () => {
+  const writes = [];
+  const description = { body: { _links: { describedby: { href: 'openapi.json' } } }, url: origin + '/api/' };
+  const schema = { type: 'object', properties: { name: { type: 'string' } } };
+  const api = createHalClient({ origin, fetcher: async (url, init) => {
+    switch (new URL(url).pathname) {
+      case '/api/openapi.json':
+        return reply({ servers: [{ url: './' }], paths: {
+          '/ports/': { post: {
+            parameters: [{ in: 'header', name: 'If-None-Match', required: true }],
+            requestBody: { content: { 'application/hal+json': { schema: { $ref: 'schema/port' } } } },
+          } },
+          '/ports/{port}/': { delete: { parameters: [{ in: 'header', name: 'If-Match', required: true }] } },
+        } });
+      case '/api/schema/port': return reply(schema);
+      default:
+        writes.push([url, init]);
+        return init.method === 'POST' ? reply({}, { status: 201, headers: { Location: 'fixture/' } })
+          : new Response(null, { status: 204 });
+    }
+  } });
+  const collection = '/api/ports/';
+  const member = '/api/ports/fixture/';
+  assert.deepEqual(await api.requestSchema(description, collection, 'POST'), schema);
+  assert.equal(await api.requestSchema(description, member, 'DELETE'), undefined);
+  const created = await api.write(description, collection, 'POST', { create: true, body: { name: 'Two meters' } });
+  assert.equal(created.location, origin + member);
+  assert.equal(writes[0][1].headers.get('If-None-Match'), '*');
+  await assert.rejects(api.write(description, member, 'DELETE', { create: true }), { code: 'precondition_required' });
+  await assert.rejects(api.write(description, member, 'DELETE', { etag: 'W/"one"' }), { code: 'precondition_required' });
+  const removed = await api.write(description, member, 'DELETE', { etag: '"one"' });
+  assert.equal(removed.body, undefined);
+  assert.equal(removed.status, 204);
+  assert.equal(writes[1][1].headers.get('If-Match'), '"one"');
+  assert.equal(writes[1][1].headers.get('Content-Type'), null);
+  assert.equal(writes.length, 2);
+});
+
+test('HAL query templates omit unavailable values and refuse incomplete resource links', () => {
+  const api = createHalClient({ origin });
+  const value = '/api/snapshot/{?site,port}';
+  assert.equal(api.resolve(value, { variables: { site: true, port: 'a/b' } }),
+    origin + '/api/snapshot/?site=true&port=a%2Fb');
+  assert.equal(api.resolve(value, { variables: { port: null } }), origin + '/api/snapshot/');
+  for (const invalid of ['/api/ports/{port}/', '/api/{unsupported!}', '/api/#private', 'http://[']) {
+    assert.throws(() => api.resolve(invalid), { code: 'link_unavailable' });
+  }
+});
+
+test('HAL reports sanitized failures and rejects non-JSON successful resource responses', async () => {
+  for (const [response, error] of [
+    [reply({ error: 'stale_revision' }, { status: 412 }), { code: 'stale_revision', status: 412 }],
+    [reply({ error: 'private operator data' }, { status: 400 }), { code: 'request_failed', status: 400 }],
+    [new Response('<html>configuration</html>'), { code: 'invalid_response', status: 200 }],
+  ]) {
+    const api = createHalClient({ origin, fetcher: async () => response });
+    await assert.rejects(api.get('/api/configuration/'), error);
+  }
+});
+
+test('a canceled HAL write never sends a mutation while discovery is still finishing', async () => {
+  const controller = new AbortController();
+  let writes = 0;
+  const description = { body: { _links: { describedby: { href: 'openapi.json' } } }, url: origin + '/api/' };
+  const api = createHalClient({ origin, fetcher: async (url) => {
+    if (url.endsWith('openapi.json')) {
+      controller.abort();
+      return reply({ paths: { '/api/ports/': { post: {} } } });
+    }
+    writes++;
+    return reply({});
+  } });
+  await assert.rejects(api.write(description, '/api/ports/', 'POST', { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(writes, 0);
+});
