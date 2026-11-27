@@ -11,20 +11,28 @@ const link = href => ({ href });
 const object = properties => ({ type: 'object', properties });
 
 async function profileFixture(page, { name, section, properties, definitions, configuration,
-  effective = configuration, onPort = false }) {
-  const target = (onPort ? portPath : site) + section + '/';
+  effective = configuration, onPort = false, siteDefaults, sources }) {
+  const siteTarget = site + section + '/';
+  const target = onPort ? portPath + section + '/' : siteTarget;
   const profile = api + 'profiles/' + name + '/';
   const schema = api + 'schemas/' + name + '/';
   const effectivePath = target.replace('/configuration/', '/effective/');
+  const siteEffectivePath = siteTarget.replace('/configuration/', '/effective/');
+  const revision = { configuration_revision: 'profile-revision' };
   const openapi = api + 'openapi.json';
   const calls = [];
   await installFixture(page, { resources: {
     [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi),
       ...(onPort && { 'rpt:ports': link(ports) }),
     } },
-    [site]: { configuration: { name: 'Fixture station' }, _links: onPort ? {} : {
-      'rpt:sections': [link(target)], ['rpt:' + name]: link(target),
-    } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: !onPort || siteDefaults ? {
+      'rpt:sections': [link(siteTarget)], ['rpt:' + name]: link(siteTarget),
+    } : {} },
+    ...(siteDefaults && {
+      [siteTarget]: { configuration: siteDefaults.configuration, meta: revision,
+        _links: { 'rpt:effective': link(siteEffectivePath) } },
+      [siteEffectivePath]: { effective: siteDefaults.effective, meta: { ...revision, sources: siteDefaults.sources } },
+    }),
     ...(onPort && {
       [ports]: { _links: { item: [link(portPath)] } },
       [portPath]: { id: port, key: 'fixture-port', configuration: { name: 'Fixture port' },
@@ -32,7 +40,7 @@ async function profileFixture(page, { name, section, properties, definitions, co
     }),
     [profile]: { profile: name, _links: { describedby: link(schema) } },
     [schema]: { ...object({ configuration: object(properties) }), $defs: definitions },
-    [effectivePath]: { effective },
+    [effectivePath]: { effective, meta: { ...revision, sources } },
     [openapi]: { paths: { [target]: { get: {}, patch: {
       parameters: [{ in: 'header', name: 'If-Match', required: true }],
       requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
@@ -44,7 +52,7 @@ async function profileFixture(page, { name, section, properties, definitions, co
       calls.push({ etag: request.headers()['if-match'], body: request.postDataJSON() });
       return route.fulfill({ status: 202, json: { desired_revision: 'next' } });
     }
-    return route.fulfill({ headers: { ETag: '"profile-draft"' }, json: { configuration, _links: {
+    return route.fulfill({ headers: { ETag: '"profile-draft"' }, json: { configuration, meta: revision, _links: {
       profile: link(profile), 'rpt:effective': link(effectivePath), self: link(target),
     } } });
   });
@@ -94,6 +102,45 @@ test('carrier pin controls follow the advertised source domain', async ({ page }
   expect(calls).toEqual([{ etag: '"profile-draft"', body: [
     { op: 'replace', path: '/configuration/squelch/pin/0', value: 'CTS' },
     { op: 'add', path: '/configuration/squelch/source', value: 'serial' },
+  ] }]);
+});
+
+test('a port CTCSS list matching the site-derived value still needs a local override', async ({ page }) => {
+  const siteTone = site + 'rx/signaling/';
+  const portTone = portPath + 'rx/signaling/';
+  const tone = frequency_hz => ({ source: 'dsp', enabled: true, frequency_hz });
+  const derived = href => ({ '/ctcss/tones_hz': { kind: 'derived', sources: [link(href)] } });
+  const calls = await profileFixture(page, {
+    name: 'rx-signaling', section: 'rx/signaling', onPort: true,
+    properties: { ctcss: { $ref: '#/$defs/rxCtcss' } },
+    definitions: { rxCtcss: $defs.rxCtcss, ctcssTone: $defs.ctcssTone, ctcssTones: $defs.ctcssTones,
+      serialInputPin: $defs.serialInputPin },
+    configuration: { ctcss: { frequency_hz: 123 } },
+    effective: { ctcss: { ...tone(123), tones_hz: [123] } },
+    sources: derived(portTone),
+    siteDefaults: {
+      configuration: { ctcss: tone(100) },
+      effective: { ctcss: { ...tone(100), tones_hz: [100] } },
+      sources: derived(siteTone),
+    },
+  });
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX signaling');
+  const tones = panel.getByRole('group', { name: 'Tone frequencies (Hz)', exact: true });
+  const first = tones.getByRole('combobox', { name: /^Row.*1/ });
+  const operating = panel.getByRole('spinbutton', { name: 'Receive CTCSS tone (Hz)', exact: true });
+  await expect(first.locator('option:checked')).toHaveText('123');
+  await expect(panel.getByText(/Derived from configuration/)).toBeVisible();
+
+  await first.selectOption({ label: '100' });
+  await expect(operating).toHaveValue('123');
+  await panel.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
+  await expect(panel.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"profile-draft"', body: [
+    { op: 'add', path: '/configuration/ctcss/tones_hz', value: [100] },
   ] }]);
 });
 

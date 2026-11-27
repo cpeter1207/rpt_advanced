@@ -65,6 +65,38 @@ test("radio uses timed PTT without a status socket where browser WebRTC is avail
   expect(sockets).toEqual([])
 })
 
+test("keyboard playback volume changes the listening audio independently of controller gain", async ({ page }) => {
+  await installRadio(page)
+  const configurationWrites = []
+  page.on("request", request => {
+    if (new URL(request.url()).pathname.startsWith("/api/v1/configuration/") &&
+        ["PATCH", "PUT", "POST", "DELETE"].includes(request.method())) configurationWrites.push(request.method())
+  })
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const connection = page.getByRole("region", { name: "Radio connection" })
+  await connection.getByRole("button", { name: "Listen", exact: true }).press("Enter")
+  await connection.getByText("Select Play audio to begin playback.").waitFor()
+  await connection.getByRole("button", { name: "Play audio", exact: true }).press("Enter")
+  const pause = connection.getByRole("button", { name: "Pause audio", exact: true })
+  await expect(pause).toBeVisible()
+
+  const volume = connection.getByRole("slider", { name: "Playback volume", exact: true })
+  const audio = connection.locator("audio")
+  await volume.press("Home")
+  await expect(audio).toHaveJSProperty("volume", 0)
+  await volume.press("ArrowRight")
+  await expect(volume).toBeFocused()
+  await expect(volume).toHaveValue("1")
+  await expect(volume).toHaveAttribute("aria-valuetext", /^\u2068?1\u2069?%$/)
+  await expect(audio).toHaveJSProperty("volume", 0.01)
+  await expect(pause).toBeVisible()
+  expect(await page.evaluate(() => window.radioFixture.state())).toMatchObject({
+    offeredDirection: "receive_only", microphoneRequests: 0, requests: [],
+  })
+  expect(configurationWrites).toEqual([])
+})
+
 test("a lost status stream leaves active WebRTC audio and talk leases intact", async ({ page }) => {
   const streamHref = "/api/v1/status/stream/"
   const streams = []
