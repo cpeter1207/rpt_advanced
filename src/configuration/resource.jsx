@@ -1,0 +1,326 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import { credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, rebaseDraft, setField } from './authoring.js';
+import { ProfileFields } from './fields.jsx';
+
+/** Abort reads when their view is retired and discard any late responses. */
+export function useRead(read, deps) {
+  const [result, setResult] = useState({});
+  useEffect(() => {
+    const controller = new AbortController();
+    setResult({});
+    Promise.resolve().then(() => read(controller.signal)).then(
+      data => { if (!controller.signal.aborted) setResult({ data }); },
+      error => { if (!controller.signal.aborted) setResult({ error }); },
+    );
+    return () => controller.abort();
+  }, deps);
+  return result;
+}
+
+export async function scopeResource(api, entry, scope, signal) {
+  if (scope === 'site') return api.follow(entry, 'rpt:site', { signal });
+  const ports = await api.follow(entry, 'rpt:ports', { signal });
+  const link = api.links(ports, 'item').find(url => new URL(url).pathname.split('/').at(-2) === scope);
+  if (!link) return undefined;
+  const selected = await api.get(link, { signal });
+  return selected.body.id === scope ? selected : undefined;
+}
+
+const metadataKeys = new Set(['_links', '_embedded', 'id', 'key', 'meta']);
+function sparse(resource, effective = false) {
+  if (Object.hasOwn(resource.body, effective ? 'effective' : 'configuration')) {
+    return { configuration: resource.body[effective ? 'effective' : 'configuration'] };
+  }
+  return Object.fromEntries(Object.entries(resource.body).filter(([key]) => !metadataKeys.has(key)));
+}
+
+function publicAuthored(body, secrets) {
+  return secrets.reduce((next, secret) => fieldsAt(next, secret.tokens) === undefined
+    ? next : setField(next, secret.tokens, undefined), body);
+}
+
+const errorId = error => {
+  if (error?.status === 403) return 'config-denied';
+  if (error?.status === 404 || error?.status === 410) return 'config-missing';
+  if (error?.status === 409) return 'config-conflict';
+  if (error?.status === 412) return 'config-stale';
+  if (error?.status === 422) return 'config-server-invalid';
+  if (error?.code === 'credential_invalid') return 'config-credential-invalid';
+  if (error?.code === 'durability_unknown') return 'config-durability-unknown';
+  if (error?.status === 405 || error?.code === 'method_unavailable') return 'config-unavailable';
+  return 'config-request-error';
+};
+
+export function Feedback({ error, t, fields = [] }) {
+  const heading = useRef(null);
+  useEffect(() => {
+    if (error) heading.current?.focus();
+  }, [error]);
+  if (!error) return null;
+  return <div role="alert">
+    <p tabIndex={-1} ref={heading}>{t(errorId(error))}</p>
+    {fields.length > 0 && <ul>{fields.map(({ id, name }) =>
+      <li key={id}><a href={'#' + id}>{name}</a></li>)}</ul>}
+  </div>;
+}
+
+function SecretEdit({ field, flags, create, name, t }) {
+  const id = useId();
+  const [mode, setMode] = useState('omit');
+  const flag = field.key === 'password' ? 'password_configured' : field.key.replace('_hash', '_configured');
+  return <fieldset>
+    <legend>{name}</legend>
+    {typeof flags?.[flag] === 'boolean' && <p>{t(flags[flag] ? 'config-credential-set' : 'config-credential-unset')}</p>}
+    <label htmlFor={id}>{t('config-credential-choice', { name })}</label>{' '}
+    <select id={id} name={field.path + ':mode'} value={mode} onChange={event => setMode(event.target.value)}>
+      <option value="omit">{t(create ? 'config-credential-omit' : 'config-credential-keep')}</option>
+      <option value="replace">{t('config-credential-replace')}</option>
+      {!create && field.key !== 'pin_hash' && <option value="clear">{t('config-credential-clear')}</option>}
+    </select>
+    {mode === 'replace' && <>
+      <label htmlFor={id + '-value'}>{name}</label>{' '}
+      <input required id={id + '-value'} name={field.path} type="password"
+        autoComplete={field.valueType === 'password' ? 'new-password' : 'off'}
+        maxLength={field.valueType === 'hash' ? 256 : undefined}
+        aria-describedby={field.valueType === 'hash' ? id + '-help' : undefined} />
+      {field.valueType === 'hash' && <p id={id + '-help'}>{t('config-hash-help')}</p>}
+    </>}
+  </fieldset>;
+}
+
+function Review({ patch, label, profile, t }) {
+  return <section>
+    <h3>{t('config-draft-review')}</h3>
+    <ul>
+      {patch.map(({ op, path, value }) => {
+        const key = path.split('/').at(-1).replaceAll('~1', '/').replaceAll('~0', '~');
+        const name = label({ profile, pointer: path, key }) ?? key;
+        return <li key={path}>
+          {t('config-review-field', { operation: t('config-' + op), field: name })}
+          {value !== undefined && <pre>{JSON.stringify(value, null, 2)}</pre>}
+        </li>;
+      })}
+    </ul>
+  </section>;
+}
+
+function Difference({ rows, t }) {
+  return <section>
+    <h3>{t('config-stale-current')}</h3>
+    {rows.length ? <dl>{rows.map(({ path, value }) => <div key={path}>
+      <dt><code>{path}</code></dt>
+      <dd>{value === undefined ? t('config-not-set') : <pre>{JSON.stringify(value, null, 2)}</pre>}</dd>
+    </div>)}</dl> : <p>{t('config-stale-same')}</p>}
+  </section>;
+}
+
+/** Follow save receipts until the running owner reports the revision or a later outcome. */
+export function Activation({ api, receipt, t }) {
+  const { data } = useRead(async signal => {
+    let changes;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      changes = await api.follow(receipt, 'rpt:changes', { signal });
+      const status = changes?.body.status;
+      if (!status || status.active_revision === receipt.body.desired_revision ||
+        status.desired_revision !== receipt.body.desired_revision ||
+        ['failed', 'rejected', 'recovery_required'].includes(status.historical_activation)) break;
+      await new Promise(resolve => setTimeout(resolve, 500));
+      signal.throwIfAborted();
+    }
+    return changes?.body.status;
+  }, [api, receipt]);
+  const accepted = receipt?.body?.desired_revision;
+  if (!accepted) return null;
+  return <div role="status">
+    <p>{t('config-saved', { revision: accepted })}</p>
+    <p>{t('config-active', { revision: data?.active_revision ?? t('config-not-set') })}</p>
+    {data?.active_revision !== accepted && <p>{t(
+      data && (data.storage === 'storage_fault' || ['failed', 'rejected', 'recovery_required'].includes(data.historical_activation))
+        ? 'config-recovery' : data?.desired_revision && data.desired_revision !== accepted
+          ? 'config-newer-revision' : 'config-pending-activation',
+    )}</p>}
+  </div>;
+}
+
+/** Read the authoring resource's active profile, schema, ETag, and effective projection. */
+export async function editorData(api, entry, resource, signal, create = false) {
+  const profile = await api.follow(resource, 'profile', { signal });
+  const methods = await api.methods(entry, resource);
+  const [schema, effective] = await Promise.all([
+    create ? api.requestSchema(entry, resource, 'POST', { signal })
+      : api.follow(profile, 'describedby', { signal }).then(result => result?.body),
+    create ? undefined : api.follow(resource, 'rpt:effective', { signal }).catch(error => {
+      if (error.status === 404 || error.status === 503) return undefined;
+      throw error;
+    }),
+  ]);
+  return { schema, methods, profile: profile?.body?.profile ?? schema?.title, effective };
+}
+
+export function Editor({ api, entry, initial, info, t, label, create = false, onSaved }) {
+  const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
+  const secretFields = credentialFields(info.schema);
+  const showSecrets = create || profile?.endsWith('-credentials');
+  const localDocument = resource => publicAuthored(create ? fieldDefault(info.schema, info.schema) : sparse(resource), secretFields);
+  const [resource, setResource] = useState(initial);
+  const [baseline, setBaseline] = useState(() => localDocument(initial));
+  const [draft, setDraft] = useState(baseline);
+  const [effective, setEffective] = useState(info.effective);
+  const [review, setReview] = useState(false);
+  const [latest, setLatest] = useState(null);
+  const [receipt, setReceipt] = useState(null);
+  const [fallback, setFallback] = useState(false);
+  const [error, setError] = useState(null);
+  const [fieldErrors, setFieldErrors] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [secretVersion, setSecretVersion] = useState(0);
+  const [draftVersion, setDraftVersion] = useState(0);
+  const [remove, setRemove] = useState(false);
+  const action = useRef(null);
+  useEffect(() => () => action.current?.abort(), []);
+  const patch = showSecrets && !create ? [] : draftPatch(baseline, draft);
+  const canWrite = Boolean(resource.etag);
+  const canReplace = canWrite && info.methods.has('PUT') && !showSecrets;
+  const canPatch = canWrite && info.methods.has('PATCH');
+  const canRemove = canWrite && info.methods.has('DELETE') && !create;
+  const writable = create ? canWrite && info.methods.has('POST') : canPatch || canReplace;
+  const update = (path, value) => {
+    setDraft(current => setField(current, path, value));
+    setReview(false);
+  };
+  const readBack = async (target, signal) => {
+    const fresh = await api.get(target, { signal });
+    const projection = await api.follow(fresh, 'rpt:effective', { signal }).catch(error => {
+      if (error.status === 404 || error.status === 503) return undefined;
+      throw error;
+    });
+    return { fresh, local: localDocument(fresh), projection };
+  };
+  const submit = async (method, form) => {
+    const data = form ? new FormData(form) : undefined;
+    const controller = new AbortController();
+    action.current = controller;
+    const { signal } = controller;
+    setBusy(true);
+    setError(null);
+    setFieldErrors([]);
+    setFallback(false);
+    try {
+      let body = method === 'DELETE' ? undefined : draft;
+      if (method === 'PATCH') body = patch;
+      if (data && showSecrets) {
+        const edits = credentialPatch(secretFields, key => data.get(key));
+        for (const key of [...data.keys()]) data.delete(key);
+        if (method === 'PATCH') body = [...patch, ...edits];
+        if (method === 'POST') {
+          body = edits.reduce((value, edit) => {
+            const slot = secretFields.find(field => field.path === edit.path);
+            return setField(value, slot.tokens, edit.value);
+          }, body);
+        }
+        if (method === 'PATCH' && body.length === 0) return;
+      }
+      if (showSecrets) setSecretVersion(version => version + 1);
+      const accepted = await api.write(entry, resource, method, { etag: resource.etag, body, signal });
+      setReceipt(accepted);
+      setReview(false);
+      setLatest(null);
+      setRemove(false);
+      if (method === 'POST' || method === 'DELETE') {
+        onSaved?.(accepted, method);
+      } else {
+        const { fresh, local, projection } = await readBack(resource.url, signal);
+        setResource(fresh);
+        setBaseline(local);
+        setDraft(local);
+        setEffective(projection);
+        setFallback(!showSecrets && draftPatch(draft, local).length > 0);
+      }
+    } catch (failure) {
+      if (signal.aborted) return;
+      setError(failure);
+      if (showSecrets) setSecretVersion(version => version + 1);
+      if (failure.status === 412) {
+        try {
+          setLatest(await readBack(resource.url, signal));
+        } catch (refreshError) {
+          if (!signal.aborted) setError(refreshError);
+        }
+      }
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  };
+  const validateForm = event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const invalid = [...form.elements].filter(input => input.willValidate && !input.validity.valid);
+    if (invalid.length) {
+      setError({ status: 422 });
+      setFieldErrors(invalid.map(input => ({ id: input.id, name: input.labels?.[0]?.textContent ?? t('config-invalid-field') })));
+      return;
+    }
+    setError(null);
+    setFieldErrors([]);
+    if (!review) {
+      setReview(true);
+      return;
+    }
+    const method = create ? 'POST' : event.nativeEvent.submitter?.value === 'replace' || !canPatch ? 'PUT' : 'PATCH';
+    void submit(method, form);
+  };
+  return <>
+    <Feedback error={error} fields={fieldErrors} t={t} />
+    {receipt && <Activation api={api} receipt={receipt} t={t} />}
+    {fallback && <p role="status">{t('config-fallback')}</p>}
+    {latest && <Difference rows={draftPatch(baseline, latest.local)} t={t} />}
+    {latest && <button type="button" onClick={() => {
+      setDraft(rebaseDraft(baseline, draft, latest.local));
+      setBaseline(latest.local);
+      setResource(latest.fresh);
+      setEffective(latest.projection);
+      setLatest(null);
+      setError(null);
+      setReview(false);
+    }}>{t('config-review-current')}</button>}
+    <form noValidate onSubmit={validateForm} onChange={() => { if (showSecrets) setReview(false); }}>
+      <fieldset disabled={busy}>
+        <legend>{t(create ? 'config-create-fields' : 'config-settings')}</legend>
+        {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
+          schema={info.schema} draft={draft} effective={effective ? publicAuthored(sparse(effective, true), secretFields) : undefined}
+          sources={effective?.body?.meta?.sources} profile={profile} t={t} label={label} api={api}
+          base={resource.url} update={update} readOnly={!writable} /> : null}
+        {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
+          field={field} flags={resource.body.meta?.credentials} create={create} t={t}
+          name={label({ profile, pointer: pointer(field.tokens), key: field.key }) ?? t('config-credential')} />)}</div>}
+        {review && (patch.length > 0 || showSecrets) && <Review patch={patch} t={t} label={label} profile={profile} />}
+        {review && showSecrets && <p>{t('config-credential-confirm')}</p>}
+        {review && <p>{t('config-change-impact')}</p>}
+        {writable && <div>
+          <button type="submit" disabled={latest !== null || (!create && !showSecrets && patch.length === 0)}>
+            {t(review ? create ? 'config-create' : 'config-saved-submit' : 'config-review')}
+          </button>{' '}
+          {review && canPatch && canReplace && <button type="submit" value="replace" disabled={latest !== null}>
+            {t('config-replace-resource')}
+          </button>}{' '}
+          <button type="button" onClick={() => {
+            setDraft(baseline);
+            setDraftVersion(version => version + 1);
+            setSecretVersion(version => version + 1);
+            setReview(false);
+            setError(null);
+            setFieldErrors([]);
+          }}>{t('config-discard')}</button>
+        </div>}
+      </fieldset>
+    </form>
+    {canRemove && <div>
+      {remove && <p>{t('config-delete-confirm')}</p>}
+      <button type="button" disabled={busy || latest !== null} onClick={() => {
+        if (remove) void submit('DELETE');
+        else setRemove(true);
+      }}>{t(remove ? 'config-delete-confirm-button' : 'config-delete')}</button>
+      {remove && <button type="button" onClick={() => setRemove(false)}>{t('config-cancel')}</button>}
+    </div>}
+  </>;
+}

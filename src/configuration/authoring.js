@@ -1,0 +1,138 @@
+/** Resource-local sparse authoring and schema inspection shared by the editors. */
+export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const pointer = path => path.map(key => `/${String(key).replaceAll('~', '~0').replaceAll('/', '~1')}`).join('');
+export const fieldsAt = (value, path) => path.reduce((node, key) => node != null && Object.hasOwn(node, key)
+  ? node[key] : undefined, value);
+
+const put = (object, key, value) => Object.defineProperty(object, key, {
+  value, configurable: true, enumerable: true, writable: true,
+});
+
+export function setField(body, path, value) {
+  if (!path.length) return value;
+  const updated = Array.isArray(body) ? [...body] : { ...body };
+  const [key, ...rest] = path;
+  const result = setField(fieldsAt(body, [key]), rest, value);
+  if (result !== undefined) put(updated, key, result);
+  else if (Array.isArray(updated)) updated.splice(Number(key), 1);
+  else delete updated[key];
+  return updated;
+}
+
+/** Produce one JSON Patch against the read resource's sparse authoring representation. */
+export function draftPatch(previous, draft, path = []) {
+  if (Object.is(previous, draft)) return [];
+  const target = pointer(path);
+  if (draft === undefined) return [{ op: 'remove', path: target }];
+  if (previous === undefined) return [{ op: 'add', path: target, value: draft }];
+  if (isObject(previous) && isObject(draft)) {
+    return [...new Set([...Object.keys(previous), ...Object.keys(draft)])].sort().flatMap(key =>
+      draftPatch(fieldsAt(previous, [key]), fieldsAt(draft, [key]), [...path, key]));
+  }
+  if (Array.isArray(previous) && Array.isArray(draft)) {
+    const shared = Math.min(previous.length, draft.length);
+    const changes = draft.slice(0, shared).flatMap((value, index) =>
+      draftPatch(previous[index], value, [...path, index]));
+    for (let i = previous.length - 1; i >= shared; --i) changes.push({ op: 'remove', path: pointer([...path, i]) });
+    for (let i = shared; i < draft.length; ++i) changes.push({ op: 'add', path: pointer([...path, i]), value: draft[i] });
+    if (changes.length <= 32) return changes;
+  }
+  return [{ op: 'replace', path: target, value: draft }];
+}
+
+/** Apply only the user's changes to a freshly read representation after review. */
+export function rebaseDraft(previous, draft, current) {
+  if (!draftPatch(previous, draft).length) return current;
+  if (!isObject(draft) || !(isObject(previous) || isObject(current))) return draft;
+  let next = isObject(current) ? current : {};
+  for (const key of new Set([...Object.keys(previous ?? {}), ...Object.keys(draft)])) {
+    const before = fieldsAt(previous, [key]);
+    const intended = fieldsAt(draft, [key]);
+    if (draftPatch(before, intended).length) {
+      next = setField(next, [key], rebaseDraft(before, intended, fieldsAt(current, [key])));
+    }
+  }
+  return next;
+}
+
+export function schemaNode(root, descriptor) {
+  let node = descriptor;
+  const refs = new Set();
+  while (typeof node?.$ref === 'string' && node.$ref.startsWith('#/') && !refs.has(node.$ref)) {
+    refs.add(node.$ref);
+    const tokens = node.$ref.slice(2).split('/').map(part => part.replaceAll('~1', '/').replaceAll('~0', '~'));
+    const { $ref, ...local } = node;
+    node = { ...fieldsAt(root, tokens), ...local };
+  }
+  return node ?? {};
+}
+
+export function actionVariants(root, descriptor) {
+  const actions = new Map();
+  const banned = new Set();
+  const choices = action => action.const !== undefined ? [action.const] : action.enum ?? [];
+  function visit(node) {
+    const schema = schemaNode(root, node);
+    for (const excluded of schema.not?.anyOf ?? []) {
+      if (Object.keys(excluded.properties ?? {}).length === 1 && (excluded.required ?? []).length <= 1) {
+        for (const name of choices(schemaNode(root, excluded.properties.action))) banned.add(name);
+      }
+    }
+    const action = schemaNode(root, schema.properties?.action);
+    for (const name of choices(action)) {
+      const alternatives = actions.get(name) ?? [];
+      alternatives.push({ ...schema, properties: { ...schema.properties, action: { const: name } } });
+      actions.set(name, alternatives);
+    }
+    for (const branch of [...schema.oneOf ?? [], ...schema.anyOf ?? [], ...schema.allOf ?? []]) visit(branch);
+  }
+  visit(descriptor);
+  for (const name of banned) actions.delete(name);
+  return actions;
+}
+
+export function fieldDefault(root, descriptor) {
+  const schema = schemaNode(root, descriptor);
+  const { type, properties, required, minimum, const: constant, default: initial } = schema;
+  if (constant !== undefined || initial !== undefined) return structuredClone(constant !== undefined ? constant : initial);
+  if (schema.enum) return schema.enum[0];
+  if (type === 'boolean') return false;
+  if (type === 'integer' || type === 'number') return minimum ?? 0;
+  if (type === 'array') return [];
+  if (type === 'object') return Object.fromEntries((required ?? []).map(key => [key, fieldDefault(root, properties[key])]));
+  return type === 'null' ? null : '';
+}
+
+export function credentialFields(root, descriptor = root, tokens = []) {
+  const schema = schemaNode(root, descriptor);
+  if (schema.writeOnly && tokens.length) {
+    const key = tokens.at(-1);
+    if (!['password', 'pin_hash', 'unlock_hash', 'lock_hash'].includes(key)) return [];
+    return [{ tokens, key, path: pointer(tokens), valueType: key === 'password' ? 'password' : 'hash' }];
+  }
+  return Object.entries(schema.properties ?? {}).flatMap(([key, node]) => credentialFields(root, node, [...tokens, key]));
+}
+
+/** Translate explicit edit intent without adding credentials to a public draft. */
+export function credentialPatch(fields, read) {
+  return fields.flatMap(({ path, key, valueType }) => {
+    const intent = read(`${path}:mode`);
+    if (intent === 'clear' && key !== 'pin_hash') return [{ op: 'replace', path, value: '' }];
+    if (intent !== 'replace') return [];
+    const value = read(path);
+    if (typeof value !== 'string' || !value || (valueType === 'hash' && !validHash(value))) throw new Error('credential_invalid');
+    return [{ op: 'replace', path, value }];
+  });
+}
+
+function validHash(value) {
+  const match = /^\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$/.exec(value);
+  if (!match || value.length > 256) return false;
+  const [, memory, time, lanes, salt, hash] = match;
+  try {
+    return Number(memory) >= 19456 && Number(memory) <= 65536 && Number(time) >= 2 && Number(time) <= 5
+      && Number(lanes) >= 1 && Number(lanes) <= 4 && atob(salt).length >= 16 && atob(hash).length === 32;
+  } catch {
+    return false;
+  }
+}

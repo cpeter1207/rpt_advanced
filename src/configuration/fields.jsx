@@ -1,0 +1,336 @@
+import { useId, useRef, useState } from 'react';
+import { actionVariants, fieldDefault, fieldsAt, isObject, pointer, schemaNode } from './authoring.js';
+
+const inputPattern = (schema) => {
+  if (!schema.pattern) return undefined;
+  try {
+    new RegExp(schema.pattern, 'v');
+    return schema.pattern;
+  } catch {
+    return undefined;
+  }
+};
+
+function valueText(value, t) {
+  if (typeof value === 'boolean') return t(value ? 'config-on' : 'config-off');
+  if (typeof value === 'number') return new Intl.NumberFormat(undefined, { maximumFractionDigits: 12 }).format(value);
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+function Numeric({ id, schema, keyName, value, update, name, t, required }) {
+  const field = useRef(null);
+  const step = schema.multipleOf ?? (schema.type === 'integer' ? 1 : 'any');
+  const minimum = schema.minimum ?? (schema.exclusiveMinimum != null && step !== 'any' ? schema.exclusiveMinimum + step : undefined);
+  const maximum = schema.maximum ?? (schema.exclusiveMaximum != null && step !== 'any' ? schema.exclusiveMaximum - step : undefined);
+  const level = Number.isFinite(minimum) && Number.isFinite(maximum) && /(?:gain|level|threshold|ceiling|db)/.test(keyName);
+  return <>
+    {level && <input type="range" aria-label={t('config-level-slider', { name })}
+      min={minimum} max={maximum} step={step} value={value ?? minimum}
+      onChange={event => { field.current.value = event.target.value; update(event.target.valueAsNumber); }} />}
+    <input ref={field} id={id} type="number" min={minimum} max={maximum} step={step} defaultValue={value ?? ''}
+      inputMode={schema.type === 'integer' ? 'numeric' : 'decimal'} required={required}
+      onChange={event => {
+        const input = event.currentTarget;
+        const number = input.valueAsNumber;
+        const invalid = Number.isFinite(number) &&
+          ((schema.exclusiveMinimum != null && number <= schema.exclusiveMinimum) ||
+          (schema.exclusiveMaximum != null && number >= schema.exclusiveMaximum));
+        input.setCustomValidity(invalid ? t('config-invalid-number') : '');
+        if (input.validity.valid && Number.isFinite(number)) update(number);
+      }} />
+  </>;
+}
+
+function Scalar({ schema, keyName, name, path, value, update, context, required }) {
+  const id = useId();
+  const { label, profile, t } = context;
+  const choices = schema.enum;
+  const typedPin = Array.isArray(schema.type) && schema.type.includes('string') && schema.type.includes('integer');
+  const type = typedPin ? (typeof value === 'number' ? 'integer' : 'string')
+    : Array.isArray(schema.type) ? schema.type.find(value => value !== 'null') : schema.type;
+  const optionText = value => label({ profile, pointer: pointer(path), key: keyName, value })
+    ?? valueText(value, t) ?? t('config-not-set');
+  const recurrence = keyName === 'at' && profile === 'event';
+  const common = { id, required, 'aria-describedby': recurrence ? id + '-help' : undefined };
+  let input;
+  if (choices) {
+    const selected = choices.findIndex(choice => Object.is(choice, value));
+    input = <select {...common} value={selected === -1 && value !== undefined ? 'current' : selected}
+      onChange={event => {
+        const next = event.target.value;
+        if (next !== 'current' && next !== '-1') update(choices[Number(next)]);
+      }}>
+      {selected === -1 && value !== undefined && <option value="current">{optionText(value)}</option>}
+      {value === undefined && <option value="-1" disabled>{t('config-choose')}</option>}
+      {choices.map((choice, index) => <option key={index} value={index}>{optionText(choice)}</option>)}
+    </select>;
+  } else if (type === 'string' && schema.pattern === '^[0-7]{3}[NI]$') {
+    const code = value?.slice(0, -1) ?? '';
+    const polarity = value?.at(-1) === 'I' ? 'I' : 'N';
+    input = <>
+      <input {...common} type="text" inputMode="numeric" pattern="[0-7]{3}" value={code} required
+        onChange={event => update(event.target.value + polarity)} />
+      <select aria-label={t('config-dcs-polarity')} value={polarity}
+        onChange={event => update(code + event.target.value)}>
+        <option value="N">{t('config-normal-polarity')}</option>
+        <option value="I">{t('config-inverted-polarity')}</option>
+      </select>
+    </>;
+  } else if (type === 'boolean') {
+    input = <input id={id} type="checkbox" checked={Boolean(value)} onChange={event => update(event.target.checked)} />;
+  } else if (type === 'number' || type === 'integer') {
+    input = <Numeric id={id} schema={{ ...schema, type }} keyName={keyName} value={value} update={update} name={name} t={t}
+      required={required || value !== undefined} />;
+  } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
+    const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
+      onChange: event => update(event.target.value) };
+    input = ['message', 'template'].includes(keyName) ? <textarea {...props} />
+      : <input type="text" {...props} pattern={inputPattern(schema)}
+        inputMode={keyName === 'node_number' || schema.pattern?.startsWith('^[0-9]') ? 'numeric' : undefined} />;
+  }
+  return input && <div>
+    {typedPin && <>
+      <label htmlFor={id + '-type'}>{t('config-wire-type', { name })}</label>{' '}
+      <select id={id + '-type'} value={type} onChange={event => update(event.target.value === 'integer' ? 0 : '')}>
+        <option value="string">{t('config-wire-text')}</option>
+        <option value="integer">{t('config-wire-integer')}</option>
+      </select>{' '}
+    </>}
+    <label htmlFor={id}>{name}</label>{' '}{input}
+    {recurrence && <p id={id + '-help'}>{t('config-hron-help')}</p>}
+  </div>;
+}
+
+function ArrayRows({ schema, value, update, context, path, name }) {
+  const id = useId();
+  const next = useRef(value.length);
+  const [identities, setIdentities] = useState(() => value.map((_, index) => index));
+  const { t, root } = context;
+  const item = schema.items ?? {};
+  const editable = !context.readOnly;
+  const move = (from, to) => {
+    const reordered = [...value];
+    const keys = [...identities];
+    [reordered[from], reordered[to]] = [reordered[to], reordered[from]];
+    [keys[from], keys[to]] = [keys[to], keys[from]];
+    setIdentities(keys);
+    update(reordered);
+  };
+  return <fieldset>
+    <legend>{name}</legend>
+    <ol>
+      {value.map((entry, index) => <li key={identities[index] ?? index}>
+        <Field node={item} path={[...path, index]} name={t('config-row', { index: index + 1 })}
+          value={entry} context={context} required update={next => {
+            const rows = [...value];
+            rows[index] = next;
+            update(rows);
+          }} />
+        {editable && <div>
+          <button type="button" disabled={index === 0} onClick={() => move(index, index - 1)}>
+            {t('config-row-up', { index: index + 1 })}
+          </button>{' '}
+          <button type="button" disabled={index + 1 === value.length} onClick={() => move(index, index + 1)}>
+            {t('config-row-down', { index: index + 1 })}
+          </button>{' '}
+          <button type="button" disabled={value.length <= (schema.minItems ?? 0)} onClick={() => {
+            setIdentities(identities.filter((_, n) => n !== index));
+            update(value.filter((_, n) => n !== index));
+          }}>{t('config-row-remove', { index: index + 1 })}</button>
+        </div>}
+      </li>)}
+    </ol>
+    {editable && <button id={id} type="button" disabled={value.length >= (schema.maxItems ?? Infinity)}
+      onClick={() => {
+        setIdentities([...identities, next.current++]);
+        update([...value, fieldDefault(root, item)]);
+      }}>{t('config-row-add', { name })}</button>}
+  </fieldset>;
+}
+
+function DynamicRow({ schema, entries, context, update, path }) {
+  const id = useId();
+  const [key, setKey] = useState('');
+  const { t, root } = context;
+  const keySchema = schemaNode(root, schema.propertyNames);
+  const descriptor = Object.entries(schema.patternProperties ?? {}).find(([pattern]) => new RegExp(pattern).test(key))?.[1]
+    ?? schema.additionalProperties;
+  const valid = key.length && !entries.includes(key) && isObject(descriptor) &&
+    (!keySchema.pattern || new RegExp(keySchema.pattern).test(key)) &&
+    key.length >= (keySchema.minLength ?? 0) && key.length <= (keySchema.maxLength ?? Infinity);
+  return <div>
+    <label htmlFor={id}>{t('config-map-key')}</label>{' '}
+    <input id={id} value={key} onChange={event => setKey(event.target.value)} />
+    <button type="button" disabled={!valid} onClick={() => {
+      update([...path, key], fieldDefault(root, descriptor));
+      setKey('');
+    }}>{t('config-map-add')}</button>
+  </div>;
+}
+
+function properties(schema, existing) {
+  const known = schema.properties ?? {};
+  const result = new Map(Object.entries(known));
+  for (const key of existing) {
+    if (result.has(key)) continue;
+    const descriptor = Object.entries(schema.patternProperties ?? {}).find(([pattern]) => new RegExp(pattern).test(key))?.[1]
+      ?? schema.additionalProperties;
+    if (isObject(descriptor)) result.set(key, descriptor);
+  }
+  return result;
+}
+
+function ObjectFields({ schema, value, effective, context, path, update, skipAction }) {
+  const { root, label, profile, t } = context;
+  const entries = [...new Set([...Object.keys(value ?? {}), ...Object.keys(effective ?? {})])];
+  const fields = [...properties(schema, entries)];
+  return <>
+    {fields.map(([key, node]) => {
+      if (skipAction && key === 'action') return null;
+      const tokens = [...path, key];
+      const dynamic = !Object.hasOwn(schema.properties ?? {}, key);
+      const name = dynamic ? key : label({ profile, pointer: pointer(tokens), key });
+      if (!name || schemaNode(root, node).writeOnly) return null;
+      return <Field key={key} node={node} path={tokens} name={name} value={fieldsAt(value, [key])}
+        effective={fieldsAt(effective, [key])} context={context}
+        required={(schema.required ?? []).includes(key)}
+        update={next => update(tokens, next)} />;
+    })}
+    {!context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties) &&
+      <DynamicRow schema={schema} entries={entries} context={context} update={update} path={path} />}
+    {!fields.length && context.readOnly && <p>{t('config-no-fields')}</p>}
+  </>;
+}
+
+function CommandChoice({ options, value, update, path, name, context }) {
+  const id = useId();
+  const { t, label, profile, root } = context;
+  const action = value?.action;
+  const variants = options.get(action) ?? [];
+  const exact = variant => Object.entries(variant.properties).every(([key, v]) => {
+    const node = schemaNode(root, v);
+    return value?.[key] === undefined || (node.const === undefined || value[key] === node.const)
+      && (!node.enum || node.enum.includes(value[key]));
+  });
+  const [variantIndex, setVariantIndex] = useState(null);
+  const selected = variantIndex ?? Math.max(0, variants.findIndex(exact));
+  const variant = variants[selected];
+  const actionName = value => label({ profile, pointer: pointer([...path, 'action']), key: 'action', value }) ?? value;
+  const create = descriptor => {
+    const body = { ...fieldDefault(root, descriptor), action: descriptor.properties.action.const };
+    for (const [key, node] of Object.entries(descriptor.properties)) {
+      const constraint = schemaNode(root, node);
+      if (constraint.const !== undefined) body[key] = constraint.const;
+    }
+    return body;
+  };
+  return <fieldset>
+    <legend>{name}</legend>
+    <label htmlFor={id}>{t('config-action')}</label>{' '}
+    <select id={id} required value={options.has(action) ? action : ''} onChange={event => {
+      setVariantIndex(null);
+      update(create(options.get(event.target.value)[0]));
+    }}>
+      <option value="" disabled>{t('config-choose')}</option>
+      {[...options.keys()].map(option => <option key={option} value={option}>{actionName(option)}</option>)}
+    </select>
+    {variants.length > 1 && <div>
+      <label htmlFor={id + '-variant'}>{t('config-action-variant')}</label>{' '}
+      <select id={id + '-variant'} value={selected} onChange={event => {
+        const index = Number(event.target.value);
+        setVariantIndex(index);
+        update(create(variants[index]));
+      }}>
+        {variants.map((row, index) => {
+          const variant = Object.entries(row.properties).flatMap(([key, descriptor]) => {
+            if (key === 'action') return [];
+            const node = schemaNode(root, descriptor);
+            const token = node.const ?? (node.enum?.length === 1 ? node.enum[0] : undefined);
+            return token === undefined ? [] : [label({ profile, pointer: pointer([...path, key]), key, value: token }) ?? token];
+          }).join(' / ');
+          return <option key={index} value={index}>{variant || t('config-row', { index: index + 1 })}</option>;
+        })}
+      </select>
+    </div>}
+    {variant && <ObjectFields schema={variant} value={value} context={{ ...context, editableAll: true }}
+      path={path} skipAction update={(tokens, next) => context.update(tokens, next)} />}
+  </fieldset>;
+}
+
+function effectiveSource(context, path, effective) {
+  if (effective === undefined) return undefined;
+  const exact = pointer(path);
+  const config = path[0] === 'configuration' ? pointer(path.slice(1)) : exact;
+  return fieldsAt(context.sources, [exact]) ?? fieldsAt(context.sources, [config]);
+}
+
+function EffectiveValue({ context, effective, path }) {
+  const { api, t, base } = context;
+  if (effective === undefined) return null;
+  const source = effectiveSource(context, path, effective);
+  let origin;
+  if (source?.kind === 'built-in') origin = t('config-built-in');
+  if (source?.kind === 'derived') origin = t('config-derived');
+  if (source?.kind === 'resource') {
+    try {
+      origin = api.resolve(source.href, { base }) === base ? t('config-this-resource') : t('config-inherited-resource');
+    } catch {
+      origin = undefined;
+    }
+  }
+  return <p>{t('config-effective-value', { value: valueText(effective, t) ?? t('config-not-set') })}
+    {origin && <> · {origin}</>}
+  </p>;
+}
+
+function Field({ node, path, name, value, effective, context, required, update }) {
+  const { t, root } = context;
+  const schema = schemaNode(root, node);
+  if (schema.readOnly || schema.writeOnly) return null;
+  if (schema.const !== undefined) {
+    return value !== undefined && <p>{name}{' · '}{valueText(value, t)}</p>;
+  }
+  const local = value !== undefined;
+  const editable = !context.readOnly;
+  const commandOptions = actionVariants(root, node);
+  const children = schema.type === 'object' || schema.properties;
+  if (children && !commandOptions.size) {
+    return <fieldset>
+      <legend>{name}</legend>
+      <ObjectFields schema={schema} value={value} effective={effective} context={context}
+        path={path} update={context.update} />
+      {editable && local && !required && !context.editableAll &&
+        <button type="button" onClick={() => update(undefined)}>{t('config-inherit-group', { name })}</button>}
+    </fieldset>;
+  }
+  const activate = () => update(effective === undefined ? fieldDefault(root, schema) : structuredClone(effective));
+  const inherited = <EffectiveValue context={context} effective={effective} path={path} />;
+  if (!editable) return <div><strong>{name}</strong>{effective !== undefined ? inherited :
+    <p>{valueText(value, t) ?? t('config-not-set')}</p>}</div>;
+  if (!local && !context.editableAll && !required) {
+    return <div>
+      <strong>{name}</strong>{inherited}
+      <button type="button" onClick={activate}>{t('config-override-field', { name })}</button>
+    </div>;
+  }
+  const clear = local && !required && !context.editableAll;
+  let editor;
+  if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
+    update={update} context={context} path={path} name={name} />;
+  else if (commandOptions.size) editor = <CommandChoice options={commandOptions}
+    value={value} update={update} path={path} name={name} context={context} />;
+  else editor = <Scalar schema={schema} keyName={String(path.at(-1))} name={name} path={path}
+    value={value} update={update} context={context} required={required} />;
+  return <div>
+    {editor}{inherited}
+    {clear && <button type="button" onClick={() => update(undefined)}>{t('config-inherit-field', { name })}</button>}
+  </div>;
+}
+
+/** Render known fields through their advertised schema and Fluent vocabulary. */
+export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll }) {
+  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll };
+  if (!schema) return null;
+  return <ObjectFields schema={schemaNode(schema, schema)} value={draft} effective={effective}
+    context={context} path={[]} update={update} />;
+}
