@@ -22,7 +22,7 @@ const audio = {
 };
 const tag = revision => '"settings-' + revision + '"';
 
-async function installAudio(page, { stale = false } = {}) {
+async function installAudio(page, { stale = false, siteAvailable = () => true } = {}) {
   const calls = [];
   let revision = 1;
   const local = { input_gain_db: 4, output_gain_db: 2 };
@@ -72,6 +72,9 @@ async function installAudio(page, { stale = false } = {}) {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (request.method() === 'GET') {
+      if (path === effective(siteAudio) && !siteAvailable()) {
+        return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+      }
       const body = responses[path]?.();
       return route.fulfill({ status: body ? 200 : 404, headers: { ETag: tag(revision) }, json: body ?? {} });
     }
@@ -158,6 +161,32 @@ test('port controls edit inherited values directly and Reset stages sparse remov
     { op: 'remove', path: '/configuration/enabled' },
     { op: 'remove', path: '/configuration/output_gain_db' },
   ] });
+});
+
+test('an unavailable site default blocks a port save until the typed edit can be compared again', async ({ page }) => {
+  let available = false;
+  const calls = await installAudio(page, { siteAvailable: () => available });
+  await openAudio(page);
+  const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  await expect(page.getByText(
+    'Site defaults could not be read at the same configuration revision. Read the current settings before saving.',
+  )).toBeVisible();
+  await gain.fill('-4.25');
+  await expect(review).toBeDisabled();
+  expect(calls).toHaveLength(0);
+
+  available = true;
+  await page.getByRole('button', { name: 'Read current settings', exact: true }).press('Enter');
+  const compare = page.getByRole('button', { name: 'Review draft against current values', exact: true });
+  await expect(compare).toBeEnabled();
+  await compare.press('Enter');
+  await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
+  await expect(gain).toHaveValue('-4.25');
+  expect(calls).toHaveLength(0);
+  await reviewAndSave(page);
+  await expect(page.getByText(/Active revision.*settings-2/)).toBeVisible();
+  expect(calls).toEqual([{ etag: tag(1), body: [{ op: 'remove', path: '/configuration/input_gain_db' }] }]);
 });
 
 test('a stale site value is compared again against the preserved typed edit', async ({ page }) => {
