@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: Browser runner or real device
+        description: Browser platform, including iOS Simulator and Android Emulator
         type: choice
         required: true
         options: [linux, macos, ios, android]
