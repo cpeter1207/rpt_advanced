@@ -116,6 +116,63 @@ function sendStatusEvent(socket, changes) {
   }));
 }
 
+test("Radio announces subsequent public telemetry failures only after operator opt-in", async ({ page }) => {
+  let stream;
+  let snapshot;
+  await page.routeWebSocket("**" + streamHref + "**", (socket) => {
+    stream = socket;
+    socket.send(JSON.stringify({ boot_id: snapshot.boot_id, type: "snapshot", seq: "1", data: snapshot }));
+  });
+  await installFixture(page, {
+    statusSnapshot: (_, cut) => {
+      snapshot = { ...cut, _links: { "rpt:status-stream": { href: streamHref } } };
+      return snapshot;
+    },
+  });
+  await page.goto("/?view=radio&port=" + port);
+  await expect.poll(() => Boolean(stream)).toBe(true);
+
+  const main = page.getByRole("main");
+  const announce = main.getByRole("checkbox", { name: "Announce connection changes and observation failures" });
+  const failure = main.getByRole("status").filter({ hasText: /^Public telemetry failed\.$/ });
+  await expect(announce).not.toBeChecked();
+
+  let sequence = 1;
+  function playback(id, failed) {
+    const cursor = String(++sequence);
+    sendStatusEvent(stream, {
+      seq: cursor, state_cursor: cursor, scope: { port_id: port },
+      subject: { type: "playback", id, generation: "7" },
+      operation: failed ? "remove" : "upsert",
+      kind: failed ? "telemetry.failed" : "telemetry.queued",
+      data: {
+        id, category: "message", audience: "local", phase: failed ? "failed" : "queued",
+        quality: failed ? "fault" : "valid", sample_position: String(sequence * 48),
+        deadline_sample: null, reason: failed ? "media_source" : null,
+      },
+    });
+  }
+
+  for (const [id, optedIn] of [["14", false], ["15", true]]) {
+    if (optedIn) {
+      await announce.press("Space");
+      await expect(announce).toBeChecked();
+      await expect(failure).toHaveCount(0);
+    }
+    playback(id, false);
+    await expect(main.getByRole("heading", { name: "Public telemetry" })).toBeVisible();
+    const table = main.getByRole("table", { name: new RegExp("Telemetry.*" + id) });
+    await expect(table.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+    await expect(table.getByRole("cell", { name: "Queued", exact: false })).toBeVisible();
+    await expect(failure).toHaveCount(0);
+
+    playback(id, true);
+    await expect(table).toHaveCount(0);
+    await expect(failure).toHaveCount(optedIn ? 1 : 0);
+  }
+  await expect(announce).toBeFocused();
+});
+
 test("status pause holds a scoped cut while live observations and manual refresh continue", async ({ page }) => {
   const { streams, revise } = await liveStatus(page);
   await page.goto("/?port=" + port);

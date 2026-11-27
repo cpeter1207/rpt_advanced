@@ -24,7 +24,7 @@ const write = (type, schema) => ({
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
   normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false,
-  uncertainAudioWrite = false } = {}) {
+  uncertainAudioWrite = false, beforeAudioReceipt } = {}) {
   const calls = [];
   let revision = 1;
   let siteName = 'Fixture station';
@@ -135,6 +135,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
           curies: [{ name: 'rpt', href: mount + '/rels/{rel}/', templated: true }],
         },
       } });
+      await beforeAudioReceipt?.();
       return route.fulfill({ status: 202, json: receipt(audioPath, sitePath) });
     }
     if (method === 'PATCH' && pathname === interfacePath) {
@@ -248,6 +249,40 @@ test('a denied settings save focuses the alert and leaves the reviewed draft ope
   await expect(enable).not.toBeChecked();
   await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
   await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
+  expect(calls).toEqual([{
+    method: 'PATCH', pathname: audioPath, etag: validator(1), csrf: undefined,
+    body: [{ op: 'replace', path: '/configuration/enabled', value: false }],
+  }]);
+});
+
+test('changing scope while a save response is held preserves the controller commit', async ({ page }) => {
+  const committed = Promise.withResolvers();
+  const releaseReceipt = Promise.withResolvers();
+  const calls = await installAuthoring(page, { configuredPort: true, beforeAudioReceipt: () => {
+    committed.resolve();
+    return releaseReceipt.promise;
+  } });
+  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
+  const receipt = page.getByText(/Desired revision.*was saved/);
+  try {
+    await saveAudioChange(page);
+    await committed.promise;
+    await Promise.all([
+      page.waitForEvent('requestfailed', request => request.method() === 'PATCH' && new URL(request.url()).pathname === audioPath),
+      scope.selectOption(portId),
+    ]);
+    await expect(page.getByRole('heading', { name: 'Port settings', exact: true })).toBeVisible();
+  } finally {
+    releaseReceipt.resolve();
+  }
+  await expect(receipt).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  await scope.selectOption('site');
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
+  await expect(panel.getByRole('checkbox', { name: 'Enable receive audio', exact: true })).not.toBeChecked();
+  await expect(panel.getByRole('button', { name: 'Review draft', exact: true })).toBeDisabled();
   expect(calls).toEqual([{
     method: 'PATCH', pathname: audioPath, etag: validator(1), csrf: undefined,
     body: [{ op: 'replace', path: '/configuration/enabled', value: false }],
