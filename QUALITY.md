@@ -17,6 +17,7 @@ merged revision that passed the complete gate and verify release artifacts.
 | JavaScript lint and Fluent contract validation | `npm run check` |
 | Unit tests | `npm test` |
 | Browser workflows against isolated controller data | `npm run test:e2e` |
+| Combined production line and branch coverage | `npm run coverage` |
 | Production bundle | `npm run build` |
 | Debian package | `dpkg-buildpackage -A -us -uc` |
 | Package metadata and nginx fixture | `python3 tests/test_console_package.py ../rpt-advanced-console_*_all.deb` |
@@ -27,6 +28,12 @@ browser suite includes virtual assistive technology checks. The real Guidepup
 suite needs a dedicated interactive desktop. Physical browser, assistive
 technology, deployment and radio acceptance remain tracked in the approved
 design and its checklist.
+
+The Debian 13 amd64 coverage gate runs the unit and browser suites with
+matching source counters in a disposable build. It counts every authored
+runtime JS and JSX file and reports uncovered code in `coverage/summary.json`
+and `coverage/combined.json`. The regular bundle and Debian package use the
+unmodified sources.
 
 Keep reusable workflow implementation in the companion repository and verify
 workflow-only changes there independently of production test results.
