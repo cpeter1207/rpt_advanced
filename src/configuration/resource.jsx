@@ -192,7 +192,8 @@ export async function editorData(api, entry, resource, signal, create = false) {
 function fieldMessage(input, t) {
   const { validity } = input;
   if (validity.valueMissing) return t('config-required-value');
-  if (validity.rangeUnderflow || validity.rangeOverflow || validity.badInput || validity.customError) {
+  if (validity.customError) return input.validationMessage;
+  if (validity.rangeUnderflow || validity.rangeOverflow || validity.badInput) {
     return t('config-invalid-number');
   }
   if (validity.stepMismatch) return t('config-invalid-step', { step: Number(input.step) || 1 });

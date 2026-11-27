@@ -29,6 +29,7 @@ config-level-slider = Adjust { $name }
 config-tone-presets = Presets for { $name }
 config-row = Row { $index }
 config-scan-memory-row = Memory number for row { $index }
+config-duplicate-scan-memory = This memory number already appears in an earlier row.
 config-row-up = Move row { $index } up
 config-row-down = Move row { $index } down
 config-row-remove = Remove row { $index }

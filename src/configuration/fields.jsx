@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ctcssTonePresets } from '../generated/mapping.js';
 import { activeObjectSchema, actionVariants, fieldDefault, fieldsAt, isObject, pointer, scalarVariants, schemaNode } from './authoring.js';
 
@@ -27,7 +27,7 @@ export function FieldError({ id, message }) {
   return message ? <p id={id + '-error'} className="config-field-error">{message}</p> : null;
 }
 
-function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldError, ...inputProps }) {
+function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldError, firstScanRows, scanRow, ...inputProps }) {
   const field = useRef(null);
   const { exclusiveMinimum, exclusiveMaximum } = schema;
   const step = schema.multipleOf ?? (schema.type === 'integer' ? 1 : 'any');
@@ -48,10 +48,16 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
     const invalid = Number.isFinite(number) && ((exclusiveMinimum != null && number <= exclusiveMinimum) ||
       (exclusiveMaximum != null && number >= exclusiveMaximum));
     input.setCustomValidity(invalid ? t('config-invalid-number') : '');
+    const validNumber = input.validity.valid && Number.isFinite(number);
+    const firstRow = firstScanRows?.get(number);
+    if (validNumber && firstRow !== undefined && firstRow < scanRow) {
+      input.setCustomValidity(t('config-duplicate-scan-memory'));
+    }
+    // Keep the number in the draft so correcting another row can resolve the conflict.
+    return validNumber;
   };
   const edit = input => {
-    validate(input);
-    if (input.validity.valid && Number.isFinite(input.valueAsNumber)) update(input.valueAsNumber);
+    if (validate(input)) update(input.valueAsNumber);
   };
   const choose = next => {
     const input = field.current;
@@ -63,7 +69,7 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
     const input = field.current;
     validate(input);
     if (input.validity.valid) clearFieldError?.(input.id);
-  }, [minimum, maximum, exclusiveMinimum, exclusiveMaximum, step]);
+  }, [minimum, maximum, exclusiveMinimum, exclusiveMaximum, step, firstScanRows, scanRow]);
   return <>
     {level && <input type="range" aria-label={t('config-level-slider', { name })}
       min={minimum} max={maximum} step={step} value={value ?? minimum}
@@ -149,6 +155,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
       (profile === 'memories' && keyName === 'frequency' && ['rx_ctcss', 'tx_ctcss'].includes(parent));
     const presets = tone ? root.$defs?.ctcssTone?.enum ?? ctcssTonePresets : undefined;
     input = <Numeric key={type} {...common} schema={schema} keyName={keyName} value={value} update={update} name={name} t={t}
+      firstScanRows={context.firstScanRows} scanRow={path.at(-1)}
       presets={presets} required={required || value !== undefined} clearFieldError={context.clearFieldError} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
@@ -195,7 +202,16 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
   const [identities, setIdentities] = useState(() => value.map((_, index) => index));
   const { t, root } = context;
   const item = schema.items ?? {};
-  const rowContext = path.at(-1) === 'pin' ? { ...context, pinChoice: true } : context;
+  const firstScanRows = useMemo(() => {
+    if (!scanMembers || schema.uniqueItems !== true) return undefined;
+    const rows = new Map();
+    value.forEach((entry, index) => {
+      if (Number.isInteger(entry) && !rows.has(entry)) rows.set(entry, index);
+    });
+    return rows;
+  }, [scanMembers, schema.uniqueItems, value]);
+  const rowContext = path.at(-1) === 'pin' ? { ...context, pinChoice: true }
+    : firstScanRows ? { ...context, firstScanRows } : context;
   const editable = !context.readOnly;
   const move = (from, to) => {
     const reordered = [...value];

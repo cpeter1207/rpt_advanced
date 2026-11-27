@@ -103,3 +103,35 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
     { op: 'replace', path: '/configuration/regional/members/1', value: 3 },
   ] }]);
 });
+
+test('review blocks a duplicate scan member and retains its draft when another row changes', async ({ page }) => {
+  const calls = await scanLists(page);
+  const inherited = page.getByRole('group', { name: inheritedName, exact: true });
+  await inherited.getByRole('button', { name: /^Override.*Collection members/ }).click();
+  const first = inherited.getByRole('spinbutton', { name: /Memory number for row.*1/ });
+  const second = inherited.getByRole('spinbutton', { name: /Memory number for row.*2/ });
+  await expect(first).toHaveValue('2');
+  await expect(second).toHaveValue('4');
+  await second.fill('2');
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  await review.click();
+  const alert = page.getByRole('alert');
+  const error = 'This memory number already appears in an earlier row.';
+  await expect(second).toHaveAccessibleDescription(error);
+  await expect(second).toHaveAttribute('aria-invalid', 'true');
+  await alert.getByRole('link', { name: /Memory number for row.*2/ }).press('Enter');
+  await expect(second).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
+  expect(calls).toHaveLength(0);
+
+  await first.fill('3');
+  await expect(alert).toHaveCount(0);
+  await expect(second).toHaveValue('2');
+  await review.click();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
+    { op: 'add', path: '/configuration/night~1watch~0plan/members', value: [3, 2] },
+  ] }]);
+});
