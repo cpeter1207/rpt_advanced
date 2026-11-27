@@ -41,6 +41,19 @@ test('rebasing after a stale response preserves edits to independent fields', ()
     { configuration: { a: 4, b: 3, c: 7 } }), { configuration: { a: 5, b: 3, c: 7 } });
 });
 
+test('stale nested edits preserve concurrent settings and recreate only the intended value', () => {
+  const draft = { configuration: { processing: { input_gain_db: 3 } } };
+  const unrelated = { configuration: { processing: { enabled: false } } };
+  assert.deepEqual(rebaseDraft({ configuration: {} }, draft, unrelated), {
+    configuration: { processing: { enabled: false, input_gain_db: 3 } },
+  });
+  assert.deepEqual(rebaseDraft({
+    configuration: { processing: { enabled: true, input_gain_db: 1 } },
+  }, {
+    configuration: { processing: { enabled: true, input_gain_db: 3 } },
+  }, { configuration: {} }), draft);
+});
+
 test('rebasing an inherited scan priority preserves unrelated remote list and timing changes', () => {
   const before = { configuration: { members: [1, 3, 5], priority: 1, timing: { dwell_ms: 500 } } };
   const draft = setField(before, ['configuration', 'priority'], undefined);
@@ -152,6 +165,8 @@ test('mailbox hashes enforce canonical PHC fields', async t => {
     assert.doesNotThrow(() => replace(hash({ salt: encode(48) })));
   });
   for (const [label, options] of [
+    ['rejects malformed Base64 salt', { salt: 'a' }],
+    ['rejects an oversized PHC record', { digest: 'a'.repeat(257) }],
     ['rejects an oversized encoded salt', { salt: encode(49) }],
     ['rejects a leading zero in memory cost', { params: 'm=019456,t=2,p=1' }],
     ['rejects a leading zero in iteration cost', { params: 'm=19456,t=02,p=1' }],

@@ -69,16 +69,19 @@ test('reset stages ordinary fields and retains protected fields and presence', (
     properties: {
       enabled: { type: 'boolean' }, input_gain_db: { type: 'number' },
       name: { type: 'string' }, identity: { const: 'local' }, secret: { writeOnly: true },
+      future_mode: { type: 'string' },
       processing: { $ref: '#/$defs/localProcessing' },
     },
     required: ['name'],
   } } };
   const initial = document({
     enabled: true, input_gain_db: -3, name: 'Receiver', identity: 'local', secret: 'test-placeholder',
+    future_mode: 'vendor-mode',
     processing: { enabled: false, input_gain_db: -12 },
   });
   const site = document({ enabled: false, input_gain_db: 0, processing: { input_gain_db: 2 } });
-  const edits = resetSettingPaths(schema, initial, 'rx-audio', ({ key }) => key)
+  const label = ({ key }) => key === 'future_mode' ? undefined : key;
+  const edits = resetSettingPaths(schema, initial, 'rx-audio', label)
     .map(path => ({ path }));
   const { local, display } = applySettingEdits(initial, initial, site, edits);
   assert.deepEqual(draftPatch(initial, local), [
@@ -88,6 +91,7 @@ test('reset stages ordinary fields and retains protected fields and presence', (
   ]);
   assert.deepEqual(display.configuration.processing, { enabled: false, input_gain_db: 2 });
   assert.equal(display.configuration.enabled, false);
+  assert.equal(local.configuration.future_mode, 'vendor-mode');
 });
 
 test('a comparison requires the complete matching configuration revision', () => {
