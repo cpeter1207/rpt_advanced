@@ -171,7 +171,13 @@ function Console() {
         </label>
         {(signedOut || signOut) && <div className="account-controls">
           {signedOut ? <a href={signIn}>{t("console-sign-in")}</a> :
-            <a href={signOut} onClick={onUnauthorized}>{t("console-sign-out")}</a>}
+            <a href={signOut} onClick={(event) => {
+              if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+              // Revoking the console state replaces the link with Sign in.
+              event.preventDefault();
+              onUnauthorized();
+              location.assign(signOut);
+            }}>{t("console-sign-out")}</a>}
         </div>}
       </div>
       <nav className="console-frame section-nav" aria-label={t("console-primary")}>

@@ -70,6 +70,19 @@ test("authorization expiry removes the visible controller identity", async ({ pa
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
 });
 
+test("sign out clears the console and follows the configured logout endpoint", async ({ page }) => {
+  await page.route("**/oauth2/**", route => route.fulfill({ status: 204 }));
+  await page.goto("/?view=diagnostics");
+  await expect(page.getByText("River County Radio")).toBeVisible();
+  const accountRequest = page.waitForRequest(request => new URL(request.url()).pathname.startsWith("/oauth2/"));
+  await page.getByRole("link", { name: "Sign out", exact: true }).press("Enter");
+  const target = new URL((await accountRequest).url());
+  expect(target.pathname).toBe("/oauth2/sign_out");
+  expect(target.searchParams.get("rd")).toBe("/");
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByText("River County Radio")).toHaveCount(0);
+});
+
 test("enlarged text reflows with visible and reachable navigation", async ({ page, browserName }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/");
