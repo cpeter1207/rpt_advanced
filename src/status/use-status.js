@@ -26,7 +26,8 @@ export function useStatus({
   unauthorized.current = onUnauthorized;
 
   useEffect(() => {
-    if (requestedRefresh.current !== key) requestedRefresh.current = null;
+    let refreshPending = requestedRefresh.current === key;
+    requestedRefresh.current = null;
     if (recoveredSelection.current !== key) recoveredSelection.current = null;
     if (selectionKey === 'null' || !snapshotHref) return;
     const selection = JSON.parse(selectionKey);
@@ -110,13 +111,14 @@ export function useStatus({
     }
 
     async function connect() {
+      // Only this effect's first request can complete the manual refresh.
+      const refreshHeld = refreshPending;
+      refreshPending = false;
       try {
         const source = selectStatusUrl(snapshotHref, base, selection);
         const cut = await loadSnapshot(source, selection, { signal: controller.signal });
         if (controller.signal.aborted) return;
         recoveredSelection.current = null;
-        const refreshHeld = requestedRefresh.current === key;
-        requestedRefresh.current = null;
         update({ phase: 'snapshot', cut, lastEvent: null }, refreshHeld ? performance.now() : undefined);
         const target = streamHref === false ? null : streamHref ?? cut._links?.['rpt:status-stream']?.href;
         if (target) subscribe(target, source);

@@ -221,6 +221,40 @@ test("status pause holds a scoped cut while live observations and manual refresh
   await expect(resume).toHaveCount(0);
 });
 
+test("recovering from a failed refresh keeps the paused snapshot until Resume", async ({ page }) => {
+  const { streams, revise } = await liveStatus(page);
+  let failSnapshots = false;
+  await page.route("**/api/v1/status/snapshot/**", route => failSnapshots
+    ? route.fulfill({ status: 503, json: { error: "unavailable" } })
+    : route.fallback());
+  await page.goto("/?port=" + port);
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+  const original = page.getByText("initial-status", { exact: true });
+  await expect(original).toBeVisible();
+  await page.getByRole("button", { name: "Pause status updates" }).press("Space");
+
+  failSnapshots = true;
+  revise("background-recovery-status");
+  const rejected = page.waitForResponse(response => response.url().includes("/api/v1/status/snapshot/")
+    && response.status() === 503);
+  await page.getByRole("button", { name: "Refresh status" }).press("Space");
+  await rejected;
+  const interruption = page.getByRole("alert").filter({ hasText: "Status feed interrupted" });
+  await expect(interruption).toBeVisible();
+  await expect(original).toBeVisible();
+
+  failSnapshots = false;
+  await expect.poll(() => streams.length).toBe(2);
+  await expect(interruption).toHaveCount(0);
+  await expect(original).toBeVisible();
+  await expect(page.getByText("background-recovery-status", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Status snapshot refreshed.", { exact: true })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Resume status updates" }).press("Space");
+  await expect(page.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Pause status updates" })).toBeFocused();
+});
+
 test("the live feed retires a selected port while its observations are paused", async ({ page }) => {
   const { streams } = await liveStatus(page);
   await page.goto("/?port=" + port);
