@@ -140,3 +140,149 @@ test('playout defers raw levels until delivery and keeps honest fallback reading
     assert.deepEqual(playbackLevels(raw, { quality }), { alignment: quality, reading: raw });
   }
 });
+
+test('snapshot pages require decimal cursors and correctly shaped scope records', async (t) => {
+  const siteSelection = { ...selection, site: true };
+  const cases = [
+    ['numeric state cursor', page({}, { state_cursor: 1 })],
+    ['unsigned cursor overflow', page({}, { state_cursor: '18446744073709551616' })],
+    ['duplicate selected topics', page({}, { selection: {
+      ...selection, topics: ['radio', 'radio', 'meters'],
+    } })],
+    ['unexpected port', page({ ports: { other: {} } })],
+    ['ports map is an array', page({ ports: [] })],
+    ['ports map is null', page({ ports: null })],
+    ['port record is not an object', page({ ports: { [port]: [] } })],
+    ['site record is not an object', page({ site: null }, { selection: siteSelection }), siteSelection],
+  ];
+  for (const [name, document, selected = selection] of cases) {
+    await t.test(name, async () => {
+      await assert.rejects(loadSnapshot(new URL('/api/v1/status/snapshot/', origin), selected, {
+        fetcher: async () => Response.json(document),
+      }), /Inconsistent status snapshot/);
+    });
+  }
+});
+
+test('snapshot loading rejects repeated and missing continuations and reports sign-in redirects', async () => {
+  const first = new URL('/api/v1/status/snapshot/', origin);
+  await assert.rejects(loadSnapshot(first, selection, {
+    fetcher: async () => Response.json(page({}, { complete: false, _links: { next: { href: first.href } } })),
+  }), /Repeated status continuation/);
+  await assert.rejects(loadSnapshot(first, selection, {
+    fetcher: async () => Response.json(page({}, { complete: false })),
+  }), /Missing status link/);
+  let requests = 0;
+  await assert.rejects(loadSnapshot(first, selection, {
+    fetcher: async (url, options) => {
+      requests++;
+      assert.equal(url.href, first.href);
+      assert.equal(options.redirect, 'manual');
+      return Response.redirect(origin + '/oauth2/start', 302);
+    },
+  }), { status: 401 });
+  assert.equal(requests, 1);
+});
+
+const snapshotFrame = (status = {}, extras) => ({ type: 'snapshot', seq: '1', boot_id: 'boot',
+  data: page(status, extras),
+});
+const eventFrame = (extras = {}) => ({
+  type: 'event', seq: '2', boot_id: 'boot', scope: { port_id: port },
+  state_cursor: '9007199254740995', monotonic_ms: '1601', operation: 'upsert',
+  subject: { type: 'radio', id: port, generation: '1' }, kind: 'radio.changed',
+  data: { physical_ptt: true }, ...extras,
+});
+
+test('the stream rejects malformed events instead of advancing the status cursor', async (t) => {
+  const cases = [
+    ['noncanonical state cursor', { state_cursor: '01' }],
+    ['nonadvancing state cursor', { state_cursor: '9007199254740994' }],
+    ['nondecimal event clock', { monotonic_ms: 1601 }],
+    ['non-object state payload', { data: [] }],
+    ['unknown operation', { operation: 'patch' }],
+    ['scope is not selected', { scope: { site: true } }, /Unselected status event/],
+    ['subject type is not a string', { subject: { id: port, generation: '1' } }],
+    ['subject generation is not a canonical coordinate', { subject: { type: 'radio', id: port, generation: 'bad' } }],
+    ['new subject generation is not an embedded legacy counter', { subject: { type: 'radio', id: port, generation: 1 } }],
+  ];
+  for (const [name, fields, error = /Invalid status event/] of cases) {
+    await t.test(name, () => {
+      const stream = statusStream(selection);
+      stream(snapshotFrame({ ports: { [port]: { radio: { generation: '0', physical_ptt: false } } } }), 400);
+      assert.throws(() => stream(eventFrame(fields), 401), error);
+    });
+  }
+});
+
+test('the stream rejects measurements before a complete snapshot and unexpected frame payloads', () => {
+  const meters = { type: 'meters', seq: '2', boot_id: 'boot', data: [] };
+  const assembling = statusStream(selection);
+  assert.equal(assembling(snapshotFrame({}, { complete: false }), 400), undefined);
+  assert.throws(() => assembling(meters, 401), /Unexpected status frame/);
+  for (const [frame, message] of [
+    [{ ...meters, data: {} }, /Invalid status meters/],
+    [{ ...meters, type: 'future_frame' }, /Unexpected status frame/],
+    [{ ...snapshotFrame(), seq: '2' }, /Unexpected status frame/],
+  ]) {
+    const stream = statusStream(selection);
+    stream(snapshotFrame(), 400);
+    assert.throws(() => stream(frame, 401), message);
+  }
+});
+
+test('ordered events preserve embedded numeric generations and ignore undisplayed subjects', () => {
+  const selected = statusSelection({ portId: port, view: 'connections' });
+  const linked = { generation: 9, state: 'registered', registered: true };
+  const registrations = (cut) => cut.status.ports[port].link_registrations.registrations;
+  const stream = statusStream(selected);
+  const phone = { generation: 1, state: 'registered', registered: true };
+  stream(snapshotFrame({ ports: { [port]: {
+    link_registrations: { registrations: { account: linked } },
+    phone_patch: { registrations: { patch: phone } },
+  } } }, { selection: selected }), 400);
+  const subject = { type: 'registration', id: 'account' };
+  const retired = stream(eventFrame({ operation: 'remove', subject: { ...subject, generation: '8' }, data: {} }), 401);
+  assert.deepEqual(registrations(retired.cut).account, linked);
+  const latest = { generation: 10, state: 'reconnecting', registered: false, future_status_member: 'value' };
+  const updated = stream(eventFrame({
+    seq: '3', state_cursor: '9007199254740996', subject: { ...subject, generation: '10' }, data: latest,
+  }), 402);
+  assert.deepEqual(registrations(updated.cut).account, latest);
+  const phonePath = (cut) => cut.status.ports[port].phone_patch.registrations;
+  assert.deepEqual(phonePath(updated.cut), { patch: phone });
+  const phoneUpdate = { ...phone, generation: 2, state: 'reconnecting', registered: false };
+  const updatedPhone = stream(eventFrame({
+    seq: '4', state_cursor: '9007199254740997',
+    subject: { ...subject, id: 'patch', generation: '2' }, data: phoneUpdate,
+  }), 403);
+  assert.deepEqual(phonePath(updatedPhone.cut), { patch: phoneUpdate });
+  assert.deepEqual(registrations(updatedPhone.cut), { account: latest });
+  const ignored = stream(eventFrame({
+    seq: '5', state_cursor: '9007199254740998',
+    subject: { type: 'new_diagnostic_entity', id: port, generation: null }, kind: 'diagnostic.future',
+  }), 404);
+  assert.equal(ignored.cut.state_cursor, '9007199254740998');
+  assert.deepEqual(ignored.cut.status, updatedPhone.cut.status);
+});
+
+test('an unknown registration removal advances the cursor and an unknown upsert forces resync', async (t) => {
+  const selected = statusSelection({ portId: port, view: 'connections' });
+  const status = { ports: { [port]: { identity: { id: port } } } };
+  const subject = { type: 'registration', id: 'new-account', generation: '3' };
+  function connect() {
+    const stream = statusStream(selected);
+    stream(snapshotFrame(status, { selection: selected }), 400);
+    return stream;
+  }
+  await t.test('remove treats the record as already absent', () => {
+    const stream = connect();
+    const removed = stream(eventFrame({ subject, operation: 'remove', data: {} }), 401);
+    assert.equal(removed.cut.state_cursor, '9007199254740995');
+    assert.deepEqual(removed.cut.status, status);
+  });
+  await t.test('upsert refreshes the snapshot to find the registration family', () => {
+    const stream = connect();
+    assert.throws(() => stream(eventFrame({ subject, data: { generation: 3 } }), 401), /needs a fresh snapshot/);
+  });
+});

@@ -59,11 +59,14 @@ function mergeRecords(previous, next) {
 }
 
 function admitPage(pending, page, selection, now) {
+  const site = own(page?.status, 'site');
+  const ports = own(page?.status, 'ports');
   if (!object(page?.status) || typeof page.snapshot_id !== 'string' || typeof page.boot_id !== 'string'
       || decimal(page.state_cursor) === null || decimal(page.monotonic_ms) === null
       || typeof page.complete !== 'boolean' || !matchesSelection(page.selection, selection)
-      || (own(page.status, 'site') && !selection.site)
-      || Object.keys(page.status.ports ?? {}).some((id) => !selection.ports.includes(id))
+      || (site !== undefined && (!selection.site || !object(site)))
+      || (ports !== undefined && (!object(ports) || Object.entries(ports).some(
+        ([id, record]) => !selection.ports.includes(id) || !object(record))))
       || page.page_index !== (pending ? pending.page_index + 1 : 0)
       || (pending && ['snapshot_id', 'boot_id', 'state_cursor', 'monotonic_ms', 'active_revision', 'observed_at']
         .some((key) => page[key] !== pending[key]))) {
@@ -122,13 +125,17 @@ function putRecord(records, path, value) {
 
 function eventPath(owner, subject) {
   const { id, type } = subject;
+  if (type === 'registration') {
+    // Registration events omit their family. Resolve an existing account from the snapshot.
+    const family = ['link_registrations', 'phone_patch'].find((name) =>
+      own(owner?.[name]?.registrations, id) !== undefined);
+    return family && [family, 'registrations', id];
+  }
   const paths = {
     site: ['identity'], port: ['identity'], resources: ['resources'],
     radio: id === owner?.identity?.id ? ['radio'] : ['radio_signals', id],
     link: ['links', id], call: ['phone_patch', 'calls', id],
     phone_progress: ['phone_patch', 'progress', id],
-    registration: own(owner?.link_registrations?.registrations, id)
-      ? ['link_registrations', 'registrations', id] : ['phone_patch', 'registrations', id],
     graph: ['graphs', id], equipment: ['equipment', id], playback: ['telemetry', id],
     diagnostics: ['diagnostics', 'summary'], scheduler: ['diagnostics', 'scheduled_events', id],
   };
@@ -160,8 +167,9 @@ function stateEvent(cut, frame, now) {
   const { scope, subject, operation, data, state_cursor: cursor } = frame;
   const monotonicMs = decimal(frame.monotonic_ms);
   if (decimal(cursor) === null || decimal(cursor) <= decimal(cut.state_cursor) || monotonicMs === null
-      || typeof subject?.id !== 'string' || !['upsert', 'remove'].includes(operation)
-      || !object(data) || (scope?.site !== true && typeof scope?.port_id !== 'string')) {
+      || typeof subject?.id !== 'string' || typeof subject.type !== 'string'
+      || (subject.generation != null && decimal(subject.generation) === null)
+      || !['upsert', 'remove'].includes(operation) || !object(data) || (scope?.site !== true && typeof scope?.port_id !== 'string')) {
     throw new Error('Invalid status event');
   }
   const root = scope.site === true ? ['site'] : ['ports', scope.port_id];
@@ -171,6 +179,9 @@ function stateEvent(cut, frame, now) {
   let owner = root.reduce(own, cut.status);
   const path = eventPath(owner, subject);
   const remove = operation === 'remove';
+  if (subject.type === 'registration' && owner && !path && !remove) {
+    throw new Error('Status registration needs a fresh snapshot');
+  }
   if (subject.type === 'port' && remove) {
     const activeGeneration = owner?.identity?.generation;
     if (activeGeneration == null || activeGeneration === subject.generation) owner = undefined;
