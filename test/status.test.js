@@ -286,3 +286,62 @@ test('an unknown registration removal advances the cursor and an unknown upsert 
     assert.throws(() => stream(eventFrame({ subject, data: { generation: 3 } }), 401), /needs a fresh snapshot/);
   });
 });
+
+test('ended links and detached calls retire only their own audio lanes', () => {
+  const selected = statusSelection({ portId: port, view: 'diagnostics' });
+  const peer = { type: 'link', id: 'peer-a', generation: '3' };
+  const otherPeer = { ...peer, id: 'peer-b' };
+  const caller = { type: 'call', id: 'phone-a', generation: '2' };
+  const graphs = {
+    rx: monitor,
+    peer: { ...monitor, chain_id: 'peer', entity: peer },
+    'other-peer': { ...monitor, chain_id: 'other-peer', entity: otherPeer },
+    phone: { ...monitor, chain_id: 'phone', entity: caller },
+  };
+  const meters = Object.fromEntries(Object.values(graphs).map(({ chain_id, entity }) => [
+    chain_id + ':input:mono', { ...reading, chain_id, ...(entity && { entity }) },
+  ]));
+  const stream = statusStream(selected);
+  stream(snapshotFrame({ ports: { [port]: {
+    links: {
+      'peer-a': { connection_generation: 3, state: 'connected' },
+      'peer-b': { connection_generation: 3, state: 'connected' },
+    },
+    phone_patch: { calls: { 'phone-a': { generation: 2, attached: true } } },
+    graphs, meters,
+  } } }, { selection: selected }), 400);
+
+  const disconnect = { operation: 'remove', kind: 'link.disconnected', data: {} };
+  const delayed = stream(eventFrame({ ...disconnect, subject: { ...peer, generation: '2' } }), 401);
+  assert.deepEqual(delayed.cut.status.ports[port].meters, meters);
+  const disconnected = stream(eventFrame({
+    ...disconnect, subject: peer, seq: '3', state_cursor: '9007199254740996',
+  }), 402).cut.status.ports[port];
+  assert.deepEqual(disconnected.links, { 'peer-b': { connection_generation: 3, state: 'connected' } });
+  assert.deepEqual(Object.keys(disconnected.graphs).sort(), ['other-peer', 'phone', 'rx']);
+  assert.deepEqual(disconnected.meters['phone:input:mono'], meters['phone:input:mono']);
+  assert.equal(disconnected.meters['peer:input:mono'], undefined);
+
+  const detached = stream(eventFrame({
+    seq: '4', state_cursor: '9007199254740997', subject: caller, kind: 'phone_patch.call_changed',
+    data: { generation: 2, attached: false, authenticated: true },
+  }), 403).cut.status.ports[port];
+  assert.equal(detached.phone_patch.calls['phone-a'].attached, false);
+  assert.deepEqual(detached.graphs, { rx: graphs.rx, 'other-peer': graphs['other-peer'] });
+  assert.deepEqual(detached.meters, {
+    'rx:input:mono': meters['rx:input:mono'],
+    'other-peer:input:mono': meters['other-peer:input:mono'],
+  });
+});
+
+test('a meter frame commits both channel readings and keeps the newest reading per channel', () => {
+  const stereo = { ...monitor, stages: [{ id: 'input', state: 'active', signals: ['left', 'right'] }] };
+  const stream = statusStream(selection);
+  stream(snapshotFrame({ ports: { [port]: { graphs: { rx: stereo } } } }), 400);
+  const left = { ...reading, signal: 'left', monotonic_ms: '1601', peak_dbfs: -12, signal_state: 'present' };
+  const right = { ...left, signal: 'right', peak_dbfs: -17 };
+  const stale = { ...left, monotonic_ms: '1600', peak_dbfs: -1 };
+  const { cut } = stream({ type: 'meters', seq: '2', boot_id: 'boot', data: [left, right, stale] }, 401);
+  assert.deepEqual(cut.status.ports[port].meters, { 'rx:input:left': left, 'rx:input:right': right });
+  assert.equal(cut.monotonic_ms, '1601');
+});
