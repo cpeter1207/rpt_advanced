@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { compileMapping } from "../scripts/compile-mapping.js";
+import { createLocalization } from "../src/localization.js";
+import { locationFor, readLocation, discoverConsole, describePort } from "../src/navigation.js";
+
+const mappingSource = readFileSync(new URL("../../../docs/superpowers/specs/controller-react-fluent-mapping.tsv", import.meta.url), "utf8");
+const schema = JSON.parse(readFileSync(new URL("../../../repeater-management.schema.json", import.meta.url), "utf8"));
+
+test("approved keys and labels resolve without localizing wire values", () => {
+  const { catalog, entries } = compileMapping(mappingSource, schema);
+  const { label, t } = createLocalization({ catalog, entries });
+  assert.equal(label({ profile: "site", pointer: "/configuration/name", key: "name" }), "Site display name");
+  assert.equal(label({ profile: "memories", pointer: "/configuration/entries/19/frequency", key: "frequency" }), "Memory frequency (MHz)");
+  assert.equal(label({ key: "access", value: "locked" }), "Locked");
+  assert.equal(t("controller-ui-field-hal-links"), "Resource links");
+  assert.equal(label({ key: "extension_unrecognized" }), undefined);
+  assert.throws(() => compileMapping(mappingSource, { properties: { missing_label: {} } }), /missing_label/);
+});
+
+test("Fluent uses locale fallback, and formats contextual values as text", () => {
+  const { t } = createLocalization({
+    locale: "fr",
+    entries: [],
+    catalog: "console-name = Controller\nconsole-port = Port { $name }\n",
+    localized: "console-name = Contrôleur\n",
+  });
+  assert.equal(t("console-name"), "Contrôleur");
+  assert.ok(t("console-port", { name: "<em>station</em>" }).includes("<em>station</em>"));
+});
+
+const uuid = "be09725c-7817-4c84-9521-6a70bd882612";
+test("deep links keep exact scope UUIDs and a recoverable view", () => {
+  const route = locationFor({ view: "radio", scope: uuid });
+  assert.deepEqual(readLocation(route), { view: "radio", scope: uuid });
+  assert.deepEqual(readLocation("?view=other&port=524950"), { view: "overview", scope: "site" });
+  assert.deepEqual(readLocation(locationFor({ view: "configuration", scope: "site" })), { view: "configuration", scope: "site" });
+});
+
+test("console discovery follows HAL rather than synthesizing URLs", async () => {
+  const resources = new Map([
+    ["/api/v1/", { _links: { "rpt:site": { href: "site" }, "rpt:ports": { href: "ports" }, "rpt:status": { href: "observe" } } }],
+    ["site", { configuration: { name: "Test site" } }],
+    ["ports", { _links: { item: [{ href: "radio-seven" }] } }],
+    ["radio-seven", { id: uuid, key: "studio", configuration: { name: "2 m repeater" }, _links: { "rpt:status": { href: "observe-seven" } } }],
+    ["observe", { _links: { "rpt:status-snapshot": { href: "cut" } } }],
+  ]);
+  const api = {
+    get: async (target) => ({ url: target, body: resources.get(target) }),
+    follow: async (resource, rel) => resource.body._links?.[rel]
+      ? api.get(resource.body._links[rel].href)
+      : undefined,
+    links: (resource, rel) => (resource.body._links?.[rel] ?? []).map((link) => link.href),
+  };
+  const result = await discoverConsole(api, "/api/v1/");
+  assert.equal(result.site.body.configuration.name, "Test site");
+  assert.deepEqual(result.ports.map((port) => port.body.id), [uuid]);
+  assert.equal(result.status.url, "observe");
+  assert.deepEqual(describePort(result.ports[0]), { id: uuid, name: "2 m repeater", identity: "studio" });
+});

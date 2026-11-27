@@ -1,0 +1,230 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { createHalClient } from "./hal/client.js";
+import { useStatus, Overview, Diagnostics, RadioStatus } from "./status/index.jsx";
+import { RadioConnection } from "./webrtc/index.jsx";
+import { createLocalization } from "./localization.js";
+import { browserIceServers } from "./ice-config.js";
+import { describePort, discoverConsole, locationFor, readLocation, VIEWS } from "./navigation.js";
+import mapping from "./generated/mapping.js";
+import "./styles.css";
+
+const Configuration = lazy(() => import("./configuration/index.jsx").then(({ Configuration }) => ({ default: Configuration })));
+const Connections = lazy(() => import("./configuration/index.jsx").then(({ Connections }) => ({ default: Connections })));
+
+const catalogs = import.meta.glob(["./*.ftl", "./*/*.ftl"], { eager: true, query: "?raw", import: "default" });
+const byLocale = new Map();
+for (const [path, source] of Object.entries(catalogs)) {
+  const tag = path.split("/").at(-1).slice(0, -4);
+  byLocale.set(tag, [...(byLocale.get(tag) ?? []), source]);
+}
+const locale = navigator.languages.flatMap((tag) => [tag, tag.split("-")[0]])
+  .find((tag) => byLocale.has(tag)) ?? "en-US";
+const { t, label } = createLocalization({
+  locale,
+  catalog: [mapping.catalog, ...byLocale.get("en-US")].join("\n"),
+  localized: locale === "en-US" ? undefined : byLocale.get(locale)?.join("\n"),
+  entries: mapping.entries,
+});
+const language = new Intl.Locale(locale);
+document.documentElement.lang = locale;
+document.documentElement.dir = (language.getTextInfo?.() ?? language.textInfo)?.direction ?? "ltr";
+
+function meta(name) {
+  return document.querySelector('meta[name="' + name + '"]')?.content || undefined;
+}
+
+function accountLink(name) {
+  const raw = meta(name);
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw, location.href);
+    if (url.origin === location.origin && !url.username && !url.password) return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function Console() {
+  const [route, setRoute] = useState(() => readLocation(location.search));
+  const [resources, setResources] = useState(null);
+  const [discovery, setDiscovery] = useState("loading");
+  const [signedOut, setSignedOut] = useState(false);
+  const [portUnavailable, setPortUnavailable] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [media, setMedia] = useState(null);
+  const [portStatus, setPortStatus] = useState(null);
+  const [focusRevision, setFocusRevision] = useState(0);
+  const heading = useRef(null);
+
+  const onUnauthorized = useCallback(() => {
+    setSignedOut(true);
+    setResources(null);
+    setPortStatus(null);
+    setMedia(null);
+  }, []);
+  const api = useMemo(() => createHalClient({
+    onUnauthorized,
+    csrfToken: () => meta("rpt-csrf-token"),
+  }), [onUnauthorized]);
+
+  const getIceServers = useMemo(() => browserIceServers(api, meta("rpt-browser-ice-config")), [api]);
+
+  useEffect(() => {
+    if (signedOut) return undefined;
+    const controller = new AbortController();
+    discoverConsole(api, meta("rpt-api-root") ?? "/api/v1/", controller.signal).then((value) => {
+      if (!controller.signal.aborted) {
+        setResources(value);
+        setDiscovery("ready");
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setDiscovery("failed");
+    });
+    return () => controller.abort();
+  }, [api, retry, signedOut]);
+
+  useEffect(() => {
+    const pop = () => {
+      setRoute(readLocation(location.search));
+      setPortUnavailable(false);
+      setFocusRevision((revision) => revision + 1);
+    };
+    window.addEventListener("popstate", pop);
+    return () => window.removeEventListener("popstate", pop);
+  }, []);
+
+  const move = useCallback((next, replace = false) => {
+    if (replace) history.replaceState(null, "", locationFor(next));
+    else history.pushState(null, "", locationFor(next));
+    setRoute(next);
+    if (!replace) setPortUnavailable(false);
+    setFocusRevision((revision) => revision + 1);
+  }, []);
+
+  const { view, scope } = route;
+  const port = resources?.ports.find(({ body }) => body.id === scope);
+  const summaryPorts = useMemo(() => resources?.ports.map(({ body }) => body.id), [resources]);
+  useEffect(() => {
+    if (resources && scope !== "site" && !port) {
+      setPortUnavailable(true);
+      move({ view, scope: "site" }, true);
+    }
+  }, [resources, scope, port, view, move]);
+
+  useEffect(() => {
+    document.title = t("console-" + view) + " | " + t("console-title");
+    if (focusRevision > 0) heading.current?.focus();
+  }, [view, focusRevision]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    if (port && !signedOut) {
+      api.follow(port, "rpt:status", { signal: controller.signal }).then((value) => {
+        if (!controller.signal.aborted) setPortStatus({ scope, value });
+      }).catch((error) => {
+        if (!controller.signal.aborted && error.status === 404) {
+          setPortUnavailable(true);
+          move({ view, scope: "site" }, true);
+        }
+      });
+    }
+    return () => controller.abort();
+  }, [api, port, scope, signedOut, view, move]);
+
+  const scopedStatus = portStatus?.scope === scope ? portStatus : null;
+  const current = port ? scopedStatus && (scopedStatus.value ?? resources?.status) : resources?.status;
+  const activity = useStatus({
+    snapshotHref: current && api.links(current, "rpt:status-snapshot")[0],
+    streamHref: current && api.links(current, "rpt:status-stream")[0],
+    portId: port?.body.id,
+    portIds: scope === "site" && view === "overview" ? summaryPorts : undefined,
+    view: signedOut ? null : view,
+    onUnauthorized,
+  });
+  useEffect(() => {
+    if (activity.phase === "removed" && port) {
+      setPortUnavailable(true);
+      move({ view, scope: "site" }, true);
+    }
+  }, [activity.phase, port, view, move]);
+
+  const portDocument = scopedStatus?.value;
+  const sessionsHref = portDocument && api.links(portDocument, "rpt:webrtc-sessions")[0];
+  const statusProps = { status: activity, t, label, locale, portId: port?.body.id };
+  const props = { api, entry: resources?.entry, scope, t, label };
+  const signIn = accountLink("rpt-sign-in") ?? location.href;
+  const signOut = accountLink("rpt-sign-out");
+
+  return <>
+    <a className="skip-link" href="#main-content">{t("console-skip")}</a>
+    <header className="console-header">
+      <div className="console-frame console-heading">
+        <div className="site-identity">
+          <span>{t("console-title")}</span>
+          {resources?.site?.body.configuration?.name && <strong><bdi>{resources.site.body.configuration.name}</bdi></strong>}
+        </div>
+        <label className="scope-select">
+          {t("console-scope")}
+          <select value={port ? scope : "site"} disabled={!resources || signedOut}
+            onChange={(event) => move({ view, scope: event.target.value })}>
+            <option value="site">{t("console-site")}</option>
+            {resources?.ports.map(describePort).map(({ id, name, identity }) =>
+              <option key={id} value={id}>{identity && identity !== name ? t("console-port-option", { name, identity }) : name}</option>)}
+          </select>
+        </label>
+        {(signedOut || signOut) && <div className="account-controls">
+          {signedOut ? <a href={signIn}>{t("console-sign-in")}</a> :
+            <a href={signOut} onClick={onUnauthorized}>{t("console-sign-out")}</a>}
+        </div>}
+      </div>
+      <nav className="console-frame section-nav" aria-label={t("console-primary")}>
+        {VIEWS.map((section) => <a key={section} href={locationFor({ view: section, scope })}
+          aria-current={view === section ? "page" : undefined}
+          onClick={(event) => {
+            if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+            event.preventDefault();
+            if (section !== view) move({ view: section, scope });
+          }}>{t("console-" + section)}</a>)}
+      </nav>
+    </header>
+    <main className="console-frame console-main" id="main-content" tabIndex={-1}>
+      <h1 tabIndex={-1} ref={heading}>{t("console-" + view)}</h1>
+      <div role="status">
+        {signedOut ? t("console-signed-out") : portUnavailable ? t("console-port-removed") :
+          discovery === "loading" ? t("console-loading") : ""}
+      </div>
+      {!signedOut && discovery === "failed" && <div>
+        <p role="alert">{t("console-load-failed")}</p>
+        <button type="button" onClick={() => {
+          setDiscovery("loading");
+          setRetry((value) => value + 1);
+        }}>{t("console-retry")}</button>
+      </div>}
+      {!signedOut && resources && <div className={view === "radio" ? "radio-layout" : "view-content"}>
+        {view === "overview" && <Overview {...statusProps} />}
+        {view === "radio" && (port
+          ? <>
+            <div className="console-panel">
+              <RadioConnection key={scope} {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={setMedia}
+                onUnauthorized={onUnauthorized} />
+            </div>
+            <RadioStatus {...statusProps} media={media} />
+          </>
+          : <p>{t("console-select-radio")}</p>)}
+        {view === "connections" && <>
+          <Diagnostics {...statusProps} mode="connections" />
+          <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
+            <Connections key={scope} {...props} />
+          </Suspense>
+        </>}
+        {view === "configuration" && <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
+          <Configuration key={scope} {...props} />
+        </Suspense>}
+        {view === "diagnostics" && <Diagnostics {...statusProps} />}
+      </div>}
+    </main>
+  </>;
+}
+
+createRoot(document.getElementById("root")).render(<Console />);

@@ -1,0 +1,46 @@
+export const VIEWS = ["overview", "radio", "connections", "configuration", "diagnostics"];
+const resourceId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+export function readLocation(search) {
+  const params = new URLSearchParams(search);
+  const view = params.get("view");
+  const port = params.get("port");
+  return { view: VIEWS.includes(view) ? view : "overview", scope: resourceId.test(port) ? port : "site" };
+}
+
+export function locationFor({ view, scope }) {
+  const params = new URLSearchParams();
+  if (view !== "overview") params.set("view", view);
+  if (scope !== "site") params.set("port", scope);
+  return "?" + params.toString();
+}
+
+export function describePort({ body }) {
+  const config = body.configuration ?? {};
+  return {
+    id: body.id,
+    name: config.name ?? body.key ?? body.id,
+    identity: config.callsign ?? config.node_number ?? body.key,
+  };
+}
+
+/** Load port identities and links from the discovered controller entry point. */
+export async function discoverConsole(api, href, signal) {
+  const entry = await api.get(href, { signal });
+  const [site, collection, status] = await Promise.all([
+    api.follow(entry, "rpt:site", { signal }),
+    api.follow(entry, "rpt:ports", { signal }),
+    api.follow(entry, "rpt:status", { signal }),
+  ]);
+  const ports = collection
+    ? (await Promise.all(api.links(collection, "item").map(async (target) => {
+      try {
+        return await api.get(target, { signal });
+      } catch (error) {
+        if (error.status === 404) return undefined;
+        throw error;
+      }
+    }))).filter((port) => resourceId.test(port?.body?.id))
+    : [];
+  return { entry, site, ports, status };
+}
