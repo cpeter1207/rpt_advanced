@@ -21,7 +21,7 @@ const write = (type, schema) => ({
   ...(type && { requestBody: { content: { [type]: schema ? { schema: { $ref: schemaPath(schema) } } : {} } } }),
 });
 
-async function installAuthoring(page, { stale = false } = {}) {
+async function installAuthoring(page, { stale = false, changes, audioReadStatus, normalizeAudio = value => value } = {}) {
   const calls = [];
   let revision = 1;
   let audio = { enabled: true, input_gain_db: 1 };
@@ -74,8 +74,8 @@ async function installAuthoring(page, { stale = false } = {}) {
       item: port ? [link(portPath)] : [],
     } }),
     [portPath]: () => port && ({ ...port, id: portId, _links: { self: link(portPath), profile: link(profilePath('port')) } }),
-    [changesPath]: () => ({ status: { active_revision: 'fixture-' + revision,
-      desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
+    [changesPath]: () => changes ? changes(revision) : ({ status: { active_revision: 'fixture-' + revision,
+      desired_revision: 'fixture-' + revision, storage: 'ready', historical_activation: 'confirmed' } }),
   };
   const schema = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
   schemas.interface = configuration(object({ gpio: schema.$defs.interface.properties.gpio }));
@@ -88,6 +88,8 @@ async function installAuthoring(page, { stale = false } = {}) {
     const { pathname } = new URL(request.url());
     const method = request.method();
     if (method === 'GET') {
+      const failure = pathname === audioPath && audioReadStatus?.(revision);
+      if (failure) return route.fulfill({ status: failure, json: { error: 'storage_fault' } });
       const body = resources[pathname]?.();
       return route.fulfill({ status: body ? 200 : 404, headers: { ETag: validator(revision) }, json: body ?? {} });
     }
@@ -107,6 +109,7 @@ async function installAuthoring(page, { stale = false } = {}) {
         else audio[key] = value;
       }
       revision++;
+      audio = normalizeAudio(audio);
       return route.fulfill({ status: 202, json: receipt(audioPath, sitePath) });
     }
     if (method === 'PATCH' && pathname === interfacePath) {
@@ -163,6 +166,89 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
   await expect(page.getByText(/Active revision.*fixture-4/)).toBeVisible();
   expect(calls[2].body).toEqual([{ op: 'remove', path: '/configuration/enabled' }]);
   expect(calls.map(({ csrf }) => csrf)).toEqual([firstToken, secondToken, secondToken]);
+});
+
+async function saveAudioChange(page) {
+  await page.goto('/?view=configuration');
+  await page.getByText('RX audio', { exact: true }).click();
+  await page.getByRole('checkbox', { name: 'Enable receive audio' }).uncheck();
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await page.getByRole('button', { name: 'Save changes' }).click();
+}
+
+test('activation shows the last active revision and reports a storage fault after adoption', async ({ page }) => {
+  let adopted = false;
+  const calls = await installAuthoring(page, { changes: () => ({ status: {
+    active_revision: adopted ? 'fixture-2' : 'fixture-1',
+    desired_revision: 'fixture-2',
+    storage: adopted ? 'storage_fault' : 'ready',
+    historical_activation: adopted ? 'recovery_required' : 'pending',
+  } }) });
+  await saveAudioChange(page);
+  await expect(page.getByText(/Desired revision.*fixture-2.*saved/)).toBeVisible();
+  await expect(page.getByText(/Active revision.*fixture-1/)).toBeVisible();
+  await expect(page.getByText('Waiting for activation of this revision.')).toBeVisible();
+  adopted = true;
+  await expect(page.getByText(/Active revision.*fixture-2/)).toBeVisible();
+  await expect(page.getByText('The controller reports an activation or storage problem.')).toBeVisible();
+  expect(calls).toHaveLength(1);
+});
+
+test('activation status can be read again after the status link is unavailable', async ({ page }) => {
+  let reachable = false;
+  const calls = await installAuthoring(page, { changes: () => reachable ? ({ status: {
+    active_revision: 'fixture-2', desired_revision: 'fixture-2', storage: 'ready', historical_activation: 'confirmed',
+  } }) : null });
+  await saveAudioChange(page);
+  await expect(page.getByText('Activation status is unavailable.')).toBeVisible();
+  await expect(page.getByText('Waiting for activation of this revision.')).toHaveCount(0);
+  reachable = true;
+  await page.getByRole('button', { name: 'Refresh activation status' }).click();
+  await expect(page.getByText(/Active revision.*fixture-2/)).toBeVisible();
+  expect(calls).toHaveLength(1);
+});
+
+test('an accepted write with failed readback can recover without issuing another write', async ({ page }) => {
+  let readable = false;
+  const calls = await installAuthoring(page, { audioReadStatus: revision => revision > 1 && !readable ? 503 : null });
+  await saveAudioChange(page);
+  await expect(page.getByText(/Desired revision.*fixture-2.*saved/)).toBeVisible();
+  await expect(page.getByText('The saved settings could not be read. Refresh them before making another change.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Review draft' })).toBeDisabled();
+  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeDisabled();
+  readable = true;
+  await page.getByRole('button', { name: 'Read saved settings' }).press('Enter');
+  await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
+  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeEnabled();
+  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Review draft' })).toBeDisabled();
+  expect(calls).toHaveLength(1);
+});
+
+test('activation distinguishes the end of polling from a newer desired revision', async ({ page }) => {
+  let superseded = false;
+  const calls = await installAuthoring(page, { changes: () => ({ status: {
+    active_revision: 'fixture-1',
+    desired_revision: superseded ? 'fixture-3' : 'fixture-2',
+    storage: 'ready',
+    historical_activation: superseded ? 'failed' : 'pending',
+  } }) });
+  await saveAudioChange(page);
+  await expect(page.getByText('Activation was still pending when the last check ended.')).toBeVisible({ timeout: 10000 });
+  await expect(page.getByText(/Active revision.*fixture-1/)).toBeVisible();
+  superseded = true;
+  await page.getByRole('button', { name: 'Refresh activation status' }).press('Enter');
+  await expect(page.getByText('A newer desired revision was reported.')).toBeVisible();
+  await expect(page.getByText('The controller reports an activation or storage problem.')).toHaveCount(0);
+  expect(calls).toHaveLength(1);
+});
+
+test('a normalized save displays the controller value without replaying the draft', async ({ page }) => {
+  const calls = await installAuthoring(page, { normalizeAudio: audio => ({ ...audio, enabled: true }) });
+  await saveAudioChange(page);
+  await expect(page.getByText('Some settings were normalized or ignored. Review the saved and effective values.')).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeChecked();
+  expect(calls).toHaveLength(1);
 });
 
 test('create and remove a port through the advertised collection and member', async ({ page }) => {

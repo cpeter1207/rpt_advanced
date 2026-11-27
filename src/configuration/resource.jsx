@@ -40,6 +40,7 @@ function publicAuthored(body, secrets) {
 }
 
 const errorId = error => {
+  if (error?.code === 'readback_failed') return 'config-readback-error';
   if (error?.code === 'invalid_fields') return 'config-client-invalid';
   if (error?.status === 403) return 'config-denied';
   if (error?.status === 404 || error?.status === 410) return 'config-missing';
@@ -126,31 +127,49 @@ function Difference({ rows, t }) {
   </section>;
 }
 
+const ACTIVATION_CHECKS = 12;
+
+function activationOutcome(status, accepted) {
+  if (!status) return undefined;
+  if (status.storage && status.storage !== 'ready') return 'config-recovery';
+  if (status.desired_revision && status.desired_revision !== accepted) return 'config-newer-revision';
+  if (['failed', 'recovery_required'].includes(status.historical_activation)) return 'config-recovery';
+  if (status.active_revision === accepted) return 'active';
+  return 'config-pending-activation';
+}
+
 /** Follow save receipts until the running owner reports the revision or a later outcome. */
 export function Activation({ api, receipt, t }) {
-  const { data } = useRead(async signal => {
-    let changes;
-    for (let attempt = 0; attempt < 12; attempt++) {
-      changes = await api.follow(receipt, 'rpt:changes', { signal });
-      const status = changes?.body.status;
-      if (!status || status.active_revision === receipt.body.desired_revision ||
-        status.desired_revision !== receipt.body.desired_revision ||
-        ['failed', 'rejected', 'recovery_required'].includes(status.historical_activation)) break;
-      await new Promise(resolve => setTimeout(resolve, 500));
-      signal.throwIfAborted();
-    }
-    return changes?.body.status;
-  }, [api, receipt]);
   const accepted = receipt?.body?.desired_revision;
+  const [observation, setObservation] = useState();
+  const [refresh, setRefresh] = useState(0);
+  const { data: waitEnded, error } = useRead(async signal => {
+    if (!accepted) return;
+    for (let attempt = 0; attempt < ACTIVATION_CHECKS; attempt++) {
+      const changes = await api.follow(receipt, 'rpt:changes', { signal });
+      const status = changes?.body.status;
+      if (!status) throw new Error('Save receipt has no activation status');
+      signal.throwIfAborted();
+      setObservation({ receipt, status });
+      if (activationOutcome(status, accepted) !== 'config-pending-activation') return;
+      if (attempt + 1 < ACTIVATION_CHECKS) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        signal.throwIfAborted();
+      }
+    }
+    return true;
+  }, [api, receipt, refresh]);
   if (!accepted) return null;
-  return <div role="status">
-    <p>{t('config-saved', { revision: accepted })}</p>
-    <p>{t('config-active', { revision: data?.active_revision ?? t('config-not-set') })}</p>
-    {data?.active_revision !== accepted && <p>{t(
-      data && (data.storage === 'storage_fault' || ['failed', 'rejected', 'recovery_required'].includes(data.historical_activation))
-        ? 'config-recovery' : data?.desired_revision && data.desired_revision !== accepted
-          ? 'config-newer-revision' : 'config-pending-activation',
-    )}</p>}
+  const status = observation?.receipt === receipt ? observation.status : undefined;
+  const outcome = error ? 'config-activation-unavailable' : waitEnded ? 'config-activation-wait-ended'
+    : activationOutcome(status, accepted) ?? 'config-activation-reading';
+  return <div>
+    <div role="status">
+      <p>{t('config-saved', { revision: accepted })}</p>
+      {status && <p>{t('config-active', { revision: status.active_revision ?? t('config-not-set') })}</p>}
+      {outcome !== 'active' && <p>{t(outcome)}</p>}
+    </div>
+    <button type="button" onClick={() => setRefresh(value => value + 1)}>{t('config-activation-refresh')}</button>
   </div>;
 }
 
@@ -198,11 +217,29 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
   const [fieldErrors, setFieldErrors] = useState([]);
   const fieldMessages = new Map(fieldErrors.map(({ id, message }) => [id, message]));
   const [busy, setBusy] = useState(false);
+  const [readbackRequired, setReadbackRequired] = useState(false);
   const [secretVersion, setSecretVersion] = useState(0);
   const [draftVersion, setDraftVersion] = useState(0);
   const [remove, setRemove] = useState(false);
   const action = useRef(null);
+  const settings = useRef(null);
+  const restoreFocus = useRef(false);
   useEffect(() => () => action.current?.abort(), []);
+  useEffect(() => {
+    if (!busy && !readbackRequired && restoreFocus.current) {
+      restoreFocus.current = false;
+      settings.current?.focus();
+    }
+  }, [busy, readbackRequired]);
+  useEffect(() => {
+    const document = settings.current?.ownerDocument;
+    if (!document || !fieldErrors.length) return;
+    const remaining = fieldErrors.filter(field => document.getElementById(field.id));
+    if (remaining.length !== fieldErrors.length) {
+      setFieldErrors(remaining);
+      if (remaining.length === 0) setError(current => current?.code === 'invalid_fields' ? null : current);
+    }
+  }, [draft, fieldErrors]);
   const patch = showSecrets && !create ? [] : draftPatch(baseline, draft);
   const canWrite = Boolean(resource.etag);
   const canReplace = canWrite && info.methods.has('PUT') && !showSecrets;
@@ -220,6 +257,35 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       throw error;
     });
     return { fresh, local: localDocument(fresh), projection };
+  };
+  const syncAccepted = async signal => {
+    try {
+      const { fresh, local, projection } = await readBack(resource.url, signal);
+      signal.throwIfAborted();
+      setResource(fresh);
+      setBaseline(local);
+      setDraft(local);
+      setEffective(projection);
+      setFallback(!showSecrets && draftPatch(draft, local).length > 0);
+      setReadbackRequired(false);
+    } catch {
+      if (signal.aborted) return;
+      setReadbackRequired(true);
+      setError({ code: 'readback_failed' });
+    }
+  };
+  const refreshReadback = async event => {
+    if (busy) return;
+    const button = event.currentTarget;
+    const controller = new AbortController();
+    action.current = controller;
+    setBusy(true);
+    setError(null);
+    await syncAccepted(controller.signal);
+    if (!controller.signal.aborted) {
+      restoreFocus.current = button.ownerDocument.activeElement === button;
+      setBusy(false);
+    }
   };
   const submit = async (method, form) => {
     const data = form ? new FormData(form) : undefined;
@@ -254,12 +320,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       if (method === 'POST' || method === 'DELETE') {
         onSaved?.(accepted, method);
       } else {
-        const { fresh, local, projection } = await readBack(resource.url, signal);
-        setResource(fresh);
-        setBaseline(local);
-        setDraft(local);
-        setEffective(projection);
-        setFallback(!showSecrets && draftPatch(draft, local).length > 0);
+        await syncAccepted(signal);
       }
     } catch (failure) {
       if (signal.aborted) return;
@@ -278,6 +339,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
   };
   const validateForm = event => {
     event.preventDefault();
+    if (!writable || busy || readbackRequired) return;
     const form = event.currentTarget;
     const invalid = [...form.elements].filter(input => input.willValidate && !input.validity.valid);
     if (invalid.length) {
@@ -314,6 +376,9 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
   return <>
     <Feedback error={error} fields={fieldErrors} t={t} />
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
+    {readbackRequired && <button type="button" aria-disabled={busy} onClick={event => void refreshReadback(event)}>
+      {t('config-readback-refresh')}
+    </button>}
     {fallback && <p role="status">{t('config-fallback')}</p>}
     {latest && <Difference rows={draftPatch(baseline, latest.local)} t={t} />}
     {latest && <button type="button" onClick={() => {
@@ -326,7 +391,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       setReview(false);
     }}>{t('config-review-current')}</button>}
     <form noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
-      <fieldset disabled={busy}>
+      <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired}>
         <legend>{t(create ? 'config-create-fields' : 'config-settings')}</legend>
         {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
           schema={info.schema} draft={draft} effective={effective ? publicAuthored(sparse(effective, true), secretFields) : undefined}
@@ -359,7 +424,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     </form>
     {canRemove && <div>
       {remove && <p>{t('config-delete-confirm')}</p>}
-      <button type="button" disabled={busy || latest !== null} onClick={() => {
+      <button type="button" disabled={busy || readbackRequired || latest !== null} onClick={() => {
         if (remove) void submit('DELETE');
         else setRemove(true);
       }}>{t(remove ? 'config-delete-confirm-button' : 'config-delete')}</button>
