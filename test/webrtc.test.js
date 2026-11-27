@@ -1,0 +1,201 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { coordinate, Talk } from "../src/webrtc/talk.js"
+import { PlayoutTimeline, unwrap } from "../src/webrtc/playout.js"
+import { CandidateRound } from "../src/webrtc/candidates.js"
+
+const MAX = 18_446_744_073_709_551_615n
+
+test("wire coordinates use canonical unsigned 64-bit decimal strings", () => {
+  assert.equal(coordinate(String(MAX)), MAX)
+  for (const value of [1, "", "01", "-1", "1e2", " 1", String(MAX + 1n)]) {
+    assert.equal(coordinate(value), undefined)
+  }
+})
+
+function talkFixture() {
+  let now = 1_000
+  let microphone = false
+  const control = [], timing = []
+  const talk = new Talk({
+    now: () => now,
+    control: message => { control.push(message); return true },
+    timing: message => { timing.push(message); return true },
+    microphone: enabled => { microphone = enabled },
+    change: () => {},
+  })
+  return {
+    talk, control, timing,
+    advance: milliseconds => { now += milliseconds; talk.tick() },
+    microphone: () => microphone,
+  }
+}
+const grant = (id = "1") => ({ type: "talk_granted", grant: id, epoch: id })
+const observed = (overrides = {}) => ({
+  type: "observed_rtp",
+  reference: {
+    binding: "binding", source_generation: "2", epoch: "1", ssrc: 17,
+    source_sample: "9007199254740993", rtp_timestamp: "9007199254740993", ...overrides,
+  },
+  received_at_ns: "90000000000",
+})
+
+test("only current Ready, grant, and observed RTP enable microphone leases", () => {
+  const { talk, microphone, control, timing, advance } = talkFixture()
+  assert.equal(talk.start(), false)
+  talk.ready("2", "binding")
+  assert.equal(talk.start(), true)
+  assert.deepEqual(control[0], { type: "request_observed_talk", ice_generation: "2" })
+  assert.equal(microphone(), false)
+  talk.receive(grant())
+  assert.equal(microphone(), true)
+  talk.receive(observed({ source_generation: "1" }))
+  talk.receive(observed({ binding: "other" }))
+  assert.equal(timing.length, 0)
+  talk.receive(observed())
+  assert.equal(timing.length, 1)
+  assert.equal(timing[0].start, "9007199254740993")
+  assert.equal(timing[0].sequence, "1")
+  assert.ok(BigInt(timing[0].end) - BigInt(timing[0].start) <= 48_000n)
+  advance(30)
+  assert.equal(timing[1].sequence, "2")
+  assert.ok(BigInt(timing[1].end) > BigInt(timing[0].end))
+  advance(100)
+  assert.equal(talk.state, "expired")
+  assert.equal(microphone(), false)
+  assert.deepEqual(control.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+  advance(30)
+  assert.equal(timing.length, 2)
+})
+
+test("late grants after cancellation are released before another request is allowed", () => {
+  const { talk, control, timing, microphone } = talkFixture()
+  talk.ready("2", "binding")
+  talk.start()
+  talk.stop()
+  assert.equal(talk.start(), false)
+  talk.receive(grant())
+  assert.deepEqual(control.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+  assert.equal(talk.start(), true)
+  talk.receive(grant())
+  assert.equal(microphone(), false)
+  talk.receive(grant("2"))
+  assert.equal(microphone(), true)
+  talk.receive(observed())
+  assert.equal(timing.length, 0)
+})
+
+test("restart fences canceled talk and requires a new deliberate request", () => {
+  const { talk, control, microphone, timing, advance } = talkFixture()
+  talk.ready("2", "binding")
+  talk.start()
+  advance(2_000)
+  assert.equal(talk.state, "expired")
+  assert.equal(talk.start(), false)
+  talk.retire()
+  talk.receive(grant())
+  assert.equal(microphone(), false)
+  assert.equal(timing.length, 0)
+  talk.ready("3", "binding")
+  assert.equal(control.filter(x => x.type === "request_observed_talk").length, 1)
+  assert.equal(talk.start(), true)
+  assert.equal(control.at(-1).ice_generation, "3")
+})
+
+const anchor = {
+  binding: "binding", ssrc: 17, epoch: "9", source_generation: "2",
+  rtp_timestamp: "4294967000", source_sample: "9007199254740993",
+}
+function meterFixture() {
+  const correlation = { anchor, binding: anchor.binding, direction: "egress", track: "audio", quality: "valid" }
+  const epoch = "10"
+  const graph = { graph_generation: epoch, chain_id: "link:webrtc:binding:egress", sample_rate_hz: 48_000, media_correlation: correlation }
+  const reading = {
+    chain_id: graph.chain_id, graph_generation: epoch, stage_id: "opus_encoder_input", quality: "valid",
+    audio_position: { rate_hz: 48_000, source_generation: "2", end_sample: "9007199254741593" },
+    media_correlation: {
+      ...correlation,
+      window: {
+        first_sample: anchor.source_sample, end_sample: "9007199254741593",
+        first_rtp_timestamp: anchor.rtp_timestamp, end_rtp_timestamp: "4294967600",
+      },
+    },
+  }
+  return { graph, reading }
+}
+
+test("aligns end-exclusive codec windows across RTP wrap at browser track delivery", () => {
+  const { graph, reading } = meterFixture()
+  let sources = [{ source: 17, timestamp: 100, rtpTimestamp: 4294967290 }]
+  const timeline = new PlayoutTimeline()
+  timeline.track({ getSynchronizationSources: () => sources })
+  assert.equal(timeline.meter(reading, graph, 100).quality, "unaligned")
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  sources = [{ source: 17, timestamp: 120, rtpTimestamp: 954 }]
+  const state = timeline.meter(reading, graph, 120)
+  assert.equal(state.quality, "aligned")
+  assert.equal(state.delivery, 100 + 20 * 310 / 960)
+  assert.equal(unwrap(954, 4294967290n), 4294968250n)
+  timeline.clear()
+  assert.equal(timeline.meter(reading, graph, 120).quality, "unaligned")
+})
+
+test("a delayed reading or discontinuous receiver observation cannot claim alignment", () => {
+  const { graph, reading } = meterFixture()
+  let sources = [{ source: 17, timestamp: 100, rtpTimestamp: 4294967290 }]
+  const timeline = new PlayoutTimeline()
+  timeline.track({ getSynchronizationSources: () => sources })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  sources = [{ source: 17, timestamp: 300, rtpTimestamp: 8000 }]
+  assert.equal(timeline.meter(reading, graph, 300).quality, "stale")
+  const other = { ...reading, stage_id: "other_mix" }
+  assert.equal(timeline.meter(other, graph, 300).quality, "unaligned")
+})
+
+test("candidate rounds preserve order, discard stale generations and complete once", async () => {
+  const round = new CandidateRound("2")
+  round.localOffer("a=ice-ufrag:next\r\n")
+  round.gather({ candidate: { usernameFragment: "old", candidate: "candidate:old" } })
+  round.gather({ candidate: { usernameFragment: "next", candidate: "candidate:local" } })
+  round.gather({ candidate: null }, true)
+  round.gather({ candidate: null }, true)
+  assert.deepEqual(round.nextLocal(), { ice_generation: "2", sequence: 0, candidate: "candidate:local" })
+  round.acceptLocal()
+  assert.deepEqual(round.nextLocal(), { ice_generation: "2", sequence: 1, candidate: null })
+  round.acceptLocal()
+  assert.equal(round.nextLocal(), undefined)
+  const applied = []
+  const add = candidate => applied.push(candidate)
+  await round.remote({ ice_generation: "1", candidates: [{ sequence: 0, candidate: "candidate:old" }] }, add)
+  await assert.rejects(round.remote({ ice_generation: "2", candidates: [{ sequence: 1, candidate: "candidate:gapped" }] }, add))
+  const complete = {
+    ice_generation: "2",
+    candidates: [{ sequence: 0, candidate: "a=candidate:remote" }, { sequence: 1, candidate: null }],
+  }
+  await round.remote(complete, add)
+  await round.remote(complete, add)
+  assert.deepEqual(applied, ["candidate:remote", null])
+})
+
+test("superseded meter windows remain available at track delivery while a newer window waits", () => {
+  const { graph, reading } = meterFixture()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  const timeline = new PlayoutTimeline()
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+
+  const newer = structuredClone(reading)
+  newer.audio_position.end_sample = String(BigInt(reading.audio_position.end_sample) + 960n)
+  newer.media_correlation.window.end_sample = newer.audio_position.end_sample
+  newer.media_correlation.window.end_rtp_timestamp = "4294968560"
+  source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
+  const result = timeline.meter(newer, graph, 120)
+  assert.equal(result.quality, "pending")
+  assert.equal(result.eligible.reading, reading)
+  assert.equal(result.eligible.quality, "aligned")
+  timeline.resetSamples()
+  assert.equal(timeline.meter(newer, graph, 120).eligible, undefined)
+})

@@ -1,0 +1,178 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { RadioSession } from "../src/webrtc/session.js"
+
+class Channel extends EventTarget {
+  readyState = "open"
+  bufferedAmount = 0
+  sent = []
+  send(body) { this.sent.push(JSON.parse(body)) }
+  receive(body) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(body) })) }
+}
+
+class Peer extends EventTarget {
+  iceConnectionState = "new"
+  iceGatheringState = "new"
+  channels = {}
+  receivedCandidates = []
+  direction = null
+  restartIce() { this.restarted = true }
+  addTransceiver(_kind, { direction }) {
+    this.direction = direction
+    return { mid: "0", sender: { replaceTrack: async track => { this.sending = track } } }
+  }
+  createDataChannel(name, options) {
+    return this.channels[name] = Object.assign(new Channel(), { options })
+  }
+  async createOffer() { return { type: "offer", sdp: "a=ice-ufrag:" + (this.restarted ? "two" : "one") + "\r\n" } }
+  async setLocalDescription(offer) {
+    const usernameFragment = this.restarted ? "two" : "one"
+    this.localDescription = offer
+    this.dispatchEvent(Object.assign(new Event("icecandidate"), {
+      candidate: { candidate: "candidate:" + usernameFragment, usernameFragment },
+    }))
+    this.iceGatheringState = "complete"
+    this.dispatchEvent(Object.assign(new Event("icecandidate"), { candidate: null }))
+  }
+  async setRemoteDescription(answer) {
+    this.remoteDescription = answer
+    this.iceConnectionState = "connected"
+    this.dispatchEvent(new Event("iceconnectionstatechange"))
+  }
+  async addIceCandidate(candidate) { this.receivedCandidates.push(candidate) }
+  close() { this.closed = true }
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+async function until(action) {
+  let remaining = 200
+  while (!action() && remaining-- > 0) await pause(5)
+  assert.ok(action(), "browser fixture did not reach expected state")
+}
+
+function fixture() {
+  const writes = []
+  const peer = new Peer()
+  let generation = "1", gets = 0, microphones = 0, hold
+  const member = "/session/"
+  const candidates = "/candidates/"
+  const row = answer => ({ url: member, body: {
+    session_id: "fixture-id", port_id: "port", ice_generation: generation, phase: "pending", answer,
+    _links: { self: { href: member }, "rpt:close": { href: member + "?ice_generation=" + generation },
+      "rpt:webrtc-candidates": { href: candidates } },
+  } })
+  const candidateRow = () => ({ body: {
+    ice_generation: generation,
+    candidates: [{ sequence: 0, candidate: "candidate:remote" }, { sequence: 1, candidate: null }],
+  } })
+  const track = Object.assign(new EventTarget(), { readyState: "live", stop() { this.readyState = "ended" } })
+  const page = Object.assign(new EventTarget(), { hidden: false })
+  const api = {
+    links: (response, rel) => [response?.body?._links?.[rel]?.href].filter(Boolean),
+    requestSchema: async () => ({ properties: { direction: { enum: ["receive_only", "transceive"] } } }),
+    get: async target => target === candidates ? candidateRow() : row(++gets > 1 ? "remote-sdp" : undefined),
+    async write(_entry, target, method, { body }) {
+      writes.push({ target, method, body })
+      if (method === "DELETE") return {}
+      if (target === candidates) return candidateRow()
+      if (body.action === "restart") { generation = "2"; return row("remote-restart") }
+      if (hold) await hold
+      return row()
+    },
+  }
+  const owner = new RadioSession({
+    api, entry: {}, scope: "port", sessionsHref: "/sessions/",
+    browser: {
+      page, window: new EventTarget(), createPeer: () => peer,
+      mediaDevices: { getUserMedia: async () => { microphones++; return { getTracks: () => [track], getAudioTracks: () => [track] } } },
+    },
+  })
+  return { owner, writes, peer, track, page, microphones: () => microphones, hold: pending => { hold = pending } }
+}
+
+test("receive-only handles a pending owner response and ordered trickle ICE without a microphone", async () => {
+  const { owner, writes, peer, microphones } = fixture()
+  try {
+    await owner.connect("receive_only")
+    await until(() => peer.remoteDescription?.sdp === "remote-sdp")
+    assert.equal(peer.direction, "recvonly")
+    assert.equal(peer.channels.control.options.protocol, "rptadv.webrtc.v1")
+    assert.equal(peer.channels.timing.options.ordered, false)
+    peer.channels.control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => peer.receivedCandidates.length === 2)
+    assert.equal(owner.view().phase, "connected")
+    assert.equal(microphones(), 0)
+    assert.deepEqual(writes.filter(write => write.target === "/candidates/").map(write => write.body), [
+      { ice_generation: "1", sequence: 0, candidate: "candidate:one" },
+      { ice_generation: "1", sequence: 1, candidate: null },
+    ])
+  } finally {
+    owner.close()
+  }
+  assert.equal(writes.at(-1).target, "/session/?ice_generation=1")
+})
+
+test("closing an in-flight offer retires the late admitted session", async () => {
+  const { owner, hold, writes, peer, microphones } = fixture()
+  let release
+  hold(new Promise(resolve => { release = resolve }))
+  const connect = owner.connect("transceive")
+  await until(() => writes.length === 1)
+  owner.close()
+  release()
+  await connect
+  assert.equal(peer.closed, true)
+  assert.equal(microphones(), 0)
+  assert.equal(writes.at(-1).target, "/session/?ice_generation=1")
+})
+
+test("page hiding releases an active microphone and ICE restart requires a fresh Ready and action", async () => {
+  const { owner, writes, peer, page, track, microphones } = fixture()
+  try {
+    await owner.connect("transceive")
+    await until(() => peer.remoteDescription)
+    assert.equal(microphones(), 0)
+    const control = peer.channels.control
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => owner.view().canTalk)
+    assert.equal(microphones(), 1)
+    owner.startTalk()
+    control.receive({ type: "talk_granted", grant: "1", epoch: "1" })
+    assert.equal(peer.sending, track)
+    page.hidden = true
+    page.dispatchEvent(new Event("visibilitychange"))
+    assert.equal(track.enabled, false)
+    assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+    page.hidden = false
+    await owner.restart()
+    assert.equal(writes.find(write => write.body?.action === "restart").body.ice_generation, "1")
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    assert.equal(owner.view().canTalk, false)
+    control.receive({ type: "ready", binding: "binding", ice_generation: "2" })
+    assert.equal(owner.view().canTalk, true)
+    assert.equal(control.sent.filter(x => x.type === "request_observed_talk").length, 1)
+  } finally {
+    owner.close()
+  }
+})
+
+test("a muted microphone cannot start another request; channel loss closes the owner", async () => {
+  const { owner, peer, track } = fixture()
+  try {
+    await owner.connect("transceive")
+    await until(() => peer.remoteDescription)
+    const control = peer.channels.control
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => owner.view().canTalk)
+    track.muted = true
+    track.dispatchEvent(new Event("mute"))
+    assert.equal(owner.view().canTalk, false)
+    owner.startTalk()
+    assert.equal(control.sent.length, 0)
+    control.dispatchEvent(new Event("close"))
+    assert.equal(owner.view().closed, true)
+    assert.equal(owner.view().phase, "lost")
+  } finally {
+    owner.close()
+  }
+})

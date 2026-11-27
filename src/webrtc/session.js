@@ -1,0 +1,396 @@
+import { CandidateRound } from "./candidates.js"
+import { PlayoutTimeline } from "./playout.js"
+import { coordinate, Talk } from "./talk.js"
+
+const PROTOCOL = "rptadv.webrtc.v1"
+const HANDSHAKE_TIMEOUT = 20_000
+const AUTH_RENEW_INTERVAL = 30_000
+const controlLimit = 4096
+
+/** A port owns one browser peer, its signaling generation and its talk grant. */
+export class RadioSession {
+  #lifetime = new AbortController()
+  #round
+  #peer
+  #audio
+  #control
+  #timing
+  #session
+  #phase = "connecting"
+  #direction
+  #track
+  #stream
+  #receiver
+  #mic
+  #micState = "idle"
+  #sending = false
+  #microphoneChange = 0
+  #now
+  #timer
+  #talkTimer
+  #updating = false
+  #closed = false
+
+  timeline = new PlayoutTimeline()
+
+  constructor({ api, entry, scope, sessionsHref, getIceServers, onChange, onUnauthorized, browser = {
+    page: globalThis.document, window: globalThis.window, mediaDevices: globalThis.navigator?.mediaDevices,
+    createPeer: config => new RTCPeerConnection(config),
+  } }) {
+    Object.assign(this, { api, entry, scope, sessionsHref, getIceServers, onChange, onUnauthorized, browser })
+    this.#now = () => performance.now()
+    this.talk = new Talk({
+      now: this.#now,
+      control: message => this.#send(this.#control, message, controlLimit),
+      timing: message => this.#send(this.#timing, message, 512),
+      microphone: enabled => this.#sendMic(enabled),
+      change: () => this.#emit(),
+    })
+  }
+
+  view() {
+    return {
+      phase: this.#phase, direction: this.#direction, microphone: this.#micState,
+      closed: this.#closed, talk: this.talk.state,
+      canTalk: this.#usable() && this.#micReady() && this.talk.canStart(),
+      canRestart: Boolean(this.#session && !this.#updating && !this.#closed && this.#peer?.restartIce &&
+        this.#control.readyState !== "closed" && this.#timing.readyState !== "closed"),
+      receiver: this.#receiver, stream: this.#stream,
+    }
+  }
+
+  #emit() { this.onChange?.(this.view()) }
+
+  #send(channel, message, limit) {
+    const body = JSON.stringify(message)
+    if (channel?.readyState !== "open" || channel.bufferedAmount + body.length > limit) return false
+    try {
+      channel.send(body)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async connect(direction) {
+    this.#direction = direction
+    this.#emit()
+    const { page, window, mediaDevices, createPeer } = this.browser
+    const { signal } = this.#lifetime
+    try {
+      const schema = await this.api.requestSchema(this.entry, this.sessionsHref, "POST", { signal })
+      if (!schema?.properties?.direction?.enum?.includes(direction)) throw new Error("direction-unavailable")
+      const iceServers = await this.getIceServers?.({ scope: this.scope, signal })
+      if (this.#closed) return
+      this.#peer = createPeer({ iceServers })
+      this.#audio = this.#peer.addTransceiver("audio", {
+        direction: direction === "receive_only" ? "recvonly" : "sendrecv",
+      })
+      this.#control = this.#peer.createDataChannel("control", { protocol: PROTOCOL, ordered: true })
+      this.#timing = this.#peer.createDataChannel("timing", { protocol: PROTOCOL, ordered: false, maxPacketLifeTime: 100 })
+      this.#control.addEventListener("message", event => this.#message(event.data), { signal })
+      for (const channel of [this.#control, this.#timing]) {
+        channel.addEventListener("open", () => this.#sync(), { signal })
+        channel.addEventListener("close", () => this.close("lost"), { signal })
+        channel.addEventListener("error", () => this.close("lost"), { signal })
+      }
+      this.#peer.addEventListener("track", event => {
+        if (event.track.kind !== "audio") return
+        this.#receiver = event.receiver
+        this.timeline.track(event.receiver)
+        this.#stream = event.streams[0] ?? new MediaStream([event.track])
+        this.#emit()
+      }, { signal })
+      this.#peer.addEventListener("icecandidate", event => {
+        const round = this.#round
+        if (!round?.candidates.matchesOffer(this.#peer.localDescription?.sdp)) return
+        round.candidates.gather(event, this.#peer.iceGatheringState === "complete")
+      }, { signal })
+      this.#peer.addEventListener("iceconnectionstatechange", () => this.#sync(), { signal })
+      page?.addEventListener("visibilitychange", () => {
+        if (page.hidden) this.stopTalk()
+        this.#sync()
+      }, { signal })
+      window?.addEventListener("pagehide", () => this.close(), { signal })
+      mediaDevices?.addEventListener?.("devicechange", () => this.timeline.resetSamples(), { signal })
+      this.#timer = setInterval(() => this.#step(), 150)
+      this.#talkTimer = setInterval(() => {
+        if (this.#phase === "connected") this.timeline.observe(this.#now())
+        if (this.#usable()) this.talk.tick()
+      }, 25)
+      await this.#offer("1")
+    } catch (error) {
+      this.#fail(error)
+    }
+  }
+
+  async restart() {
+    if (!this.view().canRestart) return
+    const previous = this.#round.generation
+    this.#round.abort.abort()
+    this.talk.retire()
+    this.timeline.clear()
+    this.#phase = "restarting"
+    this.#emit()
+    try {
+      this.#peer.restartIce()
+      await this.#offer(String(coordinate(previous) + 1n), previous)
+    } catch (error) {
+      this.#fail(error)
+    }
+  }
+
+  async #offer(generation, previous) {
+    const round = {
+      generation, candidates: new CandidateRound(generation), abort: new AbortController(),
+      deadline: this.#now() + HANDSHAKE_TIMEOUT, renew: this.#now() + AUTH_RENEW_INTERVAL,
+    }
+    this.#round = round
+    this.#updating = true
+    let accepted = false
+    try {
+      const offer = await this.#peer.createOffer()
+      if (this.#closed) return
+      round.candidates.localOffer(offer.sdp)
+      await this.#peer.setLocalDescription(offer)
+      if (this.#closed) return
+      if (this.#peer.iceGatheringState === "complete") round.candidates.gather({ candidate: null }, true)
+
+      // Allow a pending owner reply to supply the precise close link even when
+      // the user abandons its local peer. Bound the wait and actual write.
+      const signal = AbortSignal.timeout(12_000)
+      const result = previous
+        ? await this.api.write(this.entry, this.#session.member, "PUT", {
+          signal, body: { action: "restart", ice_generation: previous, offer: offer.sdp },
+        })
+        : await this.api.write(this.entry, this.sessionsHref, "POST", {
+          signal, body: { direction: this.#direction, offer: offer.sdp },
+        })
+      this.#adopt(result, round)
+      if (!this.#closed) await this.#answer(result, round)
+      accepted = true
+    } finally {
+      this.#updating = false
+      if (this.#closed) this.#releaseSession()
+      else if (accepted) {
+        this.#emit()
+        this.#step()
+      }
+    }
+  }
+
+  #adopt(result, round) {
+    const { body } = result
+    const id = body?.session_id
+    if (!id || (this.#session && id !== this.#session.id) || body.port_id !== this.scope ||
+        body.ice_generation !== round.generation || !["pending", "active"].includes(body.phase)) {
+      throw new Error("invalid-session")
+    }
+    const [member] = this.api.links(result, "self")
+    const [candidates] = this.api.links(result, "rpt:webrtc-candidates")
+    const [close] = this.api.links(result, "rpt:close")
+    if (!member || !candidates || !close || (this.#session && member !== this.#session.member)) {
+      throw new Error("invalid-session")
+    }
+    this.#session = { id, member, candidates, close }
+  }
+
+  async #answer(result, round) {
+    if (!round.answer && typeof result.body.answer === "string" && result.body.answer.length <= 65_536) {
+      await this.#peer.setRemoteDescription({ type: "answer", sdp: result.body.answer })
+      if (this.#closed || this.#round !== round) return
+      round.answer = true
+      this.#sync()
+    }
+  }
+
+  async #step() {
+    const round = this.#round
+    const session = this.#session
+    if (!round || !session || round.busy || this.#closed || this.#updating) return
+    if (!round.ready && this.#now() >= round.deadline) {
+      this.close("unavailable")
+      return
+    }
+    round.busy = true
+    const signal = AbortSignal.any([round.abort.signal, AbortSignal.timeout(8_000)])
+    const current = () => !this.#closed && this.#round === round
+    try {
+      if (!round.answer || this.#now() >= round.renew) {
+        const renew = this.#now() >= round.renew
+        const result = renew ? await this.api.write(this.entry, session.member, "PUT", {
+          signal, body: { action: "renew", ice_generation: round.generation },
+        }) : await this.api.get(session.member, { signal })
+        if (!current()) return
+        this.#adopt(result, round)
+        await this.#answer(result, round)
+        if (renew) round.renew = this.#now() + AUTH_RENEW_INTERVAL
+      }
+      if (!round.answer || !current()) return
+      const addCandidate = candidate => {
+        if (!current()) return
+        return this.#peer.addIceCandidate(candidate === null ? null : { candidate, sdpMid: this.#audio.mid })
+      }
+      let response
+      for (let submitted = 0; current() && submitted < 8; submitted++) {
+        const candidate = round.candidates.nextLocal()
+        if (!candidate) break
+        response = await this.api.write(this.entry, session.candidates, "POST", { signal, body: candidate })
+        if (!current()) return
+        round.candidates.acceptLocal()
+      }
+      if (!round.candidates.remoteComplete && current()) {
+        response ??= await this.api.get(session.candidates, { signal })
+        if (current()) await round.candidates.remote(response.body, addCandidate)
+      }
+    } catch (error) {
+      if (current()) this.#fail(error)
+    } finally {
+      round.busy = false
+    }
+  }
+
+  #message(data) {
+    if (typeof data !== "string" || data.length > controlLimit) return
+    let message
+    try { message = JSON.parse(data) } catch { return }
+    const round = this.#round
+    if (message?.type === "ready" && message.ice_generation === round?.generation && !round.binding &&
+        typeof message.binding === "string" && message.binding) {
+      round.binding = message.binding
+      this.#sync()
+    } else if (message?.type === "anchor" && round?.ready && message.reference?.binding === round.binding) {
+      this.timeline.bind(message.reference)
+    } else if (message?.type === "talk_granted" || message?.type === "observed_rtp") {
+      if ((!this.#usable() || !this.#micReady()) && ["requested", "granted", "leased"].includes(this.talk.state)) {
+        this.stopTalk()
+      }
+      this.talk.receive(message)
+    }
+  }
+
+  #micReady() {
+    return this.#micState === "ready" && this.#mic?.readyState === "live" && !this.#mic.muted
+  }
+
+  #usable() {
+    return !this.#closed && this.#phase === "connected" && !this.browser.page?.hidden &&
+      this.#control?.readyState === "open" && this.#timing?.readyState === "open"
+  }
+
+  #sync() {
+    if (this.#closed) return
+    const ice = this.#peer?.iceConnectionState
+    const round = this.#round
+    if (ice === "closed") {
+      this.close("lost")
+      return
+    }
+    if (ice === "failed" || ice === "disconnected") {
+      this.#phase = "lost"
+      this.talk.stop()
+      this.timeline.resetSamples()
+    } else if (["connected", "completed"].includes(ice) && round?.answer && round.binding &&
+        this.#control?.readyState === "open" && this.#timing?.readyState === "open") {
+      this.#phase = "connected"
+      round.ready = true
+      if (this.#direction === "transceive") {
+        this.talk.ready(round.generation, round.binding)
+        if (this.#micState === "idle" && !this.browser.page?.hidden) this.openMicrophone()
+      }
+    }
+    this.#emit()
+  }
+
+  async openMicrophone() {
+    if (!this.#usable() || this.#direction !== "transceive" || this.#micState === "requesting" || this.#mic) return
+    this.#micState = "requesting"
+    this.#emit()
+    try {
+      const media = this.browser.mediaDevices
+      if (!media?.getUserMedia) throw new Error("microphone-unavailable")
+      const stream = await media.getUserMedia({ audio: true })
+      const [track] = stream.getAudioTracks()
+      if (this.#closed || track?.readyState !== "live") {
+        for (const candidate of stream.getTracks()) candidate.stop()
+        if (!this.#closed) this.#micState = "unavailable"
+      } else {
+        this.#mic = track
+        track.enabled = false
+        track.addEventListener("ended", () => {
+          this.stopTalk()
+          this.#mic = undefined
+          this.#micState = "ended"
+          this.#emit()
+        }, { once: true, signal: this.#lifetime.signal })
+        track.addEventListener("mute", () => {
+          this.#micState = "muted"
+          this.stopTalk()
+        }, { signal: this.#lifetime.signal })
+        track.addEventListener("unmute", () => {
+          this.#micState = "ready"
+          this.#emit()
+        }, { signal: this.#lifetime.signal })
+        this.#micState = track.muted ? "muted" : "ready"
+      }
+    } catch (error) {
+      if (!this.#closed) this.#micState = error?.name === "NotAllowedError" ? "denied" : "unavailable"
+    }
+    this.#emit()
+  }
+
+  #sendMic(enabled) {
+    if (!this.#mic) return
+    this.#mic.enabled = enabled
+    if (enabled === this.#sending) return
+    this.#sending = enabled
+    const operation = ++this.#microphoneChange
+    this.#audio.sender.replaceTrack(enabled ? this.#mic : null).catch(() => {
+      if (!this.#closed && enabled && operation === this.#microphoneChange) this.talk.stop("expired")
+    })
+  }
+
+  startTalk() {
+    if (this.view().canTalk) this.talk.start()
+  }
+
+  stopTalk() { this.talk.stop() }
+
+  #fail(error) {
+    if (this.#closed) return
+    if (error?.code === "unauthorized" || error?.status === 401) {
+      this.close("unauthorized")
+      this.onUnauthorized?.()
+    } else {
+      this.close(error?.status === 403 ? "denied" : "unavailable")
+    }
+  }
+
+  #releaseSession() {
+    const session = this.#session
+    if (!session) return
+    this.#session = undefined
+    this.api.write(this.entry, session.close, "DELETE", { signal: AbortSignal.timeout(4_000) }).catch(() => {})
+  }
+
+  close(phase = "idle") {
+    if (this.#closed) return
+    this.#closed = true
+    this.#round?.abort.abort()
+    this.#round = undefined
+    this.talk.retire()
+    this.#lifetime.abort()
+    clearInterval(this.#timer)
+    clearInterval(this.#talkTimer)
+    this.#mic?.stop()
+    this.#mic = this.#receiver = this.#stream = undefined
+    this.#micState = "idle"
+    this.timeline.clear()
+    this.timeline.track(undefined)
+    this.#peer?.close()
+    this.#peer = this.#audio = this.#control = this.#timing = undefined
+    if (!this.#updating) this.#releaseSession()
+    this.#phase = phase
+    this.#emit()
+  }
+}
