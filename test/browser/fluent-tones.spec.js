@@ -8,11 +8,13 @@ const site = api + 'configuration/site/';
 const link = href => ({ href });
 const object = properties => ({ type: 'object', properties });
 
-async function editableResource(page, { name, rel, target, collection, key, schema, definitions, configuration }) {
+async function editableResource(page, { name, rel, target, collection, key, schema, definitions, configuration,
+  effectiveStatus }) {
   const openapi = api + 'openapi.json';
   const profile = api + 'profiles/' + name + '/';
   const schemaPath = api + 'schemas/' + name + '/';
   const section = collection ?? target;
+  const effective = target.replace('/configuration/', '/effective/');
   const calls = [];
   await installFixture(page, { resources: {
     [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
@@ -27,6 +29,11 @@ async function editableResource(page, { name, rel, target, collection, key, sche
       requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
     } } } },
   } });
+  if (effectiveStatus) {
+    await page.route('**' + effective, route => route.fulfill({
+      status: effectiveStatus, json: { error: 'unavailable' },
+    }));
+  }
   await page.route('**' + target, route => {
     const request = route.request();
     if (request.method() === 'PATCH') {
@@ -34,7 +41,9 @@ async function editableResource(page, { name, rel, target, collection, key, sche
       return route.fulfill({ status: 202, json: { desired_revision: 'next' } });
     }
     return route.fulfill({ headers: { ETag: '"named-draft"' }, json: {
-      key, configuration, _links: { profile: link(profile), self: link(target) },
+      key, configuration, _links: { profile: link(profile), self: link(target),
+        ...(effectiveStatus && { 'rpt:effective': link(effective) }),
+      },
     } });
   });
   return calls;
@@ -96,15 +105,47 @@ test('CTCSS presets respect the active profile while custom tones and DCS keep t
   await exact.fill('108.4');
 
   const code = page.getByRole('textbox', { name: 'Receive DCS code', exact: true });
+  const review = page.getByRole('button', { name: 'Review draft' });
   await expect(code).toHaveValue('023');
+  await code.clear();
+  await review.click();
+  await expect(code).toHaveAccessibleDescription('Provide a value for this field.');
+  for (const invalid of ['02', '028']) {
+    await code.fill(invalid);
+    await review.click();
+    await expect(code).toHaveAccessibleDescription('Enter a value in the required format.');
+  }
+  await code.fill('023');
   await page.getByRole('combobox', { name: 'DCS polarity' }).selectOption('I');
   await expect(code).toHaveValue('023');
-  await page.getByRole('button', { name: 'Review draft' }).click();
+  await review.click();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/ctcss/frequency_hz', value: 108.4 },
     { op: 'replace', path: '/configuration/dcs/code', value: '023I' },
+  ] }]);
+});
+
+test('an omitted DCS code does not block a CTCSS edit when effective signaling is unavailable', async ({ page }) => {
+  const calls = await editableResource(page, {
+    name: 'rx-signaling', rel: 'rpt:rx-signaling', target: site + 'rx/signaling/',
+    schema: $defs.receive.properties.signaling, definitions: $defs,
+    configuration: { ctcss: { frequency_hz: 108.3 } }, effectiveStatus: 503,
+  });
+  await page.goto('/?view=configuration');
+  await openConfigurationTask(page, 'Radio & Audio', 'RX signaling');
+  const code = page.getByRole('textbox', { name: 'Receive DCS code', exact: true });
+  await expect(code).toHaveValue('');
+  await page.getByRole('spinbutton', { name: 'Receive CTCSS tone (Hz)', exact: true }).fill('108.4');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
+  await expect(page.getByRole('combobox', { name: 'DCS polarity' })).toBeDisabled();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"named-draft"', body: [
+    { op: 'replace', path: '/configuration/ctcss/frequency_hz', value: 108.4 },
   ] }]);
 });

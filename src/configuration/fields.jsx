@@ -159,12 +159,13 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     </select>;
   } else if (type === 'string' && schema.pattern === '^[0-7]{3}[NI]$') {
     const code = value?.slice(0, -1) ?? '';
+    const unentered = value === undefined && !required;
     const polarity = value?.at(-1) === 'I' ? 'I' : 'N';
     input = <>
       <input {...common} type="text" inputMode="numeric" pattern="[0-7]{3}" value={code}
-        required={!omitBlank || code !== ''}
+        required={!unentered && (!omitBlank || code !== '')}
         onChange={event => editText(event.target.value === '' && omitBlank ? '' : event.target.value + polarity)} />
-      <select aria-label={t('config-dcs-polarity')} value={polarity} disabled={omitBlank && !code}
+      <select aria-label={t('config-dcs-polarity')} value={polarity} disabled={(omitBlank || unentered) && !code}
         onChange={event => update(code + event.target.value)}>
         <option value="N">{t('config-normal-polarity')}</option>
         <option value="I">{t('config-inverted-polarity')}</option>
