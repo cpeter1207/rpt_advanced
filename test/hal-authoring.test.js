@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { draftPatch, rebaseDraft, actionVariants, credentialPatch, fieldDefault, fieldsAt, scalarVariants, setField } from '../src/configuration/authoring.js';
+import {
+  actionVariants, activeObjectSchema, credentialPatch, draftPatch, fieldDefault,
+  fieldsAt, rebaseDraft, scalarVariants, schemaNode, setField,
+} from '../src/configuration/authoring.js';
+
+const contract = JSON.parse(readFileSync(new URL('../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 
 test('drafts add inherited arrays wholesale and edit local arrays at zero-based indices', () => {
   assert.deepEqual(draftPatch({ configuration: {} }, { configuration: { scans: [1, 3] } }), [
@@ -12,9 +17,43 @@ test('drafts add inherited arrays wholesale and edit local arrays at zero-based 
   ]);
 });
 
+test('scan member patches keep one-based references and compact a large reorder', () => {
+  const scan = members => ({ configuration: { members, priority: 1 } });
+  const original = scan([1, 3, 5, 7]);
+  const tokens = ['configuration', 'members', 1];
+  const withoutMember = setField(original, tokens, undefined);
+  assert.deepEqual(withoutMember.configuration.members, [1, 5, 7]);
+  assert.deepEqual(draftPatch(original, scan([1, 5])), [
+    { op: 'replace', path: '/configuration/members/1', value: 5 },
+    { op: 'remove', path: '/configuration/members/3' },
+    { op: 'remove', path: '/configuration/members/2' },
+  ]);
+
+  const originalMembers = Array.from({ length: 34 }, (_, index) => index + 1);
+  const reordered = [...originalMembers].reverse();
+  assert.deepEqual(draftPatch(scan(originalMembers), scan(reordered)), [
+    { op: 'replace', path: '/configuration/members', value: reordered },
+  ]);
+});
+
 test('rebasing after a stale response preserves edits to independent fields', () => {
   assert.deepEqual(rebaseDraft({ configuration: { a: 1, b: 2 } }, { configuration: { a: 5, b: 2 } },
     { configuration: { a: 4, b: 3, c: 7 } }), { configuration: { a: 5, b: 3, c: 7 } });
+});
+
+test('rebasing an inherited scan priority preserves unrelated remote list and timing changes', () => {
+  const before = { configuration: { members: [1, 3, 5], priority: 1, timing: { dwell_ms: 500 } } };
+  const draft = setField(before, ['configuration', 'priority'], undefined);
+  const current = {
+    configuration: { members: [1, 3, 5, 9], priority: 3, timing: { dwell_ms: 650, resume_delay_ms: 2000 } },
+  };
+  const rebased = rebaseDraft(before, draft, current);
+  assert.deepEqual(rebased, {
+    configuration: { members: [1, 3, 5, 9], timing: { dwell_ms: 650, resume_delay_ms: 2000 } },
+  });
+  assert.equal(current.configuration.priority, 3);
+  assert.deepEqual(draftPatch(current, rebased), [{ op: 'remove', path: '/configuration/priority' }]);
+  assert.deepEqual(rebaseDraft(before, structuredClone(before), current), current);
 });
 
 test('schema resolves command alternatives through local refs and filters prohibited actions', () => {
@@ -29,7 +68,7 @@ test('schema resolves command alternatives through local refs and filters prohib
 });
 
 test('the interface profile keeps explicit disable distinct from named and numbered pins', () => {
-  const root = JSON.parse(readFileSync(new URL('../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
+  const root = contract;
   const pin = root.$defs.interface.properties.gpio.properties.clip_led_pin;
   const variants = scalarVariants(root, pin);
   assert.deepEqual([...variants.keys()], ['string', 'integer', 'null']);
@@ -41,6 +80,28 @@ test('the interface profile keeps explicit disable distinct from named and numbe
   const commandValue = root.$defs.radioCommand.oneOf.find(row => Array.isArray(row.properties?.value?.type)).properties.value;
   assert.deepEqual([...scalarVariants(root, commandValue).keys()], ['number', 'boolean', 'string']);
   assert.equal(scalarVariants(root, { anyOf: [{ const: -1 }, { type: 'number' }] }).size, 0);
+});
+
+test('canonical transmit pins follow inherited and explicit sources without coercing IDs', () => {
+  const ptt = contract.$defs.ptt;
+  const pinProfile = (local, effective) => activeObjectSchema(contract, ptt, local, effective).properties.pin;
+  assert.deepEqual([...scalarVariants(contract, pinProfile({}, {}).items).keys()], ['string', 'integer']);
+  const serial = pinProfile({}, { source: 'serial' });
+  assert.equal(serial.maxItems, 2);
+  assert.deepEqual(schemaNode(contract, serial.items).enum, ['RTS', 'DTR']);
+  assert.equal(pinProfile({ source: 'none' }, { source: 'serial' }), false);
+});
+
+test('canonical memory offsets retain numeric zero only when the offset is disabled', () => {
+  const offset = contract.$defs.memoryOffset;
+  const frequency = (local, effective) => activeObjectSchema(contract, offset, local, effective).properties.frequency;
+  const disabled = frequency({ enabled: false }, { enabled: true });
+  assert.equal(disabled.type, 'number');
+  assert.equal(disabled.minimum, 0);
+  assert.equal(disabled.exclusiveMinimum, undefined);
+  assert.equal(fieldDefault(contract, disabled), 0);
+  assert.equal(frequency({}, { enabled: true }).exclusiveMinimum, 0);
+  assert.deepEqual(fieldDefault(contract, contract.$defs.radio.properties.memories), []);
 });
 
 test('only explicit credential choices write and cleared password masks inheritance', () => {
