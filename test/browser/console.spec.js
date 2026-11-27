@@ -64,3 +64,25 @@ test("authorization expiry removes the visible controller identity", async ({ pa
   await expect(page.getByText("River County Radio")).toHaveCount(0);
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
 });
+
+test("enlarged text reflows with visible and reachable navigation", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/");
+  await expect(page.getByText("River County Radio")).toBeVisible();
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: "Skip to main content" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(scope).toBeFocused();
+  const style = await scope.evaluate((element) => {
+    const { outlineColor, outlineWidth } = getComputedStyle(element);
+    return { outlineColor, outlineWidth, width: document.documentElement.scrollWidth };
+  });
+  expect(style).toEqual({ outlineColor: "rgb(255, 255, 255)", outlineWidth: "3px", width: 320 });
+  for (const link of await page.getByRole("navigation").getByRole("link").all()) {
+    const rect = await link.boundingBox();
+    expect(rect.width).toBeGreaterThanOrEqual(44);
+    expect(rect.height).toBeGreaterThanOrEqual(44);
+  }
+});

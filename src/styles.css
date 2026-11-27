@@ -36,7 +36,11 @@ button { min-inline-size: 44px; font-weight: 650; overflow-wrap: anywhere; curso
 button:not(:disabled):hover { background: var(--page); }
 button:disabled, select:disabled { opacity: 1; color: var(--muted); cursor: default; }
 input[type="range"] { inline-size: min(18rem, 100%); padding-inline: 0; accent-color: var(--green); }
-input:is([type="checkbox"], [type="radio"]) { inline-size: 1.3em; block-size: 1.3em; accent-color: var(--green); }
+input:is([type="checkbox"], [type="radio"]) {
+  inline-size: max(44px, 1.3em);
+  block-size: max(44px, 1.3em);
+  accent-color: var(--green);
+}
 label { font-weight: 620; }
 label:has(> input:is([type="checkbox"], [type="radio"])) {
   display: inline-flex; align-items: center; gap: .55em; min-block-size: 44px;
@@ -65,7 +69,7 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 .console-frame { max-inline-size: 78rem; margin-inline: auto; padding-inline: clamp(.9rem, 3vw, 2.4rem); }
 .console-header { color: var(--surface); background: var(--ink); }
 .console-header a { color: var(--surface); }
-.console-header a:focus-visible { outline-color: var(--surface); }
+.console-header :focus-visible { outline-color: var(--surface); }
 .console-heading {
   min-block-size: 7rem;
   padding-block: 1rem;
@@ -128,7 +132,7 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
   :root { --ink: CanvasText; --surface: Canvas; --page: Canvas; --line: CanvasText; --focus: Highlight; --muted: CanvasText; --danger: CanvasText; }
   .console-header { color: CanvasText; background: Canvas; border-block-end: 1px solid CanvasText; }
   .console-header a { color: LinkText; }
-  .console-header a:focus-visible { outline-color: Highlight; }
+  .console-header :focus-visible { outline-color: Highlight; }
   .section-nav a[aria-current="page"] { color: CanvasText; border: 1px solid CanvasText; }
 }
 
