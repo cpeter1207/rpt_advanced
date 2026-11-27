@@ -22,7 +22,7 @@ const audio = {
 };
 const tag = revision => '"settings-' + revision + '"';
 
-async function installAudio(page, { stale = false, siteAvailable = () => true } = {}) {
+async function installAudio(page, { stale = false, siteAvailable = () => true, changeSiteOnReadback = false } = {}) {
   const calls = [];
   let revision = 1;
   const local = { input_gain_db: 4, output_gain_db: 2 };
@@ -48,7 +48,14 @@ async function installAudio(page, { stale = false, siteAvailable = () => true } 
     [portPath]: () => current({ id: port, configuration: { name: 'Radio port' }, _links: { self: link(portPath), ...audio } }),
     [siteAudio]: () => section(siteAudio, site),
     [portAudio]: () => section(portAudio, local),
-    [effective(siteAudio)]: () => current({ effective: site }),
+    [effective(siteAudio)]: () => {
+      // A separate author saves after the port and site resource reads for the accepted Reset.
+      if (changeSiteOnReadback && revision === 2) {
+        site.input_gain_db = -6.5;
+        revision++;
+      }
+      return current({ effective: site });
+    },
     [effective(portAudio)]: () => current({ effective: { ...site, ...local } }),
     [siteTxAudio]: () => section(siteTxAudio, tx, txProfile),
     [portTxAudio]: () => section(portTxAudio, {}, txProfile),
@@ -205,6 +212,47 @@ test('a stale site value is compared again against the preserved typed edit', as
     { etag: tag(1), body: [{ op: 'remove', path: '/configuration/input_gain_db' }] },
     { etag: tag(2), body: [{ op: 'replace', path: '/configuration/input_gain_db', value: -4.25 }] },
   ]);
+});
+
+test('an accepted port Reset waits for matching readback without replaying the write', async ({ page }) => {
+  const calls = await installAudio(page, { changeSiteOnReadback: true });
+  await openAudio(page);
+  const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const readSaved = page.getByRole('button', { name: 'Read saved settings', exact: true });
+  const removals = [
+    { op: 'remove', path: '/configuration/input_gain_db' },
+    { op: 'remove', path: '/configuration/output_gain_db' },
+  ];
+
+  await expect(gain).toHaveValue('4');
+  await reset.press('Enter');
+  await expect(gain).toHaveValue('-4.25');
+  expect(calls).toHaveLength(0);
+  await reviewAndSave(page);
+
+  await expect(page.getByText('The saved settings could not be read. Refresh them before making another change.')).toBeVisible();
+  await expect(gain).toHaveValue('-4.25');
+  await expect(gain).toBeDisabled();
+  await expect(review).toBeDisabled();
+  await expect(reset).toBeDisabled();
+  expect(calls).toEqual([{ etag: tag(1), body: removals }]);
+
+  await readSaved.press('Enter');
+  await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
+  await expect(gain).toBeEnabled();
+  await expect(gain).toHaveValue('-6.5');
+  await expect(readSaved).toHaveCount(0);
+  await expect(review).toBeDisabled();
+  expect(calls).toEqual([{ etag: tag(1), body: removals }]);
+
+  await gain.fill('3.75');
+  await reviewAndSave(page);
+  await expect(page.getByText(/Active revision.*settings-4/)).toBeVisible();
+  expect(calls[1]).toEqual({ etag: tag(3), body: [
+    { op: 'add', path: '/configuration/input_gain_db', value: 3.75 },
+  ] });
 });
 
 test('Reset survives a stale validator and leaves another settings draft intact', async ({ page }) => {
