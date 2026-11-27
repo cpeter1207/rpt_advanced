@@ -46,6 +46,7 @@ function Console() {
   const [portStatus, setPortStatus] = useState(null);
   const [focusRevision, setFocusRevision] = useState(0);
   const heading = useRef(null);
+  const signInLink = useRef(null);
 
   const onUnauthorized = useCallback(() => {
     setSignedOut(true);
@@ -118,6 +119,11 @@ function Console() {
   }, [view, focusRevision]);
 
   useEffect(() => {
+    // The expired view may have contained the focused control.
+    if (signedOut && document.activeElement === document.body) signInLink.current?.focus();
+  }, [signedOut]);
+
+  useEffect(() => {
     const controller = new AbortController();
     if (port && !signedOut) {
       api.follow(port, "rpt:status", { signal: controller.signal }).then((value) => {
@@ -170,7 +176,7 @@ function Console() {
           </select>
         </label>
         {(signedOut || signOut) && <div className="account-controls">
-          {signedOut ? <a href={signIn}>{t("console-sign-in")}</a> :
+          {signedOut ? <a ref={signInLink} href={signIn}>{t("console-sign-in")}</a> :
             <a href={signOut} onClick={(event) => {
               if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
               // Revoking the console state replaces the link with Sign in.

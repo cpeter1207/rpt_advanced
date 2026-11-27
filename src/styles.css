@@ -60,6 +60,13 @@ th, td {
 }
 meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--green); }
 [role="alert"], [aria-invalid="true"], .config-field-error { color: var(--danger); }
+[role="alert"] li > a {
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  max-inline-size: 100%;
+}
 
 :focus-visible {
   outline: 3px solid var(--focus);

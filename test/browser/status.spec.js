@@ -169,15 +169,26 @@ test("the live feed retires a selected port while its observations are paused", 
   await expect(page.getByRole("button", { name: "Resume status updates" })).toHaveCount(0);
 });
 
-test("expired authorization clears the paused observations", async ({ page }) => {
+test("expired authorization clears the paused observations and moves focus to sign-in", async ({ page }) => {
   const { streams } = await liveStatus(page);
   await page.goto("/?port=" + port);
   await expect(page.getByText("Live status connected.")).toBeVisible();
   await page.getByRole("button", { name: "Pause status updates" }).press("Space");
   await streams[0].close({ code: 1008, reason: "authorization_expired" });
-  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeFocused();
   await expect(page.getByText("initial-status", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Resume status updates" })).toHaveCount(0);
+});
+
+test("authorization expiry preserves focus on persistent navigation", async ({ page }) => {
+  const { streams } = await liveStatus(page);
+  await page.goto("/");
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+  const radio = page.getByRole("link", { name: "Radio", exact: true });
+  await radio.focus();
+  await streams[0].close({ code: 1008, reason: "authorization_expired" });
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(radio).toBeFocused();
 });
 
 test("a scoped status denial leaves authorized console navigation available", async ({ page }) => {

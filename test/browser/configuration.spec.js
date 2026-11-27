@@ -264,7 +264,18 @@ test('create and remove a port through the advertised collection and member', as
   await expect(summary).toContainText(reason);
   await expect(displayName).toHaveAttribute('aria-invalid', 'true');
   await expect(displayName).toHaveAccessibleDescription(reason);
-  await summary.getByRole('link', { name: 'Port display name', exact: true }).press('Enter');
+  const invalidName = summary.getByRole('link', { name: 'Port display name', exact: true });
+  const target = await invalidName.boundingBox();
+  expect(target.width).toBeGreaterThanOrEqual(44);
+  expect(target.height).toBeGreaterThanOrEqual(44);
+  await invalidName.focus();
+  await expect(invalidName).toBeInViewport({ ratio: 1 });
+  const spokenErrorLink = await summary.evaluate(async element => {
+    const { readErrorLink } = await import('/test/browser/reader.js');
+    return readErrorLink(element);
+  });
+  expect(spokenErrorLink).toMatch(/port display name.*link|link.*port display name/i);
+  await invalidName.press('Enter');
   await expect(displayName).toBeFocused();
   expect(calls).toHaveLength(0);
 
