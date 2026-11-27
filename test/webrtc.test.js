@@ -168,6 +168,30 @@ test("aligns end-exclusive codec windows across RTP wrap at browser track delive
   assert.equal(timeline.meter(reading, graph, 120).quality, "unaligned")
 })
 
+test("a newly anchored track keeps meter levels pending until the first complete delivery bracket", () => {
+  const { graph, reading } = meterFixture()
+  const window = shiftMeterEnd(reading, 4200n)
+  const timeline = new PlayoutTimeline()
+  let sources = []
+  timeline.track({ getSynchronizationSources: () => sources })
+  timeline.bind(anchor)
+  assert.deepEqual(timeline.meter(window, graph, 90), { quality: "pending" })
+
+  // The 100 ms measured window ends after an RTP wrap. The last two packets are 960 samples apart.
+  sources = [{ source: anchor.ssrc, timestamp: 100, rtpTimestamp: 3544 }]
+  assert.deepEqual(timeline.meter(window, graph, 100), { quality: "pending" })
+  sources = [{ source: anchor.ssrc, timestamp: 120, rtpTimestamp: 4504 }]
+  const state = timeline.meter(window, graph, 120)
+  assert.equal(state.quality, "aligned")
+  assert.equal(state.reading, window)
+  assert.equal(state.delivery, 120)
+
+  // Product3 keeps the graph anchor but omits correlation for an expired measurement.
+  const stale = { ...window, quality: "stale",
+    media_correlation: { ...graph.media_correlation, quality: "unavailable" } }
+  assert.deepEqual(timeline.meter(stale, graph, 130), { quality: "stale" })
+})
+
 test("a later browser timestamp cannot advance a repeated or older RTP observation", () => {
   const { graph, reading } = meterFixture()
   const timeline = new PlayoutTimeline()
