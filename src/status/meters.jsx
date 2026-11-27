@@ -49,8 +49,12 @@ export function Meters({ cut, portId, phase, display, media }) {
   const graph = chosen?.sourceGraph;
   const correlated = graph?.media_correlation != null;
   useEffect(() => {
-    if (!timeline || !raw || !correlated || frozen) return;
+    if (!timeline || frozen) return;
     const result = timeline.meter(raw, graph, now);
+    if (!raw || !correlated) {
+      setTimed(null);
+      return;
+    }
     setTimed((previous) => previous?.raw === raw && previous.graph === graph
       && previous.timeline === timeline && previous.result.quality === result.quality
       && previous.result.eligible?.reading === result.eligible?.reading

@@ -6,6 +6,7 @@ const PROTOCOL = "rptadv.webrtc.v1"
 const HANDSHAKE_TIMEOUT = 20_000
 const AUTH_RENEW_INTERVAL = 30_000
 const controlLimit = 4096
+const usableIce = new Set(["connected", "completed"])
 
 /** A port owns one browser peer, its signaling generation and its talk grant. */
 export class RadioSession {
@@ -285,7 +286,7 @@ export class RadioSession {
 
   #usable() {
     return !this.#closed && this.#phase === "connected" && !this.browser.page?.hidden &&
-      this.#control?.readyState === "open" && this.#timing?.readyState === "open"
+      usableIce.has(this.#peer?.iceConnectionState) && this.#control?.readyState === "open" && this.#timing?.readyState === "open"
   }
 
   #sync() {
@@ -296,11 +297,12 @@ export class RadioSession {
       this.close("lost")
       return
     }
-    if (ice === "failed" || ice === "disconnected") {
+    const ready = usableIce.has(ice)
+    if (ice === "failed" || ice === "disconnected" || (this.#phase === "connected" && !ready)) {
       this.#phase = "lost"
       this.talk.stop()
       this.timeline.resetSamples()
-    } else if (["connected", "completed"].includes(ice) && round?.answer && round.binding && !round.abort.signal.aborted &&
+    } else if (ready && round?.answer && round.binding && !round.abort.signal.aborted &&
         this.#control?.readyState === "open" && this.#timing?.readyState === "open") {
       this.#phase = "connected"
       round.ready = true

@@ -199,3 +199,38 @@ test("superseded meter windows remain available at track delivery while a newer 
   timeline.resetSamples()
   assert.equal(timeline.meter(newer, graph, 120).eligible, undefined)
 })
+
+test("retiring a meter graph discards its pending and delivered windows", () => {
+  const { graph, reading } = meterFixture()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  const timeline = new PlayoutTimeline()
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
+  assert.equal(timeline.meter(reading, graph, 120).quality, "aligned")
+
+  const replacement = { ...graph, graph_generation: "11" }
+  assert.equal(timeline.meter(undefined, replacement, 130).quality, "unaligned")
+  assert.equal(timeline.meter(reading, graph, 130).quality, "stale")
+
+  const nextReading = { ...reading, graph_generation: "11" }
+  source = { source: 17, timestamp: 140, rtpTimestamp: 1914 }
+  assert.equal(timeline.meter(nextReading, replacement, 140).eligible, undefined)
+  assert.equal(timeline.meter(undefined, undefined, 150).quality, "unaligned")
+  assert.equal(timeline.meter(nextReading, replacement, 155).eligible, undefined)
+})
+
+test("expires a synchronization-source observation on the browser performance clock", () => {
+  const { graph, reading } = meterFixture()
+  let source = { source: 17, timestamp: performance.timeOrigin + 100, rtpTimestamp: 4294967290 }
+  const timeline = new PlayoutTimeline()
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  source = { source: 17, timestamp: performance.timeOrigin + 120, rtpTimestamp: 954 }
+  const delivered = timeline.meter(reading, graph, 120)
+  assert.equal(delivered.quality, "aligned")
+  assert.equal(delivered.delivery, 100 + 20 * 310 / 960)
+  assert.equal(timeline.meter(reading, graph, 400).quality, "stale")
+})

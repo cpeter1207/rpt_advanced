@@ -73,23 +73,27 @@ export class PlayoutTimeline {
       return
     }
     this.#unsupported = Boolean(source && (!isSsrc(source.rtpTimestamp) || !Number.isFinite(source.timestamp)))
-    if (!source || this.#unsupported || now - source.timestamp > DELIVERY_LIFETIME) return
+    if (!source || this.#unsupported) return
+    // Browsers report packet delivery on either the epoch or performance timeline.
+    const timestamp = source.timestamp >= performance.timeOrigin
+      ? source.timestamp - performance.timeOrigin : source.timestamp
+    if (now - timestamp > DELIVERY_LIFETIME) return
     const prior = this.#recent
-    if (prior && source.timestamp <= prior.timestamp) return
+    if (prior && timestamp <= prior.timestamp) return
     const rtp = unwrap(source.rtpTimestamp, prior?.rtp ?? coordinate(anchor.rtp_timestamp))
     if (prior && rtp <= prior.rtp) return
-    this.#recent = { rtp, timestamp: source.timestamp }
+    this.#recent = { rtp, timestamp }
     for (const [end, window] of this.#windows) {
       if (!window.state && rtp >= end) {
         if (now - window.at > DELIVERY_LIFETIME || !prior || prior.rtp > end ||
-            rtp - prior.rtp > MAX_RTP_GAP || source.timestamp - prior.timestamp > Number(MAX_RTP_GAP) / 48) {
+            rtp - prior.rtp > MAX_RTP_GAP || timestamp - prior.timestamp > Number(MAX_RTP_GAP) / 48) {
           window.state = STALE
           continue
         }
         const fraction = Number(end - prior.rtp) / Number(rtp - prior.rtp)
         window.state = {
           quality: "aligned", reading: window.reading,
-          delivery: prior.timestamp + fraction * (source.timestamp - prior.timestamp),
+          delivery: prior.timestamp + fraction * (timestamp - prior.timestamp),
         }
         if (!this.#eligible || end > this.#eligible.end) this.#eligible = { end, state: window.state }
       }
@@ -97,24 +101,27 @@ export class PlayoutTimeline {
   }
 
   meter(reading, graph, now = performance.now()) {
-    if (reading?.quality === "stale") return STALE
     const anchor = this.#anchor
-    const correlation = reading?.media_correlation
-    const graphCorrelation = graph?.media_correlation
+    if (!anchor || typeof this.#receiver?.getSynchronizationSources !== "function") return UNALIGNED
     const generation = coordinate(graph?.graph_generation)
-    if (!anchor || typeof this.#receiver?.getSynchronizationSources !== "function" ||
-        generation === undefined || reading?.graph_generation !== graph.graph_generation ||
-        graph.sample_rate_hz !== 48_000 || reading.chain_id !== graph.chain_id ||
-        reading.stage_id !== "opus_encoder_input" ||
-        reading.audio_position?.source_generation !== anchor.source_generation || reading.audio_position?.rate_hz !== 48_000 ||
-        [correlation, graphCorrelation].some(value => value?.quality !== "valid" ||
-          value.track !== "audio" || value.direction !== "egress" ||
-          value.binding !== anchor.binding || !sameAnchor(value.anchor, anchor))) return UNALIGNED
+
+    const matchesAnchor = value => value?.quality === "valid" && value.track === "audio" &&
+      value.direction === "egress" && value.binding === anchor.binding && sameAnchor(value.anchor, anchor)
+    if (generation === undefined || graph.sample_rate_hz !== 48_000 || !matchesAnchor(graph.media_correlation)) {
+      this.resetSamples()
+      return UNALIGNED
+    }
     if (this.#graph !== generation) {
       if (this.#graph !== undefined && generation < this.#graph) return STALE
       this.resetSamples()
       this.#graph = generation
     }
+    if (reading?.quality === "stale") return STALE
+    const correlation = reading?.media_correlation
+    if (reading?.graph_generation !== graph.graph_generation || reading.chain_id !== graph.chain_id ||
+        reading.stage_id !== "opus_encoder_input" ||
+        reading.audio_position?.source_generation !== anchor.source_generation ||
+        reading.audio_position?.rate_hz !== 48_000 || !matchesAnchor(correlation)) return UNALIGNED
     const window = correlation.window
     const first = coordinate(window?.first_sample)
     const end = coordinate(window?.end_sample)

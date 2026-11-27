@@ -199,3 +199,62 @@ test("an ICE restart fetches fresh browser credentials before making an offer", 
     owner.close()
   }
 })
+
+test("suspending active media stops leases and releases PTT whenever the control channel remains open", async (t) => {
+  const transitions = [
+    ["microphone ended", ({ track }) => {
+      track.readyState = "ended"
+      track.dispatchEvent(new Event("ended"))
+    }, true],
+    ["ICE checking again", ({ peer }) => {
+      peer.iceConnectionState = "checking"
+      peer.dispatchEvent(new Event("iceconnectionstatechange"))
+    }, true],
+    ["ICE disconnected", ({ peer }) => {
+      peer.iceConnectionState = "disconnected"
+      peer.dispatchEvent(new Event("iceconnectionstatechange"))
+    }, true],
+    ["timing channel closed", ({ peer }) => {
+      peer.channels.timing.readyState = "closed"
+      peer.channels.timing.dispatchEvent(new Event("close"))
+    }, true],
+    ["control channel closed", ({ peer }) => {
+      peer.channels.control.readyState = "closed"
+      peer.channels.control.dispatchEvent(new Event("close"))
+    }, false],
+  ]
+  for (const [name, suspend, release] of transitions) {
+    await t.test(name, async () => {
+      const state = fixture()
+      const { owner, peer, track } = state
+      try {
+        await owner.connect("transceive")
+        await until(() => peer.remoteDescription)
+        const { control, timing } = peer.channels
+        control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+        await until(() => owner.view().canTalk)
+        owner.startTalk()
+        control.receive({ type: "talk_granted", grant: "1", epoch: "1" })
+        control.receive({ type: "observed_rtp", received_at_ns: "1000", reference: {
+          binding: "binding", source_generation: "1", epoch: "1", ssrc: 1,
+          source_sample: "48000", rtp_timestamp: "48000",
+        } })
+        assert.equal(owner.view().talk, "leased")
+        assert.equal(track.enabled, true)
+        suspend(state)
+        const lastLease = timing.sent.length
+        assert.equal(track.enabled, false)
+        assert.equal(peer.sending, null)
+        assert.equal(owner.view().talk, "idle")
+        assert.equal(control.sent.some(message => message.type === "release_talk"), release)
+        peer.iceConnectionState = "connected"
+        peer.dispatchEvent(new Event("iceconnectionstatechange"))
+        await pause(35)
+        assert.equal(timing.sent.length, lastLease)
+        assert.equal(track.enabled, false)
+      } finally {
+        owner.close()
+      }
+    })
+  }
+})
