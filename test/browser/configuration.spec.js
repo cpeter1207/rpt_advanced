@@ -159,3 +159,176 @@ test('create and remove a port through the advertised collection and member', as
   await expect(page.getByText(/Desired revision.*fixture-3/)).toBeVisible();
   expect(calls[1]).toMatchObject({ method: 'DELETE', pathname: portPath, etag: '"fixture-2"' });
 });
+
+const accountId = 'f366a54f-92a6-4754-a371-598c009e6722';
+const echoPath = portPath + 'protocols/echolink/';
+const accountPath = echoPath + accountId + '/';
+const credentialsPath = accountPath + 'credentials/';
+const statusPath = mount + '/status/ports/' + portId + '/';
+const operationsPath = mount + '/operations/';
+const bootId = '2452bb78-32d4-484a-937c-787a20c0671b';
+const requestPath = operationsPath + bootId + '/';
+const credentialSlot = '/configuration/credentials/password';
+
+async function installPortManagement(page, syntheticReplacement) {
+  let revision = 1;
+  let configured = true;
+  const credentials = [];
+  const operations = [];
+  const credentialReads = [];
+  const paths = {
+    '/configuration/ports/{port}/protocols/echolink/{member}/credentials/': {
+      get: {}, patch: write('application/json-patch+json'),
+    },
+    '/operations/{boot}/{request}/': {
+      get: {},
+      put: {
+        parameters: [
+          { in: 'header', name: 'If-Match', required: false },
+          { in: 'header', name: 'If-None-Match', required: false },
+        ],
+        requestBody: { content: { 'application/hal+json': { schema: { $ref: schemaPath('operation') } } } },
+      },
+    },
+  };
+  const action = { ...object({ action: { const: 'connect' }, parameter: { type: 'string' } }),
+    required: ['action', 'parameter'] };
+  const resources = {
+    [mount + '/']: () => ({ _links: { 'rpt:site': link(sitePath), 'rpt:ports': link(portsPath),
+      describedby: link('openapi.json'), 'rpt:operations': link(operationsPath) } }),
+    [mount + '/openapi.json']: () => ({ servers: [{ url: mount }], paths }),
+    [sitePath]: () => ({ configuration: { name: 'Fixture station' }, _links: {} }),
+    [portsPath]: () => ({ _links: { item: [link(portPath)] } }),
+    [portPath]: () => ({ configuration: { name: 'Fixture port' }, id: portId, _links: {
+      'rpt:sections': [link(echoPath)], 'rpt:echolink': link(echoPath), 'rpt:status': link(statusPath),
+    } }),
+    [echoPath]: () => ({ configuration: { members: [accountId] }, _links: { item: [link(accountPath)] } }),
+    [accountPath]: () => ({ id: accountId, configuration: {}, _links: {
+      'rpt:sections': [link('credentials/')], 'rpt:credentials': link('credentials/'),
+    } }),
+    [credentialsPath]: () => {
+      credentialReads.push(validator(revision));
+      return { meta: { credentials: { password_configured: configured }, secrets_state: 'ready' },
+        _links: { self: link(credentialsPath), profile: link(profilePath('echolink-credentials')) } };
+    },
+    [profilePath('echolink-credentials')]: () => ({
+      profile: 'echolink-credentials', _links: { describedby: link(schemaPath('echolink-credentials')) },
+    }),
+    [schemaPath('echolink-credentials')]: () => configuration(object({
+      credentials: object({ password: { type: 'string', writeOnly: true } }),
+    })),
+    [statusPath]: () => ({ status: { active_revision: 'fixture-' + revision, owner_generation: 3 },
+      _links: { 'rpt:peers': link(statusPath + 'peers/'), 'rpt:calls': link(statusPath + 'calls/') } }),
+    [statusPath + 'peers/']: () => ({ _embedded: { item: [{ type: 'echolink', node: '000521', muted: false, active: true }] } }),
+    [statusPath + 'calls/']: () => ({ _embedded: { item: [] } }),
+    [operationsPath]: () => ({ boot_id: bootId, _links: {
+      'rpt:request': { href: requestPath + '{request}/', templated: true },
+    } }),
+    [schemaPath('operation')]: () => configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: [action] } })),
+    [changesPath]: () => ({ status: { active_revision: 'fixture-' + revision,
+      desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
+  };
+  await page.route('**/api/v1/**', async route => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    const method = request.method();
+    if (method === 'GET') {
+      const record = operations.find(entry => entry.path === pathname && entry.body.action.parameter === '000521');
+      const body = record ? {
+        _links: { self: link(pathname) },
+        receipt: { state: 'completed', outcomes: [{ target: portId, outcome: 'admitted' }] },
+      } : resources[pathname]?.();
+      return route.fulfill({ status: body ? 200 : 404, headers: { ETag: validator(revision) }, json: body ?? {} });
+    }
+    if (method === 'PATCH' && pathname === credentialsPath) {
+      const body = request.postDataJSON();
+      const [change] = body;
+      credentials.push({ etag: request.headers()['if-match'], op: change?.op, path: change?.path,
+        count: body.length, replacement: change?.value === syntheticReplacement, cleared: change?.value === '' });
+      if (request.headers()['if-match'] !== validator(revision)) {
+        return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
+      }
+      configured = !!change.value;
+      revision++;
+      return route.fulfill({ status: 202, json: { desired_revision: 'fixture-' + revision,
+        _links: { self: link(pathname), 'rpt:changes': link(changesPath) } } });
+    }
+    if (method === 'PUT' && pathname.startsWith(requestPath)) {
+      const body = request.postDataJSON().configuration;
+      operations.push({ path: pathname, create: request.headers()['if-none-match'], body });
+      if (body.action.parameter !== '000521') return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+      return route.fulfill({ json: { _links: { self: link(pathname) }, receipt: { state: 'submitted', outcomes: [] } } });
+    }
+    return route.fulfill({ status: 405, json: { error: 'method_not_allowed' } });
+  });
+  return { credentials, credentialReads, operations };
+}
+
+test('credential edits omit, mask, replace and clear while refreshing the validator', async ({ page }) => {
+  const synthetic = globalThis.crypto.randomUUID();
+  const { credentials, credentialReads } = await installPortManagement(page, synthetic);
+  await page.goto('/?view=configuration&port=' + portId);
+  await page.getByText('EchoLink', { exact: true }).click();
+  await page.getByText(accountId, { exact: true }).click();
+  await page.getByText('Credentials', { exact: true }).click();
+  await expect(page.getByText('Credential configured', { exact: true })).toBeVisible();
+  const review = page.getByRole('button', { name: 'Review draft' });
+  const save = page.getByRole('button', { name: 'Save changes' });
+  await review.click();
+  await save.click();
+  expect(credentials).toHaveLength(0);
+  const choice = page.getByRole('combobox', { name: /Change.*Password/ });
+  const password = page.getByLabel('Password', { exact: true });
+  await choice.selectOption('replace');
+  await expect(password).toHaveAttribute('type', 'password');
+  await expect(password).toHaveAttribute('autocomplete', 'new-password');
+  await password.fill(synthetic);
+  await review.click();
+  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
+  expect((await page.locator('main').textContent()).includes(synthetic)).toBe(false);
+  await page.getByRole('button', { name: 'Discard draft' }).click();
+  await expect(password).toHaveCount(0);
+  expect(credentials).toHaveLength(0);
+  await choice.selectOption('replace');
+  await password.fill(synthetic);
+  await review.click();
+  await save.click();
+  await expect(page.getByText(/Desired revision.*fixture-2/)).toBeVisible();
+  await expect.poll(() => credentialReads).toContain('"fixture-2"');
+  await expect(password).toHaveCount(0);
+  await choice.selectOption('clear');
+  await review.click();
+  await save.click();
+  await expect(page.getByText('Credential unconfigured', { exact: true })).toBeVisible();
+  expect(credentials).toEqual([
+    { etag: '"fixture-1"', op: 'replace', path: credentialSlot, count: 1, replacement: true, cleared: false },
+    { etag: '"fixture-2"', op: 'replace', path: credentialSlot, count: 1, replacement: false, cleared: true },
+  ]);
+});
+
+test('live connection actions preserve the typed target and follow the receipt', async ({ page }) => {
+  const { operations } = await installPortManagement(page);
+  await page.goto('/?view=connections&port=' + portId);
+  await expect(page.getByText('000521', { exact: true })).toBeVisible();
+  await page.getByRole('combobox', { name: 'Action', exact: true }).selectOption('connect');
+  const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
+  await parameter.fill('000521');
+  await page.getByRole('button', { name: 'Review action' }).click();
+  expect(operations).toHaveLength(0);
+  await page.getByRole('button', { name: 'Submit action' }).click();
+  await expect(page.getByText(/Operation state.*Submitted/)).toBeVisible();
+  await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  expect(operations).toHaveLength(1);
+  expect(operations[0]).toMatchObject({
+    create: '*',
+    body: { submitted: true, action: { action: 'connect', parameter: '000521' },
+      targets: [portId], expected_active_revision: 'fixture-1' },
+  });
+  expect(operations[0].path.slice(requestPath.length)).toMatch(/^[0-9a-f-]{36}\/$/);
+  await parameter.fill('000522');
+  await page.getByRole('button', { name: 'Review action' }).click();
+  await page.getByRole('button', { name: 'Submit action' }).click();
+  await expect(page.getByRole('alert')).toContainText('controller denied this request');
+  await expect(page.getByText(/Operation state.*Completed/)).toHaveCount(0);
+  expect(operations).toHaveLength(2);
+});
