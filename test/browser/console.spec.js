@@ -111,6 +111,41 @@ test("a complete scoped snapshot renders an observed controller revision", async
   expect((await request).method()).toBe("GET");
 });
 
+test("keyboard retry recovers an unavailable controller and keeps focus in the current view", async ({ page }) => {
+  const boot = Promise.withResolvers();
+  let attempts = 0;
+  const writes = [];
+  page.on("request", (request) => {
+    if (!["GET", "HEAD"].includes(request.method())) writes.push(request.method());
+  });
+  await page.route("**/api/v1/", async (route) => {
+    attempts += 1;
+    if (attempts === 1) return route.fulfill({ status: 503, json: {} });
+    await boot.promise;
+    return route.fallback();
+  });
+
+  const heading = page.getByRole("heading", { name: "Diagnostics", exact: true });
+  const loading = page.getByText("Loading controller resources…", { exact: true });
+  try {
+    await page.goto("/?view=diagnostics");
+    await expect(page.getByRole("alert", { name: "" }).filter({ hasText: "The controller resources could not be loaded." })).toBeVisible();
+    await page.getByRole("button", { name: "Try again", exact: true }).press("Enter");
+    await expect(loading).toBeVisible();
+    await expect.poll(() => attempts).toBe(2);
+    await expect(heading).toBeFocused();
+  } finally {
+    boot.resolve();
+  }
+
+  await expect(page.getByRole("heading", { name: "Diagnostics", exact: true })).toBeFocused();
+  await expect(page.getByRole("combobox", { name: "Site or port" })).toBeEnabled();
+  await expect(page).toHaveTitle("Diagnostics | River County Radio");
+  await expect(loading).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
 test("a denied entry offers sign-in and clears the content area", async ({ page }) => {
   await page.route("**/api/v1/", (route) => route.fulfill({ status: 401, json: {} }));
   await page.goto("/");

@@ -244,6 +244,7 @@ function Console() {
       {!signedOut && discovery === "failed" && <div>
         <p role="alert">{t("console-load-failed")}</p>
         <button type="button" onClick={() => {
+          heading.current?.focus();
           setDiscovery("loading");
           setRetry((value) => value + 1);
         }}>{t("console-retry")}</button>
