@@ -27,15 +27,23 @@ function childSections(api, resource, label) {
 function Branch({ api, entry, url, name, label, t, onSaved, ancestors = [] }) {
   const [opened, setOpened] = useState(false);
   const [version, setVersion] = useState(0);
+  const disclosure = useRef(null);
   const result = useRead(signal => opened ? api.get(url, { signal }) : undefined, [api, url, opened, version]);
   const resource = result.data;
   return <details onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
-    <summary>{localName(resource, name)}</summary>
+    <summary ref={disclosure}>{localName(resource, name)}</summary>
     {opened && (resource ? <ResourceCard key={version} api={api} entry={entry} resource={resource} t={t} label={label}
       ancestors={ancestors} onSaved={(receipt, method) => {
         onSaved(receipt, method);
         const relation = method === 'POST' ? 'up' : 'self';
-        if (api.links(receipt, relation).includes(url)) setVersion(value => value + 1);
+        if (api.links(receipt, relation).includes(url)) {
+          const summary = disclosure.current;
+          const focused = summary?.ownerDocument.activeElement;
+          if (summary && (focused === summary.ownerDocument.body || summary.parentElement.contains(focused))) {
+            summary.focus();
+          }
+          setVersion(value => value + 1);
+        }
       }} /> : <Progress t={t} result={result} />)}
   </details>;
 }
