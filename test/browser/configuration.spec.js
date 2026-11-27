@@ -23,7 +23,7 @@ const write = (type, schema) => ({
 });
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
-  normalizeAudio = value => value, configuredPort = false } = {}) {
+  normalizeAudio = value => value, configuredPort = false, beforePortRead } = {}) {
   const calls = [];
   let revision = 1;
   let audio = { enabled: true, input_gain_db: 1 };
@@ -94,6 +94,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     const { pathname } = new URL(request.url());
     const method = request.method();
     if (method === 'GET') {
+      if (pathname === portsPath) await beforePortRead?.(revision);
       const failure = (pathname === audioPath && audioReadStatus?.(revision))
         || (pathname === mount + '/effective/site/rx/audio/' && effectiveAudioStatus?.(revision));
       if (failure) return route.fulfill({ status: failure, json: { error: 'storage_fault' } });
@@ -317,7 +318,13 @@ test('a normalized save displays the controller value without replaying the draf
 });
 
 test('create and remove a port through the advertised collection and member', async ({ page }) => {
-  const calls = await installAuthoring(page);
+  const rosterRefresh = Promise.withResolvers();
+  let refreshRequested = false;
+  const calls = await installAuthoring(page, { beforePortRead: revision => {
+    if (revision !== 3) return;
+    refreshRequested = true;
+    return rosterRefresh.promise;
+  } });
   await page.goto('/?view=configuration');
   await openConfigurationTask(page, 'General', 'Controller ports');
   await page.getByRole('button', { name: 'Add port', exact: true }).click();
@@ -349,14 +356,22 @@ test('create and remove a port through the advertised collection and member', as
   await expect(displayName).not.toHaveAttribute('aria-invalid', 'true');
   await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Create member' }).click();
-  await expect(page.getByText(/Desired revision.*fixture-2/)).toBeVisible();
+  await expect(page.getByText(/Desired revision.*fixture-2/)).toHaveCount(1);
   expect(calls).toEqual([{ method: 'POST', pathname: portsPath, etag: '"fixture-1"',
     body: { key: 'two meters', configuration: { name: 'Two meter repeater', inherit_from: 'site' } } }]);
-  await expect(page.getByRole('heading', { name: 'Two meter repeater' })).toBeVisible();
+  const port = page.getByRole('heading', { name: 'Two meter repeater' });
+  await expect(port).toBeVisible();
   await page.getByRole('button', { name: 'Remove resource' }).click();
   expect(calls).toHaveLength(1);
   await page.getByRole('button', { name: 'Confirm resource removal' }).click();
-  await expect(page.getByText(/Desired revision.*fixture-3/)).toBeVisible();
+  try {
+    await expect.poll(() => refreshRequested).toBe(true);
+    await expect(port).toBeVisible();
+    await expect(page.getByText(/Desired revision.*fixture-3/)).toHaveCount(1);
+  } finally {
+    rosterRefresh.resolve();
+  }
+  await expect(port).toHaveCount(0);
   expect(calls[1]).toMatchObject({ method: 'DELETE', pathname: portPath, etag: '"fixture-2"' });
 });
 

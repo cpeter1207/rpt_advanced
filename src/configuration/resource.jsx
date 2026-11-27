@@ -395,11 +395,12 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       }
       if (showSecrets) setSecretVersion(version => version + 1);
       const accepted = await api.write(entry, resource, method, { etag: resource.etag, body, signal });
-      setReceipt(accepted);
+      const membershipChange = method === 'POST' || method === 'DELETE';
+      setReceipt(membershipChange && onSaved ? null : accepted);
       setReview(false);
       setLatest(null);
       setRemove(false);
-      if (method === 'POST' || method === 'DELETE') {
+      if (membershipChange) {
         onSaved?.(accepted, method);
       } else {
         await syncAccepted(signal);
