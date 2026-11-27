@@ -17,7 +17,16 @@ function valueText(value, t) {
   return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
-function Numeric({ id, schema, keyName, value, update, name, t, required }) {
+export function fieldErrorAttributes(id, message, help) {
+  const description = [help, message && id + '-error'].filter(Boolean).join(' ');
+  return { 'aria-invalid': message ? true : undefined, 'aria-describedby': description || undefined };
+}
+
+export function FieldError({ id, message }) {
+  return message ? <p id={id + '-error'} className="config-field-error">{message}</p> : null;
+}
+
+function Numeric({ schema, keyName, value, update, name, t, ...inputProps }) {
   const field = useRef(null);
   const step = schema.multipleOf ?? (schema.type === 'integer' ? 1 : 'any');
   const minimum = schema.minimum ?? (schema.exclusiveMinimum != null && step !== 'any' ? schema.exclusiveMinimum + step : undefined);
@@ -27,8 +36,8 @@ function Numeric({ id, schema, keyName, value, update, name, t, required }) {
     {level && <input type="range" aria-label={t('config-level-slider', { name })}
       min={minimum} max={maximum} step={step} value={value ?? minimum}
       onChange={event => { field.current.value = event.target.value; update(event.target.valueAsNumber); }} />}
-    <input ref={field} id={id} type="number" min={minimum} max={maximum} step={step} defaultValue={value ?? ''}
-      inputMode={schema.type === 'integer' ? 'numeric' : 'decimal'} required={required}
+    <input {...inputProps} ref={field} type="number" min={minimum} max={maximum} step={step} defaultValue={value ?? ''}
+      inputMode={schema.type === 'integer' ? 'numeric' : 'decimal'}
       onChange={event => {
         const input = event.currentTarget;
         const number = input.valueAsNumber;
@@ -51,17 +60,18 @@ function Scalar({ schema, keyName, name, path, value, update, context, required 
   const optionText = value => label({ profile, pointer: pointer(path), key: keyName, value })
     ?? valueText(value, t) ?? t('config-not-set');
   const recurrence = keyName === 'at' && profile === 'event';
-  const common = { id, required, 'aria-describedby': recurrence ? id + '-help' : undefined };
+  const message = context.fieldMessages?.get(id);
+  const common = { id, required, ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
   let input;
   if (choices) {
     const selected = choices.findIndex(choice => Object.is(choice, value));
-    input = <select {...common} value={selected === -1 && value !== undefined ? 'current' : selected}
+    input = <select {...common} value={selected < 0 ? (value === undefined ? '' : 'current') : selected}
       onChange={event => {
         const next = event.target.value;
-        if (next !== 'current' && next !== '-1') update(choices[Number(next)]);
+        if (next !== 'current' && next !== '') update(choices[Number(next)]);
       }}>
       {selected === -1 && value !== undefined && <option value="current">{optionText(value)}</option>}
-      {value === undefined && <option value="-1" disabled>{t('config-choose')}</option>}
+      {value === undefined && <option value="" disabled>{t('config-choose')}</option>}
       {choices.map((choice, index) => <option key={index} value={index}>{optionText(choice)}</option>)}
     </select>;
   } else if (type === 'string' && schema.pattern === '^[0-7]{3}[NI]$') {
@@ -79,7 +89,7 @@ function Scalar({ schema, keyName, name, path, value, update, context, required 
   } else if (type === 'boolean') {
     input = <input id={id} type="checkbox" checked={Boolean(value)} onChange={event => update(event.target.checked)} />;
   } else if (type === 'number' || type === 'integer') {
-    input = <Numeric id={id} schema={{ ...schema, type }} keyName={keyName} value={value} update={update} name={name} t={t}
+    input = <Numeric {...common} schema={{ ...schema, type }} keyName={keyName} value={value} update={update} name={name} t={t}
       required={required || value !== undefined} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
@@ -98,6 +108,7 @@ function Scalar({ schema, keyName, name, path, value, update, context, required 
     </>}
     <label htmlFor={id}>{name}</label>{' '}{input}
     {recurrence && <p id={id + '-help'}>{t('config-hron-help')}</p>}
+    <FieldError id={id} message={message} />
   </div>;
 }
 
@@ -205,6 +216,7 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
 function CommandChoice({ options, value, update, path, name, context }) {
   const id = useId();
   const { t, label, profile, root } = context;
+  const message = context.fieldMessages?.get(id);
   const action = value?.action;
   const variants = options.get(action) ?? [];
   const exact = variant => Object.entries(variant.properties).every(([key, v]) => {
@@ -227,13 +239,14 @@ function CommandChoice({ options, value, update, path, name, context }) {
   return <fieldset>
     <legend>{name}</legend>
     <label htmlFor={id}>{t('config-action')}</label>{' '}
-    <select id={id} required value={options.has(action) ? action : ''} onChange={event => {
+    <select id={id} {...fieldErrorAttributes(id, message)} required value={options.has(action) ? action : ''} onChange={event => {
       setVariantIndex(null);
       update(create(options.get(event.target.value)[0]));
     }}>
       <option value="" disabled>{t('config-choose')}</option>
       {[...options.keys()].map(option => <option key={option} value={option}>{actionName(option)}</option>)}
     </select>
+    <FieldError id={id} message={message} />
     {variants.length > 1 && <div>
       <label htmlFor={id + '-variant'}>{t('config-action-variant')}</label>{' '}
       <select id={id + '-variant'} value={selected} onChange={event => {
@@ -328,8 +341,8 @@ function Field({ node, path, name, value, effective, context, required, update }
 }
 
 /** Render known fields through their advertised schema and Fluent vocabulary. */
-export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll }) {
-  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll };
+export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages }) {
+  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages };
   if (!schema) return null;
   return <ObjectFields schema={schemaNode(schema, schema)} value={draft} effective={effective}
     context={context} path={[]} update={update} />;

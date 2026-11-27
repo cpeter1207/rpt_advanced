@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, rebaseDraft, setField } from './authoring.js';
-import { ProfileFields } from './fields.jsx';
+import { FieldError, fieldErrorAttributes, ProfileFields } from './fields.jsx';
 
 /** Abort reads when their view is retired and discard any late responses. */
 export function useRead(read, deps) {
@@ -40,6 +40,7 @@ function publicAuthored(body, secrets) {
 }
 
 const errorId = error => {
+  if (error?.code === 'invalid_fields') return 'config-client-invalid';
   if (error?.status === 403) return 'config-denied';
   if (error?.status === 404 || error?.status === 410) return 'config-missing';
   if (error?.status === 409) return 'config-conflict';
@@ -59,13 +60,21 @@ export function Feedback({ error, t, fields = [] }) {
   if (!error) return null;
   return <div role="alert">
     <p tabIndex={-1} ref={heading}>{t(errorId(error))}</p>
-    {fields.length > 0 && <ul>{fields.map(({ id, name }) =>
-      <li key={id}><a href={'#' + id}>{name}</a></li>)}</ul>}
+    {fields.length > 0 && <ul>{fields.map(({ id, name, message }) =>
+      <li key={id}><a href={'#' + id} onClick={event => {
+        const input = event.currentTarget.ownerDocument.getElementById(id);
+        if (input) {
+          event.preventDefault();
+          input.focus();
+        }
+      }}>{name}</a>{' · '}{message}</li>)}</ul>}
   </div>;
 }
 
-function SecretEdit({ field, flags, create, name, t }) {
+function SecretEdit({ field, flags, create, name, t, fieldMessages }) {
   const id = useId();
+  const valueId = id + '-value';
+  const message = fieldMessages.get(valueId);
   const [mode, setMode] = useState('omit');
   const flag = field.key === 'password' ? 'password_configured' : field.key.replace('_hash', '_configured');
   return <fieldset>
@@ -78,14 +87,15 @@ function SecretEdit({ field, flags, create, name, t }) {
       {!create && field.key !== 'pin_hash' && <option value="clear">{t('config-credential-clear')}</option>}
     </select>
     {mode === 'replace' && <>
-      <label htmlFor={id + '-value'}>{name}</label>{' '}
-      <input required id={id + '-value'} name={field.path} type="password"
+      <label htmlFor={valueId}>{name}</label>{' '}
+      <input required id={valueId} name={field.path} type="password"
         autoComplete={field.valueType === 'password' ? 'new-password' : 'off'}
         maxLength={field.key === 'pin_hash' ? 256 : undefined}
-        aria-describedby={field.valueType === 'hash' ? id + '-help' : undefined} />
+        {...fieldErrorAttributes(valueId, message, field.valueType === 'hash' ? id + '-help' : undefined)} />
       {field.valueType === 'hash' && <p id={id + '-help'}>{t(
         field.key === 'pin_hash' ? 'config-pin-hash-help' : 'config-admin-hash-help',
       )}</p>}
+      <FieldError id={valueId} message={message} />
     </>}
   </fieldset>;
 }
@@ -159,6 +169,18 @@ export async function editorData(api, entry, resource, signal, create = false) {
   return { schema, methods, profile: profile?.body?.profile ?? schema?.title, effective };
 }
 
+function fieldMessage(input, t) {
+  const { validity } = input;
+  if (validity.valueMissing) return t('config-required-value');
+  if (validity.rangeUnderflow || validity.rangeOverflow || validity.badInput || validity.customError) {
+    return t('config-invalid-number');
+  }
+  if (validity.stepMismatch) return t('config-invalid-step', { step: Number(input.step) || 1 });
+  if (validity.tooShort) return t('config-invalid-short', { length: input.minLength });
+  if (validity.tooLong) return t('config-invalid-long', { length: input.maxLength });
+  return t('config-invalid-format');
+}
+
 export function Editor({ api, entry, initial, info, t, label, create = false, onSaved }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const secretFields = credentialFields(info.schema);
@@ -174,6 +196,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
   const [fallback, setFallback] = useState(false);
   const [error, setError] = useState(null);
   const [fieldErrors, setFieldErrors] = useState([]);
+  const fieldMessages = new Map(fieldErrors.map(({ id, message }) => [id, message]));
   const [busy, setBusy] = useState(false);
   const [secretVersion, setSecretVersion] = useState(0);
   const [draftVersion, setDraftVersion] = useState(0);
@@ -258,8 +281,12 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     const form = event.currentTarget;
     const invalid = [...form.elements].filter(input => input.willValidate && !input.validity.valid);
     if (invalid.length) {
-      setError({ status: 422 });
-      setFieldErrors(invalid.map(input => ({ id: input.id, name: input.labels?.[0]?.textContent ?? t('config-invalid-field') })));
+      setError({ code: 'invalid_fields' });
+      setFieldErrors(invalid.map(input => ({
+        id: input.id,
+        name: input.labels?.[0]?.textContent ?? t('config-invalid-field'),
+        message: fieldMessage(input, t),
+      })));
       return;
     }
     setError(null);
@@ -270,6 +297,17 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     }
     const method = create ? 'POST' : event.nativeEvent.submitter?.value === 'replace' || !canPatch ? 'PUT' : 'PATCH';
     void submit(method, form);
+  };
+  const updateFieldErrors = event => {
+    if (showSecrets) setReview(false);
+    const input = event.target;
+    if (!fieldMessages.has(input.id)) return;
+    const remaining = fieldErrors.flatMap(field => {
+      if (field.id !== input.id) return [field];
+      return input.validity.valid ? [] : [{ ...field, message: fieldMessage(input, t) }];
+    });
+    setFieldErrors(remaining);
+    if (!remaining.length) setError(null);
   };
   return <>
     <Feedback error={error} fields={fieldErrors} t={t} />
@@ -285,15 +323,15 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       setError(null);
       setReview(false);
     }}>{t('config-review-current')}</button>}
-    <form noValidate onSubmit={validateForm} onChange={() => { if (showSecrets) setReview(false); }}>
+    <form noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
       <fieldset disabled={busy}>
         <legend>{t(create ? 'config-create-fields' : 'config-settings')}</legend>
         {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
           schema={info.schema} draft={draft} effective={effective ? publicAuthored(sparse(effective, true), secretFields) : undefined}
           sources={effective?.body?.meta?.sources} profile={profile} t={t} label={label} api={api}
-          base={resource.url} update={update} readOnly={!writable} /> : null}
+          base={resource.url} update={update} readOnly={!writable} fieldMessages={fieldMessages} /> : null}
         {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
-          field={field} flags={resource.body.meta?.credentials} create={create} t={t}
+          field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}
           name={label({ profile, pointer: pointer(field.tokens), key: field.key }) ?? t('config-credential')} />)}</div>}
         {review && (patch.length > 0 || showSecrets) && <Review patch={patch} t={t} label={label} profile={profile} />}
         {review && showSecrets && <p>{t('config-credential-confirm')}</p>}

@@ -153,7 +153,20 @@ test('create and remove a port through the advertised collection and member', as
   await page.getByText('Controller ports', { exact: true }).click();
   await page.getByText('Add a member', { exact: true }).click();
   await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
-  await page.getByRole('textbox', { name: 'Port display name', exact: true }).fill('Two meter repeater');
+  const displayName = page.getByRole('textbox', { name: 'Port display name', exact: true });
+  const reason = 'Provide a value for this field.';
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  const summary = page.getByRole('alert');
+  await expect(summary).toContainText(reason);
+  await expect(displayName).toHaveAttribute('aria-invalid', 'true');
+  await expect(displayName).toHaveAccessibleDescription(reason);
+  await summary.getByRole('link', { name: 'Port display name', exact: true }).press('Enter');
+  await expect(displayName).toBeFocused();
+  expect(calls).toHaveLength(0);
+
+  await displayName.fill('Two meter repeater');
+  await expect(summary).toHaveCount(0);
+  await expect(displayName).not.toHaveAttribute('aria-invalid', 'true');
   await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Create member' }).click();
   await expect(page.getByText(/Desired revision.*fixture-2/)).toBeVisible();
@@ -165,6 +178,27 @@ test('create and remove a port through the advertised collection and member', as
   await page.getByRole('button', { name: 'Confirm resource removal' }).click();
   await expect(page.getByText(/Desired revision.*fixture-3/)).toBeVisible();
   expect(calls[1]).toMatchObject({ method: 'DELETE', pathname: portPath, etag: '"fixture-2"' });
+});
+
+test('a draft preview wraps unbroken values at 320 pixels with enlarged text', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await installAuthoring(page);
+  await page.goto('/?view=configuration');
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+  await page.getByText('Controller ports', { exact: true }).click();
+  await page.getByText('Add a member', { exact: true }).click();
+  await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
+  const name = 'Repeater'.repeat(12);
+  await page.getByRole('textbox', { name: 'Port display name', exact: true }).fill(name);
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  const preview = page.locator('pre').filter({ hasText: name });
+  await expect(preview).toBeVisible();
+  const size = await preview.evaluate(element => ({
+    viewport: window.innerWidth,
+    pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    previewOverflow: element.scrollWidth - element.clientWidth,
+  }));
+  expect(size).toEqual({ viewport: 320, pageOverflow: 0, previewOverflow: 0 });
 });
 
 const accountId = 'f366a54f-92a6-4754-a371-598c009e6722';
