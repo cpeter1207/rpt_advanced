@@ -298,12 +298,15 @@ function DynamicRow({ schema, entries, context, update, path }) {
   const keySchema = schemaNode(root, schema.propertyNames);
   const descriptor = Object.entries(schema.patternProperties ?? {}).find(([pattern]) => new RegExp(pattern).test(key))?.[1]
     ?? schema.additionalProperties;
-  const valid = key.length && !entries.includes(key) && isObject(descriptor) &&
+  const reserved = keySchema.not?.enum?.includes(key);
+  const message = reserved ? t('config-map-key-reserved') : undefined;
+  const valid = key.length && !reserved && !entries.includes(key) && isObject(descriptor) &&
     (!keySchema.pattern || new RegExp(keySchema.pattern).test(key)) &&
     key.length >= (keySchema.minLength ?? 0) && key.length <= (keySchema.maxLength ?? Infinity);
   return <div>
     <label htmlFor={id}>{t('config-map-key')}</label>{' '}
-    <input id={id} value={key} onChange={event => setKey(event.target.value)} />
+    <input id={id} value={key} {...fieldErrorAttributes(id, message)} onChange={event => setKey(event.target.value)} />
+    <FieldError id={id} message={message} />
     <button type="button" disabled={!valid} onClick={() => {
       const defaults = fieldDefault(root, descriptor);
       const members = schemaNode(root, schemaNode(root, descriptor).properties?.members);

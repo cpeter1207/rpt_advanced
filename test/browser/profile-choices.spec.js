@@ -97,6 +97,44 @@ test('carrier pin controls follow the advertised source domain', async ({ page }
   ] }]);
 });
 
+test('Hamlib options exclude controller-owned keys and preserve valid option values as text', async ({ page }) => {
+  const calls = await profileFixture(page, {
+    name: 'control', section: 'control', onPort: true, properties: $defs.radio.properties.control.properties,
+    configuration: { backend: 'hamlib', hamlib: { options: {} } },
+  });
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'Rig control');
+  const options = panel.getByRole('group', { name: 'Options', exact: true });
+  const key = options.getByRole('textbox', { name: 'New member key', exact: true });
+  const add = options.getByRole('button', { name: 'Add named member', exact: true });
+  const reason = 'This key is reserved. Enter a different key.';
+  const error = options.getByText(reason, { exact: true });
+
+  for (const reserved of ['timeout', 'retry', 'timeout_retry', 'rig_pathname']) {
+    await key.fill(reserved);
+    await expect(add).toBeDisabled();
+    await expect(key).toHaveAttribute('aria-invalid', 'true');
+    await expect(key).toHaveAccessibleDescription(reason);
+    await expect(error).toBeVisible();
+  }
+  await key.fill('serial_speed');
+  await expect(add).toBeEnabled();
+  await expect(key).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(key).toHaveAccessibleDescription('');
+  await expect(error).toHaveCount(0);
+  await add.press('Enter');
+  await options.getByRole('textbox', { name: 'serial_speed', exact: true }).fill('19200');
+
+  await panel.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
+  await expect(panel.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"profile-draft"', body: [
+    { op: 'add', path: '/configuration/hamlib/options/serial_speed', value: '19200' },
+  ] }]);
+});
+
 test('memory offset accepts disabled zero and requires a positive MHz value when enabled', async ({ page }) => {
   const calls = await profileFixture(page, {
     name: 'memories', section: 'memories', properties: { entries: $defs.radio.properties.memories },

@@ -37,6 +37,7 @@ config-row-add = Add a row to { $name }
 config-frequency-lower = Lower frequency (MHz)
 config-frequency-upper = Upper frequency (MHz)
 config-map-key = New member key
+config-map-key-reserved = This key is reserved. Enter a different key.
 config-map-add = Add named member
 config-action = Action
 config-action-variant = Action options
