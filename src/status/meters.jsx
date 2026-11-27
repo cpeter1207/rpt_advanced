@@ -41,7 +41,14 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
   const [timed, setTimed] = useState(null);
   const timeline = media?.timeline;
   const now = useClock(timeline && !frozen ? 50 : 250, pausedAt);
-  const view = frozen?.cut ?? cut;
+  const hasCut = cut != null;
+  // A frozen readout is only valid while the current scope still has a cut.
+  const view = hasCut ? frozen?.cut ?? cut : null;
+  useEffect(() => {
+    if (hasCut) return;
+    setFrozen(null);
+    setAnnouncement(null);
+  }, [hasCut]);
   const stages = meterStages(view?.status?.ports?.[portId]);
   const chosen = stages.find(({ key }) => picked === key)
     ?? stages.find(({ reading }) => reading) ?? stages[0];
@@ -112,6 +119,6 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
       }}>{t('status-freeze-meters')}</button>
       <button type="button" onClick={readCurrentLevels}>{t('status-read-levels')}</button>
     </> : <p>{t('status-no-stages')}</p>}
-    <div role="status">{announcement?.text}</div>
+    <div role="status">{hasCut ? announcement?.text : null}</div>
   </section>;
 }
