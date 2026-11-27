@@ -598,6 +598,49 @@ test("a rejected RTP sender retires the grant and mutes without sending a lease"
   }
 })
 
+test("a rejected sender from a stopped transmission cannot cancel the next grant", async () => {
+  const { owner, peer, track } = fixture()
+  const pendingSender = Promise.withResolvers()
+  let first = true
+  peer.replaceTrack = async nextTrack => {
+    if (nextTrack && first) {
+      first = false
+      return pendingSender.promise
+    }
+    peer.sending = nextTrack
+  }
+  try {
+    await owner.connect("transceive")
+    await until(() => peer.remoteDescription)
+    const { control, timing } = peer.channels
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => owner.view().canTalk)
+
+    owner.startTalk()
+    control.receive({ type: "talk_granted", grant: "1", epoch: "1" })
+    assert.equal(owner.view().talk, "granted")
+    owner.stopTalk()
+    assert.equal(track.enabled, false)
+
+    owner.startTalk()
+    control.receive({ type: "talk_granted", grant: "2", epoch: "2" })
+    assert.equal(owner.view().talk, "granted")
+    pendingSender.reject(new DOMException("Previous sender rejected track", "InvalidModificationError"))
+    await pause(0)
+    assert.equal(owner.view().talk, "granted")
+    assert.equal(track.enabled, true)
+    assert.equal(peer.sending, track)
+    assert.deepEqual(timing.sent, [])
+    assert.deepEqual(control.sent.filter(({ type }) => type === "release_talk"), [
+      { type: "release_talk", grant: "1", epoch: "1" },
+    ])
+  } finally {
+    pendingSender.resolve()
+    owner.close()
+    peer.channels.control?.finishClosing()
+  }
+})
+
 async function leaseTalk({ owner, peer }, beforeRequest) {
   await owner.connect("transceive")
   await until(() => peer.remoteDescription)
