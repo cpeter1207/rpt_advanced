@@ -1,0 +1,17 @@
+name: Real browser qualification
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Browser runner or real device
+        type: choice
+        required: true
+        options: [linux, macos, ios, android]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  qualification:
+    uses: cpeter1207/rpt-advanced-console-workflows/.github/workflows/browser-qualification.yml@main
+    with:
+      target: ${{ inputs.target }}

@@ -1,0 +1,12 @@
+name: Private console release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  checks: read
+  contents: write
+  packages: read
+  pull-requests: read
+jobs:
+  release:
+    uses: cpeter1207/rpt-advanced-console-workflows/.github/workflows/release.yml@main
