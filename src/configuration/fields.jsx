@@ -184,7 +184,12 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   </div>;
 }
 
-function ArrayRows({ schema, value, update, context, path, name }) {
+function scanMemberList(context, key, schema) {
+  return context.profile === 'scan-lists' && key === 'members' && schema.type === 'array' &&
+    schema.minItems === 1 && schemaNode(context.root, schema.items).type === 'integer';
+}
+
+function ArrayRows({ schema, value, update, context, path, name, scanMembers }) {
   const id = useId();
   const next = useRef(value.length);
   const [identities, setIdentities] = useState(() => value.map((_, index) => index));
@@ -204,7 +209,7 @@ function ArrayRows({ schema, value, update, context, path, name }) {
     <legend>{name}</legend>
     <ol>
       {value.map((entry, index) => <li key={identities[index] ?? index}>
-        <Field node={item} path={[...path, index]} name={t('config-row', { index: index + 1 })}
+        <Field node={item} path={[...path, index]} name={t(scanMembers ? 'config-scan-memory-row' : 'config-row', { index: index + 1 })}
           value={entry} context={rowContext} required update={next => {
             const rows = [...value];
             rows[index] = next;
@@ -227,7 +232,7 @@ function ArrayRows({ schema, value, update, context, path, name }) {
     {editable && <button id={id} type="button" disabled={value.length >= (schema.maxItems ?? Infinity)}
       onClick={() => {
         setIdentities([...identities, next.current++]);
-        update([...value, fieldDefault(root, item)]);
+        update([...value, scanMembers ? null : fieldDefault(root, item)]);
       }}>{t('config-row-add', { name })}</button>}
   </fieldset>;
 }
@@ -246,7 +251,9 @@ function DynamicRow({ schema, entries, context, update, path }) {
     <label htmlFor={id}>{t('config-map-key')}</label>{' '}
     <input id={id} value={key} onChange={event => setKey(event.target.value)} />
     <button type="button" disabled={!valid} onClick={() => {
-      update([...path, key], fieldDefault(root, descriptor));
+      const defaults = fieldDefault(root, descriptor);
+      const members = schemaNode(root, schemaNode(root, descriptor).properties?.members);
+      update([...path, key], scanMemberList(context, 'members', members) ? { ...defaults, members: [null] } : defaults);
       setKey('');
     }}>{t('config-map-add')}</button>
   </div>;
@@ -434,7 +441,11 @@ function Field({ node, path, name, value, effective, context, required, update }
         <button type="button" onClick={() => update(undefined)}>{t('config-inherit-group', { name })}</button>}
     </fieldset>;
   }
-  const activate = () => update(effective === undefined ? fieldDefault(root, schema) : structuredClone(effective));
+  const scanMembers = scanMemberList(context, path.at(-1), schema);
+  const activate = () => {
+    if (effective !== undefined) return update(structuredClone(effective));
+    update(scanMembers ? [null] : fieldDefault(root, schema));
+  };
   const inherited = <EffectiveValue context={context} effective={effective} path={path} />;
   if (!editable) return <div><strong>{name}</strong>{effective !== undefined ? inherited :
     <p>{valueText(value, t) ?? t('config-not-set')}</p>}</div>;
@@ -448,7 +459,7 @@ function Field({ node, path, name, value, effective, context, required, update }
   const pinDomains = path.at(-1) === 'pin' ? (schema.oneOf ?? []).map(branch => schemaNode(root, branch)) : [];
   let editor;
   if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
-    update={update} context={context} path={path} name={name} />;
+    update={update} context={context} path={path} name={name} scanMembers={scanMembers} />;
   else if (commandOptions.size) editor = <CommandChoice options={commandOptions}
     value={value} update={update} path={path} name={name} context={context} />;
   else if (pinDomains.length && pinDomains.every(branch => branch.type === 'object' &&

@@ -28,6 +28,7 @@ config-not-set = Unavailable
 config-level-slider = Adjust { $name }
 config-tone-presets = Presets for { $name }
 config-row = Row { $index }
+config-scan-memory-row = Memory number for row { $index }
 config-row-up = Move row { $index } up
 config-row-down = Move row { $index } down
 config-row-remove = Remove row { $index }
