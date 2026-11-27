@@ -24,7 +24,7 @@ const write = (type, schema) => ({
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
   normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false,
-  uncertainAudioWrite = false, beforeAudioReceipt } = {}) {
+  uncertainAudioWrite = false, beforeAudioReceipt, receiptRevision } = {}) {
   const calls = [];
   let revision = 1;
   let siteName = 'Fixture station';
@@ -57,7 +57,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     '/configuration/ports/{port}/': { get: {}, delete: write() },
   };
   function receipt(self, up) {
-    return { desired_revision: 'fixture-' + revision,
+    return { desired_revision: receiptRevision ?? 'fixture-' + revision,
       _links: { self: link(self), up: link(up), 'rpt:changes': link(changesPath) } };
   }
   const resources = {
@@ -355,6 +355,41 @@ test('advertised PUT replaces the public resource even when effective values are
   expect(calls).toHaveLength(1);
   expect(calls[0]).toMatchObject({ method: 'PUT', pathname: audioPath, etag: validator(1),
     body: { configuration: { enabled: true, input_gain_db: 3.5 } } });
+});
+
+test('activation distinguishes UUID revisions without displaying their identifiers', async ({ page }) => {
+  const previous = 'c910e75f-1fe1-4050-bb8c-f550db071695';
+  const desired = 'd000745b-db07-45c7-88c4-331f16f5d209';
+  const revisions = new RegExp(previous + '|' + desired, 'i');
+  let adopted = false;
+  const calls = await installAuthoring(page, { receiptRevision: desired, changes: () => ({ status: {
+    active_revision: adopted ? desired : previous,
+    desired_revision: desired,
+    storage: 'ready',
+    historical_activation: adopted ? 'confirmed' : 'pending',
+  } }) });
+  await saveAudioChange(page);
+
+  const notice = page.getByRole('status').filter({ hasText: 'Settings saved.' });
+  const previousActive = notice.getByText('The controller reports a different active configuration.', { exact: true });
+  const waiting = notice.getByText('Waiting for activation of this revision.', { exact: true });
+  const active = notice.getByText('The saved settings are active.', { exact: true });
+  await expect(notice.getByText('Settings saved.', { exact: true })).toHaveCount(1);
+  await expect(previousActive).toBeVisible();
+  await expect(waiting).toBeVisible();
+  await expect(active).toHaveCount(0);
+  await expect(page.locator('body')).not.toContainText(revisions);
+  expect(await notice.ariaSnapshot()).not.toMatch(revisions);
+
+  adopted = true;
+  await page.getByRole('button', { name: 'Refresh activation status', exact: true }).click();
+  await expect(active).toBeVisible();
+  await expect(previousActive).toHaveCount(0);
+  await expect(waiting).toHaveCount(0);
+  await expect(notice.getByText('Settings saved.', { exact: true })).toHaveCount(1);
+  await expect(page.locator('body')).not.toContainText(revisions);
+  expect(await notice.ariaSnapshot()).not.toMatch(revisions);
+  expect(calls).toHaveLength(1);
 });
 
 test('activation shows the last active revision and reports a storage fault after adoption', async ({ page }) => {

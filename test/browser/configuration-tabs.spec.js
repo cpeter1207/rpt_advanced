@@ -42,11 +42,24 @@ test('configuration tabs select on Enter, load on demand and keep an edited draf
   await expect(tabs.getByRole('tab')).toHaveCount(2);
   await expect(general).toHaveAttribute('aria-selected', 'true');
   await general.focus();
-  await general.press('ArrowRight');
-  await expect(radio).toBeFocused();
-  await expect(radio).toHaveAttribute('aria-selected', 'false');
+  for (const [key, focused, other] of [
+    ['ArrowLeft', radio, general],
+    ['ArrowRight', general, radio],
+    ['ArrowRight', radio, general],
+    ['ArrowLeft', general, radio],
+  ]) {
+    await page.keyboard.press(key);
+    await expect(focused).toBeFocused();
+    await expect(focused).toHaveAttribute('tabindex', '0');
+    await expect(other).toHaveAttribute('tabindex', '-1');
+    await expect(general).toHaveAttribute('aria-selected', 'true');
+    await expect(radio).toHaveAttribute('aria-selected', 'false');
+  }
+  await expect(page.getByRole('tabpanel', { name: 'General' })).toBeVisible();
   expect(requested).not.toContain(rx);
-  await radio.press('Enter');
+  await page.keyboard.press('End');
+  await expect(radio).toBeFocused();
+  await page.keyboard.press('Enter');
   await expect(radio).toHaveAttribute('aria-selected', 'true');
   const radioPanel = page.getByRole('tabpanel', { name: 'Radio & Audio' });
   await expect(radioPanel.getByRole('option', { name: /^(Interface|Rig control)$/ })).toHaveCount(0);
@@ -57,13 +70,19 @@ test('configuration tabs select on Enter, load on demand and keep an edited draf
   await input.fill('-12');
 
   await radio.focus();
-  await radio.press('Home');
-  await general.press('Space');
+  await page.keyboard.press('Home');
+  await expect(general).toBeFocused();
+  await expect(radio).toHaveAttribute('aria-selected', 'true');
+  await expect(input).toHaveValue('-12');
+  await page.keyboard.press('Space');
+  await expect(general).toHaveAttribute('aria-selected', 'true');
   await expect(radioPanel).toHaveCount(0);
   await expect(page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true })).toHaveCount(0);
-  await general.press('End');
+  await page.keyboard.press('End');
   await expect(radio).toBeFocused();
-  await radio.press('Space');
+  await expect(general).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Space');
+  await expect(radio).toHaveAttribute('aria-selected', 'true');
   await expect(input).toHaveValue('-12');
   await expect(page.getByRole('tabpanel')).toHaveCount(1);
   expect(requested.filter(path => path === rx)).toHaveLength(1);
