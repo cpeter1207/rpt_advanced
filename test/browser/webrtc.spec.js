@@ -11,7 +11,7 @@ const requestBody = (schema = { type: "object" }) => ({ content: {
   "application/json": { schema },
 } })
 
-async function installRadio(page, statusSnapshot) {
+async function installRadio(page, { statusSnapshot, denyMicrophone = false } = {}) {
   await installFixture(page, { statusSnapshot, resources: {
     [root]: { _links: Object.fromEntries(Object.entries({
       "rpt:site": root + "configuration/site/", "rpt:ports": root + "configuration/ports/",
@@ -30,7 +30,7 @@ async function installRadio(page, statusSnapshot) {
     } },
   } })
 
-  await page.addInitScript(() => {
+  await page.addInitScript(({ denyMicrophone }) => {
     let peer, control, timing, answer, offeredDirection, audio, microphone, consolePeer
     const BrowserPeer = window.RTCPeerConnection
     if (BrowserPeer) {
@@ -58,6 +58,9 @@ async function installRadio(page, statusSnapshot) {
     Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
       value: async () => {
         microphoneRequests++
+        if (denyMicrophone && microphoneRequests === 1) {
+          throw new DOMException("Fixture permission denial", "NotAllowedError")
+        }
         const input = stream()
         microphone = input.getAudioTracks()[0]
         return input
@@ -140,7 +143,7 @@ async function installRadio(page, statusSnapshot) {
       },
       state: () => ({ offeredDirection, microphoneRequests, microphoneEnabled: microphone?.enabled, requests, releases, leases }),
     }
-  })
+  }, { denyMicrophone })
   const session = {
     port_id: port, session_id: "fixture-session", ice_generation: "1", phase: "pending",
     _links: {
@@ -238,6 +241,67 @@ test("radio uses timed PTT without a status socket where browser WebRTC is avail
   expect(sockets).toEqual([])
 })
 
+test("microphone permission denial leaves audio playable and allows a keyboard retry", async ({ page }) => {
+  await installRadio(page, { denyMicrophone: true })
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const button = name => page.getByRole("button", { name, exact: true })
+  const radioState = () => page.evaluate(() => window.radioFixture.state())
+
+  await button("Connect to transmit").press("Enter")
+  await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
+  await expect(page.getByText("Permission denied", { exact: true })).toBeVisible()
+  await expect(button("Start transmitting")).toBeDisabled()
+  expect(await radioState()).toMatchObject({ microphoneRequests: 1, requests: [], leases: [] })
+
+  await expect(page.getByText("Select Play audio to begin playback.")).toBeVisible()
+  await button("Play audio").press("Enter")
+  await expect(button("Pause audio")).toBeVisible()
+  await expect(page.getByText("Select Play audio to begin playback.")).toHaveCount(0)
+
+  await button("Enable microphone").press("Enter")
+  await expect(button("Start transmitting")).toBeEnabled()
+  await expect(button("Enable microphone")).toHaveCount(0)
+  await expect(button("Pause audio")).toBeVisible()
+  expect(await radioState()).toMatchObject({
+    microphoneRequests: 2, microphoneEnabled: false, requests: [], leases: [],
+  })
+  await button("Pause audio").press("Enter")
+  await expect(button("Play audio")).toBeVisible()
+  await button("Disconnect").press("Enter")
+  await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
+})
+
+test("signing out releases the active talk lease when HAL cleanup cannot complete", async ({ page }) => {
+  await installRadio(page)
+  await page.route("**/oauth2/**", route => route.fulfill({ status: 204 }))
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const button = name => page.getByRole("button", { name, exact: true })
+  const radioState = () => page.evaluate(() => window.radioFixture.state())
+  await button("Connect to transmit").click()
+  const start = button("Start transmitting")
+  await expect(start).toBeEnabled()
+  await start.press("Enter")
+  await expect.poll(async () => (await radioState()).requests.length).toBe(1)
+  await page.evaluate(() => window.radioFixture.grants())
+  await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+  await page.evaluate(() => window.radioFixture.observe())
+  await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(0)
+  expect((await radioState()).microphoneEnabled).toBe(true)
+
+  await page.route(url => url.pathname === member && url.searchParams.has("ice_generation"), route => route.abort())
+  const signOut = page.waitForRequest(request => new URL(request.url()).pathname === "/oauth2/sign_out")
+  await page.getByRole("link", { name: "Sign out", exact: true }).press("Enter")
+  await signOut
+  await expect.poll(async () => (await radioState()).releases).toEqual([
+    { type: "release_talk", grant: "1", epoch: "1" },
+  ])
+  expect((await radioState()).microphoneEnabled).toBe(false)
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible()
+  await expect(button("Stop transmitting")).toHaveCount(0)
+})
+
 test.describe("radio touch", () => {
   test.use({ hasTouch: true })
 
@@ -276,9 +340,9 @@ test("a matching codec meter aligns with the real receiving audio track", async 
   const streamHref = "/api/v1/status/stream/"
   let stream
   await page.routeWebSocket("**" + streamHref + "**", socket => { stream = socket })
-  await installRadio(page, (_selection, snapshot) => ({
+  await installRadio(page, { statusSnapshot: (_selection, snapshot) => ({
     ...snapshot, _links: { "rpt:status-stream": { href: streamHref } },
-  }))
+  }) })
   await page.goto("/?view=radio&port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await page.getByRole("button", { name: "Listen", exact: true }).click()

@@ -185,6 +185,67 @@ test("a muted microphone cannot start another request; channel loss closes the o
   }
 })
 
+
+test("microphone permission can be retried without starting a talk request", async () => {
+  const { owner, peer, track } = fixture()
+  const getUserMedia = owner.browser.mediaDevices.getUserMedia
+  owner.browser.mediaDevices.getUserMedia = async () => {
+    throw new DOMException("Fixture permission denial", "NotAllowedError")
+  }
+  try {
+    await owner.connect("transceive")
+    await until(() => peer.remoteDescription)
+    const { control, timing } = peer.channels
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => owner.view().microphone === "denied")
+    assert.equal(owner.view().phase, "connected")
+    assert.equal(owner.view().canTalk, false)
+    owner.startTalk()
+    assert.deepEqual(control.sent, [])
+
+    owner.browser.mediaDevices.getUserMedia = getUserMedia
+    await owner.openMicrophone()
+    assert.equal(owner.view().microphone, "ready")
+    assert.equal(owner.view().canTalk, true)
+    assert.equal(track.enabled, false)
+    assert.deepEqual(control.sent, [])
+    assert.deepEqual(timing.sent, [])
+  } finally {
+    owner.close()
+  }
+})
+
+test("a permission result arriving after page teardown cannot restore microphone state", async (t) => {
+  for (const allowed of [true, false]) {
+    await t.test(allowed ? "late approval stops its microphone track" : "late denial leaves microphone retired", async () => {
+      const { owner, peer, track, writes } = fixture()
+      const { promise, resolve, reject } = Promise.withResolvers()
+      owner.browser.mediaDevices.getUserMedia = () => promise
+      try {
+        await owner.connect("transceive")
+        await until(() => peer.remoteDescription)
+        const { control, timing } = peer.channels
+        control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+        assert.equal(owner.view().microphone, "requesting")
+
+        owner.browser.window.dispatchEvent(new Event("pagehide"))
+        assert.equal(owner.view().closed, true)
+        assert.equal(writes.at(-1).method, "DELETE")
+        if (allowed) resolve({ getTracks: () => [track], getAudioTracks: () => [track] })
+        else reject(new DOMException("Fixture permission denial", "NotAllowedError"))
+        await new Promise(setImmediate)
+        assert.equal(owner.view().microphone, "idle")
+        assert.equal(owner.view().canTalk, false)
+        assert.deepEqual(control.sent, [])
+        assert.deepEqual(timing.sent, [])
+        if (allowed) assert.equal(track.readyState, "ended")
+      } finally {
+        owner.close()
+      }
+    })
+  }
+})
+
 test("an ICE restart fetches fresh browser credentials before making an offer", async () => {
   let fetches = 0
   const getIceServers = async ({ signal }) => {
