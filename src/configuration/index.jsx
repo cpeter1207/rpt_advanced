@@ -145,7 +145,10 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
         <button ref={submitButton} type="submit" disabled={!draft.action?.action}>
           {t(reviewed ? 'connections-action-submit' : 'connections-action-review')}
         </button>
-        {reviewed && <button type="button" onClick={() => setReviewed(null)}>{t('config-cancel')}</button>}
+        {reviewed && <button type="button" onClick={() => {
+          setReviewed(null);
+          submitButton.current?.focus();
+        }}>{t('config-cancel')}</button>}
       </fieldset>
     </form>
   </section>;

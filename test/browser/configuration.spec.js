@@ -1026,7 +1026,22 @@ test('live connection actions preserve the typed target and follow the receipt',
   await mode.selectOption({ label: 'Monitor' });
   const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
   await parameter.fill('000521');
-  await page.getByRole('button', { name: 'Review action' }).click();
+  const review = page.getByRole('button', { name: 'Review action', exact: true });
+  const submit = page.getByRole('button', { name: 'Submit action', exact: true });
+  const cancel = page.getByRole('button', { name: 'Cancel', exact: true });
+  await review.press('Enter');
+  await expect(submit).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(review).toBeFocused();
+  await expect(submit).toHaveCount(0);
+  await expect(parameter).toHaveValue('000521');
+  await expect(mode.locator('option:checked')).toHaveText('Monitor');
+  expect(operations).toHaveLength(0);
+
+  await page.keyboard.press('Enter');
+  await expect(submit).toBeFocused();
   expect(operations).toHaveLength(0);
   await page.getByRole('button', { name: 'Submit action' }).click();
   await expect(page.getByText(/Operation state.*Submitted/)).toBeVisible();
