@@ -4,114 +4,20 @@ import { fieldDefault, setField } from './authoring.js';
 import { ProfileFields } from './fields.jsx';
 import { entityName, publicName } from '../display-names.js';
 import { Fields, useDisplay } from '../status/display.jsx';
-import { Activation, Editor, Feedback, editorData, scopeResource, useRead } from './resource.jsx';
+import { Activation, Feedback, scopeResource, useRead } from './resource.jsx';
+import { ConfigurationTasks, Progress } from './tasks.jsx';
 
-function Progress({ result, t }) {
-  if (result.error) return <Feedback error={result.error} t={t} />;
-  return <p role="status">{t(Object.hasOwn(result, 'data') ? 'config-unavailable' : 'config-loading')}</p>;
-}
-
-function localName(resource, fallback) {
-  return resource?.body?.configuration?.name ?? resource?.body?.key ?? fallback;
-}
-
-function childSections(api, resource, label) {
-  const navigation = new Set(['rpt:sections', 'rpt:changes', 'rpt:status', 'rpt:effective', 'rpt:source',
-    'rpt:maintenance', 'rpt:start-macro', 'rpt:end-macro', 'rpt:warning-macro']);
-  const known = Object.keys(resource.body._links ?? {}).flatMap(rel => {
-    const name = navigation.has(rel) || !rel.startsWith('rpt:') ? undefined : label({ key: rel });
-    return name ? api.links(resource, rel).map(url => [url, name]) : [];
-  });
-  const allowed = new Set(api.links(resource, 'rpt:sections'));
-  return [...new Map(known.filter(([url]) => !allowed.size || allowed.has(url)))];
-}
-
-/** Load each resource on opening its disclosure, preserving siblings' drafts. */
-function Branch({ api, entry, url, name, label, t, onSaved, ancestors = [] }) {
-  const [opened, setOpened] = useState(false);
-  const [version, setVersion] = useState(0);
-  const disclosure = useRef(null);
-  const result = useRead(signal => opened ? api.get(url, { signal }) : undefined, [api, url, opened, version]);
-  const resource = result.data;
-  return <details onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
-    <summary ref={disclosure}>{localName(resource, name)}</summary>
-    {opened && (resource ? <ResourceCard key={version} api={api} entry={entry} resource={resource} t={t} label={label}
-      ancestors={ancestors} onSaved={(receipt, method) => {
-        onSaved(receipt, method);
-        const relation = method === 'POST' ? 'up' : 'self';
-        if (api.links(receipt, relation).includes(url)) {
-          const summary = disclosure.current;
-          const focused = summary?.ownerDocument.activeElement;
-          if (summary && (focused === summary.ownerDocument.body || summary.parentElement.contains(focused))) {
-            summary.focus();
-          }
-          setVersion(value => value + 1);
-        }
-      }} /> : <Progress t={t} result={result} />)}
-  </details>;
-}
-
-function Creation({ api, entry, resource, t, label, onSaved }) {
-  const [open, setOpen] = useState(false);
-  const result = useRead(signal => open ? editorData(api, entry, resource, signal, true) : undefined,
-    [api, entry, resource, open]);
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{t('config-create-member')}</summary>
-    {open && (result.data?.schema
-      ? <Editor api={api} entry={entry} initial={resource} info={result.data} create t={t} label={label} onSaved={onSaved} />
-      : <Progress t={t} result={result} />)}
-  </details>;
-}
-
-function ResourceCard({ api, entry, resource, t, label, onSaved, ancestors = [] }) {
-  const result = useRead(signal => editorData(api, entry, resource, signal), [api, entry, resource]);
-  const state = result.data;
-  const items = api.links(resource, 'item');
-  const canonical = api.links(resource, 'self')[0] ?? resource.url;
-  const lineage = [...ancestors, canonical];
-  const members = items.filter(url => !lineage.includes(url));
-  const sections = childSections(api, resource, label).filter(([url]) => !lineage.includes(url));
-  const inspect = () => {
-    if (!state) return <Progress t={t} result={result} />;
-    if (!state.schema || (!state.schema.properties && state.schema.readOnly)) return null;
-    return <Editor api={api} entry={entry} initial={resource} info={state} t={t} label={label} onSaved={onSaved} />;
-  };
-  return <>
-    {inspect()}
-    {members.length > 0 && <ul>{members.map(url => <li key={url}>
-      <Branch api={api} entry={entry} url={url} name={new URL(url).pathname.split('/').at(-2)}
-        t={t} label={label} onSaved={onSaved} ancestors={lineage} />
-    </li>)}</ul>}
-    {state?.methods.has('POST') && <Creation api={api} entry={entry} resource={resource}
-      t={t} label={label} onSaved={onSaved} />}
-    {sections.length > 0 && <section>
-      <h3>{t('config-sections')}</h3>
-      {sections.map(([url, name]) => <Branch key={url} api={api} entry={entry} url={url} name={name}
-        t={t} label={label} onSaved={onSaved} ancestors={lineage} />)}
-    </section>}
-  </>;
-}
-
-/** Browse the selected scope's authoring graph and maintain resource-local drafts. */
 export function Configuration({ api, entry, scope, t, label }) {
   return <ScopeConfiguration key={scope} api={api} entry={entry} scope={scope} t={t} label={label} />;
 }
 
 function ScopeConfiguration({ api, entry, scope, t, label }) {
   const [receipt, setReceipt] = useState(null);
-  const [version, setVersion] = useState(0);
-  const result = useRead(signal => scopeResource(api, entry, scope, signal), [api, entry, scope, version]);
-  const onSaved = (accepted) => {
-    setReceipt(accepted);
-    if (api.links(accepted, 'self').includes(result.data?.url)) setVersion(value => value + 1);
-  };
-  const [ports] = api.links(entry, 'rpt:ports');
+  const result = useRead(signal => scopeResource(api, entry, scope, signal), [api, entry, scope]);
   return <>
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
-    {result.data ? <ResourceCard key={version} api={api} entry={entry} resource={result.data} t={t} label={label} onSaved={onSaved} />
-      : <Progress result={result} t={t} />}
-    {scope === 'site' && ports && <Branch api={api} entry={entry} url={ports} name={t('config-ports')}
-      label={label} t={t} onSaved={onSaved} />}
+    {result.data ? <ConfigurationTasks api={api} entry={entry} owner={result.data} scope={scope}
+      t={t} label={label} onSaved={setReceipt} /> : <Progress result={result} t={t} />}
   </>;
 }
 

@@ -193,3 +193,22 @@ summary {
 .console-main :is(dl, ul, ol) + button { margin-block-start: .35em; }
 .console-main :is(section, form) button + button { margin-inline-start: .45em; }
 .console-main :is(section, form) > button { margin-block: .2em; }
+
+.config-task-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  margin-block: .8rem;
+}
+.config-task-tabs button[aria-selected="true"] {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+.config-task-tabs button[aria-selected="true"]:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+.config-collection > :is(label, button) { margin-inline-end: .55rem; }
+.config-settings-editor { min-inline-size: 0; overflow-wrap: anywhere; }

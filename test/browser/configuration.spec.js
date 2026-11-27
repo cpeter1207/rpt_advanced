@@ -1,15 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture } from './fixture.js';
+import { installFixture, openConfigurationTask } from './fixture.js';
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';
 const audioPath = sitePath + 'rx/audio/';
-const interfacePath = sitePath + 'interface/';
-const effectiveInterface = mount + '/effective/site/interface/';
 const portsPath = mount + '/configuration/ports/';
 const portId = '23c18c72-3313-453c-a51b-c1ff0591cdb7';
 const portPath = portsPath + portId + '/';
+const interfacePath = portPath + 'interface/';
+const effectiveInterface = interfacePath.replace('/configuration/', '/effective/');
 const changesPath = mount + '/changes/';
 const profilePath = name => mount + '/profiles/' + name + '/';
 const schemaPath = name => mount + '/schemas/' + name + '/';
@@ -22,12 +22,13 @@ const write = (type, schema) => ({
   ...(type && { requestBody: { content: { [type]: schema ? { schema: { $ref: schemaPath(schema) } } : {} } } }),
 });
 
-async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, normalizeAudio = value => value } = {}) {
+async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
+  normalizeAudio = value => value, configuredPort = false } = {}) {
   const calls = [];
   let revision = 1;
   let audio = { enabled: true, input_gain_db: 1 };
   let gpio = { clip_led_pin: null };
-  let port = null;
+  let port = configuredPort ? { key: 'fixture-port', configuration: { name: 'Fixture port', inherit_from: 'site' } } : null;
   const portBody = configuration({
     ...object({ name: { type: 'string', minLength: 1 }, inherit_from: { const: 'site' } }),
     required: ['name', 'inherit_from'],
@@ -44,8 +45,10 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   };
   const media = 'application/hal+json';
   const paths = {
-    '/configuration/site/rx/audio/': { get: {}, patch: write('application/json-patch+json'), put: write(media, 'rx-audio') },
-    '/configuration/site/interface/': { get: {}, patch: write('application/json-patch+json') },
+    '/configuration/site/rx/audio/': { get: {}, put: write(media, 'rx-audio'),
+      ...(patchAudio && { patch: write('application/json-patch+json') }),
+    },
+    '/configuration/ports/{port}/interface/': { get: {}, patch: write('application/json-patch+json') },
     '/configuration/ports/': { get: {}, post: write(media, 'port-collection-create') },
     '/configuration/ports/{port}/': { get: {}, delete: write() },
   };
@@ -74,7 +77,9 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       self: link(portsPath), profile: link(profilePath('port-collection')),
       item: port ? [link(portPath)] : [],
     } }),
-    [portPath]: () => port && ({ ...port, id: portId, _links: { self: link(portPath), profile: link(profilePath('port')) } }),
+    [portPath]: () => port && ({ ...port, id: portId, _links: {
+      self: link(portPath), profile: link(profilePath('port')), 'rpt:interface': link(interfacePath),
+    } }),
     [changesPath]: () => changes ? changes(revision) : ({ status: { active_revision: 'fixture-' + revision,
       desired_revision: 'fixture-' + revision, storage: 'ready', historical_activation: 'confirmed' } }),
   };
@@ -119,7 +124,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       const [{ op, value }] = body;
       gpio = op === 'remove' ? {} : { clip_led_pin: value };
       revision++;
-      return route.fulfill({ status: 202, json: receipt(interfacePath, sitePath) });
+      return route.fulfill({ status: 202, json: receipt(interfacePath, portPath) });
     }
     if (method === 'POST' && pathname === portsPath) {
       port = body;
@@ -144,7 +149,7 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
     Object.defineProperty(document, 'cookie', { writable: true, value: '__Host-rpt-csrf=' + token });
   }, firstToken);
   await page.goto('/?view=configuration');
-  await page.getByText('RX audio', { exact: true }).click();
+  await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await page.getByRole('checkbox', { name: 'Enable receive audio' }).uncheck();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Review draft' }).click();
@@ -163,17 +168,24 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
   expect(calls.map(({ body, etag }) => ({ body, etag }))).toEqual(['"fixture-1"', '"fixture-2"'].map(etag => ({
     etag, body: [{ op: 'replace', path: '/configuration/enabled', value: false }],
   })));
-  await page.getByRole('button', { name: /Use inherited value for.*Enable receive audio/ }).click();
+  await page.getByRole('button', { name: 'Reset to Defaults', exact: true }).click();
+  await expect(page.getByText('The controller will resolve this default when you save.')).toHaveCount(2);
+  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toHaveCount(0);
+  await expect(page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true })).toHaveCount(0);
+  expect(calls).toHaveLength(2);
   await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByText(/Active revision.*fixture-4/)).toBeVisible();
-  expect(calls[2].body).toEqual([{ op: 'remove', path: '/configuration/enabled' }]);
+  expect(calls[2].body).toEqual([
+    { op: 'remove', path: '/configuration/enabled' },
+    { op: 'remove', path: '/configuration/input_gain_db' },
+  ]);
   expect(calls.map(({ csrf }) => csrf)).toEqual([firstToken, secondToken, secondToken]);
 });
 
 async function saveAudioChange(page) {
   await page.goto('/?view=configuration');
-  await page.getByText('RX audio', { exact: true }).click();
+  await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await page.getByRole('checkbox', { name: 'Enable receive audio' }).uncheck();
   await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
@@ -183,7 +195,7 @@ test('a stale save blocks another write until the current settings can be review
   let readable = false;
   const calls = await installAuthoring(page, { stale: true, audioReadStatus: revision => revision > 1 && !readable ? 503 : undefined });
   await page.goto('/?view=configuration');
-  await page.getByText('RX audio', { exact: true }).click();
+  await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   const enable = page.getByRole('checkbox', { name: 'Enable receive audio' });
   await enable.uncheck();
   await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
@@ -191,7 +203,6 @@ test('a stale save blocks another write until the current settings can be review
   await save.press('Enter');
   await expect(page.getByRole('alert')).toContainText('The configuration changed and the current values could not be read.');
   await expect(save).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Replace the entire resource' })).toBeDisabled();
   await expect(enable).not.toBeChecked();
   expect(calls).toHaveLength(1);
 
@@ -214,14 +225,14 @@ test('a stale save blocks another write until the current settings can be review
 });
 
 test('advertised PUT replaces the public resource even when effective values are unavailable', async ({ page }) => {
-  const calls = await installAuthoring(page, { effectiveAudioStatus: revision => revision === 1 ? 503 : 404 });
+  const calls = await installAuthoring(page, { patchAudio: false, effectiveAudioStatus: revision => revision === 1 ? 503 : 404 });
   await page.goto('/?view=configuration');
-  await page.getByText('RX audio', { exact: true }).click();
+  await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   await gain.fill('3.5');
   await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Replace the entire resource', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
   await expect(page.getByText(/Active revision.*fixture-2/)).toBeVisible();
   await expect(gain).toHaveValue('3.5');
   await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeChecked();
@@ -308,8 +319,8 @@ test('a normalized save displays the controller value without replaying the draf
 test('create and remove a port through the advertised collection and member', async ({ page }) => {
   const calls = await installAuthoring(page);
   await page.goto('/?view=configuration');
-  await page.getByText('Controller ports', { exact: true }).click();
-  await page.getByText('Add a member', { exact: true }).click();
+  await openConfigurationTask(page, 'General', 'Controller ports');
+  await page.getByRole('button', { name: 'Add port', exact: true }).click();
   await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
   const displayName = page.getByRole('textbox', { name: 'Port display name', exact: true });
   const reason = 'Provide a value for this field.';
@@ -341,7 +352,7 @@ test('create and remove a port through the advertised collection and member', as
   await expect(page.getByText(/Desired revision.*fixture-2/)).toBeVisible();
   expect(calls).toEqual([{ method: 'POST', pathname: portsPath, etag: '"fixture-1"',
     body: { key: 'two meters', configuration: { name: 'Two meter repeater', inherit_from: 'site' } } }]);
-  await page.getByText(portId, { exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Two meter repeater' })).toBeVisible();
   await page.getByRole('button', { name: 'Remove resource' }).click();
   expect(calls).toHaveLength(1);
   await page.getByRole('button', { name: 'Confirm resource removal' }).click();
@@ -354,8 +365,8 @@ test('a draft preview wraps unbroken values at 320 pixels with enlarged text', a
   await installAuthoring(page);
   await page.goto('/?view=configuration');
   await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
-  await page.getByText('Controller ports', { exact: true }).click();
-  await page.getByText('Add a member', { exact: true }).click();
+  await openConfigurationTask(page, 'General', 'Controller ports');
+  await page.getByRole('button', { name: 'Add port', exact: true }).click();
   await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
   const name = 'Repeater'.repeat(12);
   await page.getByRole('textbox', { name: 'Port display name', exact: true }).fill(name);
@@ -370,10 +381,10 @@ test('a draft preview wraps unbroken values at 320 pixels with enlarged text', a
   expect(size).toEqual({ viewport: 320, pageOverflow: 0, previewOverflow: 0 });
 });
 
-test('the clip LED can use a numbered or named pin, disable locally, or inherit', async ({ page }) => {
-  const calls = await installAuthoring(page);
-  await page.goto('/?view=configuration');
-  await page.getByText('Interface', { exact: true }).click();
+test('the clip LED can use a numbered or named pin and Reset preserves its binding', async ({ page }) => {
+  const calls = await installAuthoring(page, { configuredPort: true });
+  await page.goto('/?view=configuration&port=' + portId);
+  await openConfigurationTask(page, 'Radio & Audio', 'Interface');
   const type = page.getByRole('combobox', { name: /Value type for.*Clip led pin/ });
   const numeric = page.getByRole('spinbutton', { name: 'Clip led pin', exact: true });
   const text = page.getByRole('textbox', { name: 'Clip led pin', exact: true });
@@ -405,11 +416,10 @@ test('the clip LED can use a numbered or named pin, disable locally, or inherit'
   await expect(numeric).toHaveCount(0);
   await save(4);
 
-  await page.getByRole('button', { name: /Use inherited value for.*Clip led pin/ }).click();
-  await save(5);
-  await expect(page.getByRole('button', { name: /Override.*Clip led pin/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Reset to Defaults', exact: true })).toBeDisabled();
+  await expect(type).toHaveValue('null');
   expect(calls.map(({ method, pathname, etag, body }) => ({ method, pathname, etag, body }))).toEqual([
-    { op: 'replace', value: 4 }, { op: 'replace', value: '004' }, { op: 'replace', value: null }, { op: 'remove' },
+    { op: 'replace', value: 4 }, { op: 'replace', value: '004' }, { op: 'replace', value: null },
   ].map((change, index) => ({ method: 'PATCH', pathname: interfacePath, etag: validator(index + 1),
     body: [{ ...change, path: '/configuration/gpio/clip_led_pin' }] })));
 });
@@ -538,9 +548,8 @@ test('credential edits omit, mask, replace and clear while refreshing the valida
   const synthetic = globalThis.crypto.randomUUID();
   const { credentials, credentialReads } = await installPortManagement(page, synthetic);
   await page.goto('/?view=configuration&port=' + portId);
-  await page.getByText('EchoLink', { exact: true }).click();
-  await page.getByText(accountId, { exact: true }).click();
-  await page.getByText('Credentials', { exact: true }).click();
+  await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
+  await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
   await expect(page.getByText('Credential configured', { exact: true })).toBeVisible();
   const review = page.getByRole('button', { name: 'Review draft' });
   const save = page.getByRole('button', { name: 'Save changes' });
@@ -616,9 +625,8 @@ async function mailboxCredentials(page, replacement) {
     } });
   });
   await page.goto('/?view=configuration');
-  await page.getByText('Mailboxes', { exact: true }).click();
-  await page.getByText(id, { exact: true }).click();
-  await page.getByText('Credentials', { exact: true }).click();
+  await openConfigurationTask(page, 'Messages & Automation', 'Mailboxes');
+  await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
   return calls;
 }
 

@@ -33,3 +33,17 @@ export async function installFixture(page, { statusSnapshot, resources: extraRes
     await route.fulfill({ status: body ? 200 : 404, json: body ?? {} });
   });
 }
+
+
+// Open the named operator task, then select its settings only when it offers a choice.
+export async function openConfigurationTask(page, tab, settings) {
+  await page.getByRole('tab', { name: tab, exact: true }).click();
+  const panel = page.getByRole('tabpanel', { name: tab, exact: true });
+  if (settings) {
+    const picker = panel.getByRole('combobox', { name: 'Settings to edit', exact: true });
+    const heading = panel.getByRole('heading', { name: settings, exact: true });
+    await picker.or(heading).first().waitFor();
+    if (await picker.count()) await picker.selectOption({ label: settings });
+  }
+  return panel;
+}

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, port } from './fixture.js';
+import { installFixture, openConfigurationTask, port } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const mount = '/api/v1';
@@ -10,6 +10,9 @@ const siteProtocols = site + 'protocol-defaults/';
 const portProtocols = portRoute + 'protocols/';
 const defaults = siteProtocols + 'echolink/';
 const accounts = portProtocols + 'echolink/';
+const allstarlink = portProtocols + 'allstarlink/';
+const phonePatch = portProtocols + 'phone-patch/';
+const permanentGroups = site + 'permanent-groups/';
 const account = '6dba1699-7a45-4e7c-9c80-55f08bd1da6c';
 const member = accounts + account + '/';
 const changes = mount + '/changes/';
@@ -37,6 +40,7 @@ function methods({ post, remove } = {}) {
 
 async function optionalEchoLink(page, syntheticPassword) {
   const writes = [];
+  const requested = [];
   const { proxy: _proxy, ...properties } = $defs.echolink.properties;
   const echoDocument = { ...object({ configuration: object(properties) }), required: ['configuration'], $defs };
   const schemas = {
@@ -49,17 +53,26 @@ async function optionalEchoLink(page, syntheticPassword) {
     [mount + '/']: { _links: { 'rpt:site': link(site), 'rpt:ports': link(mount + '/configuration/ports/'),
       describedby: link(mount + '/openapi.json') } },
     [site]: { configuration: { name: 'River County Radio' }, _links: { self: link(site),
-      'rpt:protocols': link(siteProtocols), 'rpt:sections': [link(siteProtocols)] } },
+      'rpt:protocols': link(siteProtocols), 'rpt:allstarlink': link(siteProtocols + 'allstarlink/'),
+      'rpt:echolink': link(defaults), 'rpt:phone-patch': link(siteProtocols + 'phone-patch/'),
+      'rpt:permanent-groups': link(permanentGroups), 'rpt:sections': [link(siteProtocols), link(permanentGroups)] } },
     [portRoute]: { id: port, key: 'two-meters', configuration: { name: '2 m repeater' }, _links: { self: link(portRoute),
-      'rpt:protocols': link(portProtocols), 'rpt:echolink': link(accounts), 'rpt:sections': [link(portProtocols), link(accounts)] } },
+      'rpt:protocols': link(portProtocols), 'rpt:echolink': link(accounts), 'rpt:phone-patch': link(phonePatch),
+      'rpt:sections': [link(portProtocols), link(accounts), link(phonePatch)] } },
     [siteProtocols]: { _links: { profile: link(profile('protocols')), self: link(siteProtocols),
       'rpt:echolink': link(defaults), 'rpt:sections': [link(defaults)] } },
     [portProtocols]: { _links: { profile: link(profile('protocols')), self: link(portProtocols),
-      'rpt:echolink': link(accounts), 'rpt:sections': [link(accounts)] } },
+      'rpt:allstarlink': link(allstarlink), 'rpt:echolink': link(accounts), 'rpt:phone-patch': link(phonePatch) } },
+    [allstarlink]: { configuration: { members: [] }, _links: { self: link(allstarlink), item: [] } },
+    [phonePatch]: { configuration: { members: [] }, _links: { self: link(phonePatch), item: [] } },
+    [permanentGroups]: { configuration: { members: [] }, _links: { self: link(permanentGroups), item: [] } },
     [mount + '/openapi.json']: { servers: [{ url: mount }], paths: {
       '/configuration/site/protocol-defaults/': { get: {} },
       '/configuration/site/protocol-defaults/echolink/': methods(),
+      '/configuration/site/permanent-groups/': { get: {}, post: {} },
       '/configuration/ports/{port}/protocols/': { get: {} },
+      '/configuration/ports/{port}/protocols/allstarlink/': { get: {}, post: {} },
+      '/configuration/ports/{port}/protocols/phone-patch/': { get: {}, post: {} },
       '/configuration/ports/{port}/protocols/echolink/': methods({ post: true, remove: true }),
       '/configuration/ports/{port}/protocols/echolink/{member}/': methods({ remove: true }),
     } },
@@ -71,7 +84,7 @@ async function optionalEchoLink(page, syntheticPassword) {
   await installFixture(page, { resources: fixed });
 
   let revision = 1;
-  let location = 'County Dispatch';
+  const location = 'County Dispatch';
   let configured;
   const fields = (name, path, values, related) => ({ configuration: values, _links: {
     self: link(path), profile: link(profile(name)), 'rpt:effective': link(effective(path)), ...related,
@@ -82,6 +95,7 @@ async function optionalEchoLink(page, syntheticPassword) {
     const request = route.request();
     const { pathname } = new URL(request.url());
     const method = request.method();
+    requested.push(pathname);
     if (method === 'GET') {
       const members = configured ? [account] : [];
       const dynamic = {
@@ -104,12 +118,6 @@ async function optionalEchoLink(page, syntheticPassword) {
     const record = { method, path: pathname, etag };
     writes.push(record);
     if (etag !== validator(revision)) return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
-    if (method === 'PATCH' && pathname === defaults) {
-      record.patch = body;
-      location = body[0].value;
-      revision++;
-      return route.fulfill({ status: 202, json: receipt(defaults, siteProtocols) });
-    }
     if (method === 'POST' && pathname === accounts && !configured) {
       const { credentials, ...publicFields } = body.configuration;
       record.config = publicFields;
@@ -125,31 +133,32 @@ async function optionalEchoLink(page, syntheticPassword) {
     }
     return route.fulfill({ status: 405, json: { error: 'method_not_allowed' } });
   });
-  return writes;
+  return { writes, requested };
 }
 
-test('EchoLink defaults stay separate from explicit per-port accounts', async ({ page }) => {
+test('service account setup is port-only and site permanent links remain available', async ({ page }) => {
   const replacement = globalThis.crypto.randomUUID();
-  const writes = await optionalEchoLink(page, replacement);
+  const { writes, requested } = await optionalEchoLink(page, replacement);
   await page.goto('/?view=configuration');
-  await page.getByText('Protocols', { exact: true }).click();
-  await page.getByText('EchoLink', { exact: true }).click();
-  const location = page.getByRole('textbox', { name: 'Location', exact: true });
-  await location.fill('Hilltop Shelter');
-  await expect(page.getByText('Add a member', { exact: true })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
-  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
-  await expect(page.getByText(/Active revision.*accounts-2/)).toBeVisible();
-  expect(writes).toEqual([{ method: 'PATCH', path: defaults, etag: validator(1),
-    patch: [{ op: 'replace', path: '/configuration/location', value: 'Hilltop Shelter' }] }]);
+  await expect(page.getByRole('tab', { name: 'General' })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Link & Phone Accounts' })).toHaveCount(0);
+  const automation = await openConfigurationTask(page, 'Messages & Automation', 'Permanent groups');
+  await expect(automation.getByRole('button', { name: 'Add permanent group' })).toBeEnabled();
+  for (const service of ['AllStarLink', 'EchoLink', 'PhonePatch']) {
+    await expect(page.getByRole('option', { name: service, exact: true })).toHaveCount(0);
+  }
+  expect(requested.some(path => path.includes('/site/protocol-defaults/'))).toBe(false);
 
   await page.getByRole('combobox', { name: 'Site or port' }).selectOption(port);
-  const disclosure = page.getByText('EchoLink', { exact: true });
-  await disclosure.press('Enter');
-  const add = page.getByText('Add a member', { exact: true });
+  for (const service of ['AllStarLink', 'PhonePatch']) {
+    const servicePanel = await openConfigurationTask(page, 'Link & Phone Accounts', service);
+    await expect(servicePanel.getByRole('button', { name: 'Add ' + service + ' account' })).toBeEnabled();
+  }
+  const accountsPanel = await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
+  const add = page.getByRole('button', { name: 'Add EchoLink account', exact: true });
   await expect(add).toBeVisible();
   await expect(page.getByText(account, { exact: true })).toHaveCount(0);
-  expect(writes).toHaveLength(1);
+  expect(writes).toHaveLength(0);
   await add.press('Enter');
   const creation = page.getByRole('group', { name: 'New member settings' });
   await creation.getByRole('button', { name: /^Override.*Callsign/ }).press('Enter');
@@ -161,23 +170,24 @@ test('EchoLink defaults stay separate from explicit per-port accounts', async ({
   await creation.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
   await expect(creation.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
   expect((await creation.textContent()).includes(replacement)).toBe(false);
-  expect(writes).toHaveLength(1);
+  expect(writes).toHaveLength(0);
   await creation.getByRole('button', { name: 'Create member', exact: true }).press('Enter');
-  const accountDisclosure = page.getByText(account, { exact: true });
-  await expect(accountDisclosure).toBeVisible();
-  await expect(disclosure).toBeFocused();
-  expect(writes[1]).toEqual({ method: 'POST', path: accounts, etag: validator(2),
+  const accountHeading = accountsPanel.getByRole('heading', { name: 'N0CALL', exact: true });
+  await expect(accountHeading).toBeVisible();
+  await expect(add).toBeFocused();
+  expect(writes[0]).toEqual({ method: 'POST', path: accounts, etag: validator(1),
     config: { callsign: 'N0CALL', node_number: 5712 }, passwordMatched: true });
 
-  await accountDisclosure.press('Enter');
-  const edited = accountDisclosure.locator('..');
-  await expect(edited.getByText(/Effective value.*Hilltop Shelter/)).toBeVisible();
-  await expect(edited.getByRole('textbox', { name: 'Location', exact: true })).toHaveCount(0);
+  const edited = accountsPanel.locator('.config-settings-editor').filter({
+    has: page.getByRole('heading', { name: 'N0CALL', exact: true }),
+  });
+  await expect(edited.getByRole('textbox', { name: 'Location', exact: true })).toHaveValue('County Dispatch');
+  expect(requested.some(path => path.includes('/site/protocol-defaults/'))).toBe(false);
   await edited.getByRole('button', { name: 'Remove resource', exact: true }).press('Enter');
-  expect(writes).toHaveLength(2);
+  expect(writes).toHaveLength(1);
   await edited.getByRole('button', { name: 'Confirm resource removal', exact: true }).press('Enter');
-  await expect(accountDisclosure).toHaveCount(0);
-  await expect(disclosure).toBeFocused();
-  expect(writes[2]).toEqual({ method: 'DELETE', path: member, etag: validator(3) });
-  expect(writes).toHaveLength(3);
+  await expect(accountHeading).toHaveCount(0);
+  await expect(accountsPanel.getByRole('heading', { name: 'EchoLink', exact: true })).toBeFocused();
+  expect(writes[1]).toEqual({ method: 'DELETE', path: member, etag: validator(2) });
+  expect(writes).toHaveLength(2);
 });

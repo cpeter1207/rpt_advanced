@@ -40,6 +40,59 @@ export function draftPatch(previous, draft, path = []) {
   return [{ op: 'replace', path: target, value: draft }];
 }
 
+function sameSetting(left, right) {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((value, index) => sameSetting(value, right[index]));
+  }
+  return isObject(left) && isObject(right) && Object.keys(left).length === Object.keys(right).length &&
+    Object.keys(left).every(key => Object.hasOwn(right, key) && sameSetting(left[key], right[key]));
+}
+
+const includesPath = (parent, child) => parent.length <= child.length &&
+  parent.every((key, index) => key === child[index]);
+
+/** Match a scoped setting by JSON Pointer and optionally match its enclosing field. */
+export function portOnlySetting(path, bindings, includeEnclosing = false) {
+  const target = typeof path === 'string' ? path : pointer(path);
+  return bindings.some(binding => target === binding || target.startsWith(binding + '/') ||
+    (includeEnclosing && binding.startsWith(target + '/')));
+}
+
+/** Keep array replacements whole for inheritance, including edits within an object row. */
+export function recordSettingEdit(edits, display, path, value) {
+  const enclosing = edits.find(edit => edit.value !== undefined &&
+    edit.path.length < path.length && includesPath(edit.path, path))?.path;
+  const arrayIndex = path.findIndex((_, index) => Array.isArray(fieldsAt(display, path.slice(0, index))));
+  const owner = enclosing ?? (arrayIndex >= 0 ? path.slice(0, arrayIndex) : path);
+  const next = owner.length === path.length ? value : setField(fieldsAt(display, owner), path.slice(owner.length), value);
+  return [...edits.filter(edit => !includesPath(owner, edit.path)), { path: owner, value: next }];
+}
+
+export const pendingSettingDefault = Symbol('pending controller default');
+
+/** Keep the editable presentation independent of the sparse authored patch. */
+export function applySettingEdits(baseline, effective, site, edits, canInherit = () => true) {
+  let local = baseline;
+  let display = effective ?? baseline;
+  for (const { path, value, reset } of edits) {
+    const fallback = canInherit(path) ? fieldsAt(site, path) : undefined;
+    const typed = value === 0 ? 0 : value;
+    const desired = fallback !== undefined && sameSetting(typed, fallback) ? undefined : typed;
+    if (!sameSetting(fieldsAt(local, path), desired)) local = setField(local, path, desired);
+    const shown = value === undefined ? fallback : typed;
+    if (shown !== undefined) display = setField(display, path, shown);
+    else if (reset) display = setField(display, path, pendingSettingDefault);
+  }
+  return { local, display };
+}
+
+export function settingsRevisionMatches(first, ...responses) {
+  const revision = first?.body?.meta?.configuration_revision;
+  return typeof revision === 'string' && revision.length > 0 &&
+    responses.every(response => response?.body?.meta?.configuration_revision === revision);
+}
+
 /** Apply only the user's changes to a freshly read representation after review. */
 export function rebaseDraft(previous, draft, current) {
   if (!draftPatch(previous, draft).length) return current;
@@ -65,6 +118,39 @@ export function schemaNode(root, descriptor) {
     node = { ...fieldsAt(root, tokens), ...local };
   }
   return node ?? {};
+}
+
+export function objectProperties(schema, existing) {
+  const known = schema.properties ?? {};
+  const result = new Map(Object.entries(known));
+  for (const key of existing) {
+    if (result.has(key)) continue;
+    const descriptor = Object.entries(schema.patternProperties ?? {}).find(([pattern]) => new RegExp(pattern).test(key))?.[1]
+      ?? schema.additionalProperties;
+    if (isObject(descriptor)) result.set(key, descriptor);
+  }
+  return result;
+}
+
+/** Find authored settings eligible for the current editor's reset. */
+export function resetSettingPaths(root, baseline, profile, label, allow = () => true) {
+  function visit(schema, value, path) {
+    return [...objectProperties(schema, Object.keys(value))].flatMap(([key, descriptor]) => {
+      const stored = fieldsAt(value, [key]);
+      const node = schemaNode(root, descriptor);
+      if (stored === undefined || node.readOnly || node.writeOnly || Object.hasOwn(node, 'const')) return [];
+      const target = [...path, key];
+      if (!allow(target)) return [];
+      const known = Object.hasOwn(schema.properties ?? {}, key);
+      if (key !== 'configuration' && known && !label({ profile, pointer: pointer(target), key })) return [];
+      const preservesRole = key === 'enabled' &&
+        (profile === 'peer-audio' || (['rx-audio', 'tx-audio'].includes(profile) && path.at(-1) === 'processing'));
+      if (preservesRole) return [];
+      if (isObject(stored) && (node.type === 'object' || node.properties)) return visit(node, stored, target);
+      return (schema.required ?? []).includes(key) ? [] : [target];
+    });
+  }
+  return visit(schemaNode(root, root), baseline, []);
 }
 
 /** Project the advertised sibling const/enum constraints used by active profiles. */

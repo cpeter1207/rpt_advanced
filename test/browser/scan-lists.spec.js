@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, port } from './fixture.js';
+import { installFixture, openConfigurationTask, port } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const mount = '/api/v1';
@@ -17,14 +17,21 @@ async function scanLists(page) {
   const openapi = mount + '/openapi.json';
   const calls = [];
   const regional = { selector: 8, members: [1, 2] };
+  const defaults = { [inheritedName]: { selector: 7, members: [2, 4], priority: 2 } };
+  const siteScans = site + 'scan-lists/';
+  const siteEffective = siteScans.replace('/configuration/', '/effective/');
+  const meta = { configuration_revision: 'scans-1' };
   await installFixture(page, { resources: {
     [mount + '/']: { _links: { 'rpt:site': link(site), 'rpt:ports': link(mount + '/configuration/ports/'), describedby: link(openapi) } },
+    [site]: { _links: { 'rpt:scan-lists': link(siteScans) } },
+    [siteScans]: { configuration: defaults, meta, _links: { 'rpt:effective': link(siteEffective) } },
+    [siteEffective]: { effective: defaults, meta },
     [portRoute]: { id: port, key: 'two-meters', configuration: { name: '2 m repeater' }, _links: {
       self: link(portRoute), 'rpt:scan-lists': link(target), 'rpt:sections': [link(target)],
     } },
     [profile]: { profile: 'scan-lists', _links: { describedby: link(schema) } },
     [schema]: { type: 'object', properties: { configuration: $defs.radio.properties.scan_lists }, $defs: { scanList: $defs.scanList } },
-    [effective]: { effective: { [inheritedName]: { selector: 7, members: [2, 4], priority: 2 }, regional }, meta: { sources: {
+    [effective]: { effective: { ...defaults, regional }, meta: { ...meta, sources: {
       '/night~1watch~0plan/members': { kind: 'resource', href: site + 'scan-lists/' },
     } } },
     [openapi]: { servers: [{ url: mount }], paths: { '/configuration/ports/{port}/scan-lists/': { get: {}, patch: {
@@ -39,14 +46,14 @@ async function scanLists(page) {
       return route.fulfill({ status: 202, json: { desired_revision: 'scans-next' } });
     }
     return route.fulfill({ headers: { ETag: '"scans-draft"' }, json: {
-      configuration: { [inheritedName]: { priority: 2 }, regional }, _links: {
+      configuration: { [inheritedName]: { priority: 2 }, regional }, meta, _links: {
         self: link(target), profile: link(profile), 'rpt:effective': link(effective),
       },
     } });
   });
   await page.goto('/?view=configuration');
   await page.getByRole('combobox', { name: 'Site or port' }).selectOption(port);
-  await page.getByText('Scan lists', { exact: true }).click();
+  await openConfigurationTask(page, 'Memories & Scans', 'Scan lists');
   return calls;
 }
 
@@ -57,8 +64,6 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   const review = page.getByRole('button', { name: 'Review draft', exact: true });
   const number = (group, row) => group.getByRole('spinbutton', { name: new RegExp('Memory number for row.*' + row) });
   await expect(inherited).toContainText('Inherited from another resource');
-  await expect(inherited.getByRole('spinbutton')).toHaveCount(1);
-  await inherited.getByRole('button', { name: /^Override.*Collection members/ }).click();
   await expect(number(inherited, 1)).toHaveValue('2');
   await expect(number(inherited, 2)).toHaveValue('4');
   await number(inherited, 2).fill('3');
@@ -87,7 +92,6 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   await review.click();
   await expect(firstNewReference).toHaveAccessibleDescription('Provide a value for this field.');
   expect(calls).toHaveLength(0);
-  await added.getByRole('button', { name: /^Override.*Selector/ }).click();
   await added.getByRole('spinbutton', { name: 'Selector', exact: true }).fill('9');
   await firstNewReference.fill('0');
   await review.click();
@@ -107,7 +111,6 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
 test('review blocks a duplicate scan member and retains its draft when another row changes', async ({ page }) => {
   const calls = await scanLists(page);
   const inherited = page.getByRole('group', { name: inheritedName, exact: true });
-  await inherited.getByRole('button', { name: /^Override.*Collection members/ }).click();
   const first = inherited.getByRole('spinbutton', { name: /Memory number for row.*1/ });
   const second = inherited.getByRole('spinbutton', { name: /Memory number for row.*2/ });
   await expect(first).toHaveValue('2');

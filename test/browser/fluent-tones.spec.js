@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture } from './fixture.js';
+import { installFixture, openConfigurationTask } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const api = '/api/v1/';
@@ -55,9 +55,8 @@ test('a named message preserves multiline Fluent text through review and save', 
     configuration: { content: original, bindings: { operator: 'node.name' } },
   });
   await page.goto('/?view=configuration');
-  await page.getByText('Messages', { exact: true }).click();
-  await page.getByText(id, { exact: true }).click();
-  await expect(page.getByText('net-welcome', { exact: true })).toBeVisible();
+  await openConfigurationTask(page, 'Messages & Automation', 'Messages');
+  await expect(page.getByRole('heading', { name: 'net-welcome', exact: true })).toBeVisible();
   const content = page.getByRole('textbox', { name: 'Content', exact: true });
   await expect(content).toHaveValue(original);
   await content.fill(updated);
@@ -83,7 +82,7 @@ test('CTCSS presets respect the active profile while custom tones and DCS keep t
     configuration: { ctcss: { tones_hz: [100], frequency_hz: 108.3 }, dcs: { code: '023N' } },
   });
   await page.goto('/?view=configuration');
-  await page.getByText('RX signaling', { exact: true }).click();
+  await openConfigurationTask(page, 'Radio & Audio', 'RX signaling');
   const label = 'Receive CTCSS tone (Hz)';
   const presets = page.getByRole('combobox', { name: /Presets for.*Receive CTCSS tone/ });
   const exact = page.getByRole('spinbutton', { name: label, exact: true });

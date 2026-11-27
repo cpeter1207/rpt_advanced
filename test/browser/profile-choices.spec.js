@@ -1,25 +1,35 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture } from './fixture.js';
+import { installFixture, openConfigurationTask, port } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const api = '/api/v1/';
 const site = api + 'configuration/site/';
+const ports = api + 'configuration/ports/';
+const portPath = ports + port + '/';
 const link = href => ({ href });
 const object = properties => ({ type: 'object', properties });
 
-async function profileFixture(page, { name, section, properties, definitions, configuration, effective = configuration }) {
-  const target = site + section + '/';
+async function profileFixture(page, { name, section, properties, definitions, configuration,
+  effective = configuration, onPort = false }) {
+  const target = (onPort ? portPath : site) + section + '/';
   const profile = api + 'profiles/' + name + '/';
   const schema = api + 'schemas/' + name + '/';
-  const effectivePath = api + 'effective/site/' + section + '/';
+  const effectivePath = target.replace('/configuration/', '/effective/');
   const openapi = api + 'openapi.json';
   const calls = [];
   await installFixture(page, { resources: {
-    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
-    [site]: { configuration: { name: 'Fixture station' }, _links: {
+    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi),
+      ...(onPort && { 'rpt:ports': link(ports) }),
+    } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: onPort ? {} : {
       'rpt:sections': [link(target)], ['rpt:' + name]: link(target),
     } },
+    ...(onPort && {
+      [ports]: { _links: { item: [link(portPath)] } },
+      [portPath]: { id: port, key: 'fixture-port', configuration: { name: 'Fixture port' },
+        _links: { ['rpt:' + name]: link(target) } },
+    }),
     [profile]: { profile: name, _links: { describedby: link(schema) } },
     [schema]: { ...object({ configuration: object(properties) }), $defs: definitions },
     [effectivePath]: { effective },
@@ -44,15 +54,15 @@ async function profileFixture(page, { name, section, properties, definitions, co
 test('carrier pin controls follow the advertised source domain', async ({ page }) => {
   const calls = await profileFixture(page, {
     name: 'rx-signaling', section: 'rx/signaling', properties: { squelch: { $ref: '#/$defs/squelch' } },
+    onPort: true,
     definitions: { squelch: $defs.squelch, serialInputPin: $defs.serialInputPin },
     configuration: { squelch: { pin: [10] } }, effective: { squelch: { source: 'parallel', pin: [10] } },
   });
-  await page.goto('/?view=configuration');
-  await page.getByText('RX signaling', { exact: true }).click();
+  await page.goto('/?view=configuration&port=' + port);
+  await openConfigurationTask(page, 'Radio & Audio', 'RX signaling');
   const pins = page.getByRole('group', { name: 'Carrier detect pin', exact: true });
   const pin = pins.getByRole('combobox', { name: /^Row.*1/ });
   await expect(pin.locator('option')).toHaveText(['10', '12', '13', '15']);
-  await page.getByRole('button', { name: /Override.*Source/ }).click();
   const source = page.getByRole('combobox', { name: 'Source', exact: true });
   await source.selectOption({ label: 'DSP' });
   const inactive = page.getByRole('combobox', { name: 'Carrier detect pin', exact: true });
@@ -95,7 +105,7 @@ test('memory offset accepts disabled zero and requires a positive MHz value when
       tx_ctcss: { enabled: false, frequency: 100 }, rx_ctcss: { enabled: false, frequency: 100 } }] },
   });
   await page.goto('/?view=configuration');
-  await page.getByText('Memories', { exact: true }).click();
+  await openConfigurationTask(page, 'Memories & Scans', 'Memories');
   const offset = page.getByRole('group', { name: 'Offset', exact: true });
   const enabled = offset.getByRole('checkbox', { name: 'Enabled', exact: true });
   const frequency = offset.getByRole('spinbutton', { name: 'Offset magnitude (MHz)', exact: true });
@@ -131,7 +141,7 @@ test('disabling an offset saves the entered zero when it becomes valid', async (
       tx_ctcss: { enabled: false, frequency: 100 }, rx_ctcss: { enabled: false, frequency: 100 } }] },
   });
   await page.goto('/?view=configuration');
-  await page.getByText('Memories', { exact: true }).click();
+  await openConfigurationTask(page, 'Memories & Scans', 'Memories');
   const offset = page.getByRole('group', { name: 'Offset', exact: true });
   const enabled = offset.getByRole('checkbox', { name: 'Enabled', exact: true });
   const frequency = offset.getByRole('spinbutton', { name: 'Offset magnitude (MHz)', exact: true });

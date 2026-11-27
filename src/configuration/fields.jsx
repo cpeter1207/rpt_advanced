@@ -1,6 +1,8 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ctcssTonePresets } from '../generated/mapping.js';
-import { activeObjectSchema, actionVariants, fieldDefault, fieldsAt, isObject, pointer, scalarVariants, schemaNode } from './authoring.js';
+import { activeObjectSchema, objectProperties, actionVariants, fieldDefault, fieldsAt, isObject, pendingSettingDefault, pointer, scalarVariants, schemaNode } from './authoring.js';
+
+import { publicSettingPreview, publicSettingText } from './presentation.js';
 
 const inputPattern = (schema) => {
   if (!schema.pattern) return undefined;
@@ -15,7 +17,8 @@ const inputPattern = (schema) => {
 function valueText(value, t) {
   if (typeof value === 'boolean') return t(value ? 'config-on' : 'config-off');
   if (typeof value === 'number') return new Intl.NumberFormat(undefined, { maximumFractionDigits: 12 }).format(value);
-  return typeof value === 'string' ? value : JSON.stringify(value);
+  const reference = t('config-controller-reference');
+  return typeof value === 'string' ? publicSettingText(value, reference) : publicSettingPreview(value, reference);
 }
 
 export function fieldErrorAttributes(id, message, help) {
@@ -116,7 +119,9 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     ? (declared.anyOf ?? [declared]).map(node => schemaNode(root, node)) : [];
   const recurrence = triggers.find(node => node.type === 'string');
   const startup = triggers.some(node => node.const === 'controller_start');
-  const calendarOnly = !startup && recurrence?.not?.const === 'controller_start';
+  const startupAllowed = startup && context.startupAllowed !== false;
+  const calendarOnly = !startupAllowed && recurrence?.not?.const === 'controller_start';
+  const occurrenceRequired = path.length !== 2 || path[0] !== 'end' || context.endPresent;
   const message = context.fieldMessages?.get(id);
   const common = { id, required: required || (value !== undefined && schema.minLength > 0),
     ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
@@ -124,8 +129,9 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   if (recurrence) {
     const expression = inputPattern(recurrence);
     const pattern = calendarOnly ? '(?!controller_start$)(?:' + (expression ?? '.*') + ')'
-      : startup && expression ? '(?:controller_start|' + expression + ')' : expression;
-    input = <input {...common} type="text" value={value ?? ''} required={required || recurrence.minLength > 0}
+      : startupAllowed && expression ? '(?:controller_start|' + expression + ')' : expression;
+    input = <input {...common} type="text" value={value ?? ''}
+      required={occurrenceRequired && (required || recurrence.minLength > 0)}
       minLength={recurrence.minLength} maxLength={recurrence.maxLength} pattern={pattern}
       onChange={event => update(event.target.value)} />;
   } else if (choices) {
@@ -191,7 +197,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
         {startup && <> {t('config-hron-startup-help')}</>}
         {calendarOnly && <> {t('config-hron-calendar-only-help')}</>}
       </p>}
-      {startup && <button type="button" onClick={() => update('controller_start')}>
+      {startup && <button type="button" disabled={!startupAllowed} onClick={() => update('controller_start')}>
         {optionText('controller_start')}
       </button>}
       <FieldError id={id} message={message} />
@@ -283,33 +289,32 @@ function DynamicRow({ schema, entries, context, update, path }) {
   </div>;
 }
 
-function properties(schema, existing) {
-  const known = schema.properties ?? {};
-  const result = new Map(Object.entries(known));
-  for (const key of existing) {
-    if (result.has(key)) continue;
-    const descriptor = Object.entries(schema.patternProperties ?? {}).find(([pattern]) => new RegExp(pattern).test(key))?.[1]
-      ?? schema.additionalProperties;
-    if (isObject(descriptor)) result.set(key, descriptor);
-  }
-  return result;
-}
-
 function ObjectFields({ schema, value, effective, context, path, update, skipAction }) {
   const { root, label, profile, t } = context;
   const active = activeObjectSchema(root, schema, value, effective);
   const entries = [...new Set([...Object.keys(value ?? {}), ...Object.keys(effective ?? {})])];
-  const fields = [...properties(active, entries)];
+  const fields = [...objectProperties(active, entries)];
+  let fieldContext = context;
+  let hideEnd = false;
+  if (profile === 'event' && path.length === 0) {
+    const eventValue = path => fieldsAt(value, path) ?? fieldsAt(effective, path);
+    const endPresent = eventValue(['end']) !== undefined;
+    const startupAllowed = !endPresent && eventValue(['restart_recovery']) !== true;
+    fieldContext = { ...context, endPresent, startupAllowed };
+    hideEnd = eventValue(['start', 'at']) === 'controller_start';
+  }
   return <>
     {fields.map(([key, node]) => {
-      if (skipAction && key === 'action') return null;
+      if ((skipAction && key === 'action') || (hideEnd && key === 'end')) return null;
       const tokens = [...path, key];
+      if (context.showSetting?.(tokens) === false) return null;
       const dynamic = !Object.hasOwn(active.properties ?? {}, key);
-      const name = dynamic ? key : label({ profile, pointer: pointer(tokens), key });
+      const name = dynamic ? publicSettingText(key, t('config-controller-reference'))
+        : label({ profile, pointer: pointer(tokens), key });
       if (!name || schemaNode(root, node).writeOnly) return null;
       const inherited = fieldsAt(effective, [key]);
       return <Field key={key} node={node} path={tokens} name={name} value={fieldsAt(value, [key])}
-        effective={inherited} context={context}
+        effective={inherited} context={fieldContext}
         required={(schema.required ?? []).includes(key) || (inherited === undefined && active.required?.includes(key))}
         update={next => update(tokens, next)} />;
     })}
@@ -412,7 +417,7 @@ function InactiveField({ name, context, update }) {
     <label htmlFor={id}>{name}</label>{' '}
     <select id={id} required value="" {...fieldErrorAttributes(id, message)} onChange={() => update(undefined)}>
       <option value="" disabled>{t(context.editableAll ? 'config-action-field-inactive' : 'config-field-inactive', { name })}</option>
-      <option value="remove">{context.editableAll ? t('config-remove') : t('config-inherit-field', { name })}</option>
+      <option value="remove">{context.editableAll || context.direct ? t('config-remove') : t('config-inherit-field', { name })}</option>
     </select>
     <FieldError id={id} message={message} />
   </div>;
@@ -445,7 +450,9 @@ function PinAddress({ variants, name, path, value, update, context }) {
 
 function Field({ node, path, name, value, effective, context, required, update }) {
   const { t, root } = context;
-  if (node === false) return value === undefined || context.readOnly ? null
+  if (value === pendingSettingDefault) return <div><strong>{name}</strong><p>{t('config-default-pending')}</p></div>;
+  const authored = context.direct ? fieldsAt(context.authored, path) : value;
+  if (node === false) return authored === undefined || context.readOnly ? null
     : <InactiveField name={name} context={context} update={update} />;
   const schema = schemaNode(root, node);
   if (schema.readOnly || schema.writeOnly) return null;
@@ -461,7 +468,7 @@ function Field({ node, path, name, value, effective, context, required, update }
       <legend>{name}</legend>
       <ObjectFields schema={schema} value={value} effective={effective} context={context}
         path={path} update={context.update} />
-      {editable && local && !required && !context.editableAll &&
+      {editable && local && !required && !context.editableAll && !context.direct &&
         <button type="button" onClick={() => update(undefined)}>{t('config-inherit-group', { name })}</button>}
     </fieldset>;
   }
@@ -473,13 +480,13 @@ function Field({ node, path, name, value, effective, context, required, update }
   const inherited = <EffectiveValue context={context} effective={effective} path={path} />;
   if (!editable) return <div><strong>{name}</strong>{effective !== undefined ? inherited :
     <p>{valueText(value, t) ?? t('config-not-set')}</p>}</div>;
-  if (!local && !context.editableAll && !required) {
+  if (!local && !context.editableAll && !required && !context.direct) {
     return <div>
       <strong>{name}</strong>{inherited}
       <button type="button" onClick={activate}>{t('config-override-field', { name })}</button>
     </div>;
   }
-  const clear = local && !required && !context.editableAll;
+  const clear = local && !required && !context.editableAll && !context.direct;
   const pinDomains = path.at(-1) === 'pin' ? (schema.oneOf ?? []).map(branch => schemaNode(root, branch)) : [];
   let editor;
   if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
@@ -500,8 +507,8 @@ function Field({ node, path, name, value, effective, context, required, update }
 }
 
 /** Render known fields through their advertised schema and Fluent vocabulary. */
-export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages, clearFieldError }) {
-  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages, clearFieldError };
+export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting }) {
+  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting };
   if (!schema) return null;
   return <ObjectFields schema={schemaNode(schema, schema)} value={draft} effective={effective}
     context={context} path={[]} update={update} />;

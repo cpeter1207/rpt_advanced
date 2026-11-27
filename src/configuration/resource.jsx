@@ -1,6 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, rebaseDraft, setField, validCredentialValue } from './authoring.js';
+import {
+  applySettingEdits, credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, portOnlySetting,
+  rebaseDraft, recordSettingEdit, resetSettingPaths, setField, settingsRevisionMatches, validCredentialValue,
+} from './authoring.js';
+import { isUuid } from '../display-names.js';
 import { FieldError, fieldErrorAttributes, ProfileFields } from './fields.jsx';
+import { publicSettingPreview, publicSettingText } from './presentation.js';
 
 /** Abort reads when their view is retired and discard any late responses. */
 export function useRead(read, deps) {
@@ -114,27 +119,29 @@ function SecretEdit({ field, flags, create, name, t, fieldMessages, clearFieldEr
 }
 
 function Review({ patch, label, profile, t }) {
+  const reference = t('config-controller-reference');
   return <section>
     <h3>{t('config-draft-review')}</h3>
     <ul>
       {patch.map(({ op, path, value }) => {
         const key = path.split('/').at(-1).replaceAll('~1', '/').replaceAll('~0', '~');
-        const name = label({ profile, pointer: path, key }) ?? key;
+        const name = label({ profile, pointer: path, key }) ?? publicSettingText(key, reference);
         return <li key={path}>
           {t('config-review-field', { operation: t('config-' + op), field: name })}
-          {value !== undefined && <pre>{JSON.stringify(value, null, 2)}</pre>}
+          {value !== undefined && <pre>{publicSettingPreview(value, reference, 2)}</pre>}
         </li>;
       })}
     </ul>
   </section>;
 }
 
-function Difference({ rows, t }) {
+function Difference({ rows, t, heading = 'config-stale-current' }) {
+  const reference = t('config-controller-reference');
   return <section>
-    <h3>{t('config-stale-current')}</h3>
+    <h3>{t(heading)}</h3>
     {rows.length ? <dl>{rows.map(({ path, value }) => <div key={path}>
-      <dt><code>{path}</code></dt>
-      <dd>{value === undefined ? t('config-not-set') : <pre>{JSON.stringify(value, null, 2)}</pre>}</dd>
+      <dt><code>{path.split('/').map(token => publicSettingText(token, reference)).join('/')}</code></dt>
+      <dd>{value === undefined ? t('config-not-set') : <pre>{publicSettingPreview(value, reference, 2)}</pre>}</dd>
     </div>)}</dl> : <p>{t('config-stale-same')}</p>}
   </section>;
 }
@@ -177,27 +184,57 @@ export function Activation({ api, receipt, t }) {
     : activationOutcome(status, accepted) ?? 'config-activation-reading';
   return <div>
     <div role="status">
-      <p>{t('config-saved', { revision: accepted })}</p>
-      {status && <p>{t('config-active', { revision: status.active_revision ?? t('config-not-set') })}</p>}
+      <p>{isUuid(accepted) ? t('config-settings-saved') : t('config-saved', { revision: accepted })}</p>
+      {status && <p>{isUuid(status.active_revision)
+        ? t(status.active_revision === accepted ? 'config-settings-active' : 'config-other-settings-active')
+        : t('config-active', { revision: status.active_revision ?? t('config-not-set') })}</p>}
       {outcome !== 'active' && <p>{t(outcome)}</p>}
     </div>
     <button type="button" onClick={() => setRefresh(value => value + 1)}>{t('config-activation-refresh')}</button>
   </div>;
 }
 
+async function readSettings(api, resource, signal, context) {
+  const effective = await api.follow(resource, 'rpt:effective', { signal }).catch(error => {
+    if (error.status === 404 || error.status === 503) return undefined;
+    throw error;
+  });
+  if (context?.scope !== 'port' || !context.loadSiteResource) return { effective };
+  try {
+    const site = await context.loadSiteResource(signal);
+    if (!site) return { effective };
+    const siteEffective = await api.follow(site, 'rpt:effective', { signal });
+    if (settingsRevisionMatches(resource, effective, site, siteEffective)) return { effective, siteEffective };
+  } catch (error) {
+    if (signal.aborted) throw error;
+  }
+  return { effective, comparisonBlocked: true };
+}
+
+/** Exclude derived, deferred and scope-owned values from inheritance comparisons. */
+function inheritSetting(path, profile, siteEffective) {
+  if (profile === 'port' && pointer(path) === '/configuration/name') return false;
+  const meta = siteEffective?.body?.meta;
+  const relative = path[0] === 'configuration' ? path.slice(1) : path;
+  if (meta?.deferred_relationships?.some(field => relative.includes(field))) return false;
+  const target = pointer(relative);
+  return Object.entries(meta?.sources ?? {}).every(([field, origin]) => {
+    const source = field.split('/')[1] === 'configuration' ? field.slice('/configuration'.length) : field;
+    return origin.kind !== 'derived' || (source !== target &&
+      !source.startsWith(target + '/') && !target.startsWith(source + '/'));
+  });
+}
+
 /** Read the authoring resource's active profile, schema, ETag, and effective projection. */
-export async function editorData(api, entry, resource, signal, create = false) {
+export async function editorData(api, entry, resource, signal, create = false, context) {
   const profile = await api.follow(resource, 'profile', { signal });
   const methods = await api.methods(entry, resource);
-  const [schema, effective] = await Promise.all([
+  const [schema, readings] = await Promise.all([
     create ? api.requestSchema(entry, resource, 'POST', { signal })
       : api.follow(profile, 'describedby', { signal }).then(result => result?.body),
-    create ? undefined : api.follow(resource, 'rpt:effective', { signal }).catch(error => {
-      if (error.status === 404 || error.status === 503) return undefined;
-      throw error;
-    }),
+    create ? undefined : readSettings(api, resource, signal, context),
   ]);
-  return { schema, methods, profile: profile?.body?.profile ?? schema?.title, effective };
+  return { schema, methods, profile: profile?.body?.profile ?? schema?.title, ...readings, context };
 }
 
 function fieldMessage(input, t) {
@@ -217,11 +254,26 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const secretFields = credentialFields(info.schema);
   const showSecrets = create || profile?.endsWith('-credentials');
+  const direct = Boolean(info.context && !showSecrets);
+  const bindings = info.context?.portOnlyPaths ?? [];
+  const showSetting = info.context?.scope === 'site' ? path => !portOnlySetting(path, bindings) : undefined;
+  const effectiveDocument = projection => projection && publicAuthored(sparse(projection, true), secretFields);
   const localDocument = resource => publicAuthored(create ? fieldDefault(info.schema, info.schema) : sparse(resource), secretFields);
   const [resource, setResource] = useState(initial);
   const [baseline, setBaseline] = useState(() => localDocument(initial));
   const [draft, setDraft] = useState(baseline);
-  const [effective, setEffective] = useState(info.effective);
+  const [edits, setEdits] = useState([]);
+  const [readings, setReadings] = useState(info);
+  const { effective, siteEffective, comparisonBlocked } = readings;
+  const effectiveFields = effectiveDocument(effective);
+  const siteFields = effectiveDocument(siteEffective);
+  const formDraft = current => applySettingEdits(baseline, effectiveFields, siteFields, current,
+    path => !portOnlySetting(path, bindings, true) && inheritSetting(path, profile, siteEffective));
+  const settingsDraft = direct ? formDraft(edits) : { local: draft, display: draft };
+  const localDraft = settingsDraft.local;
+  const resetPaths = direct
+    ? resetSettingPaths(info.schema, baseline, profile, label, path => !portOnlySetting(path, bindings))
+    : [];
   const [review, setReview] = useState(false);
   const [latest, setLatest] = useState(null);
   const [stale, setStale] = useState(false);
@@ -253,35 +305,37 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       setFieldErrors(remaining);
       if (remaining.length === 0) setError(current => current?.code === 'invalid_fields' ? null : current);
     }
-  }, [draft, fieldErrors]);
-  const patch = showSecrets && !create ? [] : draftPatch(baseline, draft);
-  const writeBlocked = stale || readbackRequired;
+  }, [draft, edits, fieldErrors]);
+  const patch = showSecrets && !create ? [] : draftPatch(baseline, localDraft);
+  const lifecycleBlocked = stale || readbackRequired;
+  const writeBlocked = lifecycleBlocked || comparisonBlocked;
   const canWrite = Boolean(resource.etag);
   const canReplace = canWrite && info.methods.has('PUT') && !showSecrets;
   const canPatch = canWrite && info.methods.has('PATCH');
   const canRemove = canWrite && info.methods.has('DELETE') && !create;
   const writable = create ? canWrite && info.methods.has('POST') : canPatch || canReplace;
   const update = (path, value) => {
-    setDraft(current => setField(current, path, value));
+    if (direct) setEdits(current => recordSettingEdit(current, formDraft(current).display, path, value));
+    else setDraft(current => setField(current, path, value));
     setReview(false);
   };
-  const readBack = async (target, signal) => {
+  const readBack = async (target, signal, allowNoComparison = false) => {
     const fresh = await api.get(target, { signal });
-    const projection = await api.follow(fresh, 'rpt:effective', { signal }).catch(error => {
-      if (error.status === 404 || error.status === 503) return undefined;
-      throw error;
-    });
-    return { fresh, local: localDocument(fresh), projection };
+    const next = await readSettings(api, fresh, signal, direct ? info.context : undefined);
+    if (next.comparisonBlocked && !allowNoComparison) throw new Error('settings_defaults_unavailable');
+    return { fresh, local: localDocument(fresh), readings: next };
   };
   const syncAccepted = async signal => {
     try {
-      const { fresh, local, projection } = await readBack(resource.url, signal);
+      const { fresh, local, readings: next } = await readBack(resource.url, signal);
       signal.throwIfAborted();
       setResource(fresh);
       setBaseline(local);
       setDraft(local);
-      setEffective(projection);
-      setFallback(!showSecrets && draftPatch(draft, local).length > 0);
+      setEdits([]);
+      setReadings(next);
+      setDraftVersion(version => version + 1);
+      setFallback(!showSecrets && draftPatch(localDraft, local).length > 0);
       setReadbackRequired(false);
     } catch {
       if (signal.aborted) return;
@@ -289,9 +343,9 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       setError({ code: 'readback_failed' });
     }
   };
-  const readLatest = async signal => {
+  const readLatest = async (signal, allowNoComparison) => {
     try {
-      const current = await readBack(resource.url, signal);
+      const current = await readBack(resource.url, signal, allowNoComparison);
       signal.throwIfAborted();
       setLatest(current);
     } catch {
@@ -305,10 +359,13 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     action.current = controller;
     setBusy(true);
     setError(null);
-    if (stale) await readLatest(controller.signal);
-    else await syncAccepted(controller.signal);
+    const renew = stale || comparisonBlocked;
+    if (renew) {
+      setStale(true);
+      await readLatest(controller.signal, remove);
+    } else await syncAccepted(controller.signal);
     if (!controller.signal.aborted) {
-      restoreFocus.current = !stale && button.ownerDocument.activeElement === button;
+      restoreFocus.current = !renew && button.ownerDocument.activeElement === button;
       setBusy(false);
     }
   };
@@ -322,7 +379,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     setFieldErrors([]);
     setFallback(false);
     try {
-      let body = method === 'DELETE' ? undefined : draft;
+      let body = method === 'DELETE' ? undefined : localDraft;
       if (method === 'PATCH') body = patch;
       if (data && showSecrets) {
         const edits = credentialPatch(secretFields, key => data.get(key));
@@ -353,7 +410,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       if (showSecrets) setSecretVersion(version => version + 1);
       if (failure.status === 412) {
         setStale(true);
-        await readLatest(signal);
+        await readLatest(signal, method === 'DELETE');
       }
     } finally {
       if (!signal.aborted) setBusy(false);
@@ -405,17 +462,24 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       {t('config-readback-refresh')}
     </button>}
     {fallback && <p role="status">{t('config-fallback')}</p>}
-    {latest && <Difference rows={draftPatch(baseline, latest.local)} t={t} />}
-    {stale && <button type="button" aria-disabled={busy} onClick={event => {
+    {comparisonBlocked && !stale && <p role="status">{t('config-defaults-unavailable')}</p>}
+    {latest && <Difference rows={draftPatch(baseline, latest.local).filter(({ path }) =>
+      info.context?.scope !== 'site' || !portOnlySetting(path, bindings, true))} t={t} />}
+    {latest && siteEffective && latest.readings.siteEffective &&
+      <Difference rows={draftPatch(siteFields, effectiveDocument(latest.readings.siteEffective))
+        .filter(({ path }) => !portOnlySetting(path, bindings, true))}
+        heading="config-stale-site-defaults" t={t} />}
+    {(stale || comparisonBlocked) && <button type="button" aria-disabled={busy} onClick={event => {
       if (busy) return;
       if (!latest) {
         void refreshReadback(event);
         return;
       }
-      setDraft(rebaseDraft(baseline, draft, latest.local));
+      if (!direct) setDraft(rebaseDraft(baseline, draft, latest.local));
       setBaseline(latest.local);
       setResource(latest.fresh);
-      setEffective(latest.projection);
+      setReadings(latest.readings);
+      setDraftVersion(version => version + 1);
       setLatest(null);
       setStale(false);
       setError(null);
@@ -426,9 +490,9 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired}>
         <legend>{t(create ? 'config-create-fields' : 'config-settings')}</legend>
         {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
-          schema={info.schema} draft={draft} effective={effective ? publicAuthored(sparse(effective, true), secretFields) : undefined}
+          schema={info.schema} draft={settingsDraft.display} effective={effectiveFields} direct={direct} authored={localDraft}
           sources={effective?.body?.meta?.sources} profile={profile} t={t} label={label} api={api}
-          base={resource.url} update={update} readOnly={!writable} fieldMessages={fieldMessages}
+          base={resource.url} update={update} readOnly={!writable} fieldMessages={fieldMessages} showSetting={showSetting}
           clearFieldError={updateFieldError} /> : null}
         {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
           field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}
@@ -437,15 +501,24 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
         {review && (patch.length > 0 || showSecrets) && <Review patch={patch} t={t} label={label} profile={profile} />}
         {review && showSecrets && <p>{t('config-credential-confirm')}</p>}
         {review && <p>{t('config-change-impact')}</p>}
+        {edits.some(edit => edit.reset) && <p role="status">{t('config-reset-defaults-staged')}</p>}
         {writable && <div>
           <button type="submit" disabled={writeBlocked || (!create && !showSecrets && patch.length === 0)}>
             {t(review ? create ? 'config-create' : 'config-saved-submit' : 'config-review')}
           </button>{' '}
-          {review && canPatch && canReplace && <button type="submit" value="replace" disabled={writeBlocked}>
+          {review && !direct && canPatch && canReplace && <button type="submit" value="replace" disabled={writeBlocked}>
             {t('config-replace-resource')}
           </button>}{' '}
+          {direct && <button type="button" disabled={writeBlocked || (!resetPaths.length && !edits.length)} onClick={() => {
+            setEdits(resetPaths.map(path => ({ path, reset: true })));
+            setDraftVersion(version => version + 1);
+            setReview(false);
+            setError(null);
+            setFieldErrors([]);
+          }}>{t('config-reset-defaults')}</button>}{' '}
           <button type="button" onClick={() => {
             setDraft(baseline);
+            setEdits([]);
             setDraftVersion(version => version + 1);
             setSecretVersion(version => version + 1);
             setReview(false);
@@ -457,7 +530,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     </form>
     {canRemove && <div>
       {remove && <p>{t('config-delete-confirm')}</p>}
-      <button type="button" disabled={busy || writeBlocked} onClick={() => {
+      <button type="button" disabled={busy || lifecycleBlocked} onClick={() => {
         if (remove) void submit('DELETE');
         else setRemove(true);
       }}>{t(remove ? 'config-delete-confirm-button' : 'config-delete')}</button>

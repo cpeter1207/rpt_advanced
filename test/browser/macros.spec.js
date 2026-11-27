@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture } from './fixture.js';
+import { installFixture, openConfigurationTask } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const api = '/api/v1/';
@@ -58,9 +58,8 @@ async function macroFixture(page, actions) {
     } });
   });
   await page.goto('/?view=configuration');
-  await page.getByText('Macros', { exact: true }).click();
-  await page.getByText(id, { exact: true }).click();
-  await expect(page.getByText('ordered-macro', { exact: true })).toBeVisible();
+  await openConfigurationTask(page, 'Messages & Automation', 'Macros');
+  await expect(page.getByRole('heading', { name: 'ordered-macro', exact: true })).toBeVisible();
   return { calls, writes };
 }
 

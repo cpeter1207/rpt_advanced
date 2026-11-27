@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture } from './fixture.js';
+import { installFixture, openConfigurationTask } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const api = '/api/v1/';
@@ -42,9 +42,8 @@ async function scheduledEvent(page, authored) {
     } });
   });
   await page.goto('/?view=configuration');
-  await page.getByText('Events', { exact: true }).click();
-  await page.getByText(id, { exact: true }).click();
-  await expect(page.getByText('evening-net', { exact: true })).toBeVisible();
+  await openConfigurationTask(page, 'Messages & Automation', 'Events');
+  await expect(page.getByRole('heading', { name: 'evening-net', exact: true })).toBeVisible();
   return calls;
 }
 
@@ -66,15 +65,20 @@ test('a paired event validates the grouped calendar fields and preserves their e
   const endEdit = 'every weekday at 20:15 in America/New_York';
   const warningEdit = 'every weekday at 18:50 in Europe/London';
 
-  await expect(trigger).toHaveCount(1);
+  await expect(trigger).toBeDisabled();
   await expect(startTime).toHaveAttribute('maxlength', '4096');
   await expect(endTime).toHaveAttribute('maxlength', '4096');
+  await expect(endTime).toHaveJSProperty('required', true);
   await expect(warningTime).toHaveAccessibleDescription(/local time zone.*calendar expression/);
   await startTime.fill('');
   await review.click();
   const alert = page.getByRole('alert');
   await expect(alert.getByRole('link', { name: 'Start time' })).toBeVisible();
+  await startTime.fill('controller_start');
+  await review.click();
+  await expect(alert.getByRole('link', { name: 'Start time' })).toBeVisible();
   await startTime.fill(startEdit);
+  await expect(endTime).toHaveValue('every day at 20:00 in America/New_York');
   await endTime.fill('controller_start');
   await warningTime.fill('controller_start');
   await review.click();
@@ -103,8 +107,19 @@ test('the controller-start trigger changes only the start occurrence', async ({ 
   });
   const start = page.getByRole('group', { name: 'Start', exact: true });
   const startTime = start.getByRole('textbox', { name: 'Start time', exact: true });
-  await start.getByRole('button', { name: 'When the controller starts' }).click();
+  const end = page.getByRole('group', { name: 'End', exact: true });
+  const endTime = end.getByRole('textbox', { name: 'End time', exact: true });
+  const trigger = start.getByRole('button', { name: 'When the controller starts' });
+
+  await expect(endTime).toHaveJSProperty('required', false);
+  await end.getByRole('textbox', { name: 'End macro', exact: true }).fill('notice');
+  await expect(endTime).toHaveJSProperty('required', true);
+  await expect(trigger).toBeDisabled();
+  await page.getByRole('button', { name: 'Discard draft' }).click();
+
+  await trigger.click();
   await expect(startTime).toHaveValue('controller_start');
+  await expect(end).toHaveCount(0);
   await expect(startTime).toHaveAccessibleDescription(/start-only event with restart recovery off/);
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Review draft' }).click();
