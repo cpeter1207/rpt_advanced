@@ -270,6 +270,47 @@ test("site Overview recovers a missed retirement through the advertised port col
   await expect(page.getByText("Live status connected.")).toBeVisible();
 });
 
+test("a missing selected-port snapshot clears held status and leaves the surviving port selectable", async ({ page }) => {
+  const { streams, retire } = await aggregateStatus(page);
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  const main = page.getByRole("main");
+  const pause = main.getByRole("button", { name: "Pause status updates" });
+  const resume = main.getByRole("button", { name: "Resume status updates" });
+
+  await scope.selectOption(port);
+  await expect.poll(() => streams.length).toBe(2);
+  expect(new URL(streams[1].url()).searchParams.getAll("port")).toEqual([port]);
+  await expect(main.getByText("Live status connected.")).toBeVisible();
+  await pause.press("Space");
+  await expect(resume).toBeFocused();
+  await expect(main.getByText("before-retirement", { exact: true })).toBeVisible();
+
+  retire();
+  await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.status() === 404 && url.pathname === "/api/v1/status/snapshot/" &&
+        url.searchParams.getAll("port").length === 1 && url.searchParams.get("port") === port;
+    }),
+    main.getByRole("button", { name: "Refresh status" }).press("Space"),
+  ]);
+  await expect(scope).toHaveValue("site");
+  await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
+  await expect(page).not.toHaveURL(/port=/);
+  await expect(main.getByRole("heading", { name: "Overview", exact: true })).toBeFocused();
+  await expect(resume).toHaveCount(0);
+  await expect(main.getByText("before-retirement", { exact: true })).toHaveCount(0);
+  await expect(main.getByText("after-retirement", { exact: true })).toBeVisible();
+  await expect(main.getByText("Live status connected.")).toBeVisible();
+
+  const subscriptions = streams.length;
+  await scope.selectOption(otherPort);
+  await expect(scope).toHaveValue(otherPort);
+  await expect.poll(() => streams.length).toBe(subscriptions + 1);
+  expect(new URL(streams.at(-1).url()).searchParams.getAll("port")).toEqual([otherPort]);
+  await expect(pause).toBeVisible();
+});
+
 test("an unchanged port roster permits one automatic snapshot retry", async ({ page }) => {
   await installFixture(page);
   let rosterReads = 0;

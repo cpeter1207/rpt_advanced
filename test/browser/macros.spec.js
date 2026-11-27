@@ -95,7 +95,15 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
   await expect(duration).toHaveAttribute('step', '100');
   await page.getByRole('button', { name: 'Review draft' }).click();
   await expect(duration).toHaveAccessibleDescription('Provide a value for this field.');
+  await duration.fill('150');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(duration).toHaveAccessibleDescription(/Enter a number in increments of .*100/);
+  await page.getByRole('alert').getByRole('link', { name: 'Duration (ms)', exact: true }).press('Enter');
+  await expect(duration).toBeFocused();
+  expect(writes).toHaveLength(0);
   await duration.fill('200');
+  await expect(duration).toHaveValue('200');
+  await expect(duration).not.toHaveAttribute('aria-invalid', 'true');
   await state.selectOption({ label: 'Off' });
   const timing = pinRow.getByRole('combobox', { name: 'Timing', exact: true });
   await expect(timing.locator('option:checked')).toHaveText(/Timing.*unavailable for this action setting/);

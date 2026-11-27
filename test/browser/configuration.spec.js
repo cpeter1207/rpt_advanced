@@ -529,7 +529,7 @@ const bootId = '2452bb78-32d4-484a-937c-787a20c0671b';
 const requestPath = operationsPath + bootId + '/';
 const credentialSlot = '/configuration/credentials/password';
 
-async function installPortManagement(page, syntheticReplacement, { dtmf = false } = {}) {
+async function installPortManagement(page, syntheticReplacement, { dtmf = false, staleCredential = false } = {}) {
   let revision = 1;
   let ownerGeneration = 3;
   let configured = true;
@@ -614,6 +614,7 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false 
       const [change] = body;
       credentials.push({ etag: request.headers()['if-match'], op: change?.op, path: change?.path,
         count: body.length, replacement: change?.value === syntheticReplacement, cleared: change?.value === '' });
+      if (staleCredential && revision === 1) revision++;
       if (request.headers()['if-match'] !== validator(revision)) {
         return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
       }
@@ -677,6 +678,45 @@ test('credential edits omit, mask, replace and clear while refreshing the valida
   expect(credentials).toEqual([
     { etag: '"fixture-1"', op: 'replace', path: credentialSlot, count: 1, replacement: true, cleared: false },
     { etag: '"fixture-2"', op: 'replace', path: credentialSlot, count: 1, replacement: false, cleared: true },
+  ]);
+});
+
+test('a stale credential save requires a fresh deliberate password replacement', async ({ page }) => {
+  const replacement = globalThis.crypto.randomUUID();
+  const { credentials, credentialReads } = await installPortManagement(page, replacement, { staleCredential: true });
+  await page.goto('/?view=configuration&port=' + portId);
+  await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
+  await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
+
+  const choice = page.getByRole('combobox', { name: /Change.*Password/ });
+  const password = page.getByLabel('Password', { exact: true });
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  await choice.selectOption('replace');
+  await password.fill(globalThis.crypto.randomUUID());
+  await review.click();
+  await save.click();
+
+  await expect(page.getByRole('alert')).toContainText('The configuration changed after you opened this draft.');
+  await expect(choice).toHaveValue('omit');
+  await expect(password).toHaveCount(0);
+  await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
+  const compare = page.getByRole('button', { name: 'Review draft against current values', exact: true });
+  await expect(compare).toBeEnabled();
+  await compare.press('Enter');
+  await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
+  expect(credentialReads).toContain(validator(2));
+  expect(credentials).toHaveLength(1);
+
+  await choice.selectOption('replace');
+  await password.fill(replacement);
+  await review.click();
+  expect(credentials).toHaveLength(1);
+  await save.click();
+  await expect(page.getByText(/Desired revision.*fixture-3/)).toBeVisible();
+  expect(credentials).toEqual([
+    { etag: validator(1), op: 'replace', path: credentialSlot, count: 1, replacement: false, cleared: false },
+    { etag: validator(2), op: 'replace', path: credentialSlot, count: 1, replacement: true, cleared: false },
   ]);
 });
 
