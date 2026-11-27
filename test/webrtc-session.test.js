@@ -448,6 +448,89 @@ test("an ICE restart fetches fresh browser credentials before making an offer", 
   }
 })
 
+test("disconnect while fetching ICE credentials fences the late result", async (t) => {
+  for (const restarting of [false, true]) {
+    await t.test(restarting ? "restart" : "first connection", async () => {
+      const credentials = Promise.withResolvers()
+      let fetches = 0
+      let pendingSignal
+      const { owner, peer, writes, microphones } = fixture(({ signal }) => {
+        if (++fetches === 1 && restarting) return []
+        pendingSignal = signal
+        return credentials.promise
+      })
+      let pending
+      try {
+        if (restarting) {
+          await owner.connect("receive_only")
+          await until(() => peer.remoteDescription)
+        }
+        const previousConfiguration = peer.configuration
+        pending = restarting ? owner.restart() : owner.connect("transceive")
+        await until(() => pendingSignal)
+        owner.close()
+        assert.equal(pendingSignal.aborted, true)
+        credentials.resolve([{ urls: "turns:fixture.example:443", username: "fixture", credential: "late" }])
+        await pending
+
+        assert.equal(owner.view().closed, true)
+        assert.equal(peer.configuration, previousConfiguration)
+        assert.equal(peer.restarted, undefined)
+        assert.equal(microphones(), 0)
+        assert.equal(writes.filter(({ target }) => target === "/sessions/").length, restarting ? 1 : 0)
+        assert.deepEqual(writes.filter(({ method }) => method === "PUT"), [])
+        assert.deepEqual(writes.filter(({ method }) => method === "DELETE").map(({ target }) => target),
+          restarting ? ["/session/?ice_generation=1"] : [])
+      } finally {
+        owner.close()
+        credentials.resolve([])
+        await pending
+      }
+    })
+  }
+})
+
+test("a late authorization renewal cannot restore an older ICE close link", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  const { owner, peer, writes } = fixture()
+  const renewed = Promise.withResolvers()
+  let renewSignal
+  const write = owner.api.write
+  owner.api.write = async (...args) => {
+    const result = await write(...args)
+    if (args[3].body?.action === "renew") {
+      renewSignal = args[3].signal
+      await renewed.promise
+    }
+    return result
+  }
+  try {
+    await owner.connect("receive_only")
+    await until(() => peer.remoteDescription)
+    const { control } = peer.channels
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    assert.equal(owner.view().phase, "connected")
+
+    now = 30_000
+    await until(() => renewSignal)
+    await owner.restart()
+    assert.equal(renewSignal.aborted, true)
+    control.receive({ type: "ready", binding: "next-binding", ice_generation: "2" })
+    assert.equal(owner.view().phase, "connected")
+
+    renewed.resolve()
+    await new Promise(setImmediate)
+    assert.equal(owner.view().phase, "connected")
+    owner.close()
+    assert.deepEqual(writes.filter(({ method }) => method === "DELETE").map(({ target }) => target),
+      ["/session/?ice_generation=2"])
+  } finally {
+    owner.close()
+    renewed.resolve()
+  }
+})
+
 test("aborting old candidates cannot close a session that is fetching restart credentials", async () => {
   const credentials = Promise.withResolvers()
   let oldCandidateSignal
