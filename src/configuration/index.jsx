@@ -11,13 +11,14 @@ export function Configuration({ scope, ...props }) {
   return <ScopeConfiguration key={scope} scope={scope} {...props} />;
 }
 
-function ScopeConfiguration({ api, entry, scope, t, label, onSiteReadback }) {
+function ScopeConfiguration({ api, entry, scope, t, label, onSiteReadback, onPortsReadback }) {
   const [receipt, setReceipt] = useState(null);
   const result = useRead(signal => scopeResource(api, entry, scope, signal), [api, entry, scope]);
   return <>
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
     {result.data ? <ConfigurationTasks api={api} entry={entry} owner={result.data} scope={scope}
-      t={t} label={label} onSaved={setReceipt} onSiteReadback={onSiteReadback} /> : <Progress result={result} t={t} />}
+      t={t} label={label} onSaved={setReceipt} onSiteReadback={onSiteReadback} onPortsReadback={onPortsReadback} />
+      : <Progress result={result} t={t} />}
   </>;
 }
 

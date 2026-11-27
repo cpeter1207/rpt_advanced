@@ -180,7 +180,7 @@ function CollectionMemberSettings({ resource, ...props }) {
   return <SettingsResource resource={openedResource} {...props} />;
 }
 
-function CollectionSettings({ resource, task, member, title, api, entry, t, onSaved, ...props }) {
+function CollectionSettings({ resource, task, member, title, api, entry, t, onSaved, onMembersReadback, ...props }) {
   const [version, setVersion] = useState(0);
   const [current, setCurrent] = useState();
   const [selection, setSelection] = useState(null);
@@ -194,7 +194,11 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
   }, [api, entry, resource, version]);
   // The previous read can still be rendered before the next request starts.
   const refreshed = result.data?.version === version ? result.data : undefined;
-  useEffect(() => { if (refreshed) setCurrent(refreshed); }, [refreshed]);
+  useEffect(() => {
+    if (!refreshed) return;
+    setCurrent(refreshed);
+    if (refreshed.version) onMembersReadback?.(refreshed.items);
+  }, [refreshed, onMembersReadback]);
   const loaded = refreshed ?? current;
   if (!loaded) return <Progress result={result} t={t} />;
   const { collection, items, canCreate } = loaded;
@@ -251,15 +255,15 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
   </section>;
 }
 
-function TaskEditor({ task, api, t, ...props }) {
+function TaskEditor({ task, api, t, onMembersReadback, ...props }) {
   const result = useRead(signal => task.resource ?? api.get(task.href, { signal }), [api, task.resource, task.href]);
   if (!result.data) return <Progress result={result} t={t} />;
   const common = { resource: result.data, task: task.key, title: task.title, api, t, ...props };
-  return task.member ? <CollectionSettings {...common} member={task.member} />
+  return task.member ? <CollectionSettings {...common} member={task.member} onMembersReadback={onMembersReadback} />
     : <SettingsResource {...common} />;
 }
 
-function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSaved, onSiteReadback }) {
+function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSaved, onSiteReadback, onPortsReadback }) {
   const pending = useRead(signal => family === 'accounts'
     ? api.follow(owner, 'rpt:protocols', { signal }) : undefined, [api, owner, family]);
   const tasks = taskOptions(api, entry, owner, scope, family, names, t, label, pending.data);
@@ -267,12 +271,13 @@ function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSa
   if (!tasks.length) return <Progress result={pending} t={t} />;
   return <Choices caption={t('config-task-choose-settings')} choices={tasks} selection={selection}>
     {task => <TaskEditor task={task} api={api} entry={entry} scope={scope} t={t} label={label} onSaved={onSaved}
-      onReadback={scope === 'site' && task.key === 'metadata' ? onSiteReadback : undefined} />}
+      onReadback={scope === 'site' && task.key === 'metadata' ? onSiteReadback : undefined}
+      onMembersReadback={task.key === 'ports' ? onPortsReadback : undefined} />}
   </Choices>;
 }
 
 /** Manual-activation tabs preserve visited task panels without exposing inactive controls. */
-export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved, onSiteReadback }) {
+export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved, onSiteReadback, onPortsReadback }) {
   const id = useId();
   const tabs = useRef(new Map());
   const selection = useChoices('general');
@@ -322,7 +327,8 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved
     {visible.map(([family, names]) => <div key={family} id={id + '-panel-' + family} role="tabpanel"
       aria-labelledby={id + '-tab-' + family} hidden={family !== selection.active} tabIndex={0}>
       {selection.visited(family) && <SettingsPanel family={family} names={names} api={api} entry={entry}
-        owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} onSiteReadback={updateSite} />}
+        owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} onSiteReadback={updateSite}
+        onPortsReadback={onPortsReadback} />}
     </div>)}
   </>;
 }

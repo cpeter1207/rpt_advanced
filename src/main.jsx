@@ -6,7 +6,7 @@ import { RadioConnection } from "./webrtc/index.jsx";
 import { createLocalization } from "./localization.js";
 import { browserIceServers } from "./ice-config.js";
 import { accountLink, browserCsrfToken } from "./browser-auth.js";
-import { publicName } from "./display-names.js";
+import { isUuid, publicName } from "./display-names.js";
 import { describePort, discoverConsole, discoverPorts, locationFor, normalizeRoute, readLocation, viewsForScope } from "./navigation.js";
 import mapping from "./generated/mapping.js";
 import "./styles.css";
@@ -116,12 +116,16 @@ function Console() {
     setResources((current) => current?.entry === entry && current?.site?.url === site.url
       ? { ...current, site } : current);
   }, [entry]);
+  const updatePorts = useCallback((roster) => {
+    const ports = roster.filter(({ body }) => isUuid(body?.id));
+    setResources((current) => current?.entry === entry ? { ...current, ports } : current);
+  }, [entry]);
   const refreshPorts = useCallback(async (signal) => {
     const ports = await discoverPorts(api, entry, signal);
     signal.throwIfAborted();
-    setResources((current) => current?.entry === entry ? { ...current, ports } : current);
+    updatePorts(ports);
     return ports.map(({ body }) => body.id);
-  }, [api, entry]);
+  }, [api, entry, updatePorts]);
 
   const { scope } = route;
   const port = resources?.ports.find(({ body }) => body.id === scope);
@@ -256,7 +260,7 @@ function Console() {
           </Suspense>
         </>}
         {view === "configuration" && <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
-          <Configuration key={scope} {...props} onSiteReadback={updateSite} />
+          <Configuration key={scope} {...props} onSiteReadback={updateSite} onPortsReadback={updatePorts} />
         </Suspense>}
         {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port} />}
       </div>}

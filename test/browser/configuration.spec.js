@@ -520,7 +520,13 @@ test('create and remove a port through the advertised collection and member', as
   expect(calls).toEqual([{ method: 'POST', pathname: portsPath, etag: '"fixture-1"',
     body: { key: 'two meters', configuration: { name: 'Two meter repeater', inherit_from: 'site' } } }]);
   const port = page.getByRole('heading', { name: 'Two meter repeater' });
+  const scope = page.getByRole('combobox', { name: 'Site or port' });
+  const option = scope.getByRole('option', { name: /Two meter repeater/ });
   await expect(port).toBeVisible();
+  await expect(option).toHaveAttribute('value', portId);
+  await expect(option).toContainText('two meters');
+  await expect(scope).toHaveValue('site');
+  await expect(page.getByRole('button', { name: 'Add port', exact: true })).toBeFocused();
   await page.getByRole('button', { name: 'Remove resource' }).click();
   expect(calls).toHaveLength(1);
   await page.getByRole('button', { name: 'Confirm resource removal' }).click();
@@ -532,6 +538,9 @@ test('create and remove a port through the advertised collection and member', as
     rosterRefresh.resolve();
   }
   await expect(port).toHaveCount(0);
+  await expect(option).toHaveCount(0);
+  await expect(scope).toHaveValue('site');
+  await expect(page.getByRole('heading', { name: 'Controller ports', exact: true })).toBeFocused();
   expect(calls[1]).toMatchObject({ method: 'DELETE', pathname: portPath, etag: '"fixture-2"' });
 });
 
