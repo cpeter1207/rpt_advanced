@@ -7,12 +7,19 @@ const portsPath = mount + '/configuration/ports/';
 const portPath = portsPath + port + '/';
 const siteAudio = sitePath + 'rx/audio/';
 const portAudio = portPath + 'rx/audio/';
+const siteTxAudio = sitePath + 'tx/audio/';
+const portTxAudio = portPath + 'tx/audio/';
 const effective = path => path.replace('/configuration/', '/effective/');
 const profile = mount + '/profiles/rx-audio/';
 const schema = mount + '/schemas/rx-audio/';
+const txProfile = mount + '/profiles/tx-audio/';
+const txSchema = mount + '/schemas/tx-audio/';
 const changes = mount + '/changes/';
 const link = href => ({ href });
-const audio = { 'rpt:rx-audio': link('rx/audio/'), 'rpt:sections': [link('rx/audio/')] };
+const audio = {
+  'rpt:rx-audio': link('rx/audio/'), 'rpt:tx-audio': link('tx/audio/'),
+  'rpt:sections': [link('rx/audio/'), link('tx/audio/')],
+};
 const tag = revision => '"settings-' + revision + '"';
 
 async function installAudio(page, { stale = false } = {}) {
@@ -21,17 +28,20 @@ async function installAudio(page, { stale = false } = {}) {
   const local = { input_gain_db: 4, output_gain_db: 2 };
   const site = { enabled: false, input_gain_db: -4.25, output_gain_db: 0 };
   const current = body => ({ ...body, meta: { configuration_revision: 'settings-' + revision } });
-  const section = (path, configuration) => current({ configuration, _links: {
-    self: link(path), profile: link(profile), 'rpt:effective': link(effective(path)),
+  const section = (path, configuration, profileUrl = profile) => current({ configuration, _links: {
+    self: link(path), profile: link(profileUrl), 'rpt:effective': link(effective(path)),
   } });
   const gain = { type: 'number', minimum: -30, maximum: 30 };
+  const tx = { output_gain_db: 0 };
+  const patch = { get: {}, patch: {
+    parameters: [{ in: 'header', name: 'If-Match', required: true }],
+    requestBody: { content: { 'application/json-patch+json': {} } },
+  } };
   const responses = {
     [mount + '/']: () => ({ _links: { 'rpt:site': link(sitePath), 'rpt:ports': link(portsPath), describedby: link('openapi.json') } }),
     [mount + '/openapi.json']: () => ({ servers: [{ url: mount }], paths: {
-      '/configuration/ports/{port}/rx/audio/': { get: {}, patch: {
-        parameters: [{ in: 'header', name: 'If-Match', required: true }],
-        requestBody: { content: { 'application/json-patch+json': {} } },
-      } },
+      '/configuration/ports/{port}/rx/audio/': patch,
+      '/configuration/ports/{port}/tx/audio/': patch,
     } }),
     [sitePath]: () => current({ configuration: { name: 'Site' }, _links: { self: link(sitePath), ...audio } }),
     [portsPath]: () => current({ _links: { item: [link(portPath)] } }),
@@ -40,6 +50,14 @@ async function installAudio(page, { stale = false } = {}) {
     [portAudio]: () => section(portAudio, local),
     [effective(siteAudio)]: () => current({ effective: site }),
     [effective(portAudio)]: () => current({ effective: { ...site, ...local } }),
+    [siteTxAudio]: () => section(siteTxAudio, tx, txProfile),
+    [portTxAudio]: () => section(portTxAudio, {}, txProfile),
+    [effective(siteTxAudio)]: () => current({ effective: tx }),
+    [effective(portTxAudio)]: () => current({ effective: tx }),
+    [txProfile]: () => ({ profile: 'tx-audio', _links: { describedby: link(txSchema) } }),
+    [txSchema]: () => ({ title: 'tx-audio', type: 'object', required: ['configuration'],
+      properties: { configuration: { type: 'object', properties: { output_gain_db: gain } } },
+    }),
     [profile]: () => ({ profile: 'rx-audio', _links: { describedby: link(schema) } }),
     [schema]: () => ({ title: 'rx-audio', type: 'object', required: ['configuration'],
       properties: { configuration: { type: 'object', properties: {
@@ -141,4 +159,39 @@ test('a stale site value is compared again against the preserved typed edit', as
     { etag: tag(1), body: [{ op: 'remove', path: '/configuration/input_gain_db' }] },
     { etag: tag(2), body: [{ op: 'replace', path: '/configuration/input_gain_db', value: -4.25 }] },
   ]);
+});
+
+test('Reset survives a stale validator and leaves another settings draft intact', async ({ page }) => {
+  const calls = await installAudio(page, { stale: true });
+  await openAudio(page);
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'TX audio');
+  const transmitGain = panel.getByRole('spinbutton', { name: 'Output gain (dB)', exact: true });
+  await expect(transmitGain).toHaveValue('0');
+  await transmitGain.fill('8');
+
+  await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
+  const receiveGain = panel.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  const reset = panel.getByRole('button', { name: 'Reset to Defaults', exact: true });
+  await expect(reset).toHaveCount(1);
+  await reset.click();
+  await expect(receiveGain).toHaveValue('-4.25');
+  await expect(panel.getByRole('status').filter({ hasText: 'Defaults are ready for review.' })).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await reviewAndSave(page);
+
+  await expect(panel.getByRole('heading', { name: 'Current site defaults' })).toBeVisible();
+  await panel.getByRole('button', { name: 'Review draft against current values' }).click();
+  await expect(receiveGain).toHaveValue('-6.5');
+  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
+  expect(calls).toHaveLength(1);
+  await reviewAndSave(page);
+  await expect(panel.getByText(/Active revision.*settings-3/)).toBeVisible();
+  const removals = [
+    { op: 'remove', path: '/configuration/input_gain_db' },
+    { op: 'remove', path: '/configuration/output_gain_db' },
+  ];
+  expect(calls).toEqual([{ etag: tag(1), body: removals }, { etag: tag(2), body: removals }]);
+
+  await openConfigurationTask(page, 'Radio & Audio', 'TX audio');
+  await expect(transmitGain).toHaveValue('8');
 });
