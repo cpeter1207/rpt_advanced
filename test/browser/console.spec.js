@@ -61,6 +61,17 @@ test("the shared header keeps the site name and labeled scope on separate lines"
   await expect(name).toBeVisible();
   await expect(scope).toBeEnabled();
   await expect(page).toHaveTitle("Overview | River County Radio");
+  const spoken = await header.evaluate(async element => {
+    const { readStructure } = await import("/test/browser/reader.js");
+    return readStructure(element);
+  });
+  const sitePhrase = spoken.findIndex(phrase => phrase.includes("River County Radio"));
+  const scopePhrase = spoken.findIndex(phrase => /^combo *box, *Site or port(?:,|$)/i.test(phrase));
+  expect(sitePhrase).toBeGreaterThanOrEqual(0);
+  expect(scopePhrase).toBeGreaterThan(sitePhrase);
+  expect(spoken[sitePhrase]).not.toContain("Site or port");
+  expect(spoken[scopePhrase]).not.toContain("River County Radio");
+
   for (const width of [1200, 320]) {
     await page.setViewportSize({ width, height: 800 });
     const [nameBox, labelBox] = await Promise.all([name.boundingBox(), scopeLabel.boundingBox()]);

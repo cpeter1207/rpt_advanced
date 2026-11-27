@@ -24,8 +24,8 @@ export function readErrorLink(summary) {
   return readNext(summary, virtual.commands.moveToNextLink);
 }
 
-export function readStatusTable(table) {
-  return readWith(table, async () => {
+export function readStructure(container) {
+  return readWith(container, async () => {
     const first = virtual.activeNode;
     const opening = await virtual.lastSpokenPhrase();
     // Stop when the reader wraps to its opening announcement.

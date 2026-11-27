@@ -24,7 +24,7 @@ const write = (type, schema) => ({
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
   normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false,
-  uncertainAudioWrite = false, beforeAudioReceipt, receiptRevision } = {}) {
+  uncertainAudioWrite = false, beforeAudioReceipt, receiptRevision, removePortOnInterfaceSave = false } = {}) {
   const calls = [];
   let revision = 1;
   let siteName = 'Fixture station';
@@ -73,10 +73,10 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     } }),
     [mount + '/effective/site/rx/audio/']: () => ({ effective: { enabled: false, input_gain_db: 0, ...audio },
       meta: { sources: { '/configuration/enabled': { kind: 'resource', href: audioPath } } }, _links: {} }),
-    [interfacePath]: () => ({ configuration: { gpio }, _links: {
+    [interfacePath]: () => port && ({ configuration: { gpio }, _links: {
       self: link(interfacePath), profile: link(profilePath('interface')), 'rpt:effective': link(effectiveInterface),
     } }),
-    [effectiveInterface]: () => ({ effective: { gpio: { clip_led_pin: 2, ...gpio } } }),
+    [effectiveInterface]: () => port && ({ effective: { gpio: { clip_led_pin: 2, ...gpio } } }),
     [portsPath]: () => ({ configuration: { members: port ? [portId] : [] }, _links: {
       self: link(portsPath), profile: link(profilePath('port-collection')),
       item: port ? [link(portPath)] : [],
@@ -112,6 +112,16 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       audio = { ...audio, input_gain_db: 2 };
       revision++;
       return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
+    }
+    if (method === 'PATCH' && pathname === interfacePath && removePortOnInterfaceSave) {
+      port = null;
+      revision++;
+      return route.fulfill({ status: 404, contentType: media, json: {
+        error: 'not_found', _links: {
+          self: link(interfacePath), profile: link(profilePath('interface')),
+          curies: [{ name: 'rpt', href: mount + '/rels/{rel}/', templated: true }],
+        },
+      } });
     }
     if (etag !== validator(revision)) return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
     if (method === 'PATCH' && pathname === sitePath) {
@@ -544,6 +554,33 @@ test('a draft preview wraps unbroken values at 320 pixels with enlarged text', a
     previewOverflow: element.scrollWidth - element.clientWidth,
   }));
   expect(size).toEqual({ viewport: 320, pageOverflow: 0, previewOverflow: 0 });
+});
+
+test('a concurrently removed settings target leaves the rejected draft available for inspection', async ({ page }) => {
+  const calls = await installAuthoring(page, { configuredPort: true, removePortOnInterfaceSave: true });
+  await page.goto('/?view=configuration&port=' + portId);
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'Interface');
+  const type = panel.getByRole('combobox', { name: /Value type for.*Clip led pin/ });
+  await type.selectOption('string');
+  const pin = panel.getByRole('textbox', { name: 'Clip led pin', exact: true });
+  await pin.fill('004');
+  await panel.getByRole('button', { name: 'Review draft', exact: true }).click();
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
+
+  const missing = panel.getByRole('alert').getByText('This resource is no longer available.', { exact: true });
+  await expect(missing).toBeFocused();
+  await expect(pin).toHaveValue('004');
+  await expect(panel.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Sign out', exact: true })).toBeVisible();
+  await expect(page.getByText(/Settings saved\.|Desired revision.*was saved/)).toHaveCount(0);
+
+  await panel.getByRole('button', { name: 'Discard draft', exact: true }).click();
+  await expect(missing).toHaveCount(0);
+  await expect(type).toHaveValue('null');
+  expect(calls).toEqual([{
+    method: 'PATCH', pathname: interfacePath, etag: validator(1), csrf: undefined,
+    body: [{ op: 'replace', path: '/configuration/gpio/clip_led_pin', value: '004' }],
+  }]);
 });
 
 test('the clip LED can use a numbered or named pin and Reset preserves its binding', async ({ page }) => {

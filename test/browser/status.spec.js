@@ -448,8 +448,8 @@ test("site and port summaries expose named native tables with row headers", asyn
     [summary, /2 m repeater.*column\s*header, Observation.*column\s*header, Value.*row\s*header, Observed PTT.*\bNo\b/is],
   ]) {
     const spoken = await table.evaluate(async element => {
-      const { readStatusTable } = await import("/test/browser/reader.js");
-      return readStatusTable(element);
+      const { readStructure } = await import("/test/browser/reader.js");
+      return readStructure(element);
     });
     expect(spoken[0]).toMatch(/^table\b/i);
     expect(spoken.join("\n")).toMatch(spokenOrder);
