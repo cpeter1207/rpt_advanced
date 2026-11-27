@@ -424,7 +424,7 @@ const bootId = '2452bb78-32d4-484a-937c-787a20c0671b';
 const requestPath = operationsPath + bootId + '/';
 const credentialSlot = '/configuration/credentials/password';
 
-async function installPortManagement(page, syntheticReplacement) {
+async function installPortManagement(page, syntheticReplacement, { dtmf = false } = {}) {
   let revision = 1;
   let ownerGeneration = 3;
   let configured = true;
@@ -448,6 +448,9 @@ async function installPortManagement(page, syntheticReplacement) {
   };
   const action = { ...object({ action: { const: 'connect' }, parameter: { type: 'string' } }),
     required: ['action', 'parameter'] };
+  const digits = { ...object({ action: { const: 'execute_dtmf' },
+    digits: { type: 'string', minLength: 1, maxLength: 4096, pattern: '^[0-9A-D*#]+$' } }),
+    required: ['action', 'digits'] };
   const resources = {
     [mount + '/']: () => ({ _links: { 'rpt:site': link(sitePath), 'rpt:ports': link(portsPath),
       describedby: link('openapi.json'), 'rpt:operations': link(operationsPath) } }),
@@ -479,7 +482,7 @@ async function installPortManagement(page, syntheticReplacement) {
     [operationsPath]: () => ({ boot_id: bootId, _links: {
       'rpt:request': { href: requestPath + '{request}/', templated: true },
     } }),
-    [schemaPath('operation')]: () => configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: [action] } })),
+    [schemaPath('operation')]: () => configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: dtmf ? [action, digits] : [action] } })),
     [changesPath]: () => ({ status: { active_revision: 'fixture-' + revision,
       desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
   };
@@ -488,10 +491,13 @@ async function installPortManagement(page, syntheticReplacement) {
     const { pathname } = new URL(request.url());
     const method = request.method();
     if (method === 'GET') {
-      const record = operations.find(entry => entry.path === pathname && entry.body.action.parameter === '000521');
+      const record = operations.find(entry => entry.path === pathname &&
+        (entry.body.action.parameter === '000521' || entry.body.action.action === 'execute_dtmf'));
       const body = record ? {
         _links: { self: link(pathname) },
-        receipt: { state: 'completed', outcomes: [{ target: portId, outcome: 'admitted' }] },
+        receipt: { state: 'completed', outcomes: [{ target: portId, outcome: 'admitted',
+          ...(record.body.action.action === 'execute_dtmf' && { result: { digits: record.body.action.digits } }),
+        }] },
       } : resources[pathname]?.();
       return route.fulfill({ status: body ? 200 : 404, headers: { ETag: validator(revision) }, json: body ?? {} });
     }
@@ -511,7 +517,9 @@ async function installPortManagement(page, syntheticReplacement) {
     if (method === 'PUT' && pathname.startsWith(requestPath)) {
       const body = request.postDataJSON().configuration;
       operations.push({ path: pathname, create: request.headers()['if-none-match'], body });
-      if (body.action.parameter !== '000521') return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+      if (body.action.parameter !== '000521' && (!dtmf || body.action.action !== 'execute_dtmf')) {
+        return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+      }
       return route.fulfill({ json: { _links: { self: link(pathname) }, receipt: { state: 'submitted', outcomes: [] } } });
     }
     return route.fulfill({ status: 405, json: { error: 'method_not_allowed' } });
@@ -716,4 +724,61 @@ test('live actions require a new review when the active revision or owner change
     submitted: true, action: { action: 'connect', parameter: '000521' },
     targets: [portId], expected_active_revision: 'fixture-2',
   });
+});
+
+
+test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) => {
+  const { operations } = await installPortManagement(page, undefined, { dtmf: true });
+  const sequence = '*806#*355553#';
+  await page.goto('/?view=radio&port=' + portId);
+  const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
+  const send = page.getByRole('button', { name: 'Send DTMF', exact: true });
+  await digits.fill('*806#,bad');
+  await send.click();
+  expect(await digits.evaluate(input => input.validity.valid)).toBe(false);
+  expect(operations).toHaveLength(0);
+  const submissions = [() => digits.press('Enter'), () => send.click()];
+  for (const [index, submit] of submissions.entries()) {
+    await digits.fill(sequence);
+    await submit();
+    await expect.poll(() => operations.length).toBe(index + 1);
+    await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+    await expect(digits).toHaveValue('');
+    expect((await page.locator('main').textContent()).includes(sequence)).toBe(false);
+  }
+  expect(operations.map(({ path, create, body }) => ({ create, body, href: path.slice(requestPath.length) })))
+    .toEqual([0, 1].map(() => ({
+      create: '*',
+      body: { submitted: true, action: { action: 'execute_dtmf', digits: sequence },
+        targets: [portId], expected_active_revision: 'fixture-1' },
+      href: expect.stringMatching(/^[0-9a-f-]{36}\/$/),
+    })));
+  expect(operations[0].path).not.toBe(operations[1].path);
+});
+
+test('Radio declines DTMF when the active owner changed', async ({ page }) => {
+  const { operations, updateOwner } = await installPortManagement(page, undefined, { dtmf: true });
+  await page.goto('/?view=radio&port=' + portId);
+  const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
+  await digits.fill('*806#');
+  updateOwner({ revision: 2, generation: 4 });
+  await digits.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('the active configuration changed');
+  await expect(digits).toHaveValue('');
+  expect(operations).toHaveLength(0);
+
+  await digits.fill('*806#');
+  await digits.press('Enter');
+  await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  expect(operations).toHaveLength(1);
+  expect(operations[0].body.expected_active_revision).toBe('fixture-2');
+});
+
+test('Radio omits DTMF when the operation profile does not advertise it', async ({ page }) => {
+  const { operations } = await installPortManagement(page);
+  const discovery = page.waitForResponse(response => new URL(response.url()).pathname === schemaPath('operation'));
+  await page.goto('/?view=radio&port=' + portId);
+  await discovery;
+  await expect(page.getByRole('textbox', { name: 'DTMF sequence', exact: true })).toHaveCount(0);
+  expect(operations).toHaveLength(0);
 });

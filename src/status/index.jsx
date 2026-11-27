@@ -66,7 +66,7 @@ export function RadioStatus({ status, portId, media, ...localization }) {
   const policy = signals?.transmit_policy ?? radio?.transmit_policy;
   const telemetry = Object.entries(port?.telemetry ?? {});
   return <div className="controller-status">
-    <Feed status={status} display={display} announce />
+    <Feed status={status} display={display} announce showLiveMessage={false} />
     {portId && <>
       <section>
         <h2>{t('status-radio-observations')}</h2>

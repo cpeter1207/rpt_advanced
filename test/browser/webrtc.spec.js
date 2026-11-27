@@ -375,7 +375,7 @@ test("a matching codec meter aligns with the real receiving audio track", async 
     },
   }))
 
-  await expect(page.getByText("Live status connected.")).toBeVisible()
+  await expect(page.getByRole("option", { name: /Opus encoder input/ })).toHaveCount(1)
   const meter = page.getByRole("meter")
   const aligned = page.getByText("Aligned at browser track delivery.")
   let sequence = 1

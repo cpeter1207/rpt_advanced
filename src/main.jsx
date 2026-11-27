@@ -6,12 +6,13 @@ import { RadioConnection } from "./webrtc/index.jsx";
 import { createLocalization } from "./localization.js";
 import { browserIceServers } from "./ice-config.js";
 import { accountLink, browserCsrfToken } from "./browser-auth.js";
-import { describePort, discoverConsole, discoverPorts, locationFor, readLocation, VIEWS } from "./navigation.js";
+import { describePort, discoverConsole, discoverPorts, locationFor, normalizeRoute, readLocation, viewsForScope } from "./navigation.js";
 import mapping from "./generated/mapping.js";
 import "./styles.css";
 
 const Configuration = lazy(() => import("./configuration/index.jsx").then(({ Configuration }) => ({ default: Configuration })));
 const Connections = lazy(() => import("./configuration/index.jsx").then(({ Connections }) => ({ default: Connections })));
+const RadioDtmf = lazy(() => import("./radio-dtmf.jsx").then(({ RadioDtmf }) => ({ default: RadioDtmf })));
 
 const catalogs = import.meta.glob(["./*.ftl", "./*/*.ftl"], { eager: true, query: "?raw", import: "default" });
 const byLocale = new Map();
@@ -85,7 +86,8 @@ function Console() {
     return () => window.removeEventListener("popstate", pop);
   }, []);
 
-  const move = useCallback((next, replace = false) => {
+  const move = useCallback((target, replace = false) => {
+    const next = normalizeRoute(target);
     if (replace) history.replaceState(null, "", locationFor(next));
     else history.pushState(null, "", locationFor(next));
     setRoute(next);
@@ -115,8 +117,10 @@ function Console() {
     return ports.map(({ body }) => body.id);
   }, [api, entry]);
 
-  const { view, scope } = route;
+  const { scope } = route;
   const port = resources?.ports.find(({ body }) => body.id === scope);
+  const visibleScope = port ? scope : "site";
+  const { view } = normalizeRoute({ view: route.view, scope: visibleScope });
   const summaryPorts = useMemo(() => resources?.ports.map(({ body }) => body.id).sort(), [resources]);
   useEffect(() => {
     if (resources && scope !== "site" && !port) {
@@ -127,8 +131,11 @@ function Console() {
 
   useEffect(() => {
     document.title = t("console-" + view) + " | " + t("console-title");
+  }, [view]);
+
+  useEffect(() => {
     if (focusRevision > 0) heading.current?.focus();
-  }, [view, focusRevision]);
+  }, [focusRevision]);
 
   useEffect(() => {
     // The expired view may have contained the focused control.
@@ -175,18 +182,18 @@ function Console() {
     <header className="console-header">
       <div className="console-frame console-heading">
         <div className="site-identity">
-          <span>{t("console-title")}</span>
-          {resources?.site?.body.configuration?.name && <strong><bdi>{resources.site.body.configuration.name}</bdi></strong>}
+          <p>{t("console-title")}</p>
+          {resources?.site?.body.configuration?.name && <p className="site-name"><bdi>{resources.site.body.configuration.name}</bdi></p>}
         </div>
-        <label className="scope-select">
-          {t("console-scope")}
-          <select value={port ? scope : "site"} disabled={!resources || signedOut}
+        <div className="scope-select">
+          <label htmlFor="console-scope">{t("console-scope")}</label>
+          <select id="console-scope" value={port ? scope : "site"} disabled={!resources || signedOut}
             onChange={(event) => move({ view, scope: event.target.value })}>
             <option value="site">{t("console-site")}</option>
             {resources?.ports.map(describePort).map(({ id, name, identity }) =>
               <option key={id} value={id}>{identity && identity !== name ? t("console-port-option", { name, identity }) : name}</option>)}
           </select>
-        </label>
+        </div>
         {(signedOut || signOut) && <div className="account-controls">
           {signedOut ? <a ref={signInLink} href={signIn}>{t("console-sign-in")}</a> :
             <a href={signOut} onClick={(event) => {
@@ -199,12 +206,12 @@ function Console() {
         </div>}
       </div>
       <nav className="console-frame section-nav" aria-label={t("console-primary")}>
-        {VIEWS.map((section) => <a key={section} href={locationFor({ view: section, scope })}
+        {viewsForScope(visibleScope).map((section) => <a key={section} href={locationFor({ view: section, scope: visibleScope })}
           aria-current={view === section ? "page" : undefined}
           onClick={(event) => {
             if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
             event.preventDefault();
-            if (section !== view) move({ view: section, scope });
+            if (section !== view) move({ view: section, scope: visibleScope });
           }}>{t("console-" + section)}</a>)}
       </nav>
     </header>
@@ -228,6 +235,9 @@ function Console() {
             <div className="console-panel">
               <RadioConnection key={scope} {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={setMedia}
                 onUnauthorized={onUnauthorized} />
+              <Suspense fallback={null}>
+                <RadioDtmf key={scope} {...props} portId={port.body.id} status={portDocument} />
+              </Suspense>
             </div>
             <RadioStatus {...statusProps} media={media} />
           </>

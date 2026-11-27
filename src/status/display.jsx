@@ -73,7 +73,7 @@ const events = {
   'radio.rx.source_lost': 'status-event-receiver-fault',
 };
 
-export function Feed({ status, display, announce = false }) {
+export function Feed({ status, display, announce = false, showLiveMessage = true }) {
   const { t } = display;
   const { cut, phase, lastEvent, pausedAt, refresh, togglePause } = status;
   const paused = pausedAt != null;
@@ -100,8 +100,9 @@ export function Feed({ status, display, announce = false }) {
   const feedback = t(`status-feed-${phase}`);
   const failure = ['stale', 'removed', 'unauthorized', 'denied'].includes(phase);
   const showAge = age != null && (paused || phase !== 'live');
+  const showFeedback = (showLiveMessage || phase !== 'live') && (!paused || failure || phase === 'loading');
   return <div className="status-feed">
-    {(!paused || failure || phase === 'loading') && <p role={failure ? 'alert' : undefined}>{feedback}</p>}
+    {showFeedback && <p role={failure ? 'alert' : undefined}>{feedback}</p>}
     <div role="status">{paused ? t('status-feed-paused') : ''}</div>
     {showAge && <p>{t('status-age-value', { age: Math.round(age / 100) / 10 })}</p>}
     {cut && <button type="button" onClick={togglePause}>

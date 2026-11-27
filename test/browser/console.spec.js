@@ -20,6 +20,55 @@ test("mobile scope and navigation preserve context and put focus on the heading"
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
+
+for (const [section, label, search] of [
+  ["radio", "Radio", ""],
+  ["connections", "Connections", "&port=00000000-0000-4000-8000-000000000001"],
+]) {
+  test("site scope hides " + label + " and returns keyboard focus to Overview", async ({ page }) => {
+    await page.goto("/?view=" + section + search);
+    const nav = page.getByRole("navigation", { name: "Controller sections" });
+    const scope = page.getByRole("combobox", { name: "Site or port" });
+    const overview = page.getByRole("heading", { name: "Overview", exact: true });
+    await expect(scope).toBeEnabled();
+    if (search) await expect(page).not.toHaveURL(/port=/);
+    await expect(overview).toBeVisible();
+    await expect(nav.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
+    await expect(nav.getByRole("link", { name: "Connections", exact: true })).toHaveCount(0);
+    await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toBeVisible();
+    await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toBeVisible();
+
+    await scope.selectOption(port);
+    await nav.getByRole("link", { name: label, exact: true }).press("Enter");
+    await expect(page.getByRole("heading", { name: label, exact: true })).toBeFocused();
+    await scope.selectOption("site");
+    await expect(overview).toBeFocused();
+    await expect(nav.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
+    await expect(nav.getByRole("link", { name: label, exact: true })).toHaveCount(0);
+    expect(new URL(page.url()).search).toBe("");
+  });
+}
+
+test("the shared header places the title, site name and labeled scope on separate lines", async ({ page }) => {
+  await page.goto("/");
+  const header = page.getByRole("banner");
+  const title = header.getByText("Repeater controller", { exact: true });
+  const name = header.getByText("River County Radio", { exact: true });
+  const scopeLabel = header.getByText("Site or port", { exact: true });
+  const scope = header.getByRole("combobox", { name: "Site or port", exact: true });
+  await expect(name).toBeVisible();
+  await expect(scope).toBeEnabled();
+  for (const width of [1200, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const [titleBox, nameBox, labelBox] = await Promise.all([
+      title.boundingBox(), name.boundingBox(), scopeLabel.boundingBox(),
+    ]);
+    expect(titleBox.y + titleBox.height).toBeLessThanOrEqual(nameBox.y);
+    expect(nameBox.y + nameBox.height).toBeLessThanOrEqual(labelBox.y);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+  }
+});
+
 test("loaded shell has no automated accessibility violations", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByText("River County Radio")).toBeVisible();
@@ -116,6 +165,8 @@ test("a retired port returns to site scope and leaves the selector", async ({ pa
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
   await expect(page).not.toHaveURL(/port=/);
+  await expect(page.getByRole("heading", { name: "Overview", exact: true })).toBeFocused();
+  await expect(page.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
 });
 
 test("right-to-left reflow keeps a long skip link fully visible with enlarged, spaced text", async ({ page }) => {

@@ -80,7 +80,7 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await expect(peak).toHaveAttribute("value", "-10");
   await expect.poll(() => streams.length).toBe(2);
   await expect(peak).toHaveAttribute("value", "-20");
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect(page.getByText("Live status connected.", { exact: true })).toHaveCount(0);
 });
 
 async function liveStatus(page) {
@@ -285,11 +285,11 @@ test("authorization expiry preserves focus on persistent navigation", async ({ p
   const { streams } = await liveStatus(page);
   await page.goto("/");
   await expect(page.getByText("Live status connected.")).toBeVisible();
-  const radio = page.getByRole("link", { name: "Radio", exact: true });
-  await radio.focus();
+  const diagnostics = page.getByRole("link", { name: "Diagnostics", exact: true });
+  await diagnostics.focus();
   await streams[0].close({ code: 1008, reason: "authorization_expired" });
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
-  await expect(radio).toBeFocused();
+  await expect(diagnostics).toBeFocused();
 });
 
 test("a scoped status denial leaves authorized console navigation available", async ({ page }) => {

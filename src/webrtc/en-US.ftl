@@ -35,3 +35,8 @@ radio-talk-canceling = Transmit canceled. Waiting for the controller to settle t
 radio-talk-expired = Transmit request or timing expired. If Start transmitting remains unavailable, select Restart ICE or disconnect and reconnect.
 radio-start-transmitting = Start transmitting
 radio-stop-transmitting = Stop transmitting
+
+radio-dtmf-title = DTMF commands
+radio-dtmf-sequence = DTMF sequence
+radio-dtmf-send = Send DTMF
+radio-dtmf-help = Use digits 0–9, letters A–D, * and #. Separate commands with the port’s configured terminator.

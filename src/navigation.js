@@ -1,14 +1,23 @@
-export const VIEWS = ["overview", "radio", "connections", "configuration", "diagnostics"];
+const VIEWS = ["overview", "radio", "connections", "configuration", "diagnostics"];
+const SITE_VIEWS = VIEWS.filter(view => view !== "radio" && view !== "connections");
 const resourceId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+export function viewsForScope(scope) {
+  return scope === "site" ? SITE_VIEWS : VIEWS;
+}
+
+export function normalizeRoute({ view, scope }) {
+  const selected = resourceId.test(scope) ? scope : "site";
+  return { view: viewsForScope(selected).includes(view) ? view : "overview", scope: selected };
+}
 
 export function readLocation(search) {
   const params = new URLSearchParams(search);
-  const view = params.get("view");
-  const port = params.get("port");
-  return { view: VIEWS.includes(view) ? view : "overview", scope: resourceId.test(port) ? port : "site" };
+  return normalizeRoute({ view: params.get("view"), scope: params.get("port") });
 }
 
-export function locationFor({ view, scope }) {
+export function locationFor(route) {
+  const { view, scope } = normalizeRoute(route);
   const params = new URLSearchParams();
   if (view !== "overview") params.set("view", view);
   if (scope !== "site") params.set("port", scope);

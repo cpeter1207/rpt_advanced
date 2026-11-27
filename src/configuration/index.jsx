@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { actionVariants, fieldDefault, schemaNode, setField } from './authoring.js';
+import { discoverOperationRequest, operationOwner, sameOperationOwner, submitPortOperation } from '../hal/operations.js';
+import { fieldDefault, setField } from './authoring.js';
 import { ProfileFields } from './fields.jsx';
 import { Activation, Editor, Feedback, editorData, scopeResource, useRead } from './resource.jsx';
 
@@ -149,14 +150,9 @@ function ConnectionsTable({ rows, title, t, label }) {
 }
 
 async function operationControls(api, entry, resource, status, signal) {
-  const operations = await api.follow(entry, 'rpt:operations', { signal });
-  const previewId = '00000000-0000-4000-8000-000000000000';
-  const [template] = api.links(operations, 'rpt:request', { request: previewId });
-  if (!template || !(await api.methods(entry, template)).has('PUT')) return;
-  const schema = await api.requestSchema(entry, template, 'PUT', { signal });
-  const action = schemaNode(schema, schema?.properties?.configuration)?.properties?.action;
-  const active = status?.body.status;
-  if (!active?.active_revision || active.owner_generation == null) return;
+  const request = await discoverOperationRequest(api, entry, signal);
+  if (!request || !operationOwner(status)) return;
+  const { operations, schema, actions } = request;
   const protocols = await Promise.all([...linkNames, 'phone-patch'].map(async protocol => {
     const account = await api.follow(resource, 'rpt:' + protocol, { signal });
     return [protocol, api.links(account, 'item').length > 0];
@@ -164,7 +160,7 @@ async function operationControls(api, entry, resource, status, signal) {
   const configured = new Map(protocols);
   const links = linkNames.some(name => configured.get(name));
   const phone = configured.get('phone-patch');
-  const choices = [...actionVariants(schema, action)].flatMap(([name, variants]) => {
+  const choices = [...actions].flatMap(([name, variants]) => {
     if (!commands.has(name) || (name.startsWith('phone_') && !phone)) return [];
     if (name === 'connect' || name === 'connect_permanent') return links ? variants : [];
     if (name === 'rx_mute_toggle') return variants.filter(variant => phone || variant.properties.target?.const !== 'phone_patch');
@@ -202,11 +198,8 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
       setReceipt(null);
     }
     try {
-      const freshStatus = await api.get(status.url, { signal });
-      const active = freshStatus.body.status;
-      if (!active?.active_revision || active.owner_generation == null ||
-        (reviewed && (active.owner_generation !== reviewed.owner_generation ||
-          active.active_revision !== reviewed.active_revision))) {
+      const active = operationOwner(await api.get(status.url, { signal }));
+      if (!active || reviewed && !sameOperationOwner(reviewed, active)) {
         setError({ status: 409 });
         onComplete();
         return;
@@ -215,19 +208,9 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
         setReviewed({ owner_generation: active.owner_generation, active_revision: active.active_revision });
         return;
       }
-      const request = globalThis.crypto.randomUUID();
-      const [target] = api.links(controls.operations, 'rpt:request', { request });
-      const payload = { configuration: {
-        submitted: true, action: draft.action, targets: [resource.body.id], expected_active_revision: active.active_revision,
-      } };
-      let result = await api.write(entry, target, 'PUT', { create: true, body: payload, signal });
-      setReceipt(result.body.receipt);
-      for (let attempt = 0; attempt < 12 && result.body.receipt?.state === 'submitted'; attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-        signal.throwIfAborted();
-        result = await api.follow(result, 'self', { signal }) ?? await api.get(target, { signal });
-        setReceipt(result.body.receipt);
-      }
+      await submitPortOperation(api, entry, controls.operations, {
+        action: draft.action, targets: [resource.body.id], expected_active_revision: active.active_revision,
+      }, signal, setReceipt);
       onComplete();
     } catch (error) {
       if (!signal.aborted) setError(error);
