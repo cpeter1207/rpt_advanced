@@ -1,0 +1,32 @@
+# Platform and quality requirements
+
+The RPT Advanced shared baseline applies to this repository. Debian 13 amd64
+and arm64 are the supported build and installation targets. Debian 12 checks
+run only on request. The console Debian package is architecture-independent.
+
+Run applicable formatting, lint and static checks for pushes. The complete
+pull-request gate runs the source checks once, then runs the native Debian 13
+build, tests, packaging and staged-install checks on amd64 and arm64. Require
+100% line and branch coverage of production code on amd64. Report the evidence
+from the affected checks and resolve failures before merging. Releases use a
+merged revision that passed the complete gate and verify release artifacts.
+
+| Check | Command |
+| --- | --- |
+| Install the locked build dependencies | `npm ci --ignore-scripts --no-audit --no-fund` |
+| JavaScript lint and Fluent contract validation | `npm run check` |
+| Unit tests | `npm test` |
+| Browser workflows against isolated controller data | `npm run test:e2e` |
+| Production bundle | `npm run build` |
+| Debian package | `dpkg-buildpackage -A -us -uc` |
+| Package metadata and nginx fixture | `python3 tests/test_console_package.py ../rpt-advanced-console_*_all.deb` |
+| Installed package metadata and nginx fixture | `python3 tests/test_console_package.py --installed` |
+
+Browser CI uses the workflow companion's isolated runners. The ordinary
+browser suite includes virtual assistive technology checks. The real Guidepup
+suite needs a dedicated interactive desktop. Physical browser, assistive
+technology, deployment and radio acceptance remain tracked in the approved
+design and its checklist.
+
+Keep reusable workflow implementation in the companion repository and verify
+workflow-only changes there independently of production test results.

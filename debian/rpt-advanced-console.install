@@ -1,0 +1,4 @@
+dist/index.html usr/share/rpt-advanced-console/www
+dist/licenses.md usr/share/rpt-advanced-console/www
+dist/assets usr/share/rpt-advanced-console/www
+nginx/*.conf usr/share/rpt-advanced-console/nginx
