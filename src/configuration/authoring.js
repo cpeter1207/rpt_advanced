@@ -67,6 +67,33 @@ export function schemaNode(root, descriptor) {
   return node ?? {};
 }
 
+/** Project the advertised sibling const/enum constraints used by active profiles. */
+export function activeObjectSchema(root, schema, local, effective) {
+  const value = key => {
+    const authored = fieldsAt(local, [key]);
+    return authored === undefined ? fieldsAt(effective, [key]) : authored;
+  };
+  let active = schema;
+  for (const { if: condition, then: rules } of schema.allOf ?? []) {
+    if (!isObject(condition?.properties) || !isObject(rules?.properties) ||
+        Object.keys(condition).some(key => !['properties', 'required'].includes(key))) continue;
+    if ((condition.required ?? []).some(key => value(key) === undefined)) continue;
+    const matches = Object.entries(condition.properties).every(([key, test]) => {
+      if (!isObject(test) || Object.keys(test).length !== 1) return false;
+      if (Object.hasOwn(test, 'const')) return Object.is(value(key), test.const);
+      return Array.isArray(test.enum) && test.enum.includes(value(key));
+    });
+    if (!matches) continue;
+    const properties = { ...active.properties };
+    for (const [key, restriction] of Object.entries(rules.properties)) {
+      properties[key] = properties[key] === false || restriction === false ? false
+        : { ...schemaNode(root, properties[key]), ...schemaNode(root, restriction) };
+    }
+    active = { ...active, properties, required: [...new Set([...(active.required ?? []), ...(rules.required ?? [])])] };
+  }
+  return active;
+}
+
 const primitiveTypes = new Set(['string', 'integer', 'number', 'boolean', 'null']);
 
 /** Offer distinct wire types only when every advertised branch is a scalar shape. */

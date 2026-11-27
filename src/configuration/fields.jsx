@@ -1,5 +1,5 @@
-import { useId, useRef, useState } from 'react';
-import { actionVariants, fieldDefault, fieldsAt, isObject, pointer, scalarVariants, schemaNode } from './authoring.js';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { activeObjectSchema, actionVariants, fieldDefault, fieldsAt, isObject, pointer, scalarVariants, schemaNode } from './authoring.js';
 
 const inputPattern = (schema) => {
   if (!schema.pattern) return undefined;
@@ -26,27 +26,42 @@ export function FieldError({ id, message }) {
   return message ? <p id={id + '-error'} className="config-field-error">{message}</p> : null;
 }
 
-function Numeric({ schema, keyName, value, update, name, t, ...inputProps }) {
+function Numeric({ schema, keyName, value, update, name, t, clearFieldError, ...inputProps }) {
   const field = useRef(null);
+  const { exclusiveMinimum, exclusiveMaximum } = schema;
   const step = schema.multipleOf ?? (schema.type === 'integer' ? 1 : 'any');
-  const minimum = schema.minimum ?? (schema.exclusiveMinimum != null && step !== 'any' ? schema.exclusiveMinimum + step : undefined);
-  const maximum = schema.maximum ?? (schema.exclusiveMaximum != null && step !== 'any' ? schema.exclusiveMaximum - step : undefined);
+  const minimum = exclusiveMinimum != null && step !== 'any'
+    ? Math.max(schema.minimum ?? -Infinity, exclusiveMinimum + step) : schema.minimum;
+  const maximum = exclusiveMaximum != null && step !== 'any'
+    ? Math.min(schema.maximum ?? Infinity, exclusiveMaximum - step) : schema.maximum;
   const level = Number.isFinite(minimum) && Number.isFinite(maximum) && /(?:gain|level|threshold|ceiling|db)/.test(keyName);
+  const validate = input => {
+    const number = input.valueAsNumber;
+    const invalid = Number.isFinite(number) && ((exclusiveMinimum != null && number <= exclusiveMinimum) ||
+      (exclusiveMaximum != null && number >= exclusiveMaximum));
+    input.setCustomValidity(invalid ? t('config-invalid-number') : '');
+  };
+  const edit = input => {
+    validate(input);
+    if (input.validity.valid && Number.isFinite(input.valueAsNumber)) update(input.valueAsNumber);
+  };
+  useLayoutEffect(() => {
+    const input = field.current;
+    validate(input);
+    if (input.validity.valid) clearFieldError?.(input.id);
+  }, [minimum, maximum, exclusiveMinimum, exclusiveMaximum, step]);
   return <>
     {level && <input type="range" aria-label={t('config-level-slider', { name })}
       min={minimum} max={maximum} step={step} value={value ?? minimum}
-      onChange={event => { field.current.value = event.target.value; update(event.target.valueAsNumber); }} />}
+      onChange={event => {
+        const input = field.current;
+        input.value = event.target.value;
+        edit(input);
+        if (input.validity.valid) clearFieldError?.(input.id);
+      }} />}
     <input {...inputProps} ref={field} type="number" min={minimum} max={maximum} step={step} defaultValue={value ?? ''}
       inputMode={schema.type === 'integer' ? 'numeric' : 'decimal'}
-      onChange={event => {
-        const input = event.currentTarget;
-        const number = input.valueAsNumber;
-        const invalid = Number.isFinite(number) &&
-          ((schema.exclusiveMinimum != null && number <= schema.exclusiveMinimum) ||
-          (schema.exclusiveMaximum != null && number >= schema.exclusiveMaximum));
-        input.setCustomValidity(invalid ? t('config-invalid-number') : '');
-        if (input.validity.valid && Number.isFinite(number)) update(number);
-      }} />
+      onChange={event => edit(event.currentTarget)} />
   </>;
 }
 
@@ -73,13 +88,17 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   let input;
   if (choices) {
     const selected = choices.findIndex(choice => Object.is(choice, value));
-    input = <select {...common} value={selected < 0 ? (value === undefined ? '' : 'current') : selected}
+    const unavailable = selected < 0 && value !== undefined && context.pinChoice;
+    const placeholder = value === undefined || unavailable;
+    input = <select {...common} required={common.required || unavailable}
+      value={selected < 0 ? (placeholder ? '' : 'current') : selected}
       onChange={event => {
         const next = event.target.value;
         if (next !== 'current' && next !== '') update(choices[Number(next)]);
       }}>
-      {selected === -1 && value !== undefined && <option value="current">{optionText(value)}</option>}
-      {value === undefined && <option value="" disabled>{t('config-choose')}</option>}
+      {selected === -1 && !placeholder && <option value="current">{optionText(value)}</option>}
+      {placeholder && <option value="" disabled>{unavailable
+        ? t('config-unavailable-pin-choice', { value: optionText(value) }) : t('config-choose')}</option>}
       {choices.map((choice, index) => <option key={index} value={index}>{optionText(choice)}</option>)}
     </select>;
   } else if (type === 'string' && schema.pattern === '^[0-7]{3}[NI]$') {
@@ -98,7 +117,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     input = <input id={id} type="checkbox" checked={Boolean(value)} onChange={event => update(event.target.checked)} />;
   } else if (type === 'number' || type === 'integer') {
     input = <Numeric key={type} {...common} schema={schema} keyName={keyName} value={value} update={update} name={name} t={t}
-      required={required || value !== undefined} />;
+      required={required || value !== undefined} clearFieldError={context.clearFieldError} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
       onChange: event => update(event.target.value) };
@@ -133,6 +152,7 @@ function ArrayRows({ schema, value, update, context, path, name }) {
   const [identities, setIdentities] = useState(() => value.map((_, index) => index));
   const { t, root } = context;
   const item = schema.items ?? {};
+  const rowContext = path.at(-1) === 'pin' ? { ...context, pinChoice: true } : context;
   const editable = !context.readOnly;
   const move = (from, to) => {
     const reordered = [...value];
@@ -147,7 +167,7 @@ function ArrayRows({ schema, value, update, context, path, name }) {
     <ol>
       {value.map((entry, index) => <li key={identities[index] ?? index}>
         <Field node={item} path={[...path, index]} name={t('config-row', { index: index + 1 })}
-          value={entry} context={context} required update={next => {
+          value={entry} context={rowContext} required update={next => {
             const rows = [...value];
             rows[index] = next;
             update(rows);
@@ -208,18 +228,20 @@ function properties(schema, existing) {
 
 function ObjectFields({ schema, value, effective, context, path, update, skipAction }) {
   const { root, label, profile, t } = context;
+  const active = activeObjectSchema(root, schema, value, effective);
   const entries = [...new Set([...Object.keys(value ?? {}), ...Object.keys(effective ?? {})])];
-  const fields = [...properties(schema, entries)];
+  const fields = [...properties(active, entries)];
   return <>
     {fields.map(([key, node]) => {
       if (skipAction && key === 'action') return null;
       const tokens = [...path, key];
-      const dynamic = !Object.hasOwn(schema.properties ?? {}, key);
+      const dynamic = !Object.hasOwn(active.properties ?? {}, key);
       const name = dynamic ? key : label({ profile, pointer: pointer(tokens), key });
       if (!name || schemaNode(root, node).writeOnly) return null;
+      const inherited = fieldsAt(effective, [key]);
       return <Field key={key} node={node} path={tokens} name={name} value={fieldsAt(value, [key])}
-        effective={fieldsAt(effective, [key])} context={context}
-        required={(schema.required ?? []).includes(key)}
+        effective={inherited} context={context}
+        required={(schema.required ?? []).includes(key) || (inherited === undefined && active.required?.includes(key))}
         update={next => update(tokens, next)} />;
     })}
     {!context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties) &&
@@ -313,8 +335,24 @@ function EffectiveValue({ context, effective, path }) {
   </p>;
 }
 
+function InactiveField({ name, context, update }) {
+  const id = useId();
+  const { t } = context;
+  const message = context.fieldMessages?.get(id);
+  return <div>
+    <label htmlFor={id}>{name}</label>{' '}
+    <select id={id} required value="" {...fieldErrorAttributes(id, message)} onChange={() => update(undefined)}>
+      <option value="" disabled>{t('config-field-inactive', { name })}</option>
+      <option value="remove">{t('config-inherit-field', { name })}</option>
+    </select>
+    <FieldError id={id} message={message} />
+  </div>;
+}
+
 function Field({ node, path, name, value, effective, context, required, update }) {
   const { t, root } = context;
+  if (node === false) return value === undefined || context.readOnly ? null
+    : <InactiveField name={name} context={context} update={update} />;
   const schema = schemaNode(root, node);
   if (schema.readOnly || schema.writeOnly) return null;
   if (schema.const !== undefined) {

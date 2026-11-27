@@ -1,0 +1,124 @@
+import { readFileSync } from 'node:fs';
+import { expect, test } from './runner.js';
+import { installFixture } from './fixture.js';
+
+const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
+const api = '/api/v1/';
+const site = api + 'configuration/site/';
+const link = href => ({ href });
+const object = properties => ({ type: 'object', properties });
+
+async function profileFixture(page, { name, section, properties, definitions, configuration, effective = configuration }) {
+  const target = site + section + '/';
+  const profile = api + 'profiles/' + name + '/';
+  const schema = api + 'schemas/' + name + '/';
+  const effectivePath = api + 'effective/site/' + section + '/';
+  const openapi = api + 'openapi.json';
+  const calls = [];
+  await installFixture(page, { resources: {
+    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: {
+      'rpt:sections': [link(target)], ['rpt:' + name]: link(target),
+    } },
+    [profile]: { profile: name, _links: { describedby: link(schema) } },
+    [schema]: { ...object({ configuration: object(properties) }), $defs: definitions },
+    [effectivePath]: { effective },
+    [openapi]: { paths: { [target]: { get: {}, patch: {
+      parameters: [{ in: 'header', name: 'If-Match', required: true }],
+      requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
+    } } } },
+  } });
+  await page.route('**' + target, route => {
+    const request = route.request();
+    if (request.method() === 'PATCH') {
+      calls.push({ etag: request.headers()['if-match'], body: request.postDataJSON() });
+      return route.fulfill({ status: 202, json: { desired_revision: 'next' } });
+    }
+    return route.fulfill({ headers: { ETag: '"profile-draft"' }, json: { configuration, _links: {
+      profile: link(profile), 'rpt:effective': link(effectivePath), self: link(target),
+    } } });
+  });
+  return calls;
+}
+
+test('carrier pin controls follow the advertised source domain', async ({ page }) => {
+  const calls = await profileFixture(page, {
+    name: 'rx-signaling', section: 'rx/signaling', properties: { squelch: { $ref: '#/$defs/squelch' } },
+    definitions: { squelch: $defs.squelch, serialInputPin: $defs.serialInputPin },
+    configuration: { squelch: { pin: [10] } }, effective: { squelch: { source: 'parallel', pin: [10] } },
+  });
+  await page.goto('/?view=configuration');
+  await page.getByText('RX signaling', { exact: true }).click();
+  const pins = page.getByRole('group', { name: 'Carrier detect pin', exact: true });
+  const pin = pins.getByRole('combobox', { name: /^Row.*1/ });
+  await expect(pin.locator('option')).toHaveText(['10', '12', '13', '15']);
+  await page.getByRole('button', { name: /Override.*Source/ }).click();
+  const source = page.getByRole('combobox', { name: 'Source', exact: true });
+  await source.selectOption({ label: 'DSP' });
+  const inactive = page.getByRole('combobox', { name: 'Carrier detect pin', exact: true });
+  await expect(inactive.locator('option:checked')).toHaveText(/Carrier detect pin.*unavailable for the selected source/);
+  await expect(pin).toHaveCount(0);
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(inactive).toHaveAttribute('aria-invalid', 'true');
+  const pinError = page.getByRole('alert').getByRole('link', { name: 'Carrier detect pin', exact: true });
+  await expect(pinError).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await source.selectOption({ label: 'Parallel' });
+  await expect(pin.locator('option:checked')).toHaveText('10');
+  await expect(pinError).toHaveCount(0);
+
+  await source.selectOption({ label: 'Sound chip GPIO' });
+  await expect(pins.getByRole('spinbutton', { name: /^Row.*1/ })).toHaveValue('10');
+  await expect(pins.getByRole('button', { name: /Add a row to/ })).toBeDisabled();
+
+  await source.selectOption({ label: 'Serial port' });
+  await expect(pin.locator('option:not([disabled])')).toHaveText(['CTS', 'DSR', 'DCD', 'RI']);
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(pin).toHaveAttribute('aria-invalid', 'true');
+  expect(calls).toHaveLength(0);
+  await pin.selectOption({ label: 'CTS' });
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"profile-draft"', body: [
+    { op: 'replace', path: '/configuration/squelch/pin/0', value: 'CTS' },
+    { op: 'add', path: '/configuration/squelch/source', value: 'serial' },
+  ] }]);
+});
+
+test('memory offset accepts disabled zero and requires a positive MHz value when enabled', async ({ page }) => {
+  const calls = await profileFixture(page, {
+    name: 'memories', section: 'memories', properties: { entries: $defs.radio.properties.memories },
+    definitions: { memory: $defs.memory, memoryOffset: $defs.memoryOffset, memoryCtcss: $defs.memoryCtcss },
+    configuration: { entries: [{ frequency: 146.52, mode: 'FM', offset: { enabled: false, direction: 'plus', frequency: 0 },
+      tx_ctcss: { enabled: false, frequency: 100 }, rx_ctcss: { enabled: false, frequency: 100 } }] },
+  });
+  await page.goto('/?view=configuration');
+  await page.getByText('Memories', { exact: true }).click();
+  const offset = page.getByRole('group', { name: 'Offset', exact: true });
+  const enabled = offset.getByRole('checkbox', { name: 'Enabled', exact: true });
+  const frequency = offset.getByRole('spinbutton', { name: 'Offset magnitude (MHz)', exact: true });
+  await expect(frequency).toHaveValue('0');
+  expect(await frequency.evaluate(field => field.validity.valid)).toBe(true);
+  await enabled.check();
+  await expect(frequency).toHaveAttribute('min', '0.000001');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(frequency).toHaveAccessibleDescription('Enter a number within the allowed range.');
+  expect(calls).toHaveLength(0);
+
+  await enabled.uncheck();
+  await expect(frequency).toHaveAttribute('min', '0');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(await frequency.evaluate(field => field.validity.valid)).toBe(true);
+  await enabled.check();
+  await frequency.fill('0.000001');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"profile-draft"', body: [
+    { op: 'replace', path: '/configuration/entries/0/offset/enabled', value: true },
+    { op: 'replace', path: '/configuration/entries/0/offset/frequency', value: 0.000001 },
+  ] }]);
+});
