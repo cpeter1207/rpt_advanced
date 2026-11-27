@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { ctcssTonePresets } from '../generated/mapping.js';
 import { activeObjectSchema, actionVariants, fieldDefault, fieldsAt, isObject, pointer, scalarVariants, schemaNode } from './authoring.js';
 
 const inputPattern = (schema) => {
@@ -26,7 +27,7 @@ export function FieldError({ id, message }) {
   return message ? <p id={id + '-error'} className="config-field-error">{message}</p> : null;
 }
 
-function Numeric({ schema, keyName, value, update, name, t, clearFieldError, ...inputProps }) {
+function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldError, ...inputProps }) {
   const field = useRef(null);
   const { exclusiveMinimum, exclusiveMaximum } = schema;
   const step = schema.multipleOf ?? (schema.type === 'integer' ? 1 : 'any');
@@ -35,6 +36,13 @@ function Numeric({ schema, keyName, value, update, name, t, clearFieldError, ...
   const maximum = exclusiveMaximum != null && step !== 'any'
     ? Math.min(schema.maximum ?? Infinity, exclusiveMaximum - step) : schema.maximum;
   const level = Number.isFinite(minimum) && Number.isFinite(maximum) && /(?:gain|level|threshold|ceiling|db)/.test(keyName);
+  const choices = presets?.filter(tone => {
+    if (tone < (minimum ?? -Infinity) || tone > (maximum ?? Infinity) ||
+        tone <= (exclusiveMinimum ?? -Infinity) || tone >= (exclusiveMaximum ?? Infinity)) return false;
+    if (step === 'any') return true;
+    const units = tone / step;
+    return Math.abs(units - Math.round(units)) <= Number.EPSILON * Math.abs(units);
+  }) ?? [];
   const validate = input => {
     const number = input.valueAsNumber;
     const invalid = Number.isFinite(number) && ((exclusiveMinimum != null && number <= exclusiveMinimum) ||
@@ -45,6 +53,12 @@ function Numeric({ schema, keyName, value, update, name, t, clearFieldError, ...
     validate(input);
     if (input.validity.valid && Number.isFinite(input.valueAsNumber)) update(input.valueAsNumber);
   };
+  const choose = next => {
+    const input = field.current;
+    input.value = next;
+    edit(input);
+    if (input.validity.valid) clearFieldError?.(input.id);
+  };
   useLayoutEffect(() => {
     const input = field.current;
     validate(input);
@@ -53,15 +67,18 @@ function Numeric({ schema, keyName, value, update, name, t, clearFieldError, ...
   return <>
     {level && <input type="range" aria-label={t('config-level-slider', { name })}
       min={minimum} max={maximum} step={step} value={value ?? minimum}
-      onChange={event => {
-        const input = field.current;
-        input.value = event.target.value;
-        edit(input);
-        if (input.validity.valid) clearFieldError?.(input.id);
-      }} />}
+      onChange={event => choose(event.target.value)} />}
     <input {...inputProps} ref={field} type="number" min={minimum} max={maximum} step={step} defaultValue={value ?? ''}
       inputMode={schema.type === 'integer' ? 'numeric' : 'decimal'}
       onChange={event => edit(event.currentTarget)} />
+    {choices.length > 0 && <div>
+      <label htmlFor={inputProps.id + '-presets'}>{t('config-tone-presets', { name })}</label>{' '}
+      <select id={inputProps.id + '-presets'} value={choices.includes(value) ? value : ''}
+        onChange={event => choose(event.target.value)}>
+        <option value="" disabled>{t('config-choose')}</option>
+        {choices.map(tone => <option key={tone} value={tone}>{valueText(tone, t)}</option>)}
+      </select>
+    </div>}
   </>;
 }
 
@@ -70,7 +87,7 @@ const wireLabels = {
   boolean: 'config-wire-boolean', null: 'config-wire-null',
 };
 
-function Scalar({ schema: declared, keyName, name, path, value, update, context, required }) {
+function Scalar({ schema: declared, keyName, name, path, value, update, context, required, multiline }) {
   const id = useId();
   const { label, profile, root, t } = context;
   const variants = scalarVariants(root, declared);
@@ -116,12 +133,16 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   } else if (type === 'boolean') {
     input = <input id={id} type="checkbox" checked={Boolean(value)} onChange={event => update(event.target.checked)} />;
   } else if (type === 'number' || type === 'integer') {
+    const parent = path.at(-2);
+    const tone = (parent === 'ctcss' && keyName === 'frequency_hz') ||
+      (profile === 'memories' && keyName === 'frequency' && ['rx_ctcss', 'tx_ctcss'].includes(parent));
+    const presets = tone ? root.$defs?.ctcssTone?.enum ?? ctcssTonePresets : undefined;
     input = <Numeric key={type} {...common} schema={schema} keyName={keyName} value={value} update={update} name={name} t={t}
-      required={required || value !== undefined} clearFieldError={context.clearFieldError} />;
+      presets={presets} required={required || value !== undefined} clearFieldError={context.clearFieldError} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
       onChange: event => update(event.target.value) };
-    input = ['message', 'template'].includes(keyName) ? <textarea {...props} />
+    input = multiline || ['message', 'template'].includes(keyName) ? <textarea {...props} />
       : <input type="text" {...props} pattern={inputPattern(schema)}
         inputMode={keyName === 'node_number' || schema.pattern?.startsWith('^[0-9]') ? 'numeric' : undefined} />;
   }
@@ -388,7 +409,8 @@ function Field({ node, path, name, value, effective, context, required, update }
   else if (commandOptions.size) editor = <CommandChoice options={commandOptions}
     value={value} update={update} path={path} name={name} context={context} />;
   else editor = <Scalar schema={schema} keyName={String(path.at(-1))} name={name} path={path}
-    value={value} update={update} context={context} required={required} />;
+    value={value} update={update} context={context} required={required}
+    multiline={['#/$defs/messageTemplate', '#/$defs/fluentPattern'].includes(node?.$ref)} />;
   return <div>
     {editor}{inherited}
     {clear && <button type="button" onClick={() => update(undefined)}>{t('config-inherit-field', { name })}</button>}

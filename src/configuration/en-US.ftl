@@ -23,6 +23,7 @@ config-on = On
 config-off = Off
 config-not-set = Unavailable
 config-level-slider = Adjust { $name }
+config-tone-presets = Presets for { $name }
 config-row = Row { $index }
 config-row-up = Move row { $index } up
 config-row-down = Move row { $index } down

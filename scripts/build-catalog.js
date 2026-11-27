@@ -29,6 +29,7 @@ for (const location of locations) {
 if (!process.argv.includes("--check")) {
   const dir = new URL("../src/generated/", import.meta.url);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(new URL("mapping.js", dir), "export default " + JSON.stringify(compiled) + ";\n");
+  writeFileSync(new URL("mapping.js", dir), "export default " + JSON.stringify(compiled) + ";\n" +
+    "export const ctcssTonePresets = " + JSON.stringify(schema.$defs.ctcssTone.enum) + ";\n");
 }
 console.log(compiled.entries.length + " approved Fluent mappings checked");
