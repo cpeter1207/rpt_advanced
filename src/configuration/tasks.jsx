@@ -190,10 +190,12 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
   const result = useRead(async signal => {
     const collection = version ? await api.get(resource.url, { signal }) : resource;
     const [items, methods] = await Promise.all([members(api, collection, signal, true), api.methods(entry, collection)]);
-    return { collection, items, canCreate: methods.has('POST') };
+    return { version, collection, items, canCreate: methods.has('POST') };
   }, [api, entry, resource, version]);
-  useEffect(() => { if (result.data) setCurrent(result.data); }, [result.data]);
-  const loaded = result.data ?? current;
+  // The previous read can still be rendered before the next request starts.
+  const refreshed = result.data?.version === version ? result.data : undefined;
+  useEffect(() => { if (refreshed) setCurrent(refreshed); }, [refreshed]);
+  const loaded = refreshed ?? current;
   if (!loaded) return <Progress result={result} t={t} />;
   const { collection, items, canCreate } = loaded;
   const named = items.map((resource, index) => ({
@@ -209,6 +211,12 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
   const changed = target => (receipt, method) => {
     onSaved(receipt, method);
     if (!['POST', 'DELETE'].includes(method)) return;
+    if (method === 'DELETE') {
+      setCurrent(previous => {
+        const roster = previous ?? loaded;
+        return { ...roster, items: roster.items.filter(item => item.url !== target) };
+      });
+    }
     setSelection(previous => previous === target ? null : previous);
     setVisited(previous => {
       const remaining = new Set(previous);

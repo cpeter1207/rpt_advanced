@@ -1,7 +1,7 @@
 import { expect, test } from './runner.js';
 import { installFixture, openConfigurationTask } from './fixture.js';
 
-test('creating and removing a sibling keeps the original message draft and validator', async ({ page }) => {
+test('creating and removing a sibling keeps the original message draft when the roster refresh fails', async ({ page }) => {
   const api = '/api/v1';
   const site = api + '/configuration/site/';
   const collection = site + 'telemetry/messages/';
@@ -20,6 +20,8 @@ test('creating and removing a sibling keeps the original message draft and valid
   const writes = [];
   const openingReads = [];
   let retiredReads = 0;
+  const removalRead = Promise.withResolvers();
+  const releaseRemovalRead = Promise.withResolvers();
   const original = { key: 'net-opening', configuration: { content: 'Original opening message' }, etag: '"opening-1"' };
   const messages = new Map([[opening, { ...original }]]);
   let revision = 1;
@@ -29,7 +31,6 @@ test('creating and removing a sibling keeps the original message draft and valid
     [site]: { configuration: { name: 'Hilltop station' }, _links: { 'rpt:messages': link(collection) } },
     [profile]: { profile: 'message', _links: { describedby: link(schema) } },
     [schema]: document,
-    [changes]: { status: { active_revision: 'messages', desired_revision: 'messages', storage: 'ready' } },
     [openapi]: { servers: [{ url: api }], paths: {
       '/configuration/site/telemetry/messages/': { get: {}, post: { requestBody: {
         content: { 'application/hal+json': { schema: create } },
@@ -39,13 +40,22 @@ test('creating and removing a sibling keeps the original message draft and valid
       } } },
     } },
   } });
-  await page.route('**' + collection + '**', route => {
+  await page.route('**' + changes, route => {
+    const current = 'messages-' + revision;
+    return route.fulfill({ json: { status: { active_revision: current, desired_revision: current, storage: 'ready' } } });
+  });
+  await page.route('**' + collection + '**', async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     const method = request.method();
     const etag = request.headers()['if-match'];
     if (method === 'GET') {
       if (path === collection) {
+        if (revision === 3) {
+          removalRead.resolve();
+          await releaseRemovalRead.promise;
+          return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+        }
         const listed = [...messages.keys()];
         // This member is removed by another operator between collection and member reads.
         if (revision === 2) listed.push(retired);
@@ -63,7 +73,7 @@ test('creating and removing a sibling keeps the original message draft and valid
       } });
     }
     writes.push({ method, path, etag, body: request.postDataJSON() });
-    const receipt = (self) => ({ desired_revision: 'messages', _links: {
+    const receipt = (self) => ({ desired_revision: 'messages-' + revision, _links: {
       self: link(self), up: link(collection), 'rpt:changes': link(changes),
     } });
     if (method === 'POST' && path === collection) {
@@ -106,12 +116,24 @@ test('creating and removing a sibling keeps the original message draft and valid
   await panel.getByRole('button', { name: 'Remove resource', exact: true }).click();
   await panel.getByRole('button', { name: 'Confirm resource removal', exact: true }).click();
 
+  try {
+    await removalRead.promise;
+    await expect(roster.getByRole('option', { name: 'net-closing' })).toHaveCount(0);
+    await expect(field).toHaveValue('Unsaved opening draft');
+  } finally {
+    releaseRemovalRead.resolve();
+  }
+  const failed = panel.getByRole('alert').getByText('The controller request failed.', { exact: true });
+  await expect(failed).toBeVisible();
   await expect(roster.getByRole('option', { name: 'net-closing' })).toHaveCount(0);
   await expect(field).toHaveValue('Unsaved opening draft');
+  await expect(page.getByText(/Desired revision.*messages-3.*was saved/)).toHaveCount(1);
+  await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(1);
   expect(openingReads).toContain('"opening-2"');
   await panel.getByRole('button', { name: 'Review draft', exact: true }).click();
   await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
-  await expect(panel.getByRole('alert')).toContainText('The configuration changed after you opened this draft.');
+  await expect(panel.getByRole('alert').getByText('The configuration changed after you opened this draft.',
+    { exact: true })).toBeVisible();
   await expect(field).toHaveValue('Unsaved opening draft');
   expect(writes.map(({ method, path, etag }) => [method, path, etag])).toEqual([
     ['POST', collection, '"messages-1"'], ['DELETE', closing, '"closing-1"'], ['PATCH', opening, '"opening-1"'],
