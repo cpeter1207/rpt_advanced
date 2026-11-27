@@ -270,6 +270,33 @@ test("site Overview recovers a missed retirement through the advertised port col
   await expect(page.getByText("Live status connected.")).toBeVisible();
 });
 
+test("an unchanged port roster permits one automatic snapshot retry", async ({ page }) => {
+  await installFixture(page);
+  let rosterReads = 0;
+  const snapshotPorts = [];
+  await page.route("**/api/v1/configuration/ports/", route => {
+    rosterReads++;
+    return route.fallback();
+  });
+  await page.route("**/api/v1/status/snapshot/**", route => {
+    snapshotPorts.push(new URL(route.request().url()).searchParams.getAll("port"));
+    return snapshotPorts.length <= 2
+      ? route.fulfill({ status: 404, json: { error: "not_found" } })
+      : route.fallback();
+  });
+  await page.goto("/");
+  await expect.poll(() => snapshotPorts.length).toBe(2);
+  await expect(page.getByRole("alert")).toContainText("Status feed interrupted");
+  await expect(page.getByRole("combobox", { name: "Site or port" }).locator("option", { hasText: "2 m repeater" }))
+    .toHaveCount(1);
+  expect(rosterReads).toBe(2);
+
+  await page.getByRole("button", { name: "Refresh status" }).click();
+  await expect(page.getByText("test-1", { exact: true })).toBeVisible();
+  expect(snapshotPorts).toEqual([[port], [port], [port]]);
+  expect(rosterReads).toBe(2);
+});
+
 test("expired authorization clears the paused observations and moves focus to sign-in", async ({ page }) => {
   const { streams } = await liveStatus(page);
   await page.goto("/?port=" + port);
