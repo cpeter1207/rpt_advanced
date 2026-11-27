@@ -216,6 +216,19 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   </div>;
 }
 
+function FrequencyRange({ schema, value, update, context, path, name }) {
+  const [lower, upper] = schema.prefixItems;
+  const [low, high] = Array.isArray(value) ? value : [];
+  const bounds = [lower, { ...upper, minimum: Math.max(upper.minimum ?? 0, low ?? 0) }];
+  const labels = ['config-frequency-lower', 'config-frequency-upper'];
+  return <fieldset>
+    <legend>{name}</legend>
+    {bounds.map((bound, index) => <Scalar key={index} schema={bound} name={context.t(labels[index])}
+      path={[...path, index]} value={index === 0 ? low : high} context={context} required
+      update={next => update(index === 0 ? [next, high ?? null] : [low ?? null, next])} />)}
+  </fieldset>;
+}
+
 function scanMemberList(context, key, schema) {
   return context.profile === 'scan-lists' && key === 'members' && schema.type === 'array' &&
     schema.minItems === 1 && schemaNode(context.root, schema.items).type === 'integer';
@@ -493,7 +506,9 @@ function Field({ node, path, name, value, effective, context, required, update }
     <p>{valueText(value, t) ?? t('config-not-set')}</p>}</div>;
   const pinDomains = path.at(-1) === 'pin' ? (schema.oneOf ?? []).map(branch => schemaNode(root, branch)) : [];
   let editor;
-  if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
+  if (context.profile === 'limits' && schema.items === false && schema.prefixItems?.length === 2) {
+    editor = <FrequencyRange schema={schema} value={value} update={update} context={context} path={path} name={name} />;
+  } else if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
     update={update} context={context} path={path} name={name} scanMembers={scanMembers} />;
   else if (commandOptions.size) editor = <CommandChoice options={commandOptions}
     value={value} update={update} path={path} name={name} context={context} required={required} />;

@@ -170,3 +170,42 @@ test('disabling an offset saves the entered zero when it becomes valid', async (
     { op: 'replace', path: '/configuration/entries/0/offset/frequency', value: 0 },
   ] }]);
 });
+
+test('frequency limit ranges keep ordered MHz endpoints from review to the conditional write', async ({ page }) => {
+  const calls = await profileFixture(page, {
+    name: 'limits', section: 'limits', properties: $defs.radio.properties.limits.properties,
+    definitions: { frequencyRangeMHz: $defs.frequencyRangeMHz },
+    configuration: { modes: ['FM'], rx_ranges_mhz: [[144, 148]], tx_ranges_mhz: [] },
+  });
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'Frequency and mode limits');
+  const rx = panel.getByRole('group', { name: 'RX ranges (MHz)', exact: true });
+  await expect(rx.getByRole('spinbutton', { name: 'Lower frequency (MHz)', exact: true })).toHaveValue('144');
+  await expect(rx.getByRole('spinbutton', { name: 'Upper frequency (MHz)', exact: true })).toHaveValue('148');
+
+  const tx = panel.getByRole('group', { name: 'TX ranges (MHz)', exact: true });
+  await tx.getByRole('button', { name: /Add a row to.*TX ranges/ }).click();
+  const lower = tx.getByRole('spinbutton', { name: 'Lower frequency (MHz)', exact: true });
+  const upper = tx.getByRole('spinbutton', { name: 'Upper frequency (MHz)', exact: true });
+  await expect(lower).toHaveValue('');
+  await expect(upper).toHaveValue('');
+  await lower.fill('144.000001');
+  await upper.fill('144');
+  const review = panel.getByRole('button', { name: 'Review draft', exact: true });
+  await review.click();
+  const error = panel.getByRole('alert').getByRole('link', { name: 'Upper frequency (MHz)', exact: true });
+  await expect(error).toBeVisible();
+  await error.click();
+  await expect(upper).toBeFocused();
+  await expect(upper).toHaveAccessibleDescription('Enter a number within the allowed range.');
+  expect(calls).toHaveLength(0);
+
+  await upper.fill('145.000002');
+  await review.click();
+  await expect(panel.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => calls).toEqual([{ etag: '"profile-draft"', body: [
+    { op: 'add', path: '/configuration/tx_ranges_mhz/0', value: [144.000001, 145.000002] },
+  ] }]);
+});
