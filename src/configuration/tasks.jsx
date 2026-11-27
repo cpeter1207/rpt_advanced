@@ -136,8 +136,8 @@ function settingsContext(api, entry, resource, scope, task) {
   };
 }
 
-function SettingsEditor({ api, entry, resource, scope, task, title, t, label, onSaved, create = false,
-  credential = false }) {
+function SettingsEditor({ api, entry, resource, scope, task, title, t, label, onSaved, onReadback,
+  create = false, credential = false }) {
   const context = useMemo(() => create || credential ? undefined : settingsContext(api, entry, resource, scope, task),
     [api, entry, resource, scope, task, create, credential]);
   const result = useRead(signal => editorData(api, entry, resource, signal, create, context),
@@ -147,11 +147,11 @@ function SettingsEditor({ api, entry, resource, scope, task, title, t, label, on
     <h3>{title}</h3>
     {info?.schema && (info.schema.properties || !info.schema.readOnly)
       ? <Editor api={api} entry={entry} initial={resource} info={info} t={t} label={label}
-        create={create} onSaved={onSaved} /> : <Progress result={result} t={t} />}
+        create={create} onSaved={onSaved} onReadback={onReadback} /> : <Progress result={result} t={t} />}
   </section>;
 }
 
-function SettingsResource({ resource, task, title, t, proxy = false, ...props }) {
+function SettingsResource({ resource, task, title, t, proxy = false, onReadback, ...props }) {
   const [credentials] = relations(props.api, resource, 'credentials');
   const [proxyHref] = task === 'echolink' && !proxy ? relations(props.api, resource, 'proxy') : [];
   const choices = [
@@ -162,7 +162,7 @@ function SettingsResource({ resource, task, title, t, proxy = false, ...props })
   const selection = useChoices('settings');
   return <Choices caption={t('config-task-settings-part', { name: title })} choices={choices} selection={selection}>
     {choice => choice.key === 'settings'
-      ? <SettingsEditor task={task} resource={resource} title={title} t={t} {...props} />
+      ? <SettingsEditor task={task} resource={resource} title={title} t={t} onReadback={onReadback} {...props} />
       : <RelatedSettings choice={choice} task={task} t={t} {...props} />}
   </Choices>;
 }
@@ -251,23 +251,25 @@ function TaskEditor({ task, api, t, ...props }) {
     : <SettingsResource {...common} />;
 }
 
-function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSaved }) {
+function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSaved, onSiteReadback }) {
   const pending = useRead(signal => family === 'accounts'
     ? api.follow(owner, 'rpt:protocols', { signal }) : undefined, [api, owner, family]);
   const tasks = taskOptions(api, entry, owner, scope, family, names, t, label, pending.data);
   const selection = useChoices(tasks[0]?.key);
   if (!tasks.length) return <Progress result={pending} t={t} />;
   return <Choices caption={t('config-task-choose-settings')} choices={tasks} selection={selection}>
-    {task => <TaskEditor task={task} api={api} entry={entry} scope={scope} t={t} label={label} onSaved={onSaved} />}
+    {task => <TaskEditor task={task} api={api} entry={entry} scope={scope} t={t} label={label} onSaved={onSaved}
+      onReadback={scope === 'site' && task.key === 'metadata' ? onSiteReadback : undefined} />}
   </Choices>;
 }
 
 /** Manual-activation tabs preserve visited task panels without exposing inactive controls. */
-export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved }) {
+export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved, onSiteReadback }) {
   const id = useId();
   const tabs = useRef(new Map());
   const selection = useChoices('general');
   const [focus, setFocus] = useState('general');
+  const [savedSiteName, setSavedSiteName] = useState();
   const visible = groups
     .filter(([family]) => scope !== 'site' || family !== 'accounts')
     .map(([family, names]) => {
@@ -290,7 +292,12 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved
     event.preventDefault();
     tabs.current.get(visible[next][0])?.focus();
   }
-  const ownerTitle = memberName(owner, t(scope === 'site' ? 'config-task-site-settings' : 'config-task-port-settings'));
+  const fallback = t(scope === 'site' ? 'config-task-site-settings' : 'config-task-port-settings');
+  const ownerTitle = savedSiteName ?? memberName(owner, fallback);
+  const updateSite = fresh => {
+    setSavedSiteName(memberName(fresh, fallback));
+    onSiteReadback?.(fresh);
+  };
   return <>
     <p>{t('config-task-scope', { name: ownerTitle })}</p>
     <div role="tablist" aria-label={t('config-task-tabs')} className="config-task-tabs"
@@ -307,7 +314,7 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved
     {visible.map(([family, names]) => <div key={family} id={id + '-panel-' + family} role="tabpanel"
       aria-labelledby={id + '-tab-' + family} hidden={family !== selection.active} tabIndex={0}>
       {selection.visited(family) && <SettingsPanel family={family} names={names} api={api} entry={entry}
-        owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} />}
+        owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} onSiteReadback={updateSite} />}
     </div>)}
   </>;
 }

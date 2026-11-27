@@ -250,7 +250,7 @@ function fieldMessage(input, t) {
   return t('config-invalid-format');
 }
 
-export function Editor({ api, entry, initial, info, t, label, create = false, onSaved }) {
+export function Editor({ api, entry, initial, info, t, label, create = false, onSaved, onReadback }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const secretFields = credentialFields(info.schema);
   const showSecrets = create || profile?.endsWith('-credentials');
@@ -337,6 +337,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       setDraftVersion(version => version + 1);
       setFallback(!showSecrets && draftPatch(localDraft, local).length > 0);
       setReadbackRequired(false);
+      onReadback?.(fresh);
     } catch {
       if (signal.aborted) return;
       setReadbackRequired(true);

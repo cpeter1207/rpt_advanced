@@ -15,8 +15,10 @@ test("mobile scope and navigation preserve context and put focus on the heading"
   const heading = page.getByRole("heading", { name: "Radio", exact: true });
   await expect(heading).toBeFocused();
   await expect(page).toHaveURL(new RegExp("view=radio&port=" + port));
+  await expect(page).toHaveTitle("Radio | River County Radio");
   await page.goBack();
   await expect(page.getByRole("heading", { name: "Overview" })).toBeFocused();
+  await expect(page).toHaveTitle("Overview | River County Radio");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 

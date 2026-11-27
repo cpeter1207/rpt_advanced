@@ -26,6 +26,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   normalizeAudio = value => value, configuredPort = false, beforePortRead } = {}) {
   const calls = [];
   let revision = 1;
+  let siteName = 'Fixture station';
   let audio = { enabled: true, input_gain_db: 1 };
   let gpio = { clip_led_pin: null };
   let port = configuredPort ? { key: 'fixture-port', configuration: { name: 'Fixture port', inherit_from: 'site' } } : null;
@@ -34,6 +35,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     required: ['name', 'inherit_from'],
   });
   const schemas = {
+    site: configuration({ ...object({ name: { type: 'string', minLength: 1 } }), required: ['name'] }),
     'rx-audio': configuration(object({
       enabled: { type: 'boolean' },
       input_gain_db: { type: 'number', minimum: -20, maximum: 20 },
@@ -45,6 +47,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   };
   const media = 'application/hal+json';
   const paths = {
+    '/configuration/site/': { get: {}, patch: write('application/json-patch+json') },
     '/configuration/site/rx/audio/': { get: {}, put: write(media, 'rx-audio'),
       ...(patchAudio && { patch: write('application/json-patch+json') }),
     },
@@ -59,8 +62,8 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   const resources = {
     [mount + '/']: () => ({ _links: { 'rpt:site': link(sitePath), 'rpt:ports': link(portsPath), describedby: link('openapi.json') } }),
     [mount + '/openapi.json']: () => ({ servers: [{ url: mount }], paths }),
-    [sitePath]: () => ({ configuration: { name: 'Fixture station' }, _links: {
-      self: link(sitePath), 'rpt:sections': [link('rx/audio/'), link('interface/')],
+    [sitePath]: () => ({ configuration: { name: siteName }, _links: {
+      self: link(sitePath), profile: link(profilePath('site')), 'rpt:sections': [link('rx/audio/'), link('interface/')],
       'rpt:rx-audio': link('rx/audio/'), 'rpt:interface': link('interface/'),
     } }),
     [audioPath]: () => ({ configuration: audio, _links: {
@@ -110,6 +113,11 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
     }
     if (etag !== validator(revision)) return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
+    if (method === 'PATCH' && pathname === sitePath) {
+      siteName = body.find(change => change.path === '/configuration/name').value.replace(/\s+/g, ' ');
+      revision++;
+      return route.fulfill({ status: 202, json: receipt(sitePath, mount + '/') });
+    }
     if ((method === 'PATCH' || method === 'PUT') && pathname === audioPath) {
       if (method === 'PUT') audio = body.configuration;
       else for (const { op, path, value } of body) {
@@ -141,6 +149,35 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   });
   return calls;
 }
+
+test('saving the site name updates the header and title from controller readback', async ({ page }) => {
+  const calls = await installAuthoring(page);
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'General', 'Site settings');
+  const name = panel.getByRole('textbox', { name: 'Site display name', exact: true });
+  const banner = page.getByRole('banner');
+  await expect(name).toHaveValue('Fixture station');
+  await expect(page).toHaveTitle('Configuration | Fixture station');
+
+  const draftName = 'Fixture  station annex';
+  const savedName = 'Fixture station annex';
+  await name.fill(draftName);
+  await panel.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
+  await expect(banner.getByText('Fixture station', { exact: true })).toBeVisible();
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+
+  await expect(name).toHaveValue(savedName);
+  await expect(banner.getByText(savedName, { exact: true })).toBeVisible();
+  await expect(page.getByText(/Editing .*Fixture station annex/)).toBeVisible();
+  await expect(page).toHaveTitle('Configuration | ' + savedName);
+  await expect(page.getByText(/Desired revision.*fixture-2.*was saved/)).toHaveCount(1);
+  expect(calls).toEqual([{
+    method: 'PATCH', pathname: sitePath, etag: validator(1), csrf: undefined,
+    body: [{ op: 'replace', path: '/configuration/name', value: draftName }],
+  }]);
+  await page.getByRole('link', { name: 'Overview', exact: true }).click();
+  await expect(page).toHaveTitle('Overview | ' + savedName);
+});
 
 test('sparse patch survives stale ETag and needs deliberate review against current values', async ({ page }) => {
   const calls = await installAuthoring(page, { stale: true });

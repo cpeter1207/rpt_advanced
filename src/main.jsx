@@ -111,6 +111,10 @@ function Console() {
   }, [forgetPort, move]);
 
   const entry = resources?.entry;
+  const updateSite = useCallback((site) => {
+    setResources((current) => current?.entry === entry && current?.site?.url === site.url
+      ? { ...current, site } : current);
+  }, [entry]);
   const refreshPorts = useCallback(async (signal) => {
     const ports = await discoverPorts(api, entry, signal);
     signal.throwIfAborted();
@@ -251,7 +255,7 @@ function Console() {
           </Suspense>
         </>}
         {view === "configuration" && <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
-          <Configuration key={scope} {...props} />
+          <Configuration key={scope} {...props} onSiteReadback={updateSite} />
         </Suspense>}
         {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port} />}
       </div>}

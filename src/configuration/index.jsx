@@ -7,17 +7,17 @@ import { Fields, useDisplay } from '../status/display.jsx';
 import { Activation, Feedback, scopeResource, useRead } from './resource.jsx';
 import { ConfigurationTasks, Progress } from './tasks.jsx';
 
-export function Configuration({ api, entry, scope, t, label }) {
-  return <ScopeConfiguration key={scope} api={api} entry={entry} scope={scope} t={t} label={label} />;
+export function Configuration({ scope, ...props }) {
+  return <ScopeConfiguration key={scope} scope={scope} {...props} />;
 }
 
-function ScopeConfiguration({ api, entry, scope, t, label }) {
+function ScopeConfiguration({ api, entry, scope, t, label, onSiteReadback }) {
   const [receipt, setReceipt] = useState(null);
   const result = useRead(signal => scopeResource(api, entry, scope, signal), [api, entry, scope]);
   return <>
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
     {result.data ? <ConfigurationTasks api={api} entry={entry} owner={result.data} scope={scope}
-      t={t} label={label} onSaved={setReceipt} /> : <Progress result={result} t={t} />}
+      t={t} label={label} onSaved={setReceipt} onSiteReadback={onSiteReadback} /> : <Progress result={result} t={t} />}
   </>;
 }
 
