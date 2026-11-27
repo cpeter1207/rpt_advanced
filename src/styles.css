@@ -175,6 +175,8 @@ summary {
   padding: clamp(.8rem, 2vw, 1.35rem);
 }
 .controller-status > section > h2:first-child { margin-block-start: 0; }
+.status-feed label { max-inline-size: 100%; overflow-wrap: anywhere; }
+.status-feed input[type="checkbox"] { flex-shrink: 0; }
 .status-table {
   inline-size: 100%;
   table-layout: fixed;
