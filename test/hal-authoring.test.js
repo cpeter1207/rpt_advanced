@@ -43,3 +43,15 @@ test('exact map keys survive editing without mutating prototypes', () => {
   assert.equal(fieldsAt({}, ['__proto__']), undefined);
   assert.equal({}.key, undefined);
 });
+
+test('mailbox and administration hashes use their distinct advertised policies', () => {
+  const salt = btoa('example-test-salt').replace(/=+$/, '');
+  const output = btoa('a'.repeat(32)).replace(/=+$/, '');
+  const hash = params => `$argon2id$v=19$${params}$${salt}$${output}`;
+  const replace = (key, value) => credentialPatch([{ path: '/hash', key, valueType: 'hash' }],
+    name => name.endsWith(':mode') ? 'replace' : value);
+  assert.equal(replace('pin_hash', hash('p=1,m=19456,t=2')).length, 1);
+  assert.throws(() => replace('pin_hash', hash('m=8192,t=2,p=1')), /credential_invalid/);
+  assert.equal(replace('lock_hash', hash('m=8192,t=2,p=1')).length, 1);
+  assert.throws(() => replace('lock_hash', 'raw passphrase'), /credential_invalid/);
+});

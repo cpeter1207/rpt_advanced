@@ -120,15 +120,18 @@ export function credentialPatch(fields, read) {
     if (intent === 'clear' && key !== 'pin_hash') return [{ op: 'replace', path, value: '' }];
     if (intent !== 'replace') return [];
     const value = read(path);
-    if (typeof value !== 'string' || !value || (valueType === 'hash' && !validHash(value))) throw new Error('credential_invalid');
+    if (typeof value !== 'string' || !value || (valueType === 'hash' && !validHash(value, key))) throw new Error('credential_invalid');
     return [{ op: 'replace', path, value }];
   });
 }
 
-function validHash(value) {
-  const match = /^\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$/.exec(value);
+function validHash(value, key) {
+  const match = /^\$argon2id\$(?:v=(\d+)\$)?(?:([a-z0-9-]+=[a-zA-Z0-9/+.-]+(?:,[a-z0-9-]+=[a-zA-Z0-9/+.-]+)*)\$)?([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$/.exec(value);
+  if (key !== 'pin_hash') return Boolean(match);
   if (!match || value.length > 256) return false;
-  const [, memory, time, lanes, salt, hash] = match;
+  const [, version, encoded, salt, hash] = match;
+  if (version !== '19' || !/^(?:[mtp]=\d+,){2}[mtp]=\d+$/.test(encoded)) return false;
+  const { m: memory, t: time, p: lanes } = Object.fromEntries(encoded.split(',').map(item => item.split('=')));
   try {
     return Number(memory) >= 19456 && Number(memory) <= 65536 && Number(time) >= 2 && Number(time) <= 5
       && Number(lanes) >= 1 && Number(lanes) <= 4 && atob(salt).length >= 16 && atob(hash).length === 32;

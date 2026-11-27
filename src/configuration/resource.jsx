@@ -81,9 +81,11 @@ function SecretEdit({ field, flags, create, name, t }) {
       <label htmlFor={id + '-value'}>{name}</label>{' '}
       <input required id={id + '-value'} name={field.path} type="password"
         autoComplete={field.valueType === 'password' ? 'new-password' : 'off'}
-        maxLength={field.valueType === 'hash' ? 256 : undefined}
+        maxLength={field.key === 'pin_hash' ? 256 : undefined}
         aria-describedby={field.valueType === 'hash' ? id + '-help' : undefined} />
-      {field.valueType === 'hash' && <p id={id + '-help'}>{t('config-hash-help')}</p>}
+      {field.valueType === 'hash' && <p id={id + '-help'}>{t(
+        field.key === 'pin_hash' ? 'config-pin-hash-help' : 'config-admin-hash-help',
+      )}</p>}
     </>}
   </fieldset>;
 }
