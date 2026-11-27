@@ -290,6 +290,63 @@ test("a muted microphone cannot start another request; channel loss closes the o
 })
 
 
+test("an initially muted microphone requires a new talk action after unmute", async () => {
+  const { owner, peer, track } = fixture()
+  track.muted = true
+  try {
+    await owner.connect("transceive")
+    await until(() => peer.remoteDescription)
+    const { control } = peer.channels
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => owner.view().microphone === "muted")
+    assert.equal(owner.view().canTalk, false)
+    owner.startTalk()
+    assert.equal(control.sent.length, 0)
+
+    track.muted = false
+    track.dispatchEvent(new Event("unmute"))
+    assert.equal(owner.view().microphone, "ready")
+    assert.equal(owner.view().canTalk, true)
+    assert.equal(control.sent.length, 0)
+    assert.equal(track.enabled, false)
+    owner.startTalk()
+    assert.deepEqual(control.sent, [{ type: "request_observed_talk", ice_generation: "1" }])
+  } finally {
+    owner.close()
+    peer.channels.control?.finishClosing()
+  }
+})
+
+test("a failed control send leaves the talk request idle and retryable", async (t) => {
+  const { owner, peer, track } = fixture()
+  try {
+    await owner.connect("transceive")
+    await until(() => peer.remoteDescription)
+    const { control, timing } = peer.channels
+    control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    await until(() => owner.view().canTalk)
+
+    const failed = t.mock.method(control, "send", () => {
+      throw new DOMException("Fixture send failed", "OperationError")
+    })
+    owner.startTalk()
+    assert.equal(failed.mock.callCount(), 1)
+    assert.equal(owner.view().talk, "idle")
+    assert.equal(owner.view().canTalk, true)
+    assert.equal(track.enabled, false)
+    assert.equal(peer.sending, undefined)
+    assert.equal(timing.sent.length, 0)
+
+    failed.mock.restore()
+    owner.startTalk()
+    assert.equal(owner.view().talk, "requested")
+    assert.deepEqual(control.sent, [{ type: "request_observed_talk", ice_generation: "1" }])
+  } finally {
+    owner.close()
+    peer.channels.control?.finishClosing()
+  }
+})
+
 test("microphone permission can be retried without starting a talk request", async () => {
   const { owner, peer, track } = fixture()
   const getUserMedia = owner.browser.mediaDevices.getUserMedia
@@ -474,6 +531,36 @@ async function leaseTalk({ owner, peer }, beforeRequest) {
   assert.equal(owner.view().talk, "leased")
   return { control, timing }
 }
+
+test("a failed timing send expires the lease and releases the grant", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  const state = fixture()
+  const { owner, peer, track } = state
+  try {
+    const { control, timing } = await leaseTalk(state)
+    assert.equal(track.enabled, true)
+    assert.equal(timing.sent.length, 1)
+    const failed = t.mock.method(timing, "send", () => {
+      throw new DOMException("Fixture send failed", "OperationError")
+    })
+    now = 25
+    await until(() => owner.view().talk === "expired")
+    assert.equal(failed.mock.callCount(), 1)
+    assert.equal(track.enabled, false)
+    assert.equal(peer.sending, null)
+    assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+
+    failed.mock.restore()
+    now = 50
+    await pause(35)
+    assert.equal(timing.sent.length, 1)
+    assert.equal(track.enabled, false)
+  } finally {
+    owner.close()
+    peer.channels.control?.finishClosing()
+  }
+})
 
 test("suspending active media stops leases and releases PTT whenever the control channel remains open", async (t) => {
   const transitions = [
