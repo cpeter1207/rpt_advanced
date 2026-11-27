@@ -345,3 +345,44 @@ test('a meter frame commits both channel readings and keeps the newest reading p
   assert.deepEqual(cut.status.ports[port].meters, { 'rx:input:left': left, 'rx:input:right': right });
   assert.equal(cut.monotonic_ms, '1601');
 });
+
+test('a restarted WebRTC media epoch replaces the held meter for an unchanged graph', () => {
+  const binding = '188a8e15-8cdf-4149-b532-fefb99f34270';
+  const entity = { type: 'link', id: 'webrtc:' + binding, generation: '2' };
+  const chain = 'link:' + entity.id + ':egress';
+  const stage = 'opus_encoder_input';
+  const key = chain + ':' + stage + ':mono';
+  const anchor = {
+    binding, ssrc: 1234, epoch: '3', source_generation: '7', source_sample: '1000',
+    rtp_timestamp: '4294967000', time_basis: 'session_monotonic', time_ns: '1000', uncertainty_ns: '0',
+  };
+  const correlation = { binding, track: 'audio', direction: 'egress', quality: 'valid', anchor };
+  const graph = {
+    ...monitor, chain_id: chain, entity, direction: 'egress', media_correlation: correlation,
+    stages: [{ id: stage, state: 'active', signals: ['mono'] }],
+  };
+  const previous = {
+    ...reading, chain_id: chain, stage_id: stage, entity, media_correlation: correlation,
+  };
+  const stream = statusStream(selection);
+  stream(snapshotFrame({ ports: { [port]: {
+    graphs: { [chain]: graph }, meters: { [key]: previous },
+  } } }), 400);
+
+  const describe = (seq, cursor, data) => stream(eventFrame({
+    seq, state_cursor: cursor, subject: { type: 'graph', id: chain, generation: graph.graph_generation },
+    kind: 'audio.graph_changed', data,
+  }), 401).cut.status.ports[port].meters;
+  assert.equal(describe('2', '9007199254740995', graph)[key], previous);
+
+  const current = { ...correlation, anchor: { ...anchor, epoch: '4', rtp_timestamp: '1970' } };
+  assert.equal(describe('3', '9007199254740996', { ...graph, media_correlation: current })[key], undefined);
+
+  const late = { ...previous, monotonic_ms: '1602' };
+  assert.equal(stream({ type: 'meters', seq: '4', boot_id: 'boot', data: [late] }, 402), undefined);
+  const next = {
+    ...late, media_correlation: current, measurement_epoch: '9007199254740995',
+  };
+  const updated = stream({ type: 'meters', seq: '5', boot_id: 'boot', data: [next] }, 403);
+  assert.equal(updated.cut.status.ports[port].meters[key], next);
+});
