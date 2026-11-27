@@ -4,16 +4,17 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": "^22.12.0 || >=24.0.0"
+    "node": "^22.13.0 || >=24.0.0"
   },
   "scripts": {
     "catalog": "node scripts/build-catalog.js",
-    "check": "node scripts/build-catalog.js --check",
+    "check": "npm run lint && node scripts/build-catalog.js --check",
     "dev": "npm run catalog && vite --host 127.0.0.1",
     "build": "npm run catalog && vite build",
     "test": "node --test test/*.test.js",
     "test:e2e": "playwright test",
-    "test:assistive": "playwright test --config playwright.assistive.config.js"
+    "test:assistive": "playwright test --config playwright.assistive.config.js",
+    "lint": "eslint ."
   },
   "dependencies": {
     "@fluent/bundle": "0.19.1",
@@ -26,6 +27,8 @@
     "@guidepup/playwright": "0.21.0",
     "@guidepup/virtual-screen-reader": "0.33.0",
     "@playwright/test": "1.65.1",
-    "vite": "7.3.8"
+    "vite": "7.3.8",
+    "eslint": "10.15.0",
+    "globals": "17.14.0"
   }
 }
