@@ -5,6 +5,7 @@ import { coordinate, Talk } from "./talk.js"
 const PROTOCOL = "rptadv.webrtc.v1"
 const HANDSHAKE_TIMEOUT = 20_000
 const AUTH_RENEW_INTERVAL = 30_000
+const CONTROL_CLOSE_TIMEOUT = 250
 const controlLimit = 4096
 const usableIce = new Set(["connected", "completed"])
 
@@ -107,7 +108,9 @@ export class RadioSession {
         if (!round?.candidates.matchesOffer(this.#peer.localDescription?.sdp)) return
         round.candidates.gather(event, this.#peer.iceGatheringState === "complete")
       }, { signal })
-      this.#peer.addEventListener("iceconnectionstatechange", () => this.#sync(), { signal })
+      for (const event of ["iceconnectionstatechange", "connectionstatechange"]) {
+        this.#peer.addEventListener(event, () => this.#sync(), { signal })
+      }
       page?.addEventListener("visibilitychange", () => {
         if (page.hidden) this.stopTalk()
         this.#sync()
@@ -298,7 +301,8 @@ export class RadioSession {
       return
     }
     const ready = usableIce.has(ice)
-    if (ice === "failed" || ice === "disconnected" || (this.#phase === "connected" && !ready)) {
+    if (ice === "failed" || ice === "disconnected" || this.#peer?.connectionState === "failed" ||
+        (this.#phase === "connected" && !ready)) {
       this.#phase = "lost"
       this.talk.stop()
       this.timeline.resetSamples()
@@ -399,7 +403,20 @@ export class RadioSession {
     this.#micState = "idle"
     this.timeline.clear()
     this.timeline.track(undefined)
-    this.#peer?.close()
+    const peer = this.#peer
+    const control = this.#control
+    if (this.#direction === "transceive" && control?.readyState === "open") {
+      // Close the ordered channel gracefully so it can send a queued release.
+      // Microphone, lease renewal, and owner cleanup do not wait for this drain.
+      const closePeer = () => {
+        clearTimeout(deadline)
+        control.removeEventListener("close", closePeer)
+        peer.close()
+      }
+      const deadline = setTimeout(closePeer, CONTROL_CLOSE_TIMEOUT)
+      control.addEventListener("close", closePeer)
+      control.close()
+    } else peer?.close()
     this.#peer = this.#audio = this.#control = this.#timing = undefined
     if (!this.#updating) this.#releaseSession()
     this.#phase = phase

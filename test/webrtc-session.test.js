@@ -3,11 +3,16 @@ import test from "node:test"
 import { RadioSession } from "../src/webrtc/session.js"
 
 class Channel extends EventTarget {
-  readyState = "open"
+  readyState = "connecting"
   bufferedAmount = 0
   sent = []
   send(body) { this.sent.push(JSON.parse(body)) }
   receive(body) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(body) })) }
+  close() { this.readyState = "closing" }
+  finishClosing() {
+    this.readyState = "closed"
+    this.dispatchEvent(new Event("close"))
+  }
 }
 
 class Peer extends EventTarget {
@@ -38,6 +43,7 @@ class Peer extends EventTarget {
   }
   async setRemoteDescription(answer) {
     this.remoteDescription = answer
+    for (const channel of Object.values(this.channels)) channel.readyState = "open"
     this.iceConnectionState = "connected"
     this.dispatchEvent(new Event("iceconnectionstatechange"))
   }
@@ -200,6 +206,23 @@ test("an ICE restart fetches fresh browser credentials before making an offer", 
   }
 })
 
+async function leaseTalk({ owner, peer }, beforeRequest) {
+  await owner.connect("transceive")
+  await until(() => peer.remoteDescription)
+  const { control, timing } = peer.channels
+  control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+  await until(() => owner.view().canTalk)
+  beforeRequest?.()
+  owner.startTalk()
+  control.receive({ type: "talk_granted", grant: "1", epoch: "1" })
+  control.receive({ type: "observed_rtp", received_at_ns: "1000", reference: {
+    binding: "binding", source_generation: "1", epoch: "1", ssrc: 1,
+    source_sample: "48000", rtp_timestamp: "48000",
+  } })
+  assert.equal(owner.view().talk, "leased")
+  return { control, timing }
+}
+
 test("suspending active media stops leases and releases PTT whenever the control channel remains open", async (t) => {
   const transitions = [
     ["microphone ended", ({ track }) => {
@@ -213,6 +236,10 @@ test("suspending active media stops leases and releases PTT whenever the control
     ["ICE disconnected", ({ peer }) => {
       peer.iceConnectionState = "disconnected"
       peer.dispatchEvent(new Event("iceconnectionstatechange"))
+    }, true],
+    ["peer transport failed while ICE is still connected", ({ peer }) => {
+      peer.connectionState = "failed"
+      peer.dispatchEvent(new Event("connectionstatechange"))
     }, true],
     ["timing channel closed", ({ peer }) => {
       peer.channels.timing.readyState = "closed"
@@ -228,18 +255,7 @@ test("suspending active media stops leases and releases PTT whenever the control
       const state = fixture()
       const { owner, peer, track } = state
       try {
-        await owner.connect("transceive")
-        await until(() => peer.remoteDescription)
-        const { control, timing } = peer.channels
-        control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
-        await until(() => owner.view().canTalk)
-        owner.startTalk()
-        control.receive({ type: "talk_granted", grant: "1", epoch: "1" })
-        control.receive({ type: "observed_rtp", received_at_ns: "1000", reference: {
-          binding: "binding", source_generation: "1", epoch: "1", ssrc: 1,
-          source_sample: "48000", rtp_timestamp: "48000",
-        } })
-        assert.equal(owner.view().talk, "leased")
+        const { control, timing } = await leaseTalk(state)
         assert.equal(track.enabled, true)
         suspend(state)
         const lastLease = timing.sent.length
@@ -256,5 +272,65 @@ test("suspending active media stops leases and releases PTT whenever the control
         owner.close()
       }
     })
+  }
+})
+
+test("closing an active owner mutes immediately and gives the ordered release time to drain", async (t) => {
+  for (const drains of [true, false]) {
+    await t.test(drains ? "control closes normally" : "control close stalls", async () => {
+      const state = fixture()
+      const { owner, peer, track, writes } = state
+      try {
+        const { control, timing } = await leaseTalk(state)
+        owner.close()
+        const lastLease = timing.sent.length
+        assert.equal(owner.view().closed, true)
+        assert.equal(track.enabled, false)
+        assert.equal(track.readyState, "ended")
+        assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+        assert.equal(control.readyState, "closing")
+        assert.notEqual(peer.closed, true)
+        assert.equal(writes.at(-1).method, "DELETE")
+
+        if (drains) control.finishClosing()
+        await until(() => peer.closed)
+        assert.equal(timing.sent.length, lastLease)
+      } finally {
+        owner.close()
+      }
+    })
+  }
+})
+
+test("expired authorization during a lease mutes and releases before notifying the app", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  const state = fixture()
+  const { owner, peer, track } = state
+  let signedOut = 0
+  owner.onUnauthorized = () => {
+    signedOut++
+    assert.equal(track.enabled, false)
+    assert.deepEqual(peer.channels.control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+  }
+  const write = owner.api.write
+  owner.api.write = async (...args) => {
+    if (args[3].body?.action === "renew") throw Object.assign(new Error("expired"), { status: 401 })
+    return write(...args)
+  }
+
+  try {
+    const { control, timing } = await leaseTalk(state, () => { now = 29_990 })
+    now = 30_000
+    await until(() => signedOut === 1)
+    assert.equal(owner.view().phase, "unauthorized")
+    const lastLease = timing.sent.length
+    assert.equal(control.readyState, "closing")
+    control.finishClosing()
+    assert.equal(peer.closed, true)
+    await pause(35)
+    assert.equal(timing.sent.length, lastLease)
+  } finally {
+    owner.close()
   }
 })

@@ -238,6 +238,40 @@ test("radio uses timed PTT without a status socket where browser WebRTC is avail
   expect(sockets).toEqual([])
 })
 
+test.describe("radio touch", () => {
+  test.use({ hasTouch: true })
+
+  test("a tap requests talk and abandoning the port releases it when HAL cleanup is unreachable", async ({ page }) => {
+    await installRadio(page)
+    await page.goto("/?view=radio&port=" + port)
+    test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")),
+      "Browser does not expose RTCPeerConnection")
+    const radioState = () => page.evaluate(() => window.radioFixture.state())
+
+    await page.getByRole("button", { name: "Connect to transmit", exact: true }).tap()
+    const start = page.getByRole("button", { name: "Start transmitting", exact: true })
+    await expect(start).toBeEnabled()
+    await start.dispatchEvent("pointerdown", { pointerType: "touch", isPrimary: true })
+    expect((await radioState()).requests).toHaveLength(0)
+    await start.tap()
+    await expect.poll(async () => (await radioState()).requests.length).toBe(1)
+
+    await page.evaluate(() => window.radioFixture.grants())
+    await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+    await page.evaluate(() => window.radioFixture.observe())
+    await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(0)
+
+    const closeLink = url => url.pathname === member && url.searchParams.has("ice_generation")
+    await page.route(closeLink, route => route.abort())
+    const closeAttempt = page.waitForRequest(request => request.method() === "DELETE" && closeLink(new URL(request.url())))
+    await page.getByRole("combobox", { name: "Site or port" }).selectOption("site")
+    await closeAttempt
+    await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1"])
+    expect((await radioState()).microphoneEnabled).toBe(false)
+    await expect(page.getByRole("button", { name: "Stop transmitting", exact: true })).toHaveCount(0)
+  })
+})
+
 test("a matching codec meter aligns with the real receiving audio track", async ({ page }) => {
   const streamHref = "/api/v1/status/stream/"
   let stream
