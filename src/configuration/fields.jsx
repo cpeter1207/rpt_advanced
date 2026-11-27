@@ -98,12 +98,23 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   const choices = schema.enum;
   const optionText = value => label({ profile, pointer: pointer(path), key: keyName, value })
     ?? valueText(value, t) ?? t('config-not-set');
-  const recurrence = keyName === 'at' && profile === 'event';
+  const triggers = keyName === 'at' && profile === 'event'
+    ? (declared.anyOf ?? [declared]).map(node => schemaNode(root, node)) : [];
+  const recurrence = triggers.find(node => node.type === 'string');
+  const startup = triggers.some(node => node.const === 'controller_start');
+  const calendarOnly = !startup && recurrence?.not?.const === 'controller_start';
   const message = context.fieldMessages?.get(id);
   const common = { id, required: required || (value !== undefined && schema.minLength > 0),
     ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
   let input;
-  if (choices) {
+  if (recurrence) {
+    const expression = inputPattern(recurrence);
+    const pattern = calendarOnly ? '(?!controller_start$)(?:' + (expression ?? '.*') + ')'
+      : startup && expression ? '(?:controller_start|' + expression + ')' : expression;
+    input = <input {...common} type="text" value={value ?? ''} required={required || recurrence.minLength > 0}
+      minLength={recurrence.minLength} maxLength={recurrence.maxLength} pattern={pattern}
+      onChange={event => update(event.target.value)} />;
+  } else if (choices) {
     const selected = choices.findIndex(choice => Object.is(choice, value));
     const unavailable = selected < 0 && value !== undefined && context.pinChoice;
     const placeholder = value === undefined || unavailable;
@@ -161,7 +172,13 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     </>}
     {input && <>
       <label htmlFor={id}>{name}</label>{' '}{input}
-      {recurrence && <p id={id + '-help'}>{t('config-hron-help')}</p>}
+      {recurrence && <p id={id + '-help'}>{t('config-hron-help')}
+        {startup && <> {t('config-hron-startup-help')}</>}
+        {calendarOnly && <> {t('config-hron-calendar-only-help')}</>}
+      </p>}
+      {startup && <button type="button" onClick={() => update('controller_start')}>
+        {optionText('controller_start')}
+      </button>}
       <FieldError id={id} message={message} />
     </>}
   </div>;
