@@ -1,0 +1,101 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { readingAge } from './levels.js';
+import { decimal } from './wire.js';
+
+const COUNTERS = new Set([
+  'available_bytes', 'current_bytes', 'limit_bytes', 'resident_bytes', 'total_bytes',
+  'rx_bps', 'tx_bps', 'window_ms',
+]);
+
+/** Present wire data as localized text with exact dynamic keys and identifiers. */
+export function useDisplay({ t, label, locale = 'en-US' }) {
+  const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+  const field = (key) => label?.({ key }) ?? key;
+  const text = (key, value) => {
+    if (value == null) return t('status-no-value');
+    if (typeof value === 'boolean') return t(value ? 'status-yes' : 'status-no');
+    if (typeof value === 'number') return key === 'percent'
+      ? t('status-percent', { value: number.format(value) }) : number.format(value);
+    const count = COUNTERS.has(key) ? decimal(value) : null;
+    if (count !== null) return number.format(count);
+    return typeof value === 'string' ? label?.({ key, value }) ?? value : t('status-no-value');
+  };
+  return { t, field, text, number };
+}
+
+/** Refresh age independently of wire events without creating live-region text. */
+export function useClock(interval = 1_000) {
+  const [now, setNow] = useState(() => performance.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(performance.now()), interval);
+    return () => clearInterval(timer);
+  }, [interval]);
+  return now;
+}
+
+export function Fields({ record, fields, display }) {
+  const keys = fields ?? Object.keys(record ?? {});
+  const visible = keys.filter((key) => {
+    const value = record?.[key];
+    return Object.hasOwn(record ?? {}, key) && (value === null || typeof value !== 'object');
+  });
+  if (!visible.length) return null;
+  return <dl>{visible.map((key) => <React.Fragment key={key}>
+    <dt>{display.field(key)}</dt><dd>{display.text(key, record[key])}</dd>
+  </React.Fragment>)}</dl>;
+}
+
+const events = {
+  'link.connected': 'status-event-link-connected',
+  'link.disconnected': 'status-event-link-disconnected',
+  'phone_patch.call_attached': 'status-event-call-attached',
+  'phone_patch.call_detached': 'status-event-call-detached',
+  'telemetry.failed': 'status-event-telemetry-failed',
+  'radio.rx.source_lost': 'status-event-receiver-fault',
+};
+
+export function Feed({ status, display, announce = false }) {
+  const { t } = display;
+  const { cut, phase, lastEvent, refresh } = status;
+  const [enabled, setEnabled] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
+  const seen = useRef(null);
+  const now = useClock();
+  const age = readingAge(cut, cut, now);
+  const eventId = Object.hasOwn(events, lastEvent?.kind) ? events[lastEvent.kind] : null;
+  useEffect(() => {
+    if (!lastEvent || seen.current === lastEvent) return;
+    seen.current = lastEvent;
+    if (!enabled || !eventId) return;
+    // Key transitions and meter packets never populate this region.
+    setAnnouncement(t(eventId));
+  }, [enabled, eventId, lastEvent, t]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshAnnouncement, setRefreshAnnouncement] = useState('');
+  useEffect(() => {
+    if (!refreshing || phase === 'loading') return;
+    setRefreshing(false);
+    if (phase === 'snapshot' || phase === 'live') setRefreshAnnouncement(t('status-refreshed'));
+  }, [phase, refreshing, t]);
+  const feedback = t(`status-feed-${phase}`);
+  const failure = ['stale', 'removed', 'unauthorized', 'denied'].includes(phase);
+  const showAge = age != null && phase !== 'live';
+  return <div className="status-feed">
+    <p role={failure ? 'alert' : undefined}>{feedback}</p>
+    {showAge && <p>{t('status-age-value', { age: Math.round(age / 100) / 10 })}</p>}
+    {phase !== 'unavailable' && <button type="button" onClick={() => {
+      setRefreshing(true);
+      setRefreshAnnouncement('');
+      refresh();
+    }}>{t('status-refresh')}</button>}
+    <div role="status">{refreshAnnouncement}</div>
+    {announce && <label>
+      <input type="checkbox" checked={enabled} onChange={(event) => {
+        setEnabled(event.target.checked);
+        setAnnouncement('');
+      }} />
+      {t('status-announce-events')}
+    </label>}
+    <div role="status">{enabled ? announcement : ''}</div>
+  </div>;
+}
