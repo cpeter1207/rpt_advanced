@@ -714,7 +714,7 @@ const bootId = '2452bb78-32d4-484a-937c-787a20c0671b';
 const requestPath = operationsPath + bootId + '/';
 const credentialSlot = '/configuration/credentials/password';
 
-async function installPortManagement(page, syntheticReplacement, { dtmf = false, staleCredential = false } = {}) {
+async function installPortManagement(page, syntheticReplacement, { dtmf = false, staleCredential = false, phoneAccount = true } = {}) {
   let revision = 1;
   let ownerGeneration = 3;
   let configured = true;
@@ -738,6 +738,8 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
   };
   const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
   const action = $defs.linkCommandAction.oneOf.find(variant => variant.properties.action.const === 'connect');
+  const phonePath = portPath + 'protocols/phone-patch/';
+  const phoneMembers = phoneAccount ? ['2e706903-b83d-4569-8329-6894d95fa9c1'] : [];
   const digits = { ...object({ action: { const: 'execute_dtmf' },
     digits: { type: 'string', minLength: 1, maxLength: 4096, pattern: '^[0-9A-D*#]+$' } }),
     required: ['action', 'digits'] };
@@ -749,7 +751,10 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
     [portsPath]: () => ({ _links: { item: [link(portPath)] } }),
     [portPath]: () => ({ configuration: { name: 'Fixture port' }, id: portId, _links: {
       'rpt:sections': [link(echoPath)], 'rpt:echolink': link(echoPath), 'rpt:status': link(statusPath),
+      'rpt:phone-patch': link(phonePath),
     } }),
+    [phonePath]: () => ({ configuration: { members: phoneMembers },
+      _links: { item: phoneMembers.map(id => link(phonePath + id + '/')) } }),
     [echoPath]: () => ({ configuration: { members: [accountId] }, _links: { item: [link(accountPath)] } }),
     [accountPath]: () => ({ id: accountId, configuration: {}, _links: {
       'rpt:sections': [link('credentials/')], 'rpt:credentials': link('credentials/'),
@@ -771,24 +776,27 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
       { type: 'echolink', node: '000521', muted: false, active: true },
       { type: 'webrtc', media_binding: bootId, active: true },
     ] } }),
-    [statusPath + 'calls/']: () => ({ _embedded: { item: [{ call_id: accountId, active: true }] } }),
+    [statusPath + 'calls/']: () => ({ _embedded: { item: phoneAccount ? [{ call_id: accountId, active: true }] : [] } }),
     [operationsPath]: () => ({ boot_id: bootId, _links: {
       'rpt:request': { href: requestPath + '{request}/', templated: true },
     } }),
     [schemaPath('operation')]: () => ({
-      ...configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: dtmf ? [action, digits] : [action] } })),
+      ...configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: [
+        action, ...$defs.receiveControlAction.oneOf, ...(dtmf ? [digits] : []),
+      ] } })),
       $defs: { actionParameter: $defs.actionParameter },
     }),
     [changesPath]: () => ({ status: { active_revision: 'fixture-' + revision,
       desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
   };
+  const admitted = action => action.parameter === '000521' || (dtmf && action.action === 'execute_dtmf')
+    || (phoneAccount && action.action === 'rx_mute_toggle' && action.target === 'phone_patch' && action.parameter === undefined);
   await page.route('**/api/v1/**', async route => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     const method = request.method();
     if (method === 'GET') {
-      const record = operations.find(entry => entry.path === pathname &&
-        (entry.body.action.parameter === '000521' || entry.body.action.action === 'execute_dtmf'));
+      const record = operations.find(entry => entry.path === pathname && admitted(entry.body.action));
       const body = record ? {
         _links: { self: link(pathname) },
         receipt: { state: 'completed', outcomes: [{ target: portId, outcome: 'admitted',
@@ -814,7 +822,7 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
     if (method === 'PUT' && pathname.startsWith(requestPath)) {
       const body = request.postDataJSON().configuration;
       operations.push({ path: pathname, create: request.headers()['if-none-match'], body });
-      if (body.action.parameter !== '000521' && (!dtmf || body.action.action !== 'execute_dtmf')) {
+      if (!admitted(body.action)) {
         return route.fulfill({ status: 403, json: { error: 'forbidden' } });
       }
       return route.fulfill({ json: { _links: { self: link(pathname) }, receipt: { state: 'submitted', outcomes: [] } } });
@@ -1038,6 +1046,41 @@ test('live connection actions preserve the typed target and follow the receipt',
   await expect(page.getByText(/Operation state.*Completed/)).toHaveCount(0);
   expect(operations).toHaveLength(2);
 });
+
+for (const phoneAccount of [false, true]) {
+  test(`receive mute offers and submits the reviewed target ${phoneAccount ? 'with' : 'without'} a phone account`, async ({ page }) => {
+    const { operations } = await installPortManagement(page, undefined, { phoneAccount });
+    await page.goto('/?view=connections&port=' + portId);
+    await page.getByRole('combobox', { name: 'Action', exact: true }).selectOption('rx_mute_toggle');
+    const variants = page.getByRole('combobox', { name: 'Action options', exact: true });
+    await expect(variants.locator('option')).toHaveText(phoneAccount
+      ? ['Port', 'Peer', 'Peers', 'Phone patch'] : ['Port', 'Peer', 'Peers']);
+    await variants.selectOption({ label: 'Peer' });
+    const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
+    await parameter.fill('000521');
+    const review = page.getByRole('button', { name: 'Review action', exact: true });
+    const submit = page.getByRole('button', { name: 'Submit action', exact: true });
+    await review.press('Enter');
+    await expect(submit).toBeVisible();
+    if (phoneAccount) {
+      await variants.selectOption({ label: 'Phone patch' });
+      await expect(parameter).toHaveValue('');
+      await expect(submit).toHaveCount(0);
+      await review.press('Enter');
+      await expect(submit).toBeVisible();
+    }
+    expect(operations).toHaveLength(0);
+    await submit.press('Enter');
+    await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+    expect(operations).toHaveLength(1);
+    expect(operations[0].create).toBe('*');
+    expect(operations[0].body).toEqual({
+      submitted: true, targets: [portId], expected_active_revision: 'fixture-1',
+      action: phoneAccount ? { action: 'rx_mute_toggle', target: 'phone_patch' }
+        : { action: 'rx_mute_toggle', target: 'peer', parameter: '000521' },
+    });
+  });
+}
 
 test('live actions require a new review when the active revision or owner changes', async ({ page }) => {
   const { operations, updateOwner } = await installPortManagement(page);
