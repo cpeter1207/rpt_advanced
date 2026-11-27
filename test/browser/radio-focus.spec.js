@@ -1,0 +1,71 @@
+import { expect, test } from "./runner.js"
+import { installRadio, port } from "./radio-fixture.js"
+
+test("Radio Listen paints a high-contrast focus indicator with enlarged text", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await installRadio(page)
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%" })
+
+  const listen = page.getByRole("region", { name: "Radio connection" })
+    .getByRole("button", { name: "Listen", exact: true })
+  await expect(listen).toBeEnabled()
+  await page.keyboard.press("Tab")
+  await listen.evaluate(button => button.scrollIntoView({ block: "center" }))
+  await expect(listen).not.toBeFocused()
+  const box = await listen.boundingBox()
+  expect(box.width).toBeGreaterThanOrEqual(44)
+  expect(box.height).toBeGreaterThanOrEqual(44)
+  const inset = 8
+  const x = Math.floor(box.x) - inset
+  const y = Math.floor(box.y) - inset
+  const width = Math.ceil(box.x + box.width) + inset - x
+  const height = Math.ceil(box.y + box.height) + inset - y
+  expect(x).toBeGreaterThanOrEqual(0)
+  expect(y).toBeGreaterThanOrEqual(0)
+  expect(x + width).toBeLessThanOrEqual(320)
+  expect(y + height).toBeLessThanOrEqual(640)
+  const before = (await page.screenshot({ scale: "css" })).toString("base64")
+  await listen.evaluate(button => button.focus({ preventScroll: true }))
+  await expect(listen).toBeFocused()
+  await expect(listen).toBeInViewport({ ratio: 1 })
+  expect(await listen.boundingBox()).toEqual(box)
+  const after = (await page.screenshot({ scale: "css" })).toString("base64")
+
+  const contrastedArea = await page.evaluate(async ({ before, after, box, x, y, width, height }) => {
+    const pixels = async data => {
+      const image = new Image()
+      image.src = "data:image/png;base64," + data
+      await image.decode()
+      const canvas = document.createElement("canvas")
+      canvas.width = width
+      canvas.height = height
+      const context = canvas.getContext("2d")
+      context.drawImage(image, -x, -y)
+      return context.getImageData(0, 0, width, height).data
+    }
+    const [plain, focused] = await Promise.all([pixels(before), pixels(after)])
+    const linear = byte => {
+      const channel = byte / 255
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+    }
+    const luminance = (pixels, offset) => 0.2126 * linear(pixels[offset]) +
+      0.7152 * linear(pixels[offset + 1]) + 0.0722 * linear(pixels[offset + 2])
+
+    let area = 0
+    for (let row = 0; row < height; row++) {
+      for (let column = 0; column < width; column++) {
+        const px = x + column + 0.5
+        const py = y + row + 0.5
+        if (px >= box.x && px < box.x + box.width && py >= box.y && py < box.y + box.height) continue
+        const offset = (row * width + column) * 4
+        const a = luminance(plain, offset)
+        const b = luminance(focused, offset)
+        if ((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3) area++
+      }
+    }
+    return area
+  }, { before, after, box, x, y, width, height })
+  expect(contrastedArea).toBeGreaterThanOrEqual(2 * (2 * box.width + 2 * box.height))
+})
