@@ -65,14 +65,18 @@ test("authorization expiry removes the visible controller identity", async ({ pa
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
 });
 
-test("enlarged text reflows with visible and reachable navigation", async ({ page }) => {
+test("enlarged text reflows with visible and reachable navigation", async ({ page, browserName }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/");
   await expect(page.getByText("River County Radio")).toBeVisible();
   await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
   const scope = page.getByRole("combobox", { name: "Site or port" });
-  await page.keyboard.press("Tab");
-  await expect(page.getByRole("link", { name: "Skip to main content" })).toBeFocused();
+  const skip = page.getByRole("link", { name: "Skip to main content" });
+  // The default WebKit harness tab preference omits links. Focus the skip link
+  // before testing the ensuing keyboard move to the native select.
+  if (browserName === "webkit") await skip.focus();
+  else await page.keyboard.press("Tab");
+  await expect(skip).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(scope).toBeFocused();
   const style = await scope.evaluate((element) => {

@@ -45,7 +45,7 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await expect(peak).toHaveAttribute("value", "-20");
   expect(streams).toHaveLength(1);
   const freeze = page.getByRole("button", { name: "Freeze meters" });
-  await freeze.click();
+  await freeze.press("Space");
   await expect(freeze).toHaveAttribute("aria-pressed", "true");
   streams[0].send(JSON.stringify({
     boot_id: "test-boot", type: "meters", seq: "2", data: [measurement(-10, "1200")],
@@ -59,7 +59,7 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await expect(meterAnnouncements).toContainText(/Peak \(dBFS\)[\s\u2068\u2069]+-20/);
   await expect(meterAnnouncements).toContainText(/RMS audio level \(dBFS\)[\s\u2068\u2069]+-23/);
   const captured = await meterAnnouncements.textContent();
-  await freeze.click();
+  await freeze.press("Space");
   await expect(peak).toHaveAttribute("value", "-10");
   await expect(meterAnnouncements).toHaveText(captured);
   await expect(freeze).toBeFocused();

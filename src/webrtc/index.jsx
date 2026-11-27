@@ -69,6 +69,8 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     session.connect(direction)
   }
 
+  const browserRtc = typeof globalThis.RTCPeerConnection === "function"
+  const available = Boolean(sessionsHref && browserRtc)
   const connected = !state.closed && live.has(state.phase)
   const transceive = connected && state.direction === "transceive"
   const stop = ["requested", "granted", "leased"].includes(state.talk)
@@ -78,7 +80,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
   return (
     <section aria-labelledby={title}>
       <h2 id={title}>{t("radio-connection")}</h2>
-      {sessionsHref ? <div>
+      {available ? <div>
         <button type="button" disabled={connected && state.direction !== "receive_only"}
           onClick={() => connect("receive_only")}>
           {t(connected && state.direction === "receive_only" ? "radio-disconnect" : "radio-listen")}
@@ -87,8 +89,8 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
           onClick={() => connect("transceive")}>
           {t(transceive ? "radio-disconnect" : "radio-connect-transmit")}
         </button>
-      </div> : <p>{t("radio-no-session")}</p>}
-      <p role="status">{sessionsHref ? t("radio-phase-" + state.phase) : ""}</p>
+      </div> : <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}
+      <p role="status">{available ? t("radio-phase-" + state.phase) : ""}</p>
 
       <audio ref={audio} aria-hidden="true" onPlaying={() => { setPlaying(true); setBlocked(false) }}
         onPause={() => setPlaying(false)} />

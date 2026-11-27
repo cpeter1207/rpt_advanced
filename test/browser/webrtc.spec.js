@@ -155,7 +155,7 @@ async function installRadio(page) {
   })
 }
 
-test("radio listens and uses observed microphone RTP to send and stop timed PTT without a status socket", async ({ page }) => {
+test("radio uses timed PTT without a status socket where browser WebRTC is available", async ({ page }) => {
   const sockets = []
   page.on("websocket", socket => {
     if (new URL(socket.url()).pathname.includes("/status/")) sockets.push(socket.url())
@@ -164,6 +164,12 @@ test("radio listens and uses observed microphone RTP to send and stop timed PTT 
   await page.goto("/?view=radio&port=" + port)
 
   const button = name => page.getByRole("button", { name, exact: true })
+  if (!(await page.evaluate(() => typeof RTCPeerConnection === "function"))) {
+    await expect(page.getByText("WebRTC audio is unavailable in this browser.")).toBeVisible()
+    await expect(button("Listen")).toHaveCount(0)
+    test.info().annotations.push({ type: "capability", description: "Browser does not expose RTCPeerConnection" })
+    return
+  }
   const radioState = () => page.evaluate(() => window.radioFixture.state())
   await button("Listen").click()
   await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()

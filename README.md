@@ -9,6 +9,9 @@ mapping and JSON schema.
 - Run npm run build for static assets in dist.
 - Run npx playwright install chromium, then npm run test:e2e for browser
   checks. RPT_CONSOLE_BROWSER can point to a compatible installed executable.
+  Set RPT_CONSOLE_BROWSER_ENGINE to choose chromium, firefox or webkit. Install
+  that engine with Playwright before running its tests. Set
+  RPT_CONSOLE_TEST_PORT for a concurrent fixture on a different port.
 
 The test server runs on loopback. Browser tests use fixture responses and do
 not contact a real repeater.
