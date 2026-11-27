@@ -41,6 +41,7 @@ function publicAuthored(body, secrets) {
 
 const errorId = error => {
   if (error?.code === 'readback_failed') return 'config-readback-error';
+  if (error?.code === 'stale_readback_failed') return 'config-stale-read-error';
   if (error?.code === 'invalid_fields') return 'config-client-invalid';
   if (error?.status === 403) return 'config-denied';
   if (error?.status === 404 || error?.status === 410) return 'config-missing';
@@ -211,6 +212,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
   const [effective, setEffective] = useState(info.effective);
   const [review, setReview] = useState(false);
   const [latest, setLatest] = useState(null);
+  const [stale, setStale] = useState(false);
   const [receipt, setReceipt] = useState(null);
   const [fallback, setFallback] = useState(false);
   const [error, setError] = useState(null);
@@ -241,6 +243,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     }
   }, [draft, fieldErrors]);
   const patch = showSecrets && !create ? [] : draftPatch(baseline, draft);
+  const writeBlocked = stale || readbackRequired;
   const canWrite = Boolean(resource.etag);
   const canReplace = canWrite && info.methods.has('PUT') && !showSecrets;
   const canPatch = canWrite && info.methods.has('PATCH');
@@ -274,6 +277,15 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       setError({ code: 'readback_failed' });
     }
   };
+  const readLatest = async signal => {
+    try {
+      const current = await readBack(resource.url, signal);
+      signal.throwIfAborted();
+      setLatest(current);
+    } catch {
+      if (!signal.aborted) setError({ code: 'stale_readback_failed' });
+    }
+  };
   const refreshReadback = async event => {
     if (busy) return;
     const button = event.currentTarget;
@@ -281,9 +293,10 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     action.current = controller;
     setBusy(true);
     setError(null);
-    await syncAccepted(controller.signal);
+    if (stale) await readLatest(controller.signal);
+    else await syncAccepted(controller.signal);
     if (!controller.signal.aborted) {
-      restoreFocus.current = button.ownerDocument.activeElement === button;
+      restoreFocus.current = !stale && button.ownerDocument.activeElement === button;
       setBusy(false);
     }
   };
@@ -327,11 +340,8 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
       setError(failure);
       if (showSecrets) setSecretVersion(version => version + 1);
       if (failure.status === 412) {
-        try {
-          setLatest(await readBack(resource.url, signal));
-        } catch (refreshError) {
-          if (!signal.aborted) setError(refreshError);
-        }
+        setStale(true);
+        await readLatest(signal);
       }
     } finally {
       if (!signal.aborted) setBusy(false);
@@ -339,7 +349,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
   };
   const validateForm = event => {
     event.preventDefault();
-    if (!writable || busy || readbackRequired) return;
+    if (!writable || busy || writeBlocked) return;
     const form = event.currentTarget;
     const invalid = [...form.elements].filter(input => input.willValidate && !input.validity.valid);
     if (invalid.length) {
@@ -381,15 +391,22 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     </button>}
     {fallback && <p role="status">{t('config-fallback')}</p>}
     {latest && <Difference rows={draftPatch(baseline, latest.local)} t={t} />}
-    {latest && <button type="button" onClick={() => {
+    {stale && <button type="button" aria-disabled={busy} onClick={event => {
+      if (busy) return;
+      if (!latest) {
+        void refreshReadback(event);
+        return;
+      }
       setDraft(rebaseDraft(baseline, draft, latest.local));
       setBaseline(latest.local);
       setResource(latest.fresh);
       setEffective(latest.projection);
       setLatest(null);
+      setStale(false);
       setError(null);
       setReview(false);
-    }}>{t('config-review-current')}</button>}
+      settings.current?.focus();
+    }}>{t(latest ? 'config-review-current' : 'config-stale-refresh')}</button>}
     <form noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
       <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired}>
         <legend>{t(create ? 'config-create-fields' : 'config-settings')}</legend>
@@ -405,10 +422,10 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
         {review && showSecrets && <p>{t('config-credential-confirm')}</p>}
         {review && <p>{t('config-change-impact')}</p>}
         {writable && <div>
-          <button type="submit" disabled={latest !== null || (!create && !showSecrets && patch.length === 0)}>
+          <button type="submit" disabled={writeBlocked || (!create && !showSecrets && patch.length === 0)}>
             {t(review ? create ? 'config-create' : 'config-saved-submit' : 'config-review')}
           </button>{' '}
-          {review && canPatch && canReplace && <button type="submit" value="replace" disabled={latest !== null}>
+          {review && canPatch && canReplace && <button type="submit" value="replace" disabled={writeBlocked}>
             {t('config-replace-resource')}
           </button>}{' '}
           <button type="button" onClick={() => {
@@ -424,7 +441,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     </form>
     {canRemove && <div>
       {remove && <p>{t('config-delete-confirm')}</p>}
-      <button type="button" disabled={busy || readbackRequired || latest !== null} onClick={() => {
+      <button type="button" disabled={busy || writeBlocked} onClick={() => {
         if (remove) void submit('DELETE');
         else setRemove(true);
       }}>{t(remove ? 'config-delete-confirm-button' : 'config-delete')}</button>
