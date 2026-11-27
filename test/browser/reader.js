@@ -1,13 +1,19 @@
 import { virtual } from "@guidepup/virtual-screen-reader/browser.js";
 
-async function readNext(container, command) {
+async function readWith(container, read) {
   await virtual.start({ container });
   try {
-    await virtual.perform(command);
-    return await virtual.lastSpokenPhrase();
+    return await read();
   } finally {
     await virtual.stop();
   }
+}
+
+function readNext(container, command) {
+  return readWith(container, async () => {
+    await virtual.perform(command);
+    return virtual.lastSpokenPhrase();
+  });
 }
 
 export function readConsole() {
@@ -16,4 +22,16 @@ export function readConsole() {
 
 export function readErrorLink(summary) {
   return readNext(summary, virtual.commands.moveToNextLink);
+}
+
+export function readStatusTable(table) {
+  return readWith(table, async () => {
+    const first = virtual.activeNode;
+    const opening = await virtual.lastSpokenPhrase();
+    // Stop when the reader wraps to its opening announcement.
+    do {
+      await virtual.next();
+    } while (virtual.activeNode !== first || await virtual.lastSpokenPhrase() !== opening);
+    return (await virtual.spokenPhraseLog()).slice(0, -1);
+  });
 }
