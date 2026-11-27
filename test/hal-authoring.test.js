@@ -132,3 +132,33 @@ test('mailbox and administration hashes use their distinct advertised policies',
   assert.equal(replace('lock_hash', hash('m=8192,t=2,p=1')).length, 1);
   assert.throws(() => replace('lock_hash', 'raw passphrase'), /credential_invalid/);
 });
+
+test('mailbox hashes enforce canonical PHC fields', async t => {
+  // Public shape-only bytes exercise parsing without a PIN or derived credential.
+  const encode = length => btoa('x'.repeat(length)).replace(/=+$/, '');
+  const salt = encode(16);
+  const digest = encode(32);
+  const params = 'm=19456,t=2,p=1';
+  const hash = (options = {}) =>
+    '$argon2id$v=19$' + (options.params ?? params) + '$' + (options.salt ?? salt) + '$' + (options.digest ?? digest);
+  const replace = value => credentialPatch([{ path: '/hash', key: 'pin_hash', valueType: 'hash' }],
+    name => name.endsWith(':mode') ? 'replace' : value);
+  const saltWithTrailingBits = salt.slice(0, -1) + 'B';
+  const digestWithTrailingBits = digest.slice(0, -1) + 'h';
+  assert.equal(atob(saltWithTrailingBits), atob(salt));
+  assert.equal(atob(digestWithTrailingBits), atob(digest));
+
+  await t.test('accepts the maximum 64-character encoded salt', () => {
+    assert.doesNotThrow(() => replace(hash({ salt: encode(48) })));
+  });
+  for (const [label, options] of [
+    ['rejects an oversized encoded salt', { salt: encode(49) }],
+    ['rejects a leading zero in memory cost', { params: 'm=019456,t=2,p=1' }],
+    ['rejects a leading zero in iteration cost', { params: 'm=19456,t=02,p=1' }],
+    ['rejects a leading zero in lane count', { params: 'm=19456,t=2,p=01' }],
+    ['rejects noncanonical salt trailing bits', { salt: saltWithTrailingBits }],
+    ['rejects noncanonical digest trailing bits', { digest: digestWithTrailingBits }],
+  ]) {
+    await t.test(label, () => assert.throws(() => replace(hash(options)), { code: 'credential_invalid' }));
+  }
+});

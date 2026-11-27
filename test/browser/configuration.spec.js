@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
+import { installFixture } from './fixture.js';
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';
@@ -562,6 +563,101 @@ test('credential edits omit, mask, replace and clear while refreshing the valida
     { etag: '"fixture-1"', op: 'replace', path: credentialSlot, count: 1, replacement: true, cleared: false },
     { etag: '"fixture-2"', op: 'replace', path: credentialSlot, count: 1, replacement: false, cleared: true },
   ]);
+});
+
+async function mailboxCredentials(page, replacement) {
+  const id = '35007ba8-a4c1-4dd3-8474-1ab091dd8d1c';
+  const collection = sitePath + 'mailboxes/';
+  const mailbox = collection + id + '/';
+  const target = mailbox + 'credentials/';
+  const profile = profilePath('mailbox-credentials');
+  const schema = schemaPath('mailbox-credentials');
+  const openapi = mount + '/openapi.json';
+  const calls = [];
+  let revision = 1;
+  await installFixture(page, { resources: {
+    [mount + '/']: { _links: { 'rpt:site': link(sitePath), describedby: link(openapi) } },
+    [sitePath]: { configuration: { name: 'Fixture station' }, _links: {
+      'rpt:sections': [link(collection)], 'rpt:mailboxes': link(collection),
+    } },
+    [collection]: { configuration: { members: [id] }, _links: { item: [link(mailbox)] } },
+    [mailbox]: { id, key: '5712', configuration: { callsign: 'N0CALL' }, _links: {
+      'rpt:sections': [link('credentials/')], 'rpt:credentials': link('credentials/'),
+    } },
+    [profile]: { profile: 'mailbox-credentials', _links: { describedby: link(schema) } },
+    [schema]: configuration(object({ pin_hash: { type: 'string', writeOnly: true } })),
+    [openapi]: { servers: [{ url: mount }], paths: {
+      '/configuration/site/mailboxes/{member}/credentials/': { get: {}, patch: write('application/json-patch+json') },
+    } },
+  } });
+  await page.route('**' + target, route => {
+    const request = route.request();
+    if (request.method() === 'PATCH') {
+      const [change, ...extra] = request.postDataJSON();
+      calls.push({ etag: request.headers()['if-match'], op: change?.op, path: change?.path,
+        replacementMatched: change?.value === replacement, extra: extra.length });
+      revision++;
+      return route.fulfill({ status: 202, json: { desired_revision: 'fixture-' + revision } });
+    }
+    return route.fulfill({ headers: { ETag: validator(revision) }, json: {
+      meta: { credentials: { pin_configured: true }, secrets_state: 'ready' },
+      _links: { self: link(target), profile: link(profile) },
+    } });
+  });
+  await page.goto('/?view=configuration');
+  await page.getByText('Mailboxes', { exact: true }).click();
+  await page.getByText(id, { exact: true }).click();
+  await page.getByText('Credentials', { exact: true }).click();
+  return calls;
+}
+
+test('mailbox hash validation retains the masked edit and blocks review before any write', async ({ page }) => {
+  // Public shape-only bytes. No PIN or derived credential is used in this fixture.
+  const encoded = size => btoa('x'.repeat(size)).replace(/=+$/, '');
+  const replacement = `$argon2id$v=19$m=19456,t=2,p=1$${encoded(16)}$${encoded(32)}`;
+  const malformed = replacement.replace('m=19456', 'm=1024');
+  const calls = await mailboxCredentials(page, replacement);
+  const choice = page.getByRole('combobox', { name: /Change.*Mailbox PIN hash/ });
+  const hash = page.getByLabel('Mailbox PIN hash', { exact: true });
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const feedback = page.getByRole('alert');
+  const error = /Paste an Argon2id PHC encoded hash.*Enter a valid replacement password or encoded credential hash/;
+  await expect(page.getByText('Credential configured', { exact: true })).toBeVisible();
+  await choice.selectOption('replace');
+  await expect(hash).toHaveAttribute('type', 'password');
+  await hash.fill(malformed);
+  await review.click();
+  await expect(hash).toHaveAccessibleDescription(error);
+  await expect(hash).toHaveAttribute('aria-invalid', 'true');
+  await feedback.getByRole('link', { name: 'Mailbox PIN hash', exact: true }).press('Enter');
+  await expect(hash).toBeFocused();
+  expect(await hash.evaluate((field, expected) => field.value === expected, malformed)).toBe(true);
+  expect((await page.locator('main').textContent()).includes(malformed)).toBe(false);
+  await expect(save).toHaveCount(0);
+  expect(calls).toHaveLength(0);
+
+  await hash.fill(replacement);
+  await expect(feedback).toHaveCount(0);
+  await hash.evaluate((field, invalid) => { field.value = invalid; }, malformed);
+  await review.click();
+  await expect(hash).toHaveAccessibleDescription(error);
+  await expect(save).toHaveCount(0);
+  expect(calls).toHaveLength(0);
+  await choice.selectOption('omit');
+  await expect(hash).toHaveCount(0);
+  await expect(feedback).toHaveCount(0);
+  await choice.selectOption('replace');
+  await hash.fill(replacement);
+  await review.click();
+  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
+  expect((await page.locator('main').textContent()).includes(replacement)).toBe(false);
+  expect(calls).toHaveLength(0);
+  await save.click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"fixture-1"', op: 'replace', path: '/configuration/pin_hash',
+    replacementMatched: true, extra: 0 }]);
+  await expect(hash).toHaveCount(0);
 });
 
 test('live connection actions preserve the typed target and follow the receipt', async ({ page }) => {

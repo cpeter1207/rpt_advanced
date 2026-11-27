@@ -164,14 +164,19 @@ export function credentialFields(root, descriptor = root, tokens = []) {
 
 /** Translate explicit edit intent without adding credentials to a public draft. */
 export function credentialPatch(fields, read) {
-  return fields.flatMap(({ path, key, valueType }) => {
+  return fields.flatMap(field => {
+    const { path, key } = field;
     const intent = read(`${path}:mode`);
     if (intent === 'clear' && key !== 'pin_hash') return [{ op: 'replace', path, value: '' }];
     if (intent !== 'replace') return [];
     const value = read(path);
-    if (typeof value !== 'string' || !value || (valueType === 'hash' && !validHash(value, key))) throw new Error('credential_invalid');
+    if (!validCredentialValue(field, value)) throw Object.assign(new Error('credential_invalid'), { code: 'credential_invalid' });
     return [{ op: 'replace', path, value }];
   });
+}
+
+export function validCredentialValue({ key, valueType }, value) {
+  return typeof value === 'string' && value.length > 0 && (valueType !== 'hash' || validHash(value, key));
 }
 
 function validHash(value, key) {
@@ -179,12 +184,17 @@ function validHash(value, key) {
   if (key !== 'pin_hash') return Boolean(match);
   if (!match || value.length > 256) return false;
   const [, version, encoded, salt, hash] = match;
-  if (version !== '19' || !/^(?:[mtp]=\d+,){2}[mtp]=\d+$/.test(encoded)) return false;
+  if (version !== '19' || salt.length > 64 || !/^(?:[mtp]=[1-9]\d*,){2}[mtp]=[1-9]\d*$/.test(encoded)) return false;
   const { m: memory, t: time, p: lanes } = Object.fromEntries(encoded.split(',').map(item => item.split('=')));
   try {
     return Number(memory) >= 19456 && Number(memory) <= 65536 && Number(time) >= 2 && Number(time) <= 5
-      && Number(lanes) >= 1 && Number(lanes) <= 4 && atob(salt).length >= 16 && atob(hash).length === 32;
+      && Number(lanes) >= 1 && Number(lanes) <= 4 && canonicalBase64Length(salt) >= 16 && canonicalBase64Length(hash) === 32;
   } catch {
     return false;
   }
+}
+
+function canonicalBase64Length(value) {
+  const bytes = atob(value);
+  return btoa(bytes).replace(/=+$/, '') === value ? bytes.length : 0;
 }

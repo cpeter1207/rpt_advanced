@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, rebaseDraft, setField } from './authoring.js';
+import { credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, rebaseDraft, setField, validCredentialValue } from './authoring.js';
 import { FieldError, fieldErrorAttributes, ProfileFields } from './fields.jsx';
 
 /** Abort reads when their view is retired and discard any late responses. */
@@ -73,7 +73,14 @@ export function Feedback({ error, t, fields = [] }) {
   </div>;
 }
 
-function SecretEdit({ field, flags, create, name, t, fieldMessages }) {
+function validateCredentialInput(input, field, t) {
+  if (input && field.valueType === 'hash') {
+    const invalid = input.value !== '' && !validCredentialValue(field, input.value);
+    input.setCustomValidity(invalid ? t('config-credential-invalid') : '');
+  }
+}
+
+function SecretEdit({ field, flags, create, name, t, fieldMessages, clearFieldError }) {
   const id = useId();
   const valueId = id + '-value';
   const message = fieldMessages.get(valueId);
@@ -83,7 +90,10 @@ function SecretEdit({ field, flags, create, name, t, fieldMessages }) {
     <legend>{name}</legend>
     {typeof flags?.[flag] === 'boolean' && <p>{t(flags[flag] ? 'config-credential-set' : 'config-credential-unset')}</p>}
     <label htmlFor={id}>{t('config-credential-choice', { name })}</label>{' '}
-    <select id={id} name={field.path + ':mode'} value={mode} onChange={event => setMode(event.target.value)}>
+    <select id={id} name={field.path + ':mode'} value={mode} onChange={event => {
+      setMode(event.target.value);
+      if (event.target.value !== 'replace') clearFieldError(valueId);
+    }}>
       <option value="omit">{t(create ? 'config-credential-omit' : 'config-credential-keep')}</option>
       <option value="replace">{t('config-credential-replace')}</option>
       {!create && field.key !== 'pin_hash' && <option value="clear">{t('config-credential-clear')}</option>}
@@ -93,6 +103,7 @@ function SecretEdit({ field, flags, create, name, t, fieldMessages }) {
       <input required id={valueId} name={field.path} type="password"
         autoComplete={field.valueType === 'password' ? 'new-password' : 'off'}
         maxLength={field.key === 'pin_hash' ? 256 : undefined}
+        onChange={event => validateCredentialInput(event.currentTarget, field, t)}
         {...fieldErrorAttributes(valueId, message, field.valueType === 'hash' ? id + '-help' : undefined)} />
       {field.valueType === 'hash' && <p id={id + '-help'}>{t(
         field.key === 'pin_hash' ? 'config-pin-hash-help' : 'config-admin-hash-help',
@@ -352,6 +363,9 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     event.preventDefault();
     if (!writable || busy || writeBlocked) return;
     const form = event.currentTarget;
+    if (showSecrets) {
+      for (const field of secretFields) validateCredentialInput(form.elements.namedItem(field.path), field, t);
+    }
     const invalid = [...form.elements].filter(input => input.willValidate && !input.validity.valid);
     if (invalid.length) {
       setError({ code: 'invalid_fields' });
@@ -418,6 +432,7 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
           clearFieldError={updateFieldError} /> : null}
         {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
           field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}
+          clearFieldError={updateFieldError}
           name={label({ profile, pointer: pointer(field.tokens), key: field.key }) ?? t('config-credential')} />)}</div>}
         {review && (patch.length > 0 || showSecrets) && <Review patch={patch} t={t} label={label} profile={profile} />}
         {review && showSecrets && <p>{t('config-credential-confirm')}</p>}
