@@ -121,6 +121,21 @@ test("receive-only handles a pending owner response and ordered trickle ICE with
   assert.equal(writes.at(-1).target, "/session/?ice_generation=1")
 })
 
+test("a receive-only HAL schema prevents a transmit offer and microphone access", async () => {
+  const { owner, peer, writes, microphones } = fixture(() => assert.fail("ICE is unnecessary for unsupported transmit"))
+  owner.api.requestSchema = async () => ({ properties: { direction: { enum: ["receive_only"] } } })
+  try {
+    await owner.connect("transceive")
+    assert.equal(owner.view().phase, "unavailable")
+    assert.equal(owner.view().canTalk, false)
+    assert.equal(peer.direction, null)
+    assert.deepEqual(writes, [])
+    assert.equal(microphones(), 0)
+  } finally {
+    owner.close()
+  }
+})
+
 test("denied transmit admission closes the peer before asking for a microphone", async () => {
   const { owner, peer, microphones } = fixture()
   owner.api.write = async () => { throw Object.assign(new Error("transmit denied"), { status: 403 }) }
@@ -256,6 +271,11 @@ test("page hiding releases an active microphone and ICE restart requires a fresh
     assert.equal(track.enabled, false)
     assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
     page.hidden = false
+    page.dispatchEvent(new Event("visibilitychange"))
+    assert.equal(owner.view().canTalk, true)
+    assert.equal(owner.view().talk, "idle")
+    assert.equal(track.enabled, false)
+    assert.equal(peer.sending, null)
     await owner.restart()
     assert.equal(writes.find(write => write.body?.action === "restart").body.ice_generation, "1")
     control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
