@@ -74,20 +74,25 @@ export function activeObjectSchema(root, schema, local, effective) {
     return authored === undefined ? fieldsAt(effective, [key]) : authored;
   };
   let active = schema;
-  for (const { if: condition, then: rules } of schema.allOf ?? []) {
-    if (!isObject(condition?.properties) || !isObject(rules?.properties) ||
+  for (const { if: condition, then: consequent, else: alternative } of schema.allOf ?? []) {
+    if (!isObject(condition?.properties) ||
         Object.keys(condition).some(key => !['properties', 'required'].includes(key))) continue;
-    if ((condition.required ?? []).some(key => value(key) === undefined)) continue;
-    const matches = Object.entries(condition.properties).every(([key, test]) => {
-      if (!isObject(test) || Object.keys(test).length !== 1) return false;
-      if (Object.hasOwn(test, 'const')) return Object.is(value(key), test.const);
-      return Array.isArray(test.enum) && test.enum.includes(value(key));
-    });
-    if (!matches) continue;
+    const tests = Object.entries(condition.properties);
+    if (!tests.every(([, test]) => isObject(test) && Object.keys(test).length === 1 &&
+        (Object.hasOwn(test, 'const') || Array.isArray(test.enum)))) continue;
+    const matches = (condition.required ?? []).every(key => value(key) !== undefined) &&
+      tests.every(([key, test]) => Object.hasOwn(test, 'const')
+        ? Object.is(value(key), test.const) : test.enum.includes(value(key)));
+    const rules = matches ? consequent : alternative;
+    if (!isObject(rules)) continue;
     const properties = { ...active.properties };
-    for (const [key, restriction] of Object.entries(rules.properties)) {
+    for (const [key, restriction] of Object.entries(rules.properties ?? {})) {
       properties[key] = properties[key] === false || restriction === false ? false
         : { ...schemaNode(root, properties[key]), ...schemaNode(root, restriction) };
+    }
+    const forbidden = rules.not?.required;
+    if (Array.isArray(forbidden) && forbidden.length === 1 && Object.keys(rules.not).length === 1) {
+      properties[forbidden[0]] = false;
     }
     active = { ...active, properties, required: [...new Set([...(active.required ?? []), ...(rules.required ?? [])])] };
   }

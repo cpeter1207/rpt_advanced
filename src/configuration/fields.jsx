@@ -380,11 +380,36 @@ function InactiveField({ name, context, update }) {
   return <div>
     <label htmlFor={id}>{name}</label>{' '}
     <select id={id} required value="" {...fieldErrorAttributes(id, message)} onChange={() => update(undefined)}>
-      <option value="" disabled>{t('config-field-inactive', { name })}</option>
-      <option value="remove">{t('config-inherit-field', { name })}</option>
+      <option value="" disabled>{t(context.editableAll ? 'config-action-field-inactive' : 'config-field-inactive', { name })}</option>
+      <option value="remove">{context.editableAll ? t('config-remove') : t('config-inherit-field', { name })}</option>
     </select>
     <FieldError id={id} message={message} />
   </div>;
+}
+
+function PinAddress({ variants, name, path, value, update, context }) {
+  const id = useId();
+  const { label, profile, t } = context;
+  const address = isObject(value) ? value : {};
+  const selected = variants.find(branch => branch.properties.domain.const === address.domain);
+  const message = context.fieldMessages?.get(id);
+  const domainLabel = value => label({ profile, pointer: pointer([...path, 'domain']), key: 'domain', value });
+  return <fieldset>
+    <legend>{name}</legend>
+    <label htmlFor={id}>{domainLabel() ?? name}</label>{' '}
+    <select id={id} required value={selected ? address.domain : ''} {...fieldErrorAttributes(id, message)}
+      onChange={event => update({ ...address, domain: event.currentTarget.value })}>
+      <option value="" disabled>{t('config-choose')}</option>
+      {variants.map(({ properties }) => {
+        const domain = properties.domain.const;
+        return <option key={domain} value={domain}>{domainLabel(domain) ?? domain}</option>;
+      })}
+    </select>
+    <FieldError id={id} message={message} />
+    {selected && <Field key={address.domain} path={[...path, 'pin']} name={name} node={selected.properties.pin}
+      value={address.pin} required={selected.required?.includes('pin')} context={context}
+      update={pin => update({ ...address, pin })} />}
+  </fieldset>;
 }
 
 function Field({ node, path, name, value, effective, context, required, update }) {
@@ -420,11 +445,16 @@ function Field({ node, path, name, value, effective, context, required, update }
     </div>;
   }
   const clear = local && !required && !context.editableAll;
+  const pinDomains = path.at(-1) === 'pin' ? (schema.oneOf ?? []).map(branch => schemaNode(root, branch)) : [];
   let editor;
   if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
     update={update} context={context} path={path} name={name} />;
   else if (commandOptions.size) editor = <CommandChoice options={commandOptions}
     value={value} update={update} path={path} name={name} context={context} />;
+  else if (pinDomains.length && pinDomains.every(branch => branch.type === 'object' &&
+      typeof branch.properties?.domain?.const === 'string' && branch.properties.pin)) {
+    editor = <PinAddress variants={pinDomains} name={name} path={path} value={value} update={update} context={context} />;
+  }
   else editor = <Scalar schema={schema} keyName={String(path.at(-1))} name={name} path={path}
     value={value} update={update} context={context} required={required}
     multiline={['#/$defs/messageTemplate', '#/$defs/fluentPattern'].includes(node?.$ref)} />;

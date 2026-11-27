@@ -19,6 +19,7 @@ config-durability-unknown = The controller could not confirm the saved state. Re
 config-choose = Choose an option
 config-unavailable-pin-choice = Previously selected pin { $value } is unavailable for this source.
 config-field-inactive = { $name } is unavailable for the selected source.
+config-action-field-inactive = { $name } is unavailable for this action setting.
 config-on = On
 config-off = Off
 config-not-set = Unavailable

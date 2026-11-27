@@ -1,0 +1,151 @@
+import { readFileSync } from 'node:fs';
+import { expect, test } from './runner.js';
+import { installFixture } from './fixture.js';
+
+const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
+const api = '/api/v1/';
+const site = api + 'configuration/site/';
+const collection = site + 'command/macros/';
+const id = '41bd7260-a62a-4b5c-8f2c-1c62a20126a4';
+const member = collection + id + '/';
+const link = href => ({ href });
+
+function collectDefinitions(node, definitions) {
+  if (!node || typeof node !== 'object') return;
+  if (node.$ref?.startsWith('#/$defs/')) {
+    const name = node.$ref.slice('#/$defs/'.length);
+    if (!Object.hasOwn(definitions, name)) {
+      definitions[name] = $defs[name];
+      collectDefinitions(definitions[name], definitions);
+    }
+  }
+  for (const child of Object.values(node)) collectDefinitions(child, definitions);
+}
+
+async function macroFixture(page, actions) {
+  const profile = api + 'profiles/macro/';
+  const schema = api + 'schemas/macro/';
+  const openapi = api + 'openapi.json';
+  const definitions = {};
+  collectDefinitions($defs.commandMacro, definitions);
+  const calls = [];
+  const writes = [];
+  page.on('request', request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith(api) && request.method() !== 'GET') writes.push([request.method(), pathname]);
+  });
+  await installFixture(page, { resources: {
+    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: {
+      'rpt:sections': [link(collection)], 'rpt:macros': link(collection),
+    } },
+    [collection]: { configuration: { members: [id] }, _links: { item: [link(member)] } },
+    [profile]: { profile: 'macro', _links: { describedby: link(schema) } },
+    [schema]: { type: 'object', properties: { configuration: $defs.commandMacro }, $defs: definitions },
+    [openapi]: { servers: [{ url: api }], paths: { '/configuration/site/command/macros/{member}/': { get: {}, patch: {
+      parameters: [{ in: 'header', name: 'If-Match', required: true }],
+      requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
+    } } } },
+  } });
+  await page.route('**' + member, route => {
+    const request = route.request();
+    if (request.method() === 'PATCH') {
+      calls.push({ etag: request.headers()['if-match'], patch: request.postDataJSON() });
+      return route.fulfill({ status: 202, json: { desired_revision: 'next' } });
+    }
+    return route.fulfill({ headers: { ETag: '"macro-draft"' }, json: {
+      id, key: 'ordered-macro', configuration: { actions }, _links: { profile: link(profile), self: link(member) },
+    } });
+  });
+  await page.goto('/?view=configuration');
+  await page.getByText('Macros', { exact: true }).click();
+  await page.getByText(id, { exact: true }).click();
+  await expect(page.getByText('ordered-macro', { exact: true })).toBeVisible();
+  return { calls, writes };
+}
+
+test('a versioned macro edits typed operands and reorders actions from the keyboard', async ({ page }) => {
+  const { calls, writes } = await macroFixture(page, [
+    { action: 'pause', timing: { duration_ms: 150 } },
+    { action: 'interface_control', operation: 'write_pin', pin: { domain: 'sound_gpio', pin: 1 }, state: 'off' },
+  ]);
+  const actions = page.getByRole('group', { name: 'Actions', exact: true });
+  const rows = actions.getByRole('listitem');
+  const pause = rows.nth(0).getByRole('spinbutton', { name: 'Duration (ms)' });
+  await expect(pause).toHaveValue('150');
+  await pause.fill('275');
+  const pinRow = rows.nth(1);
+  await expect(pinRow.getByRole('combobox', { name: 'Action options' }).locator('option:checked')).toHaveText('Write pin');
+  const domain = pinRow.getByRole('combobox', { name: 'Domain', exact: true });
+  const pin = pinRow.getByRole('spinbutton', { name: 'Pin', exact: true });
+  await expect(domain.locator('option:checked')).toHaveText('Sound GPIO');
+  await expect(pin).toHaveValue('1');
+  await expect(pin).toHaveAttribute('max', '8');
+  await domain.selectOption({ label: 'Parallel' });
+  await expect(pin).toHaveAttribute('min', '2');
+  await expect(pin).toHaveAttribute('max', '9');
+  await expect(pin).toHaveValue('1');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(pin).toHaveAccessibleDescription('Enter a number within the allowed range.');
+  expect(writes).toHaveLength(0);
+  await pin.fill('4');
+  const state = pinRow.getByRole('combobox', { name: 'State', exact: true });
+  const duration = pinRow.getByRole('spinbutton', { name: 'Duration (ms)' });
+  await expect(duration).toHaveCount(0);
+  await state.selectOption({ label: 'Pulse' });
+  await expect(duration).toHaveAttribute('step', '100');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(duration).toHaveAccessibleDescription('Provide a value for this field.');
+  await duration.fill('200');
+  await state.selectOption({ label: 'Off' });
+  const timing = pinRow.getByRole('combobox', { name: 'Timing', exact: true });
+  await expect(timing.locator('option:checked')).toHaveText(/Timing.*unavailable for this action setting/);
+  await timing.selectOption('remove');
+  await expect(timing).toHaveCount(0);
+  await expect(duration).toHaveCount(0);
+  const pinID = await pin.getAttribute('id');
+  const moveUp = pinRow.getByRole('button', { name: /Move row.*2.*up/ });
+  await moveUp.focus();
+  await moveUp.press('Enter');
+  await expect(rows.nth(0).getByRole('spinbutton', { name: 'Pin', exact: true })).toHaveAttribute('id', pinID);
+  await expect(rows.nth(0).getByRole('spinbutton', { name: 'Pin', exact: true })).toHaveValue('4');
+  await expect(rows.nth(1).getByRole('spinbutton', { name: 'Duration (ms)' })).toHaveValue('275');
+
+  const add = actions.getByRole('button', { name: /Add a row to.*Actions/ });
+  await add.click();
+  const third = rows.nth(2);
+  const action = third.getByRole('combobox', { name: 'Action', exact: true });
+  await expect(action.locator('option[value="unlock_administration"]')).toHaveCount(0);
+  await action.selectOption('execute_dtmf');
+  await third.getByRole('textbox', { name: 'Digits', exact: true }).fill('001#');
+  await third.getByRole('textbox', { name: 'Parameter', exact: true }).fill('007');
+  await add.click();
+  const fourth = rows.nth(3);
+  await fourth.getByRole('combobox', { name: 'Action', exact: true }).selectOption('interface_control');
+  await fourth.getByRole('combobox', { name: 'Action options' }).selectOption({ label: 'Write pin' });
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(page.getByRole('alert').getByRole('link', { name: 'Domain', exact: true })).toBeVisible();
+  await fourth.getByRole('button', { name: /Remove row.*4/ }).click();
+  await expect(rows).toHaveCount(3);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  expect(writes).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(writes).toEqual([['PATCH', member]]);
+  const path = '/configuration/actions/';
+  expect(calls).toEqual([{ etag: '"macro-draft"', patch: [
+    { op: 'replace', path: path + '0/action', value: 'interface_control' },
+    { op: 'add', path: path + '0/operation', value: 'write_pin' },
+    { op: 'add', path: path + '0/pin', value: { domain: 'parallel', pin: 4 } },
+    { op: 'add', path: path + '0/state', value: 'off' },
+    { op: 'remove', path: path + '0/timing' },
+    { op: 'replace', path: path + '1/action', value: 'pause' },
+    { op: 'remove', path: path + '1/operation' },
+    { op: 'remove', path: path + '1/pin' },
+    { op: 'remove', path: path + '1/state' },
+    { op: 'add', path: path + '1/timing', value: { duration_ms: 275 } },
+    { op: 'add', path: path + '2', value: { action: 'execute_dtmf', digits: '001#', parameter: '007' } },
+  ] }]);
+});
