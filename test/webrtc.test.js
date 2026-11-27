@@ -168,6 +168,49 @@ test("aligns end-exclusive codec windows across RTP wrap at browser track delive
   assert.equal(timeline.meter(reading, graph, 120).quality, "unaligned")
 })
 
+test("a later browser timestamp cannot advance a repeated or older RTP observation", () => {
+  const { graph, reading } = meterFixture()
+  const timeline = new PlayoutTimeline()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+
+  source = { ...source, timestamp: 105, rtpTimestamp: 4294967280 }
+  assert.equal(timeline.meter(reading, graph, 105).quality, "pending")
+  source = { ...source, timestamp: 110, rtpTimestamp: 4294967290 }
+  assert.equal(timeline.meter(reading, graph, 110).quality, "pending")
+
+  source = { ...source, timestamp: 120, rtpTimestamp: 954 }
+  const delivered = timeline.meter(reading, graph, 120)
+  assert.equal(delivered.quality, "aligned")
+  assert.equal(delivered.delivery, 100 + 20 * 310 / 960)
+})
+
+test("playout rejects invalid end-exclusive sample and RTP coordinates", () => {
+  const { graph, reading } = meterFixture()
+  const timeline = new PlayoutTimeline()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  const { end_sample, end_rtp_timestamp } = reading.media_correlation.window
+  for (const [name, window, sampleEnd = end_sample] of [
+    ["sample before the anchor", { first_sample: "9007199254740992", first_rtp_timestamp: "4294966999" }],
+    ["empty sample interval", { first_sample: end_sample, first_rtp_timestamp: end_rtp_timestamp }],
+    ["measurement end disagrees with the interval", {}, "9007199254741594"],
+    ["RTP start disagrees with the anchor", { first_rtp_timestamp: "4294967001" }],
+    ["RTP end disagrees with the exclusive sample end", { end_rtp_timestamp: "4294967601" }],
+  ]) {
+    const invalid = structuredClone(reading)
+    Object.assign(invalid.media_correlation.window, window)
+    invalid.audio_position.end_sample = sampleEnd
+    assert.deepEqual(timeline.meter(invalid, graph, 100), { quality: "unaligned" }, name)
+  }
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  source = { ...source, timestamp: 120, rtpTimestamp: 954 }
+  assert.equal(timeline.meter(reading, graph, 120).quality, "aligned")
+})
+
 test("a delayed reading or discontinuous receiver observation cannot claim alignment", () => {
   const { graph, reading } = meterFixture()
   let sources = [{ source: 17, timestamp: 100, rtpTimestamp: 4294967290 }]

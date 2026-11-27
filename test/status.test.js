@@ -79,22 +79,33 @@ test('stream accepts filtered cursor jumps, waits for the full snapshot, and fen
     subject, operation, kind, data,
   });
   const graph = (generation) => ({ type: 'graph', id: 'rx', generation });
+  const txGraph = { ...monitor, chain_id: 'tx' };
+  const txReading = { ...reading, chain_id: 'tx' };
 
   assert.equal(frame(1, 'snapshot', { data: page({ ports: { [port]: {
-    identity: { id: port, generation: '2' }, graphs: { rx: monitor },
+    identity: { id: port, generation: '2' }, graphs: { rx: monitor, tx: txGraph },
   } } }, { complete: false }) }), undefined);
   const first = frame(2, 'snapshot', { data: page({ ports: { [port]: {
-    meters: { 'rx:input:mono': reading },
+    meters: { 'rx:input:mono': reading, 'tx:input:mono': txReading },
   } } }, { page_index: 1 }) });
   assert.equal(first.cut.status.ports[port].meters['rx:input:mono'].quality, 'valid');
-  assert.equal(event(3, '9007199254741000', graph('28'), 'remove', 'audio.graph_retired', {}).cut.status.ports[port].meters['rx:input:mono'], undefined);
+  const retired = event(3, '9007199254741000', graph('28'), 'remove', 'audio.graph_retired', {}).cut.status.ports[port];
+  assert.deepEqual(retired.graphs, { tx: txGraph });
+  assert.deepEqual(retired.meters, { 'tx:input:mono': txReading });
   event(4, '9007199254741002', graph('29'), 'upsert', 'audio.graph_changed', { ...monitor, graph_generation: '29' });
   assert.equal(frame(5, 'meters', { data: [reading] }), undefined);
   const current = { ...reading, graph_generation: '29', measurement_epoch: '9007199254740996' };
   assert.equal(frame(6, 'meters', { data: [current] }).cut.status.ports[port].meters['rx:input:mono'], current);
   assert.equal(frame(7, 'meters', { data: [{ ...current, measurement_epoch: '9007199254740995' }] }), undefined);
-  assert.deepEqual(event(8, '9007199254741003', { type: 'port', id: port, generation: '2' }, 'remove', 'port.removed', {}).cut.status.ports, {});
-  assert.equal(frame(9, 'meters', { data: [current] }), undefined);
+  const removePort = (seq, cursor, generation) => event(seq, cursor, { type: 'port', id: port, generation },
+    'remove', 'port.removed', {}).cut;
+  const delayed = removePort(8, '9007199254741003', '1');
+  assert.equal(delayed.state_cursor, '9007199254741003');
+  assert.equal(delayed.status.ports[port].identity.generation, '2');
+  assert.deepEqual(delayed.status.ports[port].meters, { 'rx:input:mono': current, 'tx:input:mono': txReading });
+  assert.deepEqual(removePort(9, '9007199254741004', '2').status.ports, {});
+  assert.deepEqual(removePort(10, '9007199254741005', '2').status.ports, {});
+  assert.equal(frame(11, 'meters', { data: [current] }), undefined);
 });
 
 test('stream requires a fresh connection on sequence gaps, boot replacement or resync', () => {
