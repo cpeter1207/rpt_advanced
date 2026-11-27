@@ -228,7 +228,8 @@ export class RadioSession {
     }
     round.busy = true
     const signal = AbortSignal.any([round.abort.signal, AbortSignal.timeout(8_000)])
-    const current = () => !this.#closed && this.#round === round
+    // A restart retires this round before it fetches new relay credentials.
+    const current = () => this.#round === round && !round.abort.signal.aborted
     try {
       if (!round.answer || this.#now() >= round.renew) {
         const renew = this.#now() >= round.renew
