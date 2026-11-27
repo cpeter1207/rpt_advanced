@@ -562,6 +562,36 @@ test("disconnect while fetching ICE credentials fences the late result", async (
   }
 })
 
+test("listening renews authorization once per interval on the same ICE generation", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const { owner, peer, writes, microphones } = fixture()
+  const poll = async at => {
+    now = at
+    t.mock.timers.tick(150)
+    await new Promise(setImmediate)
+  }
+  const renewals = () => writes.filter(({ body }) => body?.action === "renew")
+  try {
+    await owner.connect("receive_only")
+    await poll(150)
+    peer.channels.control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+    assert.equal(owner.view().phase, "connected")
+    await poll(30_000)
+    assert.equal(renewals().length, 1)
+    await poll(59_999)
+    assert.equal(renewals().length, 1)
+    await poll(60_000)
+    assert.deepEqual(renewals().map(({ target, method, body }) => [target, method, body.ice_generation]),
+      [["/session/", "PUT", "1"], ["/session/", "PUT", "1"]])
+    assert.equal(owner.view().phase, "connected")
+    assert.equal(microphones(), 0)
+  } finally {
+    owner.close()
+  }
+})
+
 test("a late authorization renewal cannot restore an older ICE close link", async (t) => {
   let now = 0
   t.mock.method(performance, "now", () => now)
@@ -777,6 +807,9 @@ test("suspending active media stops leases and releases PTT whenever the control
     ["peer transport failed while ICE is still connected", ({ peer }) => {
       peer.connectionState = "failed"
       peer.dispatchEvent(new Event("connectionstatechange"))
+    }, true],
+    ["timing channel reports an error before close", ({ peer }) => {
+      peer.channels.timing.dispatchEvent(new Event("error"))
     }, true],
     ["timing channel starts closing", ({ peer }) => {
       peer.channels.timing.readyState = "closing"
