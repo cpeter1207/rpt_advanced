@@ -1,4 +1,5 @@
 status-no-value = Unavailable
+status-last-observed-value = { $value } (last observed)
 status-yes = Yes
 status-no = No
 status-percent = { $value }%

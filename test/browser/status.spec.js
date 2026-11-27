@@ -116,6 +116,109 @@ function sendStatusEvent(socket, changes) {
   }));
 }
 
+test("Radio keeps expired PTT and RX feedback and transmit policy marked until the source recovers", async ({ page }) => {
+  let stream, snapshot;
+  const sampled = { monotonic_ms: "10", observed_at: null, quality: "valid" };
+  const source = { ...sampled, raw_keyed: true, qualified_carrier: true,
+    physical_cos: null, ctcss: null, dcs: null, vad: { mode: "continuous", speech: false } };
+  const admission = { ...sampled, qualified: true, duration_ms: null };
+  const protection = { ...sampled, inhibited: true, timed_out: false, traffic_holding: true };
+  const physical = { quality: "valid", physical_ptt: true, rendered_ptt: true, serviced_ptt: true,
+    reason: null, monotonic_ms: "10", observed_at: null };
+  await page.routeWebSocket("**" + streamHref + "**", socket => {
+    stream = socket;
+    socket.send(JSON.stringify({ boot_id: snapshot.boot_id, type: "snapshot", seq: "1", data: snapshot }));
+  });
+  await installFixture(page, {
+    statusSnapshot: (_, cut) => {
+      if (cut.status.ports?.[port]) {
+        Object.assign(cut.status.ports[port], {
+          radio: { transmit_key_requested: true, physical_ptt: true, transmit_policy: protection,
+            receiver_signaling: { ...sampled, carrier_detected: true, qualified: true },
+          },
+          radio_signals: {
+            source, physical_transmit: physical,
+            transmit: { ...sampled, transmit_key_requested: true, physical_ptt: null },
+          },
+        });
+      }
+      snapshot = { ...cut, _links: { "rpt:status-stream": { href: streamHref } } };
+      return snapshot;
+    },
+  });
+  await page.goto("/?view=radio&port=" + port);
+  await expect.poll(() => Boolean(stream)).toBe(true);
+
+  const read = (table, name) => page.getByRole("table", { name: table, exact: true }).getByRole("row").filter({
+    has: page.getByRole("rowheader", { name, exact: true }),
+  }).getByRole("cell");
+  const requested = read("Transmit", "PTT requested");
+  const observed = read("Transmit", "Observed PTT");
+  const rendered = read("Transmit", "Rendered PTT");
+  const serviced = read("Transmit", "Serviced PTT");
+  const qualified = read("Receive", "Qualified carrier");
+  const carrier = read("Receive", "Carrier detected");
+  const raw = read("Receive", "Raw input keyed");
+  const speech = read("Receive", "Speech");
+  const inhibited = read("Transmit policy", "Inhibited");
+  const timedOut = read("Transmit policy", "Timed out");
+  const holding = read("Transmit policy", "Traffic holding");
+  await expect(requested).toHaveText("Yes");
+  await expect(observed).toHaveText("Yes");
+  await expect(qualified).toHaveText("Yes"); // Admission and protection only have polled values yet.
+  await expect(inhibited).toHaveText("Yes");
+
+  let seq = 1;
+  function update(id, kind, data) {
+    const cursor = String(++seq);
+    sendStatusEvent(stream, {
+      seq: cursor, state_cursor: cursor, monotonic_ms: String(100 + seq),
+      scope: { port_id: port }, subject: { type: "radio", id, generation: "1" },
+      operation: "upsert", kind,
+      data: { ...data, monotonic_ms: kind === "radio.changed" ? sampled.monotonic_ms : String(100 + seq) },
+    });
+  }
+  update("admission", "radio.rx.keyed", admission);
+  update("transmit_policy", "transmit.protection_changed", protection);
+  for (const [id, record] of [["physical_transmit", physical], ["source", source],
+    ["admission", admission], ["transmit_policy", protection]]) {
+    update(id, "radio.changed", { ...record, quality: "stale" });
+  }
+  for (const observation of [observed, rendered, serviced, raw, qualified, inhibited, holding]) {
+    await expect(observation).toHaveText(/^\u2068?Yes\u2069? \(last observed\)$/);
+  }
+  for (const observation of [speech, timedOut]) {
+    await expect(observation).toHaveText(/^\u2068?No\u2069? \(last observed\)$/);
+  }
+  await expect(requested).toHaveText("Yes");
+  await expect(carrier).toHaveText("Yes");
+  await expect(page.getByText("Status feed interrupted", { exact: false })).toHaveCount(0);
+
+  update("physical_transmit", "transmit.physical_changed", { ...physical, quality: "unavailable",
+    physical_ptt: null, reason: "readback_unavailable" });
+  update("source", "radio.rx.source_lost", { ...source, quality: "fault",
+    raw_keyed: null, qualified_carrier: null, vad: null });
+  update("admission", "radio.rx.unavailable", { ...admission, quality: "unavailable", qualified: null,
+    reason: "receive_path_unavailable" });
+  update("transmit_policy", "transmit.protection_changed", { ...sampled, quality: "unavailable",
+    inhibited: null, timed_out: null, traffic_holding: null });
+  await expect(observed).toHaveText("Unavailable");
+  await expect(rendered).toHaveText("Yes");
+  await expect(qualified).toHaveText("Unavailable");
+  await expect(speech).toHaveText("Unavailable");
+  await expect(inhibited).toHaveText("Unavailable");
+
+  update("physical_transmit", "transmit.physical_changed", { ...physical, physical_ptt: false });
+  update("source", "radio.rx.source_changed", { ...source, raw_keyed: false });
+  update("admission", "radio.rx.observed", { ...admission, qualified: false });
+  update("transmit_policy", "transmit.protection_changed", { ...protection, inhibited: false });
+  await expect(observed).toHaveText("No");
+  await expect(qualified).toHaveText("No");
+  await expect(raw).toHaveText("No");
+  await expect(inhibited).toHaveText("No");
+  await expect(requested).toHaveText("Yes");
+});
+
 test("Radio announces subsequent public telemetry failures only after operator opt-in", async ({ page }) => {
   let stream;
   let snapshot;

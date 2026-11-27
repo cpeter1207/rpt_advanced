@@ -67,6 +67,12 @@ export function RadioStatus({ status, portId, media, ...localization }) {
   const requested = signals?.transmit;
   const physical = signals?.physical_transmit;
   const policy = signals?.transmit_policy ?? radio?.transmit_policy;
+  function signalValue(record, field, fallback, quality = record?.quality) {
+    const value = record?.[field];
+    if (value === undefined) return fallback;
+    return quality === 'stale' && value !== null
+      ? t('status-last-observed-value', { value: display.text(field, value) }) : value;
+  }
   const telemetry = Object.entries(port?.telemetry ?? {});
   return <div className="controller-status">
     <Feed status={status} display={display} announce showLiveMessage={false} />
@@ -75,23 +81,27 @@ export function RadioStatus({ status, portId, media, ...localization }) {
         <h2>{t('status-radio-observations')}</h2>
         <h3>{t('status-receive')}</h3>
         <Fields caption={t('status-receive')} record={{
-          carrier_detected: receive?.carrier_detected ?? source?.physical_cos,
-          raw_keyed: source?.raw_keyed,
-          qualified_carrier: admission?.qualified ?? receive?.qualified ?? source?.qualified_carrier,
+          carrier_detected: signalValue(receive, 'carrier_detected', signalValue(source, 'physical_cos')),
+          raw_keyed: signalValue(source, 'raw_keyed'),
+          qualified_carrier: signalValue(admission, 'qualified',
+            signalValue(receive, 'qualified', signalValue(source, 'qualified_carrier'))),
           subaudible_detected: receive?.subaudible_detected,
           ctcss_decode_index: receive?.ctcss_decode_index,
           dcs_valid: receive?.dcs_valid,
-          speech: source?.vad?.speech,
+          speech: signalValue(source?.vad, 'speech', source?.vad === null ? null : undefined, source?.quality),
         }} display={display} />
         <h3>{t('status-transmit')}</h3>
         <Fields caption={t('status-transmit')} record={{
-          transmit_key_requested: requested ? requested.transmit_key_requested : radio?.transmit_key_requested,
-          physical_ptt: physical ? physical.physical_ptt : radio?.physical_ptt,
-          rendered_ptt: physical ? physical.rendered_ptt : radio?.feedback?.rendered_ptt,
-          serviced_ptt: physical ? physical.serviced_ptt : radio?.feedback?.serviced_ptt,
+          transmit_key_requested: signalValue(requested, 'transmit_key_requested', radio?.transmit_key_requested),
+          physical_ptt: signalValue(physical, 'physical_ptt', radio?.physical_ptt),
+          rendered_ptt: signalValue(physical, 'rendered_ptt', radio?.feedback?.rendered_ptt),
+          serviced_ptt: signalValue(physical, 'serviced_ptt', radio?.feedback?.serviced_ptt),
         }} display={display} />
-        <Fields caption={display.field('transmit_policy')} record={policy}
-          fields={['inhibited', 'timed_out', 'traffic_holding']} display={display} />
+        <Fields caption={display.field('transmit_policy')} record={{
+          inhibited: signalValue(policy, 'inhibited'),
+          timed_out: signalValue(policy, 'timed_out'),
+          traffic_holding: signalValue(policy, 'traffic_holding'),
+        }} display={display} />
         <Fields caption={t('status-frequency-mode')} record={radio}
           fields={['frequency_mhz', 'rx_frequency_mhz', 'tx_frequency_mhz', 'mode']} display={display} />
       </section>
