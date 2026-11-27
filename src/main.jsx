@@ -112,9 +112,16 @@ function Console() {
   }, [forgetPort, move]);
 
   const entry = resources?.entry;
-  const updateSite = useCallback((site) => {
-    setResources((current) => current?.entry === entry && current?.site?.url === site.url
-      ? { ...current, site } : current);
+  const updateMetadata = useCallback((fresh) => {
+    setResources((current) => {
+      if (!current || current.entry !== entry) return current;
+      if (current.site?.url === fresh.url) return { ...current, site: fresh };
+      const index = current.ports.findIndex(({ url, body }) => url === fresh.url && body.id === fresh.body?.id);
+      if (index === -1) return current;
+      const ports = current.ports.slice();
+      ports[index] = fresh;
+      return { ...current, ports };
+    });
   }, [entry]);
   const updatePorts = useCallback((roster) => {
     const ports = roster.filter(({ body }) => isUuid(body?.id));
@@ -153,19 +160,21 @@ function Console() {
     if (signedOut && document.activeElement === document.body) signInLink.current?.focus();
   }, [signedOut]);
 
+  const hasPort = Boolean(port);
+  const [portStatusHref] = api.links(port, "rpt:status");
   useEffect(() => {
+    if (!hasPort || signedOut) return undefined;
     const controller = new AbortController();
-    if (port && !signedOut) {
-      api.follow(port, "rpt:status", { signal: controller.signal }).then((value) => {
-        if (!controller.signal.aborted) setPortStatus({ scope, value });
-      }).catch((error) => {
-        if (!controller.signal.aborted && error.status === 404) {
-          retirePort(scope, view);
-        }
-      });
-    }
+    const readStatus = portStatusHref ? api.get(portStatusHref, { signal: controller.signal }) : Promise.resolve();
+    readStatus.then((value) => {
+      if (!controller.signal.aborted) setPortStatus({ scope, value });
+    }).catch((error) => {
+      if (!controller.signal.aborted && error.status === 404) {
+        retirePort(scope, view);
+      }
+    });
     return () => controller.abort();
-  }, [api, port, scope, signedOut, view, retirePort]);
+  }, [api, hasPort, portStatusHref, scope, signedOut, view, retirePort]);
 
   const scopedStatus = portStatus?.scope === scope ? portStatus : null;
   const current = port ? scopedStatus && (scopedStatus.value ?? resources?.status) : resources?.status;
@@ -260,7 +269,7 @@ function Console() {
           </Suspense>
         </>}
         {view === "configuration" && <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
-          <Configuration key={scope} {...props} onSiteReadback={updateSite} onPortsReadback={updatePorts} />
+          <Configuration key={scope} {...props} onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
         </Suspense>}
         {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port} />}
       </div>}

@@ -10,6 +10,9 @@ const portId = '23c18c72-3313-453c-a51b-c1ff0591cdb7';
 const portPath = portsPath + portId + '/';
 const interfacePath = portPath + 'interface/';
 const effectiveInterface = interfacePath.replace('/configuration/', '/effective/');
+const effectiveSite = sitePath.replace('/configuration/', '/effective/');
+const effectivePort = portPath.replace('/configuration/', '/effective/');
+const portStatusPath = mount + '/status/ports/' + portId + '/';
 const changesPath = mount + '/changes/';
 const profilePath = name => mount + '/profiles/' + name + '/';
 const schemaPath = name => mount + '/schemas/' + name + '/';
@@ -54,19 +57,21 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     },
     '/configuration/ports/{port}/interface/': { get: {}, patch: write('application/json-patch+json') },
     '/configuration/ports/': { get: {}, post: write(media, 'port-collection-create') },
-    '/configuration/ports/{port}/': { get: {}, delete: write() },
+    '/configuration/ports/{port}/': { get: {}, patch: write('application/json-patch+json'), delete: write() },
   };
   function receipt(self, up) {
     return { desired_revision: receiptRevision ?? 'fixture-' + revision,
       _links: { self: link(self), up: link(up), 'rpt:changes': link(changesPath) } };
   }
+  const metadata = () => ({ configuration_revision: 'fixture-' + revision });
   const resources = {
     [mount + '/']: () => ({ _links: { 'rpt:site': link(sitePath), 'rpt:ports': link(portsPath), describedby: link('openapi.json') } }),
     [mount + '/openapi.json']: () => ({ servers: [{ url: mount }], paths }),
-    [sitePath]: () => ({ configuration: { name: siteName }, _links: {
+    [sitePath]: () => ({ configuration: { name: siteName }, meta: metadata(), _links: {
       self: link(sitePath), profile: link(profilePath('site')), 'rpt:sections': [link('rx/audio/'), link('interface/')],
-      'rpt:rx-audio': link('rx/audio/'), 'rpt:interface': link('interface/'),
+      'rpt:rx-audio': link('rx/audio/'), 'rpt:interface': link('interface/'), 'rpt:effective': link(effectiveSite),
     } }),
+    [effectiveSite]: () => ({ effective: { name: siteName }, meta: metadata() }),
     [audioPath]: () => ({ configuration: audio, _links: {
       self: link(audioPath), profile: link(profilePath('rx-audio')),
       'rpt:effective': link(mount + '/effective/site/rx/audio/'),
@@ -81,9 +86,12 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       self: link(portsPath), profile: link(profilePath('port-collection')),
       item: port ? [link(portPath)] : [],
     } }),
-    [portPath]: () => port && ({ ...port, id: portId, _links: {
+    [portPath]: () => port && ({ ...port, id: portId, meta: metadata(), _links: {
       self: link(portPath), profile: link(profilePath('port')), 'rpt:interface': link(interfacePath),
+      'rpt:effective': link(effectivePort), 'rpt:status': link(portStatusPath),
     } }),
+    [effectivePort]: () => port && ({ effective: port.configuration, meta: metadata() }),
+    [portStatusPath]: () => port && ({ _links: {} }),
     [changesPath]: () => changes ? changes(revision) : ({ status: { active_revision: 'fixture-' + revision,
       desired_revision: 'fixture-' + revision, storage: 'ready', historical_activation: 'confirmed' } }),
   };
@@ -154,6 +162,11 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       revision++;
       return route.fulfill({ status: 202, json: receipt(interfacePath, portPath) });
     }
+    if (method === 'PATCH' && pathname === portPath && port) {
+      port.configuration.name = body.find(change => change.path === '/configuration/name').value.replace(/\s+/g, ' ');
+      revision++;
+      return route.fulfill({ status: 202, json: receipt(portPath, portsPath) });
+    }
     if (method === 'POST' && pathname === portsPath) {
       port = body;
       revision++;
@@ -197,6 +210,62 @@ test('saving the site name updates the header and title from controller readback
   await page.getByRole('link', { name: 'Overview', exact: true }).click();
   await expect(page).toHaveTitle('Overview | ' + savedName);
 });
+
+for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controller ports']]) {
+  test('saving a port name from ' + settings + ' refreshes the scope label', async ({ page }) => {
+    const calls = await installAuthoring(page, { configuredPort: true });
+    const readback = Promise.withResolvers();
+    const requested = [];
+    let saving = false;
+    page.on('request', request => {
+      if (request.method() === 'GET') requested.push(new URL(request.url()).pathname);
+    });
+    await page.route('**' + portPath, async route => {
+      if (saving && route.request().method() === 'GET') await readback.promise;
+      await route.fallback();
+    });
+
+    const url = '/?view=configuration' + (scopeId === 'site' ? '' : '&port=' + portId);
+    await page.goto(url);
+    const panel = await openConfigurationTask(page, 'General', settings);
+    const name = panel.getByRole('textbox', { name: 'Port display name', exact: true });
+    const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
+    const oldLabel = scope.getByRole('option', { name: /Fixture port/ });
+    const newLabel = scope.getByRole('option', { name: /North ridge port/ });
+    await expect(oldLabel).toHaveAttribute('value', portId);
+    await expect(name).toHaveValue('Fixture port');
+    if (scopeId === portId) await expect.poll(() => requested.filter(path => path === portStatusPath).length).toBe(1);
+
+    const draft = 'North  ridge port';
+    await name.fill(draft);
+    await panel.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
+    const beforeSave = requested.length;
+    saving = true;
+    try {
+      await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+      await expect.poll(() => requested.slice(beforeSave).includes(portPath)).toBe(true);
+      await scope.focus();
+      await expect(oldLabel).toHaveAttribute('value', portId);
+    } finally {
+      readback.resolve();
+    }
+
+    await expect(name).toHaveValue('North ridge port');
+    await expect(newLabel).toHaveAttribute('value', portId);
+    await expect(oldLabel).toHaveCount(0);
+    await expect(scope).toHaveValue(scopeId);
+    await expect(scope).toBeFocused();
+    await expect(page).toHaveURL(new URL(url, page.url()).href);
+    await expect(page).toHaveTitle('Configuration | Fixture station');
+    if (scopeId === 'site') await expect(panel.getByRole('heading', { name: 'North ridge port', exact: true })).toBeVisible();
+    else await expect(page.getByText(/Editing .*North ridge port/)).toBeVisible();
+    expect(requested.slice(beforeSave).filter(path => [portsPath, portPath, portStatusPath].includes(path))).toEqual([portPath]);
+    expect(calls).toEqual([{
+      method: 'PATCH', pathname: portPath, etag: validator(1), csrf: undefined,
+      body: [{ op: 'replace', path: '/configuration/name', value: draft }],
+    }]);
+  });
+}
 
 test('sparse patch survives stale ETag and needs deliberate review against current values', async ({ page }) => {
   const calls = await installAuthoring(page, { stale: true });

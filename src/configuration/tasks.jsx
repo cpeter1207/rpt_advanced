@@ -180,7 +180,8 @@ function CollectionMemberSettings({ resource, ...props }) {
   return <SettingsResource resource={openedResource} {...props} />;
 }
 
-function CollectionSettings({ resource, task, member, title, api, entry, t, onSaved, onMembersReadback, ...props }) {
+function CollectionSettings({ resource, task, member, title, api, entry, t, onSaved, onMembersReadback,
+  onReadback, ...props }) {
   const [version, setVersion] = useState(0);
   const [current, setCurrent] = useState();
   const [selection, setSelection] = useState(null);
@@ -199,8 +200,15 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
     setCurrent(refreshed);
     if (refreshed.version) onMembersReadback?.(refreshed.items);
   }, [refreshed, onMembersReadback]);
-  const loaded = refreshed ?? current;
+  const loaded = current?.version === version ? current : refreshed ?? current;
   if (!loaded) return <Progress result={result} t={t} />;
+  const readMember = onReadback && (fresh => {
+    setCurrent(previous => {
+      const roster = previous ?? loaded;
+      return { ...roster, items: roster.items.map(item => item.url === fresh.url ? fresh : item) };
+    });
+    onReadback(fresh);
+  });
   const { collection, items, canCreate } = loaded;
   const named = items.map((resource, index) => ({
     resource, title: memberName(resource, t('config-task-unnamed', { number: index + 1 })),
@@ -249,7 +257,7 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
     {named.filter(({ resource }) => visited.has(resource.url) || resource.url === active)
       .map(({ resource, title }) => <div key={resource.url} hidden={resource.url !== active}>
         <CollectionMemberSettings api={api} entry={entry} resource={resource} task={task} title={title}
-          t={t} onSaved={changed(resource.url)} {...props} />
+          t={t} onSaved={changed(resource.url)} onReadback={readMember} {...props} />
       </div>)}
     {!items.length && !canCreate && <p>{t('config-task-empty')}</p>}
   </section>;
@@ -263,7 +271,8 @@ function TaskEditor({ task, api, t, onMembersReadback, ...props }) {
     : <SettingsResource {...common} />;
 }
 
-function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSaved, onSiteReadback, onPortsReadback }) {
+function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSaved, onOwnerReadback,
+  onMetadataReadback, onPortsReadback }) {
   const pending = useRead(signal => family === 'accounts'
     ? api.follow(owner, 'rpt:protocols', { signal }) : undefined, [api, owner, family]);
   const tasks = taskOptions(api, entry, owner, scope, family, names, t, label, pending.data);
@@ -271,18 +280,18 @@ function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSa
   if (!tasks.length) return <Progress result={pending} t={t} />;
   return <Choices caption={t('config-task-choose-settings')} choices={tasks} selection={selection}>
     {task => <TaskEditor task={task} api={api} entry={entry} scope={scope} t={t} label={label} onSaved={onSaved}
-      onReadback={scope === 'site' && task.key === 'metadata' ? onSiteReadback : undefined}
+      onReadback={task.key === 'metadata' ? onOwnerReadback : task.key === 'ports' ? onMetadataReadback : undefined}
       onMembersReadback={task.key === 'ports' ? onPortsReadback : undefined} />}
   </Choices>;
 }
 
 /** Manual-activation tabs preserve visited task panels without exposing inactive controls. */
-export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved, onSiteReadback, onPortsReadback }) {
+export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved, onMetadataReadback, onPortsReadback }) {
   const id = useId();
   const tabs = useRef(new Map());
   const selection = useChoices('general');
   const [focus, setFocus] = useState('general');
-  const [savedSiteName, setSavedSiteName] = useState();
+  const [savedOwnerName, setSavedOwnerName] = useState();
   const visible = groups
     .filter(([family]) => scope !== 'site' || family !== 'accounts')
     .map(([family, names]) => {
@@ -306,10 +315,10 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved
     tabs.current.get(visible[next][0])?.focus();
   }
   const fallback = t(scope === 'site' ? 'config-task-site-settings' : 'config-task-port-settings');
-  const ownerTitle = savedSiteName ?? memberName(owner, fallback);
-  const updateSite = fresh => {
-    setSavedSiteName(memberName(fresh, fallback));
-    onSiteReadback?.(fresh);
+  const ownerTitle = savedOwnerName ?? memberName(owner, fallback);
+  const updateOwner = fresh => {
+    setSavedOwnerName(memberName(fresh, fallback));
+    onMetadataReadback?.(fresh);
   };
   return <>
     <p>{t('config-task-scope', { name: ownerTitle })}</p>
@@ -327,8 +336,8 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved
     {visible.map(([family, names]) => <div key={family} id={id + '-panel-' + family} role="tabpanel"
       aria-labelledby={id + '-tab-' + family} hidden={family !== selection.active} tabIndex={0}>
       {selection.visited(family) && <SettingsPanel family={family} names={names} api={api} entry={entry}
-        owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} onSiteReadback={updateSite}
-        onPortsReadback={onPortsReadback} />}
+        owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} onOwnerReadback={updateOwner}
+        onMetadataReadback={onMetadataReadback} onPortsReadback={onPortsReadback} />}
     </div>)}
   </>;
 }
