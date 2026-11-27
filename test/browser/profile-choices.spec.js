@@ -122,6 +122,10 @@ test('memory offset accepts disabled zero and requires a positive MHz value when
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(await frequency.evaluate(field => field.validity.valid)).toBe(true);
   await enabled.check();
+  await frequency.fill('0.0000015');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(frequency).toHaveAccessibleDescription(/Enter a number in increments of .*0\.000001\b/);
+  expect(calls).toHaveLength(0);
   await frequency.fill('0.000001');
   await page.getByRole('button', { name: 'Review draft' }).click();
   expect(calls).toHaveLength(0);

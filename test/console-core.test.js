@@ -31,6 +31,14 @@ test("Fluent uses locale fallback, and formats contextual values as text", () =>
   assert.ok(t("console-port", { name: "<em>station</em>" }).includes("<em>station</em>"));
 });
 
+test("configuration step messages preserve the schema's one-hertz frequency precision", () => {
+  const catalog = readFileSync(new URL("../src/configuration/en-US.ftl", import.meta.url), "utf8");
+  const { t } = createLocalization({ catalog, entries: [] });
+  const step = schema.$defs.memoryOffset.properties.frequency.multipleOf;
+  assert.match(t("config-invalid-step", { step }), /\b0\.000001\b/);
+  assert.match(t("config-invalid-step", { step: 100 }), /\b100\b/);
+});
+
 const uuid = "be09725c-7817-4c84-9521-6a70bd882612";
 test("deep links keep exact scope UUIDs and a recoverable view", () => {
   const route = locationFor({ view: "radio", scope: uuid });
