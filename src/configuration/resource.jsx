@@ -226,7 +226,7 @@ function inheritSetting(path, profile, siteEffective) {
 }
 
 /** Read the authoring resource's active profile, schema, ETag, and effective projection. */
-export async function editorData(api, entry, resource, signal, create = false, context) {
+export async function editorData(api, entry, resource, signal, create, context) {
   const profile = await api.follow(resource, 'profile', { signal });
   const methods = await api.methods(entry, resource);
   const [schema, readings] = await Promise.all([
@@ -250,7 +250,7 @@ function fieldMessage(input, t) {
   return t('config-invalid-format');
 }
 
-export function Editor({ api, entry, initial, info, t, label, create = false, onSaved, onReadback }) {
+export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const secretFields = credentialFields(info.schema);
   const showSecrets = create || profile?.endsWith('-credentials');

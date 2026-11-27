@@ -395,8 +395,7 @@ function CommandChoice({ options, value, update, path, name, context, required }
   </fieldset>;
 }
 
-function effectiveSource(context, path, effective) {
-  if (effective === undefined) return undefined;
+function effectiveSource(context, path) {
   const exact = pointer(path);
   const config = path[0] === 'configuration' ? pointer(path.slice(1)) : exact;
   return fieldsAt(context.sources, [exact]) ?? fieldsAt(context.sources, [config]);
@@ -405,7 +404,7 @@ function effectiveSource(context, path, effective) {
 function EffectiveValue({ context, effective, path }) {
   const { api, t, base } = context;
   if (effective === undefined) return null;
-  const source = effectiveSource(context, path, effective);
+  const source = effectiveSource(context, path);
   let origin;
   if (source?.kind === 'built-in') origin = t('config-built-in');
   if (source?.kind === 'derived') origin = t('config-derived');
