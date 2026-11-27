@@ -62,3 +62,11 @@ test("console discovery follows HAL rather than synthesizing URLs", async () => 
   assert.equal(result.status.url, "observe");
   assert.deepEqual(describePort(result.ports[0]), { id: uuid, name: "2 m repeater", identity: "studio" });
 });
+
+test("port display names use public metadata while retaining the internal resource UUID", () => {
+  const body = { id: uuid, key: uuid, configuration: { name: "Port " + uuid, callsign: "K1ABC" } };
+  assert.deepEqual(describePort({ body }), { id: uuid, name: "K1ABC", identity: "K1ABC" });
+  assert.deepEqual(describePort({ body: { id: uuid } }), { id: uuid, name: undefined, identity: undefined });
+  assert.deepEqual(describePort({ body: { id: uuid, configuration: { node_number: 524950 } } }),
+    { id: uuid, name: "524950", identity: "524950" });
+});

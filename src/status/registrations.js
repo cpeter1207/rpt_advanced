@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { entityName } from '../display-names.js';
 
 /** Resolve registration kinds from the current port's advertised account collections. */
 export async function registrationLabels(api, port, linkIds, phoneIds, signal) {
@@ -15,8 +16,7 @@ export async function registrationLabels(api, port, linkIds, phoneIds, signal) {
       const names = new Map(members.length > 1 ? (await Promise.all(api.links(accounts, 'item').map(async url => {
         try {
           const { body } = await api.get(url, { signal });
-          const { name, callsign, node_number } = body.configuration ?? {};
-          return [body.id, name || callsign || node_number];
+          return [body.id, entityName(body.configuration ?? {}, body.key)];
         } catch {
           return [];
         }

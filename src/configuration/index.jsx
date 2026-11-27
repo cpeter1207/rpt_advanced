@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { discoverOperationRequest, operationOwner, sameOperationOwner, submitPortOperation } from '../hal/operations.js';
 import { fieldDefault, setField } from './authoring.js';
 import { ProfileFields } from './fields.jsx';
+import { entityName, publicName } from '../display-names.js';
+import { Fields, useDisplay } from '../status/display.jsx';
 import { Activation, Editor, Feedback, editorData, scopeResource, useRead } from './resource.jsx';
 
 function Progress({ result, t }) {
@@ -130,21 +132,18 @@ async function roster(api, status, rel, signal) {
   return rows;
 }
 
+const rosterFields = ['type', 'direction', 'state', 'phase', 'mode', 'muted', 'active', 'permanent', 'transmit_keyed'];
+
 function ConnectionsTable({ rows, title, t, label }) {
+  const display = useDisplay({ t, label });
   return <section>
     <h3>{t(title)}</h3>
     {!rows.length && <p>{t('connections-no-active')}</p>}
     {rows.map((row, index) => {
       const { node, call_id: call, media_binding: binding } = row;
-      const keys = ['type', 'direction', 'state', 'phase', 'mode', 'muted', 'active', 'permanent', 'transmit_keyed'];
-      return <dl key={binding ?? call ?? (row.type + ':' + (node ?? index))}>
-        <dt>{t('connections-identity')}</dt><dd>{node ?? call ?? binding ?? t('config-not-set')}</dd>
-        {keys.filter(key => row[key] != null).map(key => <div key={key}>
-          <dt>{label({ key }) ?? key}</dt>
-          <dd>{label({ key, value: row[key] }) ??
-            (typeof row[key] === 'boolean' ? t(row[key] ? 'config-on' : 'config-off') : row[key])}</dd>
-        </div>)}
-      </dl>;
+      const caption = entityName(row) ?? t(title === 'connections-calls' ? 'status-unnamed-call' : 'status-unnamed-peer');
+      return <Fields key={binding ?? call ?? (row.type + ':' + (node ?? index))}
+        caption={caption} visibleCaption display={display} record={row} fields={rosterFields} />;
     })}
   </section>;
 }
@@ -222,11 +221,10 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
     <h3>{t('connections-actions')}</h3>
     <Feedback error={error} t={t} />
     {receipt && <div role="status">
-      <p>{t('connections-receipt', { state: label({ key: 'state', value: receipt.state }) ?? receipt.state })}</p>
-      {receipt.outcomes?.map(({ target, outcome, result }) => <div key={target}>
-        <p>{label({ key: 'outcome', value: outcome }) ?? outcome}</p>
-        {result && <pre>{JSON.stringify(result, null, 2)}</pre>}
-      </div>)}
+      <p>{t('connections-receipt', { state: label({ key: 'state', value: receipt.state }) ?? publicName(receipt.state) ?? t('config-not-set') })}</p>
+      {receipt.outcomes?.map(({ target, outcome }) => <p key={target}>
+        {label({ key: 'outcome', value: outcome }) ?? publicName(outcome) ?? t('config-not-set')}
+      </p>)}
     </div>}
     <form onSubmit={submit}>
       <fieldset disabled={busy}>

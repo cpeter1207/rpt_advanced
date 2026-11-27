@@ -477,8 +477,11 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false 
     })),
     [statusPath]: () => ({ status: { active_revision: 'fixture-' + revision, owner_generation: ownerGeneration },
       _links: { 'rpt:peers': link(statusPath + 'peers/'), 'rpt:calls': link(statusPath + 'calls/') } }),
-    [statusPath + 'peers/']: () => ({ _embedded: { item: [{ type: 'echolink', node: '000521', muted: false, active: true }] } }),
-    [statusPath + 'calls/']: () => ({ _embedded: { item: [] } }),
+    [statusPath + 'peers/']: () => ({ _embedded: { item: [
+      { type: 'echolink', node: '000521', muted: false, active: true },
+      { type: 'webrtc', media_binding: bootId, active: true },
+    ] } }),
+    [statusPath + 'calls/']: () => ({ _embedded: { item: [{ call_id: accountId, active: true }] } }),
     [operationsPath]: () => ({ boot_id: bootId, _links: {
       'rpt:request': { href: requestPath + '{request}/', templated: true },
     } }),
@@ -496,7 +499,7 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false 
       const body = record ? {
         _links: { self: link(pathname) },
         receipt: { state: 'completed', outcomes: [{ target: portId, outcome: 'admitted',
-          ...(record.body.action.action === 'execute_dtmf' && { result: { digits: record.body.action.digits } }),
+          result: record.body.action.action === 'execute_dtmf' ? { digits: record.body.action.digits } : { id: bootId },
         }] },
       } : resources[pathname]?.();
       return route.fulfill({ status: body ? 200 : 404, headers: { ETag: validator(revision) }, json: body ?? {} });
@@ -671,7 +674,13 @@ test('mailbox hash validation retains the masked edit and blocks review before a
 test('live connection actions preserve the typed target and follow the receipt', async ({ page }) => {
   const { operations } = await installPortManagement(page);
   await page.goto('/?view=connections&port=' + portId);
-  await expect(page.getByText('000521', { exact: true })).toBeVisible();
+  for (const caption of ['000521', 'Unnamed peer', 'Unnamed call']) {
+    const table = page.getByRole('table', { name: caption, exact: true });
+    await expect(table.getByRole('columnheader')).toHaveText(['Observation', 'Value']);
+    await expect(table.getByRole('rowheader', { name: 'Active', exact: true })).toBeVisible();
+  }
+  await expect(page.getByRole('main')).not.toContainText(bootId);
+  await expect(page.getByRole('main')).not.toContainText(accountId);
   await page.getByRole('combobox', { name: 'Action', exact: true }).selectOption('connect');
   const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
   await parameter.fill('000521');
@@ -680,6 +689,7 @@ test('live connection actions preserve the typed target and follow the receipt',
   await page.getByRole('button', { name: 'Submit action' }).click();
   await expect(page.getByText(/Operation state.*Submitted/)).toBeVisible();
   await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  await expect(page.getByRole('main')).not.toContainText(bootId);
   expect(operations).toHaveLength(1);
   expect(operations[0]).toMatchObject({
     create: '*',

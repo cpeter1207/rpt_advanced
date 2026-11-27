@@ -1,13 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { readingAge } from './levels.js';
 import { decimal } from './wire.js';
+import { containsUuid, isUuid } from '../display-names.js';
 
 const COUNTERS = new Set([
   'available_bytes', 'current_bytes', 'limit_bytes', 'resident_bytes', 'total_bytes',
   'rx_bps', 'tx_bps',
 ]);
 
-/** Present wire data as localized text with exact dynamic keys and identifiers. */
+const identifierField = /(?:^|_)(?:id|uuid|key|revision|binding|name|callsign|node|number)$/;
+
+/** Present public observations as localized text. */
 export function useDisplay({ t, label, locale = 'en-US' }) {
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
   const field = (key) => label?.({ key }) ?? key;
@@ -18,7 +21,10 @@ export function useDisplay({ t, label, locale = 'en-US' }) {
       ? t('status-percent', { value: number.format(value) }) : number.format(value);
     const count = COUNTERS.has(key) ? decimal(value) : null;
     if (count !== null) return number.format(count);
-    return typeof value === 'string' ? label?.({ key, value }) ?? value : t('status-no-value');
+    if (typeof value !== 'string' || isUuid(value.trim()) || identifierField.test(key) && containsUuid(value)) {
+      return t('status-no-value');
+    }
+    return label?.({ key, value }) ?? value;
   };
   return { t, field, text, number };
 }
@@ -48,7 +54,7 @@ export function StatusTable({ caption, visibleCaption, entries, display }) {
 }
 
 export function isStatusObservation(key) {
-  return !key.split('_').includes('quality') && key !== 'window'
+  return !containsUuid(key) && !key.split('_').includes('quality') && key !== 'window'
     && key !== 'window_ms' && !key.endsWith('_window_ms');
 }
 

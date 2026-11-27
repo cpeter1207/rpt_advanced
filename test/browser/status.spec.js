@@ -314,9 +314,32 @@ test("site and port summaries expose named native tables with row headers", asyn
   await expect(controller.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
   await expect(controller.getByRole("rowheader", { name: "Active revision" })).toHaveAttribute("scope", "row");
   await expect(controller.getByRole("cell")).toHaveText("test-1");
-  const summary = page.getByRole("table", { name: "two-meters" });
+  const summary = page.getByRole("table", { name: "2 m repeater", exact: true });
   await expect(summary.getByRole("rowheader", { name: "Observed PTT" })).toBeVisible();
   await expect(summary.getByRole("cell")).toHaveText("No");
+});
+
+test("Overview uses a generic name for an unnamed port and hides UUID revisions", async ({ page }) => {
+  const resource = "/api/v1/configuration/ports/" + port + "/";
+  await installFixture(page, {
+    resources: {
+      [resource]: { id: port, key: port, configuration: { name: "Port " + port }, _links: {
+        "rpt:status": { href: "/api/v1/status/ports/" + port + "/" },
+      } },
+    },
+    statusSnapshot: (selection, snapshot) => {
+      if (selection.ports.includes(port)) {
+        snapshot.status.ports[port].identity.key = port;
+        snapshot.status.ports[port].radio = { physical_ptt: false };
+      }
+      if (selection.site) snapshot.status.site.identity.active_revision = port;
+      return snapshot;
+    },
+  });
+  await page.goto("/");
+  await expect(page.getByRole("table", { name: "Unnamed port", exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Controller health" })).not.toContainText(port);
+  await expect(page.getByRole("main")).not.toContainText(port);
 });
 
 test("diagnostics shows accessible scoped observations without horizontal overflow", async ({ page }) => {
@@ -343,7 +366,15 @@ test("diagnostics shows accessible scoped observations without horizontal overfl
           receiver_quality: [], receiver_quality_origin: "authenticated_peer_report",
         },
       } };
-      snapshot.status.ports[port].phone_patch = { calls: { call: { call_id: "Fixture phone call", attached: true } } };
+      const peerChain = "link:webrtc:" + port + ":egress";
+      snapshot.status.ports[port].links[peerChain] = { type: "webrtc", state: "connected", media_binding: port };
+      snapshot.status.ports[port].phone_patch = { calls: {
+        call: { name: "Fixture phone call", call_id: port, attached: true },
+        [port]: { call_id: port, attached: true },
+      } };
+      snapshot.status.ports[port].graphs = {
+        [peerChain]: { chain_id: peerChain, graph_generation: "9", stages: [{ id: "device_input", signals: ["mono"] }] },
+      };
       return snapshot;
     },
   });
@@ -364,7 +395,11 @@ test("diagnostics shows accessible scoped observations without horizontal overfl
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   await expect(page.getByText("Cabinet temperature", { exact: true })).toBeVisible();
   await expect(page.getByText(/506315/)).toBeVisible();
-  await expect(page.getByText("Fixture phone call", { exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Fixture phone call", exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Unnamed call", exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Unnamed peer", exact: true })).toBeVisible();
+  await expect(page.getByRole("option", { name: /Audio path.*Device input/ })).toBeAttached();
+  await expect(page.getByRole("main")).not.toContainText(port);
 });
 
 
@@ -391,7 +426,7 @@ test("connections names the registration services from advertised port accounts"
         item: [{ href: memberHref(ids.echoSecondary) }, { href: memberHref(ids.echoPrimary) }],
       } },
       [memberHref(ids.echoPrimary)]: { id: ids.echoPrimary, configuration: { name: "County dispatch" } },
-      [memberHref(ids.echoSecondary)]: { id: ids.echoSecondary, configuration: { callsign: "W1EX-R" } },
+      [memberHref(ids.echoSecondary)]: { id: ids.echoSecondary, configuration: { name: "Account " + ids.echoSecondary, callsign: "W1EX-R" } },
     },
     statusSnapshot: (selection, snapshot) => {
       if (selection.ports.includes(port)) Object.assign(snapshot.status.ports[port], {

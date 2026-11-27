@@ -49,21 +49,19 @@ for (const [section, label, search] of [
   });
 }
 
-test("the shared header places the title, site name and labeled scope on separate lines", async ({ page }) => {
+test("the shared header keeps the site name and labeled scope on separate lines", async ({ page }) => {
   await page.goto("/");
   const header = page.getByRole("banner");
-  const title = header.getByText("Repeater controller", { exact: true });
+  await expect(header.getByText("Repeater controller", { exact: true })).toHaveCount(0);
   const name = header.getByText("River County Radio", { exact: true });
   const scopeLabel = header.getByText("Site or port", { exact: true });
   const scope = header.getByRole("combobox", { name: "Site or port", exact: true });
   await expect(name).toBeVisible();
   await expect(scope).toBeEnabled();
+  await expect(page).toHaveTitle("Overview | River County Radio");
   for (const width of [1200, 320]) {
     await page.setViewportSize({ width, height: 800 });
-    const [titleBox, nameBox, labelBox] = await Promise.all([
-      title.boundingBox(), name.boundingBox(), scopeLabel.boundingBox(),
-    ]);
-    expect(titleBox.y + titleBox.height).toBeLessThanOrEqual(nameBox.y);
+    const [nameBox, labelBox] = await Promise.all([name.boundingBox(), scopeLabel.boundingBox()]);
     expect(nameBox.y + nameBox.height).toBeLessThanOrEqual(labelBox.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
   }

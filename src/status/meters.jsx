@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { meterQuality, meterStages, playbackLevels, readingAge } from './levels.js';
 import { StatusTable, useClock } from './display.jsx';
+import { publicName } from '../display-names.js';
 
 const levelKeys = ['peak_dbfs', 'peak_hold_dbfs', 'rms_dbfs', 'lufs', 'true_peak_dbtp', 'integrated_lufs'];
 const stageNames = new Set([
@@ -20,11 +21,13 @@ function formatLevel(key, reading, display) {
 }
 
 function stageName({ graph, stage, signal }, { t }) {
-  const id = stageNames.has(stage.id) ? t(`status-stage-${stage.id.replaceAll('_', '-')}`) : stage.id;
+  const id = stageNames.has(stage.id) ? t(`status-stage-${stage.id.replaceAll('_', '-')}`) :
+    publicName(stage.name, stage.id) ?? t('status-stage');
   const chain = ['local_rx', 'local_tx'].includes(graph.chain_id)
-    ? t(`status-chain-${graph.chain_id.replaceAll('_', '-')}`) : graph.chain_id;
-  return signal === 'mono' ? t('status-stage-name', { chain, stage: id })
-    : t('status-stage-channel-name', { chain, stage: id, signal });
+    ? t(`status-chain-${graph.chain_id.replaceAll('_', '-')}`) : publicName(graph.name, graph.chain_id) ?? t('status-unnamed-path');
+  const channel = publicName(signal);
+  return !channel || channel === 'mono' ? t('status-stage-name', { chain, stage: id })
+    : t('status-stage-channel-name', { chain, stage: id, signal: channel });
 }
 
 /** Inspect a current or frozen meter without announcing incoming samples. */

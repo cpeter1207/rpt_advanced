@@ -6,6 +6,7 @@ import { RadioConnection } from "./webrtc/index.jsx";
 import { createLocalization } from "./localization.js";
 import { browserIceServers } from "./ice-config.js";
 import { accountLink, browserCsrfToken } from "./browser-auth.js";
+import { publicName } from "./display-names.js";
 import { describePort, discoverConsole, discoverPorts, locationFor, normalizeRoute, readLocation, viewsForScope } from "./navigation.js";
 import mapping from "./generated/mapping.js";
 import "./styles.css";
@@ -129,9 +130,10 @@ function Console() {
     }
   }, [resources, scope, port, view, move]);
 
+  const siteName = publicName(resources?.site?.body.configuration?.name);
   useEffect(() => {
-    document.title = t("console-" + view) + " | " + t("console-title");
-  }, [view]);
+    document.title = [t("console-" + view), siteName].filter(Boolean).join(" | ");
+  }, [t, view, siteName]);
 
   useEffect(() => {
     if (focusRevision > 0) heading.current?.focus();
@@ -181,17 +183,17 @@ function Console() {
     <a className="skip-link" href="#main-content">{t("console-skip")}</a>
     <header className="console-header">
       <div className="console-frame console-heading">
-        <div className="site-identity">
-          <p>{t("console-title")}</p>
-          {resources?.site?.body.configuration?.name && <p className="site-name"><bdi>{resources.site.body.configuration.name}</bdi></p>}
-        </div>
+        {siteName && <p className="site-name"><bdi>{siteName}</bdi></p>}
         <div className="scope-select">
           <label htmlFor="console-scope">{t("console-scope")}</label>
           <select id="console-scope" value={port ? scope : "site"} disabled={!resources || signedOut}
             onChange={(event) => move({ view, scope: event.target.value })}>
             <option value="site">{t("console-site")}</option>
-            {resources?.ports.map(describePort).map(({ id, name, identity }) =>
-              <option key={id} value={id}>{identity && identity !== name ? t("console-port-option", { name, identity }) : name}</option>)}
+            {resources?.ports.map(describePort).map(({ id, name, identity }) => {
+              const title = name ?? identity ?? t("console-unnamed-port");
+              return <option key={id} value={id}>{identity && identity !== title
+                ? t("console-port-option", { name: title, identity }) : title}</option>;
+            })}
           </select>
         </div>
         {(signedOut || signOut) && <div className="account-controls">
@@ -229,7 +231,7 @@ function Console() {
         }}>{t("console-retry")}</button>
       </div>}
       {!signedOut && resources && <div className={view === "radio" ? "radio-layout" : "view-content"}>
-        {view === "overview" && <Overview {...statusProps} />}
+        {view === "overview" && <Overview {...statusProps} portResources={resources.ports} />}
         {view === "radio" && (port
           ? <>
             <div className="console-panel">

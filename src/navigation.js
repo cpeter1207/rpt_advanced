@@ -1,3 +1,5 @@
+import { publicName } from "./display-names.js";
+
 const VIEWS = ["overview", "radio", "connections", "configuration", "diagnostics"];
 const SITE_VIEWS = VIEWS.filter(view => view !== "radio" && view !== "connections");
 const resourceId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -28,8 +30,8 @@ export function describePort({ body }) {
   const config = body.configuration ?? {};
   return {
     id: body.id,
-    name: config.name ?? body.key ?? body.id,
-    identity: config.callsign ?? config.node_number ?? body.key,
+    name: publicName(config.name, config.callsign, config.node_number, body.key),
+    identity: publicName(config.callsign, config.node_number, body.key),
   };
 }
 

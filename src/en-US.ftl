@@ -1,8 +1,8 @@
-console-title = Repeater controller
 console-skip = Skip to main content
 console-primary = Controller sections
 console-scope = Site or port
 console-site = Entire site
+console-unnamed-port = Unnamed port
 console-port-option = { $name } ({ $identity })
 console-overview = Overview
 console-radio = Radio

@@ -2,6 +2,8 @@ import React from 'react';
 import { Feed, Fields, isStatusObservation, useDisplay } from './display.jsx';
 import { Meters } from './meters.jsx';
 import { useRegistrationLabels } from './registrations.js';
+import { entityName } from '../display-names.js';
+import { describePort } from '../navigation.js';
 export { useStatus } from './use-status.js';
 
 const portStatus = (status, portId) => status.cut?.status?.ports?.[portId];
@@ -15,7 +17,7 @@ function Equipment({ equipment, display, Heading = 'h3' }) {
   return <section>
     <Heading>{display.t('status-equipment')}</Heading>
     <ul>{rows.map(([id, record]) => <li key={id}>
-      <Fields caption={record.name ?? id} visibleCaption record={{ ...record, ...(Object.hasOwn(record, 'unsafe') ? { unsafe_condition: record.unsafe } : {}) }} fields={[
+      <Fields caption={entityName(record, id) ?? display.t('status-unnamed-equipment')} visibleCaption record={{ ...record, ...(Object.hasOwn(record, 'unsafe') ? { unsafe_condition: record.unsafe } : {}) }} fields={[
         'active', 'acknowledged', 'unsafe_condition', 'reset_ready', 'fault', 'requested_on',
         'requested_duty', 'value', 'smoothed', 'minimum', 'maximum',
       ]} display={display} />
@@ -24,11 +26,12 @@ function Equipment({ equipment, display, Heading = 'h3' }) {
 }
 
 /** Site health and per-port summaries from the current complete status cut. */
-export function Overview({ status, portId, ...localization }) {
+export function Overview({ status, portId, portResources = [], ...localization }) {
   const display = useDisplay(localization);
   const { t } = display;
   const site = status.cut?.status?.site;
   const ports = Object.values(status.cut?.status?.ports ?? {});
+  const portNames = new Map(portResources.map(describePort).map(({ id, name }) => [id, name]));
   return <div className="controller-status">
     <Feed status={status} display={display} />
     {site?.identity && <section>
@@ -41,7 +44,7 @@ export function Overview({ status, portId, ...localization }) {
     {ports.length > 0 && <section>
       <h2>{t('status-port-summaries')}</h2>
       <ul>{ports.map(({ identity, radio }) => identity && <li key={identity.id}>
-        <Fields caption={identity.key ?? identity.id} visibleCaption display={display} record={{
+        <Fields caption={portNames.get(identity.id) ?? entityName(identity) ?? t('console-unnamed-port')} visibleCaption display={display} record={{
           ...(Object.hasOwn(identity, 'state') && { state: identity.state }),
           ...(radio && Object.hasOwn(radio, 'physical_ptt') && { physical_ptt: radio.physical_ptt }),
         }} />
@@ -94,10 +97,13 @@ export function RadioStatus({ status, portId, media, ...localization }) {
       </section>
       {telemetry.length > 0 && <section>
         <h2>{t('status-public-telemetry')}</h2>
-        <ul>{telemetry.map(([id, record]) => <li key={id}>
-          <Fields caption={t('status-telemetry-instance', { id })} record={record}
-            fields={['category', 'audience', 'phase', 'reason']} display={display} />
-        </li>)}</ul>
+        <ul>{telemetry.map(([id, record]) => {
+          const name = entityName(record, id);
+          return <li key={id}>
+            <Fields caption={name ? t('status-telemetry-instance', { name }) : t('status-unnamed-telemetry')}
+              record={record} fields={['category', 'audience', 'phase', 'reason']} display={display} />
+          </li>;
+        })}</ul>
       </section>}
       <Meters key={portId} cut={status.cut} stale={status.stale} pausedAt={status.pausedAt} portId={portId} display={display} media={media} />
     </>}
@@ -115,14 +121,18 @@ function Connections({ port, display, transport, api, portResource, revision }) 
   return <section>
     <h2>{t(transport ? 'status-transport' : 'status-peer-call')}</h2>
     <h3>{t('status-peers')}</h3>
-    {links.length ? <ul>{links.map(([id, row]) => <li key={id}>
-      <Fields caption={row.node ? t('status-peer-name', { type: display.text('type', row.type), node: row.node }) : id}
-        visibleCaption record={row} fields={peerFields} display={display} />
-      {transport && <MediaCounters caption={t('status-media-counters')} record={row.media} display={display} />}
-    </li>)}</ul> : <p>{t('status-no-peers')}</p>}
+    {links.length ? <ul>{links.map(([id, row]) => {
+      const name = entityName(row);
+      const caption = name ? t('status-peer-name', { type: display.text('type', row.type), node: name })
+        : t('status-unnamed-peer');
+      return <li key={id}>
+        <Fields caption={caption} visibleCaption record={row} fields={peerFields} display={display} />
+        {transport && <MediaCounters caption={t('status-media-counters')} record={row.media} display={display} />}
+      </li>;
+    })}</ul> : <p>{t('status-no-peers')}</p>}
     <h3>{t('status-calls')}</h3>
     {calls.length ? <ul>{calls.map(([id, row]) => <li key={id}>
-      <Fields caption={row.call_id ?? id} visibleCaption record={row} fields={callFields} display={display} />
+      <Fields caption={entityName(row) ?? t('status-unnamed-call')} visibleCaption record={row} fields={callFields} display={display} />
     </li>)}</ul> : <p>{t('status-no-calls')}</p>}
     {registrations.length > 0 && <>
       <h3>{t('status-registrations')}</h3>
@@ -130,7 +140,8 @@ function Connections({ port, display, transport, api, portResource, revision }) 
         const match = registrationLabels?.get(id);
         const service = Object.hasOwn(phoneRegistrations, id) ? t('status-phone-patch-service')
           : match ? display.field(match.service) : t('status-link-registration');
-        const caption = match?.name ? t('status-registration-name', { service, name: match.name }) : service;
+        const name = match?.name;
+        const caption = name ? t('status-registration-name', { service, name }) : service;
         return <li key={id}>
           <Fields caption={caption} visibleCaption record={row}
             fields={['state', 'registered', 'fresh', 'available']} display={display} />
@@ -178,11 +189,14 @@ function Resources({ resources, display }) {
       ]} display={display} />
     </React.Fragment>)}
     <h3>{field('network')}</h3>
-    {Object.entries(resources.network?.interfaces ?? {}).map(([name, row]) => <React.Fragment key={name}>
-      <h4>{name}</h4>
-      <Fields caption={t('status-interface', { name })} record={row}
-        fields={['rx_bps', 'tx_bps']} display={display} />
-    </React.Fragment>)}
+    {Object.entries(resources.network?.interfaces ?? {}).map(([id, row]) => {
+      const name = entityName(row, id) ?? t('status-unnamed-interface');
+      return <React.Fragment key={id}>
+        <h4>{name}</h4>
+        <Fields caption={t('status-interface', { name })} record={row}
+          fields={['rx_bps', 'tx_bps']} display={display} />
+      </React.Fragment>;
+    })}
   </section>;
 }
 
