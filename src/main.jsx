@@ -233,7 +233,7 @@ function Console() {
           </>
           : <p>{t("console-select-radio")}</p>)}
         {view === "connections" && <>
-          <Diagnostics {...statusProps} mode="connections" />
+          <Diagnostics {...statusProps} api={api} portResource={port} mode="connections" />
           <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
             <Connections key={scope} {...props} />
           </Suspense>
@@ -241,7 +241,7 @@ function Console() {
         {view === "configuration" && <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
           <Configuration key={scope} {...props} />
         </Suspense>}
-        {view === "diagnostics" && <Diagnostics {...statusProps} />}
+        {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port} />}
       </div>}
     </main>
   </>;

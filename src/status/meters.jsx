@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useState } from 'react';
 import { meterQuality, meterStages, playbackLevels, readingAge } from './levels.js';
-import { useClock } from './display.jsx';
+import { StatusTable, useClock } from './display.jsx';
 
 const levelKeys = ['peak_dbfs', 'peak_hold_dbfs', 'rms_dbfs', 'lufs', 'true_peak_dbtp', 'integrated_lufs'];
 const stageNames = new Set([
@@ -10,9 +10,6 @@ const stageNames = new Set([
   'jitter_resample', 'provider_dsp_output', 'native_ring_output', 'provider_dsp_pcm_output',
   'station_mix_input', 'mix_minus', 'opus_encoder_input', 'rtp_transport',
 ]);
-
-const formatQuality = (quality, { t, text }) => quality === 'silence'
-  ? t('status-silence') : text('quality', quality);
 
 function formatLevel(key, reading, display) {
   const value = reading?.[key];
@@ -78,7 +75,6 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
   const quality = frozen?.quality ?? meterQuality(reading, age, stale);
   const entries = levelKeys.filter((key, index) => index < 4 || Object.hasOwn(reading ?? {}, key))
     .map((key) => [field(key), formatLevel(key, reading, display)]);
-  entries.push([field('quality'), formatQuality(quality, display)]);
   if (reading && age !== null) entries.push([t('status-age'), t('status-age-value', {
     age: Math.round(age / 100) / 10,
   })]);
@@ -87,9 +83,12 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
   }
   if (correlated) entries.push([t('status-alignment'), t(`status-alignment-${alignment}`)]);
 
+  const notice = ['stale', 'warming', 'fault'].includes(quality) ? t('status-meter-' + quality) : null;
+
   function readCurrentLevels() {
     const numberOfReads = (announcement?.numberOfReads ?? 0) + 1;
     const values = entries.map(([name, value]) => t('status-level-entry', { name, value }));
+    if (notice) values.push(notice);
     setAnnouncement({
       numberOfReads, text: t('status-readout', {
         stage: stageName(chosen, display), values: values.join(' '), number: number.format(numberOfReads),
@@ -111,9 +110,8 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
         <meter id={meterId} min={-60} max={0} value={Math.min(0, Math.max(-60, peak ?? -60))}
           aria-valuetext={formatLevel('peak_dbfs', reading, display)} />
       </div>}
-      <dl>{entries.map(([name, value]) => <React.Fragment key={name}>
-        <dt>{name}</dt><dd>{value}</dd>
-      </React.Fragment>)}</dl>
+      <StatusTable caption={t('status-meter-readings')} entries={entries} display={display} />
+      {notice && <p>{notice}</p>}
       <button type="button" aria-pressed={Boolean(frozen)} onClick={() => {
         setFrozen(frozen ? null : { cut, levels, age, quality });
       }}>{t('status-freeze-meters')}</button>

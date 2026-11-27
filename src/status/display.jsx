@@ -4,7 +4,7 @@ import { decimal } from './wire.js';
 
 const COUNTERS = new Set([
   'available_bytes', 'current_bytes', 'limit_bytes', 'resident_bytes', 'total_bytes',
-  'rx_bps', 'tx_bps', 'window_ms',
+  'rx_bps', 'tx_bps',
 ]);
 
 /** Present wire data as localized text with exact dynamic keys and identifiers. */
@@ -34,16 +34,34 @@ export function useClock(interval = 1_000, pausedAt) {
   return pausedAt ?? now;
 }
 
-export function Fields({ record, fields, display }) {
+export function StatusTable({ caption, visibleCaption, entries, display }) {
+  return <table className="status-table">
+    <caption>{visibleCaption ? caption : <span className="status-table-caption">{caption}</span>}</caption>
+    <thead><tr>
+      <th scope="col">{display.t('status-observation')}</th>
+      <th scope="col">{display.field('value')}</th>
+    </tr></thead>
+    <tbody>{entries.map(([name, value, key = name]) => <tr key={key}>
+      <th scope="row">{name}</th><td>{value}</td>
+    </tr>)}</tbody>
+  </table>;
+}
+
+export function isStatusObservation(key) {
+  return !key.split('_').includes('quality') && key !== 'window'
+    && key !== 'window_ms' && !key.endsWith('_window_ms');
+}
+
+export function Fields({ record, fields, display, caption, visibleCaption = false }) {
   const keys = fields ?? Object.keys(record ?? {});
   const visible = keys.filter((key) => {
     const value = record?.[key];
-    return Object.hasOwn(record ?? {}, key) && (value === null || typeof value !== 'object');
+    return isStatusObservation(key) && Object.hasOwn(record ?? {}, key)
+      && (value === null || typeof value !== 'object');
   });
-  if (!visible.length) return null;
-  return <dl>{visible.map((key) => <React.Fragment key={key}>
-    <dt>{display.field(key)}</dt><dd>{display.text(key, record[key])}</dd>
-  </React.Fragment>)}</dl>;
+  if (!visible.length) return visibleCaption ? <strong>{caption}</strong> : null;
+  const entries = visible.map((key) => [display.field(key), display.text(key, record[key]), key]);
+  return <StatusTable caption={caption} visibleCaption={visibleCaption} entries={entries} display={display} />;
 }
 
 const events = {

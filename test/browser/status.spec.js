@@ -43,6 +43,13 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await page.goto("/?view=radio&port=" + port);
   const peak = page.getByRole("meter");
   await expect(peak).toHaveAttribute("value", "-20");
+  const meterReadings = page.getByRole("table", { name: "Audio meter readings" });
+  await expect(meterReadings.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(meterReadings.getByRole("rowheader", { name: "Quality", exact: true })).toHaveCount(0);
+  const peakRow = meterReadings.getByRole("row").filter({
+    has: page.getByRole("rowheader", { name: "Peak (dBFS)", exact: true }),
+  });
+  await expect(peakRow.getByRole("cell")).toHaveText("-20");
   expect(streams).toHaveLength(1);
   const freeze = page.getByRole("button", { name: "Freeze meters" });
   await freeze.press("Space");
@@ -58,6 +65,7 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await expect(meterAnnouncements).toContainText("Reading");
   await expect(meterAnnouncements).toContainText(/Peak \(dBFS\)[\s\u2068\u2069]+-20/);
   await expect(meterAnnouncements).toContainText(/RMS audio level \(dBFS\)[\s\u2068\u2069]+-23/);
+  await expect(meterAnnouncements).not.toContainText(/\bQuality\b/);
   const captured = await meterAnnouncements.textContent();
   await freeze.press("Space");
   await expect(peak).toHaveAttribute("value", "-10");
@@ -68,6 +76,7 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
     boot_id: "test-boot", type: "meters", seq: "4", data: [measurement(-3, "1300")],
   }));
   await expect(page.getByRole("alert")).toContainText("Status feed interrupted");
+  await expect(page.getByText("Meter readings are stale.", { exact: true })).toBeVisible();
   await expect(peak).toHaveAttribute("value", "-10");
   await expect.poll(() => streams.length).toBe(2);
   await expect(peak).toHaveAttribute("value", "-20");
@@ -293,19 +302,47 @@ test("a scoped status denial leaves authorized console navigation available", as
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
 });
 
-test("diagnostics shows scoped system, equipment, peer and call observations", async ({ page }) => {
+test("site and port summaries expose named native tables with row headers", async ({ page }) => {
+  await installFixture(page, {
+    statusSnapshot: (selection, snapshot) => {
+      if (selection.ports.includes(port)) snapshot.status.ports[port].radio = { physical_ptt: false };
+      return snapshot;
+    },
+  });
+  await page.goto("/");
+  const controller = page.getByRole("table", { name: "Controller health" });
+  await expect(controller.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(controller.getByRole("rowheader", { name: "Active revision" })).toHaveAttribute("scope", "row");
+  await expect(controller.getByRole("cell")).toHaveText("test-1");
+  const summary = page.getByRole("table", { name: "two-meters" });
+  await expect(summary.getByRole("rowheader", { name: "Observed PTT" })).toBeVisible();
+  await expect(summary.getByRole("cell")).toHaveText("No");
+});
+
+test("diagnostics shows accessible scoped observations without horizontal overflow", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
   await installFixture(page, {
     statusSnapshot: (selection, snapshot) => {
       if (!selection.site || !selection.ports.includes(port)) return snapshot;
       snapshot.status.site.resources = {
-        cpu: { online_count: 4, host: { percent: 11.5, quality: "valid" } },
-        memory: { process: { resident_bytes: 32000000, quality: "valid" } },
+        cpu: { online_count: 4, host: { percent: 11.5, window_ms: "1000", quality: "valid" } },
+        memory: {
+          process: { resident_bytes: 32000000, quality: "valid" },
+          service: { current_bytes: "24000000", limit_bytes: "30000000", limit_quality: "valid" },
+        },
         network: { quality: "valid", interfaces: { radio0: {
           rx_bps: 64000, tx_bps: 48000, window_ms: 1000, quality: "valid",
         } } },
       };
       snapshot.status.ports[port].equipment = { alarm: { name: "Cabinet temperature", active: true } };
-      snapshot.status.ports[port].links = { link: { type: "allstarlink", node: "506315", state: "connected" } };
+      snapshot.status.ports[port].links = { link: {
+        type: "allstarlink", node: "506315", state: "connected", quality: "valid",
+        media: {
+          sender_relative_clock: { ssrc: 1234, rtp_ticks: "9600", sender_elapsed_ns: "200000000",
+            receiver_elapsed_ns: "200000000" },
+          receiver_quality: [], receiver_quality_origin: "authenticated_peer_report",
+        },
+      } };
       snapshot.status.ports[port].phone_patch = { calls: { call: { call_id: "Fixture phone call", attached: true } } };
       return snapshot;
     },
@@ -313,11 +350,64 @@ test("diagnostics shows scoped system, equipment, peer and call observations", a
   await page.goto("/?view=diagnostics&port=" + port);
   await expect(page.getByRole("heading", { name: "Site resources" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "radio0" })).toBeVisible();
-  await expect(page.getByText("Received bandwidth (bit/s)", { exact: true })).toBeVisible();
-  await expect(page.getByText("Transmitted bandwidth (bit/s)", { exact: true })).toBeVisible();
-  await expect(page.getByText("64,000", { exact: true })).toBeVisible();
-  await expect(page.getByText("48,000", { exact: true })).toBeVisible();
+  const bandwidth = page.getByRole("table", { name: /Network interface.*radio0/ });
+  await expect(bandwidth.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(bandwidth.getByRole("rowheader", { name: "Received bandwidth (bit/s)" })).toBeVisible();
+  await expect(bandwidth.getByRole("rowheader", { name: "Transmitted bandwidth (bit/s)" })).toBeVisible();
+  await expect(bandwidth.getByRole("cell", { name: "64,000" })).toBeVisible();
+  await expect(bandwidth.getByRole("cell", { name: "48,000" })).toBeVisible();
+  await expect(page.getByText(/11\.5[\s\u2068\u2069]*%/)).toBeVisible();
+  await page.locator("summary").filter({ hasText: "Sender relative clock" }).click();
+  await expect(page.getByRole("cell", { name: "1,234", exact: true })).toBeVisible();
+  await expect(page.getByRole("rowheader", { name: /quality|window/i })).toHaveCount(0);
+  await expect(page.locator("summary").filter({ hasText: /receiver quality|window/i })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   await expect(page.getByText("Cabinet temperature", { exact: true })).toBeVisible();
   await expect(page.getByText(/506315/)).toBeVisible();
   await expect(page.getByText("Fixture phone call", { exact: true })).toBeVisible();
+});
+
+
+test("connections names the registration services from advertised port accounts", async ({ page }) => {
+  const portHref = "/api/v1/configuration/ports/" + port + "/";
+  const allstarlink = portHref + "protocols/allstarlink/";
+  const echolink = portHref + "protocols/echolink/";
+  const ids = {
+    asl: "4e79627d-8ca5-4be1-a582-601ef842a658",
+    echoPrimary: "78902d7d-e82b-4531-bbb0-a13d0d9c3ce4",
+    echoSecondary: "557655e6-a744-4e70-86bd-2362727d20f8",
+    phone: "e89c1785-2a3c-4b9a-bf67-1a33205f660f",
+  };
+  const memberHref = (id) => echolink + id + "/";
+  const registration = { state: "registered", generation: 1, registered: true };
+  await installFixture(page, {
+    resources: {
+      [portHref]: { id: port, key: "two-meters", configuration: { name: "2 m repeater" }, _links: {
+        "rpt:status": { href: "/api/v1/status/ports/" + port + "/" },
+        "rpt:allstarlink": { href: allstarlink }, "rpt:echolink": { href: echolink },
+      } },
+      [allstarlink]: { configuration: { members: [ids.asl] } },
+      [echolink]: { configuration: { members: [ids.echoPrimary, ids.echoSecondary] }, _links: {
+        item: [{ href: memberHref(ids.echoSecondary) }, { href: memberHref(ids.echoPrimary) }],
+      } },
+      [memberHref(ids.echoPrimary)]: { id: ids.echoPrimary, configuration: { name: "County dispatch" } },
+      [memberHref(ids.echoSecondary)]: { id: ids.echoSecondary, configuration: { callsign: "W1EX-R" } },
+    },
+    statusSnapshot: (selection, snapshot) => {
+      if (selection.ports.includes(port)) Object.assign(snapshot.status.ports[port], {
+        link_registrations: { registrations: {
+          [ids.echoSecondary]: registration, [ids.asl]: registration, [ids.echoPrimary]: registration,
+        } },
+        phone_patch: { registrations: { [ids.phone]: registration } },
+      });
+      return snapshot;
+    },
+  });
+  await page.goto("/?view=connections&port=" + port);
+  await expect(page.getByRole("heading", { name: "Account registrations" })).toBeVisible();
+  for (const service of ["AllStarLink", /EchoLink.*County dispatch/, /EchoLink.*W1EX-R/, "PhonePatch"]) {
+    const observed = page.getByRole("table", { name: service, exact: typeof service === "string" });
+    await expect(observed.getByRole("rowheader", { name: "Registered", exact: true })).toBeVisible();
+  }
+  for (const id of Object.values(ids)) await expect(page.getByText(id, { exact: true })).toHaveCount(0);
 });
