@@ -13,8 +13,18 @@ mapping and JSON schema.
   that engine with Playwright before running its tests. Set
   RPT_CONSOLE_TEST_PORT for a concurrent fixture on a different port.
 
-The test server runs on loopback. Browser tests use fixture responses and do
-not contact a real repeater.
+The test server runs on loopback with synthetic controller data and audio.
+
+## Assistive technology tests
+
+Run npm run test:assistive on a dedicated interactive Windows or macOS
+desktop after installing the platform assets with Guidepup setup. It uses
+the platform screen reader in a headed browser. Use the installed browser
+selected by the Guidepup runner or set the browser options above. The suite
+checks spoken headings and scope labels and the authorization-expiry
+announcement. Use npm run test:assistive -- --list to check discovery
+without starting a screen reader.
+[Guidepup machine setup](https://www.guidepup.dev/docs/guides/machine-setup)
 
 ## Ingress integration
 
