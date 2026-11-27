@@ -1,7 +1,7 @@
 import globals from "globals";
 
 export default [
-  { ignores: ["dist/**", "src/generated/**", "test-results/**", "playwright-report/**"] },
+  { ignores: [".work/**", "dist/**", "src/generated/**", "test-results/**", "playwright-report/**"] },
   {
     files: ["**/*.{js,jsx}"],
     languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } },
