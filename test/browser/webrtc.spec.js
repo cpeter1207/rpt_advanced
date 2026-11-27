@@ -241,6 +241,59 @@ test("radio uses timed PTT without a status socket where browser WebRTC is avail
   expect(sockets).toEqual([])
 })
 
+test("a lost status stream leaves active WebRTC audio and talk leases intact", async ({ page }) => {
+  const streamHref = "/api/v1/status/stream/"
+  const streams = []
+  let snapshot
+  let streaming = true
+  await page.routeWebSocket("**" + streamHref + "**", socket => {
+    streams.push(socket)
+    socket.send(JSON.stringify({ boot_id: snapshot.boot_id, type: "snapshot", seq: "1", data: snapshot }))
+  })
+  await installRadio(page, { statusSnapshot: (_selection, cut) => {
+    snapshot = { ...cut, _links: streaming ? { "rpt:status-stream": { href: streamHref } } : {} }
+    return snapshot
+  } })
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  await expect.poll(() => streams.length).toBe(1)
+
+  const button = name => page.getByRole("button", { name, exact: true })
+  const radioState = () => page.evaluate(() => window.radioFixture.state())
+  await button("Connect to transmit").click()
+  await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
+  await button("Play audio").click()
+  await expect(button("Pause audio")).toBeVisible()
+  await button("Start transmitting").click()
+  await expect.poll(async () => (await radioState()).requests.length).toBe(1)
+  await page.evaluate(() => window.radioFixture.grants())
+  await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+  await page.evaluate(() => window.radioFixture.observe())
+  await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(0)
+
+  streaming = false
+  await streams[0].close({ code: 1011 })
+  await expect(page.getByRole("alert")).toContainText("Status feed interrupted")
+  const leasesAfterLoss = (await radioState()).leases.length
+  const receivedAfterLoss = await page.evaluate(() => window.radioFixture.receiveObservation().rtpTimestamp)
+  // Renew beyond the previous packets' 100 ms lifetime with no live status feed.
+  await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(leasesAfterLoss + 4)
+  await page.waitForFunction(previous => {
+    const timestamp = window.radioFixture.receiveObservation()?.rtpTimestamp
+    return Number.isInteger(timestamp) && timestamp !== previous
+  }, receivedAfterLoss)
+  await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
+  await expect(button("Pause audio")).toBeVisible()
+  expect(await radioState()).toMatchObject({ microphoneRequests: 1, microphoneEnabled: true, releases: [] })
+  expect(streams).toHaveLength(1)
+
+  await button("Stop transmitting").press("Enter")
+  await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1"])
+  expect((await radioState()).microphoneEnabled).toBe(false)
+  await button("Disconnect").click()
+  await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
+})
+
 test("keyboard PTT waits for key release and ignores an abandoned activation", async ({ page }) => {
   await installRadio(page)
   await page.goto("/?view=radio&port=" + port)
