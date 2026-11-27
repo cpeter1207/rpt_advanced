@@ -11,8 +11,8 @@ const requestBody = (schema = { type: "object" }) => ({ content: {
   "application/json": { schema },
 } })
 
-async function installRadio(page) {
-  await installFixture(page, { resources: {
+async function installRadio(page, statusSnapshot) {
+  await installFixture(page, { statusSnapshot, resources: {
     [root]: { _links: Object.fromEntries(Object.entries({
       "rpt:site": root + "configuration/site/", "rpt:ports": root + "configuration/ports/",
       "rpt:status": root + "status/", describedby: openapi,
@@ -31,7 +31,16 @@ async function installRadio(page) {
   } })
 
   await page.addInitScript(() => {
-    let peer, control, timing, answer, offeredDirection, audio, microphone
+    let peer, control, timing, answer, offeredDirection, audio, microphone, consolePeer
+    const BrowserPeer = window.RTCPeerConnection
+    if (BrowserPeer) {
+      window.RTCPeerConnection = class extends BrowserPeer {
+        constructor(...args) {
+          super(...args)
+          consolePeer ??= this
+        }
+      }
+    }
     let local = [], grant = 0, microphoneRequests = 0
     let sentReady = false, blocked = false
     const requests = [], releases = [], leases = []
@@ -108,6 +117,16 @@ async function installRadio(page) {
       grants: () => {
         const id = String(++grant)
         control.send(JSON.stringify({ type: "talk_granted", grant: id, epoch: id }))
+      },
+      receiveObservation: () => consolePeer?.getReceivers()[0]?.getSynchronizationSources()[0],
+      sendAnchor() {
+        const { source, rtpTimestamp } = this.receiveObservation()
+        const reference = {
+          binding: "fixture-binding", ssrc: source, epoch: "1", source_generation: "1",
+          source_sample: String(rtpTimestamp), rtp_timestamp: String(rtpTimestamp),
+        }
+        control.send(JSON.stringify({ type: "anchor", reference }))
+        return reference
       },
       observation: () => peer.getReceivers()[0]?.getSynchronizationSources()[0],
       observe() {
@@ -217,4 +236,80 @@ test("radio uses timed PTT without a status socket where browser WebRTC is avail
   await button("Disconnect").click()
   await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
   expect(sockets).toEqual([])
+})
+
+test("a matching codec meter aligns with the real receiving audio track", async ({ page }) => {
+  const streamHref = "/api/v1/status/stream/"
+  let stream
+  await page.routeWebSocket("**" + streamHref + "**", socket => { stream = socket })
+  await installRadio(page, (_selection, snapshot) => ({
+    ...snapshot, _links: { "rpt:status-stream": { href: streamHref } },
+  }))
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  await page.getByRole("button", { name: "Listen", exact: true }).click()
+  await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
+  await page.getByRole("button", { name: "Play audio", exact: true }).click()
+  await expect.poll(() => Boolean(stream)).toBe(true)
+  const observation = await page.waitForFunction(() => {
+    return Number.isInteger(window.radioFixture.receiveObservation()?.rtpTimestamp)
+  }, undefined, { timeout: 2000 }).then(() => true, () => false)
+  test.skip(!observation, "Browser does not report a track RTP timestamp")
+
+  const anchor = await page.evaluate(() => window.radioFixture.sendAnchor())
+  const correlation = { anchor, binding: anchor.binding, direction: "egress", track: "audio", quality: "valid" }
+  const chain = "link:webrtc:fixture-binding:egress"
+  const stage = "opus_encoder_input"
+  const generation = "1"
+  const graph = {
+    chain_id: chain, graph_generation: generation, sample_rate_hz: 48000, media_correlation: correlation,
+    stages: [{ id: stage, state: "active", signals: ["mono"] }],
+  }
+  const topics = new URL(stream.url()).searchParams.get("topics").split(",")
+  stream.send(JSON.stringify({
+    boot_id: "test-boot", type: "snapshot", seq: "1", data: {
+      snapshot_id: "receiver-meter", boot_id: "test-boot", state_cursor: "1", monotonic_ms: "1000",
+      observed_at: null, page_index: 0, complete: true, active_revision: "test-1",
+      selection: { site: false, ports: [port], topics },
+      status: { ports: { [port]: {
+        identity: { id: port, key: "two-meters" }, graphs: { [chain]: graph },
+      } } },
+    },
+  }))
+
+  await expect(page.getByText("Live status connected.")).toBeVisible()
+  const meter = page.getByRole("meter")
+  const aligned = page.getByText("Aligned at browser track delivery.")
+  let sequence = 1
+  let measured = 1000
+  // Supply successive windows as a controller would. Startup or a missed
+  // delivery observation may make one window stale while the stream stays live.
+  await expect(async () => {
+    const current = await page.evaluate(() => window.radioFixture.receiveObservation().rtpTimestamp)
+    const elapsed = BigInt((current - Number(anchor.rtp_timestamp)) >>> 0)
+    const end = String(BigInt(anchor.rtp_timestamp) + elapsed + 5760n)
+    measured += 100
+    stream.send(JSON.stringify({
+      boot_id: "test-boot", type: "meters", seq: String(++sequence), data: [{
+        port_id: port, chain_id: chain, stage_id: stage, signal: "mono", graph_generation: generation,
+        measurement_epoch: "1", monotonic_ms: String(measured), freshness_ms: 500, observed_at: null,
+        quality: "valid", signal_state: "present", peak_dbfs: -17, peak_hold_dbfs: -17, rms_dbfs: -20, lufs: -22,
+        audio_position: { rate_hz: 48000, source_generation: "1", end_sample: end },
+        media_correlation: { ...correlation, window: {
+          first_sample: anchor.source_sample, end_sample: end,
+          first_rtp_timestamp: anchor.rtp_timestamp, end_rtp_timestamp: end,
+        } },
+      }],
+    }))
+    await expect(aligned).toBeVisible({ timeout: 350 })
+    await expect(meter).toHaveAttribute("value", "-17")
+  }).toPass({ intervals: [50], timeout: 4000 })
+  stream.send(JSON.stringify({
+    boot_id: "test-boot", type: "event", seq: String(++sequence), state_cursor: "2",
+    monotonic_ms: String(measured), scope: { port_id: port },
+    subject: { type: "graph", id: chain, generation }, operation: "remove", data: {},
+  }))
+  await expect(meter).toHaveCount(0)
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click()
+  await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
 })
