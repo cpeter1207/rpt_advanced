@@ -102,6 +102,16 @@ function Console() {
     setFocusRevision((revision) => revision + 1);
   }, []);
 
+  const retirePort = useCallback((id, view) => {
+    setResources((current) => current && {
+      ...current,
+      ports: current.ports.filter(({ body }) => body.id !== id),
+    });
+    setPortStatus((current) => current?.scope === id ? null : current);
+    setPortUnavailable(true);
+    move({ view, scope: "site" }, true);
+  }, [move]);
+
   const { view, scope } = route;
   const port = resources?.ports.find(({ body }) => body.id === scope);
   const summaryPorts = useMemo(() => resources?.ports.map(({ body }) => body.id), [resources]);
@@ -124,13 +134,12 @@ function Console() {
         if (!controller.signal.aborted) setPortStatus({ scope, value });
       }).catch((error) => {
         if (!controller.signal.aborted && error.status === 404) {
-          setPortUnavailable(true);
-          move({ view, scope: "site" }, true);
+          retirePort(scope, view);
         }
       });
     }
     return () => controller.abort();
-  }, [api, port, scope, signedOut, view, move]);
+  }, [api, port, scope, signedOut, view, retirePort]);
 
   const scopedStatus = portStatus?.scope === scope ? portStatus : null;
   const current = port ? scopedStatus && (scopedStatus.value ?? resources?.status) : resources?.status;
@@ -143,11 +152,8 @@ function Console() {
     onUnauthorized,
   });
   useEffect(() => {
-    if (activity.phase === "removed" && port) {
-      setPortUnavailable(true);
-      move({ view, scope: "site" }, true);
-    }
-  }, [activity.phase, port, view, move]);
+    if (activity.phase === "removed" && port) retirePort(scope, view);
+  }, [activity.phase, port, scope, view, retirePort]);
 
   const portDocument = scopedStatus?.value;
   const sessionsHref = portDocument && api.links(portDocument, "rpt:webrtc-sessions")[0];
