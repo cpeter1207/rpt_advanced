@@ -23,8 +23,11 @@ test("mobile scope and navigation preserve context and put focus on the heading"
 test("loaded shell has no automated accessibility violations", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByText("River County Radio")).toBeVisible();
-  const report = await new AxeBuilder({ page }).analyze();
+  const report = await new AxeBuilder({ page })
+    .options({ rules: { "color-contrast-enhanced": { enabled: true } } })
+    .analyze();
   expect(report.violations).toEqual([]);
+  expect(report.passes.map(({ id }) => id)).toContain("color-contrast-enhanced");
 });
 
 test("Guidepup virtual reader recognizes the main heading", async ({ page }) => {
@@ -100,4 +103,54 @@ test("a retired port returns to site scope and leaves the selector", async ({ pa
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
   await expect(page).not.toHaveURL(/port=/);
+});
+
+test("right-to-left reflow keeps a long skip link fully visible with enlarged, spaced text", async ({ page }) => {
+  const siteName = "محطة " + "ر".repeat(65);
+  await page.route("**/api/v1/configuration/site/", (route) => route.fulfill({
+    json: { configuration: { name: siteName }, _links: {} },
+  }));
+  await page.goto("/");
+  await expect(page.getByText(siteName)).toBeVisible();
+  await page.evaluate(() => { document.documentElement.dir = "rtl"; });
+  await page.addStyleTag({ content: `
+    html { font-size: 200%; }
+    * { line-height: 1.5 !important; letter-spacing: .12em !important; word-spacing: .16em !important; }
+    p { margin-block-end: 2em !important; }
+  ` });
+  const skip = page.locator(".skip-link");
+  await skip.evaluate((link) => { link.textContent = "انتقالإلىالمحتوىالرئيسي".repeat(3); });
+  const navigation = page.getByRole("navigation").getByRole("link");
+  const order = await navigation.allTextContents();
+
+  for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
+    await page.setViewportSize(viewport);
+    await skip.focus();
+    await expect(skip).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
+    expect(await navigation.allTextContents()).toEqual(order);
+  }
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("main")).toBeFocused();
+});
+
+test("forced colors keep the active navigation and focused scope distinguishable", async ({ page }) => {
+  await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 320, height: 600 });
+  await page.goto("/");
+  await expect(page.getByText("River County Radio")).toBeVisible();
+  test.skip(!(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)),
+    "This browser does not emulate forced colors");
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  await scope.focus();
+  await expect(scope).toBeInViewport({ ratio: 1 });
+  const outline = await scope.evaluate((element) => {
+    const { outlineColor, outlineStyle, outlineWidth } = getComputedStyle(element);
+    const { backgroundColor } = getComputedStyle(element.closest("header"));
+    return { outlineColor, outlineStyle, outlineWidth, backgroundColor };
+  });
+  expect(outline.outlineStyle).toBe("solid");
+  expect(Number.parseFloat(outline.outlineWidth)).toBeGreaterThanOrEqual(2);
+  expect(outline.outlineColor).not.toBe(outline.backgroundColor);
+  await expect(page.getByRole("link", { name: "Overview", exact: true })).toHaveCSS("border-block-start-style", "solid");
 });

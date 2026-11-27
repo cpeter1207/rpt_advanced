@@ -84,7 +84,7 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 .site-identity > strong { font-size: clamp(1.35rem, 4vw, 2.05rem); line-height: 1.18; }
 .scope-select { display: grid; gap: .25em; min-inline-size: 0; max-inline-size: 100%; }
 .scope-select select { margin-inline-start: 0; inline-size: min(17rem, 100%); }
-.account-controls a { display: inline-flex; min-block-size: 44px; align-items: center; }
+.account-controls a { display: inline-flex; min-inline-size: 44px; min-block-size: 44px; align-items: center; }
 .section-nav { display: flex; flex-wrap: wrap; gap: .2rem .55rem; padding-block-end: .65rem; }
 .section-nav a {
   display: inline-flex;
@@ -121,7 +121,11 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
   position: absolute;
   inset-inline-start: .75rem;
   inset-block-start: .75rem;
+  max-inline-size: calc(100% - 1.5rem);
+  min-inline-size: 44px;
+  min-block-size: 44px;
   padding: .65em 1em;
+  overflow-wrap: anywhere;
   background: var(--surface);
   color: var(--ink);
   transform: translateY(-200%);
