@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, openConfigurationTask } from './fixture.js';
+import { installFixture, openConfigurationTask, port } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const api = '/api/v1/';
@@ -22,7 +22,20 @@ function collectDefinitions(node, definitions) {
   for (const child of Object.values(node)) collectDefinitions(child, definitions);
 }
 
-async function macroFixture(page, actions) {
+async function macroFixture(page, actions, { siteActions } = {}) {
+  const onPort = siteActions !== undefined;
+  const ports = api + 'configuration/ports/';
+  const portPath = ports + port + '/';
+  const portCollection = portPath + 'command/macros/';
+  const memberId = onPort ? '731432dc-789f-45c4-95aa-4f9378b874a1' : id;
+  const target = onPort ? portCollection + memberId + '/' : member;
+  const effective = target.replace('/configuration/', '/effective/');
+  const siteEffective = member.replace('/configuration/', '/effective/');
+  const key = 'ordered-macro';
+  const path = onPort ? '/configuration/ports/{port}/command/macros/{member}/'
+    : '/configuration/site/command/macros/{member}/';
+  let revision = 1;
+  const meta = () => ({ configuration_revision: 'macro-revision-' + revision });
   const profile = api + 'profiles/macro/';
   const schema = api + 'schemas/macro/';
   const openapi = api + 'openapi.json';
@@ -35,33 +48,91 @@ async function macroFixture(page, actions) {
     if (pathname.startsWith(api) && request.method() !== 'GET') writes.push([request.method(), pathname]);
   });
   await installFixture(page, { resources: {
-    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
+    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi),
+      ...(onPort && { 'rpt:ports': link(ports) }),
+    } },
     [site]: { configuration: { name: 'Fixture station' }, _links: {
       'rpt:sections': [link(collection)], 'rpt:macros': link(collection),
     } },
     [collection]: { configuration: { members: [id] }, _links: { item: [link(member)] } },
+    ...(onPort && {
+      [portPath]: { id: port, key: 'fixture-port', configuration: { name: 'Fixture port' }, _links: {
+        'rpt:macros': link(portCollection),
+      } },
+      [portCollection]: { configuration: { members: [memberId] }, _links: { item: [link(target)] } },
+      [member]: { id, key, meta: meta(), configuration: { actions: siteActions }, _links: {
+        profile: link(profile), self: link(member), 'rpt:effective': link(siteEffective),
+      } },
+      [siteEffective]: { id, key, meta: meta(), effective: { actions: siteActions } },
+    }),
     [profile]: { profile: 'macro', _links: { describedby: link(schema) } },
     [schema]: { type: 'object', properties: { configuration: $defs.commandMacro }, $defs: definitions },
-    [openapi]: { servers: [{ url: api }], paths: { '/configuration/site/command/macros/{member}/': { get: {}, patch: {
+    [openapi]: { servers: [{ url: api }], paths: { [path]: { get: {}, patch: {
       parameters: [{ in: 'header', name: 'If-Match', required: true }],
       requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
     } } } },
   } });
-  await page.route('**' + member, route => {
+  if (onPort) {
+    await page.route('**' + collection, route => route.fulfill({
+      json: { configuration: { members: revision === 1 ? [id] : [] },
+        _links: { item: revision === 1 ? [link(member)] : [] } },
+    }));
+    await page.route('**' + effective, route => route.fulfill({
+      json: { id: memberId, key, meta: meta(), effective: { actions } },
+    }));
+  }
+  await page.route('**' + target, route => {
     const request = route.request();
     if (request.method() === 'PATCH') {
       calls.push({ etag: request.headers()['if-match'], patch: request.postDataJSON() });
+      if (onPort) {
+        revision = 2;
+        return route.fulfill({ status: 412, contentType: 'application/hal+json', json: {
+          error: 'precondition_failed', _links: {
+            self: link(target), profile: link(profile),
+            curies: [{ name: 'rpt', href: api + 'rels/{rel}/', templated: true }],
+          },
+        } });
+      }
       return route.fulfill({ status: 202, json: { desired_revision: 'next' } });
     }
-    return route.fulfill({ headers: { ETag: '"macro-draft"' }, json: {
-      id, key: 'ordered-macro', configuration: { actions }, _links: { profile: link(profile), self: link(member) },
+    const validator = revision === 1 ? '"macro-draft"' : '"macro-current"';
+    return route.fulfill({ headers: { ETag: validator }, json: {
+      id: memberId, key, meta: meta(), configuration: { actions }, _links: {
+        profile: link(profile), self: link(target), ...(onPort && { 'rpt:effective': link(effective) }),
+      },
     } });
   });
-  await page.goto('/?view=configuration');
+  await page.goto('/?view=configuration' + (onPort ? '&port=' + port : ''));
   await openConfigurationTask(page, 'Messages & Automation', 'Macros');
   await expect(page.getByRole('heading', { name: 'ordered-macro', exact: true })).toBeVisible();
   return { calls, writes };
 }
+
+test('reviewing a stale port macro reset preserves its actions when the site macro is removed', async ({ page }) => {
+  const { calls } = await macroFixture(page, [{ action: 'pause', timing: { duration_ms: 150 } }], {
+    siteActions: [{ action: 'pause', timing: { duration_ms: 75 } }],
+  });
+  const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
+  const duration = page.getByRole('spinbutton', { name: 'Duration (ms)', exact: true });
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  await expect(duration).toHaveValue('150');
+  await reset.click();
+  await expect(duration).toHaveValue('75');
+  await review.click();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('The configuration changed after you opened this draft.');
+
+  await page.getByRole('button', { name: 'Review draft against current values', exact: true }).click();
+  await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
+  await expect(duration).toHaveValue('150');
+  await expect(reset).toBeDisabled();
+  await expect(review).toBeDisabled();
+  expect(calls).toEqual([{ etag: '"macro-draft"', patch: [
+    { op: 'remove', path: '/configuration/actions' },
+  ] }]);
+});
 
 test('a versioned macro edits typed operands and reorders actions from the keyboard', async ({ page }) => {
   const { calls, writes } = await macroFixture(page, [
@@ -155,4 +226,18 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
     { op: 'add', path: path + '1/timing', value: { duration_ms: 275 } },
     { op: 'add', path: path + '2', value: { action: 'execute_dtmf', digits: '001#', parameter: '007' } },
   ] }]);
+});
+
+test('Reset keeps the actions of a site macro that has no default definition', async ({ page }) => {
+  const { writes } = await macroFixture(page, [{ action: 'pause', timing: { duration_ms: 150 } }]);
+  const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
+  const duration = page.getByRole('spinbutton', { name: 'Duration (ms)', exact: true });
+  await expect(duration).toHaveValue('150');
+  await expect(reset).toBeDisabled();
+
+  await duration.fill('225');
+  await reset.click();
+  await expect(duration).toHaveValue('150');
+  await expect(page.getByRole('button', { name: 'Review draft', exact: true })).toBeDisabled();
+  expect(writes).toEqual([]);
 });

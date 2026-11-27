@@ -225,6 +225,15 @@ function inheritSetting(path, profile, siteEffective) {
   });
 }
 
+function canResetSetting(path, bindings, profile, siteEffective) {
+  if (portOnlySetting(path, bindings)) return false;
+  if (profile !== 'macro' || pointer(path) !== '/configuration/actions') return true;
+  // A registered macro needs at least one effective action. Only port macros can inherit actions.
+  const actions = siteEffective && inheritSetting(path, profile, siteEffective)
+    ? fieldsAt(sparse(siteEffective, true), path) : undefined;
+  return Array.isArray(actions) && actions.length > 0;
+}
+
 /** Read the authoring resource's active profile, schema, ETag, and effective projection. */
 export async function editorData(api, entry, resource, signal, create, context) {
   const profile = await api.follow(resource, 'profile', { signal });
@@ -272,7 +281,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const settingsDraft = direct ? formDraft(edits) : { local: draft, display: draft };
   const localDraft = settingsDraft.local;
   const resetPaths = direct
-    ? resetSettingPaths(info.schema, baseline, profile, label, path => !portOnlySetting(path, bindings))
+    ? resetSettingPaths(info.schema, baseline, profile, label, path => canResetSetting(path, bindings, profile, siteEffective))
     : [];
   const [review, setReview] = useState(false);
   const [latest, setLatest] = useState(null);
@@ -477,7 +486,9 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
         void refreshReadback(event);
         return;
       }
-      if (!direct) setDraft(rebaseDraft(baseline, draft, latest.local));
+      if (direct) setEdits(current => current.filter(({ path, reset }) =>
+        !reset || canResetSetting(path, bindings, profile, latest.readings.siteEffective)));
+      else setDraft(rebaseDraft(baseline, draft, latest.local));
       setBaseline(latest.local);
       setResource(latest.fresh);
       setReadings(latest.readings);
