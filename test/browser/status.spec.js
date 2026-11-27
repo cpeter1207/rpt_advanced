@@ -83,3 +83,32 @@ test("a scoped status denial leaves authorized console navigation available", as
   await expect(page.getByRole("combobox", { name: "Site or port" })).toBeEnabled();
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
 });
+
+test("diagnostics shows scoped system, equipment, peer and call observations", async ({ page }) => {
+  await installFixture(page, {
+    statusSnapshot: (selection, snapshot) => {
+      if (!selection.site || !selection.ports.includes(port)) return snapshot;
+      snapshot.status.site.resources = {
+        cpu: { online_count: 4, host: { percent: 11.5, quality: "valid" } },
+        memory: { process: { resident_bytes: 32000000, quality: "valid" } },
+        network: { quality: "valid", interfaces: { radio0: {
+          rx_bps: 64000, tx_bps: 48000, window_ms: 1000, quality: "valid",
+        } } },
+      };
+      snapshot.status.ports[port].equipment = { alarm: { name: "Cabinet temperature", active: true } };
+      snapshot.status.ports[port].links = { link: { type: "allstarlink", node: "506315", state: "connected" } };
+      snapshot.status.ports[port].phone_patch = { calls: { call: { call_id: "Fixture phone call", attached: true } } };
+      return snapshot;
+    },
+  });
+  await page.goto("/?view=diagnostics&port=" + port);
+  await expect(page.getByRole("heading", { name: "Site resources" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "radio0" })).toBeVisible();
+  await expect(page.getByText("Received bandwidth (bit/s)", { exact: true })).toBeVisible();
+  await expect(page.getByText("Transmitted bandwidth (bit/s)", { exact: true })).toBeVisible();
+  await expect(page.getByText("64,000", { exact: true })).toBeVisible();
+  await expect(page.getByText("48,000", { exact: true })).toBeVisible();
+  await expect(page.getByText("Cabinet temperature", { exact: true })).toBeVisible();
+  await expect(page.getByText(/506315/)).toBeVisible();
+  await expect(page.getByText("Fixture phone call", { exact: true })).toBeVisible();
+});
