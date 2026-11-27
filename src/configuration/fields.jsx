@@ -29,6 +29,7 @@ export function FieldError({ id, message }) {
 
 function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldError, firstScanRows, scanRow, ...inputProps }) {
   const field = useRef(null);
+  const uncommittedNumber = useRef(undefined);
   const { exclusiveMinimum, exclusiveMaximum } = schema;
   const step = schema.multipleOf ?? (schema.type === 'integer' ? 1 : 'any');
   const minimum = exclusiveMinimum != null && step !== 'any'
@@ -57,7 +58,10 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
     return validNumber;
   };
   const edit = input => {
-    if (validate(input)) update(input.valueAsNumber);
+    const number = input.valueAsNumber;
+    const valid = validate(input);
+    uncommittedNumber.current = valid ? undefined : number;
+    if (valid) update(number);
   };
   const choose = next => {
     const input = field.current;
@@ -67,7 +71,11 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
   };
   useLayoutEffect(() => {
     const input = field.current;
-    validate(input);
+    const number = input.valueAsNumber;
+    if (validate(input) && uncommittedNumber.current === number) {
+      uncommittedNumber.current = undefined;
+      update(number);
+    }
     if (input.validity.valid) clearFieldError?.(input.id);
   }, [minimum, maximum, exclusiveMinimum, exclusiveMaximum, step, firstScanRows, scanRow]);
   return <>

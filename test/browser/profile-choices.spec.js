@@ -122,3 +122,37 @@ test('memory offset accepts disabled zero and requires a positive MHz value when
     { op: 'replace', path: '/configuration/entries/0/offset/frequency', value: 0.000001 },
   ] }]);
 });
+
+test('disabling an offset saves the entered zero when it becomes valid', async ({ page }) => {
+  const calls = await profileFixture(page, {
+    name: 'memories', section: 'memories', properties: { entries: $defs.radio.properties.memories },
+    definitions: { memory: $defs.memory, memoryOffset: $defs.memoryOffset, memoryCtcss: $defs.memoryCtcss },
+    configuration: { entries: [{ frequency: 146.52, mode: 'FM', offset: { enabled: true, direction: 'plus', frequency: 0.6 },
+      tx_ctcss: { enabled: false, frequency: 100 }, rx_ctcss: { enabled: false, frequency: 100 } }] },
+  });
+  await page.goto('/?view=configuration');
+  await page.getByText('Memories', { exact: true }).click();
+  const offset = page.getByRole('group', { name: 'Offset', exact: true });
+  const enabled = offset.getByRole('checkbox', { name: 'Enabled', exact: true });
+  const frequency = offset.getByRole('spinbutton', { name: 'Offset magnitude (MHz)', exact: true });
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  await expect(frequency).toHaveValue('0.6');
+  await frequency.fill('0.625');
+  await expect(review).toBeEnabled();
+  await frequency.fill('0');
+  await review.click();
+  await expect(frequency).toHaveAccessibleDescription('Enter a number within the allowed range.');
+  expect(calls).toHaveLength(0);
+
+  await enabled.uncheck();
+  await expect(frequency).toHaveValue('0');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await review.click();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"profile-draft"', body: [
+    { op: 'replace', path: '/configuration/entries/0/offset/enabled', value: false },
+    { op: 'replace', path: '/configuration/entries/0/offset/frequency', value: 0 },
+  ] }]);
+});
