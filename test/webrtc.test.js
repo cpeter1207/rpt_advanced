@@ -234,3 +234,14 @@ test("expires a synchronization-source observation on the browser performance cl
   assert.equal(delivered.delivery, 100 + 20 * 310 / 960)
   assert.equal(timeline.meter(reading, graph, 400).quality, "stale")
 })
+
+test("a skipped Opus packet cannot be interpolated as a delivered meter window", () => {
+  const { graph, reading } = meterFixture()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  const timeline = new PlayoutTimeline()
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  source = { source: 17, timestamp: 140, rtpTimestamp: 1914 }
+  assert.equal(timeline.meter(reading, graph, 140).quality, "stale")
+})

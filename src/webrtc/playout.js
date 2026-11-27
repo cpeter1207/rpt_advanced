@@ -1,7 +1,10 @@
 import { coordinate, isSsrc } from "./talk.js"
 
 const WRAP = 1n << 32n
-const MAX_RTP_GAP = 4_800n
+// The controller sends one 20 ms Opus packet at 48 kHz. A wider
+// RTP stride may have an unobserved or concealed packet in the middle.
+const OPUS_PACKET_SAMPLES = 960n
+const MAX_OBSERVATION_GAP_MS = 100
 const DELIVERY_LIFETIME = 250
 const MAX_PENDING = 32
 const UNALIGNED = Object.freeze({ quality: "unaligned" })
@@ -86,7 +89,7 @@ export class PlayoutTimeline {
     for (const [end, window] of this.#windows) {
       if (!window.state && rtp >= end) {
         if (now - window.at > DELIVERY_LIFETIME || !prior || prior.rtp > end ||
-            rtp - prior.rtp > MAX_RTP_GAP || timestamp - prior.timestamp > Number(MAX_RTP_GAP) / 48) {
+            rtp - prior.rtp > OPUS_PACKET_SAMPLES || timestamp - prior.timestamp > MAX_OBSERVATION_GAP_MS) {
           window.state = STALE
           continue
         }
