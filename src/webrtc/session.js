@@ -131,12 +131,22 @@ export class RadioSession {
     this.talk.retire()
     this.timeline.clear()
     this.#phase = "restarting"
+    this.#updating = true
     this.#emit()
     try {
+      if (this.getIceServers) {
+        const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(12_000)])
+        const iceServers = await this.getIceServers({ scope: this.scope, signal })
+        if (this.#closed) return
+        this.#peer.setConfiguration({ ...this.#peer.getConfiguration(), iceServers })
+      }
       this.#peer.restartIce()
       await this.#offer(String(coordinate(previous) + 1n), previous)
     } catch (error) {
       this.#fail(error)
+    } finally {
+      this.#updating = false
+      if (this.#closed) this.#releaseSession()
     }
   }
 
@@ -290,7 +300,7 @@ export class RadioSession {
       this.#phase = "lost"
       this.talk.stop()
       this.timeline.resetSamples()
-    } else if (["connected", "completed"].includes(ice) && round?.answer && round.binding &&
+    } else if (["connected", "completed"].includes(ice) && round?.answer && round.binding && !round.abort.signal.aborted &&
         this.#control?.readyState === "open" && this.#timing?.readyState === "open") {
       this.#phase = "connected"
       round.ready = true

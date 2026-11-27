@@ -17,6 +17,8 @@ class Peer extends EventTarget {
   receivedCandidates = []
   direction = null
   restartIce() { this.restarted = true }
+  getConfiguration() { return this.configuration }
+  setConfiguration(configuration) { this.configuration = configuration }
   addTransceiver(_kind, { direction }) {
     this.direction = direction
     return { mid: "0", sender: { replaceTrack: async track => { this.sending = track } } }
@@ -50,7 +52,7 @@ async function until(action) {
   assert.ok(action(), "browser fixture did not reach expected state")
 }
 
-function fixture() {
+function fixture(getIceServers) {
   const writes = []
   const peer = new Peer()
   let generation = "1", gets = 0, microphones = 0, hold
@@ -81,9 +83,9 @@ function fixture() {
     },
   }
   const owner = new RadioSession({
-    api, entry: {}, scope: "port", sessionsHref: "/sessions/",
+    api, entry: {}, scope: "port", sessionsHref: "/sessions/", getIceServers,
     browser: {
-      page, window: new EventTarget(), createPeer: () => peer,
+      page, window: new EventTarget(), createPeer: (configuration) => Object.assign(peer, { configuration }),
       mediaDevices: { getUserMedia: async () => { microphones++; return { getTracks: () => [track], getAudioTracks: () => [track] } } },
     },
   })
@@ -172,6 +174,27 @@ test("a muted microphone cannot start another request; channel loss closes the o
     control.dispatchEvent(new Event("close"))
     assert.equal(owner.view().closed, true)
     assert.equal(owner.view().phase, "lost")
+  } finally {
+    owner.close()
+  }
+})
+
+test("an ICE restart fetches fresh browser credentials before making an offer", async () => {
+  let fetches = 0
+  const getIceServers = async ({ signal }) => {
+    assert.equal(signal.aborted, false)
+    fetches += 1
+    return [{ urls: "turns:fixture.example:443", username: "browser", credential: String(fetches) }]
+  }
+  const { owner, writes, peer } = fixture(getIceServers)
+  try {
+    await owner.connect("receive_only")
+    await until(() => peer.remoteDescription)
+    assert.equal(peer.configuration.iceServers[0].credential, "1")
+    await owner.restart()
+    assert.equal(fetches, 2)
+    assert.equal(peer.configuration.iceServers[0].credential, "2")
+    assert.equal(writes.find(write => write.body?.action === "restart").body.ice_generation, "1")
   } finally {
     owner.close()
   }

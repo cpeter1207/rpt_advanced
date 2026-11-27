@@ -31,6 +31,6 @@ radio-talk-requested = Waiting for a transmit grant
 radio-talk-granted = Transmit grant active. Waiting for media timing.
 radio-talk-leased = Transmit grant active. Sending timed microphone audio.
 radio-talk-canceling = Transmit canceled. Waiting for the controller to settle the request.
-radio-talk-expired = Transmit request or timing expired. Restart ICE if the transmit control stays unavailable.
+radio-talk-expired = Transmit request or timing expired. If Start transmitting remains unavailable, select Restart ICE or disconnect and reconnect.
 radio-start-transmitting = Start transmitting
 radio-stop-transmitting = Stop transmitting
