@@ -61,6 +61,8 @@ test("authorization expiry removes the visible controller identity", async ({ pa
   await page.route("**/api/v1/status/snapshot/?*", (route) => route.fulfill({ status: 401, json: {} }));
   await page.getByRole("link", { name: "Diagnostics" }).click();
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
+  const signIn = await page.getByRole("link", { name: "Sign in", exact: true }).getAttribute("href");
+  expect(new URL(signIn).searchParams.get("rd")).toBe("/?view=diagnostics");
   await expect(page.getByText("River County Radio")).toHaveCount(0);
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
 });

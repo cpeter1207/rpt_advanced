@@ -81,7 +81,7 @@ async function installAuthoring(page, { stale = false } = {}) {
     }
     const body = request.postDataJSON();
     const etag = request.headers()['if-match'];
-    calls.push({ method, pathname, body, etag });
+    calls.push({ method, pathname, body, etag, csrf: request.headers()['x-csrf-token'] });
     if (stale && revision === 1) {
       audio = { ...audio, input_gain_db: 2 };
       revision++;
@@ -114,6 +114,11 @@ async function installAuthoring(page, { stale = false } = {}) {
 
 test('sparse patch survives stale ETag and needs deliberate review against current values', async ({ page }) => {
   const calls = await installAuthoring(page, { stale: true });
+  const firstToken = '41'.repeat(16);
+  const secondToken = '93'.repeat(16);
+  await page.addInitScript(token => {
+    Object.defineProperty(document, 'cookie', { writable: true, value: '__Host-rpt-csrf=' + token });
+  }, firstToken);
   await page.goto('/?view=configuration');
   await page.getByText('RX audio', { exact: true }).click();
   await page.getByRole('checkbox', { name: 'Enable receive audio' }).uncheck();
@@ -127,6 +132,7 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
   await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).not.toBeChecked();
   await expect(page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true })).toHaveValue('2');
   expect(calls).toHaveLength(1);
+  await page.evaluate(token => { document.cookie = '__Host-rpt-csrf=' + token; }, secondToken);
   await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByText(/Active revision.*fixture-3/)).toBeVisible();
@@ -138,6 +144,7 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByText(/Active revision.*fixture-4/)).toBeVisible();
   expect(calls[2].body).toEqual([{ op: 'remove', path: '/configuration/enabled' }]);
+  expect(calls.map(({ csrf }) => csrf)).toEqual([firstToken, secondToken, secondToken]);
 });
 
 test('create and remove a port through the advertised collection and member', async ({ page }) => {

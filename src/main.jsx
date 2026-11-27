@@ -5,6 +5,7 @@ import { useStatus, Overview, Diagnostics, RadioStatus } from "./status/index.js
 import { RadioConnection } from "./webrtc/index.jsx";
 import { createLocalization } from "./localization.js";
 import { browserIceServers } from "./ice-config.js";
+import { accountLink, browserCsrfToken } from "./browser-auth.js";
 import { describePort, discoverConsole, locationFor, readLocation, VIEWS } from "./navigation.js";
 import mapping from "./generated/mapping.js";
 import "./styles.css";
@@ -34,17 +35,6 @@ function meta(name) {
   return document.querySelector('meta[name="' + name + '"]')?.content || undefined;
 }
 
-function accountLink(name) {
-  const raw = meta(name);
-  if (!raw) return undefined;
-  try {
-    const url = new URL(raw, location.href);
-    if (url.origin === location.origin && !url.username && !url.password) return url.href;
-  } catch {
-    return undefined;
-  }
-}
-
 function Console() {
   const [route, setRoute] = useState(() => readLocation(location.search));
   const [resources, setResources] = useState(null);
@@ -65,7 +55,7 @@ function Console() {
   }, []);
   const api = useMemo(() => createHalClient({
     onUnauthorized,
-    csrfToken: () => meta("rpt-csrf-token"),
+    csrfToken: () => browserCsrfToken(document.cookie, meta("rpt-csrf-token")),
   }), [onUnauthorized]);
 
   const getIceServers = useMemo(() => browserIceServers(api, meta("rpt-browser-ice-config")), [api]);
@@ -159,8 +149,8 @@ function Console() {
   const sessionsHref = portDocument && api.links(portDocument, "rpt:webrtc-sessions")[0];
   const statusProps = { status: activity, t, label, locale, portId: port?.body.id };
   const props = { api, entry: resources?.entry, scope, t, label };
-  const signIn = accountLink("rpt-sign-in") ?? location.href;
-  const signOut = accountLink("rpt-sign-out");
+  const signIn = accountLink(meta("rpt-sign-in"), location.href, true) ?? location.href;
+  const signOut = resources && accountLink(meta("rpt-sign-out"), location.href);
 
   return <>
     <a className="skip-link" href="#main-content">{t("console-skip")}</a>
