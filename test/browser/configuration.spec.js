@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';
 const audioPath = sitePath + 'rx/audio/';
+const interfacePath = sitePath + 'interface/';
+const effectiveInterface = mount + '/effective/site/interface/';
 const portsPath = mount + '/configuration/ports/';
 const portId = '23c18c72-3313-453c-a51b-c1ff0591cdb7';
 const portPath = portsPath + portId + '/';
@@ -22,6 +25,7 @@ async function installAuthoring(page, { stale = false } = {}) {
   const calls = [];
   let revision = 1;
   let audio = { enabled: true, input_gain_db: 1 };
+  let gpio = { clip_led_pin: null };
   let port = null;
   const portBody = configuration({
     ...object({ name: { type: 'string', minLength: 1 }, inherit_from: { const: 'site' } }),
@@ -40,6 +44,7 @@ async function installAuthoring(page, { stale = false } = {}) {
   const media = 'application/hal+json';
   const paths = {
     '/configuration/site/rx/audio/': { get: {}, patch: write('application/json-patch+json') },
+    '/configuration/site/interface/': { get: {}, patch: write('application/json-patch+json') },
     '/configuration/ports/': { get: {}, post: write(media, 'port-collection-create') },
     '/configuration/ports/{port}/': { get: {}, delete: write() },
   };
@@ -51,7 +56,8 @@ async function installAuthoring(page, { stale = false } = {}) {
     [mount + '/']: () => ({ _links: { 'rpt:site': link(sitePath), 'rpt:ports': link(portsPath), describedby: link('openapi.json') } }),
     [mount + '/openapi.json']: () => ({ servers: [{ url: mount }], paths }),
     [sitePath]: () => ({ configuration: { name: 'Fixture station' }, _links: {
-      self: link(sitePath), 'rpt:sections': [link('rx/audio/')], 'rpt:rx-audio': link('rx/audio/'),
+      self: link(sitePath), 'rpt:sections': [link('rx/audio/'), link('interface/')],
+      'rpt:rx-audio': link('rx/audio/'), 'rpt:interface': link('interface/'),
     } }),
     [audioPath]: () => ({ configuration: audio, _links: {
       self: link(audioPath), profile: link(profilePath('rx-audio')),
@@ -59,6 +65,10 @@ async function installAuthoring(page, { stale = false } = {}) {
     } }),
     [mount + '/effective/site/rx/audio/']: () => ({ effective: { enabled: false, input_gain_db: 0, ...audio },
       meta: { sources: { '/configuration/enabled': { kind: 'resource', href: audioPath } } }, _links: {} }),
+    [interfacePath]: () => ({ configuration: { gpio }, _links: {
+      self: link(interfacePath), profile: link(profilePath('interface')), 'rpt:effective': link(effectiveInterface),
+    } }),
+    [effectiveInterface]: () => ({ effective: { gpio: { clip_led_pin: 2, ...gpio } } }),
     [portsPath]: () => ({ configuration: { members: port ? [portId] : [] }, _links: {
       self: link(portsPath), profile: link(profilePath('port-collection')),
       item: port ? [link(portPath)] : [],
@@ -67,6 +77,8 @@ async function installAuthoring(page, { stale = false } = {}) {
     [changesPath]: () => ({ status: { active_revision: 'fixture-' + revision,
       desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
   };
+  const schema = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
+  schemas.interface = configuration(object({ gpio: schema.$defs.interface.properties.gpio }));
   for (const [profile, schema] of Object.entries(schemas)) {
     resources[schemaPath(profile)] = () => ({ ...schema, title: profile });
     resources[profilePath(profile)] = () => ({ profile, _links: { describedby: link(schemaPath(profile)) } });
@@ -96,6 +108,12 @@ async function installAuthoring(page, { stale = false } = {}) {
       }
       revision++;
       return route.fulfill({ status: 202, json: receipt(audioPath, sitePath) });
+    }
+    if (method === 'PATCH' && pathname === interfacePath) {
+      const [{ op, value }] = body;
+      gpio = op === 'remove' ? {} : { clip_led_pin: value };
+      revision++;
+      return route.fulfill({ status: 202, json: receipt(interfacePath, sitePath) });
     }
     if (method === 'POST' && pathname === portsPath) {
       port = body;
@@ -199,6 +217,50 @@ test('a draft preview wraps unbroken values at 320 pixels with enlarged text', a
     previewOverflow: element.scrollWidth - element.clientWidth,
   }));
   expect(size).toEqual({ viewport: 320, pageOverflow: 0, previewOverflow: 0 });
+});
+
+test('the clip LED can use a numbered or named pin, disable locally, or inherit', async ({ page }) => {
+  const calls = await installAuthoring(page);
+  await page.goto('/?view=configuration');
+  await page.getByText('Interface', { exact: true }).click();
+  const type = page.getByRole('combobox', { name: /Value type for.*Clip led pin/ });
+  const numeric = page.getByRole('spinbutton', { name: 'Clip led pin', exact: true });
+  const text = page.getByRole('textbox', { name: 'Clip led pin', exact: true });
+  const save = async (revision) => {
+    await page.getByRole('button', { name: 'Review draft' }).click();
+    expect(calls).toHaveLength(revision - 2);
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await expect(page.getByText(new RegExp('Active revision.*fixture-' + revision))).toBeVisible();
+  };
+  await expect(type).toHaveValue('null');
+  await expect(type.getByRole('option', { name: 'Disabled' })).toBeAttached();
+  await type.selectOption('integer');
+  await expect(numeric).toHaveValue('0');
+  await numeric.fill('4');
+  await save(2);
+
+  await type.selectOption('string');
+  await page.getByRole('button', { name: 'Review draft' }).click();
+  await expect(text).toHaveAccessibleDescription('Provide a value for this field.');
+  expect(calls).toHaveLength(1);
+  await type.selectOption('null');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await type.selectOption('string');
+  await text.fill('004');
+  await save(3);
+
+  await type.selectOption('null');
+  await expect(text).toHaveCount(0);
+  await expect(numeric).toHaveCount(0);
+  await save(4);
+
+  await page.getByRole('button', { name: /Use inherited value for.*Clip led pin/ }).click();
+  await save(5);
+  await expect(page.getByRole('button', { name: /Override.*Clip led pin/ })).toBeVisible();
+  expect(calls.map(({ method, pathname, etag, body }) => ({ method, pathname, etag, body }))).toEqual([
+    { op: 'replace', value: 4 }, { op: 'replace', value: '004' }, { op: 'replace', value: null }, { op: 'remove' },
+  ].map((change, index) => ({ method: 'PATCH', pathname: interfacePath, etag: validator(index + 1),
+    body: [{ ...change, path: '/configuration/gpio/clip_led_pin' }] })));
 });
 
 const accountId = 'f366a54f-92a6-4754-a371-598c009e6722';

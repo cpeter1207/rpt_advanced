@@ -67,6 +67,23 @@ export function schemaNode(root, descriptor) {
   return node ?? {};
 }
 
+const primitiveTypes = new Set(['string', 'integer', 'number', 'boolean', 'null']);
+
+/** Offer distinct wire types only when every advertised branch is a scalar shape. */
+export function scalarVariants(root, descriptor) {
+  const schema = schemaNode(root, descriptor);
+  const types = new Map();
+  for (const branch of schema.anyOf ?? [schema]) {
+    const shape = schemaNode(root, branch);
+    for (const type of [shape.type].flat()) {
+      if (!primitiveTypes.has(type) || types.has(type)) return new Map();
+      types.set(type, { ...shape, type });
+    }
+  }
+  // Integer and number share a JSON wire type and cannot identify a variant.
+  return types.has('integer') && types.has('number') ? new Map() : types;
+}
+
 export function actionVariants(root, descriptor) {
   const actions = new Map();
   const banned = new Set();

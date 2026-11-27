@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react';
-import { actionVariants, fieldDefault, fieldsAt, isObject, pointer, schemaNode } from './authoring.js';
+import { actionVariants, fieldDefault, fieldsAt, isObject, pointer, scalarVariants, schemaNode } from './authoring.js';
 
 const inputPattern = (schema) => {
   if (!schema.pattern) return undefined;
@@ -50,18 +50,26 @@ function Numeric({ schema, keyName, value, update, name, t, ...inputProps }) {
   </>;
 }
 
-function Scalar({ schema, keyName, name, path, value, update, context, required }) {
+const wireLabels = {
+  string: 'config-wire-text', integer: 'config-wire-integer', number: 'config-wire-number',
+  boolean: 'config-wire-boolean', null: 'config-wire-null',
+};
+
+function Scalar({ schema: declared, keyName, name, path, value, update, context, required }) {
   const id = useId();
-  const { label, profile, t } = context;
+  const { label, profile, root, t } = context;
+  const variants = scalarVariants(root, declared);
+  const currentType = value === null ? 'null'
+    : typeof value === 'number' && variants.has('integer') ? 'integer' : typeof value;
+  const type = variants.has(currentType) ? currentType : variants.keys().next().value;
+  const schema = variants.get(type) ?? declared;
   const choices = schema.enum;
-  const typedPin = Array.isArray(schema.type) && schema.type.includes('string') && schema.type.includes('integer');
-  const type = typedPin ? (typeof value === 'number' ? 'integer' : 'string')
-    : Array.isArray(schema.type) ? schema.type.find(value => value !== 'null') : schema.type;
   const optionText = value => label({ profile, pointer: pointer(path), key: keyName, value })
     ?? valueText(value, t) ?? t('config-not-set');
   const recurrence = keyName === 'at' && profile === 'event';
   const message = context.fieldMessages?.get(id);
-  const common = { id, required, ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
+  const common = { id, required: required || (value !== undefined && schema.minLength > 0),
+    ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
   let input;
   if (choices) {
     const selected = choices.findIndex(choice => Object.is(choice, value));
@@ -89,7 +97,7 @@ function Scalar({ schema, keyName, name, path, value, update, context, required 
   } else if (type === 'boolean') {
     input = <input id={id} type="checkbox" checked={Boolean(value)} onChange={event => update(event.target.checked)} />;
   } else if (type === 'number' || type === 'integer') {
-    input = <Numeric {...common} schema={{ ...schema, type }} keyName={keyName} value={value} update={update} name={name} t={t}
+    input = <Numeric key={type} {...common} schema={schema} keyName={keyName} value={value} update={update} name={name} t={t}
       required={required || value !== undefined} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
@@ -98,17 +106,24 @@ function Scalar({ schema, keyName, name, path, value, update, context, required 
       : <input type="text" {...props} pattern={inputPattern(schema)}
         inputMode={keyName === 'node_number' || schema.pattern?.startsWith('^[0-9]') ? 'numeric' : undefined} />;
   }
-  return input && <div>
-    {typedPin && <>
+  if (!input && variants.size < 2) return null;
+  return <div>
+    {variants.size > 1 && <>
       <label htmlFor={id + '-type'}>{t('config-wire-type', { name })}</label>{' '}
-      <select id={id + '-type'} value={type} onChange={event => update(event.target.value === 'integer' ? 0 : '')}>
-        <option value="string">{t('config-wire-text')}</option>
-        <option value="integer">{t('config-wire-integer')}</option>
+      <select id={id + '-type'} value={type} onChange={event => {
+        context.clearFieldError?.(id);
+        update(fieldDefault(root, variants.get(event.target.value)));
+      }}>
+        {[...variants.keys()].map(choice => <option key={choice} value={choice}>
+          {t(choice === 'null' && keyName === 'clip_led_pin' ? 'config-wire-disabled' : wireLabels[choice])}
+        </option>)}
       </select>{' '}
     </>}
-    <label htmlFor={id}>{name}</label>{' '}{input}
-    {recurrence && <p id={id + '-help'}>{t('config-hron-help')}</p>}
-    <FieldError id={id} message={message} />
+    {input && <>
+      <label htmlFor={id}>{name}</label>{' '}{input}
+      {recurrence && <p id={id + '-help'}>{t('config-hron-help')}</p>}
+      <FieldError id={id} message={message} />
+    </>}
   </div>;
 }
 
@@ -291,7 +306,9 @@ function EffectiveValue({ context, effective, path }) {
       origin = undefined;
     }
   }
-  return <p>{t('config-effective-value', { value: valueText(effective, t) ?? t('config-not-set') })}
+  const value = effective === null && path.at(-1) === 'clip_led_pin'
+    ? t('config-wire-disabled') : valueText(effective, t) ?? t('config-not-set');
+  return <p>{t('config-effective-value', { value })}
     {origin && <> · {origin}</>}
   </p>;
 }
@@ -341,8 +358,8 @@ function Field({ node, path, name, value, effective, context, required, update }
 }
 
 /** Render known fields through their advertised schema and Fluent vocabulary. */
-export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages }) {
-  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages };
+export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages, clearFieldError }) {
+  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages, clearFieldError };
   if (!schema) return null;
   return <ObjectFields schema={schemaNode(schema, schema)} value={draft} effective={effective}
     context={context} path={[]} update={update} />;

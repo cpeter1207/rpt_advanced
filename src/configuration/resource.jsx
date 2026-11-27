@@ -298,16 +298,18 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
     const method = create ? 'POST' : event.nativeEvent.submitter?.value === 'replace' || !canPatch ? 'PUT' : 'PATCH';
     void submit(method, form);
   };
-  const updateFieldErrors = event => {
-    if (showSecrets) setReview(false);
-    const input = event.target;
-    if (!fieldMessages.has(input.id)) return;
+  const updateFieldError = (id, input) => {
+    if (!fieldMessages.has(id)) return;
     const remaining = fieldErrors.flatMap(field => {
-      if (field.id !== input.id) return [field];
-      return input.validity.valid ? [] : [{ ...field, message: fieldMessage(input, t) }];
+      if (field.id !== id) return [field];
+      return input && !input.validity.valid ? [{ ...field, message: fieldMessage(input, t) }] : [];
     });
     setFieldErrors(remaining);
     if (!remaining.length) setError(null);
+  };
+  const updateFieldErrors = event => {
+    if (showSecrets) setReview(false);
+    updateFieldError(event.target.id, event.target);
   };
   return <>
     <Feedback error={error} fields={fieldErrors} t={t} />
@@ -329,7 +331,8 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
         {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
           schema={info.schema} draft={draft} effective={effective ? publicAuthored(sparse(effective, true), secretFields) : undefined}
           sources={effective?.body?.meta?.sources} profile={profile} t={t} label={label} api={api}
-          base={resource.url} update={update} readOnly={!writable} fieldMessages={fieldMessages} /> : null}
+          base={resource.url} update={update} readOnly={!writable} fieldMessages={fieldMessages}
+          clearFieldError={updateFieldError} /> : null}
         {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
           field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}
           name={label({ profile, pointer: pointer(field.tokens), key: field.key }) ?? t('config-credential')} />)}</div>}
