@@ -106,22 +106,31 @@ const anchor = {
   binding: "binding", ssrc: 17, epoch: "9", source_generation: "2",
   rtp_timestamp: "4294967000", source_sample: "9007199254740993",
 }
-function meterFixture() {
-  const correlation = { anchor, binding: anchor.binding, direction: "egress", track: "audio", quality: "valid" }
+function meterFixture(reference = anchor) {
+  const correlation = { anchor: reference, binding: reference.binding, direction: "egress", track: "audio", quality: "valid" }
   const epoch = "10"
   const graph = { graph_generation: epoch, chain_id: "link:webrtc:binding:egress", sample_rate_hz: 48_000, media_correlation: correlation }
   const reading = {
     chain_id: graph.chain_id, graph_generation: epoch, stage_id: "opus_encoder_input", quality: "valid",
-    audio_position: { rate_hz: 48_000, source_generation: "2", end_sample: "9007199254741593" },
+    audio_position: { rate_hz: 48_000, source_generation: reference.source_generation, end_sample: "9007199254741593" },
     media_correlation: {
       ...correlation,
       window: {
-        first_sample: anchor.source_sample, end_sample: "9007199254741593",
-        first_rtp_timestamp: anchor.rtp_timestamp, end_rtp_timestamp: "4294967600",
+        first_sample: reference.source_sample, end_sample: "9007199254741593",
+        first_rtp_timestamp: reference.rtp_timestamp, end_rtp_timestamp: "4294967600",
       },
     },
   }
   return { graph, reading }
+}
+
+function shiftMeterEnd(reading, samples) {
+  const next = structuredClone(reading)
+  const window = next.media_correlation.window
+  window.end_sample = String(BigInt(window.end_sample) + samples)
+  window.end_rtp_timestamp = String(BigInt(window.end_rtp_timestamp) + samples)
+  next.audio_position.end_sample = window.end_sample
+  return next
 }
 
 test("aligns end-exclusive codec windows across RTP wrap at browser track delivery", () => {
@@ -187,10 +196,7 @@ test("superseded meter windows remain available at track delivery while a newer 
   timeline.bind(anchor)
   assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
 
-  const newer = structuredClone(reading)
-  newer.audio_position.end_sample = String(BigInt(reading.audio_position.end_sample) + 960n)
-  newer.media_correlation.window.end_sample = newer.audio_position.end_sample
-  newer.media_correlation.window.end_rtp_timestamp = "4294968560"
+  const newer = shiftMeterEnd(reading, 960n)
   source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
   const result = timeline.meter(newer, graph, 120)
   assert.equal(result.quality, "pending")
@@ -244,4 +250,135 @@ test("a skipped Opus packet cannot be interpolated as a delivered meter window",
   assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
   source = { source: 17, timestamp: 140, rtpTimestamp: 1914 }
   assert.equal(timeline.meter(reading, graph, 140).quality, "stale")
+})
+
+test("source changes and unsupported observations retire cached meter delivery", async (t) => {
+  const changes = [
+    ["the current SSRC differs from the cached anchor SSRC",
+      source => [{ source: 99, timestamp: 125, rtpTimestamp: 1000 }, source]],
+    ["the receiver no longer reports an SSRC", () => []],
+    ["the receiver reports an unsupported observation", source => [{ ...source, rtpTimestamp: undefined }]],
+    ["the observation method fails", () => { throw new Error("fixture receiver failure") }],
+  ]
+  for (const [name, unavailable] of changes) {
+    await t.test(name, () => {
+      const { graph, reading } = meterFixture()
+      const newer = shiftMeterEnd(reading, 960n)
+      const timeline = new PlayoutTimeline()
+      let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+      let observe = () => [source]
+      timeline.track({ getSynchronizationSources: () => observe() })
+      timeline.bind(anchor)
+      assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+      source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
+      assert.equal(timeline.meter(reading, graph, 120).quality, "aligned")
+
+      observe = () => unavailable(source)
+      assert.deepEqual(timeline.meter(newer, graph, 125), { quality: "unaligned" })
+      observe = () => [source]
+      assert.deepEqual(timeline.meter(newer, graph, 130), { quality: "unaligned" })
+      source = { source: 17, timestamp: 140, rtpTimestamp: 1914 }
+      assert.deepEqual(timeline.meter(newer, graph, 140), { quality: "stale" })
+    })
+  }
+})
+
+test("a device reset requires two fresh observations before alignment resumes", () => {
+  const { graph, reading } = meterFixture()
+  const newer = shiftMeterEnd(reading, 960n)
+  const next = shiftMeterEnd(reading, 1920n)
+  const timeline = new PlayoutTimeline()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
+  assert.equal(timeline.meter(reading, graph, 120).quality, "aligned")
+
+  timeline.resetSamples(125)
+  assert.deepEqual(timeline.meter(newer, graph, 125), { quality: "pending" })
+  source = { source: 17, timestamp: 140, rtpTimestamp: 1914 }
+  assert.deepEqual(timeline.meter(newer, graph, 140), { quality: "stale" })
+  assert.deepEqual(timeline.meter(next, graph, 140), { quality: "pending" })
+  source = { source: 17, timestamp: 160, rtpTimestamp: 2874 }
+  assert.equal(timeline.meter(next, graph, 160).quality, "aligned")
+})
+
+test("an older graph with no active media cannot discard the current graph's pending window", () => {
+  const { graph, reading } = meterFixture()
+  const current = { ...graph, graph_generation: "11" }
+  const currentReading = { ...reading, graph_generation: "11" }
+  const timeline = new PlayoutTimeline()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(currentReading, current, 100).quality, "pending")
+  assert.deepEqual(timeline.meter(reading, { ...graph, media_correlation: null }, 110), { quality: "stale" })
+  source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
+  assert.equal(timeline.meter(currentReading, current, 120).quality, "aligned")
+})
+
+test("a graph change cannot reuse an observation newer than the meter's clock update", () => {
+  const { graph, reading } = meterFixture()
+  const replacement = { ...graph, graph_generation: "11" }
+  const newer = { ...shiftMeterEnd(reading, 960n), graph_generation: "11" }
+  const timeline = new PlayoutTimeline()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph, 100).quality, "pending")
+  source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
+  timeline.observe(120)
+
+  // The receiving session can observe newer packets between meter refreshes.
+  assert.deepEqual(timeline.meter(newer, replacement, 115), { quality: "pending" })
+  source = { source: 17, timestamp: 140, rtpTimestamp: 1914 }
+  assert.deepEqual(timeline.meter(newer, replacement, 140), { quality: "stale" })
+})
+
+test("a new media epoch needs its own SSRC and a different receiver needs a fresh anchor", (t) => {
+  let now = 100
+  t.mock.method(performance, "now", () => now)
+  const { graph, reading } = meterFixture()
+  const timeline = new PlayoutTimeline()
+  let source = { source: 17, timestamp: now, rtpTimestamp: 4294967290 }
+  const getSynchronizationSources = () => [source]
+  timeline.track({ getSynchronizationSources })
+  timeline.bind(anchor)
+  assert.equal(timeline.meter(reading, graph).quality, "pending")
+
+  timeline.bind({ ...anchor, epoch: "8", ssrc: 19 })
+  now = 120
+  source = { source: 17, timestamp: now, rtpTimestamp: 954 }
+  assert.equal(timeline.meter(reading, graph).quality, "aligned")
+
+  const nextAnchor = { ...anchor, epoch: "10", ssrc: 19, source_generation: "3" }
+  const next = meterFixture(nextAnchor)
+  const newer = shiftMeterEnd(next.reading, 960n)
+  timeline.bind(nextAnchor)
+  assert.deepEqual(timeline.meter(reading, graph), { quality: "unaligned" })
+  assert.deepEqual(timeline.meter(newer, next.graph), { quality: "unaligned" })
+
+  now = 140
+  source = { source: 19, timestamp: now, rtpTimestamp: 954 }
+  assert.deepEqual(timeline.meter(newer, next.graph), { quality: "pending" })
+  now = 160
+  source = { source: 19, timestamp: now, rtpTimestamp: 1914 }
+  assert.equal(timeline.meter(newer, next.graph).quality, "aligned")
+
+  timeline.track({ getSynchronizationSources })
+  assert.deepEqual(timeline.meter(newer, next.graph), { quality: "unaligned" })
+})
+
+test("a full pending buffer drops its oldest window", () => {
+  const { graph, reading } = meterFixture()
+  const timeline = new PlayoutTimeline()
+  let source = { source: 17, timestamp: 100, rtpTimestamp: 4294967290 }
+  timeline.track({ getSynchronizationSources: () => [source] })
+  timeline.bind(anchor)
+  const windows = Array.from({ length: 33 }, (_, index) => shiftMeterEnd(reading, BigInt(index)))
+  for (const window of windows) assert.equal(timeline.meter(window, graph, 100).quality, "pending")
+  source = { source: 17, timestamp: 120, rtpTimestamp: 954 }
+  assert.deepEqual(timeline.meter(windows[0], graph, 120), { quality: "stale" })
+  assert.equal(timeline.meter(windows.at(-1), graph, 120).quality, "aligned")
 })

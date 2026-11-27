@@ -33,23 +33,25 @@ export class PlayoutTimeline {
   #graph
   #recent
   #eligible
+  #freshAfter = -Infinity
   #unsupported = false
   #windows = new Map()
 
   track(receiver) {
     if (this.#receiver !== receiver) {
       if (this.#receiver) this.clear()
-      else this.resetSamples()
       this.#receiver = receiver
     }
   }
 
   clear() {
+    if (this.#anchor) this.resetSamples()
     this.#anchor = this.#graph = undefined
-    this.resetSamples()
   }
 
-  resetSamples() {
+  resetSamples(now = performance.now()) {
+    // The receiver can still report packets delivered before this reset.
+    this.#freshAfter = Math.max(this.#freshAfter, now, this.#recent?.timestamp ?? -Infinity)
     this.#recent = this.#eligible = undefined
     this.#unsupported = false
     this.#windows.clear()
@@ -68,19 +70,25 @@ export class PlayoutTimeline {
   observe(now) {
     const anchor = this.#anchor
     if (!anchor || typeof this.#receiver?.getSynchronizationSources !== "function") return
-    let source
+    let sources
     try {
-      source = this.#receiver.getSynchronizationSources().find(value => value.source === anchor.ssrc)
+      sources = this.#receiver.getSynchronizationSources()
     } catch {
+      // A failed observation is invalidated below.
+    }
+    // Sources are newest first and include cached SSRCs from prior audio.
+    const source = sources?.[0]
+    if (sources?.length === 0 && !this.#recent) return
+    if (source?.source !== anchor.ssrc || !isSsrc(source.rtpTimestamp) || !Number.isFinite(source.timestamp)) {
+      this.resetSamples(now)
       this.#unsupported = true
       return
     }
-    this.#unsupported = Boolean(source && (!isSsrc(source.rtpTimestamp) || !Number.isFinite(source.timestamp)))
-    if (!source || this.#unsupported) return
     // Browsers report packet delivery on either the epoch or performance timeline.
     const timestamp = source.timestamp >= performance.timeOrigin
       ? source.timestamp - performance.timeOrigin : source.timestamp
-    if (now - timestamp > DELIVERY_LIFETIME) return
+    if (timestamp <= this.#freshAfter || now - timestamp > DELIVERY_LIFETIME) return
+    this.#unsupported = false
     const prior = this.#recent
     if (prior && timestamp <= prior.timestamp) return
     const rtp = unwrap(source.rtpTimestamp, prior?.rtp ?? coordinate(anchor.rtp_timestamp))
@@ -107,16 +115,16 @@ export class PlayoutTimeline {
     const anchor = this.#anchor
     if (!anchor || typeof this.#receiver?.getSynchronizationSources !== "function") return UNALIGNED
     const generation = coordinate(graph?.graph_generation)
+    if (generation !== undefined && this.#graph !== undefined && generation < this.#graph) return STALE
 
     const matchesAnchor = value => value?.quality === "valid" && value.track === "audio" &&
       value.direction === "egress" && value.binding === anchor.binding && sameAnchor(value.anchor, anchor)
     if (generation === undefined || graph.sample_rate_hz !== 48_000 || !matchesAnchor(graph.media_correlation)) {
-      this.resetSamples()
+      this.resetSamples(now)
       return UNALIGNED
     }
     if (this.#graph !== generation) {
-      if (this.#graph !== undefined && generation < this.#graph) return STALE
-      this.resetSamples()
+      if (this.#graph !== undefined) this.resetSamples(now)
       this.#graph = generation
     }
     if (reading?.quality === "stale") return STALE
