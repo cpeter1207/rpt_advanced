@@ -319,8 +319,13 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   const entries = [...new Set([...Object.keys(value ?? {}), ...Object.keys(effective ?? {})])];
   const fields = [...objectProperties(active, entries)];
   const requireEndMacro = profile === 'event' && path.length === 1 && path[0] === 'end' && context.endPresent;
+  const requireCalibrationPoint = context.requireCalibrationPoints && path.at(-2) === 'calibration';
   let fieldContext = context;
   let hideEnd = false;
+  if (profile === 'sensor' && path.at(-1) === 'calibration') {
+    const mode = fieldsAt(value, ['mode']) ?? fieldsAt(effective, ['mode']);
+    fieldContext = { ...context, requireCalibrationPoints: mode === 'two_point' };
+  }
   if (profile === 'event' && path.length === 0) {
     const eventValue = path => fieldsAt(value, path) ?? fieldsAt(effective, path);
     const endPresent = eventValue(['end']) !== undefined;
@@ -340,8 +345,9 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
       const inherited = fieldsAt(effective, [key]);
       return <Field key={key} node={node} path={tokens} name={name} value={fieldsAt(value, [key])}
         effective={inherited} context={fieldContext}
-        required={!context.unenteredCreateGroup && ((schema.required ?? []).includes(key)
-          || (key === 'macro' && requireEndMacro) || (inherited === undefined && active.required?.includes(key)))}
+        required={(requireCalibrationPoint && (key === 'low' || key === 'high')) ||
+          (!context.unenteredCreateGroup && ((schema.required ?? []).includes(key)
+            || (key === 'macro' && requireEndMacro) || (inherited === undefined && active.required?.includes(key))))}
         update={next => update(tokens, next)} />;
     })}
     {!context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties) &&
