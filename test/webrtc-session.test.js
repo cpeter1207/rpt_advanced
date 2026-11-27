@@ -426,6 +426,14 @@ test("suspending active media stops leases and releases PTT whenever the control
       peer.connectionState = "failed"
       peer.dispatchEvent(new Event("connectionstatechange"))
     }, true],
+    ["timing channel starts closing", ({ peer }) => {
+      peer.channels.timing.readyState = "closing"
+      peer.channels.timing.dispatchEvent(new Event("closing"))
+    }, true],
+    ["control channel starts closing", ({ peer }) => {
+      peer.channels.control.readyState = "closing"
+      peer.channels.control.dispatchEvent(new Event("closing"))
+    }, false],
     ["timing channel closed", ({ peer }) => {
       peer.channels.timing.readyState = "closed"
       peer.channels.timing.dispatchEvent(new Event("close"))

@@ -93,6 +93,7 @@ export class RadioSession {
       this.#control.addEventListener("message", event => this.#message(event.data), { signal })
       for (const channel of [this.#control, this.#timing]) {
         channel.addEventListener("open", () => this.#sync(), { signal })
+        channel.addEventListener("closing", () => this.close("lost"), { signal })
         channel.addEventListener("close", () => this.close("lost"), { signal })
         channel.addEventListener("error", () => this.close("lost"), { signal })
       }
