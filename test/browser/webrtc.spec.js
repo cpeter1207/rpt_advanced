@@ -41,7 +41,7 @@ async function installRadio(page, { statusSnapshot, denyMicrophone = false } = {
         }
       }
     }
-    let local = [], grant = 0, microphoneRequests = 0
+    let local = [], generation = "1", grant = 0, microphoneRequests = 0
     let sentReady = false, blocked = false
     const requests = [], releases = [], leases = []
     const stream = () => {
@@ -76,15 +76,27 @@ async function installRadio(page, { statusSnapshot, denyMicrophone = false } = {
     }
     function ready() {
       if (!sentReady && control?.readyState === "open" && timing?.readyState === "open") {
-        control.send(JSON.stringify({ type: "ready", ice_generation: "1", binding: "fixture-binding" }))
+        control.send(JSON.stringify({ type: "ready", ice_generation: generation, binding: "fixture-binding" }))
         sentReady = true
       }
+    }
+    async function answerOffer(offer, direction) {
+      local = []
+      await peer.setRemoteDescription({ type: "offer", sdp: offer })
+      if (direction) {
+        const [transceiver] = peer.getTransceivers()
+        transceiver.direction = direction === "receive_only" ? "sendonly" : "sendrecv"
+        await transceiver.sender.replaceTrack(stream().getAudioTracks()[0])
+      }
+      const description = await peer.createAnswer()
+      await peer.setLocalDescription(description)
+      answer = description.sdp
     }
     window.radioFixture = {
       async accept({ offer, direction }) {
         peer = new RTCPeerConnection()
         offeredDirection = direction
-        local = []
+        generation = "1"
         sentReady = false
         control = timing = null
         peer.addEventListener("icecandidate", ({ candidate }) => {
@@ -103,14 +115,15 @@ async function installRadio(page, { statusSnapshot, denyMicrophone = false } = {
           })
           ready()
         })
-        await peer.setRemoteDescription({ type: "offer", sdp: offer })
-        const [transceiver] = peer.getTransceivers()
-        transceiver.direction = direction === "receive_only" ? "sendonly" : "sendrecv"
-        await transceiver.sender.replaceTrack(stream().getAudioTracks()[0])
-        const description = await peer.createAnswer()
-        await peer.setLocalDescription(description)
-        answer = description.sdp
+        await answerOffer(offer, direction)
       },
+      async restart({ offer, nextGeneration }) {
+        generation = nextGeneration
+        sentReady = false
+        await answerOffer(offer)
+        return answer
+      },
+      ready,
       async candidate(candidate) {
         await peer.addIceCandidate(candidate === null ? null : { candidate, sdpMid: peer.getTransceivers()[0].mid })
       },
@@ -136,7 +149,7 @@ async function installRadio(page, { statusSnapshot, denyMicrophone = false } = {
         const { source, rtpTimestamp } = this.observation()
         control.send(JSON.stringify({
           type: "observed_rtp", received_at_ns: "20000000", reference: {
-            binding: "fixture-binding", ssrc: source, epoch: String(grant), source_generation: "1",
+            binding: "fixture-binding", ssrc: source, epoch: String(grant), source_generation: generation,
             rtp_timestamp: String(rtpTimestamp), source_sample: String(rtpTimestamp),
           },
         }))
@@ -144,34 +157,42 @@ async function installRadio(page, { statusSnapshot, denyMicrophone = false } = {
       state: () => ({ offeredDirection, microphoneRequests, microphoneEnabled: microphone?.enabled, requests, releases, leases }),
     }
   }, { denyMicrophone })
-  const session = {
-    port_id: port, session_id: "fixture-session", ice_generation: "1", phase: "pending",
+  let generation = "1"
+  const session = () => ({
+    port_id: port, session_id: "fixture-session", ice_generation: generation, phase: "pending",
     _links: {
-      self: { href: member }, "rpt:close": { href: member + "?ice_generation=1" },
+      self: { href: member }, "rpt:close": { href: member + "?ice_generation=" + generation },
       "rpt:webrtc-candidates": { href: candidates },
     },
-  }
+  })
   await page.route("**" + collection + "**", async (route) => {
     const request = route.request()
     const url = new URL(request.url())
     if (url.pathname === collection && request.method() === "POST") {
+      generation = "1"
       await page.evaluate(body => window.radioFixture.accept(body), request.postDataJSON())
-      return route.fulfill({ status: 201, json: session })
+      return route.fulfill({ status: 201, json: session() })
     }
     if (url.pathname === candidates) {
       if (request.method() === "POST") {
         await page.evaluate(candidate => window.radioFixture.candidate(candidate), request.postDataJSON().candidate)
       }
       const ordered = await page.evaluate(() => window.radioFixture.candidates())
-      return route.fulfill({ json: { ice_generation: "1", candidates: ordered } })
+      return route.fulfill({ json: { ice_generation: generation, candidates: ordered } })
     }
     if (url.pathname === member) {
       if (request.method() === "DELETE") {
         await page.evaluate(() => window.radioFixture.close())
-        return route.fulfill({ json: { ...session, phase: "closed" } })
+        return route.fulfill({ json: { ...session(), phase: "closed" } })
+      }
+      if (request.method() === "PUT" && request.postDataJSON().action === "restart") {
+        const { offer } = request.postDataJSON()
+        generation = String(Number(generation) + 1)
+        const answer = await page.evaluate(body => window.radioFixture.restart(body), { offer, nextGeneration: generation })
+        return route.fulfill({ json: { ...session(), answer } })
       }
       const answer = await page.evaluate(() => window.radioFixture.answer())
-      return route.fulfill({ json: { ...session, answer } })
+      return route.fulfill({ json: { ...session(), answer } })
     }
     return route.fallback()
   })
@@ -291,6 +312,52 @@ test("a lost status stream leaves active WebRTC audio and talk leases intact", a
   await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1"])
   expect((await radioState()).microphoneEnabled).toBe(false)
   await button("Disconnect").click()
+  await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
+})
+
+test("browser ICE restart retires PTT and requires a fresh Ready before another request", async ({ page }) => {
+  await installRadio(page)
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+
+  const button = name => page.getByRole("button", { name, exact: true })
+  const radioState = () => page.evaluate(() => window.radioFixture.state())
+  const initial = page.waitForRequest(request => new URL(request.url()).pathname === collection && request.method() === "POST")
+  await button("Connect to transmit").click()
+  const initialOffer = (await initial).postDataJSON().offer
+  await expect(button("Start transmitting")).toBeEnabled()
+  await button("Start transmitting").click()
+  await expect.poll(async () => (await radioState()).requests.length).toBe(1)
+  await page.evaluate(() => window.radioFixture.grants())
+  await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+  await page.evaluate(() => window.radioFixture.observe())
+  await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(0)
+
+  const restarted = page.waitForResponse(response => new URL(response.url()).pathname === member &&
+    response.request().method() === "PUT" && response.request().postDataJSON().action === "restart")
+  await button("Restart ICE").click()
+  const response = await restarted
+  const restartedOffer = response.request().postDataJSON()
+  expect(restartedOffer).toMatchObject({ action: "restart", ice_generation: "1" })
+  const fragment = sdp => sdp.match(/^a=ice-ufrag:([^\r\n]+)/m)?.[1]
+  expect(fragment(initialOffer)).toBeTruthy()
+  expect(fragment(restartedOffer.offer)).toBeTruthy()
+  expect(fragment(restartedOffer.offer)).not.toBe(fragment(initialOffer))
+  expect((await response.json()).ice_generation).toBe("2")
+  await expect(button("Start transmitting")).toBeDisabled()
+  await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1"])
+  expect((await radioState()).microphoneEnabled).toBe(false)
+
+  await page.evaluate(() => window.radioFixture.ready())
+  await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
+  await expect(button("Start transmitting")).toBeEnabled()
+  expect(await radioState()).toMatchObject({ microphoneRequests: 1, microphoneEnabled: false, requests: [{ ice_generation: "1" }] })
+  await button("Start transmitting").press("Space")
+  await expect.poll(async () => (await radioState()).requests.map(({ ice_generation }) => ice_generation)).toEqual(["1", "2"])
+  const closed = page.waitForResponse(response => response.request().method() === "DELETE" &&
+    new URL(response.url()).pathname === member && new URL(response.url()).searchParams.get("ice_generation") === "2")
+  await button("Disconnect").click()
+  await closed
   await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
 })
 

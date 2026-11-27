@@ -209,6 +209,70 @@ test("right-to-left reflow keeps a long skip link fully visible with enlarged, s
   await expect(page.getByRole("main")).toBeFocused();
 });
 
+test.describe("mixed-script controller names", () => {
+  test.use({ locale: "ar-SA" });
+
+  test("long operator names remain readable while changing scope in RTL layout", async ({ page }) => {
+    const siteName = "محطة وادي النهر الشمالية — RiverValleyEmergencyCommunications";
+    const portName = "NorthRidgeInteroperability 2 m — תחנת הממסר בצפון (146.940 MHz)";
+    const callsign = "K0RVD";
+    const statusHref = "/api/v1/status/ports/" + port + "/";
+    await installFixture(page, {
+      resources: {
+        "/api/v1/configuration/site/": { configuration: { name: siteName }, _links: {} },
+        ["/api/v1/configuration/ports/" + port + "/"]: {
+          id: port, key: "two-meters", configuration: { name: portName, callsign },
+          _links: { "rpt:status": { href: statusHref } },
+        },
+      },
+      statusSnapshot: (selection, snapshot) => {
+        if (selection.ports.includes(port)) snapshot.status.ports[port].radio = { physical_ptt: false };
+        return snapshot;
+      },
+    });
+    await page.goto("/");
+    const html = page.locator("html");
+    const header = page.getByRole("banner");
+    const site = header.getByText(siteName, { exact: true });
+    const scope = header.getByRole("combobox", { name: "Site or port", exact: true });
+    await expect(site).toHaveCSS("direction", "rtl");
+    await expect(html).toHaveAttribute("lang", "en-US");
+    await expect(html).toHaveAttribute("dir", "ltr");
+    const option = scope.getByRole("option").filter({ hasText: portName });
+    await expect(option).toContainText(callsign);
+
+    // Exercise logical layout while retaining the shipped English catalog.
+    await page.evaluate(() => {
+      document.documentElement.dir = "rtl";
+      document.documentElement.style.fontSize = "200%";
+    });
+    await page.setViewportSize({ width: 320, height: 640 });
+    await scope.selectOption(port);
+    const overview = page.getByRole("heading", { name: "Overview", exact: true });
+    await expect(overview).toBeFocused();
+    await expect(scope).toHaveValue(port);
+    const summary = page.getByRole("table", { name: portName, exact: true });
+    await expect(summary.getByRole("rowheader", { name: "Observed PTT" })).toBeVisible();
+
+    for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
+      await page.setViewportSize(viewport);
+      await scope.focus();
+      await expect(scope).toBeInViewport({ ratio: 1 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
+      for (const name of [site, summary.locator("caption")]) {
+        expect(await name.evaluate(element => {
+          const text = document.createRange();
+          text.selectNodeContents(element);
+          const rects = [...text.getClientRects()];
+          return rects.length > 0 && rects.every(({ left, right }) =>
+            left >= 0 && right <= document.documentElement.clientWidth + 1);
+        })).toBe(true);
+      }
+    }
+    await expect(html).toHaveAttribute("lang", "en-US");
+  });
+});
+
 test("forced colors keep the active navigation and focused scope distinguishable", async ({ page }) => {
   await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
   await page.setViewportSize({ width: 320, height: 600 });
