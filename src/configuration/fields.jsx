@@ -371,6 +371,7 @@ function CommandChoice({ options, value, update, path, name, context, required }
     for (const [key, node] of Object.entries(descriptor.properties)) {
       const constraint = schemaNode(root, node);
       if (constraint.const !== undefined) body[key] = constraint.const;
+      else if (profile === 'operation' && constraint.default !== undefined) body[key] = structuredClone(constraint.default);
     }
     return body;
   };

@@ -658,8 +658,8 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
       },
     },
   };
-  const action = { ...object({ action: { const: 'connect' }, parameter: { type: 'string' } }),
-    required: ['action', 'parameter'] };
+  const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
+  const action = $defs.linkCommandAction.oneOf.find(variant => variant.properties.action.const === 'connect');
   const digits = { ...object({ action: { const: 'execute_dtmf' },
     digits: { type: 'string', minLength: 1, maxLength: 4096, pattern: '^[0-9A-D*#]+$' } }),
     required: ['action', 'digits'] };
@@ -697,7 +697,10 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
     [operationsPath]: () => ({ boot_id: bootId, _links: {
       'rpt:request': { href: requestPath + '{request}/', templated: true },
     } }),
-    [schemaPath('operation')]: () => configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: dtmf ? [action, digits] : [action] } })),
+    [schemaPath('operation')]: () => ({
+      ...configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: dtmf ? [action, digits] : [action] } })),
+      $defs: { actionParameter: $defs.actionParameter },
+    }),
     [changesPath]: () => ({ status: { active_revision: 'fixture-' + revision,
       desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
   };
@@ -932,6 +935,9 @@ test('live connection actions preserve the typed target and follow the receipt',
   await expect(page.getByRole('main')).not.toContainText(bootId);
   await expect(page.getByRole('main')).not.toContainText(accountId);
   await page.getByRole('combobox', { name: 'Action', exact: true }).selectOption('connect');
+  const mode = page.getByRole('combobox', { name: 'Operating mode', exact: true });
+  await expect(mode.locator('option:checked')).toHaveText('Receive and transmit');
+  await mode.selectOption({ label: 'Monitor' });
   const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
   await parameter.fill('000521');
   await page.getByRole('button', { name: 'Review action' }).click();
@@ -943,7 +949,7 @@ test('live connection actions preserve the typed target and follow the receipt',
   expect(operations).toHaveLength(1);
   expect(operations[0]).toMatchObject({
     create: '*',
-    body: { submitted: true, action: { action: 'connect', parameter: '000521' },
+    body: { submitted: true, action: { action: 'connect', mode: 'monitor', parameter: '000521' },
       targets: [portId], expected_active_revision: 'fixture-1' },
   });
   expect(operations[0].path.slice(requestPath.length)).toMatch(/^[0-9a-f-]{36}\/$/);
@@ -981,7 +987,7 @@ test('live actions require a new review when the active revision or owner change
   await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
   expect(operations).toHaveLength(1);
   expect(operations[0].body).toEqual({
-    submitted: true, action: { action: 'connect', parameter: '000521' },
+    submitted: true, action: { action: 'connect', mode: 'transceive', parameter: '000521' },
     targets: [portId], expected_active_revision: 'fixture-2',
   });
 });
