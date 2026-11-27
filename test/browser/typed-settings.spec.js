@@ -123,12 +123,29 @@ test('port controls edit inherited values directly and Reset stages sparse remov
   await page.getByRole('button', { name: 'Review draft', exact: true }).click();
   await expect(gain).toHaveAccessibleDescription('Enter a number within the allowed range.');
   await gain.fill('-4.25');
+
+  const output = page.getByRole('spinbutton', { name: 'Receive output gain (dB)', exact: true });
+  const slider = page.getByRole('slider', { name: /^Adjust .*Receive output gain \(dB\)/ });
+  await expect(slider).toHaveValue('2');
+  await expect(output).toHaveValue('2');
+  await slider.press('ArrowUp');
+  const adjusted = await slider.inputValue();
+  expect(Number(adjusted)).toBeGreaterThan(2);
+  expect(Number(adjusted)).toBeLessThan(30);
+  await expect(output).toHaveValue(adjusted);
+  await slider.press('Tab');
+  await expect(output).toBeFocused();
   expect(calls).toHaveLength(0);
-  await reviewAndSave(page);
+
+  await page.getByRole('button', { name: 'Review draft', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect(page.getByText(/Active revision.*settings-2/)).toBeVisible();
   expect(calls).toEqual([{ etag: tag(1), body: [
     { op: 'add', path: '/configuration/enabled', value: true },
     { op: 'remove', path: '/configuration/input_gain_db' },
+    { op: 'replace', path: '/configuration/output_gain_db', value: Number(adjusted) },
   ] }]);
 
   await page.getByRole('button', { name: 'Reset to Defaults', exact: true }).click();

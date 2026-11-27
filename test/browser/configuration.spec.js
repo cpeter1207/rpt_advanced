@@ -23,7 +23,8 @@ const write = (type, schema) => ({
 });
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
-  normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false } = {}) {
+  normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false,
+  uncertainAudioWrite = false } = {}) {
   const calls = [];
   let revision = 1;
   let siteName = 'Fixture station';
@@ -128,6 +129,12 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       }
       revision++;
       audio = normalizeAudio(audio);
+      if (uncertainAudioWrite) return route.fulfill({ status: 503, contentType: media, json: {
+        error: 'durability_unknown', _links: {
+          self: link(audioPath), profile: link(profilePath('rx-audio')),
+          curies: [{ name: 'rpt', href: mount + '/rels/{rel}/', templated: true }],
+        },
+      } });
       return route.fulfill({ status: 202, json: receipt(audioPath, sitePath) });
     }
     if (method === 'PATCH' && pathname === interfacePath) {
@@ -245,6 +252,24 @@ test('a denied settings save focuses the alert and leaves the reviewed draft ope
     method: 'PATCH', pathname: audioPath, etag: validator(1), csrf: undefined,
     body: [{ op: 'replace', path: '/configuration/enabled', value: false }],
   }]);
+});
+
+test('a save with uncertain durability can be checked against current settings without another write', async ({ page }) => {
+  const calls = await installAuthoring(page, { uncertainAudioWrite: true });
+  await saveAudioChange(page);
+
+  const warning = page.getByRole('alert').getByText(
+    'The controller could not confirm the saved state. Review the current configuration before trying again.',
+    { exact: true });
+  await expect(warning).toBeFocused();
+  await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
+  await page.getByRole('link', { name: 'Overview', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+  await page.getByRole('link', { name: 'Configuration', exact: true }).click();
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
+  await expect(panel.getByRole('checkbox', { name: 'Enable receive audio', exact: true })).not.toBeChecked();
+  await expect(panel.getByRole('button', { name: 'Review draft', exact: true })).toBeDisabled();
+  expect(calls).toHaveLength(1);
 });
 
 test('a stale save blocks another write until the current settings can be reviewed', async ({ page }) => {
@@ -421,7 +446,7 @@ test('create and remove a port through the advertised collection and member', as
   await page.getByRole('button', { name: 'Confirm resource removal' }).click();
   try {
     await expect.poll(() => refreshRequested).toBe(true);
-    await expect(port).toBeVisible();
+    await expect(port).toHaveCount(0);
     await expect(page.getByText(/Desired revision.*fixture-3/)).toHaveCount(1);
   } finally {
     rosterRefresh.resolve();
