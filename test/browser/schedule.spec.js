@@ -170,3 +170,34 @@ test('adding an event leaves its optional end blank and submits only entered set
   await draft.getByRole('button', { name: 'Create member', exact: true }).click();
   await expect.poll(() => calls).toEqual([{ key: 'evening-net', start: { at, macro: 'notice' } }]);
 });
+
+test('adding an end time requires its end macro before a scheduled event can be saved', async ({ page }) => {
+  const calls = await scheduledEvent(page, {
+    start: { at: 'every day at 19:00 in America/Chicago', macro: 'notice' },
+  });
+  const end = page.getByRole('group', { name: 'End', exact: true });
+  const endTime = end.getByRole('textbox', { name: 'End time', exact: true });
+  const endMacro = end.getByRole('textbox', { name: 'End macro', exact: true });
+  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  await expect(endMacro).toHaveJSProperty('required', false);
+
+  const at = 'every day at 20:00 in America/Chicago';
+  await endTime.fill(at);
+  await review.click();
+  const macroError = page.getByRole('alert').getByRole('link', { name: 'End macro', exact: true });
+  await expect(macroError).toBeVisible();
+  await macroError.click();
+  await expect(endMacro).toBeFocused();
+  await expect(endMacro).toHaveAccessibleDescription('Provide a value for this field.');
+  await expect(endTime).toHaveValue(at);
+  expect(calls).toHaveLength(0);
+
+  await endMacro.fill('notice');
+  await review.click();
+  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => calls).toEqual([{ etag: '"event-draft"', body: [
+    { op: 'add', path: '/end', value: { at, macro: 'notice' } },
+  ] }]);
+});
