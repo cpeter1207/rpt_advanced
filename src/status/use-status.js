@@ -1,20 +1,23 @@
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { loadSnapshot, selectStatusUrl, statusSelection, statusStream } from './wire.js';
 
-const empty = { cut: null, phase: 'unavailable', lastEvent: null };
+const empty = { cut: null, held: null, phase: 'unavailable', lastEvent: null };
 
 /** Replace the entire feed when the account, visible view, or selected scope changes. */
 export function useStatus({
   snapshotHref, streamHref, portId, portIds, view, accountKey, onUnauthorized,
 }) {
   const selectionKey = JSON.stringify(statusSelection({ portId, portIds, view }));
-  const key = JSON.stringify([accountKey, view, selectionKey, snapshotHref, streamHref]);
+  const key = JSON.stringify([accountKey, view, portId, selectionKey, snapshotHref, streamHref]);
   const [generation, restart] = useReducer((value) => value + 1, 0);
   const [state, setState] = useState(empty);
+  const requestedRefresh = useRef(null);
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
 
   useEffect(() => {
+    const refreshing = requestedRefresh.current === key;
+    requestedRefresh.current = null;
     if (selectionKey === 'null' || !snapshotHref) return;
     const selection = JSON.parse(selectionKey);
     const base = window.location.href;
@@ -22,12 +25,14 @@ export function useStatus({
     let timer;
     let socket;
 
-    function update(next) {
-      if (!controller.signal.aborted) {
-        setState((current) => ({
-          ...(current.key === key ? current : empty), ...next, key,
-        }));
-      }
+    function update(next, refreshedAt) {
+      if (controller.signal.aborted) return;
+      setState((current) => {
+        const scoped = current.key === key ? current : empty;
+        const held = refreshedAt != null && scoped.held
+          ? { cut: next.cut, at: refreshedAt, stale: false } : scoped.held;
+        return { ...scoped, held, ...next, key };
+      });
     }
 
     function closeSocket() {
@@ -37,8 +42,12 @@ export function useStatus({
       socket = null;
     }
 
+    function retire(phase) {
+      update({ phase, cut: null, held: null, lastEvent: null });
+    }
+
     function endSession() {
-      update({ phase: 'unauthorized', cut: null, lastEvent: null });
+      retire('unauthorized');
       unauthorized.current?.();
     }
 
@@ -74,30 +83,34 @@ export function useStatus({
         const { cut, event } = next;
         const removed = portId && event?.kind === 'port.removed' && event.scope.port_id === portId
           && !cut.status.ports?.[portId];
-        update({ cut, phase: removed ? 'removed' : 'live', ...(event ? { lastEvent: event } : {}) });
-        if (removed) closeSocket();
+        if (removed) {
+          retire('removed');
+          closeSocket();
+        } else {
+          update({ cut, phase: 'live', ...(event ? { lastEvent: event } : {}) });
+        }
       };
     }
 
-    async function connect() {
+    async function connect(refreshHeld = false) {
       try {
         const source = selectStatusUrl(snapshotHref, base, selection);
         const cut = await loadSnapshot(source, selection, { signal: controller.signal });
         if (controller.signal.aborted) return;
-        update({ phase: 'snapshot', cut, lastEvent: null });
+        update({ phase: 'snapshot', cut, lastEvent: null }, refreshHeld ? performance.now() : undefined);
         const target = streamHref === false ? null : streamHref ?? cut._links?.['rpt:status-stream']?.href;
         if (target) subscribe(target, source);
       } catch (error) {
         if (controller.signal.aborted) return;
         if (error.status === 401) endSession();
-        else if (error.status === 403) update({ phase: 'denied', cut: null, lastEvent: null });
-        else if (error.status === 404 && portId) update({ phase: 'removed' });
+        else if (error.status === 403) retire('denied');
+        else if (error.status === 404 && portId) retire('removed');
         else retry();
       }
     }
 
     update({ phase: 'loading', lastEvent: null });
-    connect();
+    connect(refreshing);
     return () => {
       controller.abort();
       clearTimeout(timer);
@@ -109,8 +122,21 @@ export function useStatus({
   const scoped = state.key === key && enabled ? state : { ...empty, phase: enabled ? 'loading' : 'unavailable' };
   function refresh() {
     if (!enabled) return;
+    requestedRefresh.current = key;
     setState((current) => ({ ...current, phase: 'loading' }));
     restart();
   }
-  return { ...scoped, refresh };
+  function togglePause() {
+    if (!scoped.cut) return;
+    const held = { cut: scoped.cut, at: performance.now(), stale: scoped.phase === 'stale' };
+    setState((current) => current.key === key && current.cut
+      ? { ...current, held: current.held ? null : held, lastEvent: null }
+      : current);
+  }
+  // Continue admitting the live transport while presenting a fixed cut for inspection.
+  const { cut, held, lastEvent, phase } = scoped;
+  return {
+    cut: held?.cut ?? cut, phase, lastEvent: held ? null : lastEvent, pausedAt: held?.at,
+    stale: held?.stale ?? (phase === 'stale'), refresh, togglePause,
+  };
 }

@@ -14,6 +14,9 @@ status-age-value = { $age ->
     [one] { $age } second old
    *[other] { $age } seconds old
     }
+status-feed-paused = Automatic status updates paused. Showing the last captured status.
+status-pause = Pause status updates
+status-resume = Resume status updates
 status-refresh = Refresh status
 status-announce-events = Announce connection changes and observation failures
 status-event-link-connected = A link connected.

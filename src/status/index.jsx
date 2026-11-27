@@ -97,7 +97,7 @@ export function RadioStatus({ status, portId, media, ...localization }) {
           <Fields record={record} fields={['category', 'audience', 'phase', 'quality', 'reason']} display={display} />
         </li>)}</ul>
       </section>}
-      <Meters key={portId} cut={status.cut} phase={status.phase} portId={portId} display={display} media={media} />
+      <Meters key={portId} cut={status.cut} stale={status.stale} pausedAt={status.pausedAt} portId={portId} display={display} media={media} />
     </>}
   </div>;
 }
@@ -188,7 +188,7 @@ export function Diagnostics({ status, portId, mode, ...localization }) {
     <Equipment equipment={portId ? port?.equipment : site?.equipment} display={display} Heading="h2" />
     {portId && <>
       {status.cut && <Connections port={port} display={display} transport />}
-      <Meters key={portId} cut={status.cut} phase={status.phase} portId={portId} display={display} />
+      <Meters key={portId} cut={status.cut} stale={status.stale} pausedAt={status.pausedAt} portId={portId} display={display} />
     </>}
   </div>;
 }

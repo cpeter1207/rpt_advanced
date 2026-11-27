@@ -31,7 +31,7 @@ function stageName({ graph, stage, signal }, { t }) {
 }
 
 /** Inspect a current or frozen meter without announcing incoming samples. */
-export function Meters({ cut, portId, phase, display, media }) {
+export function Meters({ cut, portId, stale, pausedAt, display, media }) {
   const { t, field, text, number } = display;
   const selectId = useId();
   const meterId = useId();
@@ -40,7 +40,7 @@ export function Meters({ cut, portId, phase, display, media }) {
   const [announcement, setAnnouncement] = useState(null);
   const [timed, setTimed] = useState(null);
   const timeline = media?.timeline;
-  const now = useClock(timeline && !frozen ? 50 : 250);
+  const now = useClock(timeline && !frozen ? 50 : 250, pausedAt);
   const view = frozen?.cut ?? cut;
   const stages = meterStages(view?.status?.ports?.[portId]);
   const chosen = stages.find(({ key }) => picked === key)
@@ -49,7 +49,7 @@ export function Meters({ cut, portId, phase, display, media }) {
   const graph = chosen?.sourceGraph;
   const correlated = graph?.media_correlation != null;
   useEffect(() => {
-    if (!timeline || frozen) return;
+    if (!timeline || frozen || pausedAt != null) return;
     const result = timeline.meter(raw, graph, now);
     if (!raw || !correlated) {
       setTimed(null);
@@ -59,16 +59,16 @@ export function Meters({ cut, portId, phase, display, media }) {
       && previous.timeline === timeline && previous.result.quality === result.quality
       && previous.result.eligible?.reading === result.eligible?.reading
       ? previous : { raw, graph, timeline, result });
-  }, [timeline, raw, graph, now, correlated, frozen]);
+  }, [timeline, raw, graph, now, correlated, frozen, pausedAt]);
 
-  const timing = timed?.raw === raw && timed?.graph === graph && timed?.timeline === timeline
-    ? timed?.result : undefined;
+  const timing = timed?.raw === raw && timed?.graph === graph
+    && (pausedAt != null || timed?.timeline === timeline) ? timed?.result : undefined;
   const levels = frozen?.levels ?? (correlated
-    ? playbackLevels(raw, timing ?? { quality: timeline && raw ? 'pending' : 'unaligned' })
+    ? playbackLevels(raw, timing ?? { quality: pausedAt == null && timeline && raw ? 'pending' : 'unaligned' })
     : { reading: raw });
   const { reading, alignment } = levels;
   const age = frozen?.age ?? readingAge(view, reading, now);
-  const quality = frozen?.quality ?? meterQuality(reading, age, phase === 'stale');
+  const quality = frozen?.quality ?? meterQuality(reading, age, stale);
   const entries = levelKeys.filter((key, index) => index < 4 || Object.hasOwn(reading ?? {}, key))
     .map((key) => [field(key), formatLevel(key, reading, display)]);
   entries.push([field('quality'), formatQuality(quality, display)]);

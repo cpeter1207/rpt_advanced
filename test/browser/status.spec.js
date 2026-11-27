@@ -74,6 +74,112 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await expect(page.getByText("Live status connected.")).toBeVisible();
 });
 
+async function liveStatus(page) {
+  const streams = [];
+  let snapshot;
+  let revision = "initial-status";
+  await page.routeWebSocket("**" + streamHref + "**", (socket) => {
+    streams.push(socket);
+    socket.send(JSON.stringify({
+      boot_id: "test-boot", type: "snapshot", seq: "1",
+      data: { ...snapshot, status: { ...snapshot.status, site: {
+        identity: { active_revision: streams.length === 1 ? revision : "new-stream-status" },
+      } } },
+    }));
+  });
+  await installFixture(page, {
+    resources: {
+      ["/api/v1/status/ports/" + port + "/"]: { _links: { "rpt:status-snapshot": { href: "/api/v1/status/snapshot/" } } },
+    },
+    statusSnapshot: (_, cut) => {
+      snapshot = { ...cut, status: { ...cut.status, site: { identity: { active_revision: revision } } },
+        _links: { "rpt:status-stream": { href: streamHref } } };
+      return snapshot;
+    },
+  });
+  return { streams, revise: (next) => { revision = next } };
+}
+
+function sendStatusEvent(socket, changes) {
+  socket.send(JSON.stringify({
+    boot_id: "test-boot", type: "event", seq: "2", state_cursor: "2", monotonic_ms: "100",
+    ...changes,
+  }));
+}
+
+test("status pause holds a scoped cut while live observations and manual refresh continue", async ({ page }) => {
+  const { streams, revise } = await liveStatus(page);
+  await page.goto("/?port=" + port);
+  await expect(page.getByText("initial-status", { exact: true })).toBeVisible();
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+
+  await page.getByRole("button", { name: "Pause status updates" }).press("Space");
+  const resume = page.getByRole("button", { name: "Resume status updates" });
+  await expect(resume).toBeFocused();
+  await expect(page.getByText("Automatic status updates paused. Showing the last captured status.")).toBeVisible();
+  sendStatusEvent(streams[0], {
+    scope: { site: true }, subject: { type: "site", id: "site" },
+    operation: "upsert", kind: "site.updated", data: { active_revision: "hidden-live-status" },
+  });
+  await expect(page.getByText("initial-status", { exact: true })).toBeVisible();
+  await resume.press("Space");
+  await expect(page.getByText("hidden-live-status", { exact: true })).toBeVisible();
+  const pause = page.getByRole("button", { name: "Pause status updates" });
+  await expect(pause).toBeFocused();
+  await pause.press("Space");
+
+  revise("manual-status");
+  await page.getByRole("button", { name: "Refresh status" }).press("Space");
+  await expect(page.getByText("Status snapshot refreshed.")).toBeVisible();
+  await expect.poll(() => streams.length).toBe(2);
+  await expect(page.getByText("manual-status", { exact: true })).toBeVisible();
+  await expect(page.getByText("new-stream-status", { exact: true })).toHaveCount(0);
+  await expect(resume).toBeVisible();
+
+  await resume.press("Space");
+  await expect(page.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(pause).toBeFocused();
+  await pause.press("Space");
+  await page.getByRole("link", { name: "Diagnostics" }).press("Enter");
+  await expect(pause).toBeVisible();
+  await page.getByRole("link", { name: "Overview" }).press("Enter");
+  await expect(pause).toBeVisible();
+  await expect(resume).toHaveCount(0);
+
+  await pause.press("Space");
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  await scope.selectOption("site");
+  await expect(pause).toBeVisible();
+  await scope.selectOption(port);
+  await expect(pause).toBeVisible();
+  await expect(resume).toHaveCount(0);
+});
+
+test("the live feed retires a selected port while its observations are paused", async ({ page }) => {
+  const { streams } = await liveStatus(page);
+  await page.goto("/?port=" + port);
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await page.getByRole("button", { name: "Pause status updates" }).press("Space");
+  sendStatusEvent(streams[0], {
+    scope: { port_id: port }, subject: { type: "port", id: port },
+    operation: "remove", kind: "port.removed", data: {},
+  });
+  await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
+  await expect(page.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Resume status updates" })).toHaveCount(0);
+});
+
+test("expired authorization clears the paused observations", async ({ page }) => {
+  const { streams } = await liveStatus(page);
+  await page.goto("/?port=" + port);
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await page.getByRole("button", { name: "Pause status updates" }).press("Space");
+  await streams[0].close({ code: 1008, reason: "authorization_expired" });
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByText("initial-status", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Resume status updates" })).toHaveCount(0);
+});
+
 test("a scoped status denial leaves authorized console navigation available", async ({ page }) => {
   await installFixture(page);
   await page.route("**/api/v1/status/snapshot/**", (route) =>

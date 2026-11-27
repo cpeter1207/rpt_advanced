@@ -24,13 +24,14 @@ export function useDisplay({ t, label, locale = 'en-US' }) {
 }
 
 /** Refresh age independently of wire events without creating live-region text. */
-export function useClock(interval = 1_000) {
+export function useClock(interval = 1_000, pausedAt) {
   const [now, setNow] = useState(() => performance.now());
   useEffect(() => {
+    if (pausedAt != null) return;
     const timer = setInterval(() => setNow(performance.now()), interval);
     return () => clearInterval(timer);
-  }, [interval]);
-  return now;
+  }, [interval, pausedAt]);
+  return pausedAt ?? now;
 }
 
 export function Fields({ record, fields, display }) {
@@ -56,11 +57,12 @@ const events = {
 
 export function Feed({ status, display, announce = false }) {
   const { t } = display;
-  const { cut, phase, lastEvent, refresh } = status;
+  const { cut, phase, lastEvent, pausedAt, refresh, togglePause } = status;
+  const paused = pausedAt != null;
   const [enabled, setEnabled] = useState(false);
   const [announcement, setAnnouncement] = useState('');
   const seen = useRef(null);
-  const now = useClock();
+  const now = useClock(1_000, pausedAt);
   const age = readingAge(cut, cut, now);
   const eventId = Object.hasOwn(events, lastEvent?.kind) ? events[lastEvent.kind] : null;
   useEffect(() => {
@@ -79,10 +81,14 @@ export function Feed({ status, display, announce = false }) {
   }, [phase, refreshing, t]);
   const feedback = t(`status-feed-${phase}`);
   const failure = ['stale', 'removed', 'unauthorized', 'denied'].includes(phase);
-  const showAge = age != null && phase !== 'live';
+  const showAge = age != null && (paused || phase !== 'live');
   return <div className="status-feed">
-    <p role={failure ? 'alert' : undefined}>{feedback}</p>
+    {(!paused || failure || phase === 'loading') && <p role={failure ? 'alert' : undefined}>{feedback}</p>}
+    <div role="status">{paused ? t('status-feed-paused') : ''}</div>
     {showAge && <p>{t('status-age-value', { age: Math.round(age / 100) / 10 })}</p>}
+    {cut && <button type="button" onClick={togglePause}>
+      {t(paused ? 'status-resume' : 'status-pause')}
+    </button>}
     {phase !== 'unavailable' && <button type="button" onClick={() => {
       setRefreshing(true);
       setRefreshAnnouncement('');
