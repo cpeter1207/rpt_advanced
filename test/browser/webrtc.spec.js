@@ -279,6 +279,54 @@ test("signing out releases the active talk lease when HAL cleanup cannot complet
   await expect(button("Stop transmitting")).toHaveCount(0)
 })
 
+test("status authorization expiry releases active WebRTC talk and focuses sign-in", async ({ page }) => {
+  const streamHref = "/api/v1/status/stream/"
+  let stream
+  let snapshot
+  await page.routeWebSocket("**" + streamHref + "**", socket => {
+    stream = socket
+    stream.send(JSON.stringify({ boot_id: snapshot.boot_id, type: "snapshot", seq: "1", data: snapshot }))
+  })
+  await installRadio(page, { statusSnapshot: (_scope, cut) => {
+    snapshot = { ...cut, _links: { "rpt:status-stream": { href: streamHref } } }
+    return snapshot
+  } })
+  await page.goto("/?view=radio&port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  await expect.poll(() => Boolean(stream)).toBe(true)
+
+  const button = name => page.getByRole("button", { name, exact: true })
+  const radioState = () => page.evaluate(() => window.radioFixture.state())
+  await button("Connect to transmit").click()
+  await expect(button("Start transmitting")).toBeEnabled()
+  await button("Start transmitting").press("Enter")
+  await expect.poll(async () => (await radioState()).requests.length).toBe(1)
+  await page.evaluate(() => window.radioFixture.grants())
+  await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+  await page.evaluate(() => window.radioFixture.observe())
+  await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(0)
+  expect((await radioState()).microphoneEnabled).toBe(true)
+  await expect(button("Stop transmitting")).toBeFocused()
+
+  const closeMember = url => url.pathname === member && url.searchParams.has("ice_generation")
+  await page.route(closeMember, route => route.fulfill({ status: 401, json: { code: "unauthorized" } }))
+  const closed = page.waitForResponse(response => response.request().method() === "DELETE" &&
+    closeMember(new URL(response.url())))
+  await stream.close({ code: 1008, reason: "authorization_expired" })
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeFocused()
+  expect((await closed).status()).toBe(401)
+  await expect(page.getByRole("region", { name: "Radio connection", exact: true })).toHaveCount(0)
+  await expect.poll(async () => (await radioState()).releases).toEqual([
+    { type: "release_talk", grant: "1", epoch: "1" },
+  ])
+  expect((await radioState()).microphoneEnabled).toBe(false)
+  // An unordered packet already in flight can arrive within its lifetime.
+  await page.waitForTimeout(100)
+  const leases = (await radioState()).leases.length
+  await page.waitForTimeout(100)
+  expect((await radioState()).leases).toHaveLength(leases)
+})
+
 test.describe("radio touch", () => {
   test.use({ hasTouch: true })
 
