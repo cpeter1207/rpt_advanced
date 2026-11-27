@@ -7,6 +7,7 @@ test('creating and removing a sibling keeps the original message draft and valid
   const collection = site + 'telemetry/messages/';
   const opening = collection + '1b3b26be-300f-4de9-895e-bae6b70300f5/';
   const closing = collection + '7e7c931a-8af5-496f-8447-116859a79007/';
+  const retired = collection + '11c55eac-5093-4360-9afd-2db3efab4436/';
   const openapi = api + '/openapi.json';
   const profile = api + '/profiles/message/';
   const schema = api + '/schemas/message/';
@@ -18,6 +19,7 @@ test('creating and removing a sibling keeps the original message draft and valid
     properties: { ...document.properties, key: { type: 'string', minLength: 1 } }, required: ['key', 'configuration'] };
   const writes = [];
   const openingReads = [];
+  let retiredReads = 0;
   const original = { key: 'net-opening', configuration: { content: 'Original opening message' }, etag: '"opening-1"' };
   const messages = new Map([[opening, { ...original }]]);
   let revision = 1;
@@ -43,9 +45,15 @@ test('creating and removing a sibling keeps the original message draft and valid
     const method = request.method();
     const etag = request.headers()['if-match'];
     if (method === 'GET') {
-      if (path === collection) return route.fulfill({ headers: { ETag: '"messages-' + revision + '"' }, json: {
-        _links: { self: link(collection), item: [...messages.keys()].map(link) },
-      } });
+      if (path === collection) {
+        const listed = [...messages.keys()];
+        // This member is removed by another operator between collection and member reads.
+        if (revision === 2) listed.push(retired);
+        return route.fulfill({ headers: { ETag: '"messages-' + revision + '"' }, json: {
+          _links: { self: link(collection), item: listed.map(link) },
+        } });
+      }
+      if (path === retired) retiredReads++;
       const current = messages.get(path);
       if (!current) return route.fulfill({ status: 404, json: { error: 'not_found' } });
       if (path === opening) openingReads.push(current.etag);
@@ -89,6 +97,9 @@ test('creating and removing a sibling keeps the original message draft and valid
   await panel.getByRole('button', { name: 'Create member', exact: true }).click();
 
   await expect(roster.getByRole('option', { name: 'net-closing' })).toBeAttached();
+  await expect(roster.getByRole('option')).toHaveCount(2);
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  expect(retiredReads).toBe(1);
   await expect(field).toHaveValue('Unsaved opening draft');
   await roster.selectOption({ label: 'net-closing' });
   await expect(field).toHaveValue('Closing message');

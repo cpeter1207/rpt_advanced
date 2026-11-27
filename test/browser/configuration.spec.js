@@ -23,7 +23,7 @@ const write = (type, schema) => ({
 });
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
-  normalizeAudio = value => value, configuredPort = false, beforePortRead } = {}) {
+  normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false } = {}) {
   const calls = [];
   let revision = 1;
   let siteName = 'Fixture station';
@@ -119,6 +119,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       return route.fulfill({ status: 202, json: receipt(sitePath, mount + '/') });
     }
     if ((method === 'PATCH' || method === 'PUT') && pathname === audioPath) {
+      if (denyAudioWrite) return route.fulfill({ status: 403, json: { error: 'forbidden' } });
       if (method === 'PUT') audio = body.configuration;
       else for (const { op, path, value } of body) {
         const key = path.split('/').at(-1);
@@ -228,6 +229,23 @@ async function saveAudioChange(page) {
   await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
 }
+
+test('a denied settings save focuses the alert and leaves the reviewed draft open', async ({ page }) => {
+  const calls = await installAuthoring(page, { denyAudioWrite: true });
+  await saveAudioChange(page);
+
+  const denied = page.getByRole('alert').getByText('The controller denied this request.', { exact: true });
+  await expect(denied).toBeFocused();
+  const enable = page.getByRole('checkbox', { name: 'Enable receive audio', exact: true });
+  await expect(enable).toBeEnabled();
+  await expect(enable).not.toBeChecked();
+  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
+  await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
+  expect(calls).toEqual([{
+    method: 'PATCH', pathname: audioPath, etag: validator(1), csrf: undefined,
+    body: [{ op: 'replace', path: '/configuration/enabled', value: false }],
+  }]);
+});
 
 test('a stale save blocks another write until the current settings can be reviewed', async ({ page }) => {
   let readable = false;

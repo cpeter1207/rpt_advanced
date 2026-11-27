@@ -164,6 +164,11 @@ test('service account setup is port-only and site permanent links remain availab
   await expect(creation.getByRole('button', { name: /Override/ })).toHaveCount(0);
   await creation.getByRole('textbox', { name: 'Callsign', exact: true }).fill('N0CALL');
   await creation.getByRole('spinbutton', { name: 'Node number', exact: true }).fill('5712');
+  const latitude = creation.getByRole('spinbutton', { name: 'Latitude', exact: true });
+  await latitude.fill('0');
+  await expect(latitude).toHaveValue('0');
+  await latitude.clear();
+  await expect(latitude).toHaveValue('');
   await creation.getByRole('combobox', { name: /Change.*Password/ }).selectOption('replace');
   await creation.getByLabel('Password', { exact: true }).fill(replacement);
   await creation.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
