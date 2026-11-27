@@ -493,7 +493,8 @@ export function Editor({ api, entry, initial, info, t, label, create = false, on
         {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
           schema={info.schema} draft={settingsDraft.display} effective={effectiveFields} direct={direct} authored={localDraft}
           sources={effective?.body?.meta?.sources} profile={profile} t={t} label={label} api={api}
-          base={resource.url} update={update} readOnly={!writable} fieldMessages={fieldMessages} showSetting={showSetting}
+          base={resource.url} update={update} readOnly={!writable} creating={create}
+          fieldMessages={fieldMessages} showSetting={showSetting}
           clearFieldError={updateFieldError} /> : null}
         {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
           field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}

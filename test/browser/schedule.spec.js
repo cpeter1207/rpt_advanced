@@ -129,3 +129,44 @@ test('the controller-start trigger changes only the start occurrence', async ({ 
     { op: 'replace', path: '/start/at', value: 'controller_start' },
   ] }]);
 });
+
+test('adding an event leaves its optional end blank and submits only entered settings', async ({ page }) => {
+  const openapi = api + 'openapi.json';
+  const event = $defs.event;
+  const create = { ...event, title: 'event-collection-create',
+    properties: { ...event.properties, key: { type: 'string' } }, required: ['key'],
+    $defs: { eventStartBoundary: $defs.eventStartBoundary, eventBoundary: $defs.eventBoundary,
+      eventWarning: $defs.eventWarning, hronExpression: $defs.hronExpression } };
+  const calls = [];
+  await installFixture(page, { resources: {
+    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: { 'rpt:events': link(events) } },
+    [openapi]: { servers: [{ url: api }], paths: { '/configuration/site/schedule/events/': {
+      get: {}, post: { requestBody: { content: { 'application/hal+json': { schema: create } } } },
+    } } },
+  } });
+  await page.route('**' + events, route => {
+    const request = route.request();
+    if (request.method() === 'GET') return route.fulfill({ headers: { ETag: '"event-collection"' }, json: {
+      configuration: { members: [] }, _links: { self: link(events), item: [] },
+    } });
+    calls.push(request.postDataJSON());
+    return route.fulfill({ status: 201, json: { desired_revision: 'new-event', _links: { up: link(events) } } });
+  });
+  await page.goto('/?view=configuration');
+  const section = await openConfigurationTask(page, 'Messages & Automation', 'Events');
+  await section.getByRole('button', { name: 'Add scheduled event', exact: true }).click();
+  const draft = section.getByRole('group', { name: 'New member settings' });
+  await expect(draft.getByRole('button', { name: /Override/ })).toHaveCount(0);
+  await expect(draft.getByRole('textbox', { name: 'Key', exact: true })).toHaveJSProperty('required', true);
+  const end = draft.getByRole('textbox', { name: 'End time', exact: true });
+  await expect(end).toHaveValue('');
+  await expect(end).toHaveJSProperty('required', false);
+  await draft.getByRole('textbox', { name: 'Key', exact: true }).fill('evening-net');
+  const at = 'every day at 19:00 in America/Chicago';
+  await draft.getByRole('textbox', { name: 'Start time', exact: true }).fill(at);
+  await draft.getByRole('textbox', { name: 'Start macro', exact: true }).fill('notice');
+  await draft.getByRole('button', { name: 'Review draft', exact: true }).click();
+  await draft.getByRole('button', { name: 'Create member', exact: true }).click();
+  await expect.poll(() => calls).toEqual([{ key: 'evening-net', start: { at, macro: 'notice' } }]);
+});

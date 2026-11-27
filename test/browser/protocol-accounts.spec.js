@@ -161,9 +161,8 @@ test('service account setup is port-only and site permanent links remain availab
   expect(writes).toHaveLength(0);
   await add.press('Enter');
   const creation = page.getByRole('group', { name: 'New member settings' });
-  await creation.getByRole('button', { name: /^Override.*Callsign/ }).press('Enter');
+  await expect(creation.getByRole('button', { name: /Override/ })).toHaveCount(0);
   await creation.getByRole('textbox', { name: 'Callsign', exact: true }).fill('N0CALL');
-  await creation.getByRole('button', { name: /^Override.*Node number/ }).press('Enter');
   await creation.getByRole('spinbutton', { name: 'Node number', exact: true }).fill('5712');
   await creation.getByRole('combobox', { name: /Change.*Password/ }).selectOption('replace');
   await creation.getByLabel('Password', { exact: true }).fill(replacement);

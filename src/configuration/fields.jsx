@@ -30,7 +30,7 @@ export function FieldError({ id, message }) {
   return message ? <p id={id + '-error'} className="config-field-error">{message}</p> : null;
 }
 
-function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldError, firstScanRows, scanRow, ...inputProps }) {
+function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldError, firstScanRows, scanRow, omitBlank, ...inputProps }) {
   const field = useRef(null);
   const uncommittedNumber = useRef(undefined);
   const { exclusiveMinimum, exclusiveMaximum } = schema;
@@ -63,6 +63,11 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
   const edit = input => {
     const number = input.valueAsNumber;
     const valid = validate(input);
+    if (omitBlank && input.value === '' && input.validity.valid) {
+      uncommittedNumber.current = undefined;
+      update(undefined);
+      return;
+    }
     uncommittedNumber.current = valid ? undefined : number;
     if (valid) update(number);
   };
@@ -123,7 +128,9 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   const calendarOnly = !startupAllowed && recurrence?.not?.const === 'controller_start';
   const occurrenceRequired = path.length !== 2 || path[0] !== 'end' || context.endPresent;
   const message = context.fieldMessages?.get(id);
-  const common = { id, required: required || (value !== undefined && schema.minLength > 0),
+  const omitBlank = context.creating && !required;
+  const editText = next => update(omitBlank && next === '' ? undefined : next);
+  const common = { id, required: required || (!omitBlank && value !== undefined && schema.minLength > 0),
     ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
   let input;
   if (recurrence) {
@@ -131,9 +138,9 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     const pattern = calendarOnly ? '(?!controller_start$)(?:' + (expression ?? '.*') + ')'
       : startupAllowed && expression ? '(?:controller_start|' + expression + ')' : expression;
     input = <input {...common} type="text" value={value ?? ''}
-      required={occurrenceRequired && (required || recurrence.minLength > 0)}
+      required={occurrenceRequired && (required || (!context.unenteredCreateGroup && recurrence.minLength > 0))}
       minLength={recurrence.minLength} maxLength={recurrence.maxLength} pattern={pattern}
-      onChange={event => update(event.target.value)} />;
+      onChange={event => editText(event.target.value)} />;
   } else if (choices) {
     const selected = choices.findIndex(choice => Object.is(choice, value));
     const unavailable = selected < 0 && value !== undefined && context.pinChoice;
@@ -142,10 +149,11 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
       value={selected < 0 ? (placeholder ? '' : 'current') : selected}
       onChange={event => {
         const next = event.target.value;
-        if (next !== 'current' && next !== '') update(choices[Number(next)]);
+        if (next === '' && omitBlank) update(undefined);
+        else if (next !== 'current' && next !== '') update(choices[Number(next)]);
       }}>
       {selected === -1 && !placeholder && <option value="current">{optionText(value)}</option>}
-      {placeholder && <option value="" disabled>{unavailable
+      {(placeholder || omitBlank) && <option value="" disabled={!omitBlank}>{unavailable
         ? t('config-unavailable-pin-choice', { value: optionText(value) }) : t('config-choose')}</option>}
       {choices.map((choice, index) => <option key={index} value={index}>{optionText(choice)}</option>)}
     </select>;
@@ -153,9 +161,10 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     const code = value?.slice(0, -1) ?? '';
     const polarity = value?.at(-1) === 'I' ? 'I' : 'N';
     input = <>
-      <input {...common} type="text" inputMode="numeric" pattern="[0-7]{3}" value={code} required
-        onChange={event => update(event.target.value + polarity)} />
-      <select aria-label={t('config-dcs-polarity')} value={polarity}
+      <input {...common} type="text" inputMode="numeric" pattern="[0-7]{3}" value={code}
+        required={!omitBlank || code !== ''}
+        onChange={event => editText(event.target.value === '' && omitBlank ? '' : event.target.value + polarity)} />
+      <select aria-label={t('config-dcs-polarity')} value={polarity} disabled={omitBlank && !code}
         onChange={event => update(code + event.target.value)}>
         <option value="N">{t('config-normal-polarity')}</option>
         <option value="I">{t('config-inverted-polarity')}</option>
@@ -170,10 +179,11 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     const presets = tone ? root.$defs?.ctcssTone?.enum ?? ctcssTonePresets : undefined;
     input = <Numeric key={type} {...common} schema={schema} keyName={keyName} value={value} update={update} name={name} t={t}
       firstScanRows={context.firstScanRows} scanRow={path.at(-1)}
-      presets={presets} required={required || value !== undefined} clearFieldError={context.clearFieldError} />;
+      presets={presets} omitBlank={omitBlank} required={required || (!omitBlank && value !== undefined)}
+      clearFieldError={context.clearFieldError} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
-      onChange: event => update(event.target.value) };
+      onChange: event => editText(event.target.value) };
     input = multiline || ['message', 'template'].includes(keyName) ? <textarea {...props} />
       : <input type="text" {...props} pattern={inputPattern(schema)}
         inputMode={keyName === 'node_number' || schema.pattern?.startsWith('^[0-9]') ? 'numeric' : undefined} />;
@@ -315,7 +325,8 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
       const inherited = fieldsAt(effective, [key]);
       return <Field key={key} node={node} path={tokens} name={name} value={fieldsAt(value, [key])}
         effective={inherited} context={fieldContext}
-        required={(schema.required ?? []).includes(key) || (inherited === undefined && active.required?.includes(key))}
+        required={!context.unenteredCreateGroup && ((schema.required ?? []).includes(key)
+          || (inherited === undefined && active.required?.includes(key)))}
         update={next => update(tokens, next)} />;
     })}
     {!context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties) &&
@@ -324,11 +335,12 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   </>;
 }
 
-function CommandChoice({ options, value, update, path, name, context }) {
+function CommandChoice({ options, value, update, path, name, context, required }) {
   const id = useId();
   const { t, label, profile, root } = context;
   const message = context.fieldMessages?.get(id);
   const action = value?.action;
+  const omitBlank = context.creating && !required;
   const variants = options.get(action) ?? [];
   const exact = variant => Object.entries(variant.properties).every(([key, v]) => {
     const node = schemaNode(root, v);
@@ -350,11 +362,12 @@ function CommandChoice({ options, value, update, path, name, context }) {
   return <fieldset>
     <legend>{name}</legend>
     <label htmlFor={id}>{t('config-action')}</label>{' '}
-    <select id={id} {...fieldErrorAttributes(id, message)} required value={options.has(action) ? action : ''} onChange={event => {
+    <select id={id} {...fieldErrorAttributes(id, message)} required={!omitBlank} value={options.has(action) ? action : ''} onChange={event => {
       setVariantIndex(null);
-      update(create(options.get(event.target.value)[0]));
+      const next = event.target.value;
+      update(next ? create(options.get(next)[0]) : undefined);
     }}>
-      <option value="" disabled>{t('config-choose')}</option>
+      <option value="" disabled={!omitBlank}>{t('config-choose')}</option>
       {[...options.keys()].map(option => <option key={option} value={option}>{actionName(option)}</option>)}
     </select>
     <FieldError id={id} message={message} />
@@ -417,25 +430,29 @@ function InactiveField({ name, context, update }) {
     <label htmlFor={id}>{name}</label>{' '}
     <select id={id} required value="" {...fieldErrorAttributes(id, message)} onChange={() => update(undefined)}>
       <option value="" disabled>{t(context.editableAll ? 'config-action-field-inactive' : 'config-field-inactive', { name })}</option>
-      <option value="remove">{context.editableAll || context.direct ? t('config-remove') : t('config-inherit-field', { name })}</option>
+      <option value="remove">{t('config-remove')}</option>
     </select>
     <FieldError id={id} message={message} />
   </div>;
 }
 
-function PinAddress({ variants, name, path, value, update, context }) {
+function PinAddress({ variants, name, path, value, update, context, required }) {
   const id = useId();
   const { label, profile, t } = context;
   const address = isObject(value) ? value : {};
+  const omitBlank = context.creating && !required;
   const selected = variants.find(branch => branch.properties.domain.const === address.domain);
   const message = context.fieldMessages?.get(id);
   const domainLabel = value => label({ profile, pointer: pointer([...path, 'domain']), key: 'domain', value });
   return <fieldset>
     <legend>{name}</legend>
     <label htmlFor={id}>{domainLabel() ?? name}</label>{' '}
-    <select id={id} required value={selected ? address.domain : ''} {...fieldErrorAttributes(id, message)}
-      onChange={event => update({ ...address, domain: event.currentTarget.value })}>
-      <option value="" disabled>{t('config-choose')}</option>
+    <select id={id} required={!omitBlank} value={selected ? address.domain : ''} {...fieldErrorAttributes(id, message)}
+      onChange={event => {
+        const domain = event.currentTarget.value;
+        update(domain ? { ...address, domain } : undefined);
+      }}>
+      <option value="" disabled={!omitBlank}>{t('config-choose')}</option>
       {variants.map(({ properties }) => {
         const domain = properties.domain.const;
         return <option key={domain} value={domain}>{domainLabel(domain) ?? domain}</option>;
@@ -459,56 +476,43 @@ function Field({ node, path, name, value, effective, context, required, update }
   if (schema.const !== undefined) {
     return value !== undefined && <p>{name}{' · '}{valueText(value, t)}</p>;
   }
-  const local = value !== undefined;
-  const editable = !context.readOnly;
   const commandOptions = actionVariants(root, node);
   const children = schema.type === 'object' || schema.properties;
   if (children && !commandOptions.size) {
+    const childContext = context.creating && !required && value === undefined
+      ? { ...context, unenteredCreateGroup: true } : context;
     return <fieldset>
       <legend>{name}</legend>
-      <ObjectFields schema={schema} value={value} effective={effective} context={context}
+      <ObjectFields schema={schema} value={value} effective={effective} context={childContext}
         path={path} update={context.update} />
-      {editable && local && !required && !context.editableAll && !context.direct &&
-        <button type="button" onClick={() => update(undefined)}>{t('config-inherit-group', { name })}</button>}
     </fieldset>;
   }
   const scanMembers = scanMemberList(context, path.at(-1), schema);
-  const activate = () => {
-    if (effective !== undefined) return update(structuredClone(effective));
-    update(scanMembers ? [null] : fieldDefault(root, schema));
-  };
   const inherited = <EffectiveValue context={context} effective={effective} path={path} />;
-  if (!editable) return <div><strong>{name}</strong>{effective !== undefined ? inherited :
+  if (context.readOnly) return <div><strong>{name}</strong>{effective !== undefined ? inherited :
     <p>{valueText(value, t) ?? t('config-not-set')}</p>}</div>;
-  if (!local && !context.editableAll && !required && !context.direct) {
-    return <div>
-      <strong>{name}</strong>{inherited}
-      <button type="button" onClick={activate}>{t('config-override-field', { name })}</button>
-    </div>;
-  }
-  const clear = local && !required && !context.editableAll && !context.direct;
   const pinDomains = path.at(-1) === 'pin' ? (schema.oneOf ?? []).map(branch => schemaNode(root, branch)) : [];
   let editor;
   if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
     update={update} context={context} path={path} name={name} scanMembers={scanMembers} />;
   else if (commandOptions.size) editor = <CommandChoice options={commandOptions}
-    value={value} update={update} path={path} name={name} context={context} />;
+    value={value} update={update} path={path} name={name} context={context} required={required} />;
   else if (pinDomains.length && pinDomains.every(branch => branch.type === 'object' &&
       typeof branch.properties?.domain?.const === 'string' && branch.properties.pin)) {
-    editor = <PinAddress variants={pinDomains} name={name} path={path} value={value} update={update} context={context} />;
+    editor = <PinAddress variants={pinDomains} name={name} path={path} value={value}
+      update={update} context={context} required={required} />;
   }
   else editor = <Scalar schema={schema} keyName={String(path.at(-1))} name={name} path={path}
     value={value} update={update} context={context} required={required}
     multiline={['#/$defs/messageTemplate', '#/$defs/fluentPattern'].includes(node?.$ref)} />;
   return <div>
     {editor}{inherited}
-    {clear && <button type="button" onClick={() => update(undefined)}>{t('config-inherit-field', { name })}</button>}
   </div>;
 }
 
 /** Render known fields through their advertised schema and Fluent vocabulary. */
-export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting }) {
-  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting };
+export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting, creating }) {
+  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting, creating };
   if (!schema) return null;
   return <ObjectFields schema={schemaNode(schema, schema)} value={draft} effective={effective}
     context={context} path={[]} update={update} />;
