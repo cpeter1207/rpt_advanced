@@ -1,9 +1,16 @@
 # RPT Advanced Console
 
-The browser console manages an RPT Advanced controller, displays site and port
-status, and supports radio listening and push to talk through WebRTC. The app
-is a static React bundle backed by the controller's HAL API. Development uses
-an isolated fixture with synthetic controller data and audio.
+The console manages a single RPT Advanced repeater site. The repeater hardware
+normally serves the static React app through nginx. The console edits controller
+configuration, displays site and port status, and provides WebRTC listening and
+push to talk. Development uses an isolated fixture with synthetic controller
+data and audio.
+
+HAL link handling, configuration validation, status interpretation and the
+radio protocol have code paths independent of the React views. That boundary
+allows later evaluation for reuse by mobile clients. Review reuse rights and
+dependency licenses against [PROVENANCE.md](PROVENANCE.md) before sharing or
+distributing application code.
 
 ## Development
 
