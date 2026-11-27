@@ -9,6 +9,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
   const owner = useRef(null)
   const pressedEnter = useRef(null)
   const audio = useRef(null)
+  const microphoneStatus = useRef(null)
   const title = useId()
   const [state, setState] = useState(idle)
   const [playing, setPlaying] = useState(false)
@@ -110,11 +111,14 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       {transceive && <>
         <dl>
           <dt>{t("radio-microphone")}</dt>
-          <dd role="status">{t("radio-microphone-" + state.microphone)}</dd>
+          <dd ref={microphoneStatus} role="status" tabIndex={-1}>{t("radio-microphone-" + state.microphone)}</dd>
           <dt>{t("radio-talk")}</dt>
           <dd role="status">{t("radio-talk-" + state.talk)}</dd>
         </dl>
-        {microphoneRetry && <p><button type="button" onClick={() => owner.current?.openMicrophone()}>
+        {microphoneRetry && <p><button type="button" onClick={() => {
+          microphoneStatus.current?.focus()
+          owner.current?.openMicrophone()
+        }}>
           {t("radio-enable-microphone")}
         </button></p>}
         <p><button type="button" aria-disabled={!canToggle}

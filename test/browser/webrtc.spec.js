@@ -421,13 +421,25 @@ test("microphone permission denial leaves audio playable and allows a keyboard r
   await expect(button("Pause audio")).toBeVisible()
   await expect(page.getByText("Select Play audio to begin playback.")).toHaveCount(0)
 
-  await button("Enable microphone").press("Enter")
+  const connection = page.getByRole("region", { name: "Radio connection", exact: true })
+  const retry = button("Enable microphone")
+  await retry.focus()
+  await expect(retry).toBeFocused()
+  await page.keyboard.press("Enter")
   await expect(button("Start transmitting")).toBeEnabled()
-  await expect(button("Enable microphone")).toHaveCount(0)
+  await expect(retry).toHaveCount(0)
   await expect(button("Pause audio")).toBeVisible()
   expect(await radioState()).toMatchObject({
     microphoneRequests: 2, microphoneEnabled: false, requests: [], leases: [],
   })
+  await expect.poll(() => connection.evaluate(region => region.contains(region.ownerDocument.activeElement)),
+    { message: "Keep keyboard focus in the Radio connection after microphone retry" }).toBe(true)
+  const microphoneStatus = page.getByRole("region", { name: "Radio connection" })
+    .getByRole("status").filter({ hasText: /^Ready$/ })
+  await expect(microphoneStatus).toBeFocused()
+  await page.keyboard.press("Tab")
+  await expect(button("Start transmitting")).toBeFocused()
+  expect((await radioState()).requests).toHaveLength(0)
   await button("Pause audio").press("Enter")
   await expect(button("Play audio")).toBeVisible()
   await button("Disconnect").press("Enter")
