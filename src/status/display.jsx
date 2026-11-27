@@ -26,7 +26,11 @@ export function useDisplay({ t, label, locale = 'en-US' }) {
     }
     return label?.({ key, value }) ?? value;
   };
-  return { t, field, text, number };
+  const formatAge = milliseconds => {
+    const age = Math.round(milliseconds / 100) / 10;
+    return t('status-age-value', { age, value: number.format(age) });
+  };
+  return { t, field, text, number, formatAge };
 }
 
 /** Refresh age independently of wire events without creating live-region text. */
@@ -110,7 +114,7 @@ export function Feed({ status, display, announce = false, showLiveMessage = true
   return <div className="status-feed">
     {showFeedback && <p role={failure ? 'alert' : undefined}>{feedback}</p>}
     <div role="status">{paused ? t('status-feed-paused') : ''}</div>
-    {showAge && <p>{t('status-age-value', { age: Math.round(age / 100) / 10 })}</p>}
+    {showAge && <p>{display.formatAge(age)}</p>}
     {cut && <button type="button" onClick={togglePause}>
       {t(paused ? 'status-resume' : 'status-pause')}
     </button>}

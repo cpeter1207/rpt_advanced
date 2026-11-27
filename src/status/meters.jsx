@@ -78,9 +78,7 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
   const quality = frozen?.quality ?? meterQuality(reading, age, stale);
   const entries = levelKeys.filter((key, index) => index < 4 || Object.hasOwn(reading ?? {}, key))
     .map((key) => [field(key), formatLevel(key, reading, display)]);
-  if (reading && age !== null) entries.push([t('status-age'), t('status-age-value', {
-    age: Math.round(age / 100) / 10,
-  })]);
+  if (reading && age !== null) entries.push([t('status-age'), display.formatAge(age)]);
   if (reading?.signal_state && quality !== 'silence') {
     entries.push([field('signal_state'), text('signal_state', reading.signal_state)]);
   }

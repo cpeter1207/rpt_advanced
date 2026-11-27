@@ -23,6 +23,7 @@ for (const [path, source] of Object.entries(catalogs)) {
 }
 const locale = navigator.languages.flatMap((tag) => [tag, tag.split("-")[0]])
   .find((tag) => byLocale.has(tag)) ?? "en-US";
+const statusLocale = Intl.NumberFormat.supportedLocalesOf(navigator.languages)[0] ?? locale;
 const { t, label } = createLocalization({
   locale,
   catalog: [mapping.catalog, ...byLocale.get("en-US")].join("\n"),
@@ -178,7 +179,7 @@ function Console() {
 
   const portDocument = scopedStatus?.value;
   const sessionsHref = portDocument && api.links(portDocument, "rpt:webrtc-sessions")[0];
-  const statusProps = { status: activity, t, label, locale, portId: port?.body.id };
+  const statusProps = { status: activity, t, label, locale: statusLocale, portId: port?.body.id };
   const props = { api, entry: resources?.entry, scope, t, label };
   const signIn = accountLink(meta("rpt-sign-in"), location.href, true) ?? location.href;
   const signOut = resources && accountLink(meta("rpt-sign-out"), location.href);

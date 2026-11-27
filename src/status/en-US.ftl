@@ -11,8 +11,8 @@ status-feed-unauthorized = Sign in to see controller status.
 status-feed-removed = This port has been removed.
 status-age = Age
 status-age-value = { $age ->
-    [one] { $age } second old
-   *[other] { $age } seconds old
+    [one] { $value } second old
+   *[other] { $value } seconds old
     }
 status-feed-paused = Automatic status updates paused. Showing the last captured status.
 status-pause = Pause status updates
