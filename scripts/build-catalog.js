@@ -2,8 +2,8 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { FluentResource } from "@fluent/bundle";
 import { compileMapping } from "./compile-mapping.js";
 
-const mapping = readFileSync(new URL("../../../docs/superpowers/specs/controller-react-fluent-mapping.tsv", import.meta.url), "utf8");
-const schema = JSON.parse(readFileSync(new URL("../../../repeater-management.schema.json", import.meta.url), "utf8"));
+const mapping = readFileSync(new URL("../contracts/controller-react-fluent-mapping.tsv", import.meta.url), "utf8");
+const schema = JSON.parse(readFileSync(new URL("../contracts/repeater-management.schema.json", import.meta.url), "utf8"));
 const compiled = compileMapping(mapping, schema);
 const ids = new Set(new FluentResource(compiled.catalog).body.map(({ id }) => id));
 if (compiled.entries.some((entry) => !ids.has(entry[4]))) throw new Error("A compiled Fluent label is invalid");

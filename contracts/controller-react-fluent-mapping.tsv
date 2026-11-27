@@ -1,0 +1,1457 @@
+kind	profile_pointer	key	value	fluent_id	en_US	source	presentation
+field	*	_embedded		controller-ui-field-hal-embedded	Embedded resources	rest	Structure or navigation
+field	*	_links		controller-ui-field-hal-links	Resource links	rest,status,webrtc	Structure or navigation
+field	*	a		controller-ui-field-a	Channel A	schema	Use the runtime profile
+field	*	accepted_packets		controller-ui-field-accepted-packets	Accepted packets	status	Read only or protocol metadata
+field	*	access		controller-ui-field-access	Access mode	schema	Use the runtime profile
+field	*	account		controller-ui-field-account	Account	rest	Use the runtime profile
+field	*	account_generation		controller-ui-field-account-generation	Account generation	schema	Use the runtime profile
+field	*	acknowledged		controller-ui-field-acknowledged	Acknowledged	schema	Use the runtime profile
+field	*	action		controller-ui-field-action	Action	rest,schema,webrtc	Use the runtime profile
+field	*	actions		controller-ui-field-actions	Actions	rest,schema	Use the runtime profile
+field	*	activation		controller-ui-field-activation	Activation	status	Read only or protocol metadata
+field	*	active		controller-ui-field-active	Active	rest,schema	Use the runtime profile
+field	*	active_level		controller-ui-field-active-level	Active electrical level	schema	Use the runtime profile
+field	*	active_revision		controller-ui-field-active-revision	Active revision	rest,status	Use the runtime profile
+field	*	activity_hold		controller-ui-field-activity-hold	Activity hold	schema	Use the runtime profile
+field	*	activity_hysteresis_db		controller-ui-field-activity-hysteresis-db	Activity hysteresis (dB)	schema	Use the runtime profile
+field	*	activity_threshold_dbfs		controller-ui-field-activity-threshold-dbfs	Activity threshold (dBFS)	schema	Use the runtime profile
+field	*	admin		controller-ui-field-admin	Administrative DTMF	schema	Use the runtime profile
+field	*	admission		controller-ui-field-admission	Admission	status	Read only or protocol metadata
+field	*	adopted		controller-ui-field-adopted	Adopted	schema	Use the runtime profile
+field	*	agc		controller-ui-field-agc	AGC	schema	Use the runtime profile
+field	*	age_ms		controller-ui-field-age-ms	Age (ms)	schema	Use the runtime profile
+field	*	alarms		controller-ui-field-alarms	Alarms	schema	Use the runtime profile
+field	*	allow		controller-ui-field-allow	Allow	rest,schema	Use the runtime profile
+field	*	allow_mailboxes		controller-ui-field-allow-mailboxes	Allow mailboxes	rest,schema	Use the runtime profile
+field	*	allow_nodes		controller-ui-field-allow-nodes	Allow nodes	rest,schema	Use the runtime profile
+field	*	allstarlink		controller-ui-field-allstarlink	AllStarLink	schema	Use the runtime profile
+field	*	anchor		controller-ui-field-anchor	Anchor	rest,status	Use the runtime profile
+field	*	announcement		controller-ui-field-announcement	Announcement	rest,schema	Use the runtime profile
+field	*	announcements		controller-ui-field-announcements	Announcements	schema	Use the runtime profile
+field	*	answer		controller-ui-field-answer	SDP answer	rest,webrtc	Protocol metadata
+field	*	antenna_direction_deg		controller-ui-field-antenna-direction-deg	Antenna direction (degrees)	rest,schema	Use the runtime profile
+field	*	antenna_gain_db		controller-ui-field-antenna-gain-db	Antenna gain (dB)	rest,schema	Range and numeric input where profile declares bounds
+field	*	antenna_height_m		controller-ui-field-antenna-height-m	Antenna height (m)	rest,schema	Use the runtime profile
+field	*	applied		controller-ui-field-applied	Applied	schema	Use the runtime profile
+field	*	applied_output		controller-ui-field-applied-output	Applied output	schema	Use the runtime profile
+field	*	aprs_server		controller-ui-field-aprs-server	APRS server	rest,schema	Use the runtime profile
+field	*	at		controller-ui-field-at	Scheduled time	rest,schema	Use the runtime profile
+field	*	at_ms		controller-ui-field-at-ms	At (ms)	schema	Use the runtime profile
+field	*	attached		controller-ui-field-attached	Attached	rest,status	Use the runtime profile
+field	*	attack_ms		controller-ui-field-attack-ms	Attack (ms)	schema	Use the runtime profile
+field	*	audience		controller-ui-field-audience	Audience	status	Read only or protocol metadata
+field	*	audio		controller-ui-field-audio	Audio	schema	Use the runtime profile
+field	*	audio_port		controller-ui-field-audio-port	Audio port	rest,schema	Use the runtime profile
+field	*	audio_position		controller-ui-field-audio-position	Audio sample position	rest,status	Use the runtime profile
+field	*	authenticated		controller-ui-field-authenticated	Authenticated	rest	Use the runtime profile
+field	*	authentication		controller-ui-field-authentication	Authentication	status	Read only or protocol metadata
+field	*	availability		controller-ui-field-availability	Availability	status	Read only or protocol metadata
+field	*	available		controller-ui-field-available	Available	rest,schema	Use the runtime profile
+field	*	available_bytes		controller-ui-field-available-bytes	Available bytes	rest,status	Use the runtime profile
+field	*	available_samples		controller-ui-field-available-samples	Available samples	status	Read only or protocol metadata
+field	*	b		controller-ui-field-b	Channel B	schema	Use the runtime profile
+field	*	backend		controller-ui-field-backend	Backend	schema	Use the runtime profile
+field	*	bandpass		controller-ui-field-bandpass	Bandpass	schema	Use the runtime profile
+field	*	bandwidth_mhz		controller-ui-field-bandwidth-mhz	Bandwidth (MHz)	schema	Use the runtime profile
+field	*	bank		controller-ui-field-bank	Bank	schema	Use the runtime profile
+field	*	base_address		controller-ui-field-base-address	Base address	schema	Use the runtime profile
+field	*	batches		controller-ui-field-batches	Batches	schema	Use the runtime profile
+field	*	baud_rate		controller-ui-field-baud-rate	Baud rate	schema	Use the runtime profile
+field	*	bind_address		controller-ui-field-bind-address	Bind address	rest,schema	Use the runtime profile
+field	*	binding		controller-ui-field-binding	Binding	rest,status,webrtc	Use the runtime profile
+field	*	bindings		controller-ui-field-bindings	Bindings	schema	Use the runtime profile
+field	*	bits		controller-ui-field-bits	Bits	schema	Use the runtime profile
+field	*	blocked_attempts		controller-ui-field-blocked-attempts	Blocked attempts	status	Read only or protocol metadata
+field	*	boot_id		controller-ui-field-boot-id	Boot ID	rest,status	Protocol metadata
+field	*	boundary		controller-ui-field-boundary	Boundary	rest	Use the runtime profile
+field	*	browser_origin		controller-ui-field-browser-origin	Browser origin	status	Read only or protocol metadata
+field	*	buffered_samples		controller-ui-field-buffered-samples	Buffered samples	status	Read only or protocol metadata
+field	*	busy		controller-ui-field-busy	Busy	schema	Use the runtime profile
+field	*	bypassed_blocks		controller-ui-field-bypassed-blocks	Bypassed blocks	rest,status	Use the runtime profile
+field	*	calendar		controller-ui-field-calendar	Calendar	rest,status	Use the runtime profile
+field	*	calibration		controller-ui-field-calibration	Calibration	schema	Use the runtime profile
+field	*	calibration_id		controller-ui-field-calibration-id	Calibration ID	webrtc	Read only or protocol metadata
+field	*	call_generation		controller-ui-field-call-generation	Call generation	schema	Use the runtime profile
+field	*	call_id		controller-ui-field-call-id	Call ID	rest,schema	Use the runtime profile
+field	*	callback_last_duration_ns		controller-ui-field-callback-last-duration-ns	Callback last duration (ns)	schema	Use the runtime profile
+field	*	callback_last_start_delay_ns		controller-ui-field-callback-last-start-delay-ns	Callback last start delay (ns)	schema	Use the runtime profile
+field	*	callback_late_start_count		controller-ui-field-callback-late-start-count	Callback late start (count)	schema	Use the runtime profile
+field	*	callback_max_duration_ns		controller-ui-field-callback-max-duration-ns	Callback max duration (ns)	schema	Use the runtime profile
+field	*	callback_max_start_delay_ns		controller-ui-field-callback-max-start-delay-ns	Callback max start delay (ns)	schema	Use the runtime profile
+field	*	calls		controller-ui-field-calls	Calls	schema	Use the runtime profile
+field	*	callsign		controller-ui-field-callsign	Callsign	rest,schema	Validated text
+field	*	candidate		controller-ui-field-candidate	ICE candidate	rest,webrtc	Protocol metadata
+field	*	candidates		controller-ui-field-candidates	ICE candidates	rest,webrtc	Protocol metadata
+field	*	canonical		controller-ui-field-canonical	Canonical	rest,status	Structure or navigation
+field	*	capabilities		controller-ui-field-capabilities	Capabilities	schema	Use the runtime profile
+field	*	capacity		controller-ui-field-capacity	Capacity	schema	Use the runtime profile
+field	*	carrier		controller-ui-field-carrier	Carrier	schema	Use the runtime profile
+field	*	carrier_detected		controller-ui-field-carrier-detected	Carrier detected	status	Read only or protocol metadata
+field	*	category		controller-ui-field-category	Category	status	Read only or protocol metadata
+field	*	cause		controller-ui-field-cause	Cause	schema	Use the runtime profile
+field	*	ceiling_dbfs		controller-ui-field-ceiling-dbfs	Ceiling (dBFS)	schema	Use the runtime profile
+field	*	chain_id		controller-ui-field-chain-id	Audio chain ID	rest,status	Use the runtime profile
+field	*	channel		controller-ui-field-channel	Channel	schema	Use the runtime profile
+field	*	channels		controller-ui-field-channels	Channels	status	Read only or protocol metadata
+field	*	choices		controller-ui-field-choices	Choices	schema	Use the runtime profile
+field	*	claimed_mask		controller-ui-field-claimed-mask	Claimed mask	schema	Use the runtime profile
+field	*	clear_delay_ms		controller-ui-field-clear-delay-ms	Clear delay (ms)	schema	Use the runtime profile
+field	*	clear_message		controller-ui-field-clear-message	Clear message	schema	Use the runtime profile
+field	*	clear_value		controller-ui-field-clear-value	Clear value	schema	Use the runtime profile
+field	*	clip_led_pin		controller-ui-field-clip-led-pin	Clip led pin	schema	Use the runtime profile
+field	*	clip_sample_count		controller-ui-field-clip-sample-count	Clip sample (count)	schema	Use the runtime profile
+field	*	clipped_samples		controller-ui-field-clipped-samples	Clipped samples	rest,schema,status	Use the runtime profile
+field	*	clock_epoch		controller-ui-field-clock-epoch	Clock epoch	webrtc	Read only or protocol metadata
+field	*	clock_format		controller-ui-field-clock-format	Clock format	schema	Use the runtime profile
+field	*	code		controller-ui-field-code	Code	schema	Use the runtime profile
+field	*	codec		controller-ui-field-codec	Codec	schema	Use the runtime profile
+field	*	codec_plc_samples		controller-ui-field-codec-plc-samples	Codec PLC samples	status	Read only or protocol metadata
+field	*	command		controller-ui-field-command	Command	schema	Use the runtime profile
+field	*	complete		controller-ui-field-complete	Complete	rest,status	Use the runtime profile
+field	*	compressor		controller-ui-field-compressor	Compressor	schema	Use the runtime profile
+field	*	condition		controller-ui-field-condition	Condition	schema	Use the runtime profile
+field	*	configuration		controller-ui-field-configuration	Configuration	rest	Structure or navigation
+field	*	configuration_revision		controller-ui-field-configuration-revision	Saved configuration revision	rest	Use the runtime profile
+field	*	configuration_warnings		controller-ui-field-configuration-warnings	Configuration warnings	schema	Use the runtime profile
+field	*	connect_timeout_ms		controller-ui-field-connect-timeout-ms	Connect timeout (ms)	rest,schema	Use the runtime profile
+field	*	connection		controller-ui-field-connection	Connection	status	Read only or protocol metadata
+field	*	connection_generation		controller-ui-field-connection-generation	Connection generation	rest	Use the runtime profile
+field	*	content		controller-ui-field-content	Content	schema	Use the runtime profile
+field	*	control		controller-ui-field-control	Control	schema	Use the runtime profile
+field	*	control_source		controller-ui-field-control-source	Control source	schema	Use the runtime profile
+field	*	corner_hz		controller-ui-field-corner-hz	Corner (Hz)	schema	Use the runtime profile
+field	*	counters		controller-ui-field-counters	Counters	schema	Use the runtime profile
+field	*	courtesies		controller-ui-field-courtesies	Courtesies	schema	Use the runtime profile
+field	*	courtesy_delay_ms		controller-ui-field-courtesy-delay-ms	Courtesy delay (ms)	schema	Use the runtime profile
+field	*	cpu		controller-ui-field-cpu	CPU	rest,status	Use the runtime profile
+field	*	credentials		controller-ui-field-credentials	Credentials	rest,schema	Use the runtime profile
+field	*	crossover		controller-ui-field-crossover	Crossover	schema	Use the runtime profile
+field	*	ctcss		controller-ui-field-ctcss	CTCSS tone	schema,status	Use the runtime profile
+field	*	ctcss_decode_index		controller-ui-field-ctcss-decode-index	Decoded CTCSS tone index	status	Read only or protocol metadata
+field	*	ctcss_encoded		controller-ui-field-ctcss-encoded	CTCSS encoded	status	Read only or protocol metadata
+field	*	ctcss_filter		controller-ui-field-ctcss-filter	CTCSS filter	schema	Use the runtime profile
+field	*	ctcss_frequency_hz		controller-ui-field-ctcss-frequency-hz	CTCSS frequency (Hz)	schema	Use the runtime profile
+field	*	ctcss_requested		controller-ui-field-ctcss-requested	CTCSS requested	status	Read only or protocol metadata
+field	*	curies		controller-ui-field-curies	Curies	rest	Structure or navigation
+field	*	current		controller-ui-field-current	Current	schema	Use the runtime profile
+field	*	current_bytes		controller-ui-field-current-bytes	Current bytes	rest,status	Use the runtime profile
+field	*	current_wall_seconds		controller-ui-field-current-wall-seconds	Current wall seconds	rest	Use the runtime profile
+field	*	cycle_failures		controller-ui-field-cycle-failures	Cycle failures	schema	Use the runtime profile
+field	*	data		controller-ui-field-data	Data	status	Read only or protocol metadata
+field	*	data_bits		controller-ui-field-data-bits	Data bits	schema	Use the runtime profile
+field	*	db		controller-ui-field-db	Db	webrtc	Read only or protocol metadata
+field	*	dbm		controller-ui-field-dbm	RF signal level (dBm)	webrtc	Read only or protocol metadata
+field	*	dcs		controller-ui-field-dcs	DCS	schema,status	Use the runtime profile
+field	*	dcs_encoded		controller-ui-field-dcs-encoded	DCS encoded	status	Read only or protocol metadata
+field	*	dcs_valid		controller-ui-field-dcs-valid	DCS decode valid	status	Read only or protocol metadata
+field	*	deadband_db		controller-ui-field-deadband-db	Deadband (dB)	schema	Use the runtime profile
+field	*	deadline_ms		controller-ui-field-deadline-ms	Deadline (ms)	schema	Use the runtime profile
+field	*	deadline_sample		controller-ui-field-deadline-sample	Deadline sample	status	Read only or protocol metadata
+field	*	debounce_ms		controller-ui-field-debounce-ms	Debounce (ms)	schema	Use the runtime profile
+field	*	decimal_places		controller-ui-field-decimal-places	Decimal places	schema	Use the runtime profile
+field	*	decode		controller-ui-field-decode	Decode	schema	Use the runtime profile
+field	*	decoded_index		controller-ui-field-decoded-index	Decoded index	schema	Use the runtime profile
+field	*	decoder_peak		controller-ui-field-decoder-peak	Decoder peak	schema	Use the runtime profile
+field	*	deemphasis		controller-ui-field-deemphasis	De-emphasis	schema	Use the runtime profile
+field	*	deesser		controller-ui-field-deesser	De-esser	schema	Use the runtime profile
+field	*	default_hz		controller-ui-field-default-hz	Default (Hz)	status	Read only or protocol metadata
+field	*	default_meter_hz		controller-ui-field-default-meter-hz	Default meter (Hz)	status	Read only or protocol metadata
+field	*	default_scope		controller-ui-field-default-scope	Default scope	status	Read only or protocol metadata
+field	*	default_topics		controller-ui-field-default-topics	Default topics	status	Read only or protocol metadata
+field	*	defaults		controller-ui-field-defaults	Defaults	schema	Use the runtime profile
+field	*	delay_ms		controller-ui-field-delay-ms	Delay (ms)	schema	Use the runtime profile
+field	*	delay_samples		controller-ui-field-delay-samples	Delay samples	status	Read only or protocol metadata
+field	*	delayed_tasks		controller-ui-field-delayed-tasks	Delayed tasks	schema	Use the runtime profile
+field	*	deny		controller-ui-field-deny	Deny	rest,schema	Use the runtime profile
+field	*	deny_mailboxes		controller-ui-field-deny-mailboxes	Deny mailboxes	rest,schema	Use the runtime profile
+field	*	deny_nodes		controller-ui-field-deny-nodes	Deny nodes	rest,schema	Use the runtime profile
+field	*	describedby		controller-ui-field-describedby	Schema or documentation	rest	Structure or navigation
+field	*	desired_etag		controller-ui-field-desired-etag	Desired ETag	rest	Use the runtime profile
+field	*	desired_revision		controller-ui-field-desired-revision	Desired revision	rest,status	Use the runtime profile
+field	*	destination		controller-ui-field-destination	Destination	schema	Use the runtime profile
+field	*	detail		controller-ui-field-detail	Detail	schema	Use the runtime profile
+field	*	device		controller-ui-field-device	Device	schema	Validated identifier or path where allowed
+field	*	device_identifier		controller-ui-field-device-identifier	Device identifier	schema	Use the runtime profile
+field	*	device_selection		controller-ui-field-device-selection	Device selection	schema	Use the runtime profile
+field	*	diagnostics		controller-ui-field-diagnostics	Diagnostics	rest	Use the runtime profile
+field	*	digit		controller-ui-field-digit	Digit	rest,schema	Use the runtime profile
+field	*	digits		controller-ui-field-digits	Digits	rest,schema	Use the runtime profile
+field	*	direction		controller-ui-field-direction	Direction	rest,schema,status	Use the runtime profile
+field	*	directory_file		controller-ui-field-directory-file	Directory file	rest,schema	Use the runtime profile
+field	*	directory_freshness_ms		controller-ui-field-directory-freshness-ms	Directory freshness (ms)	rest,schema	Use the runtime profile
+field	*	directory_refresh_ms		controller-ui-field-directory-refresh-ms	Directory refresh (ms)	rest,schema	Use the runtime profile
+field	*	directory_retry_ms		controller-ui-field-directory-retry-ms	Directory retry (ms)	rest,schema	Use the runtime profile
+field	*	directory_servers		controller-ui-field-directory-servers	Directory servers	rest,schema	Use the runtime profile
+field	*	directory_timeout_ms		controller-ui-field-directory-timeout-ms	Directory timeout (ms)	rest,schema	Use the runtime profile
+field	*	discarded_samples		controller-ui-field-discarded-samples	Discarded samples	schema,status	Use the runtime profile
+field	*	domain		controller-ui-field-domain	Domain	schema	Use the runtime profile
+field	*	dropped_blocks		controller-ui-field-dropped-blocks	Dropped blocks	schema	Use the runtime profile
+field	*	dropped_snapshots		controller-ui-field-dropped-snapshots	Dropped snapshots	rest,schema,status	Use the runtime profile
+field	*	dsrdtr		controller-ui-field-dsrdtr	DSR/DTR	schema	Use the runtime profile
+field	*	dtmf_id		controller-ui-field-dtmf-id	DTMF ID	schema	Use the runtime profile
+field	*	duck_db		controller-ui-field-duck-db	Duck (dB)	schema	Use the runtime profile
+field	*	due_ms		controller-ui-field-due-ms	Due (ms)	schema	Use the runtime profile
+field	*	duplex_mode		controller-ui-field-duplex-mode	Duplex mode	schema	Use the runtime profile
+field	*	duplicate_drops		controller-ui-field-duplicate-drops	Duplicate drops	status	Read only or protocol metadata
+field	*	duration_ms		controller-ui-field-duration-ms	Duration (ms)	schema,status	Use the runtime profile
+field	*	duration_samples		controller-ui-field-duration-samples	Duration samples	status	Read only or protocol metadata
+field	*	duty		controller-ui-field-duty	Duty	schema	Use the runtime profile
+field	*	dwell_ms		controller-ui-field-dwell-ms	Dwell (ms)	schema	Use the runtime profile
+field	*	echolink		controller-ui-field-echolink	EchoLink	rest,schema	Use the runtime profile
+field	*	eeprom_enabled		controller-ui-field-eeprom-enabled	EEPROM enabled	schema	Use the runtime profile
+field	*	eeprom_words_read		controller-ui-field-eeprom-words-read	EEPROM words read	schema	Use the runtime profile
+field	*	eeprom_words_written		controller-ui-field-eeprom-words-written	EEPROM words written	schema	Use the runtime profile
+field	*	effective		controller-ui-field-effective	Effective	rest	Structure or navigation
+field	*	egress		controller-ui-field-egress	Send	status	Read only or protocol metadata
+field	*	email		controller-ui-field-email	Email	rest,schema	Use the runtime profile
+field	*	enabled		controller-ui-field-enabled	Enabled	rest,schema	Use the runtime profile
+field	*	encode		controller-ui-field-encode	Encode	schema	Use the runtime profile
+field	*	end		controller-ui-field-end	End	rest,schema,webrtc	Use the runtime profile
+field	*	end_rtp_timestamp		controller-ui-field-end-rtp-timestamp	End RTP timestamp	rest,status	Protocol metadata
+field	*	end_sample		controller-ui-field-end-sample	End sample	rest,status	Use the runtime profile
+field	*	ended		controller-ui-field-ended	Ended	schema	Use the runtime profile
+field	*	entity		controller-ui-field-entity	Entity	rest,status	Use the runtime profile
+field	*	entries		controller-ui-field-entries	Entries	rest	Use the runtime profile
+field	*	epoch		controller-ui-field-epoch	Epoch	rest,schema,webrtc	Use the runtime profile
+field	*	equalizer		controller-ui-field-equalizer	Equalizer	schema	Use the runtime profile
+field	*	equipment		controller-ui-field-equipment	Equipment	rest,schema	Use the runtime profile
+field	*	error		controller-ui-field-error	Error	rest,status	Use the runtime profile
+field	*	errors		controller-ui-field-errors	Errors	schema	Use the runtime profile
+field	*	event		controller-ui-field-event	Event	rest	Use the runtime profile
+field	*	event_drops		controller-ui-field-event-drops	Event drops	schema	Use the runtime profile
+field	*	events		controller-ui-field-events	Events	schema	Use the runtime profile
+field	*	expander		controller-ui-field-expander	Expander	schema	Use the runtime profile
+field	*	expected_active_revision		controller-ui-field-expected-active-revision	Expected active revision	rest	Use the runtime profile
+field	*	expired_native_samples		controller-ui-field-expired-native-samples	Expired native samples	status	Read only or protocol metadata
+field	*	expiry		controller-ui-field-expiry	Expiry	schema	Use the runtime profile
+field	*	failed_blocks		controller-ui-field-failed-blocks	Failed blocks	rest,status	Use the runtime profile
+field	*	failed_memory		controller-ui-field-failed-memory	Failed memory	schema	Use the runtime profile
+field	*	failure_code		controller-ui-field-failure-code	Failure code	schema	Use the runtime profile
+field	*	fallback		controller-ui-field-fallback	Fallback	schema	Use the runtime profile
+field	*	fanout		controller-ui-field-fanout	Fanout	schema	Use the runtime profile
+field	*	fans		controller-ui-field-fans	Fans	schema	Use the runtime profile
+field	*	fault		controller-ui-field-fault	Fault	rest,schema	Use the runtime profile
+field	*	feedback		controller-ui-field-feedback	Feedback	status	Read only or protocol metadata
+field	*	file		controller-ui-field-file	File	schema	Use the runtime profile
+field	*	first_key_only		controller-ui-field-first-key-only	First key only	schema	Use the runtime profile
+field	*	first_name		controller-ui-field-first-name	First name	schema	Use the runtime profile
+field	*	first_rtp_timestamp		controller-ui-field-first-rtp-timestamp	First RTP timestamp	rest,status	Protocol metadata
+field	*	first_sample		controller-ui-field-first-sample	First sample	rest,status	Use the runtime profile
+field	*	flags		controller-ui-field-flags	Flags	schema	Use the runtime profile
+field	*	frame_types		controller-ui-field-frame-types	Frame types	status	Structure or navigation
+field	*	frames		controller-ui-field-frames	Frames	schema	Use the runtime profile
+field	*	frequency		controller-ui-field-frequency	Frequency	schema	Use the runtime profile
+field	*	frequency_hz		controller-ui-field-frequency-hz	Frequency (Hz)	schema	Numeric input or select tone where enumerated
+field	*	frequency_mhz		controller-ui-field-frequency-mhz	Frequency (MHz)	rest,schema	Decimal input (MHz)
+field	*	fresh		controller-ui-field-fresh	Fresh	rest	Use the runtime profile
+field	*	freshness_ms		controller-ui-field-freshness-ms	Freshness limit (ms)	rest,status	Use the runtime profile
+field	*	from		controller-ui-field-from	Source JSON Pointer	rest	Structure or navigation
+field	*	full_drops		controller-ui-field-full-drops	Full drops	status	Read only or protocol metadata
+field	*	gain_db		controller-ui-field-gain-db	Gain (dB)	rest,schema	Use the runtime profile
+field	*	gain_decrease_db_per_second		controller-ui-field-gain-decrease-db-per-second	Gain decrease db per second	schema	Use the runtime profile
+field	*	gain_increase_db_per_second		controller-ui-field-gain-increase-db-per-second	Gain increase db per second	schema	Use the runtime profile
+field	*	gap_ms		controller-ui-field-gap-ms	Gap (ms)	schema	Use the runtime profile
+field	*	generation		controller-ui-field-generation	Generation	rest,schema,status	Use the runtime profile
+field	*	generation_id		controller-ui-field-generation-id	Generation ID	schema	Use the runtime profile
+field	*	gpio		controller-ui-field-gpio	GPIO	schema	Use the runtime profile
+field	*	grant		controller-ui-field-grant	Grant	webrtc	Protocol metadata
+field	*	graph_generation		controller-ui-field-graph-generation	Graph generation	rest,status	Use the runtime profile
+field	*	graphs		controller-ui-field-graphs	Graphs	rest	Use the runtime profile
+field	*	group_name		controller-ui-field-group-name	Link group	rest,schema	Use the runtime profile
+field	*	group_selected		controller-ui-field-group-selected	Group selected	rest	Use the runtime profile
+field	*	hamlib		controller-ui-field-hamlib	Hamlib	schema	Use the runtime profile
+field	*	hang_ms		controller-ui-field-hang-ms	Hang (ms)	rest,schema	Use the runtime profile
+field	*	heartbeat_interval_ms		controller-ui-field-heartbeat-interval-ms	Heartbeat interval (ms)	rest,schema	Use the runtime profile
+field	*	heartbeat_timeout_ms		controller-ui-field-heartbeat-timeout-ms	Heartbeat timeout (ms)	rest,schema	Use the runtime profile
+field	*	help		controller-ui-field-help	Help	rest	Use the runtime profile
+field	*	high		controller-ui-field-high	High	schema	Use the runtime profile
+field	*	high_hz		controller-ui-field-high-hz	High (Hz)	schema	Use the runtime profile
+field	*	high_w		controller-ui-field-high-w	High (W)	schema	Use the runtime profile
+field	*	highpass_hz		controller-ui-field-highpass-hz	Highpass (Hz)	schema	Use the runtime profile
+field	*	historical_activation		controller-ui-field-historical-activation	Historical activation	rest	Use the runtime profile
+field	*	hold_ms		controller-ui-field-hold-ms	Hold (ms)	schema	Use the runtime profile
+field	*	host		controller-ui-field-host	Host	rest,schema,status	Use the runtime profile
+field	*	href		controller-ui-field-href	Href	rest	Structure or navigation
+field	*	hysteresis		controller-ui-field-hysteresis	Squelch hysteresis	schema	Use the runtime profile
+field	*	iax		controller-ui-field-iax	IAX	rest,schema	Use the runtime profile
+field	*	ice_generation		controller-ui-field-ice-generation	ICE generation	rest,webrtc	Protocol metadata
+field	*	id		controller-ui-field-id	ID	rest,status	Use the runtime profile
+field	*	identifiers		controller-ui-field-identifiers	Identifiers	schema	Use the runtime profile
+field	*	identity		controller-ui-field-identity	Identity	rest	Use the runtime profile
+field	*	idle_ping_seconds		controller-ui-field-idle-ping-seconds	Idle ping seconds	status	Read only or protocol metadata
+field	*	ifindex		controller-ui-field-ifindex	Interface index	rest,status	Use the runtime profile
+field	*	inactivity_timeout_ms		controller-ui-field-inactivity-timeout-ms	Inactivity timeout (ms)	rest,schema	Use the runtime profile
+field	*	ingress		controller-ui-field-ingress	Ingress	schema	Use the runtime profile
+field	*	inherit_from		controller-ui-field-inherit-from	Inherit from	rest,schema	Use the runtime profile
+field	*	inhibited		controller-ui-field-inhibited	Inhibited	schema,status	Use the runtime profile
+field	*	initial_ms		controller-ui-field-initial-ms	Initial (ms)	rest,schema	Use the runtime profile
+field	*	input		controller-ui-field-input	Input	schema	Use the runtime profile
+field	*	input_device_channels		controller-ui-field-input-device-channels	Input device channels	schema	Use the runtime profile
+field	*	input_extra_buffer_ms		controller-ui-field-input-extra-buffer-ms	Input extra buffer (ms)	schema	Use the runtime profile
+field	*	input_gain_db		controller-ui-field-input-gain-db	Input gain (dB)	schema	Range and numeric input where profile declares bounds
+field	*	input_high_mask		controller-ui-field-input-high-mask	Input high mask	schema	Use the runtime profile
+field	*	input_mask		controller-ui-field-input-mask	Input mask	schema	Use the runtime profile
+field	*	input_quality		controller-ui-field-input-quality	Input quality	schema	Use the runtime profile
+field	*	input_rail_samples		controller-ui-field-input-rail-samples	Input rail samples	schema	Use the runtime profile
+field	*	input_rate_hz		controller-ui-field-input-rate-hz	Input rate (Hz)	status	Read only or protocol metadata
+field	*	inputs		controller-ui-field-inputs	Inputs	schema,status	Use the runtime profile
+field	*	integrated_lufs		controller-ui-field-integrated-lufs	Integrated (LUFS)	rest,schema,status	Use the runtime profile
+field	*	interface		controller-ui-field-interface	Interface	schema	Use the runtime profile
+field	*	interfaces		controller-ui-field-interfaces	Interfaces	rest,status	Use the runtime profile
+field	*	interval_ms		controller-ui-field-interval-ms	Interval (ms)	schema	Use the runtime profile
+field	*	interval_s		controller-ui-field-interval-s	Interval (s)	rest,schema	Use the runtime profile
+field	*	inverted		controller-ui-field-inverted	Inverted	schema	Use the runtime profile
+field	*	io_errors		controller-ui-field-io-errors	I/O errors	schema	Use the runtime profile
+field	*	isolate_peers		controller-ui-field-isolate-peers	Isolate peers	rest,schema	Use the runtime profile
+field	*	issue		controller-ui-field-issue	Issue	rest,status	Use the runtime profile
+field	*	item		controller-ui-field-item	Item	rest	Structure or navigation
+field	*	jitter		controller-ui-field-jitter	Jitter	rest,schema,status	Use the runtime profile
+field	*	kerchunk_max_ms		controller-ui-field-kerchunk-max-ms	Kerchunk maximum duration (ms)	schema	Use the runtime profile
+field	*	key		controller-ui-field-key	Key	rest,status	Use the runtime profile
+field	*	keyboard		controller-ui-field-keyboard	Keyboard	schema	Use the runtime profile
+field	*	keyed		controller-ui-field-keyed	Keyed	schema	Use the runtime profile
+field	*	kind		controller-ui-field-kind	Kind	rest,schema,status,webrtc	Use the runtime profile
+field	*	knee_db		controller-ui-field-knee-db	Knee (dB)	schema	Use the runtime profile
+field	*	label		controller-ui-field-label	Label	schema	Use the runtime profile
+field	*	language		controller-ui-field-language	Language	rest,schema	Use the runtime profile
+field	*	last_abnormal_gap		controller-ui-field-last-abnormal-gap	Last abnormal gap	rest	Use the runtime profile
+field	*	last_command_error		controller-ui-field-last-command-error	Last command error	schema	Use the runtime profile
+field	*	last_dial		controller-ui-field-last-dial	Last dial	rest,status	Use the runtime profile
+field	*	last_disconnect		controller-ui-field-last-disconnect	Last disconnect	rest,status	Use the runtime profile
+field	*	last_end		controller-ui-field-last-end	Last end	rest	Use the runtime profile
+field	*	last_error		controller-ui-field-last-error	Last error	schema	Use the runtime profile
+field	*	last_input_xrun_monotonic_ns		controller-ui-field-last-input-xrun-monotonic-ns	Last input xrun monotonic (ns)	schema	Use the runtime profile
+field	*	last_known_good		controller-ui-field-last-known-good	Last known good revision	rest	Use the runtime profile
+field	*	last_output_xrun_monotonic_ns		controller-ui-field-last-output-xrun-monotonic-ns	Last output xrun monotonic (ns)	schema	Use the runtime profile
+field	*	last_release		controller-ui-field-last-release	Last release	status	Read only or protocol metadata
+field	*	last_start		controller-ui-field-last-start	Last start	rest	Use the runtime profile
+field	*	last_usb_error		controller-ui-field-last-usb-error	Last USB error	schema	Use the runtime profile
+field	*	last_warning		controller-ui-field-last-warning	Last warning	rest	Use the runtime profile
+field	*	latched		controller-ui-field-latched	Latched	schema	Use the runtime profile
+field	*	late_drops		controller-ui-field-late-drops	Late drops	status	Read only or protocol metadata
+field	*	latency_s		controller-ui-field-latency-s	Latency (s)	schema	Use the runtime profile
+field	*	latitude		controller-ui-field-latitude	Latitude	rest,schema	Use the runtime profile
+field	*	level		controller-ui-field-level	Level	rest,schema	Use the runtime profile
+field	*	level_db		controller-ui-field-level-db	Level (dB)	schema	Use the runtime profile
+field	*	level_dbfs		controller-ui-field-level-dbfs	Level (dBFS)	schema	Use the runtime profile
+field	*	level_unit		controller-ui-field-level-unit	Level unit	status	Read only or protocol metadata
+field	*	lifecycle		controller-ui-field-lifecycle	Lifecycle	schema	Use the runtime profile
+field	*	limit		controller-ui-field-limit	Limit	selector	Use the runtime profile
+field	*	limit_bytes		controller-ui-field-limit-bytes	Limit bytes	rest,status	Use the runtime profile
+field	*	limit_quality		controller-ui-field-limit-quality	Limit quality	rest,status	Use the runtime profile
+field	*	limits		controller-ui-field-limits	Limits	schema	Use the runtime profile
+field	*	line		controller-ui-field-line	Line	schema	Use the runtime profile
+field	*	link_registrations		controller-ui-field-link-registrations	Link registrations	rest	Use the runtime profile
+field	*	link_type		controller-ui-field-link-type	Link type	schema	Use the runtime profile
+field	*	links		controller-ui-field-links	Links	rest	Use the runtime profile
+field	*	list		controller-ui-field-list	List	schema	Use the runtime profile
+field	*	local_only		controller-ui-field-local-only	Local only	schema	Use the runtime profile
+field	*	local_port		controller-ui-field-local-port	Local port	rest,schema	Use the runtime profile
+field	*	locales		controller-ui-field-locales	Languages	schema	Use the runtime profile
+field	*	location		controller-ui-field-location	Location	rest,schema	Use the runtime profile
+field	*	lock_configured		controller-ui-field-lock-configured	Lock configured	rest	Read-only presence flag
+field	*	lock_hash		controller-ui-field-lock-hash	DTMF lock credential hash	schema	Write-only encoded hash
+field	*	logical_cor		controller-ui-field-logical-cor	Logical COR	schema	Use the runtime profile
+field	*	logical_external_ctcss		controller-ui-field-logical-external-ctcss	Logical external CTCSS	schema	Use the runtime profile
+field	*	longitude		controller-ui-field-longitude	Longitude	rest,schema	Use the runtime profile
+field	*	lookahead_ms		controller-ui-field-lookahead-ms	Lookahead (ms)	schema	Use the runtime profile
+field	*	lookup_method		controller-ui-field-lookup-method	Lookup method	rest,schema	Use the runtime profile
+field	*	loudness		controller-ui-field-loudness	Loudness	schema	Use the runtime profile
+field	*	loudness_unit		controller-ui-field-loudness-unit	Loudness unit	status	Read only or protocol metadata
+field	*	loudness_valid		controller-ui-field-loudness-valid	Loudness valid	schema	Use the runtime profile
+field	*	loudness_window_ms		controller-ui-field-loudness-window-ms	Loudness window (ms)	schema,status	Use the runtime profile
+field	*	low		controller-ui-field-low	Low	schema	Use the runtime profile
+field	*	low_hz		controller-ui-field-low-hz	Low (Hz)	schema	Use the runtime profile
+field	*	low_w		controller-ui-field-low-w	Low (W)	schema	Use the runtime profile
+field	*	lowpass_hz		controller-ui-field-lowpass-hz	Lowpass (Hz)	schema	Use the runtime profile
+field	*	lufs		controller-ui-field-lufs	Loudness (LUFS)	rest,status	Use the runtime profile
+field	*	macro		controller-ui-field-macro	Macro	rest,schema	Use the runtime profile
+field	*	macro_limits		controller-ui-field-macro-limits	Macro limits	rest,schema	Use the runtime profile
+field	*	macros		controller-ui-field-macros	Macros	schema	Use the runtime profile
+field	*	mailbox		controller-ui-field-mailbox	Mailbox	schema	Use the runtime profile
+field	*	mailboxes		controller-ui-field-mailboxes	Mailboxes	schema	Use the runtime profile
+field	*	maintenance_lease		controller-ui-field-maintenance-lease	Maintenance lease	rest	Use the runtime profile
+field	*	makeup_gain_db		controller-ui-field-makeup-gain-db	Makeup gain (dB)	schema	Range and numeric input where profile declares bounds
+field	*	mappings		controller-ui-field-mappings	Mappings	rest,schema	Use the runtime profile
+field	*	max_actions		controller-ui-field-max-actions	Max actions	rest,schema	Use the runtime profile
+field	*	max_attenuation_db		controller-ui-field-max-attenuation-db	Max attenuation (dB)	schema	Use the runtime profile
+field	*	max_depth		controller-ui-field-max-depth	Max depth	rest,schema	Use the runtime profile
+field	*	max_duration_ms		controller-ui-field-max-duration-ms	Max duration (ms)	rest,schema	Use the runtime profile
+field	*	max_gain_db		controller-ui-field-max-gain-db	Max gain (dB)	schema	Range and numeric input where profile declares bounds
+field	*	max_pending_handshakes		controller-ui-field-max-pending-handshakes	Max pending handshakes	rest,schema	Use the runtime profile
+field	*	max_reduction_db		controller-ui-field-max-reduction-db	Max reduction (dB)	schema	Use the runtime profile
+field	*	max_stations		controller-ui-field-max-stations	Max stations	rest,schema	Use the runtime profile
+field	*	max_symbols		controller-ui-field-max-symbols	Max symbols	rest,schema	Use the runtime profile
+field	*	max_w		controller-ui-field-max-w	Max (W)	schema	Use the runtime profile
+field	*	maximum		controller-ui-field-maximum	Maximum	schema	Use the runtime profile
+field	*	maximum_batch_ns		controller-ui-field-maximum-batch-ns	Maximum batch (ns)	schema	Use the runtime profile
+field	*	maximum_digits		controller-ui-field-maximum-digits	Maximum digits	rest,schema	Use the runtime profile
+field	*	maximum_latency_ms		controller-ui-field-maximum-latency-ms	Maximum latency (ms)	rest,schema	Use the runtime profile
+field	*	maximum_ms		controller-ui-field-maximum-ms	Maximum (ms)	rest,schema	Use the runtime profile
+field	*	maximum_wait_ms		controller-ui-field-maximum-wait-ms	Maximum wait (ms)	schema	Use the runtime profile
+field	*	measurement		controller-ui-field-measurement	Measurement	webrtc	Read only or protocol metadata
+field	*	measurement_epoch		controller-ui-field-measurement-epoch	Measurement epoch	rest,status	Use the runtime profile
+field	*	measurement_ref		controller-ui-field-measurement-ref	Measurement ref	status	Read only or protocol metadata
+field	*	media		controller-ui-field-media	Media	rest,status	Use the runtime profile
+field	*	media_binding		controller-ui-field-media-binding	Media binding ID	rest	Use the runtime profile
+field	*	media_correlation		controller-ui-field-media-correlation	Media correlation	rest,status	Use the runtime profile
+field	*	medium_w		controller-ui-field-medium-w	Medium (W)	schema	Use the runtime profile
+field	*	members		controller-ui-field-members	Collection members	rest,schema	Use the runtime profile
+field	*	memories		controller-ui-field-memories	Memories	schema	Use the runtime profile
+field	*	memory		controller-ui-field-memory	Memory	rest,schema,status	Use the runtime profile
+field	*	message		controller-ui-field-message	Message	rest,schema	Use the runtime profile
+field	*	messages		controller-ui-field-messages	Messages	schema	Use the runtime profile
+field	*	meta		controller-ui-field-meta	Metadata	rest	Structure or navigation
+field	*	meter		controller-ui-field-meter	Meter	rest,schema	Use the runtime profile
+field	*	meter_hz		controller-ui-field-meter-hz	Meter update rate (Hz)	selector,status	Use the runtime profile
+field	*	meter_profile		controller-ui-field-meter-profile	Meter profile	status	Read only or protocol metadata
+field	*	meters		controller-ui-field-meters	Meters	rest	Use the runtime profile
+field	*	meters_opt_in		controller-ui-field-meters-opt-in	Meters opt in	status	Read only or protocol metadata
+field	*	mid		controller-ui-field-mid	Mid	schema	Use the runtime profile
+field	*	minimum		controller-ui-field-minimum	Minimum	schema	Use the runtime profile
+field	*	minimum_ms		controller-ui-field-minimum-ms	Minimum (ms)	rest,schema	Use the runtime profile
+field	*	minimum_rpm		controller-ui-field-minimum-rpm	Minimum RPM	schema	Use the runtime profile
+field	*	missing_samples		controller-ui-field-missing-samples	Missing samples	schema,status	Use the runtime profile
+field	*	mixer_level		controller-ui-field-mixer-level	Hardware mixer level	schema	Use the runtime profile
+field	*	mode		controller-ui-field-mode	Operating mode	rest,schema,status	Use the runtime profile
+field	*	model		controller-ui-field-model	Model	schema	Use the runtime profile
+field	*	modes		controller-ui-field-modes	Modes	schema	Use the runtime profile
+field	*	monotonic_ms		controller-ui-field-monotonic-ms	Service clock time (ms)	rest,status	Use the runtime profile
+field	*	morse		controller-ui-field-morse	Morse	schema	Use the runtime profile
+field	*	multiband_limiter		controller-ui-field-multiband-limiter	Multiband limiter	schema	Use the runtime profile
+field	*	muted		controller-ui-field-muted	Muted	rest,schema	Use the runtime profile
+field	*	muting		controller-ui-field-muting	Muting	schema	Use the runtime profile
+field	*	name		controller-ui-field-name	Name	rest,schema	Use the runtime profile
+field	*	network		controller-ui-field-network	Network	rest,status	Use the runtime profile
+field	*	next		controller-ui-field-next	Next	rest,status	Use the runtime profile
+field	*	node		controller-ui-field-node	Node	rest,schema	Use the runtime profile
+field	*	node_number		controller-ui-field-node-number	Node number	rest,schema	Validated digits; preserve declared JSON type
+field	*	nodes		controller-ui-field-nodes	Nodes	schema	Use the runtime profile
+field	*	noise_filter		controller-ui-field-noise-filter	Noise filter	schema	Use the runtime profile
+field	*	nominal_wall_seconds		controller-ui-field-nominal-wall-seconds	Nominal wall seconds	rest	Use the runtime profile
+field	*	notch_width_hz		controller-ui-field-notch-width-hz	Notch width (Hz)	schema	Use the runtime profile
+field	*	observed		controller-ui-field-observed	Observed	schema	Use the runtime profile
+field	*	observed_at		controller-ui-field-observed-at	Observed at	rest,status	Use the runtime profile
+field	*	observed_at_ms		controller-ui-field-observed-at-ms	Observed at (ms)	rest,schema	Use the runtime profile
+field	*	observed_at_valid		controller-ui-field-observed-at-valid	Observed at valid	schema	Use the runtime profile
+field	*	observed_fields		controller-ui-field-observed-fields	Observed fields	schema	Use the runtime profile
+field	*	observed_ptt		controller-ui-field-observed-ptt	Observed PTT	status	Read only or protocol metadata
+field	*	observed_values		controller-ui-field-observed-values	Observed values	schema	Use the runtime profile
+field	*	observed_wall_seconds		controller-ui-field-observed-wall-seconds	Observed wall seconds	rest	Use the runtime profile
+field	*	occupancy		controller-ui-field-occupancy	Occupancy	schema	Use the runtime profile
+field	*	off_delay_ms		controller-ui-field-off-delay-ms	Off delay (ms)	schema	Use the runtime profile
+field	*	off_temperature		controller-ui-field-off-temperature	Off temperature	schema	Use the runtime profile
+field	*	offer		controller-ui-field-offer	SDP offer	rest,webrtc	Protocol metadata
+field	*	offset		controller-ui-field-offset	Offset	schema,selector	Use the runtime profile
+field	*	offset_direction		controller-ui-field-offset-direction	Offset direction	schema	Use the runtime profile
+field	*	offset_magnitude_mhz		controller-ui-field-offset-magnitude-mhz	Offset magnitude (MHz)	schema	Use the runtime profile
+field	*	offset_mhz		controller-ui-field-offset-mhz	Offset (MHz)	schema	Use the runtime profile
+field	*	ok		controller-ui-field-ok	Succeeded	schema	Use the runtime profile
+field	*	on_active		controller-ui-field-on-active	On active	schema	Select supported action
+field	*	on_clear		controller-ui-field-on-clear	On clear	schema	Use the runtime profile
+field	*	on_delay_ms		controller-ui-field-on-delay-ms	On delay (ms)	schema	Use the runtime profile
+field	*	on_inactive		controller-ui-field-on-inactive	On inactive	schema	Select supported action
+field	*	on_input		controller-ui-field-on-input	On input	schema	Use the runtime profile
+field	*	on_temperature		controller-ui-field-on-temperature	On temperature	schema	Use the runtime profile
+field	*	on_trip		controller-ui-field-on-trip	On trip	schema	Use the runtime profile
+field	*	online		controller-ui-field-online	Online	schema	Use the runtime profile
+field	*	online_count		controller-ui-field-online-count	Online (count)	rest,status	Use the runtime profile
+field	*	op		controller-ui-field-op	Patch operation	rest	Structure or navigation
+field	*	operation		controller-ui-field-operation	Operation	schema,status	Use the runtime profile
+field	*	options		controller-ui-field-options	Options	schema	Use the runtime profile
+field	*	outcome		controller-ui-field-outcome	Outcome	rest	Use the runtime profile
+field	*	outcomes		controller-ui-field-outcomes	Outcomes	rest	Use the runtime profile
+field	*	output		controller-ui-field-output	Output	schema	Use the runtime profile
+field	*	output_a_assignment		controller-ui-field-output-a-assignment	Output A assignment	schema	Use the runtime profile
+field	*	output_a_gain_db		controller-ui-field-output-a-gain-db	Output a gain (dB)	schema	Range and numeric input where profile declares bounds
+field	*	output_b_assignment		controller-ui-field-output-b-assignment	Output B assignment	schema	Use the runtime profile
+field	*	output_b_gain_db		controller-ui-field-output-b-gain-db	Output b gain (dB)	schema	Range and numeric input where profile declares bounds
+field	*	output_device_channels		controller-ui-field-output-device-channels	Output device channels	schema	Use the runtime profile
+field	*	output_extra_buffer_ms		controller-ui-field-output-extra-buffer-ms	Output extra buffer (ms)	schema	Use the runtime profile
+field	*	output_gain_db		controller-ui-field-output-gain-db	Output gain (dB)	schema	Range and numeric input where profile declares bounds
+field	*	output_mask		controller-ui-field-output-mask	Output mask	schema	Use the runtime profile
+field	*	output_rail_samples		controller-ui-field-output-rail-samples	Output rail samples	schema	Use the runtime profile
+field	*	outputs		controller-ui-field-outputs	Outputs	schema	Use the runtime profile
+field	*	outstanding_work		controller-ui-field-outstanding-work	Outstanding work	schema	Use the runtime profile
+field	*	overflow_count		controller-ui-field-overflow-count	Overflow (count)	schema	Use the runtime profile
+field	*	override		controller-ui-field-override	Override	schema	Use the runtime profile
+field	*	oversample		controller-ui-field-oversample	Oversample	schema	Use the runtime profile
+field	*	owner_generation		controller-ui-field-owner-generation	Runtime owner generation	rest	Use the runtime profile
+field	*	owners		controller-ui-field-owners	Owners	rest	Use the runtime profile
+field	*	page		controller-ui-field-page	Page	schema,selector	Use the runtime profile
+field	*	page_index		controller-ui-field-page-index	Page index	rest,status	Use the runtime profile
+field	*	parallel		controller-ui-field-parallel	Parallel	schema	Use the runtime profile
+field	*	parameter		controller-ui-field-parameter	Parameter	rest,schema	Use the runtime profile
+field	*	parity		controller-ui-field-parity	Parity	schema	Use the runtime profile
+field	*	parrot		controller-ui-field-parrot	Parrot	schema	Use the runtime profile
+field	*	password		controller-ui-field-password	Password	schema	Password; write-only
+field	*	password_configured		controller-ui-field-password-configured	Password configured	rest,schema	Read-only presence flag
+field	*	path		controller-ui-field-path	JSON Pointer	rest,schema	Use the runtime profile
+field	*	paths		controller-ui-field-paths	JSON Pointers	schema	Structure or navigation
+field	*	pause_ms		controller-ui-field-pause-ms	Pause (ms)	rest,schema	Use the runtime profile
+field	*	paused		controller-ui-field-paused	Paused	schema	Use the runtime profile
+field	*	peak		controller-ui-field-peak	Peak	rest,schema	Use the runtime profile
+field	*	peak_dbfs		controller-ui-field-peak-dbfs	Peak (dBFS)	rest,status	Use the runtime profile
+field	*	peak_hold_dbfs		controller-ui-field-peak-hold-dbfs	Peak hold (dBFS)	rest,status	Use the runtime profile
+field	*	peak_hold_window_ms		controller-ui-field-peak-hold-window-ms	Peak hold window (ms)	status	Read only or protocol metadata
+field	*	peak_limiter		controller-ui-field-peak-limiter	Peak limiter	schema	Use the runtime profile
+field	*	peak_window_ms		controller-ui-field-peak-window-ms	Peak window (ms)	status	Read only or protocol metadata
+field	*	peer_nodes		controller-ui-field-peer-nodes	Peer nodes	rest	Use the runtime profile
+field	*	pending_reset_dropped		controller-ui-field-pending-reset-dropped	Pending reset dropped	schema	Use the runtime profile
+field	*	percent		controller-ui-field-percent	Percent	rest,status	Use the runtime profile
+field	*	permanent		controller-ui-field-permanent	Permanent	rest,schema	Use the runtime profile
+field	*	permitted		controller-ui-field-permitted	Permitted	schema	Use the runtime profile
+field	*	phase		controller-ui-field-phase	Phase	rest,status,webrtc	Use the runtime profile
+field	*	phase_shift_degrees		controller-ui-field-phase-shift-degrees	Phase shift degrees	schema	Use the runtime profile
+field	*	phone_patch		controller-ui-field-phone-patch	Phone patch	rest,schema	Use the runtime profile
+field	*	physical_cos		controller-ui-field-physical-cos	Observed carrier-operated switch	status	Read only or protocol metadata
+field	*	physical_ptt		controller-ui-field-physical-ptt	Observed PTT	status	Read only or protocol metadata
+field	*	physical_transmit		controller-ui-field-physical-transmit	Physical transmit	status	Read only or protocol metadata
+field	*	pin		controller-ui-field-pin	Pin	schema	Use the runtime profile
+field	*	pin_configured		controller-ui-field-pin-configured	Mailbox PIN configured	rest,schema	Read-only presence flag
+field	*	pin_hash		controller-ui-field-pin-hash	Mailbox PIN hash	schema	Write-only encoded hash
+field	*	pins		controller-ui-field-pins	Pins	schema	Use the runtime profile
+field	*	playback		controller-ui-field-playback	Playback	schema	Use the runtime profile
+field	*	playout_destination		controller-ui-field-playout-destination	Playout destination	rest,schema	Use the runtime profile
+field	*	policy		controller-ui-field-policy	Policy	rest	Use the runtime profile
+field	*	polite		controller-ui-field-polite	Wait for idle audio	schema	Use the runtime profile
+field	*	politeness_minutes		controller-ui-field-politeness-minutes	Politeness minutes	rest,schema	Use the runtime profile
+field	*	poll_interval_ms		controller-ui-field-poll-interval-ms	Poll interval (ms)	schema	Use the runtime profile
+field	*	pong_timeout_seconds		controller-ui-field-pong-timeout-seconds	Pong timeout seconds	status	Read only or protocol metadata
+field	*	port		controller-ui-field-port	Port	rest,schema,selector	Port selector or connection port according to profile
+field	*	port_id		controller-ui-field-port-id	Port ID	rest,status,webrtc	Use the runtime profile
+field	*	ports		controller-ui-field-ports	Ports	rest,status	Use the runtime profile
+field	*	position		controller-ui-field-position	Position	status	Read only or protocol metadata
+field	*	power		controller-ui-field-power	Power	schema	Use the runtime profile
+field	*	power_mw		controller-ui-field-power-mw	Power (mW)	schema	Use the runtime profile
+field	*	power_w		controller-ui-field-power-w	Power (W)	rest,schema	Use the runtime profile
+field	*	precision		controller-ui-field-precision	Precision	schema	Use the runtime profile
+field	*	preemphasis		controller-ui-field-preemphasis	Pre-emphasis	schema	Use the runtime profile
+field	*	preroll_frames		controller-ui-field-preroll-frames	Preroll frames	schema	Use the runtime profile
+field	*	preset		controller-ui-field-preset	Preset	schema	Use the runtime profile
+field	*	prev		controller-ui-field-prev	Previous page	rest	Use the runtime profile
+field	*	previous_wall_seconds		controller-ui-field-previous-wall-seconds	Previous wall seconds	rest	Use the runtime profile
+field	*	priority		controller-ui-field-priority	Priority	schema	Use the runtime profile
+field	*	process		controller-ui-field-process	Process	rest,status	Use the runtime profile
+field	*	processed_blocks		controller-ui-field-processed-blocks	Processed blocks	rest,status	Use the runtime profile
+field	*	processing		controller-ui-field-processing	Processing	schema	Use the runtime profile
+field	*	profile		controller-ui-field-profile	Profile	rest	Structure or navigation
+field	*	program		controller-ui-field-program	Program	schema	Use the runtime profile
+field	*	progress		controller-ui-field-progress	Progress	status	Read only or protocol metadata
+field	*	property		controller-ui-field-property	Property	schema	Use the runtime profile
+field	*	protected		controller-ui-field-protected	Protected	rest,schema	Use the runtime profile
+field	*	protected_owners		controller-ui-field-protected-owners	Protected owners	schema	Use the runtime profile
+field	*	protocol		controller-ui-field-protocol	Protocol	rest,schema	Use the runtime profile
+field	*	provider		controller-ui-field-provider	Provider	rest,schema	Use the runtime profile
+field	*	provider_failures		controller-ui-field-provider-failures	Provider failures	schema	Use the runtime profile
+field	*	proxy		controller-ui-field-proxy	Proxy	schema	Use the runtime profile
+field	*	ptt		controller-ui-field-ptt	Push-to-talk	schema	Group; use the profile's fields
+field	*	ptt_applied		controller-ui-field-ptt-applied	PTT applied	schema	Use the runtime profile
+field	*	ptt_nodes		controller-ui-field-ptt-nodes	PTT nodes	schema	Use the runtime profile
+field	*	pulse_deadline_ms		controller-ui-field-pulse-deadline-ms	Pulse deadline (ms)	rest,schema	Use the runtime profile
+field	*	pulse_ms		controller-ui-field-pulse-ms	Pulse (ms)	schema	Use the runtime profile
+field	*	purpose		controller-ui-field-purpose	Purpose	status	Read only or protocol metadata
+field	*	qualified		controller-ui-field-qualified	Qualified for use	status	Read only or protocol metadata
+field	*	qualified_carrier		controller-ui-field-qualified-carrier	Qualified carrier	status	Read only or protocol metadata
+field	*	quality		controller-ui-field-quality	Quality	rest,schema,status	Use the runtime profile
+field	*	quantity		controller-ui-field-quantity	Quantity	schema,webrtc	Use the runtime profile
+field	*	queue_delay_last_us		controller-ui-field-queue-delay-last-us	Queue delay last (μs)	schema	Use the runtime profile
+field	*	queue_delay_max_us		controller-ui-field-queue-delay-max-us	Queue delay max (μs)	schema	Use the runtime profile
+field	*	queued_packets		controller-ui-field-queued-packets	Queued packets	status	Read only or protocol metadata
+field	*	quiescence_timeouts		controller-ui-field-quiescence-timeouts	Quiescence timeouts	schema	Use the runtime profile
+field	*	radio		controller-ui-field-radio	Radio	rest,schema	Group
+field	*	radio_receive_calls		controller-ui-field-radio-receive-calls	Radio receive calls	schema	Use the runtime profile
+field	*	radio_receive_failures		controller-ui-field-radio-receive-failures	Radio receive failures	schema	Use the runtime profile
+field	*	radio_signals		controller-ui-field-radio-signals	Radio signals	rest	Use the runtime profile
+field	*	radio_transmit_calls		controller-ui-field-radio-transmit-calls	Radio transmit calls	schema	Use the runtime profile
+field	*	radio_transmit_failures		controller-ui-field-radio-transmit-failures	Radio transmit failures	schema	Use the runtime profile
+field	*	rate_hz		controller-ui-field-rate-hz	Rate (Hz)	rest,status,webrtc	Use the runtime profile
+field	*	ratio		controller-ui-field-ratio	Ratio	schema	Use the runtime profile
+field	*	ratio_correction_ppm		controller-ui-field-ratio-correction-ppm	Ratio correction (ppm)	status	Read only or protocol metadata
+field	*	ratio_ppm		controller-ui-field-ratio-ppm	Ratio (ppm)	schema	Use the runtime profile
+field	*	raw_input_report		controller-ui-field-raw-input-report	Raw input report	schema	Use the runtime profile
+field	*	raw_keyed		controller-ui-field-raw-keyed	Raw input keyed	schema,status	Use the runtime profile
+field	*	read_only		controller-ui-field-read-only	Read-only	status	Read only or protocol metadata
+field	*	readable		controller-ui-field-readable	Readable	schema	Use the runtime profile
+field	*	readback_valid_mask		controller-ui-field-readback-valid-mask	Readback valid mask	schema	Use the runtime profile
+field	*	reading		controller-ui-field-reading	Reading	schema	Use the runtime profile
+field	*	readings		controller-ui-field-readings	Readings	schema	Use the runtime profile
+field	*	reads		controller-ui-field-reads	Reads	schema	Use the runtime profile
+field	*	reason		controller-ui-field-reason	Reason	rest,status	Use the runtime profile
+field	*	receipt		controller-ui-field-receipt	Receipt	rest	Use the runtime profile
+field	*	receive_sample_monotonic_ms		controller-ui-field-receive-sample-monotonic-ms	Receive sample monotonic (ms)	status	Read only or protocol metadata
+field	*	received_at_ns		controller-ui-field-received-at-ns	Received at (ns)	webrtc	Protocol metadata
+field	*	receiver		controller-ui-field-receiver	Receiver	rest,status	Use the runtime profile
+field	*	receiver_elapsed_ns		controller-ui-field-receiver-elapsed-ns	Receiver elapsed (ns)	webrtc	Read only or protocol metadata
+field	*	receiver_quality		controller-ui-field-receiver-quality	Receiver quality	status	Read only or protocol metadata
+field	*	receiver_quality_origin		controller-ui-field-receiver-quality-origin	Receiver quality origin	status	Read only or protocol metadata
+field	*	receiver_signaling		controller-ui-field-receiver-signaling	Receive signaling	status	Read only or protocol metadata
+field	*	reference		controller-ui-field-reference	Reference	webrtc	Protocol metadata
+field	*	regardless_of_activity		controller-ui-field-regardless-of-activity	Play during activity	schema	Use the runtime profile
+field	*	regeneration		controller-ui-field-regeneration	Regeneration	schema	Use the runtime profile
+field	*	regeneration_dropped		controller-ui-field-regeneration-dropped	Regeneration dropped	schema	Use the runtime profile
+field	*	registered		controller-ui-field-registered	Registered	rest	Use the runtime profile
+field	*	registration		controller-ui-field-registration	Registration	rest	Use the runtime profile
+field	*	registration_interval_s		controller-ui-field-registration-interval-s	Registration interval (s)	rest,schema	Use the runtime profile
+field	*	registration_refresh_ms		controller-ui-field-registration-refresh-ms	Registration refresh (ms)	rest,schema	Use the runtime profile
+field	*	registration_url		controller-ui-field-registration-url	Registration URL	schema	Use the runtime profile
+field	*	registrations		controller-ui-field-registrations	Registrations	status	Read only or protocol metadata
+field	*	rejected_commands		controller-ui-field-rejected-commands	Rejected commands	schema	Use the runtime profile
+field	*	rejected_native_samples		controller-ui-field-rejected-native-samples	Rejected native samples	status	Read only or protocol metadata
+field	*	relation		controller-ui-field-relation	Relation	rest	Use the runtime profile
+field	*	relaxed		controller-ui-field-relaxed	Relaxed decoding	schema	Use the runtime profile
+field	*	release_ms		controller-ui-field-release-ms	Release (ms)	schema	Use the runtime profile
+field	*	remote_node		controller-ui-field-remote-node	Remote node number	rest,schema	Validated node selector
+field	*	removed_count		controller-ui-field-removed-count	Removed (count)	rest	Use the runtime profile
+field	*	render_failures		controller-ui-field-render-failures	Render failures	schema	Use the runtime profile
+field	*	rendered_ptt		controller-ui-field-rendered-ptt	Rendered PTT	status	Read only or protocol metadata
+field	*	repeat		controller-ui-field-repeat	Repeat	schema	Use the runtime profile
+field	*	repeat_interval_ms		controller-ui-field-repeat-interval-ms	Repeat interval (ms)	schema	Use the runtime profile
+field	*	repeat_message		controller-ui-field-repeat-message	Repeat message	schema	Use the runtime profile
+field	*	repeatable_parameters		controller-ui-field-repeatable-parameters	Repeatable parameters	status	Read only or protocol metadata
+field	*	replace_permanent		controller-ui-field-replace-permanent	Replace permanent	rest,schema	Use the runtime profile
+field	*	request_error		controller-ui-field-request-error	Request error	schema	Use the runtime profile
+field	*	request_id		controller-ui-field-request-id	Request ID	schema	Use the runtime profile
+field	*	request_version		controller-ui-field-request-version	Request version	rest	Use the runtime profile
+field	*	requested		controller-ui-field-requested	Requested	schema	Use the runtime profile
+field	*	requested_duty		controller-ui-field-requested-duty	Requested duty	rest	Use the runtime profile
+field	*	requested_high_mask		controller-ui-field-requested-high-mask	Requested high mask	schema	Use the runtime profile
+field	*	requested_on		controller-ui-field-requested-on	Requested on	schema	Use the runtime profile
+field	*	reserve		controller-ui-field-reserve	Reserve	schema	Use the runtime profile
+field	*	reserved_mask		controller-ui-field-reserved-mask	Reserved mask	schema	Use the runtime profile
+field	*	reset_failures		controller-ui-field-reset-failures	Reset failures	schema	Use the runtime profile
+field	*	reset_ready		controller-ui-field-reset-ready	Reset ready	schema	Use the runtime profile
+field	*	resident_bytes		controller-ui-field-resident-bytes	Resident bytes	rest,status	Use the runtime profile
+field	*	resource_version		controller-ui-field-resource-version	Resource version	rest	Use the runtime profile
+field	*	resources		controller-ui-field-resources	Resources	rest	Use the runtime profile
+field	*	restart_recovery		controller-ui-field-restart-recovery	Restart recovery	rest,schema	Use the runtime profile
+field	*	restore		controller-ui-field-restore	Restore	rest	Use the runtime profile
+field	*	result		controller-ui-field-result	Result	rest	Use the runtime profile
+field	*	resume_delay_ms		controller-ui-field-resume-delay-ms	Resume delay (ms)	schema	Use the runtime profile
+field	*	retiring		controller-ui-field-retiring	Retiring	schema	Use the runtime profile
+field	*	retries		controller-ui-field-retries	Retries	schema	Use the runtime profile
+field	*	retrying		controller-ui-field-retrying	Retrying	schema	Use the runtime profile
+field	*	revision		controller-ui-field-revision	Revision	rest	Use the runtime profile
+field	*	rf_burst_id		controller-ui-field-rf-burst-id	RF burst ID	schema	Use the runtime profile
+field	*	ring		controller-ui-field-ring	Ring	schema,status	Use the runtime profile
+field	*	rit_enabled		controller-ui-field-rit-enabled	RIT enabled	schema	Use the runtime profile
+field	*	rit_mhz		controller-ui-field-rit-mhz	RIT (MHz)	schema	Use the runtime profile
+field	*	rms		controller-ui-field-rms	RMS	rest,schema	Use the runtime profile
+field	*	rms_dbfs		controller-ui-field-rms-dbfs	RMS audio level (dBFS)	rest,status	Use the runtime profile
+field	*	rms_window_ms		controller-ui-field-rms-window-ms	RMS window (ms)	status	Read only or protocol metadata
+field	*	rnnoise		controller-ui-field-rnnoise	RNNoise	schema	Use the runtime profile
+field	*	rpm_sensor		controller-ui-field-rpm-sensor	RPM sensor	schema	Use the runtime profile
+field	*	rpt:active		controller-ui-field-rpt-active	Active	rest	Structure or navigation
+field	*	rpt:alarms		controller-ui-field-rpt-alarms	Alarms	rest	Structure or navigation
+field	*	rpt:allstarlink		controller-ui-field-rpt-allstarlink	AllStarLink	rest	Structure or navigation
+field	*	rpt:announcements		controller-ui-field-rpt-announcements	Announcements	rest	Structure or navigation
+field	*	rpt:calls		controller-ui-field-rpt-calls	Calls	rest	Structure or navigation
+field	*	rpt:changes		controller-ui-field-rpt-changes	Changes	rest	Structure or navigation
+field	*	rpt:close		controller-ui-field-rpt-close	Close	rest,webrtc	Structure or navigation
+field	*	rpt:command		controller-ui-field-rpt-command	Command	rest	Structure or navigation
+field	*	rpt:configuration		controller-ui-field-rpt-configuration	Configuration	rest	Structure or navigation
+field	*	rpt:control		controller-ui-field-rpt-control	Control	rest	Structure or navigation
+field	*	rpt:courtesies		controller-ui-field-rpt-courtesies	Courtesies	rest	Structure or navigation
+field	*	rpt:credentials		controller-ui-field-rpt-credentials	Credentials	rest	Structure or navigation
+field	*	rpt:desired		controller-ui-field-rpt-desired	Desired	rest	Structure or navigation
+field	*	rpt:echolink		controller-ui-field-rpt-echolink	EchoLink	rest	Structure or navigation
+field	*	rpt:effective		controller-ui-field-rpt-effective	Effective	rest	Structure or navigation
+field	*	rpt:end-macro		controller-ui-field-rpt-end-macro	End macro	rest	Structure or navigation
+field	*	rpt:events		controller-ui-field-rpt-events	Events	rest	Structure or navigation
+field	*	rpt:fans		controller-ui-field-rpt-fans	Fans	rest	Structure or navigation
+field	*	rpt:health		controller-ui-field-rpt-health	Health	rest	Structure or navigation
+field	*	rpt:identifiers		controller-ui-field-rpt-identifiers	Identifiers	rest	Structure or navigation
+field	*	rpt:inputs		controller-ui-field-rpt-inputs	Inputs	rest	Structure or navigation
+field	*	rpt:interface		controller-ui-field-rpt-interface	Interface	rest	Structure or navigation
+field	*	rpt:last-known-good		controller-ui-field-rpt-last-known-good	Last known good revision	rest	Structure or navigation
+field	*	rpt:lease		controller-ui-field-rpt-lease	Lease	rest	Structure or navigation
+field	*	rpt:limits		controller-ui-field-rpt-limits	Limits	rest	Structure or navigation
+field	*	rpt:macros		controller-ui-field-rpt-macros	Macros	rest	Structure or navigation
+field	*	rpt:mailboxes		controller-ui-field-rpt-mailboxes	Mailboxes	rest	Structure or navigation
+field	*	rpt:maintenance		controller-ui-field-rpt-maintenance	Maintenance	rest	Structure or navigation
+field	*	rpt:memories		controller-ui-field-rpt-memories	Memories	rest	Structure or navigation
+field	*	rpt:messages		controller-ui-field-rpt-messages	Messages	rest	Structure or navigation
+field	*	rpt:operations		controller-ui-field-rpt-operations	Operations	rest	Structure or navigation
+field	*	rpt:outputs		controller-ui-field-rpt-outputs	Outputs	rest	Structure or navigation
+field	*	rpt:owners		controller-ui-field-rpt-owners	Owners	rest	Structure or navigation
+field	*	rpt:peer-audio		controller-ui-field-rpt-peer-audio	Peer audio	rest	Structure or navigation
+field	*	rpt:peers		controller-ui-field-rpt-peers	Peers	rest	Structure or navigation
+field	*	rpt:permanent-groups		controller-ui-field-rpt-permanent-groups	Permanent groups	rest	Structure or navigation
+field	*	rpt:phone-patch		controller-ui-field-rpt-phone-patch	Phone patch	rest	Structure or navigation
+field	*	rpt:ports		controller-ui-field-rpt-ports	Ports	rest,status	Structure or navigation
+field	*	rpt:power		controller-ui-field-rpt-power	Power	rest	Structure or navigation
+field	*	rpt:protocols		controller-ui-field-rpt-protocols	Protocols	rest	Structure or navigation
+field	*	rpt:proxy		controller-ui-field-rpt-proxy	Proxy	rest	Structure or navigation
+field	*	rpt:radio		controller-ui-field-rpt-radio	Radio	rest	Structure or navigation
+field	*	rpt:request		controller-ui-field-rpt-request	Request	rest	Structure or navigation
+field	*	rpt:rx-audio		controller-ui-field-rpt-rx-audio	RX audio	rest	Structure or navigation
+field	*	rpt:rx-signaling		controller-ui-field-rpt-rx-signaling	RX signaling	rest	Structure or navigation
+field	*	rpt:scan-lists		controller-ui-field-rpt-scan-lists	Scan lists	rest	Structure or navigation
+field	*	rpt:sections		controller-ui-field-rpt-sections	Sections	rest	Structure or navigation
+field	*	rpt:sensors		controller-ui-field-rpt-sensors	Sensors	rest	Structure or navigation
+field	*	rpt:site		controller-ui-field-rpt-site	Site	rest	Structure or navigation
+field	*	rpt:source		controller-ui-field-rpt-source	Source	rest	Structure or navigation
+field	*	rpt:start-macro		controller-ui-field-rpt-start-macro	Start macro	rest	Structure or navigation
+field	*	rpt:status		controller-ui-field-rpt-status	Status	rest,status	Structure or navigation
+field	*	rpt:status-snapshot		controller-ui-field-rpt-status-snapshot	Status snapshot	rest,status	Structure or navigation
+field	*	rpt:status-stream		controller-ui-field-rpt-status-stream	Status stream	rest,status	Structure or navigation
+field	*	rpt:storage		controller-ui-field-rpt-storage	Configuration storage	rest	Structure or navigation
+field	*	rpt:tails		controller-ui-field-rpt-tails	Tails	rest	Structure or navigation
+field	*	rpt:telemetry-settings		controller-ui-field-rpt-telemetry-settings	Telemetry settings	rest	Structure or navigation
+field	*	rpt:tx-audio		controller-ui-field-rpt-tx-audio	TX audio	rest	Structure or navigation
+field	*	rpt:tx-signaling		controller-ui-field-rpt-tx-signaling	TX signaling	rest	Structure or navigation
+field	*	rpt:warning-macro		controller-ui-field-rpt-warning-macro	Warning macro	rest	Structure or navigation
+field	*	rpt:webrtc-candidates		controller-ui-field-rpt-webrtc-candidates	WebRTC candidates	rest,webrtc	Structure or navigation
+field	*	rpt:webrtc-sessions		controller-ui-field-rpt-webrtc-sessions	WebRTC sessions	rest	Structure or navigation
+field	*	rssi_peak		controller-ui-field-rssi-peak	RSSI peak	schema	Use the runtime profile
+field	*	rssi_updated		controller-ui-field-rssi-updated	RSSI updated	schema	Use the runtime profile
+field	*	rtp_ticks		controller-ui-field-rtp-ticks	RTP ticks	webrtc	Read only or protocol metadata
+field	*	rtp_timestamp		controller-ui-field-rtp-timestamp	RTP timestamp	rest,webrtc	Protocol metadata
+field	*	rtscts		controller-ui-field-rtscts	RTS/CTS	schema	Use the runtime profile
+field	*	run_on_ms		controller-ui-field-run-on-ms	Run on (ms)	schema	Use the runtime profile
+field	*	run_on_until_ms		controller-ui-field-run-on-until-ms	Run on until (ms)	rest,schema	Use the runtime profile
+field	*	running		controller-ui-field-running	Running	schema	Use the runtime profile
+field	*	rx		controller-ui-field-rx	Receive	rest,schema	Use the runtime profile
+field	*	rx_blanking_ms		controller-ui-field-rx-blanking-ms	RX blanking (ms)	schema	Use the runtime profile
+field	*	rx_bps		controller-ui-field-rx-bps	Received bandwidth (bit/s)	rest,status	Use the runtime profile
+field	*	rx_ctcss		controller-ui-field-rx-ctcss	Receive CTCSS	schema	Use the runtime profile
+field	*	rx_ctcss_hz		controller-ui-field-rx-ctcss-hz	RX CTCSS (Hz)	schema	Use the runtime profile
+field	*	rx_frequency_mhz		controller-ui-field-rx-frequency-mhz	RX frequency (MHz)	schema	Use the runtime profile
+field	*	rx_only_ranges_mhz		controller-ui-field-rx-only-ranges-mhz	RX only ranges (MHz)	schema	Use the runtime profile
+field	*	rx_ranges_mhz		controller-ui-field-rx-ranges-mhz	RX ranges (MHz)	schema	Use the runtime profile
+field	*	rx_vfo		controller-ui-field-rx-vfo	Receive VFO	schema	Use the runtime profile
+field	*	safe_state		controller-ui-field-safe-state	Safe state	schema	Use the runtime profile
+field	*	sample		controller-ui-field-sample	Sample	webrtc	Read only or protocol metadata
+field	*	sample_count		controller-ui-field-sample-count	Sample (count)	schema	Use the runtime profile
+field	*	sample_position		controller-ui-field-sample-position	Sample position	status	Read only or protocol metadata
+field	*	sample_rate_hz		controller-ui-field-sample-rate-hz	Sample rate (Hz)	schema,status	Use the runtime profile
+field	*	sample_type		controller-ui-field-sample-type	Sample type	status	Read only or protocol metadata
+field	*	samples		controller-ui-field-samples	Samples	rest,schema	Use the runtime profile
+field	*	scan		controller-ui-field-scan	Scan	schema	Use the runtime profile
+field	*	scan_fast_ms		controller-ui-field-scan-fast-ms	Fast scan delay (ms)	schema	Use the runtime profile
+field	*	scan_lists		controller-ui-field-scan-lists	Scan lists	schema	Use the runtime profile
+field	*	scan_medium_ms		controller-ui-field-scan-medium-ms	Scan medium (ms)	schema	Use the runtime profile
+field	*	scan_rejected_bursts		controller-ui-field-scan-rejected-bursts	Scan rejected bursts	schema	Use the runtime profile
+field	*	scan_slow_ms		controller-ui-field-scan-slow-ms	Scan slow (ms)	schema	Use the runtime profile
+field	*	scancode		controller-ui-field-scancode	Key scan code	schema	Use the runtime profile
+field	*	schedule		controller-ui-field-schedule	Schedule	schema	Use the runtime profile
+field	*	scheduled_events		controller-ui-field-scheduled-events	Scheduled events	status	Read only or protocol metadata
+field	*	scheduler		controller-ui-field-scheduler	Scheduler	schema	Use the runtime profile
+field	*	scope		controller-ui-field-scope	Scope	status	Read only or protocol metadata
+field	*	score		controller-ui-field-score	Score	schema	Use the runtime profile
+field	*	secrets_state		controller-ui-field-secrets-state	Secrets state	rest	Use the runtime profile
+field	*	section		controller-ui-field-section	Section	schema	Use the runtime profile
+field	*	selected_count		controller-ui-field-selected-count	Selected (count)	rest	Use the runtime profile
+field	*	selection		controller-ui-field-selection	Selection	rest,status	Use the runtime profile
+field	*	selector		controller-ui-field-selector	Selector	schema	Structure or navigation
+field	*	self		controller-ui-field-self	Self	rest	Structure or navigation
+field	*	sender_elapsed_ns		controller-ui-field-sender-elapsed-ns	Sender elapsed (ns)	webrtc	Read only or protocol metadata
+field	*	sender_relative_clock		controller-ui-field-sender-relative-clock	Sender relative clock	status	Read only or protocol metadata
+field	*	sensors		controller-ui-field-sensors	Sensors	schema	Use the runtime profile
+field	*	seq		controller-ui-field-seq	Stream sequence number	status	Structure or navigation
+field	*	sequence		controller-ui-field-sequence	Sequence	rest,schema,webrtc	Use the runtime profile
+field	*	sequence_number		controller-ui-field-sequence-number	Sequence number	rest,schema	Use the runtime profile
+field	*	serial		controller-ui-field-serial	Serial port	schema	Use the runtime profile
+field	*	server		controller-ui-field-server	Server	rest,schema	Use the runtime profile
+field	*	service		controller-ui-field-service	Service	rest,status	Use the runtime profile
+field	*	serviced_generation		controller-ui-field-serviced-generation	Serviced generation	schema	Use the runtime profile
+field	*	serviced_high_mask		controller-ui-field-serviced-high-mask	Serviced high mask	schema	Use the runtime profile
+field	*	serviced_ptt		controller-ui-field-serviced-ptt	Serviced PTT	schema,status	Use the runtime profile
+field	*	session_id		controller-ui-field-session-id	Session ID	rest,webrtc	Protocol metadata
+field	*	settle_ms		controller-ui-field-settle-ms	Settle (ms)	schema	Use the runtime profile
+field	*	sidechain		controller-ui-field-sidechain	Sidechain	schema	Use the runtime profile
+field	*	signal		controller-ui-field-signal	Signal	rest,status	Use the runtime profile
+field	*	signal_state		controller-ui-field-signal-state	Audio signal state	rest,status	Use the runtime profile
+field	*	signaling		controller-ui-field-signaling	Signaling	schema	Use the runtime profile
+field	*	signals		controller-ui-field-signals	Signals	status	Read only or protocol metadata
+field	*	site		controller-ui-field-site	Site	rest,schema,selector,status	Use the runtime profile
+field	*	site_value		controller-ui-field-site-value	Site value	status	Read only or protocol metadata
+field	*	skipped		controller-ui-field-skipped	Skipped	schema	Use the runtime profile
+field	*	slope		controller-ui-field-slope	Slope	schema	Use the runtime profile
+field	*	smoothed		controller-ui-field-smoothed	Smoothed	schema	Use the runtime profile
+field	*	smoothing_ms		controller-ui-field-smoothing-ms	Smoothing (ms)	schema	Use the runtime profile
+field	*	snapshot_at_ms		controller-ui-field-snapshot-at-ms	Snapshot at (ms)	schema	Use the runtime profile
+field	*	snapshot_id		controller-ui-field-snapshot-id	Snapshot ID	rest,status	Use the runtime profile
+field	*	source		controller-ui-field-source	Source	schema,status	Select where enumerated; show dependent inputs
+field	*	source_generation		controller-ui-field-source-generation	Source generation	rest,status,webrtc	Use the runtime profile
+field	*	source_sample		controller-ui-field-source-sample	Source sample	rest,webrtc	Protocol metadata
+field	*	sources		controller-ui-field-sources	Sources	rest	Use the runtime profile
+field	*	speech		controller-ui-field-speech	Speech	schema,status	Use the runtime profile
+field	*	speed_percent		controller-ui-field-speed-percent	Speed percent	schema	Use the runtime profile
+field	*	speed_wpm		controller-ui-field-speed-wpm	Speed (WPM)	schema	Use the runtime profile
+field	*	spinup_ms		controller-ui-field-spinup-ms	Spinup (ms)	schema	Use the runtime profile
+field	*	split		controller-ui-field-split	Split	schema	Use the runtime profile
+field	*	squelch		controller-ui-field-squelch	Squelch	schema	Use the runtime profile
+field	*	squelch_delay_ms		controller-ui-field-squelch-delay-ms	Squelch delay (ms)	schema	Use the runtime profile
+field	*	ssrc		controller-ui-field-ssrc	SSRC	rest,webrtc	Protocol metadata
+field	*	stage_id		controller-ui-field-stage-id	Audio stage ID	rest,status	Use the runtime profile
+field	*	stage_order		controller-ui-field-stage-order	Stage order	schema	Use the runtime profile
+field	*	stages		controller-ui-field-stages	Audio stages	status	Read only or protocol metadata
+field	*	stale_after_ms		controller-ui-field-stale-after-ms	Stale after (ms)	schema	Use the runtime profile
+field	*	start		controller-ui-field-start	Start	rest,schema,webrtc	Use the runtime profile
+field	*	startup_memory		controller-ui-field-startup-memory	Startup memory	schema	Use the runtime profile
+field	*	startup_state		controller-ui-field-startup-state	Startup state	schema	Use the runtime profile
+field	*	state		controller-ui-field-state	State	rest,schema,status	Use the runtime profile
+field	*	state_cursor		controller-ui-field-state-cursor	Status cursor	rest,status	Structure or navigation
+field	*	static_nodes		controller-ui-field-static-nodes	Static nodes	rest,schema	Use the runtime profile
+field	*	status		controller-ui-field-status	Status	rest,schema,status	Use the runtime profile
+field	*	status_message		controller-ui-field-status-message	Status message	rest,schema	Use the runtime profile
+field	*	status_post		controller-ui-field-status-post	Status post	rest,schema	Use the runtime profile
+field	*	status_register		controller-ui-field-status-register	Status register	schema	Use the runtime profile
+field	*	status_selection		controller-ui-field-status-selection	Status selection	rest	Structure or navigation
+field	*	status_snapshot_interval_ms		controller-ui-field-status-snapshot-interval-ms	Status snapshot interval (ms)	schema	Use the runtime profile
+field	*	step_mhz		controller-ui-field-step-mhz	Step (MHz)	schema	Use the runtime profile
+field	*	stop_bits		controller-ui-field-stop-bits	Stop bits	schema	Use the runtime profile
+field	*	storage		controller-ui-field-storage	Configuration storage	rest,status	Use the runtime profile
+field	*	subaudible		controller-ui-field-subaudible	Subaudible tone	schema	Use the runtime profile
+field	*	subaudible_detected		controller-ui-field-subaudible-detected	Subaudible tone detected	status	Read only or protocol metadata
+field	*	subject		controller-ui-field-subject	Subject	status	Read only or protocol metadata
+field	*	submission_failures		controller-ui-field-submission-failures	Submission failures	schema	Use the runtime profile
+field	*	submission_quality		controller-ui-field-submission-quality	Submission quality	rest	Use the runtime profile
+field	*	submitted		controller-ui-field-submitted	Submitted	rest,schema	Use the runtime profile
+field	*	submitted_generation		controller-ui-field-submitted-generation	Submitted generation	schema	Use the runtime profile
+field	*	submitted_high_mask		controller-ui-field-submitted-high-mask	Submitted high mask	schema	Use the runtime profile
+field	*	subprotocol		controller-ui-field-subprotocol	Subprotocol	status	Structure or navigation
+field	*	superseded_meters		controller-ui-field-superseded-meters	Replaced meter measurements	status	Read only or protocol metadata
+field	*	suppression_reason		controller-ui-field-suppression-reason	Suppression reason	status	Read only or protocol metadata
+field	*	tail_tone_hz		controller-ui-field-tail-tone-hz	Tail tone (Hz)	schema	Use the runtime profile
+field	*	tails		controller-ui-field-tails	Tails	schema	Use the runtime profile
+field	*	target		controller-ui-field-target	Target	rest,schema	Use the runtime profile
+field	*	target_latency_ms		controller-ui-field-target-latency-ms	Target latency (ms)	rest,schema	Use the runtime profile
+field	*	target_lufs		controller-ui-field-target-lufs	Target loudness (LUFS)	schema	Use the runtime profile
+field	*	target_samples		controller-ui-field-target-samples	Target samples	status	Read only or protocol metadata
+field	*	targets		controller-ui-field-targets	Targets	rest	Use the runtime profile
+field	*	telemetry		controller-ui-field-telemetry	Telemetry	rest,schema,status	Use the runtime profile
+field	*	telemetry_dynamic		controller-ui-field-telemetry-dynamic	Dynamic link telemetry	rest,schema	Use the runtime profile
+field	*	temperature		controller-ui-field-temperature	Temperature	schema	Use the runtime profile
+field	*	temperature_curve		controller-ui-field-temperature-curve	Temperature curve	schema	Use the runtime profile
+field	*	temperature_sensor		controller-ui-field-temperature-sensor	Temperature sensor	schema	Use the runtime profile
+field	*	templated		controller-ui-field-templated	Templated	rest	Structure or navigation
+field	*	terminator		controller-ui-field-terminator	DTMF terminator	rest,schema	Use the runtime profile
+field	*	text		controller-ui-field-text	Text	schema	Use the runtime profile
+field	*	threshold_dbfs		controller-ui-field-threshold-dbfs	Threshold (dBFS)	schema	Use the runtime profile
+field	*	time_basis		controller-ui-field-time-basis	Reference clock	rest,webrtc	Use the runtime profile
+field	*	time_ns		controller-ui-field-time-ns	Reference clock time (ns)	rest,webrtc	Use the runtime profile
+field	*	timed_out		controller-ui-field-timed-out	Timed out	status	Read only or protocol metadata
+field	*	timeout_ms		controller-ui-field-timeout-ms	Timeout (ms)	schema	Use the runtime profile
+field	*	timeout_retries		controller-ui-field-timeout-retries	Timeout retries	schema	Use the runtime profile
+field	*	timestamp		controller-ui-field-timestamp	Timestamp	webrtc	Read only or protocol metadata
+field	*	timestamp_ms		controller-ui-field-timestamp-ms	Timestamp (ms)	rest,schema	Use the runtime profile
+field	*	timing		controller-ui-field-timing	Timing	rest,schema	Use the runtime profile
+field	*	title		controller-ui-field-title	Title	rest	Use the runtime profile
+field	*	tone		controller-ui-field-tone	Tone	schema	Use the runtime profile
+field	*	tone_hz		controller-ui-field-tone-hz	Tone frequency (Hz)	rest,schema	Use the runtime profile
+field	*	tones_hz		controller-ui-field-tones-hz	Tone frequencies (Hz)	schema	Use the runtime profile
+field	*	topics		controller-ui-field-topics	Topics	rest,selector,status	Use the runtime profile
+field	*	topology_blocked		controller-ui-field-topology-blocked	Topology blocked	schema	Use the runtime profile
+field	*	total_bytes		controller-ui-field-total-bytes	Total bytes	rest,status	Use the runtime profile
+field	*	track		controller-ui-field-track	Track	rest,status	Use the runtime profile
+field	*	traffic_holding		controller-ui-field-traffic-holding	Traffic holding	status	Read only or protocol metadata
+field	*	transmit		controller-ui-field-transmit	Transmit	status	Read only or protocol metadata
+field	*	transmit_key_requested		controller-ui-field-transmit-key-requested	PTT requested	rest,status	Use the runtime profile
+field	*	transmit_keyed		controller-ui-field-transmit-keyed	Peer transmission active	rest	Use the runtime profile
+field	*	transmit_policy		controller-ui-field-transmit-policy	Transmit policy	status	Read only or protocol metadata
+field	*	transport		controller-ui-field-transport	Transport	rest,schema	Use the runtime profile
+field	*	trip_delay_ms		controller-ui-field-trip-delay-ms	Trip delay (ms)	schema	Use the runtime profile
+field	*	trip_message		controller-ui-field-trip-message	Alarm trip message	schema	Use the runtime profile
+field	*	trip_value		controller-ui-field-trip-value	Trip value	schema	Use the runtime profile
+field	*	true_peak_dbtp		controller-ui-field-true-peak-dbtp	True peak (dBTP)	rest,schema,status	Use the runtime profile
+field	*	true_peak_valid		controller-ui-field-true-peak-valid	True peak valid	schema	Use the runtime profile
+field	*	ttl_ms		controller-ui-field-ttl-ms	Time to live (ms)	rest	Use the runtime profile
+field	*	tts		controller-ui-field-tts	Text-to-speech	schema	Use the runtime profile
+field	*	tune_duration_ms		controller-ui-field-tune-duration-ms	Tune duration (ms)	schema	Use the runtime profile
+field	*	turnoff		controller-ui-field-turnoff	Turnoff	schema	Use the runtime profile
+field	*	tx		controller-ui-field-tx	Transmit	rest,schema	Use the runtime profile
+field	*	tx_bps		controller-ui-field-tx-bps	Transmitted bandwidth (bit/s)	rest,status	Use the runtime profile
+field	*	tx_ctcss		controller-ui-field-tx-ctcss	Transmit CTCSS	schema	Use the runtime profile
+field	*	tx_ctcss_hz		controller-ui-field-tx-ctcss-hz	TX CTCSS (Hz)	schema	Use the runtime profile
+field	*	tx_frequency_mhz		controller-ui-field-tx-frequency-mhz	TX frequency (MHz)	schema	Use the runtime profile
+field	*	tx_inhibited		controller-ui-field-tx-inhibited	TX inhibited	schema,status	Use the runtime profile
+field	*	tx_ranges_mhz		controller-ui-field-tx-ranges-mhz	TX ranges (MHz)	schema	Use the runtime profile
+field	*	tx_vfo		controller-ui-field-tx-vfo	TX VFO	schema	Use the runtime profile
+field	*	type		controller-ui-field-type	Type	rest,schema,status	Use the runtime profile
+field	*	uncertainty_db		controller-ui-field-uncertainty-db	Uncertainty (dB)	webrtc	Read only or protocol metadata
+field	*	uncertainty_ns		controller-ui-field-uncertainty-ns	Uncertainty (ns)	rest,webrtc	Use the runtime profile
+field	*	underflow_count		controller-ui-field-underflow-count	Underflow (count)	schema	Use the runtime profile
+field	*	unit		controller-ui-field-unit	Unit	schema,webrtc	Use the runtime profile
+field	*	units		controller-ui-field-units	Units	schema	Use the runtime profile
+field	*	unlock_configured		controller-ui-field-unlock-configured	Unlock configured	rest	Read-only presence flag
+field	*	unlock_hash		controller-ui-field-unlock-hash	DTMF unlock credential hash	schema	Write-only encoded hash
+field	*	unsafe_condition		controller-ui-field-unsafe-condition	Unsafe condition	schema	Use the runtime profile
+field	*	up		controller-ui-field-up	Up	rest,webrtc	Structure or navigation
+field	*	url		controller-ui-field-url	URL	schema	Use the runtime profile
+field	*	usb_errors		controller-ui-field-usb-errors	USB errors	schema	Use the runtime profile
+field	*	usb_serial		controller-ui-field-usb-serial	USB serial number	schema	Use the runtime profile
+field	*	username		controller-ui-field-username	Username	rest,schema	Validated text; sensitive account data
+field	*	vad		controller-ui-field-vad	Voice activity detection	rest,schema,status	Use the runtime profile
+field	*	valid		controller-ui-field-valid	Valid	schema	Use the runtime profile
+field	*	valid_samples		controller-ui-field-valid-samples	Valid samples	rest,status	Use the runtime profile
+field	*	value		controller-ui-field-value	Value	rest,schema,webrtc	Use the runtime profile
+field	*	value_kind		controller-ui-field-value-kind	Value kind	schema	Use the runtime profile
+field	*	version		controller-ui-field-version	Version	rest	Use the runtime profile
+field	*	voice		controller-ui-field-voice	Speech voice	schema	Use the runtime profile
+field	*	voice_active		controller-ui-field-voice-active	Voice active	schema	Use the runtime profile
+field	*	voice_sample_index		controller-ui-field-voice-sample-index	Voice sample index	schema	Use the runtime profile
+field	*	warnings		controller-ui-field-warnings	Warnings	rest,schema	Use the runtime profile
+field	*	width_octaves		controller-ui-field-width-octaves	Width octaves	schema	Use the runtime profile
+field	*	window		controller-ui-field-window	Window	rest,status	Use the runtime profile
+field	*	window_ms		controller-ui-field-window-ms	Window (ms)	rest,status	Use the runtime profile
+field	*	wiring_profile		controller-ui-field-wiring-profile	Wiring profile	schema	Use the runtime profile
+field	*	words		controller-ui-field-words	Words	rest,schema	Use the runtime profile
+field	*	working_fingerprint		controller-ui-field-working-fingerprint	Working fingerprint	rest	Use the runtime profile
+field	*	writable		controller-ui-field-writable	Writable	schema	Use the runtime profile
+field	*	write_failed_samples		controller-ui-field-write-failed-samples	Write failed samples	schema	Use the runtime profile
+field	*	writes		controller-ui-field-writes	Writes	schema	Use the runtime profile
+field	*	xit_enabled		controller-ui-field-xit-enabled	XIT enabled	schema	Use the runtime profile
+field	*	xit_mhz		controller-ui-field-xit-mhz	XIT (MHz)	schema	Use the runtime profile
+field	*	xonxoff		controller-ui-field-xonxoff	XON/XOFF	schema	Use the runtime profile
+override	port#/configuration/name	name		controller-ui-field-port-name	Port display name	profile	Text
+override	site#/configuration/name	name		controller-ui-field-site-name	Site display name	profile	Text
+override	command#/configuration/terminator	terminator		controller-ui-field-command-terminator	DTMF command terminator	profile	Select
+override	command#/configuration/mappings/*	*		controller-ui-field-command-key	DTMF command	profile	Validate DTMF digits
+override	command#/configuration/admin/unlock_hash	unlock_hash		controller-ui-field-command-unlock-hash	DTMF unlock credential hash	profile	Write-only encoded hash
+override	command#/configuration/admin/lock_hash	lock_hash		controller-ui-field-command-lock-hash	DTMF lock credential hash	profile	Write-only encoded hash
+override	mailbox#/configuration/pin_hash	pin_hash		controller-ui-field-mailbox-pin-hash	Mailbox PIN hash	profile	Write-only encoded hash
+override	memories#/configuration/entries/*/frequency	frequency		controller-ui-field-memory-rx-frequency	Memory frequency (MHz)	profile	Decimal input
+override	memories#/configuration/entries/*/offset/frequency	frequency		controller-ui-field-memory-offset-frequency	Offset magnitude (MHz)	profile	Decimal input
+override	memories#/configuration/entries/*/rx_ctcss/frequency	frequency		controller-ui-field-memory-rx-ctcss-tone	Receive CTCSS tone (Hz)	profile	Select a tone
+override	memories#/configuration/entries/*/tx_ctcss/frequency	frequency		controller-ui-field-memory-tx-ctcss-tone	Transmit CTCSS tone (Hz)	profile	Select a tone
+override	rx-audio#/configuration/enabled	enabled		controller-ui-field-rx-audio-enabled	Enable receive audio	profile	Checkbox
+override	tx-audio#/configuration/enabled	enabled		controller-ui-field-tx-audio-enabled	Enable transmit audio	profile	Checkbox
+override	rx-audio#/configuration/input_gain_db	input_gain_db		controller-ui-field-rx-input-gain	Receive input gain (dB)	profile	Range plus numeric input if bounded
+override	rx-audio#/configuration/output_gain_db	output_gain_db		controller-ui-field-rx-output-gain	Receive output gain (dB)	profile	Range plus numeric input if bounded
+override	rx-signaling#/configuration/ctcss/frequency_hz	frequency_hz		controller-ui-field-rx-ctcss-frequency	Receive CTCSS tone (Hz)	profile	Select a tone
+override	tx-signaling#/configuration/ctcss/frequency_hz	frequency_hz		controller-ui-field-tx-ctcss-frequency	Transmit CTCSS tone (Hz)	profile	Select a tone
+override	rx-signaling#/configuration/dcs/code	code		controller-ui-field-rx-dcs-code	Receive DCS code	profile	Code combobox
+override	tx-signaling#/configuration/dcs/code	code		controller-ui-field-tx-dcs-code	Transmit DCS code	profile	Code combobox
+override	rx-signaling#/configuration/squelch/pin	pin		controller-ui-field-squelch-pin	Carrier detect pin	profile	Select in the active pin domain
+override	tx-signaling#/configuration/ptt/pin	pin		controller-ui-field-ptt-pin	PTT output pin	profile	Select in the active pin domain
+override	event#/start/at	at		controller-ui-field-event-start-time	Start time	profile	Calendar expression or controller start
+override	event#/end/at	at		controller-ui-field-event-end-time	End time	profile	Calendar expression
+override	event#/start/macro	macro		controller-ui-field-event-start-macro	Start macro	profile	Select a macro
+override	event#/end/macro	macro		controller-ui-field-event-end-macro	End macro	profile	Select a macro
+override	event#/start/warnings/*/at	at		controller-ui-field-event-start-warning-time	Start warning time	profile	Calendar expression
+override	event#/end/warnings/*/at	at		controller-ui-field-event-end-warning-time	End warning time	profile	Calendar expression
+override	event#/start/warnings/*/macro	macro		controller-ui-field-event-start-warning-macro	Start warning macro	profile	Select a macro
+override	event#/end/warnings/*/macro	macro		controller-ui-field-event-end-warning-macro	End warning macro	profile	Select a macro
+override	status-snapshot#/status/ports/*/meters/*/peak_dbfs	peak_dbfs		controller-ui-field-meter-peak	Peak audio level (dBFS)	profile	Read only
+override	status-snapshot#/status/ports/*/meters/*/peak_hold_dbfs	peak_hold_dbfs		controller-ui-field-meter-peak-hold	Held peak audio level (dBFS)	profile	Read only
+override	status-snapshot#/status/site/resources/network/interfaces/*/rx_bps	rx_bps		controller-ui-field-network-rx-bandwidth	Received bandwidth (bit/s)	profile	Read only
+override	status-snapshot#/status/site/resources/network/interfaces/*/tx_bps	tx_bps		controller-ui-field-network-tx-bandwidth	Transmitted bandwidth (bit/s)	profile	Read only
+option	*	access	disabled	controller-ui-option-access-disabled	Disabled	schema	Use only where the active profile offers this value
+option	*	access	locked	controller-ui-option-access-locked	Locked	schema	Use only where the active profile offers this value
+option	*	access	open	controller-ui-option-access-open	Open	schema	Use only where the active profile offers this value
+option	*	action	acknowledge_alarm	controller-ui-option-action-acknowledge-alarm	Acknowledge alarm	schema	Use only where the active profile offers this value
+option	*	action	actual_receiver_unkey	controller-ui-option-action-actual-receiver-unkey	Actual receiver unkey	schema	Use only where the active profile offers this value
+option	*	action	announce_time	controller-ui-option-action-announce-time	Announce time	schema	Use only where the active profile offers this value
+option	*	action	apply_configuration	controller-ui-option-action-apply-configuration	Apply configuration	rest	Use only where the active profile offers this value
+option	*	action	call_macro	controller-ui-option-action-call-macro	Call macro	schema	Use only where the active profile offers this value
+option	*	action	cancel_message	controller-ui-option-action-cancel-message	Cancel message	schema	Use only where the active profile offers this value
+option	*	action	connect	controller-ui-option-action-connect	Connect	schema	Use only where the active profile offers this value
+option	*	action	connect_permanent	controller-ui-option-action-connect-permanent	Connect permanent	schema	Use only where the active profile offers this value
+option	*	action	controller_admission	controller-ui-option-action-controller-admission	Controller admission	schema	Use only where the active profile offers this value
+option	*	action	controller_input	controller-ui-option-action-controller-input	Controller input	schema	Use only where the active profile offers this value
+option	*	action	controller_lifecycle	controller-ui-option-action-controller-lifecycle	Controller lifecycle	schema	Use only where the active profile offers this value
+option	*	action	controller_management	controller-ui-option-action-controller-management	Controller management	schema	Use only where the active profile offers this value
+option	*	action	controller_query	controller-ui-option-action-controller-query	Controller query	schema	Use only where the active profile offers this value
+option	*	action	disconnect	controller-ui-option-action-disconnect	Disconnect	schema	Use only where the active profile offers this value
+option	*	action	disconnect_all	controller-ui-option-action-disconnect-all	Disconnect all	schema	Use only where the active profile offers this value
+option	*	action	disconnect_nonpermanent_all	controller-ui-option-action-disconnect-nonpermanent-all	Disconnect nonpermanent all	schema	Use only where the active profile offers this value
+option	*	action	disconnect_permanent	controller-ui-option-action-disconnect-permanent	Disconnect permanent	schema	Use only where the active profile offers this value
+option	*	action	execute_dtmf	controller-ui-option-action-execute-dtmf	Execute DTMF	schema	Use only where the active profile offers this value
+option	*	action	exit_command_mode	controller-ui-option-action-exit-command-mode	Exit command mode	schema	Use only where the active profile offers this value
+option	*	action	feed_dtmf_symbol	controller-ui-option-action-feed-dtmf-symbol	Feed DTMF symbol	schema	Use only where the active profile offers this value
+option	*	action	interface_control	controller-ui-option-action-interface-control	Interface control	schema	Use only where the active profile offers this value
+option	*	action	last_keyed	controller-ui-option-action-last-keyed	Last keyed	schema	Use only where the active profile offers this value
+option	*	action	link_status	controller-ui-option-action-link-status	Link status	schema	Use only where the active profile offers this value
+option	*	action	lock_administration	controller-ui-option-action-lock-administration	Lock administration	schema	Use only where the active profile offers this value
+option	*	action	message	controller-ui-option-action-message	Message	schema	Use only where the active profile offers this value
+option	*	action	network_status	controller-ui-option-action-network-status	Network status	schema	Use only where the active profile offers this value
+option	*	action	pause	controller-ui-option-action-pause	Pause	schema	Use only where the active profile offers this value
+option	*	action	pause_permanent_links	controller-ui-option-action-pause-permanent-links	Pause permanent links	schema	Use only where the active profile offers this value
+option	*	action	phone_attach	controller-ui-option-action-phone-attach	Phone attach	schema	Use only where the active profile offers this value
+option	*	action	phone_dial	controller-ui-option-action-phone-dial	Phone dial	schema	Use only where the active profile offers this value
+option	*	action	phone_exit_command_mode	controller-ui-option-action-phone-exit-command-mode	Phone exit command mode	schema	Use only where the active profile offers this value
+option	*	action	phone_hangup	controller-ui-option-action-phone-hangup	Phone hangup	schema	Use only where the active profile offers this value
+option	*	action	phone_manual_key	controller-ui-option-action-phone-manual-key	Phone manual key	schema	Use only where the active profile offers this value
+option	*	action	phone_manual_unkey	controller-ui-option-action-phone-manual-unkey	Phone manual unkey	schema	Use only where the active profile offers this value
+option	*	action	phone_select_command_target	controller-ui-option-action-phone-select-command-target	Phone select command target	schema	Use only where the active profile offers this value
+option	*	action	phone_send_node_digit	controller-ui-option-action-phone-send-node-digit	Phone send node digit	schema	Use only where the active profile offers this value
+option	*	action	phone_send_telephone_digit	controller-ui-option-action-phone-send-telephone-digit	Phone send telephone digit	schema	Use only where the active profile offers this value
+option	*	action	phone_session	controller-ui-option-action-phone-session	Phone session	schema	Use only where the active profile offers this value
+option	*	action	radio	controller-ui-option-action-radio	Radio	schema	Use only where the active profile offers this value
+option	*	action	radio_host_query	controller-ui-option-action-radio-host-query	Radio host query	schema	Use only where the active profile offers this value
+option	*	action	radio_maintenance	controller-ui-option-action-radio-maintenance	Radio maintenance	schema	Use only where the active profile offers this value
+option	*	action	reconnect_all	controller-ui-option-action-reconnect-all	Reconnect all	schema	Use only where the active profile offers this value
+option	*	action	reload_configuration	controller-ui-option-action-reload-configuration	Reload configuration	rest	Use only where the active profile offers this value
+option	*	action	renew	controller-ui-option-action-renew	Renew session	rest,webrtc	Use only where the active profile offers this value
+option	*	action	reset_alarm	controller-ui-option-action-reset-alarm	Reset alarm	schema	Use only where the active profile offers this value
+option	*	action	reset_extrema	controller-ui-option-action-reset-extrema	Reset extrema	schema	Use only where the active profile offers this value
+option	*	action	restart	controller-ui-option-action-restart	Restart ICE	rest,webrtc	Use only where the active profile offers this value
+option	*	action	restore_configuration	controller-ui-option-action-restore-configuration	Restore configuration	rest	Use only where the active profile offers this value
+option	*	action	resume_permanent_links	controller-ui-option-action-resume-permanent-links	Resume permanent links	schema	Use only where the active profile offers this value
+option	*	action	rx_mute_toggle	controller-ui-option-action-rx-mute-toggle	RX mute toggle	schema	Use only where the active profile offers this value
+option	*	action	select_command_target	controller-ui-option-action-select-command-target	Select command target	schema	Use only where the active profile offers this value
+option	*	action	send_command_digit	controller-ui-option-action-send-command-digit	Send command digit	schema	Use only where the active profile offers this value
+option	*	action	set_echo_telemetry	controller-ui-option-action-set-echo-telemetry	Set echo telemetry	schema	Use only where the active profile offers this value
+option	*	action	set_fan	controller-ui-option-action-set-fan	Set fan	schema	Use only where the active profile offers this value
+option	*	action	set_output	controller-ui-option-action-set-output	Set output	schema	Use only where the active profile offers this value
+option	*	action	set_parrot	controller-ui-option-action-set-parrot	Set parrot	schema	Use only where the active profile offers this value
+option	*	action	set_transmit_inhibit	controller-ui-option-action-set-transmit-inhibit	Set transmit inhibit	schema	Use only where the active profile offers this value
+option	*	action	site_status	controller-ui-option-action-site-status	Site status	schema	Use only where the active profile offers this value
+option	*	action	start_pad_test	controller-ui-option-action-start-pad-test	Start pad test	schema	Use only where the active profile offers this value
+option	*	action	unlock_administration	controller-ui-option-action-unlock-administration	Unlock administration	schema	Use only where the active profile offers this value
+option	*	active_level	high	controller-ui-option-active-level-high	High	schema	Use only where the active profile offers this value
+option	*	active_level	low	controller-ui-option-active-level-low	Low	schema	Use only where the active profile offers this value
+option	*	announcement	both	controller-ui-option-announcement-both	Both	schema	Use only where the active profile offers this value
+option	*	announcement	callsign	controller-ui-option-announcement-callsign	Callsign	schema	Use only where the active profile offers this value
+option	*	announcement	node	controller-ui-option-announcement-node	Node	schema	Use only where the active profile offers this value
+option	*	announcement	off	controller-ui-option-announcement-off	Off	schema	Use only where the active profile offers this value
+option	*	at	controller_start	controller-ui-option-at-controller-start	When the controller starts	schema	Use only where the active profile offers this value
+option	*	backend	alsa	controller-ui-option-backend-alsa	Alsa	schema	Use only where the active profile offers this value
+option	*	backend	hamlib	controller-ui-option-backend-hamlib	Hamlib	schema	Use only where the active profile offers this value
+option	*	backend	parallel_channel	controller-ui-option-backend-parallel-channel	Parallel channel	schema	Use only where the active profile offers this value
+option	*	backend	parallel_rtx	controller-ui-option-backend-parallel-rtx	Parallel rtx	schema	Use only where the active profile offers this value
+option	*	backend	sound_chip	controller-ui-option-backend-sound-chip	Sound chip	schema	Use only where the active profile offers this value
+option	*	bank	parallel	controller-ui-option-bank-parallel	Parallel	schema	Use only where the active profile offers this value
+option	*	bank	sound_chip_gpio	controller-ui-option-bank-sound-chip-gpio	Sound chip GPIO	schema	Use only where the active profile offers this value
+option	*	boundary	end	controller-ui-option-boundary-end	End	rest	Use only where the active profile offers this value
+option	*	boundary	start	controller-ui-option-boundary-start	Start	rest	Use only where the active profile offers this value
+option	*	busy	skip	controller-ui-option-busy-skip	Skip	schema	Use only where the active profile offers this value
+option	*	busy	wait	controller-ui-option-busy-wait	Wait	schema	Use only where the active profile offers this value
+option	*	cause	bye	controller-ui-option-cause-bye	Bye	schema	Use only where the active profile offers this value
+option	*	cause	connect_expiry	controller-ui-option-cause-connect-expiry	Connect expiry	schema	Use only where the active profile offers this value
+option	*	cause	liveness_expiry	controller-ui-option-cause-liveness-expiry	Liveness expiry	schema	Use only where the active profile offers this value
+option	*	cause	local	controller-ui-option-cause-local	Local	schema	Use only where the active profile offers this value
+option	*	cause	none	controller-ui-option-cause-none	None	schema	Use only where the active profile offers this value
+option	*	cause	owner_failure	controller-ui-option-cause-owner-failure	Owner failure	schema	Use only where the active profile offers this value
+option	*	cause	transport_loss	controller-ui-option-cause-transport-loss	Transport loss	schema	Use only where the active profile offers this value
+option	*	codec	gsm	controller-ui-option-codec-gsm	Gsm	schema	Use only where the active profile offers this value
+option	*	codec	speex	controller-ui-option-codec-speex	Speex	schema	Use only where the active profile offers this value
+option	*	condition	above	controller-ui-option-condition-above	Above	schema	Use only where the active profile offers this value
+option	*	condition	active	controller-ui-option-condition-active	Active	schema	Use only where the active profile offers this value
+option	*	condition	below	controller-ui-option-condition-below	Below	schema	Use only where the active profile offers this value
+option	*	condition	inactive	controller-ui-option-condition-inactive	Inactive	schema	Use only where the active profile offers this value
+option	*	condition	unavailable	controller-ui-option-condition-unavailable	Unavailable	schema	Use only where the active profile offers this value
+option	*	control_source	auto	controller-ui-option-control-source-auto	Auto	schema	Use only where the active profile offers this value
+option	*	control_source	disabled	controller-ui-option-control-source-disabled	Disabled	schema	Use only where the active profile offers this value
+option	*	control_source	dsp	controller-ui-option-control-source-dsp	DSP	schema	Use only where the active profile offers this value
+option	*	control_source	external	controller-ui-option-control-source-external	External	schema	Use only where the active profile offers this value
+option	*	control_source	hamlib	controller-ui-option-control-source-hamlib	Hamlib	schema	Use only where the active profile offers this value
+option	*	destination	local	controller-ui-option-destination-local	Local	schema	Use only where the active profile offers this value
+option	*	destination	local_and_links	controller-ui-option-destination-local-and-links	Local and links	schema	Use only where the active profile offers this value
+option	*	destination	peers	controller-ui-option-destination-peers	Peers	schema	Use only where the active profile offers this value
+option	*	detail	long	controller-ui-option-detail-long	Long	schema	Use only where the active profile offers this value
+option	*	detail	short	controller-ui-option-detail-short	Short	schema	Use only where the active profile offers this value
+option	*	device_selection	automatic_lowest_alsa_card	controller-ui-option-device-selection-automatic-lowest-alsa-card	Automatic lowest alsa card	schema	Use only where the active profile offers this value
+option	*	device_selection	exact	controller-ui-option-device-selection-exact	Exact	schema	Use only where the active profile offers this value
+option	*	direction	down	controller-ui-option-direction-down	Down	schema	Use only where the active profile offers this value
+option	*	direction	egress	controller-ui-option-direction-egress	Send	rest,status	Use only where the active profile offers this value
+option	*	direction	incoming	controller-ui-option-direction-incoming	Incoming	rest,status	Use only where the active profile offers this value
+option	*	direction	ingress	controller-ui-option-direction-ingress	Receive	status	Use only where the active profile offers this value
+option	*	direction	minus	controller-ui-option-direction-minus	Minus	schema	Use only where the active profile offers this value
+option	*	direction	outgoing	controller-ui-option-direction-outgoing	Outgoing	rest,status	Use only where the active profile offers this value
+option	*	direction	plus	controller-ui-option-direction-plus	Plus	schema	Use only where the active profile offers this value
+option	*	direction	receive_only	controller-ui-option-direction-receive-only	Listen only	rest,webrtc	Use only where the active profile offers this value
+option	*	direction	rx	controller-ui-option-direction-rx	Receive	schema	Use only where the active profile offers this value
+option	*	direction	transceive	controller-ui-option-direction-transceive	Receive and transmit	rest,webrtc	Use only where the active profile offers this value
+option	*	direction	tx	controller-ui-option-direction-tx	Transmit	schema	Use only where the active profile offers this value
+option	*	direction	up	controller-ui-option-direction-up	Up	schema	Use only where the active profile offers this value
+option	*	domain	parallel	controller-ui-option-domain-parallel	Parallel	schema	Use only where the active profile offers this value
+option	*	domain	sound_gpio	controller-ui-option-domain-sound-gpio	Sound GPIO	schema	Use only where the active profile offers this value
+option	*	duplex_mode	full	controller-ui-option-duplex-mode-full	Full duplex	schema	Use only where the active profile offers this value
+option	*	duplex_mode	half	controller-ui-option-duplex-mode-half	Half duplex	schema	Use only where the active profile offers this value
+option	*	duty	auto	controller-ui-option-duty-auto	Auto	schema	Use only where the active profile offers this value
+option	*	error	conflict	controller-ui-option-error-conflict	Conflict	rest	Use only where the active profile offers this value
+option	*	error	durability_unknown	controller-ui-option-error-durability-unknown	The controller could not confirm the change was saved.	rest	Use only where the active profile offers this value
+option	*	error	expired_boot	controller-ui-option-error-expired-boot	The request belongs to a previous controller session.	rest	Use only where the active profile offers this value
+option	*	error	expired_snapshot	controller-ui-option-error-expired-snapshot	The status snapshot expired.	status	Use only where the active profile offers this value
+option	*	error	forbidden	controller-ui-option-error-forbidden	Forbidden	rest	Use only where the active profile offers this value
+option	*	error	invalid_resource	controller-ui-option-error-invalid-resource	Invalid resource	rest	Use only where the active profile offers this value
+option	*	error	malformed	controller-ui-option-error-malformed	Malformed	rest	Use only where the active profile offers this value
+option	*	error	method_not_allowed	controller-ui-option-error-method-not-allowed	Method not allowed	rest	Use only where the active profile offers this value
+option	*	error	not_acceptable	controller-ui-option-error-not-acceptable	Not acceptable	rest	Use only where the active profile offers this value
+option	*	error	not_found	controller-ui-option-error-not-found	Not found	rest	Use only where the active profile offers this value
+option	*	error	precondition_failed	controller-ui-option-error-precondition-failed	The resource changed. Review the latest values.	rest	Use only where the active profile offers this value
+option	*	error	precondition_required	controller-ui-option-error-precondition-required	Refresh the resource before saving.	rest	Use only where the active profile offers this value
+option	*	error	storage_fault	controller-ui-option-error-storage-fault	Storage fault	rest	Use only where the active profile offers this value
+option	*	error	too_large	controller-ui-option-error-too-large	Too large	rest	Use only where the active profile offers this value
+option	*	error	unavailable	controller-ui-option-error-unavailable	Unavailable	rest	Use only where the active profile offers this value
+option	*	error	unsupported_media_type	controller-ui-option-error-unsupported-media-type	Unsupported media type	rest	Use only where the active profile offers this value
+option	*	expiry	morse	controller-ui-option-expiry-morse	Morse	schema	Use only where the active profile offers this value
+option	*	expiry	skip	controller-ui-option-expiry-skip	Skip	schema	Use only where the active profile offers this value
+option	*	inherit_from	site	controller-ui-option-inherit-from-site	Site	schema	Use only where the active profile offers this value
+option	*	input	link	controller-ui-option-input-link	Link	schema	Use only where the active profile offers this value
+option	*	input	phone	controller-ui-option-input-phone	Phone	schema	Use only where the active profile offers this value
+option	*	input	receiver	controller-ui-option-input-receiver	Receiver	schema	Use only where the active profile offers this value
+option	*	kind	built-in	controller-ui-option-kind-built-in	Built in	rest	Use only where the active profile offers this value
+option	*	kind	calibrated_rssi	controller-ui-option-kind-calibrated-rssi	Calibrated RSSI	webrtc	Use only where the active profile offers this value
+option	*	kind	capabilities	controller-ui-option-kind-capabilities	Capabilities	schema	Use only where the active profile offers this value
+option	*	kind	derived	controller-ui-option-kind-derived	Derived	rest	Use only where the active profile offers this value
+option	*	kind	memories	controller-ui-option-kind-memories	Memories	schema	Use only where the active profile offers this value
+option	*	kind	noise_floor	controller-ui-option-kind-noise-floor	Noise floor	webrtc	Use only where the active profile offers this value
+option	*	kind	radio.rx.input_unkeyed	controller-ui-option-kind-radio-rx-input-unkeyed	Radio RX input unkeyed	status	Use only where the active profile offers this value
+option	*	kind	radio.rx.keyed	controller-ui-option-kind-radio-rx-keyed	Radio RX keyed	status	Use only where the active profile offers this value
+option	*	kind	radio.rx.observed	controller-ui-option-kind-radio-rx-observed	Radio RX observed	status	Use only where the active profile offers this value
+option	*	kind	radio.rx.source_changed	controller-ui-option-kind-radio-rx-source-changed	Radio RX source changed	status	Use only where the active profile offers this value
+option	*	kind	radio.rx.source_lost	controller-ui-option-kind-radio-rx-source-lost	Radio RX source lost	status	Use only where the active profile offers this value
+option	*	kind	radio.rx.unavailable	controller-ui-option-kind-radio-rx-unavailable	Radio RX unavailable	status	Use only where the active profile offers this value
+option	*	kind	radio.rx.unkeyed	controller-ui-option-kind-radio-rx-unkeyed	Radio RX unkeyed	status	Use only where the active profile offers this value
+option	*	kind	resource	controller-ui-option-kind-resource	Resource	rest	Use only where the active profile offers this value
+option	*	kind	scan_lists	controller-ui-option-kind-scan-lists	Scan lists	schema	Use only where the active profile offers this value
+option	*	kind	snr	controller-ui-option-kind-snr	Signal-to-noise ratio	webrtc	Use only where the active profile offers this value
+option	*	kind	transmit.physical_changed	controller-ui-option-kind-transmit-physical-changed	Transmit physical changed	status	Use only where the active profile offers this value
+option	*	kind	transmit.protection_changed	controller-ui-option-kind-transmit-protection-changed	Transmit protection changed	status	Use only where the active profile offers this value
+option	*	kind	transmit.ptt_changed	controller-ui-option-kind-transmit-ptt-changed	Transmit PTT changed	status	Use only where the active profile offers this value
+option	*	kind	unavailable	controller-ui-option-kind-unavailable	Unavailable	webrtc	Use only where the active profile offers this value
+option	*	kind	uncalibrated_rssi	controller-ui-option-kind-uncalibrated-rssi	Uncalibrated RSSI	webrtc	Use only where the active profile offers this value
+option	*	link_type	allstarlink	controller-ui-option-link-type-allstarlink	AllStarLink	schema	Use only where the active profile offers this value
+option	*	link_type	echolink	controller-ui-option-link-type-echolink	EchoLink	schema	Use only where the active profile offers this value
+option	*	link_type	webrtc	controller-ui-option-link-type-webrtc	WebRTC	schema	Use only where the active profile offers this value
+option	*	lookup_method	both	controller-ui-option-lookup-method-both	Both	schema	Use only where the active profile offers this value
+option	*	lookup_method	dns	controller-ui-option-lookup-method-dns	Dns	schema	Use only where the active profile offers this value
+option	*	lookup_method	file	controller-ui-option-lookup-method-file	File	schema	Use only where the active profile offers this value
+option	*	mode	AM	controller-ui-option-mode-am	AM	schema	Use only where the active profile offers this value
+option	*	mode	CW	controller-ui-option-mode-cw	CW	schema	Use only where the active profile offers this value
+option	*	mode	CWR	controller-ui-option-mode-cwr	CWR	schema	Use only where the active profile offers this value
+option	*	mode	FM	controller-ui-option-mode-fm	FM	schema	Use only where the active profile offers this value
+option	*	mode	LSB	controller-ui-option-mode-lsb	LSB	schema	Use only where the active profile offers this value
+option	*	mode	PKTFM	controller-ui-option-mode-pktfm	PKTFM	schema	Use only where the active profile offers this value
+option	*	mode	PKTLSB	controller-ui-option-mode-pktlsb	PKTLSB	schema	Use only where the active profile offers this value
+option	*	mode	PKTUSB	controller-ui-option-mode-pktusb	PKTUSB	schema	Use only where the active profile offers this value
+option	*	mode	RTTY	controller-ui-option-mode-rtty	RTTY	schema	Use only where the active profile offers this value
+option	*	mode	RTTYR	controller-ui-option-mode-rttyr	RTTYR	schema	Use only where the active profile offers this value
+option	*	mode	USB	controller-ui-option-mode-usb	USB	schema	Use only where the active profile offers this value
+option	*	mode	WFM	controller-ui-option-mode-wfm	WFM	schema	Use only where the active profile offers this value
+option	*	mode	combined	controller-ui-option-mode-combined	Combined	schema	Use only where the active profile offers this value
+option	*	mode	continuous	controller-ui-option-mode-continuous	Continuous	schema	Use only where the active profile offers this value
+option	*	mode	demand	controller-ui-option-mode-demand	Demand	schema	Use only where the active profile offers this value
+option	*	mode	disabled	controller-ui-option-mode-disabled	Disabled	schema	Use only where the active profile offers this value
+option	*	mode	follow	controller-ui-option-mode-follow	Follow	schema	Use only where the active profile offers this value
+option	*	mode	highpass	controller-ui-option-mode-highpass	Highpass	schema	Use only where the active profile offers this value
+option	*	mode	kerchunk	controller-ui-option-mode-kerchunk	Kerchunk suppression	schema	Use only where the active profile offers this value
+option	*	mode	listen	controller-ui-option-mode-listen	Listen	rest	Use only where the active profile offers this value
+option	*	mode	local-monitor	controller-ui-option-mode-local-monitor	Local monitor	rest,schema	Use only where the active profile offers this value
+option	*	mode	monitor	controller-ui-option-mode-monitor	Monitor	rest,schema	Use only where the active profile offers this value
+option	*	mode	none	controller-ui-option-mode-none	None	schema	Use only where the active profile offers this value
+option	*	mode	notch	controller-ui-option-mode-notch	Notch	schema	Use only where the active profile offers this value
+option	*	mode	off	controller-ui-option-mode-off	Off	schema	Use only where the active profile offers this value
+option	*	mode	on	controller-ui-option-mode-on	On	schema	Use only where the active profile offers this value
+option	*	mode	phase_shift	controller-ui-option-mode-phase-shift	Phase shift	schema	Use only where the active profile offers this value
+option	*	mode	ptt	controller-ui-option-mode-ptt	Push-to-talk	schema	Use only where the active profile offers this value
+option	*	mode	tail_tone	controller-ui-option-mode-tail-tone	Tail tone	schema	Use only where the active profile offers this value
+option	*	mode	temperature	controller-ui-option-mode-temperature	Temperature	schema	Use only where the active profile offers this value
+option	*	mode	tone_remove	controller-ui-option-mode-tone-remove	Tone remove	schema	Use only where the active profile offers this value
+option	*	mode	transceive	controller-ui-option-mode-transceive	Receive and transmit	rest,schema	Use only where the active profile offers this value
+option	*	mode	two_point	controller-ui-option-mode-two-point	Two point	schema	Use only where the active profile offers this value
+option	*	modes	AM	controller-ui-option-modes-am	AM	schema	Use only where the active profile offers this value
+option	*	modes	CW	controller-ui-option-modes-cw	CW	schema	Use only where the active profile offers this value
+option	*	modes	CWR	controller-ui-option-modes-cwr	CWR	schema	Use only where the active profile offers this value
+option	*	modes	FM	controller-ui-option-modes-fm	FM	schema	Use only where the active profile offers this value
+option	*	modes	LSB	controller-ui-option-modes-lsb	LSB	schema	Use only where the active profile offers this value
+option	*	modes	PKTFM	controller-ui-option-modes-pktfm	PKTFM	schema	Use only where the active profile offers this value
+option	*	modes	PKTLSB	controller-ui-option-modes-pktlsb	PKTLSB	schema	Use only where the active profile offers this value
+option	*	modes	PKTUSB	controller-ui-option-modes-pktusb	PKTUSB	schema	Use only where the active profile offers this value
+option	*	modes	RTTY	controller-ui-option-modes-rtty	RTTY	schema	Use only where the active profile offers this value
+option	*	modes	RTTYR	controller-ui-option-modes-rttyr	RTTYR	schema	Use only where the active profile offers this value
+option	*	modes	USB	controller-ui-option-modes-usb	USB	schema	Use only where the active profile offers this value
+option	*	modes	WFM	controller-ui-option-modes-wfm	WFM	schema	Use only where the active profile offers this value
+option	*	noise_filter	alternate	controller-ui-option-noise-filter-alternate	Alternate	schema	Use only where the active profile offers this value
+option	*	noise_filter	standard	controller-ui-option-noise-filter-standard	Standard	schema	Use only where the active profile offers this value
+option	*	offset_direction	minus	controller-ui-option-offset-direction-minus	Minus	schema	Use only where the active profile offers this value
+option	*	offset_direction	plus	controller-ui-option-offset-direction-plus	Plus	schema	Use only where the active profile offers this value
+option	*	offset_direction	simplex	controller-ui-option-offset-direction-simplex	Simplex	schema	Use only where the active profile offers this value
+option	*	op	add	controller-ui-option-op-add	Add	rest	Use only where the active profile offers this value
+option	*	op	copy	controller-ui-option-op-copy	Copy	rest	Use only where the active profile offers this value
+option	*	op	move	controller-ui-option-op-move	Move	rest	Use only where the active profile offers this value
+option	*	op	remove	controller-ui-option-op-remove	Remove	rest	Use only where the active profile offers this value
+option	*	op	replace	controller-ui-option-op-replace	Replace	rest	Use only where the active profile offers this value
+option	*	op	test	controller-ui-option-op-test	Test	rest	Use only where the active profile offers this value
+option	*	operation	active_configuration	controller-ui-option-operation-active-configuration	Active configuration	schema	Use only where the active profile offers this value
+option	*	operation	admit_incoming	controller-ui-option-operation-admit-incoming	Admit incoming	schema	Use only where the active profile offers this value
+option	*	operation	authenticate	controller-ui-option-operation-authenticate	Authenticate	schema	Use only where the active profile offers this value
+option	*	operation	authorize_incoming	controller-ui-option-operation-authorize-incoming	Authorize incoming	schema	Use only where the active profile offers this value
+option	*	operation	catalog	controller-ui-option-operation-catalog	Catalog	schema	Use only where the active profile offers this value
+option	*	operation	clear_manual	controller-ui-option-operation-clear-manual	Clear manual	schema	Use only where the active profile offers this value
+option	*	operation	configuration_path	controller-ui-option-operation-configuration-path	Configuration path	schema	Use only where the active profile offers this value
+option	*	operation	current_status	controller-ui-option-operation-current-status	Current status	schema	Use only where the active profile offers this value
+option	*	operation	dtmf	controller-ui-option-operation-dtmf	DTMF	schema	Use only where the active profile offers this value
+option	*	operation	execute	controller-ui-option-operation-execute	Execute	schema	Use only where the active profile offers this value
+option	*	operation	get_echo	controller-ui-option-operation-get-echo	Get echo	schema	Use only where the active profile offers this value
+option	*	operation	get_memory	controller-ui-option-operation-get-memory	Get memory	schema	Use only where the active profile offers this value
+option	*	operation	get_mixer	controller-ui-option-operation-get-mixer	Get mixer	schema	Use only where the active profile offers this value
+option	*	operation	get_setting	controller-ui-option-operation-get-setting	Get setting	schema	Use only where the active profile offers this value
+option	*	operation	help	controller-ui-option-operation-help	Help	schema	Use only where the active profile offers this value
+option	*	operation	invoke	controller-ui-option-operation-invoke	Invoke	schema	Use only where the active profile offers this value
+option	*	operation	link_status	controller-ui-option-operation-link-status	Link status	schema	Use only where the active profile offers this value
+option	*	operation	nodes	controller-ui-option-operation-nodes	Nodes	schema	Use only where the active profile offers this value
+option	*	operation	pause_scan	controller-ui-option-operation-pause-scan	Pause scan	schema	Use only where the active profile offers this value
+option	*	operation	processing_status	controller-ui-option-operation-processing-status	Processing status	schema	Use only where the active profile offers this value
+option	*	operation	query	controller-ui-option-operation-query	Query	schema	Use only where the active profile offers this value
+option	*	operation	read_eeprom	controller-ui-option-operation-read-eeprom	Read EEPROM	schema	Use only where the active profile offers this value
+option	*	operation	recall_memory	controller-ui-option-operation-recall-memory	Recall memory	schema	Use only where the active profile offers this value
+option	*	operation	receive_policy	controller-ui-option-operation-receive-policy	Receive policy	schema	Use only where the active profile offers this value
+option	*	operation	reload	controller-ui-option-operation-reload	Reload	schema	Use only where the active profile offers this value
+option	*	operation	reload_poll	controller-ui-option-operation-reload-poll	Reload poll	schema	Use only where the active profile offers this value
+option	*	operation	remove	controller-ui-option-operation-remove	Remove	status	Use only where the active profile offers this value
+option	*	operation	response	controller-ui-option-operation-response	Response	schema	Use only where the active profile offers this value
+option	*	operation	resume_scan	controller-ui-option-operation-resume-scan	Resume scan	schema	Use only where the active profile offers this value
+option	*	operation	retire	controller-ui-option-operation-retire	Retire	schema	Use only where the active profile offers this value
+option	*	operation	save_tuning_eeprom	controller-ui-option-operation-save-tuning-eeprom	Save tuning EEPROM	schema	Use only where the active profile offers this value
+option	*	operation	scan_preset	controller-ui-option-operation-scan-preset	Scan preset	schema	Use only where the active profile offers this value
+option	*	operation	scan_status	controller-ui-option-operation-scan-status	Scan status	schema	Use only where the active profile offers this value
+option	*	operation	set	controller-ui-option-operation-set	Set	schema	Use only where the active profile offers this value
+option	*	operation	set_channel	controller-ui-option-operation-set-channel	Set channel	schema	Use only where the active profile offers this value
+option	*	operation	set_ctcss_inhibit	controller-ui-option-operation-set-ctcss-inhibit	Set CTCSS inhibit	schema	Use only where the active profile offers this value
+option	*	operation	set_echo	controller-ui-option-operation-set-echo	Set echo	schema	Use only where the active profile offers this value
+option	*	operation	set_frequencies	controller-ui-option-operation-set-frequencies	Set frequencies	schema	Use only where the active profile offers this value
+option	*	operation	set_frequency	controller-ui-option-operation-set-frequency	Set frequency	schema	Use only where the active profile offers this value
+option	*	operation	set_inhibit	controller-ui-option-operation-set-inhibit	Set inhibit	schema	Use only where the active profile offers this value
+option	*	operation	set_mixer	controller-ui-option-operation-set-mixer	Set mixer	schema	Use only where the active profile offers this value
+option	*	operation	set_mode	controller-ui-option-operation-set-mode	Set mode	schema	Use only where the active profile offers this value
+option	*	operation	set_power_preset	controller-ui-option-operation-set-power-preset	Set power preset	schema	Use only where the active profile offers this value
+option	*	operation	set_receive_ctcss	controller-ui-option-operation-set-receive-ctcss	Set receive CTCSS	schema	Use only where the active profile offers this value
+option	*	operation	set_scan_direction	controller-ui-option-operation-set-scan-direction	Set scan direction	schema	Use only where the active profile offers this value
+option	*	operation	set_scan_dwell	controller-ui-option-operation-set-scan-dwell	Set scan dwell	schema	Use only where the active profile offers this value
+option	*	operation	set_scan_priority	controller-ui-option-operation-set-scan-priority	Set scan priority	schema	Use only where the active profile offers this value
+option	*	operation	set_scan_resume_delay	controller-ui-option-operation-set-scan-resume-delay	Set scan resume delay	schema	Use only where the active profile offers this value
+option	*	operation	set_setting	controller-ui-option-operation-set-setting	Set setting	schema	Use only where the active profile offers this value
+option	*	operation	set_subaudible_override	controller-ui-option-operation-set-subaudible-override	Set subaudible override	schema	Use only where the active profile offers this value
+option	*	operation	set_test_tone	controller-ui-option-operation-set-test-tone	Set test tone	schema	Use only where the active profile offers this value
+option	*	operation	set_tone	controller-ui-option-operation-set-tone	Set tone	schema	Use only where the active profile offers this value
+option	*	operation	set_tone_enabled	controller-ui-option-operation-set-tone-enabled	Set tone enabled	schema	Use only where the active profile offers this value
+option	*	operation	set_transmit_ctcss	controller-ui-option-operation-set-transmit-ctcss	Set transmit CTCSS	schema	Use only where the active profile offers this value
+option	*	operation	skip	controller-ui-option-operation-skip	Skip	schema	Use only where the active profile offers this value
+option	*	operation	start	controller-ui-option-operation-start	Start	schema	Use only where the active profile offers this value
+option	*	operation	start_scan	controller-ui-option-operation-start-scan	Start scan	schema	Use only where the active profile offers this value
+option	*	operation	status	controller-ui-option-operation-status	Status	schema	Use only where the active profile offers this value
+option	*	operation	step	controller-ui-option-operation-step	Step	schema	Use only where the active profile offers this value
+option	*	operation	stop	controller-ui-option-operation-stop	Stop	schema	Use only where the active profile offers this value
+option	*	operation	stop_scan	controller-ui-option-operation-stop-scan	Stop scan	schema	Use only where the active profile offers this value
+option	*	operation	transmit	controller-ui-option-operation-transmit	Transmit	schema	Use only where the active profile offers this value
+option	*	operation	tune	controller-ui-option-operation-tune	Tune	schema	Use only where the active profile offers this value
+option	*	operation	upsert	controller-ui-option-operation-upsert	Upsert	status	Use only where the active profile offers this value
+option	*	operation	validate_configuration	controller-ui-option-operation-validate-configuration	Validate configuration	schema	Use only where the active profile offers this value
+option	*	operation	validate_providers	controller-ui-option-operation-validate-providers	Validate providers	schema	Use only where the active profile offers this value
+option	*	operation	validate_secrets	controller-ui-option-operation-validate-secrets	Validate secrets	schema	Use only where the active profile offers this value
+option	*	operation	write_eeprom	controller-ui-option-operation-write-eeprom	Write EEPROM	schema	Use only where the active profile offers this value
+option	*	operation	write_pin	controller-ui-option-operation-write-pin	Write pin	schema	Use only where the active profile offers this value
+option	*	outcome	cancelled	controller-ui-option-outcome-cancelled	Cancelled	rest,status	Use only where the active profile offers this value
+option	*	outcome	completed	controller-ui-option-outcome-completed	Completed	rest,status	Use only where the active profile offers this value
+option	*	outcome	limit	controller-ui-option-outcome-limit	Limit	rest,status	Use only where the active profile offers this value
+option	*	outcome	rejected	controller-ui-option-outcome-rejected	Rejected	rest,status	Use only where the active profile offers this value
+option	*	output_a_assignment	auxiliary_voice	controller-ui-option-output-a-assignment-auxiliary-voice	Auxiliary voice	schema	Use only where the active profile offers this value
+option	*	output_a_assignment	composite	controller-ui-option-output-a-assignment-composite	Composite	schema	Use only where the active profile offers this value
+option	*	output_a_assignment	disabled	controller-ui-option-output-a-assignment-disabled	Disabled	schema	Use only where the active profile offers this value
+option	*	output_a_assignment	tone	controller-ui-option-output-a-assignment-tone	Tone	schema	Use only where the active profile offers this value
+option	*	output_a_assignment	voice	controller-ui-option-output-a-assignment-voice	Speech voice	schema	Use only where the active profile offers this value
+option	*	output_b_assignment	auxiliary_voice	controller-ui-option-output-b-assignment-auxiliary-voice	Auxiliary voice	schema	Use only where the active profile offers this value
+option	*	output_b_assignment	composite	controller-ui-option-output-b-assignment-composite	Composite	schema	Use only where the active profile offers this value
+option	*	output_b_assignment	disabled	controller-ui-option-output-b-assignment-disabled	Disabled	schema	Use only where the active profile offers this value
+option	*	output_b_assignment	tone	controller-ui-option-output-b-assignment-tone	Tone	schema	Use only where the active profile offers this value
+option	*	output_b_assignment	voice	controller-ui-option-output-b-assignment-voice	Speech voice	schema	Use only where the active profile offers this value
+option	*	parity	even	controller-ui-option-parity-even	Even	schema	Use only where the active profile offers this value
+option	*	parity	mark	controller-ui-option-parity-mark	Mark	schema	Use only where the active profile offers this value
+option	*	parity	none	controller-ui-option-parity-none	None	schema	Use only where the active profile offers this value
+option	*	parity	odd	controller-ui-option-parity-odd	Odd	schema	Use only where the active profile offers this value
+option	*	parity	space	controller-ui-option-parity-space	Space	schema	Use only where the active profile offers this value
+option	*	phase	active	controller-ui-option-phase-active	Active	webrtc	Use only where the active profile offers this value
+option	*	phase	attached	controller-ui-option-phase-attached	Attached	rest	Use only where the active profile offers this value
+option	*	phase	authenticated	controller-ui-option-phase-authenticated	Authenticated	rest	Use only where the active profile offers this value
+option	*	phase	closed	controller-ui-option-phase-closed	Closed	webrtc	Use only where the active profile offers this value
+option	*	phase	pending	controller-ui-option-phase-pending	Pending	webrtc	Use only where the active profile offers this value
+option	*	phase	private	controller-ui-option-phase-private	Private	rest	Use only where the active profile offers this value
+option	*	pin	CTS	controller-ui-option-pin-cts	CTS	schema	Use only where the active profile offers this value
+option	*	pin	DCD	controller-ui-option-pin-dcd	DCD	schema	Use only where the active profile offers this value
+option	*	pin	DSR	controller-ui-option-pin-dsr	DSR	schema	Use only where the active profile offers this value
+option	*	pin	DTR	controller-ui-option-pin-dtr	DTR	schema	Use only where the active profile offers this value
+option	*	pin	RI	controller-ui-option-pin-ri	RI	schema	Use only where the active profile offers this value
+option	*	pin	RTS	controller-ui-option-pin-rts	RTS	schema	Use only where the active profile offers this value
+option	*	pins	in	controller-ui-option-pins-in	In	schema	Use only where the active profile offers this value
+option	*	pins	out0	controller-ui-option-pins-out0	Out0	schema	Use only where the active profile offers this value
+option	*	pins	out1	controller-ui-option-pins-out1	Out1	schema	Use only where the active profile offers this value
+option	*	playout_destination	local	controller-ui-option-playout-destination-local	Local	schema	Use only where the active profile offers this value
+option	*	playout_destination	local_and_links	controller-ui-option-playout-destination-local-and-links	Local and links	schema	Use only where the active profile offers this value
+option	*	power	high	controller-ui-option-power-high	High	schema	Use only where the active profile offers this value
+option	*	power	low	controller-ui-option-power-low	Low	schema	Use only where the active profile offers this value
+option	*	preset	fast	controller-ui-option-preset-fast	Fast	schema	Use only where the active profile offers this value
+option	*	preset	high	controller-ui-option-preset-high	High	schema	Use only where the active profile offers this value
+option	*	preset	low	controller-ui-option-preset-low	Low	schema	Use only where the active profile offers this value
+option	*	preset	medium	controller-ui-option-preset-medium	Medium	schema	Use only where the active profile offers this value
+option	*	preset	slow	controller-ui-option-preset-slow	Slow	schema	Use only where the active profile offers this value
+option	*	protocol	iax2	controller-ui-option-protocol-iax2	Iax2	schema	Use only where the active profile offers this value
+option	*	protocol	sip	controller-ui-option-protocol-sip	SIP	schema	Use only where the active profile offers this value
+option	*	quality	Fault	controller-ui-option-quality-capitalized-fault	Fault	schema	Use only where the active profile offers this value
+option	*	quality	Stale	controller-ui-option-quality-capitalized-stale	Stale	schema	Use only where the active profile offers this value
+option	*	quality	Unavailable	controller-ui-option-quality-capitalized-unavailable	Unavailable	schema	Use only where the active profile offers this value
+option	*	quality	Valid	controller-ui-option-quality-capitalized-valid	Valid	schema	Use only where the active profile offers this value
+option	*	quality	fault	controller-ui-option-quality-fault	Fault	rest,status	Use only where the active profile offers this value
+option	*	quality	stale	controller-ui-option-quality-stale	Stale	rest,status	Use only where the active profile offers this value
+option	*	quality	unavailable	controller-ui-option-quality-unavailable	Unavailable	rest,status	Use only where the active profile offers this value
+option	*	quality	valid	controller-ui-option-quality-valid	Valid	rest,status	Use only where the active profile offers this value
+option	*	quality	warming	controller-ui-option-quality-warming	Collecting samples	rest,status	Use only where the active profile offers this value
+option	*	quantity	bandwidth	controller-ui-option-quantity-bandwidth	Bandwidth	schema	Use only where the active profile offers this value
+option	*	quantity	frequency	controller-ui-option-quantity-frequency	Frequency	schema	Use only where the active profile offers this value
+option	*	quantity	frequency_offset	controller-ui-option-quantity-frequency-offset	Frequency offset	schema	Use only where the active profile offers this value
+option	*	quantity	noise_floor	controller-ui-option-quantity-noise-floor	Noise floor	webrtc	Use only where the active profile offers this value
+option	*	quantity	other	controller-ui-option-quantity-other	Other	schema	Use only where the active profile offers this value
+option	*	quantity	rssi	controller-ui-option-quantity-rssi	RSSI	webrtc	Use only where the active profile offers this value
+option	*	quantity	snr	controller-ui-option-quantity-snr	SNR	webrtc	Use only where the active profile offers this value
+option	*	reading	current	controller-ui-option-reading-current	Current	schema	Use only where the active profile offers this value
+option	*	reading	smoothed	controller-ui-option-reading-smoothed	Smoothed	schema	Use only where the active profile offers this value
+option	*	reason	encoded_media	controller-ui-option-reason-encoded-media	Encoded media	status	Use only where the active profile offers this value
+option	*	reason	producer_loss	controller-ui-option-reason-producer-loss	Producer loss	status	Use only where the active profile offers this value
+option	*	reason	provider_aggregate_only	controller-ui-option-reason-provider-aggregate-only	Provider reports aggregate levels only	status	Use only where the active profile offers this value
+option	*	reason	retired	controller-ui-option-reason-retired	Retired	status	Use only where the active profile offers this value
+option	*	reason	slow_reader	controller-ui-option-reason-slow-reader	Slow reader	status	Use only where the active profile offers this value
+option	*	reason	state_overflow	controller-ui-option-reason-state-overflow	State overflow	status	Use only where the active profile offers this value
+option	*	restore	desired	controller-ui-option-restore-desired	Desired	rest	Use only where the active profile offers this value
+option	*	restore	last_known_good	controller-ui-option-restore-last-known-good	Last known good revision	rest	Use only where the active profile offers this value
+option	*	rx_vfo	A	controller-ui-option-rx-vfo-capitalized-a	A	schema	Use only where the active profile offers this value
+option	*	rx_vfo	B	controller-ui-option-rx-vfo-capitalized-b	B	schema	Use only where the active profile offers this value
+option	*	rx_vfo	current	controller-ui-option-rx-vfo-current	Current	schema	Use only where the active profile offers this value
+option	*	rx_vfo	main	controller-ui-option-rx-vfo-main	Main	schema	Use only where the active profile offers this value
+option	*	rx_vfo	memory	controller-ui-option-rx-vfo-memory	Memory	schema	Use only where the active profile offers this value
+option	*	rx_vfo	sub	controller-ui-option-rx-vfo-sub	Sub	schema	Use only where the active profile offers this value
+option	*	safe_state	off	controller-ui-option-safe-state-off	Off	schema	Use only where the active profile offers this value
+option	*	safe_state	on	controller-ui-option-safe-state-on	On	schema	Use only where the active profile offers this value
+option	*	sample_type	float32	controller-ui-option-sample-type-float32	32-bit float	status	Use only where the active profile offers this value
+option	*	scope	site	controller-ui-option-scope-site	Site	status	Use only where the active profile offers this value
+option	*	secrets_state	error	controller-ui-option-secrets-state-error	Error	rest	Use only where the active profile offers this value
+option	*	secrets_state	locked	controller-ui-option-secrets-state-locked	Locked	rest	Use only where the active profile offers this value
+option	*	secrets_state	ready	controller-ui-option-secrets-state-ready	Ready	rest	Use only where the active profile offers this value
+option	*	signal	mono	controller-ui-option-signal-mono	Mono	status	Use only where the active profile offers this value
+option	*	signal_state	present	controller-ui-option-signal-state-present	Signal present	rest,status	Use only where the active profile offers this value
+option	*	signal_state	silence	controller-ui-option-signal-state-silence	Silence	rest,status	Use only where the active profile offers this value
+option	*	signal_state	unknown	controller-ui-option-signal-state-unknown	Unknown	rest,status	Use only where the active profile offers this value
+option	*	source	auto	controller-ui-option-source-auto	Auto	schema	Use only where the active profile offers this value
+option	*	source	disabled	controller-ui-option-source-disabled	Disabled	schema	Use only where the active profile offers this value
+option	*	source	dsp	controller-ui-option-source-dsp	DSP	schema	Use only where the active profile offers this value
+option	*	source	external	controller-ui-option-source-external	External	schema	Use only where the active profile offers this value
+option	*	source	hamlib	controller-ui-option-source-hamlib	Hamlib	schema	Use only where the active profile offers this value
+option	*	source	key_down	controller-ui-option-source-key-down	Key held down	schema	Use only where the active profile offers this value
+option	*	source	none	controller-ui-option-source-none	None	schema	Use only where the active profile offers this value
+option	*	source	parallel	controller-ui-option-source-parallel	Parallel	schema	Use only where the active profile offers this value
+option	*	source	serial	controller-ui-option-source-serial	Serial port	schema	Use only where the active profile offers this value
+option	*	source	sound_chip_gpio	controller-ui-option-source-sound-chip-gpio	Sound chip GPIO	schema	Use only where the active profile offers this value
+option	*	stage_order	agc	controller-ui-option-stage-order-agc	AGC	schema	Use only where the active profile offers this value
+option	*	stage_order	compressor	controller-ui-option-stage-order-compressor	Compressor	schema	Use only where the active profile offers this value
+option	*	stage_order	deesser	controller-ui-option-stage-order-deesser	De-esser	schema	Use only where the active profile offers this value
+option	*	stage_order	equalizer	controller-ui-option-stage-order-equalizer	Equalizer	schema	Use only where the active profile offers this value
+option	*	stage_order	expander	controller-ui-option-stage-order-expander	Expander	schema	Use only where the active profile offers this value
+option	*	stage_order	multiband_limiter	controller-ui-option-stage-order-multiband-limiter	Multiband limiter	schema	Use only where the active profile offers this value
+option	*	startup_state	off	controller-ui-option-startup-state-off	Off	schema	Use only where the active profile offers this value
+option	*	startup_state	on	controller-ui-option-startup-state-on	On	schema	Use only where the active profile offers this value
+option	*	state	AdoptionPending	controller-ui-option-state-adoptionpending	AdoptionPending	schema	Use only where the active profile offers this value
+option	*	state	RetirementPending	controller-ui-option-state-retirementpending	RetirementPending	schema	Use only where the active profile offers this value
+option	*	state	Running	controller-ui-option-state-capitalized-running	Running	schema	Use only where the active profile offers this value
+option	*	state	Stopped	controller-ui-option-state-capitalized-stopped	Stopped	schema	Use only where the active profile offers this value
+option	*	state	Stopping	controller-ui-option-state-capitalized-stopping	Stopping	schema	Use only where the active profile offers this value
+option	*	state	active	controller-ui-option-state-active	Active	schema,status	Use only where the active profile offers this value
+option	*	state	available	controller-ui-option-state-available	Available	status	Use only where the active profile offers this value
+option	*	state	bypassed	controller-ui-option-state-bypassed	Bypassed	status	Use only where the active profile offers this value
+option	*	state	closed	controller-ui-option-state-closed	Closed	schema	Use only where the active profile offers this value
+option	*	state	closing	controller-ui-option-state-closing	Closing	schema	Use only where the active profile offers this value
+option	*	state	complete	controller-ui-option-state-complete	Complete	schema	Use only where the active profile offers this value
+option	*	state	completed	controller-ui-option-state-completed	Completed	rest	Use only where the active profile offers this value
+option	*	state	connected	controller-ui-option-state-connected	Connected	rest,schema,status	Use only where the active profile offers this value
+option	*	state	connecting	controller-ui-option-state-connecting	Connecting	schema	Use only where the active profile offers this value
+option	*	state	disabled	controller-ui-option-state-disabled	Disabled	rest	Use only where the active profile offers this value
+option	*	state	disconnected	controller-ui-option-state-disconnected	Disconnected	rest,status	Use only where the active profile offers this value
+option	*	state	dormant	controller-ui-option-state-dormant	Dormant	rest	Use only where the active profile offers this value
+option	*	state	draft	controller-ui-option-state-draft	Draft	rest	Use only where the active profile offers this value
+option	*	state	failed	controller-ui-option-state-failed	Failed	rest	Use only where the active profile offers this value
+option	*	state	finishing	controller-ui-option-state-finishing	Finishing	schema	Use only where the active profile offers this value
+option	*	state	idle	controller-ui-option-state-idle	Idle	schema	Use only where the active profile offers this value
+option	*	state	inactive	controller-ui-option-state-inactive	Inactive	rest,status	Use only where the active profile offers this value
+option	*	state	indeterminate	controller-ui-option-state-indeterminate	Indeterminate	rest	Use only where the active profile offers this value
+option	*	state	off	controller-ui-option-state-off	Off	schema	Use only where the active profile offers this value
+option	*	state	on	controller-ui-option-state-on	On	schema	Use only where the active profile offers this value
+option	*	state	online	controller-ui-option-state-online	Online	rest	Use only where the active profile offers this value
+option	*	state	paused	controller-ui-option-state-paused	Paused	rest,status	Use only where the active profile offers this value
+option	*	state	pending	controller-ui-option-state-pending	Pending	rest	Use only where the active profile offers this value
+option	*	state	pulse	controller-ui-option-state-pulse	Pulse	schema	Use only where the active profile offers this value
+option	*	state	recovering	controller-ui-option-state-recovering	Recovering	status	Use only where the active profile offers this value
+option	*	state	registered	controller-ui-option-state-registered	Registered	rest	Use only where the active profile offers this value
+option	*	state	registering	controller-ui-option-state-registering	Registering	rest	Use only where the active profile offers this value
+option	*	state	rejected	controller-ui-option-state-rejected	Rejected	rest	Use only where the active profile offers this value
+option	*	state	retiring	controller-ui-option-state-retiring	Retiring	rest	Use only where the active profile offers this value
+option	*	state	retry	controller-ui-option-state-retry	Retry	rest	Use only where the active profile offers this value
+option	*	state	retrying	controller-ui-option-state-retrying	Retrying	rest,status	Use only where the active profile offers this value
+option	*	state	starting	controller-ui-option-state-starting	Starting	rest	Use only where the active profile offers this value
+option	*	state	submitted	controller-ui-option-state-submitted	Submitted	rest	Use only where the active profile offers this value
+option	*	state	tone_off	controller-ui-option-state-tone-off	Tone off	schema	Use only where the active profile offers this value
+option	*	state	unavailable	controller-ui-option-state-unavailable	Unavailable	rest,status	Use only where the active profile offers this value
+option	*	state	withdrawn	controller-ui-option-state-withdrawn	Withdrawn	rest	Use only where the active profile offers this value
+option	*	target	peer	controller-ui-option-target-peer	Peer	schema	Use only where the active profile offers this value
+option	*	target	peers	controller-ui-option-target-peers	Peers	schema	Use only where the active profile offers this value
+option	*	target	phone_patch	controller-ui-option-target-phone-patch	Phone patch	schema	Use only where the active profile offers this value
+option	*	target	port	controller-ui-option-target-port	Port	schema	Use only where the active profile offers this value
+option	*	target	receive	controller-ui-option-target-receive	Receive	schema	Use only where the active profile offers this value
+option	*	target	transmit_a	controller-ui-option-target-transmit-a	Transmit a	schema	Use only where the active profile offers this value
+option	*	target	transmit_b	controller-ui-option-target-transmit-b	Transmit b	schema	Use only where the active profile offers this value
+option	*	telemetry	demand	controller-ui-option-telemetry-demand	Demand	schema	Use only where the active profile offers this value
+option	*	telemetry	follow	controller-ui-option-telemetry-follow	Follow	schema	Use only where the active profile offers this value
+option	*	telemetry	off	controller-ui-option-telemetry-off	Off	schema	Use only where the active profile offers this value
+option	*	telemetry	on	controller-ui-option-telemetry-on	On	schema	Use only where the active profile offers this value
+option	*	terminator	#	controller-ui-option-terminator-hash	Hash (#)	schema	Use only where the active profile offers this value
+option	*	terminator	*	controller-ui-option-terminator-asterisk	Asterisk (*)	schema	Use only where the active profile offers this value
+option	*	terminator	0	controller-ui-option-terminator-0	0	schema	Use only where the active profile offers this value
+option	*	terminator	1	controller-ui-option-terminator-1	1	schema	Use only where the active profile offers this value
+option	*	terminator	2	controller-ui-option-terminator-2	2	schema	Use only where the active profile offers this value
+option	*	terminator	3	controller-ui-option-terminator-3	3	schema	Use only where the active profile offers this value
+option	*	terminator	4	controller-ui-option-terminator-4	4	schema	Use only where the active profile offers this value
+option	*	terminator	5	controller-ui-option-terminator-5	5	schema	Use only where the active profile offers this value
+option	*	terminator	6	controller-ui-option-terminator-6	6	schema	Use only where the active profile offers this value
+option	*	terminator	7	controller-ui-option-terminator-7	7	schema	Use only where the active profile offers this value
+option	*	terminator	8	controller-ui-option-terminator-8	8	schema	Use only where the active profile offers this value
+option	*	terminator	9	controller-ui-option-terminator-9	9	schema	Use only where the active profile offers this value
+option	*	terminator	A	controller-ui-option-terminator-capitalized-a	A	schema	Use only where the active profile offers this value
+option	*	terminator	B	controller-ui-option-terminator-capitalized-b	B	schema	Use only where the active profile offers this value
+option	*	terminator	C	controller-ui-option-terminator-capitalized-c	C	schema	Use only where the active profile offers this value
+option	*	terminator	D	controller-ui-option-terminator-capitalized-d	D	schema	Use only where the active profile offers this value
+option	*	time_basis	session_monotonic	controller-ui-option-time-basis-session-monotonic	Session monotonic clock	rest,status,webrtc	Use only where the active profile offers this value
+option	*	time_basis	tai	controller-ui-option-time-basis-tai	International Atomic Time (TAI)	rest,status,webrtc	Use only where the active profile offers this value
+option	*	topics	diagnostics	controller-ui-option-topics-diagnostics	Diagnostics	status	Use only where the active profile offers this value
+option	*	topics	equipment	controller-ui-option-topics-equipment	Equipment	status	Use only where the active profile offers this value
+option	*	topics	links	controller-ui-option-topics-links	Links	status	Use only where the active profile offers this value
+option	*	topics	meters	controller-ui-option-topics-meters	Meters	status	Use only where the active profile offers this value
+option	*	topics	phone_patch	controller-ui-option-topics-phone-patch	Phone patch	status	Use only where the active profile offers this value
+option	*	topics	radio	controller-ui-option-topics-radio	Radio	status	Use only where the active profile offers this value
+option	*	topics	resources	controller-ui-option-topics-resources	Resources	status	Use only where the active profile offers this value
+option	*	topics	telemetry	controller-ui-option-topics-telemetry	Telemetry	status	Use only where the active profile offers this value
+option	*	track	audio	controller-ui-option-track-audio	Audio	rest	Use only where the active profile offers this value
+option	*	transport	direct	controller-ui-option-transport-direct	Direct	schema	Use only where the active profile offers this value
+option	*	transport	proxy	controller-ui-option-transport-proxy	Proxy	schema	Use only where the active profile offers this value
+option	*	tx_vfo	A	controller-ui-option-tx-vfo-capitalized-a	A	schema	Use only where the active profile offers this value
+option	*	tx_vfo	B	controller-ui-option-tx-vfo-capitalized-b	B	schema	Use only where the active profile offers this value
+option	*	tx_vfo	current	controller-ui-option-tx-vfo-current	Current	schema	Use only where the active profile offers this value
+option	*	tx_vfo	main	controller-ui-option-tx-vfo-main	Main	schema	Use only where the active profile offers this value
+option	*	tx_vfo	memory	controller-ui-option-tx-vfo-memory	Memory	schema	Use only where the active profile offers this value
+option	*	tx_vfo	sub	controller-ui-option-tx-vfo-sub	Sub	schema	Use only where the active profile offers this value
+option	*	type	allstarlink	controller-ui-option-type-allstarlink	AllStarLink	rest	Use only where the active profile offers this value
+option	*	type	anchor	controller-ui-option-type-anchor	Anchor	webrtc	Use only where the active profile offers this value
+option	*	type	call	controller-ui-option-type-call	Call	rest	Use only where the active profile offers this value
+option	*	type	echolink	controller-ui-option-type-echolink	EchoLink	rest	Use only where the active profile offers this value
+option	*	type	event	controller-ui-option-type-event	Event	status	Use only where the active profile offers this value
+option	*	type	gpiod	controller-ui-option-type-gpiod	Gpiod	schema	Use only where the active profile offers this value
+option	*	type	hwmon	controller-ui-option-type-hwmon	Hwmon	schema	Use only where the active profile offers this value
+option	*	type	iio	controller-ui-option-type-iio	IIO	schema	Use only where the active profile offers this value
+option	*	type	interface	controller-ui-option-type-interface	Interface	schema	Use only where the active profile offers this value
+option	*	type	link	controller-ui-option-type-link	Link	rest	Use only where the active profile offers this value
+option	*	type	meters	controller-ui-option-type-meters	Meters	status	Use only where the active profile offers this value
+option	*	type	observed_rtp	controller-ui-option-type-observed-rtp	Observed RTP timing	webrtc	Use only where the active profile offers this value
+option	*	type	phone	controller-ui-option-type-phone	Phone	rest	Use only where the active profile offers this value
+option	*	type	ready	controller-ui-option-type-ready	Ready	webrtc	Use only where the active profile offers this value
+option	*	type	receiver_quality	controller-ui-option-type-receiver-quality	Receiver signal quality	webrtc	Use only where the active profile offers this value
+option	*	type	release_talk	controller-ui-option-type-release-talk	Release transmit	webrtc	Use only where the active profile offers this value
+option	*	type	request_observed_talk	controller-ui-option-type-request-observed-talk	Request transmit using observed RTP	webrtc	Use only where the active profile offers this value
+option	*	type	request_talk	controller-ui-option-type-request-talk	Request transmit	webrtc	Use only where the active profile offers this value
+option	*	type	resync_required	controller-ui-option-type-resync-required	New status snapshot required	status	Use only where the active profile offers this value
+option	*	type	snapshot	controller-ui-option-type-snapshot	Snapshot	status	Use only where the active profile offers this value
+option	*	type	talk_granted	controller-ui-option-type-talk-granted	Transmit granted	webrtc	Use only where the active profile offers this value
+option	*	type	webrtc	controller-ui-option-type-webrtc	WebRTC	rest	Use only where the active profile offers this value
+option	*	unit	adc_counts	controller-ui-option-unit-adc-counts	ADC counts	webrtc	Use only where the active profile offers this value
+option	*	unit	relative	controller-ui-option-unit-relative	Relative	webrtc	Use only where the active profile offers this value
+option	*	units	MHz	controller-ui-option-units-mhz	MHz	schema	Use only where the active profile offers this value

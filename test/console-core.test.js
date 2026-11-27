@@ -5,8 +5,8 @@ import { compileMapping } from "../scripts/compile-mapping.js";
 import { createLocalization } from "../src/localization.js";
 import { locationFor, readLocation, discoverConsole, describePort } from "../src/navigation.js";
 
-const mappingSource = readFileSync(new URL("../../../docs/superpowers/specs/controller-react-fluent-mapping.tsv", import.meta.url), "utf8");
-const schema = JSON.parse(readFileSync(new URL("../../../repeater-management.schema.json", import.meta.url), "utf8"));
+const mappingSource = readFileSync(new URL("../contracts/controller-react-fluent-mapping.tsv", import.meta.url), "utf8");
+const schema = JSON.parse(readFileSync(new URL("../contracts/repeater-management.schema.json", import.meta.url), "utf8"));
 
 test("approved keys and labels resolve without localizing wire values", () => {
   const { catalog, entries } = compileMapping(mappingSource, schema);
