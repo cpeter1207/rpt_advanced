@@ -14,6 +14,9 @@ export function Configuration({ scope, ...props }) {
 function ScopeConfiguration({ api, entry, scope, t, label, onMetadataReadback, onPortsReadback }) {
   const [receipt, setReceipt] = useState(null);
   const result = useRead(signal => scopeResource(api, entry, scope, signal), [api, entry, scope]);
+  useEffect(() => {
+    if (result.data) onMetadataReadback?.(result.data);
+  }, [result.data, onMetadataReadback]);
   return <>
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
     {result.data ? <ConfigurationTasks api={api} entry={entry} owner={result.data} scope={scope}

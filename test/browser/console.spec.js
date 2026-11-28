@@ -248,6 +248,60 @@ test("a retired port returns to site scope and leaves the selector", async ({ pa
   await expect(page.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
 });
 
+test("a configured port keeps its scope while its status descriptor recovers", async ({ page }) => {
+  const status = "/api/v1/status/ports/" + port + "/";
+  const collection = "/api/v1/configuration/ports/";
+  const ready = Promise.withResolvers();
+  let attempts = 0;
+  let rosterRechecked = false;
+  const writes = [];
+  page.on("request", request => {
+    if (!["GET", "HEAD"].includes(request.method())) writes.push(request.method());
+  });
+  await page.route("**" + collection, route => {
+    if (attempts >= 2) rosterRechecked = true;
+    return route.fulfill({ json: {
+      configuration: { members: [port] },
+      _links: { item: [{ href: collection + port + "/" }] },
+    } });
+  });
+  await page.route("**" + status, async route => {
+    attempts++;
+    if (attempts === 1) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    if (attempts === 2) return route.fulfill({ status: 404, json: { error: "not_found" } });
+    await ready.promise;
+    return route.fulfill({ json: { _links: {
+      "rpt:status-snapshot": { href: "/api/v1/status/snapshot/?port=" + port },
+      "rpt:webrtc-sessions": { href: status + "webrtc-sessions/" },
+    } } });
+  });
+
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  const connect = page.getByRole("button", { name: "Connect to transmit" });
+  const url = new RegExp("view=diagnostics&port=" + port + "$");
+  try {
+    await page.goto("/?view=diagnostics&port=" + port);
+    await expect.poll(() => attempts, { timeout: 10_000 }).toBe(3);
+    expect(rosterRechecked).toBe(true);
+    await expect(scope).toHaveValue(port);
+    await expect(page).toHaveURL(url);
+    await expect(connect).toHaveCount(0);
+    const snapshot = page.waitForResponse(response => {
+      const target = new URL(response.url());
+      return target.pathname === "/api/v1/status/snapshot/" &&
+        target.searchParams.get("port") === port && response.ok();
+    });
+    ready.resolve();
+    await snapshot;
+    await expect(connect).toBeVisible();
+    await expect(scope).toHaveValue(port);
+    await expect(page).toHaveURL(url);
+    expect(writes).toEqual([]);
+  } finally {
+    ready.resolve();
+  }
+});
+
 test("right-to-left reflow keeps a long skip link fully visible with enlarged, spaced text", async ({ page }) => {
   const siteName = "محطة " + "ر".repeat(65);
   await page.route("**/api/v1/configuration/site/", (route) => route.fulfill({

@@ -270,6 +270,61 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
   });
 }
 
+test('returning after an accepted port rename refreshes the scope label without another write', async ({ page }) => {
+  const calls = await installAuthoring(page, { configuredPort: true });
+  const requested = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let holdReadback = false;
+  let portReads = 0;
+  await page.route('**' + portPath, async route => {
+    if (route.request().method() === 'GET') {
+      portReads++;
+      if (holdReadback) {
+        requested.resolve();
+        await release.promise;
+      }
+    }
+    await route.fallback();
+  });
+
+  await page.goto('/?view=configuration&port=' + portId);
+  const panel = await openConfigurationTask(page, 'General', 'Port settings');
+  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
+  const oldLabel = scope.getByRole('option', { name: /Fixture port/ });
+  const newLabel = scope.getByRole('option', { name: /North ridge port/ });
+  await expect(oldLabel).toHaveAttribute('value', portId);
+  const name = panel.getByRole('textbox', { name: 'Port display name', exact: true });
+  const draft = 'North  ridge port';
+  await name.fill(draft);
+  holdReadback = true;
+  try {
+    await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+    await requested.promise;
+    await Promise.all([
+      page.waitForEvent('requestfailed', request => request.method() === 'GET' && new URL(request.url()).pathname === portPath),
+      scope.selectOption('site'),
+    ]);
+    await expect(scope).toHaveValue('site');
+    await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
+  } finally {
+    holdReadback = false;
+    release.resolve();
+  }
+
+  const readsBeforeReturn = portReads;
+  await scope.selectOption(portId);
+  await openConfigurationTask(page, 'General', 'Port settings');
+  await expect(name).toHaveValue('North ridge port');
+  await expect(newLabel).toHaveAttribute('value', portId);
+  await expect(oldLabel).toHaveCount(0);
+  await expect(scope).toHaveValue(portId);
+  expect(portReads - readsBeforeReturn).toBe(1);
+  expect(calls).toEqual([{
+    method: 'PATCH', pathname: portPath, etag: validator(1), csrf: undefined,
+    body: [{ op: 'replace', path: '/configuration/name', value: draft }],
+  }]);
+});
+
 test('sparse patch survives stale ETag and needs deliberate review against current values', async ({ page }) => {
   const calls = await installAuthoring(page, { stale: true });
   const firstToken = '41'.repeat(16);

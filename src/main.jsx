@@ -129,9 +129,10 @@ function Console() {
   const updateMetadata = useCallback((fresh) => {
     setResources((current) => {
       if (!current || current.entry !== entry) return current;
-      if (current.site?.url === fresh.url) return { ...current, site: fresh };
+      const sameVersion = previous => previous === fresh || (fresh.etag && previous.etag === fresh.etag);
+      if (current.site?.url === fresh.url) return sameVersion(current.site) ? current : { ...current, site: fresh };
       const index = current.ports.findIndex(({ url, body }) => url === fresh.url && body.id === fresh.body?.id);
-      if (index === -1) return current;
+      if (index === -1 || sameVersion(current.ports[index])) return current;
       const ports = current.ports.slice();
       ports[index] = fresh;
       return { ...current, ports };
