@@ -6,11 +6,15 @@ test("uses the configured authenticated ingress link for per-browser ICE", async
   const calls = [];
   const get = async (...args) => {
     calls.push(args);
-    return { body: { iceServers: [{ urls: ["stun:relay.example", "turns:relay.example:443"], username: "short", credential: "ephemeral", extra: "ignore" }] } };
+    return { body: { iceServers: [
+      { urls: "stun:discovery.example:3478" },
+      { urls: ["stun:relay.example", "turns:relay.example:443"], username: "short", credential: "ephemeral", extra: "ignore" },
+    ] } };
   };
   const signal = new AbortController().signal;
   const configure = browserIceServers({ get }, "/authorized/ice{?port}");
   assert.deepEqual(await configure({ scope: "port-id", signal }), [
+    { urls: "stun:discovery.example:3478" },
     { urls: ["stun:relay.example", "turns:relay.example:443"], username: "short", credential: "ephemeral" },
   ]);
   assert.deepEqual(calls, [["/authorized/ice{?port}", { signal, variables: { port: "port-id" } }]]);
