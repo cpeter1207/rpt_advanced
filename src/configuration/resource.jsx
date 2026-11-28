@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   applySettingEdits, credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, portOnlySetting,
   rebaseDraft, recordSettingEdit, resetSettingPaths, setField, settingsRevisionMatches, validCredentialValue,
@@ -6,6 +6,7 @@ import {
 import { isUuid } from '../display-names.js';
 import { FieldError, fieldErrorAttributes, ProfileFields } from './fields.jsx';
 import { publicSettingPreview, publicSettingText } from './presentation.js';
+import { createSettingsPreview, previewCollection } from './preview.js';
 
 /** Abort reads when their view is retired and discard any late responses. */
 export function useRead(read, deps) {
@@ -262,7 +263,42 @@ function fieldMessage(input, t) {
   return t('config-invalid-format');
 }
 
-export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, onDiscard, DetailHeading }) {
+function useSettingsPreview({ api, entry, collection, form, payload, edit }) {
+  const current = useRef(null);
+  const previousEdit = useRef(edit);
+  const [message, setMessage] = useState(null);
+  useLayoutEffect(() => {
+    setMessage(null);
+    if (!collection) return;
+    const document = form.current.ownerDocument;
+    const session = createSettingsPreview({
+      api, entry, collection,
+      report: status => { if (current.current === session) setMessage(status); },
+      canApply: () => !document.hidden && Boolean(form.current) && Array.from(form.current.elements)
+        .every(control => !control.dataset.configIssue && (!control.willValidate || control.validity.valid)),
+    });
+    current.current = session;
+    const pagehide = () => void session.clear();
+    const visibility = () => { if (document.hidden) pagehide(); };
+    document.addEventListener('visibilitychange', visibility);
+    document.defaultView.addEventListener('pagehide', pagehide);
+    return () => {
+      current.current = null;
+      document.removeEventListener('visibilitychange', visibility);
+      document.defaultView.removeEventListener('pagehide', pagehide);
+      void session.clear();
+    };
+  }, [api, entry, collection, form]);
+  useLayoutEffect(() => {
+    if (edit === previousEdit.current) return;
+    previousEdit.current = edit;
+    void current.current?.update(payload);
+  }, [edit, payload]);
+  return { session: current, message: collection ? message : null };
+}
+
+export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, onDiscard,
+  DetailHeading, previewActive }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const inherited = info.context?.inherited;
   const secretFields = credentialFields(info.schema);
@@ -307,6 +343,8 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const removeButton = useRef(null);
   const action = useRef(null);
   const settings = useRef(null);
+  const editorForm = useRef(null);
+  const [previewEdit, setPreviewEdit] = useState(0);
   const restoreFocus = useRef(false);
   useEffect(() => () => action.current?.abort(), []);
   useEffect(() => {
@@ -338,7 +376,13 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const canPatch = canWrite && info.methods.has('PATCH');
   const canRemove = canWrite && info.methods.has('DELETE') && !create;
   const writable = create ? canWrite && info.methods.has('POST') : canPatch || canReplace;
+  const collection = previewActive && writable && direct && !create && !secretFields.length && !writeBlocked
+    ? previewCollection(api, resource) : undefined;
+  const preview = useSettingsPreview({ api, entry, collection, form: editorForm, edit: previewEdit,
+    payload: hasChanges && { base_etag: resource.etag, configuration: localDraft.configuration ?? {} } });
+  const previewChanged = () => { if (collection) setPreviewEdit(edit => edit + 1); };
   const update = (path, value, remove) => {
+    previewChanged();
     if (direct) setEdits(current => recordSettingEdit(current, formDraft(current).display, path, value, { remove, baseline }));
     else setDraft(current => {
       const clearingEnd = create && profile === 'event' && path[0] === 'end'
@@ -426,7 +470,12 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
         if (method === 'PATCH' && body.length === 0) return;
       }
       if (showSecrets) setSecretVersion(version => version + 1);
-      const accepted = await api.write(entry, resource, method, { etag: resource.etag, body, signal });
+      const write = () => {
+        signal.throwIfAborted();
+        return api.write(entry, resource, method, { etag: resource.etag, body, signal });
+      };
+      const session = preview.session.current;
+      const accepted = await (session ? session.save(write) : write());
       const membershipChange = method === 'POST' || method === 'DELETE';
       setReceipt(membershipChange && onSaved ? null : accepted);
       setLatest(null);
@@ -486,7 +535,10 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     setFieldErrors(remaining);
     if (!remaining.length) setError(null);
   };
-  const updateFieldErrors = event => updateFieldError(event.target.id, event.target);
+  const updateFieldErrors = event => {
+    updateFieldError(event.target.id, event.target);
+    previewChanged();
+  };
   return <>
     <Feedback error={error} fields={fieldErrors} t={t} />
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
@@ -519,7 +571,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       setError(null);
       settings.current?.focus();
     }}>{t(latest ? 'config-review-current' : 'config-stale-refresh')}</button>}
-    <form noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
+    <form ref={editorForm} noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
       <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired}>
         <legend>{t(create && !inherited ? 'config-create-fields' : 'config-settings')}</legend>
         {inherited && <p>{t('config-inherited-resource')}</p>}
@@ -539,12 +591,14 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
             {t(create && !inherited ? 'config-create' : 'config-saved-submit')}
           </button>{' '}
           {direct && <button type="button" disabled={writeBlocked || (!resetPaths.length && !edits.length)} onClick={() => {
+            previewChanged();
             setEdits(resetPaths.map(path => ({ path, reset: true })));
             setDraftVersion(version => version + 1);
             setError(null);
             setFieldErrors([]);
           }}>{t('config-reset-defaults')}</button>}{' '}
           <button type="button" onClick={() => {
+            void preview.session.current?.clear();
             setDraft(baseline);
             setEdits([]);
             setDraftVersion(version => version + 1);
@@ -554,6 +608,9 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
             if (inherited && writeBlocked) onDiscard?.();
           }}>{t('config-discard')}</button>
         </div>}
+        {preview.message === 'config-preview-active' && <p>{t(preview.message)}</p>}
+        {collection && <div role="status">{preview.message && preview.message !== 'config-preview-active'
+          && <p>{t(preview.message)}</p>}</div>}
       </fieldset>
     </form>
     {canRemove && <div>

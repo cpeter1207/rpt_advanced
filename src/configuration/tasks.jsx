@@ -140,7 +140,7 @@ function settingsContext(api, entry, resource, scope, task) {
 }
 
 function SettingsEditor({ api, entry, resource, scope, task, title, t, label, onSaved, onReadback, onDiscard,
-  create = false, inherited, credential = false, Heading = "h2" }) {
+  create = false, inherited, credential = false, previewActive, Heading = "h2" }) {
   const context = useMemo(() => {
     if (inherited) return { scope: 'port', inherited };
     return create || credential ? undefined : settingsContext(api, entry, resource, scope, task);
@@ -152,11 +152,12 @@ function SettingsEditor({ api, entry, resource, scope, task, title, t, label, on
     <Heading>{title}</Heading>
     {info?.schema && (info.schema.properties || !info.schema.readOnly)
       ? <Editor api={api} entry={entry} initial={resource} info={info} t={t} label={label}
-        create={create} onSaved={onSaved} onReadback={onReadback} onDiscard={onDiscard} DetailHeading={Heading === "h2" ? "h3" : "h4"} /> : <Progress result={result} t={t} />}
+        create={create} onSaved={onSaved} onReadback={onReadback} onDiscard={onDiscard}
+        previewActive={previewActive && scope !== 'site' && !credential} DetailHeading={Heading === "h2" ? "h3" : "h4"} /> : <Progress result={result} t={t} />}
   </section>;
 }
 
-function SettingsResource({ resource, task, title, t, proxy = false, onReadback, ...props }) {
+function SettingsResource({ resource, task, title, t, proxy = false, onReadback, previewActive, ...props }) {
   const [credentials] = relations(props.api, resource, 'credentials');
   const [proxyHref] = task === 'echolink' && !proxy ? relations(props.api, resource, 'proxy') : [];
   const choices = [
@@ -167,7 +168,8 @@ function SettingsResource({ resource, task, title, t, proxy = false, onReadback,
   const selection = useChoices('settings');
   return <Choices caption={t('config-task-settings-part', { name: title })} choices={choices} selection={selection}>
     {choice => choice.key === 'settings'
-      ? <SettingsEditor task={task} resource={resource} title={title} t={t} onReadback={onReadback} {...props} />
+      ? <SettingsEditor task={task} resource={resource} title={title} t={t} onReadback={onReadback}
+          previewActive={previewActive && selection.active === choice.key} {...props} />
       : <RelatedSettings choice={choice} task={task} t={t} {...props} />}
   </Choices>;
 }
@@ -333,15 +335,15 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, scop
   </section>;
 }
 
-function TaskEditor({ task, api, t, onMembersReadback, ...props }) {
+function TaskEditor({ task, api, t, onMembersReadback, previewActive, ...props }) {
   const result = useRead(signal => task.resource ?? api.get(task.href, { signal }), [api, task.resource, task.href]);
   if (!result.data) return <Progress result={result} t={t} />;
   const common = { resource: result.data, task: task.key, title: task.title, api, t, ...props };
   return task.member ? <CollectionSettings {...common} member={task.member} onMembersReadback={onMembersReadback} />
-    : <SettingsResource {...common} />;
+    : <SettingsResource previewActive={previewActive} {...common} />;
 }
 
-function SettingsPanel({ family, names, api, entry, owner, scope, t, label, activity, statusLocale, onSaved, onOwnerReadback,
+function SettingsPanel({ family, names, api, entry, owner, scope, t, label, activity, statusLocale, active, onSaved, onOwnerReadback,
   onMetadataReadback, onPortsReadback }) {
   const pending = useRead(signal => family === 'accounts'
     ? api.follow(owner, 'rpt:protocols', { signal }) : undefined, [api, owner, family]);
@@ -353,6 +355,7 @@ function SettingsPanel({ family, names, api, entry, owner, scope, t, label, acti
       {activity && task.key === selection.active &&
         <PortTuningReadout task={task.key} status={activity} portId={scope} locale={statusLocale} t={t} />}
       <TaskEditor task={task} api={api} entry={entry} scope={scope} t={t} label={label} onSaved={onSaved}
+        previewActive={active && task.key === selection.active}
         onReadback={task.key === 'metadata' ? onOwnerReadback : task.key === 'ports' ? onMetadataReadback : undefined}
         onMembersReadback={task.key === 'ports' ? onPortsReadback : undefined} />
     </>}
@@ -411,7 +414,7 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, activit
     {visible.map(([family, names]) => <div key={family} id={id + '-panel-' + family} role="tabpanel"
       aria-labelledby={id + '-tab-' + family} hidden={family !== selection.active} tabIndex={0}>
       {selection.visited(family) && <SettingsPanel family={family} names={names} api={api} entry={entry}
-        owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} onOwnerReadback={updateOwner}
+        owner={owner} scope={scope} t={t} label={label} active={family === selection.active} onSaved={onSaved} onOwnerReadback={updateOwner}
         activity={family === 'radio' && family === selection.active ? activity : null} statusLocale={statusLocale}
         onMetadataReadback={onMetadataReadback} onPortsReadback={onPortsReadback} />}
     </div>)}

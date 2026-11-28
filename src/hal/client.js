@@ -8,7 +8,7 @@ export class HalError extends Error {
 }
 
 const methodNames = ['GET', 'PUT', 'PATCH', 'POST', 'DELETE'];
-const strongValidator = /^"[^"\x00-\x20\x7f]+"$/;
+export const strongValidator = /^"[^"\x00-\x20\x7f]+"$/;
 
 /** HAL navigation and conditional writes through the browser's authenticated ingress. */
 export function createHalClient({

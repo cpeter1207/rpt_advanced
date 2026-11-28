@@ -66,7 +66,7 @@ test("port audio and signaling editors use the selected port's existing live sta
     .toContainText("Unavailable");
   await expect.poll(() => sockets.length).toBe(1);
   sockets[0].send(JSON.stringify({
-    boot_id: cut.boot_id, type: "meters", seq: "2", data: [{ ...reading, rms_dbfs: -12 }],
+    boot_id: cut.boot_id, type: "meters", seq: "2", data: [{ ...reading, monotonic_ms: "20", rms_dbfs: -12 }],
   }));
   await expect(output).toContainText(/-12.*dBFS/);
   await picker.selectOption("rx-signaling");
