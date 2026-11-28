@@ -16,6 +16,11 @@ config-invalid-step = Enter a number in increments of { NUMBER($step, maximumFra
 config-invalid-short = Enter at least { $length } characters.
 config-invalid-long = Enter at most { $length } characters.
 config-invalid-format = Enter a value in the required format.
+config-invalid-minimum-rows =
+    { $count ->
+        [one] Add at least one row.
+       *[other] Add at least { $count } rows.
+    }
 config-credential-invalid = Enter a valid replacement password or encoded credential hash.
 config-durability-unknown = The controller could not confirm the saved state. Review the current configuration before trying again.
 config-choose = Choose an option

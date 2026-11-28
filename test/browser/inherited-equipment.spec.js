@@ -283,3 +283,87 @@ test('a failed effective collection read after sibling Save keeps the selected i
   expect(writes).toEqual([{ method: 'POST', pathname: portSensors, match: '"collection-1"',
     contentType: 'application/hal+json', body: { key, configuration: { precision: 2 } } }]);
 });
+
+test('an optional fan temperature curve preserves the draft when a single point is corrected or removed', async ({ page }) => {
+  const fans = site + 'fans/';
+  const createSchema = { $schema: 'https://json-schema.org/draft/2020-12/schema', title: 'fan-collection-create',
+    type: 'object', additionalProperties: false, required: ['key', 'configuration'],
+    properties: { key: { type: 'string' }, configuration: $defs.fan }, $defs: { nodeName: $defs.nodeName } };
+  const calls = [];
+  await installFixture(page, { resources: {
+    [api + '/']: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: { 'rpt:fans': link(fans) } },
+    [api + '/schemas/fan-collection-create/']: createSchema,
+    [openapi]: { servers: [{ url: api }], paths: { '/configuration/site/fans/': { get: {}, post: {
+      parameters: [{ in: 'header', name: 'If-Match', required: true, schema: { type: 'string' } }],
+      requestBody: { content: { 'application/hal+json': { schema: { $ref: api + '/schemas/fan-collection-create/' } } } },
+    } } } },
+  } });
+  const memberUrls = [fans + shared + '/', fans + outside + '/'];
+  await page.route('**' + fans + '**', route => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (request.method() === 'POST' && pathname === fans) {
+      const location = memberUrls[calls.length];
+      calls.push({ match: request.headers()['if-match'], body: request.postDataJSON() });
+      return route.fulfill({ status: 201, headers: { Location: location },
+        json: { desired_revision: 'fans-' + calls.length, _links: { self: link(location), up: link(fans) } } });
+    }
+    if (request.method() !== 'GET') return route.fulfill({ status: 405 });
+    if (pathname === fans) return route.fulfill({ headers: { ETag: etag('fans', calls.length) }, json: {
+      configuration: { members: [shared, outside].slice(0, calls.length) },
+      _links: { self: link(fans), item: memberUrls.slice(0, calls.length).map(link) },
+    } });
+    const member = calls[memberUrls.indexOf(pathname)];
+    return member ? route.fulfill({ json: { ...member.body, _links: { self: link(pathname) } } }) : route.fallback();
+  });
+
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Equipment', 'Fans');
+  const addFan = panel.getByRole('button', { name: 'Add fan', exact: true });
+  await addFan.click();
+  const draft = panel.getByRole('group', { name: 'New member settings', exact: true });
+  const keyField = draft.getByRole('textbox', { name: 'Key', exact: true });
+  const runOn = draft.getByRole('spinbutton', { name: 'Run on (ms)', exact: true });
+  const curve = draft.getByRole('group', { name: 'Temperature curve', exact: true });
+  const addPoint = curve.getByRole('button', { name: /Add a row to.*Temperature curve/ });
+  const create = draft.getByRole('button', { name: 'Create member', exact: true });
+  await keyField.fill('standby');
+  await runOn.fill('3000');
+  await addPoint.click();
+  await curve.getByRole('spinbutton', { name: 'Temperature', exact: true }).fill('30');
+  await curve.getByRole('spinbutton', { name: 'Duty', exact: true }).fill('0.25');
+  await create.click();
+  const error = panel.getByRole('alert').getByRole('link');
+  await expect(error).toHaveCount(1);
+  await error.click();
+  await expect.poll(() => curve.evaluate(group => group.contains(group.ownerDocument.activeElement))).toBe(true);
+  expect(calls).toHaveLength(0);
+
+  await curve.getByRole('button', { name: /Remove row.*1/ }).click();
+  await expect(curve.getByRole('listitem')).toHaveCount(0);
+  await expect(error).toHaveCount(0);
+  await expect(keyField).toHaveValue('standby');
+  await expect(runOn).toHaveValue('3000');
+  await create.click();
+  await expect.poll(() => calls.slice()).toEqual([{ match: etag('fans', 0),
+    body: { key: 'standby', configuration: { timing: { run_on_ms: 3000 } } } }]);
+
+  await expect(draft).toBeHidden();
+  await expect(panel.getByRole('option', { name: 'standby', exact: true })).toBeAttached();
+  await addFan.click();
+  await keyField.fill('cabinet');
+  await runOn.fill('4500');
+  for (const [index, temperature, duty] of [[1, '30', '0.25'], [2, '50', '0.8']]) {
+    await addPoint.click();
+    const point = curve.getByRole('listitem').nth(index - 1);
+    await point.getByRole('spinbutton', { name: 'Temperature', exact: true }).fill(temperature);
+    await point.getByRole('spinbutton', { name: 'Duty', exact: true }).fill(duty);
+  }
+  expect(calls).toHaveLength(1);
+  await create.click();
+  await expect.poll(() => calls.length).toBe(2);
+  expect(calls[1]).toEqual({ match: etag('fans', 1), body: { key: 'cabinet',
+    configuration: { timing: { run_on_ms: 4500 },
+      temperature_curve: [{ temperature: 30, duty: 0.25 }, { temperature: 50, duty: 0.8 }] } } });
+});

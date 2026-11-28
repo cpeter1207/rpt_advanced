@@ -286,7 +286,7 @@ function scanMemberList(context, key, schema) {
     schema.minItems === 1 && schemaNode(context.root, schema.items).type === 'integer';
 }
 
-function ArrayRows({ schema, value, update, context, path, name, scanMembers }) {
+function ArrayRows({ schema, value, present, required, update, context, path, name, scanMembers }) {
   const id = useId();
   const next = useRef(value.length);
   const addControl = useRef(null);
@@ -312,6 +312,10 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
   const rowContext = path.at(-1) === 'pin' ? { ...context, pinChoice: true }
     : firstScanRows ? { ...context, firstScanRows } : context;
   const editable = !context.readOnly;
+  const minimum = schema.minItems ?? 0;
+  const minimumError = (required || present) && value.length < minimum
+    ? t('config-invalid-minimum-rows', { count: minimum }) : undefined;
+  const message = context.fieldMessages?.get(id);
   const move = (from, to, button) => {
     if (button.ownerDocument.activeElement === button) focusAfterChange.current = button;
     const reordered = [...value];
@@ -338,20 +342,23 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
           <button type="button" data-row-move disabled={index + 1 === value.length} onClick={event => move(index, index + 1, event.currentTarget)}>
             {t('config-row-down', { index: index + 1 })}
           </button>{' '}
-          <button type="button" disabled={value.length <= (schema.minItems ?? 0)} onClick={event => {
+          <button type="button" disabled={required && value.length <= minimum} onClick={event => {
             const button = event.currentTarget;
             if (button.ownerDocument.activeElement === button) focusAfterChange.current = addControl.current;
             setIdentities(identities.filter((_, n) => n !== index));
-            update(value.filter((_, n) => n !== index));
+            const rows = value.filter((_, n) => n !== index);
+            update(!required && minimum > 0 && rows.length === 0 ? undefined : rows);
           }}>{t('config-row-remove', { index: index + 1 })}</button>
         </div>}
       </li>)}
     </ol>
     {editable && <button ref={addControl} id={id} type="button" disabled={value.length >= (schema.maxItems ?? Infinity)}
+      {...fieldErrorAttributes(id, message)} data-config-array-label={name} data-config-array-error={minimumError}
       onClick={() => {
         setIdentities([...identities, next.current++]);
         update([...value, scanMembers ? null : fieldDefault(root, item)]);
       }}>{t('config-row-add', { name })}</button>}
+    <FieldError id={id} message={message} />
   </fieldset>;
 }
 
@@ -590,7 +597,8 @@ function Field({ node, path, name, value, effective, context, required, update }
   if (context.profile === 'limits' && schema.items === false && schema.prefixItems?.length === 2) {
     editor = <FrequencyRange schema={schema} value={value} update={update} context={context} path={path} name={name} />;
   } else if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
-    update={update} context={context} path={path} name={name} scanMembers={scanMembers} />;
+    present={Array.isArray(value)} required={required} update={update} context={context}
+    path={path} name={name} scanMembers={scanMembers} />;
   else if (commandOptions.size) editor = <CommandChoice options={commandOptions}
     value={value} update={update} path={path} name={name} context={context} required={required} />;
   else if (pinDomains.length && pinDomains.every(branch => branch.type === 'object' &&

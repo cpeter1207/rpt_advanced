@@ -313,7 +313,10 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   useEffect(() => {
     const document = settings.current?.ownerDocument;
     if (!document || !fieldErrors.length) return;
-    const remaining = fieldErrors.filter(field => document.getElementById(field.id));
+    const remaining = fieldErrors.filter(field => {
+      const control = document.getElementById(field.id);
+      return control && (!control.dataset.configArrayLabel || control.dataset.configArrayError);
+    });
     if (remaining.length !== fieldErrors.length) {
       setFieldErrors(remaining);
       if (remaining.length === 0) setError(current => current?.code === 'invalid_fields' ? null : current);
@@ -446,14 +449,22 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     if (showSecrets) {
       for (const field of secretFields) validateCredentialInput(form.elements.namedItem(field.path), field, t);
     }
-    const invalid = [...form.elements].filter(input => input.willValidate && !input.validity.valid);
+    const invalid = [];
+    for (const input of form.elements) {
+      const { configArrayLabel, configArrayError } = input.dataset;
+      if (configArrayError) {
+        invalid.push({ id: input.id, name: configArrayLabel, message: configArrayError });
+      } else if (input.willValidate && !input.validity.valid) {
+        invalid.push({
+          id: input.id,
+          name: input.labels?.[0]?.textContent ?? t('config-invalid-field'),
+          message: fieldMessage(input, t),
+        });
+      }
+    }
     if (invalid.length) {
       setError({ code: 'invalid_fields' });
-      setFieldErrors(invalid.map(input => ({
-        id: input.id,
-        name: input.labels?.[0]?.textContent ?? t('config-invalid-field'),
-        message: fieldMessage(input, t),
-      })));
+      setFieldErrors(invalid);
       return;
     }
     const method = create ? 'POST' : canPatch ? 'PATCH' : 'PUT';
