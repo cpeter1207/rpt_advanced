@@ -31,7 +31,6 @@ export function RadioDtmf({ api, entry, portId, status, t, label }) {
     const field = event.currentTarget.elements.namedItem('digits');
     if (!field.reportValidity()) return;
     const digits = field.value;
-    field.value = '';
     const controller = new AbortController();
     const { signal } = controller;
     pending.current = controller;
@@ -42,6 +41,7 @@ export function RadioDtmf({ api, entry, portId, status, t, label }) {
       const active = operationOwner(await api.get(status.url, { signal }));
       setFreshOwner({ descriptor: status, value: active });
       if (!sameOperationOwner(owner, active)) throw new HalError('conflict', 409);
+      field.value = '';
       await submitPortOperation(api, entry, controls.operations, {
         action: { action: 'execute_dtmf', digits },
         targets: [portId],

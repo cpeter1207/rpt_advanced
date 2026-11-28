@@ -105,7 +105,6 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 .console-header a { color: var(--surface); }
 .console-header :focus-visible { outline-color: var(--surface); }
 .console-heading {
-  align-items: end;
   min-block-size: 7rem;
   padding-block: 1rem;
   display: grid;
@@ -258,12 +257,6 @@ summary {
 .radio-talk-control {
   touch-action: none;
   user-select: none;
-}
-
-@media (min-width: 60rem) {
-  .console-heading {
-    grid-template-columns: minmax(0, 1fr) minmax(14rem, 17rem) auto;
-  }
 }
 
 @media (max-width: 37.49rem) {
