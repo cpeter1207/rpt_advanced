@@ -1062,6 +1062,57 @@ test('live connection actions preserve the typed target and follow the receipt',
   expect(operations).toHaveLength(2);
 });
 
+test('refreshing connections updates peer and call tables while preserving a reviewed action', async ({ page }) => {
+  const { operations } = await installPortManagement(page);
+  const writes = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname.startsWith(mount + '/') &&
+        ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method())) writes.push(request.method());
+  });
+  await page.goto('/?view=connections&port=' + portId);
+  const table = name => page.getByRole('table', { name, exact: true });
+  const button = name => page.getByRole('button', { name, exact: true });
+  await expect(table('000521')).toBeVisible();
+  await expect(table('Unnamed call')).toBeVisible();
+  const action = page.getByRole('combobox', { name: 'Action', exact: true });
+  await action.selectOption('connect');
+  const mode = page.getByRole('combobox', { name: 'Operating mode', exact: true });
+  await mode.selectOption({ label: 'Monitor' });
+  const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
+  await parameter.fill('000521');
+  await button('Review action').press('Enter');
+  const submit = button('Submit action');
+  await expect(submit).toBeFocused();
+
+  // The original peer and caller have left, and another peer has connected.
+  for (const [collection, item] of Object.entries({
+    peers: [{ type: 'echolink', node: '000522', active: true }], calls: [],
+  })) {
+    await page.route('**' + statusPath + collection + '/', route => route.fulfill({ json: { _embedded: { item } } }));
+  }
+  const refresh = button('Refresh connections');
+  await refresh.press('Enter');
+  await expect(table('000522')).toBeVisible();
+  await expect(table('000521')).toHaveCount(0);
+  await expect(table('Unnamed call')).toHaveCount(0);
+  await expect(page.getByText('No current connections.', { exact: true })).toBeVisible();
+  await expect(refresh).toBeFocused();
+  await expect(action).toHaveValue('connect');
+  await expect(mode.locator('option:checked')).toHaveText('Monitor');
+  await expect(parameter).toHaveValue('000521');
+  await expect(submit).toBeEnabled();
+  expect(writes).toEqual([]);
+
+  await submit.press('Enter');
+  await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  expect(writes).toEqual(['PUT']);
+  expect(operations).toHaveLength(1);
+  expect(operations[0].body).toEqual({
+    submitted: true, targets: [portId], expected_active_revision: 'fixture-1',
+    action: { action: 'connect', mode: 'monitor', parameter: '000521' },
+  });
+});
+
 for (const phoneAccount of [false, true]) {
   test(`receive mute offers and submits the reviewed target ${phoneAccount ? 'with' : 'without'} a phone account`, async ({ page }) => {
     const { operations } = await installPortManagement(page, undefined, { phoneAccount });
