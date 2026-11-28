@@ -109,7 +109,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       if (pathname === portsPath) await beforePortRead?.(revision);
       const failure = (pathname === audioPath && audioReadStatus?.(revision))
         || (pathname === mount + '/effective/site/rx/audio/' && effectiveAudioStatus?.(revision));
-      if (failure) return route.fulfill({ status: failure, json: { error: 'storage_fault' } });
+      if (failure) return route.fulfill({ status: failure, json: { error: failure === 403 ? 'forbidden' : 'storage_fault' } });
       const body = resources[pathname]?.();
       return route.fulfill({ status: body ? 200 : 404, headers: { ETag: validator(revision) }, json: body ?? {} });
     }
@@ -574,21 +574,38 @@ test('activation status can be read again after the status link is unavailable',
   expect(calls).toHaveLength(1);
 });
 
-test('an accepted write with failed readback can recover without issuing another write', async ({ page }) => {
+for (const [name, readStatus, path, failure] of [
+  ['an accepted write with failed readback can recover without issuing another write', 'audioReadStatus', audioPath, 503],
+  ['an accepted site audio write recovers after its effective settings read is denied', 'effectiveAudioStatus', mount + '/effective/site/rx/audio/', 403],
+]) test(name, async ({ page }) => {
   let readable = false;
-  const calls = await installAuthoring(page, { audioReadStatus: revision => revision > 1 && !readable ? 503 : null });
+  const calls = await installAuthoring(page, { [readStatus]: revision => revision > 1 && !readable ? failure : null });
+  const readResponse = status => page.waitForResponse(response => new URL(response.url()).pathname === path &&
+    response.request().method() === 'GET' && response.status() === status);
+  const failed = readResponse(failure);
   await saveAudioChange(page);
+  expect(await (await failed).json()).toMatchObject({ error: failure === 403 ? 'forbidden' : 'storage_fault' });
   await expect(page.getByText(/Desired revision.*fixture-2.*saved/)).toBeVisible();
-  await expect(page.getByText('The saved settings could not be read. Refresh them before making another change.')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
-  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeDisabled();
+  const problem = page.getByRole('alert').getByText('The saved settings could not be read. Refresh them before making another change.');
+  await expect(problem).toBeFocused();
+  const save = page.getByRole('button', { name: 'Save changes' });
+  const enabled = page.getByRole('checkbox', { name: 'Enable receive audio' });
+  await expect(save).toBeDisabled();
+  await expect(enabled).toBeDisabled();
+
   readable = true;
-  await page.getByRole('button', { name: 'Read saved settings' }).press('Enter');
+  const refreshed = readResponse(200);
+  const retry = page.getByRole('button', { name: 'Read saved settings' });
+  await retry.press('Enter');
+  await refreshed;
   await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
-  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeEnabled();
-  await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).not.toBeChecked();
-  await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
-  expect(calls).toHaveLength(1);
+  await expect(problem).toHaveCount(0);
+  await expect(retry).toHaveCount(0);
+  await expect(enabled).toBeEnabled();
+  await expect(enabled).not.toBeChecked();
+  await expect(save).toBeDisabled();
+  expect(calls).toMatchObject([{ method: 'PATCH', pathname: audioPath, etag: validator(1),
+    body: [{ op: 'replace', path: '/configuration/enabled', value: false }] }]);
 });
 
 test('activation distinguishes the end of polling from a newer desired revision', async ({ page }) => {
