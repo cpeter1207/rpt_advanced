@@ -26,7 +26,8 @@ export function useStatus({
   unauthorized.current = onUnauthorized;
 
   useEffect(() => {
-    let refreshPending = requestedRefresh.current === key;
+    const request = requestedRefresh.current;
+    let refreshPending = request?.key === key;
     requestedRefresh.current = null;
     if (recoveredSelection.current !== key) recoveredSelection.current = null;
     if (selectionKey === 'null' || !snapshotHref) return;
@@ -137,11 +138,23 @@ export function useStatus({
       };
     }
 
+    function samePorts(ports) {
+      return ports?.length === selection.ports.length && selection.ports.every(id => ports.includes(id));
+    }
+
     async function connect() {
       // Only this effect's first request can complete the manual refresh.
       const refreshHeld = refreshPending;
       refreshPending = false;
       try {
+        if (refreshHeld && request.readRoster) {
+          // A changed roster starts a new effect. Let its snapshot finish this refresh.
+          const handoff = { key };
+          requestedRefresh.current = handoff;
+          const ports = await refreshPorts(controller.signal).catch(() => undefined);
+          if (controller.signal.aborted || (ports && !samePorts(ports))) return;
+          if (requestedRefresh.current === handoff) requestedRefresh.current = null;
+        }
         const source = selectStatusUrl(snapshotHref, base, selection);
         const cut = await loadSnapshot(source, selection, { signal: controller.signal });
         if (controller.signal.aborted) return;
@@ -164,8 +177,7 @@ export function useStatus({
           recoveredSelection.current = key;
           // A changed selection reconnects through the effect. Retry an unchanged one once.
           const ports = await refreshPorts?.(controller.signal).catch(() => undefined);
-          if (!controller.signal.aborted && ports?.length === selection.ports.length
-              && selection.ports.every((id) => ports.includes(id))) await connect();
+          if (!controller.signal.aborted && samePorts(ports)) await connect();
         } else retry();
       }
     }
@@ -183,7 +195,7 @@ export function useStatus({
   const scoped = state.key === key && enabled ? state : { ...empty, phase: enabled ? 'loading' : 'unavailable' };
   function refresh() {
     if (!enabled) return;
-    requestedRefresh.current = key;
+    requestedRefresh.current = { key, readRoster: !portId && view === 'overview' };
     recoveredSelection.current = null;
     setState((current) => ({ ...current, phase: 'loading' }));
     restart();

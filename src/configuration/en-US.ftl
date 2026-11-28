@@ -46,6 +46,7 @@ config-frequency-upper = Upper frequency (MHz)
 config-map-key = New member key
 config-map-key-reserved = This key is reserved. Enter a different key.
 config-map-add = Add named member
+config-map-remove = Remove { $name }
 config-action = Action
 config-action-variant = Action options
 config-no-fields = No settings are available.

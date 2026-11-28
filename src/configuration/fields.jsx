@@ -368,9 +368,8 @@ function ArrayRows({ schema, value, present, required, update, context, path, na
   </fieldset>;
 }
 
-function DynamicRow({ schema, entries, context, update, path }) {
+function DynamicRow({ schema, entries, context, update, path, keyInput }) {
   const id = useId();
-  const keyInput = useRef(null);
   const [key, setKey] = useState('');
   const { t, root } = context;
   const keySchema = schemaNode(root, schema.propertyNames);
@@ -400,8 +399,14 @@ function DynamicRow({ schema, entries, context, update, path }) {
 function ObjectFields({ schema, value, effective, context, path, update, skipAction }) {
   const { root, label, profile, t } = context;
   const active = activeObjectSchema(root, schema, value, effective);
-  const entries = [...new Set([...Object.keys(value ?? {}), ...Object.keys(effective ?? {})])];
+  const keyInput = useRef(null);
+  const [memberVersions, setMemberVersions] = useState(null);
+  const scanListMap = profile === 'scan-lists' && path.length === 1 && path[0] === 'configuration';
+  const draftKeys = Object.keys(value ?? {});
+  const entries = context.direct && scanListMap
+    ? draftKeys : [...new Set([...draftKeys, ...Object.keys(effective ?? {})])];
   const fields = [...objectProperties(active, entries)];
+  const canEditNamed = !context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties);
   const requireEndBoundary = profile === 'event' && path.length === 1 && path[0] === 'end' && context.endRequired;
   const requireCalibrationPoint = context.requireCalibrationPoints && path.at(-2) === 'calibration';
   let fieldContext = context;
@@ -428,16 +433,25 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
         : label({ profile, pointer: pointer(tokens), key });
       if (!name || schemaNode(root, node).writeOnly) return null;
       const inherited = fieldsAt(effective, [key]);
-      return <Field key={key} node={node} path={tokens} name={name} value={fieldsAt(value, [key])}
-        effective={inherited} context={fieldContext}
-        required={(requireCalibrationPoint && (key === 'low' || key === 'high')) ||
-          (requireEndBoundary && (key === 'at' || key === 'macro')) ||
-          (!context.unenteredCreateGroup && ((schema.required ?? []).includes(key)
-            || (inherited === undefined && active.required?.includes(key))))}
+      const current = fieldsAt(value, [key]);
+      const required = (requireCalibrationPoint && (key === 'low' || key === 'high')) ||
+        (requireEndBoundary && (key === 'at' || key === 'macro')) ||
+        (!context.unenteredCreateGroup && ((schema.required ?? []).includes(key)
+          || (inherited === undefined && active.required?.includes(key))));
+      const local = context.direct ? fieldsAt(context.authored, tokens) : current;
+      const removeControl = scanListMap && canEditNamed && dynamic && !required && local !== undefined
+        ? <button type="button" onClick={event => {
+          if (event.currentTarget.ownerDocument.activeElement === event.currentTarget) keyInput.current?.focus();
+          setMemberVersions(versions => new Map(versions).set(key, (versions?.get(key) ?? 0) + 1));
+          update(tokens, undefined, true);
+        }}>{t('config-map-remove', { name })}</button> : null;
+      const fieldKey = scanListMap ? JSON.stringify([key, memberVersions?.get(key)]) : key;
+      return <Field key={fieldKey} node={node} path={tokens} name={name} value={current}
+        effective={inherited} context={fieldContext} required={required} removeControl={removeControl}
         update={next => update(tokens, next)} />;
     })}
-    {!context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties) &&
-      <DynamicRow schema={schema} entries={entries} context={context} update={update} path={path} />}
+    {canEditNamed &&
+      <DynamicRow schema={schema} entries={entries} context={context} update={update} path={path} keyInput={keyInput} />}
     {!fields.length && context.readOnly && <p>{t('config-no-fields')}</p>}
   </>;
 }
@@ -574,7 +588,7 @@ function PinAddress({ variants, name, path, value, update, context, required }) 
   </fieldset>;
 }
 
-function Field({ node, path, name, value, effective, context, required, update }) {
+function Field({ node, path, name, value, effective, context, required, update, removeControl }) {
   const { t, root } = context;
   if (value === pendingSettingDefault) return <div><strong>{name}</strong><p>{t('config-default-pending')}</p></div>;
   const authored = context.direct ? fieldsAt(context.authored, path) : value;
@@ -594,6 +608,7 @@ function Field({ node, path, name, value, effective, context, required, update }
       <legend>{name}</legend>
       <ObjectFields schema={schema} value={value} effective={effective} context={childContext}
         path={path} update={context.update} />
+      {removeControl}
     </fieldset>;
   }
   const scanMembers = scanMemberList(context, path.at(-1), schema);
@@ -618,7 +633,7 @@ function Field({ node, path, name, value, effective, context, required, update }
     value={value} update={update} context={context} required={required}
     multiline={['#/$defs/messageTemplate', '#/$defs/fluentPattern'].includes(node?.$ref)} />;
   return <div>
-    {editor}{inherited}
+    {editor}{inherited}{removeControl}
   </div>;
 }
 

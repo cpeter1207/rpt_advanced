@@ -13,7 +13,7 @@ const schema = mount + '/schemas/scan-lists/';
 const inheritedName = 'night/watch~plan';
 const link = href => ({ href });
 
-async function scanLists(page) {
+async function scanLists(page, localPriority = 2) {
   const openapi = mount + '/openapi.json';
   const calls = [];
   const regional = { selector: 8, members: [1, 2] };
@@ -31,7 +31,7 @@ async function scanLists(page) {
     } },
     [profile]: { profile: 'scan-lists', _links: { describedby: link(schema) } },
     [schema]: { type: 'object', properties: { configuration: $defs.radio.properties.scan_lists }, $defs: { scanList: $defs.scanList } },
-    [effective]: { effective: { ...defaults, regional }, meta: { ...meta, sources: {
+    [effective]: { effective: { [inheritedName]: { ...defaults[inheritedName], priority: localPriority }, regional }, meta: { ...meta, sources: {
       '/night~1watch~0plan/members': { kind: 'resource', href: site + 'scan-lists/' },
     } } },
     [openapi]: { servers: [{ url: mount }], paths: { '/configuration/ports/{port}/scan-lists/': { get: {}, patch: {
@@ -46,7 +46,7 @@ async function scanLists(page) {
       return route.fulfill({ status: 202, json: { desired_revision: 'scans-next' } });
     }
     return route.fulfill({ headers: { ETag: '"scans-draft"' }, json: {
-      configuration: { [inheritedName]: { priority: 2 }, regional }, meta, _links: {
+      configuration: { [inheritedName]: { priority: localPriority }, regional }, meta, _links: {
         self: link(target), profile: link(profile), 'rpt:effective': link(effective),
       },
     } });
@@ -106,6 +106,51 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
     { op: 'add', path: '/configuration/backup~1day~0scan', value: { selector: 9, members: [1] } },
     { op: 'add', path: '/configuration/night~1watch~0plan/members', value: [2, 3, 5] },
     { op: 'replace', path: '/configuration/regional/members/1', value: 3 },
+  ] }]);
+});
+
+test('removing a local named scan list preserves its sibling and saves only the selected list', async ({ page }) => {
+  const calls = await scanLists(page);
+  const panel = page.getByRole('tabpanel', { name: 'Memories & Scans', exact: true });
+  const regional = panel.getByRole('group', { name: 'regional', exact: true });
+  const sibling = panel.getByRole('group', { name: inheritedName, exact: true });
+  const writes = [];
+  page.on('request', request => {
+    if (request.method() !== 'GET' && new URL(request.url()).pathname.startsWith(mount + '/')) {
+      writes.push([request.method(), new URL(request.url()).pathname]);
+    }
+  });
+  await expect(regional).toBeVisible();
+  await panel.getByRole('button', { name: /^Remove .*regional/ }).press('Enter');
+  await expect(regional).toHaveCount(0);
+  await expect(panel.getByRole('textbox', { name: 'New member key', exact: true })).toBeFocused();
+  await expect(sibling.getByRole('spinbutton', { name: /Memory number for row.*2/ })).toHaveValue('4');
+  expect(writes).toEqual([]);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls).toEqual([{ etag: '"scans-draft"', patch: [
+    { op: 'remove', path: '/configuration/regional' },
+  ] }]);
+  expect(writes).toEqual([['PATCH', target]]);
+});
+
+test('removing a named scan-list override restores the inherited list in the draft', async ({ page }) => {
+  const calls = await scanLists(page, 4);
+  const inherited = page.getByRole('group', { name: inheritedName, exact: true });
+  const priority = inherited.getByRole('spinbutton', { name: 'Priority', exact: true });
+  const remove = inherited.getByRole('button', { name: /^Remove .*night/ });
+  await expect(priority).toHaveValue('4');
+  await remove.press('Enter');
+  await expect(remove).toHaveCount(0);
+  await expect(priority).toHaveValue('2');
+  await expect(inherited.getByRole('spinbutton', { name: /Memory number for row.*2/ })).toHaveValue('4');
+  await expect(page.getByRole('group', { name: 'regional', exact: true })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'New member key', exact: true })).toBeFocused();
+  expect(calls).toHaveLength(0);
+
+  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
+    { op: 'remove', path: '/configuration/night~1watch~0plan' },
   ] }]);
 });
 

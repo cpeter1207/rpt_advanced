@@ -586,7 +586,7 @@ test("an unchanged port roster permits one automatic snapshot retry", async ({ p
   await page.getByRole("button", { name: "Refresh status" }).click();
   await expect(page.getByText("test-1", { exact: true })).toBeVisible();
   expect(snapshotPorts).toEqual([[port], [port], [port]]);
-  expect(rosterReads).toBe(2);
+  expect(rosterReads).toBe(3);
 });
 
 test("expired authorization clears the paused observations and moves focus to sign-in", async ({ page }) => {
@@ -995,4 +995,47 @@ test("a replacement port restores its unchanged equipment from a complete status
   await expect(main.getByText("Live status connected.", { exact: true })).toBeVisible();
   await expect(pause).toBeFocused();
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue(port);
+});
+
+test("refreshing paused site Overview discovers a new port and keeps the current snapshot until Resume", async ({ page }) => {
+  const { streams, revise } = await liveStatus(page);
+  const writes = [];
+  page.on("request", request => {
+    if (!["GET", "HEAD"].includes(request.method())) writes.push(request.method());
+  });
+  let members = [];
+  let rosterReads = 0;
+  await page.route("**" + portCollection, route => {
+    rosterReads++;
+    return route.fulfill({ json: { configuration: { members }, _links: {
+      item: members.map(id => ({ href: portCollection + id + "/" })),
+    } } });
+  });
+  await page.goto("/");
+  const main = page.getByRole("main");
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  const refresh = main.getByRole("button", { name: "Refresh status" });
+  const resume = main.getByRole("button", { name: "Resume status updates" });
+  await expect(main.getByText("Live status connected.")).toBeVisible();
+  await expect(scope.getByRole("option")).toHaveCount(1);
+  await main.getByRole("button", { name: "Pause status updates" }).press("Space");
+
+  members = [port];
+  revise("after-port-added");
+  await refresh.press("Space");
+  await expect(scope.getByRole("option", { name: /2 m repeater/ })).toHaveCount(1);
+  await expect(scope).toHaveValue("site");
+  await expect(main.getByText("2 m repeater", { exact: true })).toBeVisible();
+  await expect(main.getByText("after-port-added", { exact: true })).toBeVisible();
+  await expect(main.getByText("Status snapshot refreshed.", { exact: true })).toBeVisible();
+  await expect(refresh).toBeFocused();
+  await expect.poll(() => streams.length).toBe(2);
+  expect(new URL(streams[1].url()).searchParams.getAll("port")).toEqual([port]);
+  await expect(main.getByText("new-stream-status", { exact: true })).toHaveCount(0);
+
+  await resume.press("Space");
+  await expect(main.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(main.getByRole("button", { name: "Pause status updates" })).toBeFocused();
+  expect(rosterReads).toBe(2);
+  expect(writes).toEqual([]);
 });
