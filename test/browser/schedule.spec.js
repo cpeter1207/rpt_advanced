@@ -128,7 +128,7 @@ test('the controller-start trigger changes only the start occurrence', async ({ 
   ] }]);
 });
 
-test('adding an event leaves its optional end blank and submits only entered settings', async ({ page }) => {
+test('clearing the optional end time keeps a new schedule start-only', async ({ page }) => {
   const openapi = api + 'openapi.json';
   const event = $defs.event;
   const create = { ...event, title: 'event-collection-create',
@@ -157,13 +157,24 @@ test('adding an event leaves its optional end blank and submits only entered set
   const draft = section.getByRole('group', { name: 'New member settings' });
   await expect(draft.getByRole('button', { name: /Override/ })).toHaveCount(0);
   await expect(draft.getByRole('textbox', { name: 'Key', exact: true })).toHaveJSProperty('required', true);
-  const end = draft.getByRole('textbox', { name: 'End time', exact: true });
-  await expect(end).toHaveValue('');
-  await expect(end).toHaveJSProperty('required', false);
+  const end = draft.getByRole('group', { name: 'End', exact: true });
+  const endTime = end.getByRole('textbox', { name: 'End time', exact: true });
+  const endMacro = end.getByRole('textbox', { name: 'End macro', exact: true });
+  await expect(endTime).toHaveValue('');
+  await expect(endTime).toHaveJSProperty('required', false);
+  await expect(endMacro).toHaveJSProperty('required', false);
   await draft.getByRole('textbox', { name: 'Key', exact: true }).fill('evening-net');
   const at = 'every day at 19:00 in America/Chicago';
   await draft.getByRole('textbox', { name: 'Start time', exact: true }).fill(at);
   await draft.getByRole('textbox', { name: 'Start macro', exact: true }).fill('notice');
+
+  await endTime.fill('every day at 20:00 in America/Chicago');
+  await expect(endMacro).toHaveJSProperty('required', true);
+  await endTime.clear();
+  await expect(endTime).toHaveValue('');
+  await expect(endTime).toHaveJSProperty('required', false);
+  await expect(endMacro).toHaveJSProperty('required', false);
+  expect(calls).toHaveLength(0);
   await draft.getByRole('button', { name: 'Create member', exact: true }).click();
   await expect.poll(() => calls).toEqual([{ key: 'evening-net', start: { at, macro: 'notice' } }]);
 });
