@@ -106,7 +106,7 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
     const valid = validate(input);
     if (omitBlank && input.value === '' && input.validity.valid) {
       uncommittedNumber.current = undefined;
-      update(undefined);
+      update(undefined, true);
       return;
     }
     uncommittedNumber.current = valid ? undefined : number;
@@ -133,7 +133,11 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
       onChange={event => choose(event.target.value)} />}
     <input {...inputProps} ref={field} type="number" min={minimum} max={maximum} step={step} defaultValue={value ?? ''}
       inputMode={schema.type === 'integer' ? 'numeric' : 'decimal'}
-      onChange={event => edit(event.currentTarget)} />
+      onChange={event => edit(event.currentTarget)}
+      onBlur={event => {
+        const input = event.currentTarget;
+        if (omitBlank && input.value === '' && input.validity.valid && value !== undefined) input.value = value;
+      }} />
     {choices.length > 0 && <div>
       <label htmlFor={inputProps.id + '-presets'}>{t('config-tone-presets', { name })}</label>{' '}
       <select id={inputProps.id + '-presets'} value={choices.includes(value) ? value : ''}
@@ -169,7 +173,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   const calendarOnly = !startupAllowed && recurrence?.not?.const === 'controller_start';
   const occurrenceRequired = path.length !== 2 || path[0] !== 'end' || context.endRequired;
   const message = context.fieldMessages?.get(id);
-  const omitBlank = context.creating && !required;
+  const omitBlank = !required && (context.creating || (profile === 'scan-lists' && keyName === 'priority'));
   const editText = next => update(omitBlank && next === '' ? undefined : next);
   const pttPort = context.firstTextRows && profile === 'fan' && path.at(-2) === 'ptt_nodes';
   const firstRow = context.firstTextRows?.get(value);
@@ -448,7 +452,7 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
       const fieldKey = scanListMap ? JSON.stringify([key, memberVersions?.get(key)]) : key;
       return <Field key={fieldKey} node={node} path={tokens} name={name} value={current}
         effective={inherited} context={fieldContext} required={required} removeControl={removeControl}
-        update={next => update(tokens, next)} />;
+        update={(next, remove) => update(tokens, next, remove)} />;
     })}
     {canEditNamed &&
       <DynamicRow schema={schema} entries={entries} context={context} update={update} path={path} keyInput={keyInput} />}

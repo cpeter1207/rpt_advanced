@@ -16,11 +16,15 @@ const link = href => ({ href });
 async function scanLists(page, localPriority = 2) {
   const openapi = mount + '/openapi.json';
   const calls = [];
-  const regional = { selector: 8, members: [1, 2] };
+  const regional = { selector: 8, members: [1, 2], priority: 2 };
   const defaults = { [inheritedName]: { selector: 7, members: [2, 4], priority: 2 } };
   const siteScans = site + 'scan-lists/';
   const siteEffective = siteScans.replace('/configuration/', '/effective/');
   const meta = { configuration_revision: 'scans-1' };
+  const effectiveMeta = { ...meta, sources: {
+    '/night~1watch~0plan/members': { kind: 'resource', href: siteScans },
+  } };
+  let etag = '"scans-draft"';
   await installFixture(page, { resources: {
     [mount + '/']: { _links: { 'rpt:site': link(site), 'rpt:ports': link(mount + '/configuration/ports/'), describedby: link(openapi) } },
     [site]: { _links: { 'rpt:scan-lists': link(siteScans) } },
@@ -31,9 +35,7 @@ async function scanLists(page, localPriority = 2) {
     } },
     [profile]: { profile: 'scan-lists', _links: { describedby: link(schema) } },
     [schema]: { type: 'object', properties: { configuration: $defs.radio.properties.scan_lists }, $defs: { scanList: $defs.scanList } },
-    [effective]: { effective: { [inheritedName]: { ...defaults[inheritedName], priority: localPriority }, regional }, meta: { ...meta, sources: {
-      '/night~1watch~0plan/members': { kind: 'resource', href: site + 'scan-lists/' },
-    } } },
+    [effective]: { effective: { [inheritedName]: { ...defaults[inheritedName], priority: localPriority }, regional }, meta: effectiveMeta },
     [openapi]: { servers: [{ url: mount }], paths: { '/configuration/ports/{port}/scan-lists/': { get: {}, patch: {
       parameters: [{ in: 'header', name: 'If-Match', required: true }],
       requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
@@ -42,10 +44,18 @@ async function scanLists(page, localPriority = 2) {
   await page.route('**' + target, route => {
     const request = route.request();
     if (request.method() === 'PATCH') {
-      calls.push({ etag: request.headers()['if-match'], patch: request.postDataJSON() });
+      const patch = request.postDataJSON();
+      calls.push({ etag: request.headers()['if-match'], patch });
+      if (request.headers()['if-match'] !== etag) return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
+      if (patch.length === 1 && patch[0].op === 'remove' && patch[0].path === '/configuration/regional/priority') {
+        delete regional.priority;
+        etag = '"scans-next"';
+        meta.configuration_revision = 'scans-next';
+        effectiveMeta.configuration_revision = 'scans-next';
+      }
       return route.fulfill({ status: 202, json: { desired_revision: 'scans-next' } });
     }
-    return route.fulfill({ headers: { ETag: '"scans-draft"' }, json: {
+    return route.fulfill({ headers: { ETag: etag }, json: {
       configuration: { [inheritedName]: { priority: localPriority }, regional }, meta, _links: {
         self: link(target), profile: link(profile), 'rpt:effective': link(effective),
       },
@@ -106,6 +116,55 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
     { op: 'add', path: '/configuration/backup~1day~0scan', value: { selector: 9, members: [1] } },
     { op: 'add', path: '/configuration/night~1watch~0plan/members', value: [2, 3, 5] },
     { op: 'replace', path: '/configuration/regional/members/1', value: 3 },
+  ] }]);
+});
+
+test('clearing regional scan priority preserves the list after one port save', async ({ page }) => {
+  const calls = await scanLists(page);
+  const panel = page.getByRole('tabpanel', { name: 'Memories & Scans', exact: true });
+  const regional = panel.getByRole('group', { name: 'regional', exact: true });
+  const priority = regional.getByRole('spinbutton', { name: 'Priority', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(priority).toHaveValue('2');
+  await priority.fill('0');
+  await expect(save).toBeDisabled();
+  await priority.fill('');
+  await expect(save).toBeEnabled();
+  expect(calls).toHaveLength(0);
+
+  const saved = page.waitForResponse(response => response.request().method() === 'GET'
+    && new URL(response.url()).pathname === target && response.headers().etag === '"scans-next"');
+  await save.press('Enter');
+  const response = await saved;
+  expect((await response.json()).configuration).toEqual({
+    [inheritedName]: { priority: 2 }, regional: { selector: 8, members: [1, 2] },
+  });
+  await expect(panel.getByRole('group', { name: 'Settings', exact: true })).toBeEnabled();
+  await expect(priority).toHaveValue('');
+  await expect(save).toBeDisabled();
+  await expect(regional.getByRole('spinbutton', { name: /Memory number for row.*2/ })).toHaveValue('2');
+  await expect(panel.getByRole('group', { name: inheritedName, exact: true })).toBeVisible();
+  expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
+    { op: 'remove', path: '/configuration/regional/priority' },
+  ] }]);
+});
+
+test('clearing a scan priority override restores the site value on leaving the field', async ({ page }) => {
+  const calls = await scanLists(page, 4);
+  const inherited = page.getByRole('group', { name: inheritedName, exact: true });
+  const priority = inherited.getByRole('spinbutton', { name: 'Priority', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(priority).toHaveValue('4');
+  await priority.fill('');
+  await priority.press('Tab');
+  await expect(priority).toHaveValue('2');
+  await expect(save).toBeEnabled();
+  expect(calls).toHaveLength(0);
+
+  await save.press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
+    { op: 'remove', path: '/configuration/night~1watch~0plan/priority' },
   ] }]);
 });
 
