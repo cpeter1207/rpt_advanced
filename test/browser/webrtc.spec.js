@@ -699,6 +699,51 @@ test("Radio uses the recorded PTT shortcut and cancels a held request when the w
   expect((await state()).leases).toEqual([])
 })
 
+test("disabling a held shortcut releases talk and keeps the native button available", async ({ page }) => {
+  await installRadio(page)
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const radio = page.getByRole("region", { name: "Radio connection" })
+  const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
+  const disable = radio.getByRole("button", { name: "Disable shortcut", exact: true })
+  const change = radio.getByRole("button", { name: "Change push-to-talk shortcut", exact: true })
+  const state = () => page.evaluate(() => window.radioFixture.state())
+  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await expect(talk).toHaveAttribute("aria-keyshortcuts", "Control+Space")
+
+  await talk.focus()
+  await page.keyboard.down("Control")
+  await page.keyboard.down("Space")
+  try {
+    await expect.poll(async () => (await state()).requests.length).toBe(1)
+    await page.evaluate(() => window.radioFixture.grants())
+    await expect.poll(async () => (await state()).microphoneEnabled).toBe(true)
+    await disable.click()
+    await expect(change).toBeFocused()
+    await expect(change).toHaveAccessibleDescription("Push-to-talk shortcut is disabled.")
+    await expect(disable).toHaveCount(0)
+    await expect(talk).not.toHaveAttribute("aria-keyshortcuts", /./)
+    await expect.poll(async () => (await state()).releases.map(row => row.grant)).toEqual(["1"])
+    expect((await state()).microphoneEnabled).toBe(false)
+  } finally {
+    await page.keyboard.up("Space")
+    await page.keyboard.up("Control")
+  }
+
+  expect(await page.evaluate(() => localStorage.getItem("rpt-console-ptt-shortcut"))).toBe("")
+  await talk.focus()
+  await page.keyboard.press("Control+Space")
+  expect((await state()).requests).toHaveLength(1)
+
+  await holdKey(page, talk)
+  await expect.poll(async () => (await state()).requests.length).toBe(2)
+  await page.keyboard.up("Enter")
+  await page.evaluate(() => window.radioFixture.grants())
+  await expect.poll(async () => (await state()).releases.map(row => row.grant)).toEqual(["1", "2"])
+  expect((await state()).leases).toEqual([])
+  expect((await state()).microphoneEnabled).toBe(false)
+})
+
 test("Radio selects audio devices without opening a microphone until connected", async ({ page }) => {
   await installRadio(page)
   await page.addInitScript(() => {

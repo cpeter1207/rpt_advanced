@@ -69,3 +69,57 @@ test("Radio Connect to transmit paints a high-contrast focus indicator with enla
   }, { before, after, box, x, y, width, height })
   expect(contrastedArea).toBeGreaterThanOrEqual(2 * (2 * box.width + 2 * box.height))
 })
+
+test("keyboard reaches a fully visible Push to Talk with enlarged text and releases on Shift+Tab", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await installRadio(page)
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  await page.addStyleTag({ content: [
+    "html { font-size: 200%; }",
+    "* { line-height: 1.5 !important; letter-spacing: .12em !important; word-spacing: .16em !important; }",
+    "p { margin-block-end: 2em !important; }",
+  ].join("\n") })
+
+  const radio = page.getByRole("region", { name: "Radio connection", exact: true })
+  const button = name => radio.getByRole("button", { name, exact: true })
+  const volume = radio.getByRole("slider", { name: "Playback volume", exact: true })
+  const talk = button("Push to Talk")
+  const state = () => page.evaluate(() => window.radioFixture.state())
+  await button("Connect to transmit").press("Enter")
+  await button("Play audio").press("Enter")
+  await expect(volume).toBeFocused()
+  await expect(talk).toBeEnabled()
+
+  await page.keyboard.press("Tab")
+  await expect(talk).toBeFocused()
+  await expect(talk).toBeInViewport({ ratio: 1 })
+  const target = await talk.evaluate(element => {
+    const { left, right, top, bottom, width, height } = element.getBoundingClientRect()
+    const inset = 4
+    const hits = [[left + inset, top + inset], [right - inset, top + inset],
+      [left + inset, bottom - inset], [right - inset, bottom - inset],
+      [left + width / 2, top + height / 2]]
+    return { width, height, unobscured: hits.every(([x, y]) => element.contains(document.elementFromPoint(x, y))) }
+  })
+  expect(target.width).toBeGreaterThanOrEqual(44)
+  expect(target.height).toBeGreaterThanOrEqual(44)
+  expect(target.unobscured).toBe(true)
+  expect((await state()).requests).toEqual([])
+
+  await page.keyboard.down("Space")
+  try {
+    await expect.poll(async () => (await state()).requests.length).toBe(1)
+    await page.evaluate(() => window.radioFixture.grants())
+    await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+    await page.evaluate(() => window.radioFixture.observe())
+    await expect.poll(async () => (await state()).leases.length).toBeGreaterThan(0)
+
+    await page.keyboard.press("Shift+Tab")
+    await expect(volume).toBeFocused()
+    await expect.poll(async () => (await state()).releases.map(({ grant }) => grant)).toEqual(["1"])
+    expect((await state()).microphoneEnabled).toBe(false)
+  } finally {
+    await page.keyboard.up("Space")
+  }
+})

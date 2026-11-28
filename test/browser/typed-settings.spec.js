@@ -324,7 +324,7 @@ test('Reset survives a stale validator and leaves another settings draft intact'
   await expect(transmitGain).toHaveValue('8');
 });
 
-test('a successful port save retains its editor through runtime owner replacement', async ({ page }) => {
+test('a successful port save keeps the new runtime owner when an older roster check fails', async ({ page }) => {
   const calls = await installAudio(page);
   const status = mount + '/status/ports/' + port + '/';
   const snapshotPath = mount + '/status/snapshot/';
@@ -333,9 +333,13 @@ test('a successful port save retains its editor through runtime owner replacemen
   let stream;
   let checking = false;
   let rosterReads = 0;
-  await page.route('**' + portsPath, route => {
+  const requested = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route('**' + portsPath, async route => {
     if (!checking) return route.fallback();
     rosterReads++;
+    requested.resolve();
+    await release.promise;
     return route.fulfill({ status: 503, json: { error: 'unavailable' } });
   });
   await page.route('**' + portPath, route => route.fulfill({ json: {
@@ -382,16 +386,27 @@ test('a successful port save retains its editor through runtime owner replacemen
   }
 
   checking = true;
-  event('2', 'port.removed', 'remove', { type: 'port', id: port, generation: '1' }, {});
-  await expect(ptt.getByText('On', { exact: true })).toHaveCount(0);
-  await expect(scope).toHaveValue(port);
-  await expect.poll(() => rosterReads).toBe(1);
-  event('3', 'port.added', 'upsert', { type: 'port', id: port, generation: '2' },
-    { id: port, key: 'radio-port', generation: '2', state: 'active' });
-  event('4', 'transmit.physical_changed', 'upsert', { type: 'radio', id: 'physical_transmit', generation: '2' },
-    { quality: 'valid', physical_ptt: false });
+  try {
+    event('2', 'port.removed', 'remove', { type: 'port', id: port, generation: '1' }, {});
+    await requested.promise;
+    await expect(ptt).toHaveText('Unavailable');
+    await expect(scope).toHaveValue(port);
+    event('3', 'port.added', 'upsert', { type: 'port', id: port, generation: '2' },
+      { id: port, key: 'radio-port', generation: '2', state: 'active' });
+    event('4', 'transmit.physical_changed', 'upsert', { type: 'radio', id: 'physical_transmit', generation: '2' },
+      { quality: 'valid', physical_ptt: false });
+    await expect(ptt).toHaveText('Off');
+    const failedRead = page.waitForResponse(response => response.status() === 503 && new URL(response.url()).pathname === portsPath);
+    release.resolve();
+    await (await failedRead).finished();
+    // Give the completed fetch and React render a turn before checking the live cut.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  } finally {
+    release.resolve();
+  }
 
   await expect(ptt).toHaveText('Off');
+  expect(rosterReads).toBe(1);
   await expect(scope).toHaveValue(port);
   await expect(page.getByRole('tab', { name: 'Radio & Audio', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(gain).toHaveValue('3.75');
