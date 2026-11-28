@@ -675,6 +675,7 @@ test("Overview uses a generic name for an unnamed port and hides UUID revisions"
 });
 
 test("diagnostics shows accessible scoped observations without horizontal overflow", async ({ page }) => {
+  const binding = "09b6ab40-fb2d-4aca-8377-ce5632f9f63f";
   await page.setViewportSize({ width: 320, height: 800 });
   await installFixture(page, {
     statusSnapshot: (selection, snapshot) => {
@@ -690,16 +691,25 @@ test("diagnostics shows accessible scoped observations without horizontal overfl
         } } },
       };
       snapshot.status.ports[port].equipment = { alarm: { name: "Cabinet temperature", active: true } };
-      snapshot.status.ports[port].links = { link: {
-        type: "allstarlink", node: "506315", state: "connected", quality: "valid",
-        media: {
-          sender_relative_clock: { ssrc: 1234, rtp_ticks: "9600", sender_elapsed_ns: "200000000",
-            receiver_elapsed_ns: "200000000" },
-          receiver_quality: [], receiver_quality_origin: "authenticated_peer_report",
+      const peer = "webrtc:" + binding;
+      snapshot.status.ports[port].links = {
+        "allstarlink:506315": { type: "allstarlink", node: "506315", state: "connected", quality: "valid" },
+        [peer]: {
+          type: "webrtc", media_binding: binding, connection_generation: "3", direction: "incoming",
+          mode: "transceive", state: "connected", quality: "valid", transmit_keyed: true, active: true, muted: false,
+          media: {
+            sender_relative_clock: { ssrc: 1234, rtp_ticks: "9600", sender_elapsed_ns: "200000000",
+              receiver_elapsed_ns: "200000000" },
+            receiver_quality_origin: "authenticated_peer_report",
+            receiver_quality: [{
+              binding, epoch: "1", source_generation: "1", clock_epoch: "1",
+              start: "48000", end: "48960", rate_hz: 48000, timestamp: null,
+              measurement: { kind: "calibrated_rssi", dbm: -103.25, calibration_id: "fixture-rf-input", uncertainty_db: 1.5 },
+            }],
+          },
         },
-      } };
-      const peerChain = "link:webrtc:" + port + ":egress";
-      snapshot.status.ports[port].links[peerChain] = { type: "webrtc", state: "connected", media_binding: port };
+      };
+      const peerChain = "link:" + peer + ":egress";
       snapshot.status.ports[port].phone_patch = { calls: {
         call: { name: "Fixture phone call", call_id: port, attached: true },
         [port]: { call_id: port, attached: true },
@@ -731,7 +741,11 @@ test("diagnostics shows accessible scoped observations without horizontal overfl
   await expect(page.getByRole("table", { name: "Unnamed call", exact: true })).toBeVisible();
   await expect(page.getByRole("table", { name: "Unnamed peer", exact: true })).toBeVisible();
   await expect(page.getByRole("option", { name: /Audio path.*Device input/ })).toBeAttached();
-  await expect(page.getByRole("main")).not.toContainText(port);
+  const main = page.getByRole("main");
+  await expect(main.getByRole("table", { name: /receiver quality|calibrated rssi/i })).toHaveCount(0);
+  await expect(main).not.toContainText(/fixture-rf-input|calibrated_rssi/);
+  await expect(main).not.toContainText(binding);
+  await expect(main).not.toContainText(port);
 });
 
 

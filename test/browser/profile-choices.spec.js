@@ -337,3 +337,28 @@ test('frequency limit ranges require ordered MHz endpoints for the conditional w
     { op: 'add', path: '/configuration/tx_ranges_mhz/0', value: [144.000001, 145.000002] },
   ] }]);
 });
+
+test('an unusable source link leaves the effective gain readable and editable without writing', async ({ page }) => {
+  const gain = { type: 'number', minimum: -30, maximum: 30 };
+  const calls = await profileFixture(page, {
+    name: 'rx-audio', section: 'rx/audio', onPort: true,
+    properties: { input_gain_db: gain, output_gain_db: gain },
+    configuration: { input_gain_db: 4 }, effective: { input_gain_db: 4, output_gain_db: 2 },
+    sources: {
+      '/input_gain_db': { kind: 'resource', href: '#unusable' },
+      '/output_gain_db': { kind: 'built-in' },
+    },
+    siteDefaults: { configuration: {}, effective: { input_gain_db: 0, output_gain_db: 2 } },
+  });
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
+  const input = panel.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  await expect(input).toHaveValue('4');
+  await expect(panel.getByText(/^Effective value[\s\u2068\u2069]*4[\s\u2068\u2069]*$/u)).toBeVisible();
+  await expect(panel.getByText(/Effective value.*2.*Built-in default/u)).toBeVisible();
+  await input.fill('3.75');
+  await input.press('Tab');
+  await expect(input).toHaveValue('3.75');
+  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeEnabled();
+  expect(calls).toHaveLength(0);
+});

@@ -133,6 +133,22 @@ test('reviewing a stale port macro reset preserves its actions when the site mac
   ] }]);
 });
 
+test('a site macro saves an explicit false receive CTCSS operand', async ({ page }) => {
+  const { calls, writes } = await macroFixture(page, [{ action: 'pause', timing: { duration_ms: 150 } }]);
+  const actions = page.getByRole('group', { name: 'Actions', exact: true });
+  await actions.getByRole('button', { name: /Add a row to.*Actions/ }).press('Enter');
+  const row = actions.getByRole('listitem').nth(1);
+  await row.getByRole('combobox', { name: 'Action', exact: true }).selectOption('interface_control');
+  await row.getByRole('combobox', { name: 'Action options', exact: true }).selectOption({ label: 'Set receive CTCSS' });
+  await expect(row.getByRole('checkbox', { name: 'Enabled', exact: true })).not.toBeChecked();
+  expect(writes).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls).toEqual([{ etag: '"macro-draft"', patch: [
+    { op: 'add', path: '/configuration/actions/1', value: { action: 'interface_control', operation: 'set_receive_ctcss', enabled: false } },
+  ] }]);
+  expect(writes).toEqual([['PATCH', member]]);
+});
+
 test('a versioned macro edits typed operands and reorders actions from the keyboard', async ({ page }) => {
   const { calls, writes } = await macroFixture(page, [
     { action: 'pause', timing: { duration_ms: 150 } },

@@ -8,6 +8,11 @@ const site = api + 'configuration/site/';
 const link = href => ({ href });
 const object = properties => ({ type: 'object', properties });
 
+const messageDefinitions = { messageTemplate: $defs.messageTemplate, fluentPattern: $defs.fluentPattern,
+  fluentMessageForms: $defs.fluentMessageForms, messageBindings: $defs.messageBindings,
+  messageBindingSource: $defs.messageBindingSource, fluentIdentifier: $defs.fluentIdentifier,
+  decibels: $defs.decibels, frequency: $defs.frequency };
+
 async function editableResource(page, { name, rel, target, collection, key, schema, definitions, configuration,
   effectiveStatus }) {
   const openapi = api + 'openapi.json';
@@ -57,10 +62,7 @@ test('a named message preserves multiline Fluent text through review and save', 
   const calls = await editableResource(page, {
     name: 'message', rel: 'rpt:messages', collection, target: collection + id + '/', key: 'net-welcome',
     schema: $defs.message,
-    definitions: { messageTemplate: $defs.messageTemplate, fluentPattern: $defs.fluentPattern,
-      fluentMessageForms: $defs.fluentMessageForms, messageBindings: $defs.messageBindings,
-      messageBindingSource: $defs.messageBindingSource, fluentIdentifier: $defs.fluentIdentifier,
-      decibels: $defs.decibels, frequency: $defs.frequency },
+    definitions: messageDefinitions,
     configuration: { content: original, bindings: { operator: 'node.name' } },
   });
   await page.goto('/?view=configuration');
@@ -74,6 +76,34 @@ test('a named message preserves multiline Fluent text through review and save', 
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/content', value: updated },
+  ] }]);
+});
+
+test('a named Morse message rejects 24000 Hz and saves the highest valid frequency', async ({ page }) => {
+  const collection = site + 'telemetry/messages/';
+  const target = collection + '71243aed-cc06-435b-9c90-18a53528de52/';
+  const calls = await editableResource(page, {
+    name: 'message', rel: 'rpt:messages', collection, target, key: 'net-id',
+    schema: $defs.message, definitions: messageDefinitions, configuration: { morse: { text: 'NET', frequency_hz: 700 } },
+  });
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'Messages');
+  const morse = panel.getByRole('group', { name: 'Morse', exact: true });
+  const frequency = morse.getByRole('spinbutton', { name: 'Frequency (Hz)', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(frequency).toHaveValue('700');
+  await expect(frequency).toHaveAttribute('max', '23999');
+  await frequency.fill('800');
+  await frequency.fill('24000');
+  await save.press('Enter');
+  await panel.getByRole('alert').getByRole('link', { name: 'Frequency (Hz)', exact: true }).press('Enter');
+  await expect(frequency).toBeFocused();
+  await expect(frequency).toHaveAccessibleDescription('Enter a number within the allowed range.');
+  expect(calls).toHaveLength(0);
+  await frequency.fill('23999');
+  await save.press('Enter');
+  await expect.poll(() => calls).toEqual([{ etag: '"named-draft"', body: [
+    { op: 'replace', path: '/configuration/morse/frequency_hz', value: 23999 },
   ] }]);
 });
 
@@ -272,4 +302,29 @@ test('an omitted DCS code does not block a CTCSS edit when effective signaling i
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/ctcss/frequency_hz', value: 108.4 },
   ] }]);
+});
+
+test('a malformed mailbox callsign pattern leaves the draft usable without writing', async ({ page }) => {
+  const collection = site + 'mailboxes/';
+  const schema = structuredClone($defs.mailbox);
+  schema.properties.callsign.pattern = '[';
+  const calls = await editableResource(page, {
+    name: 'mailbox', rel: 'rpt:mailboxes', collection,
+    target: collection + '71243aed-cc06-435b-9c90-18a53528de52/', key: '5712',
+    schema, configuration: { callsign: 'N0CALL', first_name: 'Pat' },
+  });
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'Mailboxes');
+  const callsign = panel.getByRole('textbox', { name: 'Callsign', exact: true });
+  const firstName = panel.getByRole('textbox', { name: 'First name', exact: true });
+  await expect(callsign).toHaveValue('N0CALL');
+  expect(await callsign.getAttribute('pattern')).toBeNull();
+  await expect(firstName).toHaveAttribute('maxlength', '64');
+  await callsign.fill('N0CALL/P');
+  await callsign.press('Tab');
+  await expect(callsign).toHaveValue('N0CALL/P');
+  expect(await callsign.evaluate(input => input.validity.valid)).toBe(true);
+  await expect(firstName).toHaveValue('Pat');
+  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeEnabled();
+  expect(calls).toHaveLength(0);
 });
