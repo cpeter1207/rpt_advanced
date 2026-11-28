@@ -547,6 +547,21 @@ test("a deleted port retires after its accepted configuration roster recovers", 
   await expect(page.getByText("after-retirement", { exact: true })).toBeVisible();
 });
 
+test("a selected port survives a snapshot 404 while it is still configured", async ({ page }) => {
+  await liveStatus(page);
+  let missing = true;
+  await page.route("**/api/v1/status/snapshot/**", route => missing
+    ? route.fulfill({ status: 404, json: { error: "not_found" } })
+    : route.fallback());
+  await page.goto("/?port=" + port);
+  await expect(page.getByRole("alert")).toContainText("Status feed interrupted");
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  await expect(scope).toHaveValue(port);
+  missing = false;
+  await expect(page.getByText("Live status connected.", { exact: true })).toBeVisible();
+  await expect(scope).toHaveValue(port);
+});
+
 test("an unchanged port roster permits one automatic snapshot retry", async ({ page }) => {
   await installFixture(page);
   let rosterReads = 0;
@@ -755,22 +770,25 @@ test("connections names registrations from port accounts and recovers account la
       return snapshot;
     },
   });
-  let memberUnavailable = true;
-  await page.route("**" + memberHref(ids.echoSecondary), (route) => memberUnavailable
-    ? route.fulfill({ status: 503, json: { error: "unavailable" } })
-    : route.fallback());
+  let metadataUnavailable = true;
+  for (const href of [allstarlink, memberHref(ids.echoSecondary)]) {
+    await page.route("**" + href, (route) => metadataUnavailable
+      ? route.fulfill({ status: 503, json: { error: "unavailable" } })
+      : route.fallback());
+  }
 
   await page.goto("/?view=connections&port=" + port);
   await expect(page.getByRole("heading", { name: "Account registrations" })).toBeVisible();
-  for (const service of ["AllStarLink", /EchoLink.*County dispatch/, "EchoLink", "PhonePatch"]) {
+  for (const service of ["Link service registration", /EchoLink.*County dispatch/, "EchoLink", "PhonePatch"]) {
     const observed = page.getByRole("table", { name: service, exact: typeof service === "string" });
     await expect(observed.getByRole("columnheader")).toHaveText(["Registration detail", "Value"]);
     await expect(observed.getByRole("rowheader", { name: "Registered", exact: true })).toBeVisible();
   }
 
-  memberUnavailable = false;
+  metadataUnavailable = false;
   await page.getByRole("button", { name: "Refresh status" }).press("Space");
   await expect(page.getByText("Status snapshot refreshed.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "AllStarLink", exact: true })).toBeVisible();
   await expect(page.getByRole("table", { name: /EchoLink.*W1EX-R/ })
     .getByRole("rowheader", { name: "Registered", exact: true })).toBeVisible();
   await expect(page.getByRole("table", { name: "EchoLink", exact: true })).toHaveCount(0);
