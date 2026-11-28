@@ -106,6 +106,41 @@ test('mailbox callsign review links the format error and accepts a portable call
   ] });
 });
 
+test('changing a DTMF mapping action preserves its command and lock requirement', async ({ page }) => {
+  const key = 'local/console~admin';
+  const calls = await editableResource(page, {
+    name: 'command', rel: 'rpt:command', target: site + 'command/',
+    schema: $defs.publicCommandSettings, definitions: $defs,
+    configuration: { terminator: '#', inactivity_timeout_ms: 1500,
+      mappings: { [key]: { action: 'link_status', command: '*79', protected: true } } },
+  });
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'DTMF and commands');
+  const command = panel.getByRole('textbox', { name: 'Command', exact: true });
+  const protection = panel.getByRole('checkbox', { name: 'Protected', exact: true });
+  const action = panel.getByRole('combobox', { name: 'Action', exact: true });
+  await expect(command).toHaveValue('*79');
+  await expect(protection).toBeChecked();
+  await expect(action).toHaveValue('link_status');
+  await action.selectOption('rx_mute_toggle');
+  await expect(command).toHaveValue('*79');
+  await expect(protection).toBeChecked();
+  const target = panel.getByRole('combobox', { name: 'Action options', exact: true });
+  await target.selectOption({ label: 'Phone patch' });
+  await expect(command).toHaveValue('*79');
+  await expect(protection).toBeChecked();
+  await expect(panel.getByRole('textbox', { name: 'Parameter', exact: true })).toHaveCount(0);
+  await expect(panel.getByRole('combobox', { name: 'DTMF command terminator' }).locator('option:checked')).toHaveText('Hash (#)');
+  expect(calls).toHaveLength(0);
+
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"named-draft"', body: [
+    { op: 'replace', path: '/configuration/mappings/local~1console~0admin/action', value: 'rx_mute_toggle' },
+    { op: 'add', path: '/configuration/mappings/local~1console~0admin/target', value: 'phone_patch' },
+  ] }]);
+});
+
 test('CTCSS presets respect the active profile while custom tones and DCS keep their wire values', async ({ page }) => {
   const ctcss = $defs.rxCtcss;
   const frequency = ctcss.properties.frequency_hz;
