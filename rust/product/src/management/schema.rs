@@ -69,6 +69,27 @@ fn status_decimal(nullable: bool) -> Value {
     json!({"type":types,"pattern":"^[0-9]+$"})
 }
 
+fn physical_audio_status() -> Value {
+    let level = json!({
+        "type":["object","null"], "required":["peak","rms"], "additionalProperties":false,
+        "description":"Latest measured block, in linear full-scale units. Zero is silence.",
+        "properties":{"peak":{"type":"number","minimum":0},"rms":{"type":"number","minimum":0}}
+    });
+    let count = status_decimal(true);
+    json!({
+        "type":["object","null"], "additionalProperties":false,
+        "description":"Physical provider snapshot copied on control, at most four times per second. RX and TX expire independently. TX output is the routed stereo radio render before station mute or analog mixing. RX rail counts are per block; device clip counts are cumulative.",
+        "properties":{
+            "quality":{"enum":["valid","stale"]},
+            "monotonic_ms":status_decimal(false),
+            "observed_at":{"type":["string","null"],"format":"date-time"},
+            "rx_input":level,"rx_output":level,"tx_program":level,"tx_output":level,
+            "rx_input_rail_samples":count,"rx_output_rail_samples":count,
+            "device_input_clip_sample_count":count,"device_output_clip_sample_count":count
+        }
+    })
+}
+
 fn site_resource_status() -> Value {
     let quality = json!({"enum":["valid","warming","unavailable","stale","fault"]});
     let timestamp = json!({"type":["string","null"],"format":"date-time"});
@@ -596,7 +617,7 @@ pub(super) fn response_document(route: &Route) -> Value {
         properties["status"] = object(json!({
             "site":object(json!({"identity":{"type":"object"},"resources":site_resource_status(),"equipment":{"type":"object"}})),
             "ports":{"type":"object","additionalProperties":object(json!({
-                "identity":{"type":"object"},"radio":{"type":"object"},"links":{"type":"object"},
+                "identity":{"type":"object"},"radio":{"type":"object","properties":{"physical_audio":physical_audio_status()}},"links":{"type":"object"},
                 "radio_signals":{"type":"object","additionalProperties":{"type":"object"}},
                 "link_registrations":{"type":"object"},"phone_patch":{"type":"object"},
                 "equipment":{"type":"object"},"telemetry":{"type":"object"},"diagnostics":{"type":"object"},

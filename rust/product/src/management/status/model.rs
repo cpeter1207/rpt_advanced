@@ -323,7 +323,8 @@ impl Capture {
                         "observed_at":super::stamp_at(observed.clock,tx.at_ms).utc,
                         "quality":if tx.observed.is_some() {"valid"} else {"unavailable"}
                     })),
-                    "receiver_signaling":live.and_then(|port|port.physical_receive.as_ref()).map(|rx|json!({
+                    "physical_audio":live.and_then(|port|port.physical_status).map(|status|physical_audio(status, &stamp, observed.clock)),
+                    "receiver_signaling":live.and_then(|port|port.physical_status?.receiver).map(|rx|json!({
                         "carrier_detected":rx.carrier_detected,"subaudible_detected":rx.subaudible_detected,
                         "qualified":rx.qualified,"ctcss_decode_index":rx.ctcss_decode_index,
                         "dcs_valid":rx.dcs_valid,"monotonic_ms":rx.at_ms.to_string(),
@@ -578,6 +579,29 @@ impl Capture {
             source_health: BTreeMap::new(),
         }
     }
+}
+
+fn physical_audio(
+    status: crate::radio_feedback::PhysicalStatus,
+    capture: &Stamp,
+    clock: Option<rpt_advanced_core::runtime::RuntimeClock>,
+) -> Value {
+    let level = |value: crate::radio_feedback::Level| json!({"peak": value.peak, "rms": value.rms});
+    let rx = status.rx;
+    let tx = status.tx;
+    json!({
+        "monotonic_ms": status.at_ms.to_string(),
+        "observed_at": super::stamp_at(clock, status.at_ms).utc,
+        "quality": if capture.monotonic_ms.saturating_sub(status.at_ms) > crate::radio_feedback::FRESH_MS { "stale" } else { "valid" },
+        "rx_input": rx.and_then(|r| r.input).map(level),
+        "rx_output": rx.and_then(|r| r.output).map(level),
+        "tx_program": tx.and_then(|t| t.program).map(level),
+        "tx_output": tx.and_then(|t| t.output).map(level),
+        "rx_input_rail_samples": rx.map(|r| r.input_rails.to_string()),
+        "rx_output_rail_samples": rx.map(|r| r.output_rails.to_string()),
+        "device_input_clip_sample_count": rx.map(|r| r.device_clips.to_string()),
+        "device_output_clip_sample_count": tx.map(|t| t.device_clips.to_string()),
+    })
 }
 
 pub(super) fn meter_profile() -> Value {
