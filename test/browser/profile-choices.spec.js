@@ -87,7 +87,7 @@ test('a port saves an explicit CTCSS hang when the matching site duration is def
   await hang.fill('125');
   await hang.fill('100');
   expect(calls).toHaveLength(0);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls).toEqual([{
     etag: '"profile-draft"', body: [{ op: 'add', path: '/configuration/ctcss', value: siteCtcss }],
   }]);
@@ -110,7 +110,7 @@ test('carrier pin controls follow the advertised source domain', async ({ page }
   const inactive = page.getByRole('combobox', { name: 'Carrier detect pin', exact: true });
   await expect(inactive.locator('option:checked')).toHaveText(/Carrier detect pin.*unavailable for the selected source/);
   await expect(pin).toHaveCount(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(inactive).toHaveAttribute('aria-invalid', 'true');
   const pinError = page.getByRole('alert').getByRole('link', { name: 'Carrier detect pin', exact: true });
   await expect(pinError).toBeVisible();
@@ -125,12 +125,12 @@ test('carrier pin controls follow the advertised source domain', async ({ page }
 
   await source.selectOption({ label: 'Serial port' });
   await expect(pin.locator('option:not([disabled])')).toHaveText(['CTS', 'DSR', 'DCD', 'RI']);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(pin).toHaveAttribute('aria-invalid', 'true');
   expect(calls).toHaveLength(0);
   await pin.selectOption({ label: 'CTS' });
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"profile-draft"', body: [
     { op: 'replace', path: '/configuration/squelch/pin/0', value: 'CTS' },
@@ -168,7 +168,7 @@ test('a port CTCSS list matching the site-derived value still needs a local over
   await first.selectOption({ label: '100' });
   await expect(operating).toHaveValue('123');
   expect(calls).toHaveLength(0);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"profile-draft"', body: [
     { op: 'add', path: '/configuration/ctcss/tones_hz', value: [100] },
@@ -204,7 +204,7 @@ test('Hamlib options exclude controller-owned keys and preserve valid option val
   await options.getByRole('textbox', { name: 'serial_speed', exact: true }).fill('19200');
 
   expect(calls).toHaveLength(0);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"profile-draft"', body: [
     { op: 'add', path: '/configuration/hamlib/options/serial_speed', value: '19200' },
@@ -230,7 +230,7 @@ test('memory offset accepts disabled zero and requires a positive MHz value when
   expect(await frequency.evaluate(field => field.validity.valid)).toBe(true);
   await enabled.check();
   await expect(frequency).toHaveAttribute('min', '0.000001');
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(frequency).toHaveAccessibleDescription('Enter a number within the allowed range.');
   expect(calls).toHaveLength(0);
 
@@ -240,18 +240,18 @@ test('memory offset accepts disabled zero and requires a positive MHz value when
   expect(await frequency.evaluate(field => field.validity.valid)).toBe(true);
   await enabled.check();
   await frequency.fill('0.0000015');
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(frequency).toHaveAccessibleDescription(/Enter a number in increments of .*0\.000001\b/);
   expect(calls).toHaveLength(0);
   await frequency.fill('0.000001');
   await base.fill('146.5200015');
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(base).toHaveAccessibleDescription(/Enter a number in increments of .*0\.000001\b/);
   expect(calls).toHaveLength(0);
 
   await base.fill('146.520001');
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"profile-draft"', body: [
     { op: 'replace', path: '/configuration/entries/0/frequency', value: 146.520001 },
@@ -272,7 +272,7 @@ test('disabling an offset saves the entered zero when it becomes valid', async (
   const offset = page.getByRole('group', { name: 'Offset', exact: true });
   const enabled = offset.getByRole('checkbox', { name: 'Enabled', exact: true });
   const frequency = offset.getByRole('spinbutton', { name: 'Offset magnitude (MHz)', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   await expect(frequency).toHaveValue('0.6');
   await frequency.fill('0.625');
   await expect(save).toBeEnabled();
@@ -285,7 +285,7 @@ test('disabling an offset saves the entered zero when it becomes valid', async (
   await expect(frequency).toHaveValue('0');
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"profile-draft"', body: [
     { op: 'replace', path: '/configuration/entries/0/offset/enabled', value: false },
@@ -312,7 +312,7 @@ test('frequency limit ranges require ordered MHz endpoints for the conditional w
   await expect(lower).toHaveValue('');
   await expect(upper).toHaveValue('');
   await upper.fill('144');
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await save.click();
   const missingLower = panel.getByRole('alert').getByRole('link', { name: 'Lower frequency (MHz)', exact: true });
   await expect(missingLower).toBeVisible();
@@ -333,7 +333,7 @@ test('frequency limit ranges require ordered MHz endpoints for the conditional w
 
   await upper.fill('145.000002');
   expect(calls).toHaveLength(0);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await panel.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => calls).toEqual([{ etag: '"profile-draft"', body: [
     { op: 'add', path: '/configuration/tx_ranges_mhz/0', value: [144.000001, 145.000002] },
   ] }]);
@@ -361,6 +361,6 @@ test('an unusable source link leaves the effective gain readable and editable wi
   await input.fill('3.75');
   await input.press('Tab');
   await expect(input).toHaveValue('3.75');
-  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeEnabled();
+  await expect(panel.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
   expect(calls).toHaveLength(0);
 });

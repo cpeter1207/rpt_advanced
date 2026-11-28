@@ -228,7 +228,7 @@ for (const mode of ["hold", "toggle"]) test(`ICE failure automatically retires P
   expect((await response.json()).ice_generation).toBe("2")
   await expect(talk).toBeDisabled()
   await expect(page.locator(".console-panel [aria-live=assertive]").filter({
-    hasText: "Audio connection interrupted. Restoring audio.",
+    hasText: "Audio interrupted. Reconnecting.",
   })).toBeVisible()
   await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1"])
   expect((await radioState()).microphoneEnabled).toBe(false)

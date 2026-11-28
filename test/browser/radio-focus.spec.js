@@ -90,6 +90,7 @@ test("keyboard reaches a fully visible Push to Talk with enlarged text and relea
   await button("Play audio").press("Enter")
   await expect(volume).toBeFocused()
   await expect(talk).toBeEnabled()
+  await expect(talk).not.toHaveAttribute("data-engaged", "true")
 
   await page.keyboard.press("Tab")
   await expect(talk).toBeFocused()
@@ -114,11 +115,14 @@ test("keyboard reaches a fully visible Push to Talk with enlarged text and relea
     await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
     await page.evaluate(() => window.radioFixture.observe())
     await expect.poll(async () => (await state()).leases.length).toBeGreaterThan(0)
-    await expect(radio.getByText("Transmit grant active. Sending timed microphone audio.", { exact: true })).toBeVisible()
+    await expect(radio.getByText("Sending microphone audio", { exact: true })).toBeVisible()
+    await expect(talk).toHaveAttribute("data-engaged", "true")
+    await expect(talk).not.toHaveAttribute("aria-pressed", /.+/)
     await expect(talk).toBeInViewport({ ratio: 1 })
 
     await page.keyboard.press("Shift+Tab")
     await expect(volume).toBeFocused()
+    await expect(talk).not.toHaveAttribute("data-engaged", "true")
     await expect.poll(async () => (await state()).releases.map(({ grant }) => grant)).toEqual(["1"])
     expect((await state()).microphoneEnabled).toBe(false)
   } finally {

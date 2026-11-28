@@ -51,6 +51,20 @@ function transmitIndicators(port, stale) {
   ];
 }
 
+const tuningRows = new Map([
+  ["rx-audio", { meters: [
+    { label: "input", chain: "local_rx", stage: "device_input" },
+    { label: "output", chain: "local_rx", stage: "provider_output" },
+  ] }],
+  ["tx-audio", { meters: [
+    { label: "input", chain: "local_tx", stage: "programme" },
+    { label: "output", chain: "local_tx", stage: "device_output" },
+  ] }],
+  ["peer-audio", { meters: [{ label: "link", chain: "local_tx", stage: "link_mix_input" }] }],
+  ["rx-signaling", { indicators: receiveIndicators }],
+  ["tx-signaling", { indicators: transmitIndicators }],
+]);
+
 function Lamp({ state, t }) {
   return <span className="front-panel-lamp-reading">
     <span className="front-panel-lamp" data-state={state} aria-hidden="true" />
@@ -148,5 +162,23 @@ export function PortFrontPanel({ cut, portId, now, stale, locale, t, name }) {
         <IndicatorTable group="transmit" entries={transmitIndicators(port, outdated)} t={t} name={name} />
       </section>
     </div>
+  </section>;
+}
+
+/** Live readings relevant to the open port settings task, using the shared subscription. */
+export function PortTuningReadout({ status, portId, task, locale, t }) {
+  const title = useId();
+  const now = useClock(250);
+  const rows = tuningRows.get(task);
+  if (!rows) return null;
+  const cut = status?.latestCut;
+  const port = cut?.status?.ports?.[portId];
+  const stale = Boolean(port) && (status.phase === "stale" || status.phase === "loading");
+  const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+  return <section className="front-panel" aria-labelledby={title}>
+    <h3 id={title}>{t(rows.meters ? "front-panel-tuning-meters" : "front-panel-tuning-indicators")}</h3>
+    {rows.meters
+      ? <MeterTable group="tuning" definition={rows.meters} {...{ cut, port, now, stale, number, t }} />
+      : <IndicatorTable group="tuning" entries={rows.indicators(port, stale)} t={t} />}
   </section>;
 }

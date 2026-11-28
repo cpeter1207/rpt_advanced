@@ -115,12 +115,12 @@ test('reviewing a stale port macro reset preserves its actions when the site mac
   });
   const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
   const duration = page.getByRole('spinbutton', { name: 'Duration (ms)', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   await expect(duration).toHaveValue('150');
   await reset.click();
   await expect(duration).toHaveValue('75');
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('The configuration changed after you opened this draft.');
 
   await page.getByRole('button', { name: 'Review draft against current values', exact: true }).click();
@@ -142,7 +142,7 @@ test('a site macro saves an explicit false receive CTCSS operand', async ({ page
   await row.getByRole('combobox', { name: 'Action options', exact: true }).selectOption({ label: 'Set receive CTCSS' });
   await expect(row.getByRole('checkbox', { name: 'Enabled', exact: true })).not.toBeChecked();
   expect(writes).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls).toEqual([{ etag: '"macro-draft"', patch: [
     { op: 'add', path: '/configuration/actions/1', value: { action: 'interface_control', operation: 'set_receive_ctcss', enabled: false } },
   ] }]);
@@ -170,7 +170,7 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
   await expect(pin).toHaveAttribute('min', '2');
   await expect(pin).toHaveAttribute('max', '9');
   await expect(pin).toHaveValue('1');
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(pin).toHaveAccessibleDescription('Enter a number within the allowed range.');
   expect(writes).toHaveLength(0);
   await pin.fill('4');
@@ -179,10 +179,10 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
   await expect(duration).toHaveCount(0);
   await state.selectOption({ label: 'Pulse' });
   await expect(duration).toHaveAttribute('step', '100');
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(duration).toHaveAccessibleDescription('Provide a value for this field.');
   await duration.fill('150');
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(duration).toHaveAccessibleDescription(/Enter a number in increments of .*100/);
   await page.getByRole('alert').getByRole('link', { name: 'Duration (ms)', exact: true }).press('Enter');
   await expect(duration).toBeFocused();
@@ -216,14 +216,14 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
   const fourth = rows.nth(3);
   await fourth.getByRole('combobox', { name: 'Action', exact: true }).selectOption('interface_control');
   await fourth.getByRole('combobox', { name: 'Action options' }).selectOption({ label: 'Write pin' });
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByRole('alert').getByRole('link', { name: 'Domain', exact: true })).toBeVisible();
   await fourth.getByRole('button', { name: /Remove row.*4/ }).click();
   await expect(rows).toHaveCount(3);
   await expect(page.getByRole('alert')).toHaveCount(0);
 
   expect(writes).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(writes).toEqual([['PATCH', member]]);
   const path = '/configuration/actions/';
@@ -252,6 +252,6 @@ test('Reset keeps the actions of a site macro that has no default definition', a
   await duration.fill('225');
   await reset.click();
   await expect(duration).toHaveValue('150');
-  await expect(page.getByRole('button', { name: 'Save changes', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
   expect(writes).toEqual([]);
 });

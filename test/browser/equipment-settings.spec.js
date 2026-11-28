@@ -104,7 +104,7 @@ for (const fixture of fixtures) {
       await control.fill(String(fixture.next));
     }
     expect(calls).toHaveLength(0);
-    const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+    const save = panel.getByRole('button', { name: 'Save', exact: true });
     await save.press('Enter');
     await expect.poll(() => calls).toEqual([{ etag: '"equipment-1"',
       body: [{ op: 'replace', path: fixture.path, value: fixture.next }] }]);

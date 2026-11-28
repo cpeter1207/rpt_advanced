@@ -49,7 +49,7 @@ test('enabling two-point sensor calibration requires all four endpoints before r
   const value = calibration.getByRole('group', { name: 'Value', exact: true });
   const low = group => group.getByRole('spinbutton', { name: 'Low', exact: true });
   const high = group => group.getByRole('spinbutton', { name: 'High', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await expect(low(input)).toHaveJSProperty('required', false);
   await calibration.getByRole('combobox', { name: 'Operating mode', exact: true }).selectOption({ label: 'Two point' });
   await save.click();
@@ -65,7 +65,7 @@ test('enabling two-point sensor calibration requires all four endpoints before r
   await low(value).fill('-10');
   await high(value).fill('30');
   expect(calls).toHaveLength(0);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await panel.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => calls).toEqual([{ etag: '"sensor-draft"', body: [
     { op: 'add', path: '/configuration/calibration',
       value: { mode: 'two_point', input: { low: 0, high: 2.5 }, value: { low: -10, high: 30 } } },

@@ -201,6 +201,7 @@ test("the front panel presents grouped radio meters and LEDs while configuring",
   const local = reading(receive, "Local receive output");
   await expect(local.getByRole("cell", { name: /-14.*dBFS/ })).toBeVisible();
   await expect(local.getByRole("cell", { name: /-3.*dBFS/ })).toBeVisible();
+  await expect(local.locator("meter").first()).toHaveCSS("background-image", /repeating-linear-gradient/);
   await expect(reading(receive, "Link output").getByRole("cell", { name: /-26.*dBFS/ })).toBeVisible();
   await expect(reading(transmit, "Voice and telemetry output").getByRole("cell", { name: "Clipping" })).toBeVisible();
   const rx = panel.getByRole("table", { name: "Receive indicators", exact: true });

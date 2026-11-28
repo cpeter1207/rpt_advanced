@@ -71,7 +71,7 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   const calls = await scanLists(page);
   const inherited = page.getByRole('group', { name: inheritedName, exact: true });
   const regional = page.getByRole('group', { name: 'regional', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   const number = (group, row) => group.getByRole('spinbutton', { name: new RegExp('Memory number for row.*' + row) });
   await expect(inherited).toContainText('Inherited from another resource');
   await expect(number(inherited, 1)).toHaveValue('2');
@@ -110,7 +110,7 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   await expect(firstNewReference).toHaveAccessibleDescription('Enter a number within the allowed range.');
   await firstNewReference.fill('1');
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
     { op: 'add', path: '/configuration/backup~1day~0scan', value: { selector: 9, members: [1] } },
@@ -124,7 +124,7 @@ test('clearing regional scan priority preserves the list after one port save', a
   const panel = page.getByRole('tabpanel', { name: 'Memories & Scans', exact: true });
   const regional = panel.getByRole('group', { name: 'regional', exact: true });
   const priority = regional.getByRole('spinbutton', { name: 'Priority', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await expect(priority).toHaveValue('2');
   await priority.fill('0');
   await expect(save).toBeDisabled();
@@ -153,7 +153,7 @@ test('clearing a scan priority override restores the site value on leaving the f
   const calls = await scanLists(page, 4);
   const inherited = page.getByRole('group', { name: inheritedName, exact: true });
   const priority = inherited.getByRole('spinbutton', { name: 'Priority', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   await expect(priority).toHaveValue('4');
   await priority.fill('');
   await priority.press('Tab');
@@ -185,7 +185,7 @@ test('removing a local named scan list preserves its sibling and saves only the 
   await expect(panel.getByRole('textbox', { name: 'New member key', exact: true })).toBeFocused();
   await expect(sibling.getByRole('spinbutton', { name: /Memory number for row.*2/ })).toHaveValue('4');
   expect(writes).toEqual([]);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls).toEqual([{ etag: '"scans-draft"', patch: [
     { op: 'remove', path: '/configuration/regional' },
   ] }]);
@@ -206,7 +206,7 @@ test('removing a named scan-list override restores the inherited list in the dra
   await expect(page.getByRole('textbox', { name: 'New member key', exact: true })).toBeFocused();
   expect(calls).toHaveLength(0);
 
-  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
     { op: 'remove', path: '/configuration/night~1watch~0plan' },
@@ -236,7 +236,7 @@ test('keyboard scan reordering keeps focus with the moved memory and preserves t
   await expect(inherited.getByRole('spinbutton', { name: 'Priority', exact: true })).toHaveValue('2');
 
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
     { op: 'add', path: '/configuration/night~1watch~0plan/members', value: [4, 5, 2] },
@@ -276,7 +276,7 @@ test('review blocks a duplicate scan member and retains its draft when another r
   await expect(first).toHaveValue('2');
   await expect(second).toHaveValue('4');
   await second.fill('2');
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   await save.click();
   const alert = page.getByRole('alert');
   const error = 'This memory number already appears in an earlier row.';
@@ -291,7 +291,7 @@ test('review blocks a duplicate scan member and retains its draft when another r
   await expect(alert).toHaveCount(0);
   await expect(second).toHaveValue('2');
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
     { op: 'add', path: '/configuration/night~1watch~0plan/members', value: [3, 2] },

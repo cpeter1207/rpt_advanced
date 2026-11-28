@@ -129,7 +129,7 @@ test('creating and removing a sibling keeps the original message draft when the 
   await expect(page.getByText(/Desired revision.*messages-3.*was saved/)).toHaveCount(1);
   await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(1);
   expect(openingReads).toContain('"opening-2"');
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await panel.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(panel.getByRole('alert').getByText('The configuration changed after you opened this draft.',
     { exact: true })).toBeVisible();
   await expect(field).toHaveValue('Unsaved opening draft');

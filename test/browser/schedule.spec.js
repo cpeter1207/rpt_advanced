@@ -61,7 +61,7 @@ test('a paired event validates the grouped calendar fields and preserves their e
   const startTime = start.getByRole('textbox', { name: 'Start time', exact: true });
   const endTime = end.getByRole('textbox', { name: 'End time', exact: true });
   const warningTime = warnings.getByRole('textbox', { name: 'Start warning time', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes' });
+  const save = page.getByRole('button', { name: 'Save' });
   const trigger = page.getByRole('button', { name: 'When the controller starts' });
   const startEdit = 'every weekday at 19:05 in America/Chicago';
   const endEdit = 'every weekday at 20:15 in America/New_York';
@@ -93,7 +93,7 @@ test('a paired event validates the grouped calendar fields and preserves their e
   await endTime.fill(endEdit);
   await warningTime.fill(warningEdit);
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"event-draft"', body: [
     { op: 'replace', path: '/end/at', value: endEdit },
@@ -116,7 +116,7 @@ test('removing a saved scheduled end preserves the start and submits one conditi
   const group = page.getByRole('group', { name: 'End', exact: true });
   const remove = group.getByRole('button', { name: 'Remove local end', exact: true });
   const endTime = group.getByRole('textbox', { name: 'End time', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   const minutes = group.getByRole('spinbutton', { name: 'Politeness minutes', exact: true });
   await minutes.fill('-1');
   await remove.press('Enter');
@@ -171,7 +171,7 @@ test('the controller-start trigger changes only the start occurrence', async ({ 
   await expect(end).toHaveCount(0);
   await expect(startTime).toHaveAccessibleDescription(/start-only event with restart recovery off/);
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"event-draft"', body: [
     { op: 'replace', path: '/start/at', value: 'controller_start' },
@@ -185,7 +185,7 @@ test('restart recovery and permanent group replacement require a scheduled end',
   const recovery = page.getByRole('checkbox', { name: 'Restart recovery', exact: true });
   const group = page.getByRole('textbox', { name: 'Replace permanent', exact: true });
   const startup = page.getByRole('button', { name: 'When the controller starts' });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   const end = page.getByRole('group', { name: 'End', exact: true });
   const time = end.getByRole('textbox', { name: 'End time', exact: true });
   const macro = end.getByRole('textbox', { name: 'End macro', exact: true });
@@ -292,7 +292,7 @@ test('adding an end time requires its end macro before a scheduled event can be 
   const end = page.getByRole('group', { name: 'End', exact: true });
   const endTime = end.getByRole('textbox', { name: 'End time', exact: true });
   const endMacro = end.getByRole('textbox', { name: 'End macro', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   await expect(endMacro).toHaveJSProperty('required', false);
 
   const at = 'every day at 20:00 in America/Chicago';
@@ -308,7 +308,7 @@ test('adding an end time requires its end macro before a scheduled event can be 
 
   await endMacro.fill('notice');
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => calls).toEqual([{ etag: '"event-draft"', body: [
     { op: 'add', path: '/end', value: { at, macro: 'notice' } },
   ] }]);
@@ -391,7 +391,7 @@ test('saving an inherited schedule event posts only the changed root-level bound
   const panel = await openConfigurationTask(page, 'Messages & Automation', 'Events');
   const startTime = panel.getByRole('textbox', { name: 'Start time', exact: true });
   const macro = panel.getByRole('textbox', { name: 'Start macro', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await expect(startTime).toHaveValue(at);
   await expect(macro).toHaveValue('notice');
   await expect(save).toBeDisabled();

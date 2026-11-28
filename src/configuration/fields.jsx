@@ -128,7 +128,7 @@ function Numeric({ schema, keyName, value, update, name, presets, t, clearFieldE
     if (input.validity.valid) clearFieldError?.(input.id);
   }, [minimum, maximum, exclusiveMinimum, exclusiveMaximum, step, firstScanRows, scanRow]);
   return <>
-    {level && <input type="range" aria-label={t('config-level-slider', { name })}
+    {level && <input className="audio-level-control" type="range" aria-label={t('config-level-slider', { name })}
       min={minimum} max={maximum} step={step} value={value ?? minimum}
       onChange={event => choose(event.target.value)} />}
     <input {...inputProps} ref={field} type="number" min={minimum} max={maximum} step={step} defaultValue={value ?? ''}
@@ -234,7 +234,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
       </select>
     </>;
   } else if (type === 'boolean') {
-    input = <input id={id} type="checkbox" checked={Boolean(value)} onChange={event => update(event.target.checked)} />;
+    input = <input className="hardware-switch" id={id} type="checkbox" checked={Boolean(value)} onChange={event => update(event.target.checked)} />;
   } else if (type === 'number' || type === 'integer') {
     const parent = path.at(-2);
     const tone = (parent === 'ctcss' && keyName === 'frequency_hz') ||

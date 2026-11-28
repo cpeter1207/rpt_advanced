@@ -119,7 +119,7 @@ async function openAudio(page) {
 }
 
 async function saveSettings(page) {
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
 }
 
 test('port controls edit inherited values directly and Reset stages sparse removals', async ({ page }) => {
@@ -133,7 +133,7 @@ test('port controls edit inherited values directly and Reset stages sparse remov
   await expect(page.getByRole('button', { name: /Override/ })).toHaveCount(0);
   await enabled.check();
   await gain.fill('-31');
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(gain).toHaveAccessibleDescription('Enter a number within the allowed range.');
   await gain.fill('-4.25');
 
@@ -150,7 +150,7 @@ test('port controls edit inherited values directly and Reset stages sparse remov
   await expect(output).toBeFocused();
   expect(calls).toHaveLength(0);
 
-  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText(/Active revision.*settings-2/)).toBeVisible();
   expect(calls).toEqual([{ etag: tag(1), body: [
     { op: 'add', path: '/configuration/enabled', value: true },
@@ -175,7 +175,7 @@ test('keyboard Save restores Settings focus unless the operator moved focus duri
   const calls = await installAudio(page, { waitForReadback: revision => revision === 3 ? readback.promise : undefined });
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   const settings = page.getByRole('group', { name: 'Settings', exact: true });
   await gain.fill('7');
   await save.press('Enter');
@@ -209,7 +209,7 @@ test('an unavailable site default blocks a port save until the typed edit can be
   const calls = await installAudio(page, { siteAvailable: () => available });
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   await expect(page.getByText(
     'Site defaults could not be read at the same configuration revision. Read the current settings before saving.',
   )).toBeVisible();
@@ -252,7 +252,7 @@ test('reviewing a concurrent removal of a port gain preserves the draft for one 
   const calls = await installAudio(page, { concurrentChange: 'remove-port-gain' });
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   await expect(gain).toHaveValue('4');
   await gain.fill('3');
   await save.press('Enter');
@@ -278,7 +278,7 @@ test('an accepted port Reset waits for matching readback without replaying the w
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   const readSaved = page.getByRole('button', { name: 'Read saved settings', exact: true });
   const removals = [
     { op: 'remove', path: '/configuration/input_gain_db' },
@@ -336,7 +336,7 @@ test('Reset survives a stale validator and leaves another settings draft intact'
   await expect(panel.getByRole('heading', { name: 'Current site defaults' })).toBeVisible();
   await panel.getByRole('button', { name: 'Review draft against current values' }).click();
   await expect(receiveGain).toHaveValue('-6.5');
-  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeEnabled();
+  await expect(panel.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
   expect(calls).toHaveLength(1);
   await saveSettings(page);
   await expect(panel.getByText(/Active revision.*settings-3/)).toBeVisible();

@@ -155,7 +155,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
         }}>
           {t("radio-disable-shortcut")}
         </button>}
-        <p><label><input type="checkbox" checked={toggleTalk} onChange={event => {
+        <p><label><input className="hardware-switch" type="checkbox" checked={toggleTalk} onChange={event => {
           const enabled = event.target.checked
           hold.stop()
           setToggleTalk(enabled)
@@ -177,7 +177,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
           {t("radio-audio-play")}
         </button>}
         <p><label>{t("radio-volume")}
-          <input ref={volumeControl} type="range" min="0" max="100" step="1" value={volume}
+          <input className="audio-level-control" ref={volumeControl} type="range" min="0" max="100" step="1" value={volume}
             aria-valuetext={t("radio-volume-value", { volume })}
             onChange={event => setVolume(Number(event.target.value))} />
         </label></p>
@@ -186,7 +186,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       {connected && <>
         <p id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
         <p><button ref={talkControl} type="button" className="radio-talk-control"
-          aria-disabled={!talkEnabled} aria-describedby={holdHelp}
+          aria-disabled={!talkEnabled} aria-describedby={holdHelp} data-engaged={stop || undefined}
           aria-pressed={toggleTalk ? stop && hold.owns("toggle") : undefined}
           aria-keyshortcuts={talkEnabled && !recordingShortcut && shortcut ? shortcut : undefined}
           onPointerDown={event => {

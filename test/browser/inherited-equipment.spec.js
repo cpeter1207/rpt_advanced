@@ -77,7 +77,7 @@ test('a fan blocks duplicate PTT port keys and preserves their exact spelling af
   const nodes = panel.getByRole('group', { name: 'PTT nodes', exact: true });
   const first = nodes.getByRole('textbox').nth(0);
   const second = nodes.getByRole('textbox').nth(1);
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await expect(first).toHaveValue(upper);
   await expect(second).toHaveValue(lower);
   await second.fill(upper);
@@ -236,7 +236,7 @@ test('saving an inherited sensor creates a sparse port override and removing it 
   await expect(remove).toHaveCount(0);
   await precision.fill('2');
   expect(writes).toEqual([]);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   const post = { method: 'POST', pathname: portSensors, match: '"collection-1"',
     contentType: 'application/hal+json', body: { key, configuration: { precision: 2 } } };
   await expect.poll(() => writes).toEqual([post]);
@@ -259,7 +259,7 @@ test('saving one inherited sensor preserves the other sensor draft and its revie
   const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
   const roster = panel.getByRole('combobox', { name: 'Select a member', exact: true });
   const precision = panel.getByRole('spinbutton', { name: 'Precision', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await roster.selectOption({ label: 'Outside temperature' });
   await expect(precision).toHaveValue('3');
   await precision.fill('1');
@@ -313,7 +313,7 @@ test('an inherited sensor draft survives a denied read of its current value afte
   const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
   await panel.getByRole('combobox', { name: 'Select a member', exact: true }).selectOption({ label: 'Outside temperature' });
   const precision = panel.getByRole('spinbutton', { name: 'Precision', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await expect(precision).toHaveValue('3');
   await precision.fill('1');
   createOverride({ precision: 2 });
@@ -340,7 +340,7 @@ test('discarding a stale inherited draft rediscovers a concurrent override witho
   const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
   const roster = panel.getByRole('combobox', { name: 'Select a member', exact: true });
   const precision = panel.getByRole('spinbutton', { name: 'Precision', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await roster.selectOption({ label: name });
   await expect(precision).toHaveValue('3');
   await precision.fill('2');
@@ -386,7 +386,7 @@ test('a failed effective collection read after sibling Save keeps the selected i
     return route.fulfill({ status: 503, json: { error: 'unavailable' } });
   });
   try {
-    await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+    await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
     await pending.promise;
     await roster.selectOption({ label: 'Outside temperature' });
     await expect(precision).toHaveValue('1');

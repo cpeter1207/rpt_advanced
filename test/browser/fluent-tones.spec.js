@@ -72,7 +72,7 @@ test('a named message preserves multiline Fluent text through review and save', 
   await expect(content).toHaveValue(original);
   await content.fill(updated);
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/content', value: updated },
@@ -90,7 +90,7 @@ test('a named Morse message rejects 24000 Hz and saves the highest valid frequen
   const panel = await openConfigurationTask(page, 'Messages & Automation', 'Messages');
   const morse = panel.getByRole('group', { name: 'Morse', exact: true });
   const frequency = morse.getByRole('spinbutton', { name: 'Frequency (Hz)', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await expect(frequency).toHaveValue('700');
   await expect(frequency).toHaveAttribute('max', '23999');
   await frequency.fill('800');
@@ -119,7 +119,7 @@ test('mailbox callsign review links the format error and accepts a portable call
   await expect(panel.getByRole('heading', { name: 'Mailboxes', level: 2 })).toBeVisible();
   await expect(panel.getByRole('heading', { name: 'N0CALL', level: 3 })).toBeVisible();
   const callsign = panel.getByRole('textbox', { name: 'Callsign', exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   const help = 'Use 1 to 16 letters, digits, slashes, or hyphens. For example, N0CALL/P.';
   await expect(panel.getByText(help, { exact: true })).toBeVisible();
   await expect(callsign).toHaveAccessibleDescription(help);
@@ -150,7 +150,7 @@ test('a permanent group rejects duplicate remote nodes and preserves leading zer
   await page.goto('/?view=configuration');
   const panel = await openConfigurationTask(page, 'Messages & Automation', 'Permanent groups');
   const nodes = panel.getByRole('group', { name: 'Remote node number', exact: true }).getByRole('textbox');
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   await expect(nodes.first()).toHaveAttribute('inputmode', 'numeric');
   await expect(nodes.first()).toHaveValue('1200');
   await nodes.first().fill('1205');
@@ -187,7 +187,7 @@ test('resetting a site permanent group preserves its destinations in priority or
   await expect(nodes.nth(0)).toHaveValue('001205');
   await expect(nodes.nth(1)).toHaveValue('1206');
   expect(calls).toHaveLength(0);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'remove', path: '/configuration/group_name' },
   ] }]);
@@ -260,7 +260,7 @@ test('removing local DTMF definitions preserves a sibling and restores the built
   const digits = name => row(name).getByRole('textbox', { name: 'Command', exact: true });
   const protectedField = name => row(name).getByRole('checkbox', { name: 'Protected', exact: true });
   const pending = editor.getByText('The controller will resolve this default when you save.', { exact: true });
-  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const save = panel.getByRole('button', { name: 'Save', exact: true });
   const expected = [];
   async function removeAndSave(name, path) {
     await remove(name).press('Enter');
@@ -318,7 +318,7 @@ test('changing a DTMF mapping action preserves its command and lock requirement'
   await expect(panel.getByRole('combobox', { name: 'DTMF command terminator' }).locator('option:checked')).toHaveText('Hash (#)');
   expect(calls).toHaveLength(0);
 
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/mappings/local~1console~0admin/action', value: 'rx_mute_toggle' },
@@ -353,7 +353,7 @@ test('CTCSS presets respect the active profile while custom tones and DCS keep t
   await exact.fill('108.4');
 
   const code = page.getByRole('textbox', { name: 'Receive DCS code', exact: true });
-  const save = page.getByRole('button', { name: 'Save changes' });
+  const save = page.getByRole('button', { name: 'Save' });
   const dcsPresets = page.getByRole('combobox', { name: /Presets for.*Receive DCS code/ });
   await expect(code).toHaveValue('023');
   await expect(dcsPresets).toHaveValue('023');
@@ -377,7 +377,7 @@ test('CTCSS presets respect the active profile while custom tones and DCS keep t
   await expect(dcsPresets).toHaveValue('');
   await expect(code).toHaveValue('007');
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/ctcss/frequency_hz', value: 108.4 },
@@ -398,7 +398,7 @@ test('an omitted DCS code does not block a CTCSS edit when effective signaling i
   await page.getByRole('spinbutton', { name: 'Receive CTCSS tone (Hz)', exact: true }).fill('108.4');
   await expect(page.getByRole('combobox', { name: 'DCS polarity' })).toBeDisabled();
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Save changes' }).click();
+  await page.getByRole('button', { name: 'Save' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/ctcss/frequency_hz', value: 108.4 },
@@ -426,6 +426,6 @@ test('a malformed mailbox callsign pattern leaves the draft usable without writi
   await expect(callsign).toHaveValue('N0CALL/P');
   expect(await callsign.evaluate(input => input.validity.valid)).toBe(true);
   await expect(firstName).toHaveValue('Pat');
-  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeEnabled();
+  await expect(panel.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
   expect(calls).toHaveLength(0);
 });
