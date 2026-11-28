@@ -238,6 +238,73 @@ impl Runtime for NativeRuntime {
     fn maintenance(&self, grant: Arc<super::maintenance::Grant>, intent: Invocation) -> Effect {
         self.engine.dispatch_maintenance(grant, intent)
     }
+    fn supports_radio_preview(&self) -> bool {
+        self.engine.supports_radio_preview()
+    }
+
+    fn apply_radio_preview(
+        &self,
+        port: ResourceId,
+        expected_revision: &str,
+        owner_generation: u64,
+        configuration: Option<&PreparedConfiguration>,
+    ) -> Result<(), Fault> {
+        use crate::host::preview::Progress;
+        use std::time::{Duration, Instant};
+
+        if !self.engine.permits_modular_save(expected_revision) {
+            return Err(Fault::Conflict);
+        }
+        let domain = configuration.map(|candidate| Arc::clone(candidate.runtime()));
+        let revision = expected_revision.to_owned();
+        let ticket = self
+            .engine
+            .run(move |host| {
+                host.begin_radio_preview(port, revision, owner_generation, domain.as_deref())
+            })
+            .map_err(|error| match error {
+                RuntimeError::Rejected => Fault::Invalid,
+                RuntimeError::MissingNode | RuntimeError::Busy => Fault::Conflict,
+                other => fault(other),
+            })?;
+        let Some(ticket) = ticket else { return Ok(()) };
+        let poll = |reverse| {
+            let ticket = ticket.clone();
+            self.engine
+                .run(move |host| host.poll_radio_preview(&ticket, reverse))
+        };
+        // Pending is a callback acknowledgement, not adoption. Leave the control
+        // executor free between bounded polls so media and ordinary work progress.
+        let bounded = |reverse| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if !reverse && !self.engine.permits_modular_save(expected_revision) {
+                    return Err(RuntimeError::Busy);
+                }
+                match poll(reverse)? {
+                    Progress::Pending if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Progress::Pending => return Err(RuntimeError::Busy),
+                    settled => return Ok(settled),
+                }
+            }
+        };
+        match bounded(false) {
+            Ok(Progress::Complete) => Ok(()),
+            Ok(Progress::Handoff) => Err(Fault::Invalid),
+            failed => {
+                // A failed begin or finish may already have published one half.
+                // Release the pending owner only when its exact reversal completes.
+                if !matches!(bounded(true), Ok(Progress::Complete)) {
+                    self.inhibit_uncertain(Some(expected_revision), Fault::Unavailable);
+                    return Err(Fault::Unavailable);
+                }
+                Err(failed.err().map_or(Fault::Unavailable, fault))
+            }
+        }
+    }
+
     fn clear_maintenance(&self, grant: Arc<super::maintenance::Grant>) -> Result<(), Fault> {
         self.engine
             .run(move |host| {

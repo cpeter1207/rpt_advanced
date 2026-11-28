@@ -556,6 +556,11 @@ pub(super) fn response_document(route: &Route) -> Value {
             properties["meta"] =
                 object(json!({"version":{"type":"integer"},"generation":{"type":"integer"}}));
         }
+        Target::RadioPreview(kind) => {
+            properties["configuration"] = field_schema(kind, false);
+            properties["phase"] = json!({"enum":["applied","restoring"]});
+            properties["lease_seconds"] = json!({"type":"integer","minimum":1});
+        }
         Target::Operations => properties["boot_id"] = id.clone(),
         Target::Active => properties["active_revision"] = nullable_text.clone(),
         Target::LastKnownGood => properties["last_known_good"] = nullable_text.clone(),
@@ -614,6 +619,8 @@ pub(super) fn response_document(route: &Route) -> Value {
             "selection",
             "status"
         ]);
+    } else if matches!(route.target, Target::RadioPreview(_)) {
+        s["required"] = json!(["_links", "configuration", "phase", "lease_seconds"]);
     } else {
         s["required"] = json!(["_links"]);
     }
@@ -634,6 +641,10 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
     let mut schema = match route.target {
         target if target.is_webrtc() => webrtc_request(target),
         Target::MaintenanceLease => object(json!({"configuration":lease_fields()})),
+        Target::RadioPreview(kind) => object(json!({
+            "base_etag":{"type":"string"},
+            "configuration":field_schema(kind, false),
+        })),
         Target::Operation => {
             let mut cfg = object(
                 json!({"submitted":{"type":"boolean"},"targets":ids(),"maintenance_lease":{"type":"string","format":"uri-reference"},"expected_active_revision":{"type":"string"},"desired_etag":{"type":"string"},
@@ -684,6 +695,9 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
         && schema["properties"].get("configuration").is_some()
     {
         schema["required"] = json!(["configuration"]);
+    }
+    if matches!(route.target, Target::RadioPreview(_)) {
+        schema["required"] = json!(["base_etag", "configuration"]);
     }
     if create && schema["properties"].get("key").is_some() {
         schema["required"] = if schema["properties"].get("configuration").is_some() {

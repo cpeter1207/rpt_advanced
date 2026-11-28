@@ -26,6 +26,8 @@ use std::{
 
 #[derive(Default)]
 struct RuntimeFixture {
+    preview_enabled: AtomicBool,
+    preview_updates: Mutex<Vec<bool>>,
     hold: AtomicBool,
     contend: Mutex<Option<std::path::PathBuf>>,
     release_competitor: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -59,6 +61,31 @@ struct RuntimeFixture {
     dispatched: std::sync::atomic::AtomicUsize,
 }
 impl Runtime for RuntimeFixture {
+    fn supports_radio_preview(&self) -> bool {
+        self.preview_enabled.load(Ordering::Acquire)
+    }
+    fn apply_radio_preview(
+        &self,
+        port: ResourceId,
+        revision: &str,
+        generation: u64,
+        configuration: Option<&PreparedConfiguration>,
+    ) -> Result<(), Fault> {
+        let observed = self.observed();
+        if observed.active_revision.as_deref() != Some(revision)
+            || observed.owners.get(&port) != Some(&generation)
+        {
+            return Err(Fault::Conflict);
+        }
+        if let Some(configuration) = configuration {
+            assert!(configuration.runtime().radio.port(port).is_some());
+        }
+        self.preview_updates
+            .lock()
+            .unwrap()
+            .push(configuration.is_some());
+        Ok(())
+    }
     fn permits_save(&self, _: &str) -> bool {
         true
     }
@@ -318,8 +345,14 @@ impl Client<'_> {
         Reply {
             code,
             headers,
-            body: serde_json::from_str(body)
-                .unwrap_or_else(|_| panic!("expected JSON for {method} {path}, got status {code}")),
+            body: if code == 204 {
+                assert!(body.is_empty());
+                Value::Null
+            } else {
+                serde_json::from_str(body).unwrap_or_else(|_| {
+                    panic!("expected JSON for {method} {path}, got status {code}")
+                })
+            },
         }
     }
     fn get(&self, path: &str) -> Reply {
@@ -347,6 +380,87 @@ impl Client<'_> {
             thread::sleep(Duration::from_millis(4));
         }
     }
+}
+
+fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str, port_id: &str) {
+    let resource_id = port_id.parse().unwrap();
+    runtime
+        .observed
+        .lock()
+        .unwrap()
+        .owners
+        .insert(resource_id, 17);
+    let section = format!("{port}rx/audio/");
+    let saved = client.get(&section);
+    let collection = saved.body["_links"]["rpt:preview"]["href"]
+        .as_str()
+        .unwrap();
+    let first = format!("{collection}1136ca71-4894-46cb-8280-6e3c4e71a45d/");
+    let second = format!("{collection}4436ca71-4894-46cb-8280-6e3c4e71a45d/");
+    let draft = json!({"base_etag": saved.headers["etag"], "configuration":{
+        "input_gain_db": -4, "unknown_key": "expect-no-echo"
+    }});
+    let fresh = Some(("If-None-Match", "*"));
+    let edit = |method, path, condition, body| {
+        client.send_as(method, path, condition, body, Some("alice"))
+    };
+    assert_eq!(client.send("PUT", &first, fresh, Some(&draft)).code, 403);
+    assert_eq!(edit("PUT", &first, None, Some(&draft)).code, 428);
+    let applied = edit("PUT", &first, fresh, Some(&draft));
+    assert_eq!(applied.code, 201, "{}", applied.body);
+    assert_eq!(applied.body["phase"], "applied");
+    assert_eq!(applied.body["configuration"], json!({"input_gain_db":-4}));
+    let same = edit(
+        "PUT",
+        &first,
+        Some(("If-Match", &applied.headers["etag"])),
+        Some(&draft),
+    );
+    assert_eq!(same.code, 200);
+    assert_eq!(same.headers["etag"], applied.headers["etag"]);
+    assert_eq!(*runtime.preview_updates.lock().unwrap(), [true]);
+    assert_eq!(edit("PUT", &second, fresh, Some(&draft)).code, 409);
+    assert_eq!(
+        client.send_as("GET", &first, None, None, Some("bob")).code,
+        404
+    );
+    let patch = json!([{"op":"replace","path":"/configuration/input_gain_db","value":-8}]);
+    let modified = edit(
+        "PATCH",
+        &first,
+        Some(("If-Match", &applied.headers["etag"])),
+        Some(&patch),
+    );
+    assert_eq!(modified.code, 200, "{}", modified.body);
+    assert_eq!(modified.body["configuration"], json!({"input_gain_db":-8}));
+    assert_eq!(client.get(&section).headers["etag"], saved.headers["etag"]);
+    assert_eq!(
+        edit(
+            "DELETE",
+            &first,
+            Some(("If-Match", &applied.headers["etag"])),
+            None
+        )
+        .code,
+        412
+    );
+    assert_eq!(
+        edit(
+            "DELETE",
+            &first,
+            Some(("If-Match", &modified.headers["etag"])),
+            None
+        )
+        .code,
+        204
+    );
+    assert_eq!(edit("GET", &first, None, None).code, 404);
+    assert_eq!(
+        *runtime.preview_updates.lock().unwrap(),
+        [true, true, false]
+    );
+    assert_eq!(client.get(&section).body, saved.body);
+    runtime.observed.lock().unwrap().owners.remove(&resource_id);
 }
 
 fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
@@ -810,6 +924,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         return;
     }
     let runtime = Arc::new(RuntimeFixture::default());
+    runtime.preview_enabled.store(true, Ordering::Release);
     runtime.observed.lock().unwrap().clock = Some(rpt_advanced_core::runtime::RuntimeClock {
         now_ms: 45,
         wall_seconds: 1_795_715_200,
@@ -1055,6 +1170,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             assert_eq!(page["data"]["selection"], snapshot.body["selection"]);
             assert_eq!(page["data"]["status"], snapshot.body["status"]);
         }
+        live_radio_preview(&client, &runtime, port, port_id);
         typed_profiles(&client, site, port);
         let commands = format!("{site}command/settings/");
         let warning_count = runtime.warnings.load(Ordering::Acquire);

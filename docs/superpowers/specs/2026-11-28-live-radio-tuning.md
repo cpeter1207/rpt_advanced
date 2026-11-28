@@ -20,8 +20,11 @@ owner. Site defaults continue to use the ordinary configuration editor.
 
 The preview resource supports GET for the current state, PUT for a replacement
 draft, JSON Patch for a partial change, and DELETE for Discard. A creation
-includes the saved resource validator. Changes to an existing preview use its
-own validator in the same way other conditional writes do. The configured
+uses `If-None-Match: *` with a body containing `base_etag` (the saved
+resource's validator) and `configuration` (the proposed configuration
+object). Changes to an existing preview use its own strong validator in
+`If-Match`. An acknowledged representation reports the normalized settings,
+phase, and 60-second lease lifetime. The configured
 resource continues to expose its saved representation during a preview. Report
 rejections using existing problem responses with value-free diagnostics.
 A renewable preview expires when its browser disappears. A normal Save or
@@ -52,9 +55,10 @@ and clipping at the relevant input and output. Signal editors show the decoded
 or physical state next to its settings. Keep the indicator's textual state
 available for screen-reader table navigation. A provider tap that has no
 measurement remains unavailable. For meaningful transmit tuning, expose a
-real output measurement after the radio DSP; the programme mix is the input
-to that processor. Use the existing meter timestamps, generations and
-freshness checks for all readouts.
+real output measurement after the radio DSP. The programme mix is the input
+to that processor. Report the provider's latest-block peak and RMS as
+physical audio status with their sampling time and freshness, rather than
+describing them as a peak hold or as LUFS measurements.
 
 Coalesce edits while a user drags a slider and keep an invalid or unsupported
 draft available for correction. Suppress stale request replies after the

@@ -733,9 +733,12 @@ impl<R: Runtime> Backend<R> {
                 match body["action"]["action"].as_str() {
                     Some(
                         "apply_configuration" | "restore_configuration" | "reload_configuration",
-                    ) => Some(Work::Configuration(Box::new(
-                        self.prepare_recovery(&tx, &selected, &body)?,
-                    ))),
+                    ) => {
+                        self.clear_radio_previews(false)?;
+                        Some(Work::Configuration(Box::new(
+                            self.prepare_recovery(&tx, &selected, &body)?,
+                        )))
+                    }
                     _ => {
                         if selected.bookkeeping_fault
                             || matches!(
