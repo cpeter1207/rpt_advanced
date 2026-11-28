@@ -405,6 +405,7 @@ test.describe("radio touch", () => {
 
   test("native touch cancels held talk and a late grant cannot rekey it", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "Native touch cancellation requires Chromium CDP")
+    await page.setViewportSize({ width: 390, height: 844 })
     await installRadio(page)
     await page.goto("/?port=" + port)
     test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
@@ -420,7 +421,7 @@ test.describe("radio touch", () => {
     const target = await talk.boundingBox()
     const point = { x: target.x + target.width / 2, y: target.y + target.height / 2 }
     await talk.evaluate(button => {
-      for (const type of ["pointermove", "pointercancel", "pointerup"]) {
+      for (const type of ["pointerdown", "pointermove", "pointercancel", "pointerup"]) {
         button.addEventListener(type, event => {
           if (event.isTrusted && event.pointerType === "touch") button.dataset.touchEvent = event.type
         })
@@ -468,6 +469,31 @@ test.describe("radio touch", () => {
       expect(final.requests).toHaveLength(2)
       expect(final.leases.every(lease => lease.grant === "1")).toBe(true)
       expect(final.microphoneEnabled).toBe(false)
+
+      await expect(talk).toBeEnabled()
+      await talk.focus()
+      const ready = await talk.boundingBox()
+      await dispatch("touchStart", [{ x: ready.x + ready.width / 2, y: ready.y + ready.height / 2 }])
+      await expect(talk).toHaveAttribute("data-touch-event", "pointerdown")
+      await expect.poll(requests).toBe(3)
+      await page.evaluate(() => window.radioFixture.grants())
+      await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+      await page.evaluate(() => window.radioFixture.observe())
+      const renewed = async () => (await radioState()).leases.filter(lease => lease.grant === "3").length
+      await expect.poll(renewed).toBeGreaterThan(1)
+
+      await dispatch("touchEnd")
+      await expect(talk).toHaveAttribute("data-touch-event", "pointerup")
+      await expect.poll(releases).toEqual(["1", "2", "3"])
+      await expect(talk).toBeFocused()
+      await expect(talk).toBeEnabled()
+      expect(await requests()).toBe(3)
+      expect((await radioState()).microphoneEnabled).toBe(false)
+      // Allow an in-flight timing packet to arrive within its 100 ms lifetime.
+      await page.waitForTimeout(100)
+      const released = await renewed()
+      await page.waitForTimeout(100)
+      expect(await renewed()).toBe(released)
     } finally {
       if (held) await dispatch("touchCancel")
       await touch.detach()
