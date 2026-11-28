@@ -78,6 +78,36 @@ test('a named message preserves multiline Fluent text through review and save', 
   ] }]);
 });
 
+test('mailbox callsign review links the format error and accepts a portable callsign unchanged', async ({ page }) => {
+  const collection = site + 'mailboxes/';
+  const target = collection + '71243aed-cc06-435b-9c90-18a53528de52/';
+  const calls = await editableResource(page, {
+    name: 'mailbox', rel: 'rpt:mailboxes', collection, target, key: '5712',
+    schema: $defs.mailbox, configuration: { callsign: 'N0CALL' },
+  });
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'Mailboxes');
+  const callsign = panel.getByRole('textbox', { name: 'Callsign', exact: true });
+  const review = panel.getByRole('button', { name: 'Review draft', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await callsign.fill('BAD CALL!');
+  await review.press('Enter');
+  await expect(callsign).toHaveAccessibleDescription('Enter a value in the required format.');
+  await expect(save).toHaveCount(0);
+  await panel.getByRole('alert').getByRole('link', { name: 'Callsign', exact: true }).press('Enter');
+  await expect(callsign).toBeFocused();
+  await callsign.fill('N0CALL/P-1');
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  await review.press('Enter');
+  await expect(save).toBeEnabled();
+  expect(calls).toHaveLength(0);
+  await save.press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls[0]).toEqual({ etag: '"named-draft"', body: [
+    { op: 'replace', path: '/configuration/callsign', value: 'N0CALL/P-1' },
+  ] });
+});
+
 test('CTCSS presets respect the active profile while custom tones and DCS keep their wire values', async ({ page }) => {
   const ctcss = $defs.rxCtcss;
   const frequency = ctcss.properties.frequency_hz;

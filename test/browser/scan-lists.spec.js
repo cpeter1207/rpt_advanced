@@ -140,6 +140,31 @@ test('keyboard scan reordering keeps focus with the moved memory and preserves t
   ] }]);
 });
 
+test('removing the focused scan member keeps keyboard focus in the row editor', async ({ page }) => {
+  const calls = await scanLists(page);
+  const regional = page.getByRole('group', { name: 'regional', exact: true });
+  const first = regional.getByRole('spinbutton', { name: /Memory number for row.*1/ });
+  const second = regional.getByRole('spinbutton', { name: /Memory number for row.*2/ });
+  const remove = regional.getByRole('button', { name: /Remove row.*2/ });
+  const add = regional.getByRole('button', { name: /Add a row to.*Collection members/ });
+  await expect(first).toHaveValue('1');
+  await expect(second).toHaveValue('2');
+
+  await remove.press('Enter');
+  await expect(second).toHaveCount(0);
+  await expect(first).toHaveValue('1');
+  await expect(add).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(second).toHaveValue('');
+
+  await first.focus();
+  await remove.dispatchEvent('click');
+  await expect(second).toHaveCount(0);
+  await expect(first).toBeFocused();
+  await expect(first).toHaveValue('1');
+  expect(calls).toHaveLength(0);
+});
+
 test('review blocks a duplicate scan member and retains its draft when another row changes', async ({ page }) => {
   const calls = await scanLists(page);
   const inherited = page.getByRole('group', { name: inheritedName, exact: true });

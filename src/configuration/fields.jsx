@@ -14,6 +14,29 @@ const inputPattern = (schema) => {
   }
 };
 
+function textPattern(schema, t) {
+  const pattern = inputPattern(schema);
+  if (pattern || !schema.pattern) return { pattern };
+  // JSON Schema uses a Unicode regex. A valid character class may be invalid
+  // in the Unicode-sets grammar used by the HTML pattern attribute.
+  let expression;
+  try {
+    expression = new RegExp(schema.pattern, 'u');
+  } catch {
+    return {};
+  }
+  const validate = input => input.setCustomValidity(
+    input.value && !expression.test(input.value) ? t('config-invalid-format') : '');
+  return {
+    onInput: event => validate(event.currentTarget),
+    ref: input => {
+      if (!input) return;
+      validate(input);
+      return () => input.setCustomValidity('');
+    },
+  };
+}
+
 function valueText(value, t) {
   if (typeof value === 'boolean') return t(value ? 'config-on' : 'config-off');
   if (typeof value === 'number') return new Intl.NumberFormat(undefined, { maximumFractionDigits: 12 }).format(value);
@@ -186,7 +209,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
       onChange: event => editText(event.target.value) };
     input = multiline || ['message', 'template'].includes(keyName) ? <textarea {...props} />
-      : <input type="text" {...props} pattern={inputPattern(schema)}
+      : <input type="text" {...props} {...textPattern(schema, t)}
         inputMode={keyName === 'node_number' || schema.pattern?.startsWith('^[0-9]') ? 'numeric' : undefined} />;
   }
   if (!input && variants.size < 2) return null;
@@ -237,11 +260,12 @@ function scanMemberList(context, key, schema) {
 function ArrayRows({ schema, value, update, context, path, name, scanMembers }) {
   const id = useId();
   const next = useRef(value.length);
-  const moveControl = useRef(null);
+  const addControl = useRef(null);
+  const focusAfterChange = useRef(null);
   const [identities, setIdentities] = useState(() => value.map((_, index) => index));
   useLayoutEffect(() => {
-    const button = moveControl.current;
-    moveControl.current = null;
+    const button = focusAfterChange.current;
+    focusAfterChange.current = null;
     if (!button) return;
     const target = button.disabled ? button.parentElement?.querySelector('[data-row-move]:enabled') : button;
     target?.focus();
@@ -260,7 +284,7 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
     : firstScanRows ? { ...context, firstScanRows } : context;
   const editable = !context.readOnly;
   const move = (from, to, button) => {
-    if (button.ownerDocument.activeElement === button) moveControl.current = button;
+    if (button.ownerDocument.activeElement === button) focusAfterChange.current = button;
     const reordered = [...value];
     const keys = [...identities];
     [reordered[from], reordered[to]] = [reordered[to], reordered[from]];
@@ -285,14 +309,16 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
           <button type="button" data-row-move disabled={index + 1 === value.length} onClick={event => move(index, index + 1, event.currentTarget)}>
             {t('config-row-down', { index: index + 1 })}
           </button>{' '}
-          <button type="button" disabled={value.length <= (schema.minItems ?? 0)} onClick={() => {
+          <button type="button" disabled={value.length <= (schema.minItems ?? 0)} onClick={event => {
+            const button = event.currentTarget;
+            if (button.ownerDocument.activeElement === button) focusAfterChange.current = addControl.current;
             setIdentities(identities.filter((_, n) => n !== index));
             update(value.filter((_, n) => n !== index));
           }}>{t('config-row-remove', { index: index + 1 })}</button>
         </div>}
       </li>)}
     </ol>
-    {editable && <button id={id} type="button" disabled={value.length >= (schema.maxItems ?? Infinity)}
+    {editable && <button ref={addControl} id={id} type="button" disabled={value.length >= (schema.maxItems ?? Infinity)}
       onClick={() => {
         setIdentities([...identities, next.current++]);
         update([...value, scanMembers ? null : fieldDefault(root, item)]);
