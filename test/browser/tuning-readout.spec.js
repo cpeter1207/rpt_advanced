@@ -62,12 +62,23 @@ test("port audio and signaling editors use the selected port's existing live sta
   const levels = main.getByRole("region", { name: "Levels", exact: true });
   const output = levels.getByRole("row").filter({ has: page.getByRole("rowheader", { name: "Output", exact: true }) });
   await expect(output).toContainText(/-18.*dBFS/);
-  await expect(levels.getByRole("row").filter({ has: page.getByRole("rowheader", { name: "Input", exact: true }) }))
-    .toContainText("Unavailable");
+  const input = levels.getByRole("row").filter({ has: page.getByRole("rowheader", { name: "Input", exact: true }) });
+  await expect(input).toContainText("Unavailable");
   await expect.poll(() => sockets.length).toBe(1);
   sockets[0].send(JSON.stringify({
     boot_id: cut.boot_id, type: "meters", seq: "2", data: [{ ...reading, monotonic_ms: "20", rms_dbfs: -12 }],
   }));
+  await expect(output).toContainText(/-12.*dBFS/);
+  const monotonic_ms = String(BigInt(cut.monotonic_ms) + 1n);
+  sockets[0].send(JSON.stringify({
+    boot_id: cut.boot_id, type: "event", seq: "3", state_cursor: String(BigInt(cut.state_cursor) + 1n),
+    monotonic_ms, kind: "radio.changed", operation: "upsert", scope: { port_id: port },
+    subject: { type: "radio", id: port },
+    data: { ...cut.status.ports[port].radio, physical_audio: {
+      quality: "valid", monotonic_ms, rx_input: { peak: 1, rms: 0.5 }, rx_input_rail_samples: "2",
+    } },
+  }));
+  await expect(input.getByRole("cell")).toHaveText([/-6.*dBFS/, /Last block.*0.*dBFS/, "Clipping"]);
   await expect(output).toContainText(/-12.*dBFS/);
   await picker.selectOption("rx-signaling");
   const lamps = main.getByRole("region", { name: "Signals", exact: true });
