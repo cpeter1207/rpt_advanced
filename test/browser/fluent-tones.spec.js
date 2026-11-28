@@ -120,9 +120,12 @@ test('mailbox callsign review links the format error and accepts a portable call
   await expect(panel.getByRole('heading', { name: 'N0CALL', level: 3 })).toBeVisible();
   const callsign = panel.getByRole('textbox', { name: 'Callsign', exact: true });
   const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const help = 'Use 1 to 16 letters, digits, slashes, or hyphens. For example, N0CALL/P.';
+  await expect(panel.getByText(help, { exact: true })).toBeVisible();
+  await expect(callsign).toHaveAccessibleDescription(help);
   await callsign.fill('BAD CALL!');
   await save.press('Enter');
-  await expect(callsign).toHaveAccessibleDescription('Enter a value in the required format.');
+  await expect(callsign).toHaveAccessibleDescription(help + ' Enter a value in the required format.');
   await expect(save).toBeEnabled();
   await panel.getByRole('alert').getByRole('link', { name: 'Callsign', exact: true }).press('Enter');
   await expect(callsign).toBeFocused();

@@ -168,6 +168,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   const triggers = keyName === 'at' && profile === 'event'
     ? (declared.anyOf ?? [declared]).map(node => schemaNode(root, node)) : [];
   const recurrence = triggers.find(node => node.type === 'string');
+  const mailboxCallsign = profile === 'mailbox' && keyName === 'callsign' && schema.pattern === '^[A-Za-z0-9/-]{1,16}$';
   const startup = triggers.some(node => node.const === 'controller_start');
   const startupAllowed = startup && !context.endRequired;
   const calendarOnly = !startupAllowed && recurrence?.not?.const === 'controller_start';
@@ -181,7 +182,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   const common = { id, required: !pttPort && (required || (!omitBlank && value !== undefined && schema.minLength > 0)),
     'data-config-label': context.firstTextRows ? name : undefined,
     'data-config-issue': duplicate ? t(pttPort ? 'config-duplicate-ptt-port' : 'config-duplicate-row') : undefined,
-    ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
+    ...fieldErrorAttributes(id, message, recurrence || mailboxCallsign ? id + '-help' : undefined) };
   let input;
   if (recurrence) {
     const expression = inputPattern(recurrence);
@@ -269,6 +270,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
         {startup && <> {t('config-hron-startup-help')}</>}
         {calendarOnly && <> {t('config-hron-calendar-only-help')}</>}
       </p>}
+      {mailboxCallsign && <p id={id + '-help'}>{t('config-mailbox-callsign-help')}</p>}
       {startup && <button type="button" disabled={!startupAllowed} onClick={() => update('controller_start')}>
         {optionText('controller_start')}
       </button>}

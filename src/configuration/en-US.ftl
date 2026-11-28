@@ -7,7 +7,7 @@ config-stale = The configuration changed after you opened this draft.
 config-stale-read-error = The configuration changed and the current values could not be read. Read them before updating this draft.
 config-stale-refresh = Read current settings
 config-request-error = The controller request failed.
-config-server-invalid = Review the highlighted fields or configuration relationships and submit again.
+config-server-invalid = The controller could not accept this request. Check the values and related settings, then try again.
 config-client-invalid = Correct the marked settings and try again.
 config-invalid-field = Invalid field
 config-required-value = Provide a value for this field.
@@ -16,6 +16,7 @@ config-invalid-step = Enter a number in increments of { NUMBER($step, maximumFra
 config-invalid-short = Enter at least { $length } characters.
 config-invalid-long = Enter at most { $length } characters.
 config-invalid-format = Enter a value in the required format.
+config-mailbox-callsign-help = Use 1 to 16 letters, digits, slashes, or hyphens. For example, N0CALL/P.
 config-invalid-minimum-rows =
     { $count ->
         [one] Add at least one row.

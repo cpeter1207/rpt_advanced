@@ -416,6 +416,47 @@ test('a denied settings save focuses the alert and leaves the draft open', async
   }]);
 });
 
+test('a server-rejected Save explains recovery and preserves the draft', async ({ page }) => {
+  const calls = await installAuthoring(page);
+  const rejected = [];
+  await page.route('**' + audioPath, async route => {
+    const request = route.request();
+    if (request.method() !== 'PATCH' || rejected.length) return route.fallback();
+    rejected.push({ etag: request.headers()['if-match'], body: request.postDataJSON() });
+    return route.fulfill({ status: 422, json: { error: 'invalid_resource' } });
+  });
+
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
+  const gain = panel.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await gain.fill('-16');
+  await save.press('Enter');
+
+  const alert = page.getByRole('alert');
+  const recovery = alert.getByText(
+    'The controller could not accept this request. Check the values and related settings, then try again.',
+    { exact: true },
+  );
+  await expect(recovery).toBeFocused();
+  await expect(alert.getByRole('link')).toHaveCount(0);
+  await expect(gain).toHaveValue('-16');
+  expect(rejected).toEqual([{ etag: validator(1), body: [
+    { op: 'replace', path: '/configuration/input_gain_db', value: -16 },
+  ] }]);
+  expect(calls).toHaveLength(0);
+
+  await gain.fill('-8');
+  expect(calls).toHaveLength(0);
+  await save.press('Enter');
+  await expect.poll(() => calls).toEqual([{
+    method: 'PATCH', pathname: audioPath, etag: validator(1), csrf: undefined,
+    body: [{ op: 'replace', path: '/configuration/input_gain_db', value: -8 }],
+  }]);
+  await expect(page.getByText(/Active revision.*fixture-2/)).toBeVisible();
+  await expect(alert).toHaveCount(0);
+});
+
 test('changing scope while a save response is held preserves the controller commit', async ({ page }) => {
   const committed = Promise.withResolvers();
   const releaseReceipt = Promise.withResolvers();
