@@ -90,9 +90,12 @@ test('configuration tabs select on Enter, load on demand and keep an edited draf
   expect(requested).not.toContain(rig);
   expect(requested).not.toContain(device);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
-  for (const tab of [general, radio]) {
-    const box = await tab.boundingBox();
-    expect(box.width).toBeGreaterThanOrEqual(44);
-    expect(box.height).toBeGreaterThanOrEqual(44);
+  const overview = page.getByRole('navigation').getByRole('link', { name: 'Overview' });
+  const scope = page.getByRole('combobox', { name: 'Site or port' });
+  for (const target of [overview, scope, general, radio, input]) {
+    const box = await target.boundingBox();
+    expect(box.width).toBeGreaterThanOrEqual(48);
+    expect(box.height).toBeGreaterThanOrEqual(48);
   }
+  expect(await page.locator('meta[name="viewport"]').getAttribute('content')).toContain('viewport-fit=cover');
 });
