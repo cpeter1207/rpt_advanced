@@ -235,7 +235,12 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
       presets={presets} omitBlank={omitBlank} required={required || (!omitBlank && value !== undefined)}
       clearFieldError={context.clearFieldError} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
+    const pttPort = context.firstPttRows !== undefined;
+    const first = context.firstPttRows?.get(value);
+    const duplicate = first !== undefined && first < path.at(-1);
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
+      required: pttPort ? false : common.required, 'data-config-label': pttPort ? name : undefined,
+      'data-config-issue': duplicate ? t('config-duplicate-ptt-port') : undefined,
       onChange: event => editText(event.target.value) };
     input = multiline || ['message', 'template'].includes(keyName) ? <textarea {...props} />
       : <input type="text" {...props} {...textPattern(schema, t)}
@@ -301,16 +306,17 @@ function ArrayRows({ schema, value, present, required, update, context, path, na
   }, [identities]);
   const { t, root } = context;
   const item = schema.items ?? {};
-  const firstScanRows = useMemo(() => {
-    if (!scanMembers || schema.uniqueItems !== true) return undefined;
+  const pttNodes = context.profile === 'fan' && path.at(-1) === 'ptt_nodes' && schemaNode(root, item).type === 'string';
+  const firstRows = useMemo(() => {
+    if (schema.uniqueItems !== true || (!scanMembers && !pttNodes)) return undefined;
     const rows = new Map();
     value.forEach((entry, index) => {
-      if (Number.isInteger(entry) && !rows.has(entry)) rows.set(entry, index);
+      if ((pttNodes ? typeof entry === 'string' : Number.isInteger(entry)) && !rows.has(entry)) rows.set(entry, index);
     });
     return rows;
-  }, [scanMembers, schema.uniqueItems, value]);
+  }, [scanMembers, pttNodes, schema.uniqueItems, value]);
   const rowContext = path.at(-1) === 'pin' ? { ...context, pinChoice: true }
-    : firstScanRows ? { ...context, firstScanRows } : context;
+    : firstRows ? { ...context, [pttNodes ? 'firstPttRows' : 'firstScanRows']: firstRows } : context;
   const editable = !context.readOnly;
   const minimum = schema.minItems ?? 0;
   const minimumError = (required || present) && value.length < minimum
@@ -353,7 +359,7 @@ function ArrayRows({ schema, value, present, required, update, context, path, na
       </li>)}
     </ol>
     {editable && <button ref={addControl} id={id} type="button" disabled={value.length >= (schema.maxItems ?? Infinity)}
-      {...fieldErrorAttributes(id, message)} data-config-array-label={name} data-config-array-error={minimumError}
+      {...fieldErrorAttributes(id, message)} data-config-label={name} data-config-issue={minimumError}
       onClick={() => {
         setIdentities([...identities, next.current++]);
         update([...value, scanMembers ? null : fieldDefault(root, item)]);

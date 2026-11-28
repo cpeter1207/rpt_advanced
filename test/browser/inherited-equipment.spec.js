@@ -23,6 +23,83 @@ const link = href => ({ href });
 const effective = href => href.replace('/configuration/', '/effective/');
 const etag = (kind, revision) => '"' + kind + '-' + revision + '"';
 
+test('a fan blocks duplicate PTT port keys and preserves their exact spelling after correction', async ({ page }) => {
+  const fans = site + 'fans/';
+  const member = fans + shared + '/';
+  const ports = api + '/configuration/ports/';
+  const fanProfile = api + '/profiles/fan/';
+  const fanSchema = api + '/schemas/fan/';
+  const upper = 'Hill /~North';
+  const lower = 'hill /~North';
+  const registered = [[port, upper], [outside, lower]];
+  const writes = [];
+  let settings = { ptt_nodes: [upper, lower], timing: { run_on_ms: 3000 } };
+  await installFixture(page, { resources: {
+    [api + '/']: { _links: { 'rpt:site': link(site), 'rpt:ports': link(ports), describedby: link(openapi) } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: { 'rpt:fans': link(fans) } },
+    [ports]: { configuration: { members: registered.map(([id]) => id) },
+      _links: { item: registered.map(([id]) => link(ports + id + '/')) } },
+    ...Object.fromEntries(registered.map(([id, key]) => [ports + id + '/', { id, key,
+      configuration: { name: key }, _links: { self: link(ports + id + '/') } }])),
+    [fans]: { configuration: { members: [shared] }, _links: { self: link(fans), item: [link(member)] } },
+    [fanProfile]: { profile: 'fan', _links: { describedby: link(fanSchema) } },
+    [fanSchema]: { type: 'object', title: 'fan', additionalProperties: false, required: ['configuration'],
+      properties: { configuration: $defs.fan }, $defs: { nodeName: $defs.nodeName } },
+    [openapi]: { servers: [{ url: api }], paths: {
+      '/configuration/site/fans/': { get: {} },
+      '/configuration/site/fans/{member}/': { get: {}, patch: {
+        parameters: [{ in: 'header', name: 'If-Match', required: true, schema: { type: 'string' } }],
+        requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
+      } },
+    } },
+  } });
+  await page.route('**' + effective(member), route => route.fulfill({ json: {
+    id: shared, key: 'standby', effective: { ptt_nodes: [], ...settings }, _links: { self: link(effective(member)) },
+  } }));
+  await page.route('**' + member, route => {
+    const request = route.request();
+    if (request.method() === 'GET') return route.fulfill({ headers: { ETag: etag('fan', writes.length) }, json: {
+      id: shared, key: 'standby', configuration: settings,
+      _links: { self: link(member), profile: link(fanProfile), 'rpt:effective': link(effective(member)) },
+    } });
+    if (request.method() !== 'PATCH') return route.fulfill({ status: 405 });
+    const patch = request.postDataJSON();
+    writes.push({ patch, match: request.headers()['if-match'] });
+    const requested = [...settings.ptt_nodes];
+    for (const { path, value } of patch) requested[Number(path.split('/').at(-1))] = value;
+    if (new Set(requested).size === requested.length) settings = { ...settings, ptt_nodes: requested };
+    else delete settings.ptt_nodes;
+    return route.fulfill({ status: 202, json: { desired_revision: 'fan-' + writes.length } });
+  });
+
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Equipment', 'Fans');
+  const nodes = panel.getByRole('group', { name: 'PTT nodes', exact: true });
+  const first = nodes.getByRole('textbox').nth(0);
+  const second = nodes.getByRole('textbox').nth(1);
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(first).toHaveValue(upper);
+  await expect(second).toHaveValue(lower);
+  await second.fill(upper);
+  await save.click();
+  const alert = panel.getByRole('alert');
+  await alert.getByRole('link', { name: /Row.*2/ }).press('Enter');
+  await expect(second).toBeFocused();
+  await expect(second).toHaveAttribute('aria-invalid', 'true');
+  expect(writes).toHaveLength(0);
+
+  await first.fill(lower);
+  await expect(alert).toHaveCount(0);
+  await expect(second).toHaveValue(upper);
+  expect(writes).toHaveLength(0);
+  await save.click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes).toEqual([{ match: etag('fan', 0), patch: [
+    { op: 'replace', path: '/configuration/ptt_nodes/0', value: lower },
+    { op: 'replace', path: '/configuration/ptt_nodes/1', value: upper },
+  ] }]);
+});
+
 async function installEquipment(page) {
   const sources = { sensorSource: $defs.sensorSource, nodeName: $defs.nodeName, messageTemplate: $defs.messageTemplate };
   const settings = { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object',

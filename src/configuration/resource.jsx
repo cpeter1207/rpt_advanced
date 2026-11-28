@@ -315,7 +315,8 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     if (!document || !fieldErrors.length) return;
     const remaining = fieldErrors.filter(field => {
       const control = document.getElementById(field.id);
-      return control && (!control.dataset.configArrayLabel || control.dataset.configArrayError);
+      return control && (control.dataset.configLabel === undefined || control.dataset.configIssue ||
+        (control.willValidate && !control.validity.valid));
     });
     if (remaining.length !== fieldErrors.length) {
       setFieldErrors(remaining);
@@ -451,9 +452,9 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     }
     const invalid = [];
     for (const input of form.elements) {
-      const { configArrayLabel, configArrayError } = input.dataset;
-      if (configArrayError) {
-        invalid.push({ id: input.id, name: configArrayLabel, message: configArrayError });
+      const { configLabel, configIssue } = input.dataset;
+      if (configIssue) {
+        invalid.push({ id: input.id, name: configLabel, message: configIssue });
       } else if (input.willValidate && !input.validity.valid) {
         invalid.push({
           id: input.id,
@@ -471,7 +472,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     void submit(method, form);
   };
   const updateFieldError = (id, input) => {
-    if (!fieldMessages.has(id)) return;
+    if (input?.dataset.configLabel !== undefined || !fieldMessages.has(id)) return;
     const remaining = fieldErrors.flatMap(field => {
       if (field.id !== id) return [field];
       return input && !input.validity.valid ? [{ ...field, message: fieldMessage(input, t) }] : [];
