@@ -74,6 +74,9 @@ export function createTalkHold(getSession) {
     owns(source) {
       return active?.source === source
     },
+    forget(source) {
+      if (active?.source === source) active = undefined
+    },
     stop(source, key) {
       if (!active || (source !== undefined && source !== active.source) ||
           (key !== undefined && key !== active.key)) return

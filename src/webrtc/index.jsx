@@ -5,7 +5,7 @@ import { createTalkHold, loadShortcut, loadToggleTalk, shortcutFromKey, storeSho
 
 const idle = { phase: "idle", talk: "idle", microphone: "idle" }
 const live = new Set(["connecting", "connected", "restarting", "lost"])
-const phaseFailures = new Set(["lost", "unavailable", "denied", "unauthorized"])
+const phaseWarnings = new Set(["lost", "restarting", "unavailable", "denied", "unauthorized"])
 const microphoneFailures = new Set(["denied", "unavailable", "ended"])
 
 /** Interactive browser audio and PTT for the currently selected HAL port. */
@@ -82,7 +82,11 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     }
     const session = new RadioSession({
       api, entry, scope, sessionsHref, getIceServers, onUnauthorized,
-      onChange: value => { if (owner.current === session) setState(value) },
+      onChange: value => {
+        if (owner.current !== session) return
+        if (value.closed || phaseWarnings.has(value.phase)) hold.forget("toggle")
+        setState(value)
+      },
     })
     owner.current = session
     void session.selectMicrophone(microphoneId)
@@ -112,7 +116,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
   const available = Boolean(sessionsHref && browserRtc)
   const connected = !state.closed && live.has(state.phase)
   const phaseText = available ? t("radio-phase-" + state.phase) : ""
-  const phaseFailure = phaseFailures.has(state.phase)
+  const phaseWarning = phaseWarnings.has(state.phase)
   const microphoneFailed = microphoneFailures.has(state.microphone)
   const microphoneWarning = microphoneFailed || state.microphone === "muted"
   const microphoneText = t("radio-microphone-" + state.microphone)
@@ -131,7 +135,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
           {t(connected ? "radio-disconnect" : "radio-connect-transmit")}
         </button>
       </div> : <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}
-      <p>{!phaseFailure && phaseText}<span aria-live="assertive">{phaseFailure && phaseText}</span></p>
+      <p>{!phaseWarning && phaseText}<span aria-live="assertive">{phaseWarning && phaseText}</span></p>
       {available && <div>
         <p id={shortcutHelp}>{recordingShortcut ? t("radio-shortcut-record") : shortcut
           ? t("radio-shortcut-current", { shortcut: shortcut.replace(/^Control\+/u, "Ctrl+") })
@@ -233,14 +237,6 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
           {t("radio-push-to-talk")}
         </button></p>
       </>}
-
-      {connected && <button type="button" aria-disabled={!state.canRestart}
-        onClick={() => {
-          hold.stop()
-          owner.current?.restart()
-        }}>
-        {t("controller-ui-option-action-restart")}
-      </button>}
     </section>
   )
 }

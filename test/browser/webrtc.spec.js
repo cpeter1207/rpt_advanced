@@ -2,6 +2,8 @@ import AxeBuilder from "@axe-core/playwright"
 import { expect, test } from "./runner.js"
 import { collection, installRadio, member, port } from "./radio-fixture.js"
 
+const captureAudio = { autoGainControl: false, echoCancellation: false }
+
 async function playWhenBlocked(page) {
   const play = page.getByRole("button", { name: "Play audio", exact: true })
   await expect(play).toBeVisible()
@@ -165,18 +167,23 @@ test("a lost status stream leaves active WebRTC audio and talk leases intact", a
   await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
 })
 
-test("browser ICE restart retires PTT and requires a fresh Ready before another request", async ({ page }) => {
+for (const mode of ["hold", "toggle"]) test(`ICE failure automatically retires PTT and requires fresh Ready in ${mode} mode`, async ({ page }) => {
+  const toggle = mode === "toggle"
   await installRadio(page)
   await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
 
   const button = name => page.getByRole("button", { name, exact: true })
   const radioState = () => page.evaluate(() => window.radioFixture.state())
+  if (toggle) await page.getByRole("checkbox", { name: "Toggle Push to Talk", exact: true }).check()
   const initial = page.waitForRequest(request => new URL(request.url()).pathname === collection && request.method() === "POST")
   await button("Connect to transmit").click()
   const initialOffer = (await initial).postDataJSON().offer
   const talk = button("Push to Talk")
-  await holdKey(page, talk)
+  if (toggle) {
+    await expect(talk).toBeEnabled()
+    await talk.press("Enter")
+  } else await holdKey(page, talk)
   await expect.poll(async () => (await radioState()).requests.length).toBe(1)
   await page.evaluate(() => window.radioFixture.grants())
   await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
@@ -184,10 +191,10 @@ test("browser ICE restart retires PTT and requires a fresh Ready before another 
   await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(0)
 
   const restarted = page.waitForResponse(response => new URL(response.url()).pathname === member &&
-    response.request().method() === "PUT" && response.request().postDataJSON().action === "restart")
-  // Restart from the held state without first moving focus off Push to Talk.
-  await button("Restart ICE").evaluate(control => control.click())
+    response.request().method() === "PUT" && response.request().postDataJSON().action === "restart", { timeout: 5000 })
+  await page.evaluate(() => window.radioFixture.setIceFailure(true))
   const response = await restarted
+  await expect(button("Restart ICE")).toHaveCount(0)
   const restartedOffer = response.request().postDataJSON()
   expect(restartedOffer).toMatchObject({ action: "restart", ice_generation: "1" })
   const fragment = sdp => sdp.match(/^a=ice-ufrag:([^\r\n]+)/m)?.[1]
@@ -196,17 +203,28 @@ test("browser ICE restart retires PTT and requires a fresh Ready before another 
   expect(fragment(restartedOffer.offer)).not.toBe(fragment(initialOffer))
   expect((await response.json()).ice_generation).toBe("2")
   await expect(talk).toBeDisabled()
+  await expect(page.locator(".console-panel [aria-live=assertive]").filter({
+    hasText: "Audio connection interrupted. Restoring audio.",
+  })).toBeVisible()
   await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1"])
   expect((await radioState()).microphoneEnabled).toBe(false)
-  await page.keyboard.up("Enter")
 
+  await page.evaluate(() => window.radioFixture.setIceFailure(false))
+  await expect(talk).toBeDisabled()
   await page.evaluate(() => window.radioFixture.ready())
   await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
   await expect(talk).toBeEnabled()
   expect(await radioState()).toMatchObject({ microphoneRequests: 1, microphoneEnabled: false, requests: [{ ice_generation: "1" }] })
-  await holdKey(page, talk, "Space")
+  if (toggle) {
+    await expect(talk).toHaveAttribute("aria-pressed", "false")
+    await talk.press("Space")
+  } else {
+    await page.keyboard.up("Enter")
+    await holdKey(page, talk, "Space")
+  }
   await expect.poll(async () => (await radioState()).requests.map(({ ice_generation }) => ice_generation)).toEqual(["1", "2"])
-  await page.keyboard.up("Space")
+  if (toggle) await talk.press("Space")
+  else await page.keyboard.up("Space")
   const closed = page.waitForResponse(response => response.request().method() === "DELETE" &&
     new URL(response.url()).pathname === member && new URL(response.url()).searchParams.get("ice_generation") === "2")
   await button("Disconnect").click()
@@ -297,7 +315,7 @@ test("microphone permission denial leaves audio playable and allows a keyboard r
   await expect(warning).toHaveCount(0)
   await expect(button("Push to Talk")).toBeFocused()
   await page.keyboard.press("Tab")
-  await expect(button("Restart ICE")).toBeFocused()
+  await expect(button("Pause status updates")).toBeFocused()
   expect((await radioState()).requests).toHaveLength(0)
   await expect(button("Pause audio")).toHaveCount(0)
   await button("Disconnect").press("Enter")
@@ -646,10 +664,10 @@ test("Radio selects audio devices without opening a microphone until connected",
 
   await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
   await expect(radio.getByRole("button", { name: "Push to Talk", exact: true })).toBeEnabled()
-  expect((await state()).captureOptions).toEqual([{ audio: { deviceId: { exact: "test-input" } } }])
+  expect((await state()).captureOptions).toEqual([{ audio: { ...captureAudio, deviceId: { exact: "test-input" } } }])
   await input.selectOption({ label: "System default" })
   await expect.poll(async () => (await state()).captureOptions).toEqual([
-    { audio: { deviceId: { exact: "test-input" } } }, { audio: true },
+    { audio: { ...captureAudio, deviceId: { exact: "test-input" } } }, { audio: captureAudio },
   ])
   expect((await state()).requests).toEqual([])
 })
@@ -707,7 +725,7 @@ test("Radio uses system audio when the browser cannot enumerate or route devices
   await expect(radio.getByRole("combobox", { name: "Microphone input" })).toBeDisabled()
   await radio.getByRole("button", { name: "Connect to transmit" }).click()
   await expect(radio.getByRole("button", { name: "Push to Talk" })).toBeEnabled()
-  expect(await page.evaluate(() => window.radioFixture.state().captureOptions)).toEqual([{ audio: true }])
+  expect(await page.evaluate(() => window.radioFixture.state().captureOptions)).toEqual([{ audio: captureAudio }])
   const closed = page.waitForResponse(response =>
     new URL(response.url()).pathname === member && response.request().method() === "DELETE")
   await radio.getByRole("button", { name: "Disconnect", exact: true }).click()

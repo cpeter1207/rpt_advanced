@@ -124,6 +124,12 @@ export async function installRadio(page, { statusSnapshot, denyMicrophone = fals
         return answer
       },
       ready,
+      setIceFailure(failed) {
+        // Change the reported state while retaining the real peer for an ICE re-offer.
+        if (failed) Object.defineProperty(consolePeer, "iceConnectionState", { configurable: true, value: "failed" })
+        else delete consolePeer.iceConnectionState
+        consolePeer.dispatchEvent(new Event("iceconnectionstatechange"))
+      },
       async candidate(candidate) {
         await peer.addIceCandidate(candidate === null ? null : { candidate, sdpMid: peer.getTransceivers()[0].mid })
       },

@@ -1129,3 +1129,101 @@ test("expired authorization during a lease mutes and releases before notifying t
     owner.close()
   }
 })
+
+
+test("transport failure restarts the same session once and requires a fresh Ready to talk", async () => {
+  const state = fixture()
+  const { owner, peer, track, writes } = state
+  const restarts = () => writes.filter(({ body }) => body?.action === "restart")
+  try {
+    const { control } = await leaseTalk(state)
+    peer.connectionState = "failed"
+    peer.dispatchEvent(new Event("connectionstatechange"))
+    peer.dispatchEvent(new Event("iceconnectionstatechange"))
+    assert.equal(track.enabled, false)
+    assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+    assert.equal(owner.view().phase, "restarting")
+    await until(() => peer.remoteDescription?.sdp === "remote-restart")
+    assert.deepEqual(restarts().map(({ method, target, body }) => [method, target, body.ice_generation]),
+      [["PUT", "/session/", "1"]])
+    peer.connectionState = "connected"
+    peer.dispatchEvent(new Event("connectionstatechange"))
+    control.receive({ type: "ready", ice_generation: "1", binding: "retired" })
+    assert.equal(owner.startTalk(), false)
+    control.receive({ type: "ready", ice_generation: "2", binding: "fresh" })
+    assert.equal(owner.view().canTalk, true)
+    assert.equal(track.enabled, false)
+    assert.equal(restarts().length, 1)
+  } finally {
+    owner.close()
+    peer.channels.control?.finishClosing()
+  }
+})
+
+test("a brief ICE disconnect recovers naturally, persistent loss restarts once then expires", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const { owner, peer, writes } = fixture()
+  const poll = async at => {
+    now = at
+    t.mock.timers.tick(150)
+    await new Promise(setImmediate)
+  }
+  const ice = state => {
+    peer.iceConnectionState = state
+    peer.dispatchEvent(new Event("iceconnectionstatechange"))
+  }
+  const restarts = () => writes.filter(({ body }) => body?.action === "restart")
+  try {
+    await owner.connect("receive_only")
+    await poll(150)
+    peer.channels.control.receive({ type: "ready", ice_generation: "1", binding: "initial" })
+    ice("disconnected")
+    await poll(800)
+    assert.equal(restarts().length, 0)
+    ice("connected")
+    await poll(8_000)
+    assert.equal(owner.view().phase, "connected")
+    assert.equal(restarts().length, 0)
+
+    ice("disconnected")
+    await poll(10_000)
+    ice("disconnected")
+    await poll(13_000)
+    assert.equal(restarts().length, 1)
+    assert.equal(owner.view().phase, "restarting")
+    ice("failed")
+    await poll(34_000)
+    assert.equal(owner.view().closed, true)
+    assert.equal(restarts().length, 1)
+    assert.deepEqual(writes.filter(({ method }) => method === "DELETE").map(({ target }) => target),
+      ["/session/?ice_generation=2"])
+  } finally {
+    owner.close()
+  }
+})
+
+test("ICE that reconnects before the initial Ready keeps its original generation", async (t) => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const { owner, peer, writes } = fixture()
+  try {
+    await owner.connect("receive_only")
+    t.mock.timers.tick(150)
+    await new Promise(setImmediate)
+    for (const state of ["disconnected", "connected"]) {
+      peer.iceConnectionState = state
+      peer.dispatchEvent(new Event("iceconnectionstatechange"))
+    }
+    now = 6_000
+    t.mock.timers.tick(150)
+    await new Promise(setImmediate)
+    assert.equal(writes.some(({ body }) => body?.action === "restart"), false)
+    peer.channels.control.receive({ type: "ready", ice_generation: "1", binding: "initial" })
+    assert.equal(owner.view().phase, "connected")
+  } finally {
+    owner.close()
+  }
+})

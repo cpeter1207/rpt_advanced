@@ -5,6 +5,7 @@ import { coordinate, Talk } from "./talk.js"
 const PROTOCOL = "rptadv.webrtc.v1"
 const HANDSHAKE_TIMEOUT = 20_000
 const AUTH_RENEW_INTERVAL = 30_000
+const DISCONNECTED_GRACE = 5_000
 const CONTROL_CLOSE_TIMEOUT = 250
 const controlLimit = 4096
 const usableIce = new Set(["connected", "completed"])
@@ -238,7 +239,8 @@ export class RadioSession {
   async #step() {
     const round = this.#round
     const session = this.#session
-    if (!round || !session || round.busy || this.#closed || this.#updating) return
+    if (!round || !session || this.#closed || this.#updating) return
+    if (this.#recoverIfDue(round) || round.busy) return
     if (!round.ready && this.#now() >= round.deadline) {
       this.close("unavailable")
       return
@@ -310,28 +312,46 @@ export class RadioSession {
       usableIce.has(this.#peer?.iceConnectionState) && this.#control?.readyState === "open" && this.#timing?.readyState === "open"
   }
 
+  #recoverIfDue(round) {
+    if (round.recoverAt === undefined || this.#now() < round.recoverAt ||
+        round.abort.signal.aborted || !this.#session || this.#updating) return false
+    if (this.view().canRestart) void this.restart()
+    else this.close("lost")
+    return true
+  }
+
   #sync() {
     if (this.#closed) return
     const ice = this.#peer?.iceConnectionState
+    const transport = this.#peer?.connectionState
     const round = this.#round
-    if (ice === "closed") {
+    if (ice === "closed" || transport === "closed") {
       this.close("lost")
       return
     }
     const ready = usableIce.has(ice)
-    if (ice === "failed" || ice === "disconnected" || this.#peer?.connectionState === "failed" ||
-        (this.#phase === "connected" && !ready)) {
-      this.#phase = "lost"
-      this.talk.stop()
-      this.timeline.resetSamples()
-    } else if (ready && round?.answer && round.binding && !round.abort.signal.aborted &&
-        this.#control?.readyState === "open" && this.#timing?.readyState === "open") {
-      this.#phase = "connected"
-      round.ready = true
-      if (this.#direction === "transceive") {
-        this.talk.ready(round.generation, round.binding)
-        if (this.#micState === "idle" && !this.browser.page?.hidden) this.openMicrophone()
+    const failed = ice === "failed" || transport === "failed"
+    if (failed || ice === "disconnected" || transport === "disconnected" || (round?.ready && !ready)) {
+      // Allow one recovery per outage. A restarted generation must prove readiness
+      // before it may restart again; its handshake deadline handles sustained failure.
+      if (round && !round.abort.signal.aborted && (round.generation === "1" || round.ready)) {
+        this.#phase = "lost"
+        this.talk.stop()
+        this.timeline.resetSamples()
+        if (failed) round.recoverAt = this.#now()
+        else round.recoverAt ??= this.#now() + DISCONNECTED_GRACE
+        if (this.#recoverIfDue(round)) return
       }
+    } else if (ready && round && !round.abort.signal.aborted) {
+      round.recoverAt = undefined
+      if (round.answer && round.binding && this.#control?.readyState === "open" && this.#timing?.readyState === "open") {
+        this.#phase = "connected"
+        round.ready = true
+        if (this.#direction === "transceive") {
+          this.talk.ready(round.generation, round.binding)
+          if (this.#micState === "idle" && !this.browser.page?.hidden) this.openMicrophone()
+        }
+      } else if (this.#phase === "lost") this.#phase = "connecting"
     }
     this.#emit()
   }
