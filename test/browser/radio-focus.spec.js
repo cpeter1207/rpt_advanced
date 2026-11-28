@@ -1,5 +1,5 @@
 import { expect, test } from "./runner.js"
-import { installRadio, port } from "./radio-fixture.js"
+import { installRadio, member, port } from "./radio-fixture.js"
 
 test("Radio Connect to transmit paints a high-contrast focus indicator with enlarged text", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
@@ -124,4 +124,42 @@ test("keyboard reaches a fully visible Push to Talk with enlarged text and relea
   } finally {
     await page.keyboard.up("Space")
   }
+})
+
+test("leaving Push to Talk releases a granted shortcut while both keys remain held", async ({ page }) => {
+  await installRadio(page)
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const radio = page.getByRole("region", { name: "Radio connection", exact: true })
+  const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
+  const volume = radio.getByRole("slider", { name: "Playback volume", exact: true })
+  const state = () => page.evaluate(() => window.radioFixture.state())
+  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await expect(talk).toBeEnabled()
+  await talk.focus()
+  await page.keyboard.down("Control")
+  await page.keyboard.down("Space")
+  try {
+    await expect.poll(async () => (await state()).requests.length).toBe(1)
+    await page.evaluate(() => window.radioFixture.grants())
+    await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+    await page.evaluate(() => window.radioFixture.observe())
+    await expect.poll(async () => (await state()).leases.length).toBeGreaterThan(0)
+
+    await volume.focus()
+    await expect(volume).toBeFocused()
+    expect((await state()).microphoneEnabled).toBe(false)
+    await expect.poll(async () => (await state()).releases.map(({ grant }) => grant)).toEqual(["1"])
+    await talk.focus()
+    await page.keyboard.down("Space")
+    expect((await state()).requests).toHaveLength(1)
+  } finally {
+    await page.keyboard.up("Space")
+    await page.keyboard.up("Control")
+  }
+  const closed = page.waitForResponse(response =>
+    new URL(response.url()).pathname === member && response.request().method() === "DELETE")
+  await radio.getByRole("button", { name: "Disconnect", exact: true }).click()
+  await closed
+  await page.unrouteAll({ behavior: "wait" })
 })

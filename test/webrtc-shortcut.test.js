@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createTalkHold, loadShortcut, storeShortcut, watchShortcut } from "../src/webrtc/shortcut.js"
+import { createTalkHold, loadShortcut, shortcutFromKey, storeShortcut, watchShortcut } from "../src/webrtc/shortcut.js"
 
 function radioPage(t) {
   const settings = new Map()
@@ -54,6 +54,19 @@ test("a saved shortcut releases when the tab hides and key repeat cannot restart
   page.key("keydown", "k", chord)
   page.key("keyup", "k", chord)
   assert.deepEqual(page.calls, ["start", "stop", "start", "stop"])
+})
+
+test("a recorded function key survives reopening and releases push-to-talk on keyup", t => {
+  const page = radioPage(t)
+  const shortcut = shortcutFromKey({ key: "F8", code: "F8" })
+  assert.equal(shortcut, "F8")
+  storeShortcut(shortcut)
+  page.open()
+  assert.equal(page.key("keydown", "F8", { code: "F8" }), false)
+  assert.equal(page.key("keydown", "F8", { code: "F8", repeat: true }), false)
+  assert.deepEqual(page.calls, ["start"])
+  assert.equal(page.key("keyup", "F8", { code: "F8" }), false)
+  assert.deepEqual(page.calls, ["start", "stop"])
 })
 
 test("disabling a recorded shortcut stays disabled on reopening the Radio page", t => {

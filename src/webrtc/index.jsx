@@ -220,11 +220,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
             event.preventDefault()
             hold.stop("button", event.key)
           }}
-          onBlur={() => {
-            hold.stop("button")
-            hold.stop("pointer")
-            hold.stop("toggle")
-          }}
+          onBlur={() => hold.stop()}
           onClick={event => {
             if (!toggleTalk) return
             if (hold.owns("toggle")) {
