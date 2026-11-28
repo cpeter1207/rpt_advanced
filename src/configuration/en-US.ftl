@@ -75,6 +75,7 @@ config-pending-activation = Waiting for activation of this revision.
 config-recovery = The controller reports an activation or storage problem.
 config-newer-revision = A newer desired revision was reported.
 config-stale-current = Changes on the controller since this draft was opened
+config-stale-removed = Removed
 config-stale-same = The public settings look the same. The controller revision changed.
 config-review-current = Review draft against current values
 config-credential = Credential

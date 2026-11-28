@@ -884,3 +884,51 @@ test("Overview distinguishes an unknown alarm condition from a healthy latched a
   await expect(alarm.getByRole("cell")).toHaveText(["Yes", "Yes", "No", "Yes"]);
   await expect(refresh).toBeFocused();
 });
+
+test("Overview keeps same-key site and port sensor readings under their own table captions", async ({ page }) => {
+  const siteSensor = "419334bf-e4c2-4437-b816-98ebbece3ed3";
+  const portSensor = "8171a948-71a5-45b9-95f9-5a0124085e35";
+  const reading = (value, name) => ({
+    key: "sense", ...(name && { name }), quality: "valid", observed_at_ms: 10, value,
+    smoothed: value, minimum: value, minimum_at_ms: 10, maximum: value, maximum_at_ms: 10,
+  });
+  let portLabel = "Port gauge radio";
+  await installFixture(page, {
+    statusSnapshot: (selection, cut) => {
+      if (selection.site) cut.status.site.equipment = { [siteSensor]: reading(5, "Site gauge") };
+      if (selection.ports.includes(port)) cut.status.ports[port].equipment = {
+        [portSensor]: reading(10, portLabel),
+      };
+      return cut;
+    },
+  });
+
+  await page.goto("/");
+  const main = page.getByRole("main");
+  const table = (name) => main.getByRole("table", { name, exact: true });
+  const value = (sensor) => sensor.getByRole("row").filter({
+    has: page.getByRole("rowheader", { name: "Value", exact: true }),
+  }).getByRole("cell");
+  const site = table("Site gauge");
+  const override = table("Port gauge radio");
+  await expect(value(site)).toHaveText("5");
+  await expect(override).toHaveCount(0);
+  await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
+  await expect(value(override)).toHaveText("10");
+  await expect(value(site)).toHaveText("5");
+  const spoken = await override.evaluate(async element => {
+    const { readStructure } = await import("/test/browser/reader.js");
+    return readStructure(element);
+  });
+  expect(spoken.join("\n")).toMatch(/Port gauge radio.*row\s*header, Value.*\b10\b/is);
+
+  portLabel = undefined;
+  const refresh = main.getByRole("button", { name: "Refresh status" });
+  await refresh.press("Space");
+  await expect(value(table("sense"))).toHaveText("10");
+  await expect(override).toHaveCount(0);
+  await expect(value(site)).toHaveText("5");
+  await expect(refresh).toBeFocused();
+  await expect(main).not.toContainText(siteSensor);
+  await expect(main).not.toContainText(portSensor);
+});

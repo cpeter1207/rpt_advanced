@@ -122,9 +122,9 @@ function Difference({ rows, t, Heading, heading = 'config-stale-current' }) {
   const reference = t('config-controller-reference');
   return <section>
     <Heading>{t(heading)}</Heading>
-    {rows.length ? <dl>{rows.map(({ path, value }) => <div key={path}>
+    {rows.length ? <dl>{rows.map(({ op, path, value }) => <div key={path}>
       <dt><code>{path.split('/').map(token => publicSettingText(token, reference)).join('/')}</code></dt>
-      <dd>{value === undefined ? t('config-not-set') : <pre>{publicSettingPreview(value, reference, 2)}</pre>}</dd>
+      <dd>{op === 'remove' ? t('config-stale-removed') : <pre>{publicSettingPreview(value, reference, 2)}</pre>}</dd>
     </div>)}</dl> : <p>{t('config-stale-same')}</p>}
   </section>;
 }

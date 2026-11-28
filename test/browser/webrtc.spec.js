@@ -1022,3 +1022,68 @@ test("Radio uses system audio when the browser cannot enumerate or route devices
   await closed
   await page.unrouteAll({ behavior: "wait" })
 })
+
+test("microphone permission reveals selectable audio devices", async ({ page }) => {
+  await installRadio(page)
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.mediaDevices, "enumerateDevices", {
+      value: async () => window.radioFixture.state().microphoneRequests > 0 ? [
+        { kind: "audioinput", deviceId: "test-input", label: "USB microphone" },
+        { kind: "audiooutput", deviceId: "test-output", label: "Desk speaker" },
+      ] : [{ kind: "audioinput", deviceId: "", label: "", groupId: "" }],
+    })
+    window.selectedSpeakers = []
+    Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", {
+      value: async id => { window.selectedSpeakers.push(id) },
+    })
+  })
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const radio = page.getByRole("region", { name: "Radio connection", exact: true })
+  const input = radio.getByRole("combobox", { name: "Microphone input" })
+  const output = radio.getByRole("combobox", { name: "Speaker output" })
+  const state = () => page.evaluate(() => window.radioFixture.state())
+  await expect(input).toBeDisabled()
+  await expect(input.locator("option:checked")).toHaveText("System default")
+  await expect(output).toHaveCount(0)
+  expect((await state()).microphoneRequests).toBe(0)
+
+  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
+  await expect(input.getByRole("option", { name: "USB microphone", exact: true })).toHaveCount(1)
+  await expect(output.getByRole("option", { name: "Desk speaker", exact: true })).toHaveCount(1)
+  expect((await state()).captureOptions).toEqual([{ audio: captureAudio }])
+
+  await output.selectOption({ label: "Desk speaker" })
+  await expect(output.locator("option:checked")).toHaveText("Desk speaker")
+  expect(await page.evaluate(() => window.selectedSpeakers)).toEqual(["test-output"])
+  expect((await state()).microphoneRequests).toBe(1)
+  await input.selectOption({ label: "USB microphone" })
+  await expect.poll(async () => (await state()).captureOptions).toEqual([
+    { audio: captureAudio }, { audio: { ...captureAudio, deviceId: { exact: "test-input" } } },
+  ])
+  expect((await state()).requests).toEqual([])
+})
+
+test("a port still has Diagnostics when this browser has no WebRTC audio", async ({ page }) => {
+  await installRadio(page)
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "RTCPeerConnection", { value: undefined, configurable: true })
+  })
+  const sessionRequests = []
+  page.on("request", request => {
+    if (new URL(request.url()).pathname.startsWith(collection)) sessionRequests.push(request.method())
+  })
+
+  await page.goto("/?port=" + port)
+  const radio = page.getByRole("region", { name: "Radio connection", exact: true })
+  const unavailable = radio.getByText("WebRTC audio is unavailable in this browser.", { exact: true })
+  await expect(unavailable).toBeVisible()
+  await expect(radio.getByRole("button", { name: "Connect to transmit", exact: true })).toHaveCount(0)
+  await expect(radio.getByRole("button", { name: "Push to Talk", exact: true })).toHaveCount(0)
+  await page.getByRole("link", { name: "Diagnostics", exact: true }).press("Enter")
+  await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeFocused()
+  await expect(page.getByRole("combobox", { name: "Site or port", exact: true })).toHaveValue(port)
+  await expect(unavailable).toBeVisible()
+  expect(await page.evaluate(() => window.radioFixture.state().microphoneRequests)).toBe(0)
+  expect(sessionRequests).toEqual([])
+})
