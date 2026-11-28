@@ -42,6 +42,31 @@ export function meterQuality(reading, age, stale) {
   return reading.quality ?? 'unavailable';
 }
 
+/** Physical provider observations describe one block and do not supply a held peak. */
+export function physicalAudioReading(port, cut, channel, now, stale) {
+  const audio = port?.radio?.physical_audio;
+  if (!audio || !Object.hasOwn(audio, channel)) return;
+  if (audio.quality !== 'valid') {
+    const quality = ['stale', 'fault', 'warming'].includes(audio.quality) ? audio.quality : 'unavailable';
+    return { quality, clip: quality };
+  }
+  const age = decimal(audio.monotonic_ms) === null ? null : readingAge(cut, audio, now);
+  const sample = audio[channel];
+  if (age === null || ![sample?.peak, sample?.rms].every(value => Number.isFinite(value) && value >= 0)) {
+    return { quality: 'unavailable', clip: 'unavailable' };
+  }
+  const freshness = Number.isSafeInteger(audio.freshness_ms) && audio.freshness_ms > 0 ? audio.freshness_ms : 1500;
+  if (stale || age > freshness) return { quality: 'stale', clip: 'stale' };
+  const rails = channel === 'rx_input' || channel === 'rx_output' ? audio[channel + '_rail_samples'] : undefined;
+  const clips = Number.isSafeInteger(rails) && rails >= 0 ? BigInt(rails) : decimal(rails);
+  const db = value => value > 0 ? 20 * Math.log10(value) : undefined;
+  return {
+    quality: sample.peak === 0 && sample.rms === 0 ? 'silence' : 'valid',
+    peak: db(sample.peak), rms: db(sample.rms),
+    clip: clips === null ? 'unavailable' : clips > 0n ? 'clipping' : 'clear',
+  };
+}
+
 /** Display only a delivered window, unless the feed must use labeled raw levels. */
 export function playbackLevels(reading, timing) {
   if (timing.eligible) return { alignment: 'aligned', reading: timing.eligible.reading };

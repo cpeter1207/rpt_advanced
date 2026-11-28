@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadSnapshot, selectStatusUrl, statusSelection, statusStream } from '../src/status/wire.js';
-import { meterQuality, meterStages, playbackLevels } from '../src/status/levels.js';
+import { meterQuality, meterStages, physicalAudioReading, playbackLevels } from '../src/status/levels.js';
 
 const origin = 'https://console.example';
 const port = '361c602c-7664-4600-990d-6bd6cae4b32c';
@@ -457,4 +457,38 @@ test('a restarted WebRTC media epoch replaces the held meter for an unchanged gr
   };
   const updated = stream({ type: 'meters', seq: '5', boot_id: 'boot', data: [next] }, 403);
   assert.equal(updated.cut.status.ports[port].meters[key], next);
+});
+
+test('physical tuning uses latest-block amplitudes and only sample-local clipping evidence', () => {
+  const cut = { clock: { monotonicMs: 1600n, at: 20 }, monotonic_ms: '1600' };
+  const physical_audio = {
+    quality: 'valid', monotonic_ms: '1500',
+    rx_input: { peak: 0.5, rms: 0.25 }, rx_output: { peak: 1, rms: 0.5 },
+    tx_program: { peak: 0, rms: 0 }, tx_output: { peak: 1, rms: 0.5 },
+    rx_input_rail_samples: 0, rx_output_rail_samples: '7',
+    device_input_clip_sample_count: '900', device_output_clip_sample_count: '800',
+  };
+  const sample = channel => physicalAudioReading({ radio: { physical_audio } }, cut, channel, 21, false);
+  assert.deepEqual(sample('rx_input'), { quality: 'valid', peak: 20 * Math.log10(0.5),
+    rms: 20 * Math.log10(0.25), clip: 'clear' });
+  assert.deepEqual(sample('rx_output'), { quality: 'valid', peak: 0,
+    rms: 20 * Math.log10(0.5), clip: 'clipping' });
+  assert.deepEqual(sample('tx_program'), { quality: 'silence', peak: undefined, rms: undefined, clip: 'unavailable' });
+  assert.deepEqual(sample('tx_output'), { quality: 'valid', peak: 0,
+    rms: 20 * Math.log10(0.5), clip: 'unavailable' });
+});
+
+test('physical tuning respects source quality, exact sample time and an advertised freshness limit', () => {
+  const cut = { clock: { monotonicMs: 1600n, at: 20 }, monotonic_ms: '1600' };
+  const physical_audio = { quality: 'valid', monotonic_ms: '1500', rx_input: { peak: 1, rms: 0.5 } };
+  const sample = (overrides, now = 21, stale = false) => physicalAudioReading(
+    { radio: { physical_audio: { ...physical_audio, ...overrides } } }, cut, 'rx_input', now, stale);
+  assert.deepEqual(sample({ quality: 'unavailable' }), { quality: 'unavailable', clip: 'unavailable' });
+  assert.deepEqual(sample({ quality: 'stale' }), { quality: 'stale', clip: 'stale' });
+  assert.deepEqual(sample({}, 1421), { quality: 'stale', clip: 'stale' });
+  assert.deepEqual(sample({ freshness_ms: 50 }), { quality: 'stale', clip: 'stale' });
+  assert.deepEqual(sample({}, 21, true), { quality: 'stale', clip: 'stale' });
+  assert.deepEqual(sample({ monotonic_ms: null }), { quality: 'unavailable', clip: 'unavailable' });
+  assert.deepEqual(sample({ rx_input: null }), { quality: 'unavailable', clip: 'unavailable' });
+  assert.equal(physicalAudioReading({ radio: {} }, cut, 'rx_input', 21, false), undefined);
 });

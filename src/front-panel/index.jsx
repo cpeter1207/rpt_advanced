@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { useClock } from "../status/display.jsx";
-import { meterQuality, meterReading, readingAge } from "../status/levels.js";
+import { meterQuality, meterReading, physicalAudioReading, readingAge } from "../status/levels.js";
 import "./panel.css";
 
 const receiveMeters = [
@@ -53,12 +53,12 @@ function transmitIndicators(port, stale) {
 
 const tuningRows = new Map([
   ["rx-audio", { meters: [
-    { label: "input", chain: "local_rx", stage: "device_input" },
-    { label: "output", chain: "local_rx", stage: "provider_output" },
+    { label: "input", chain: "local_rx", stage: "device_input", physical: "rx_input" },
+    { label: "output", chain: "local_rx", stage: "provider_output", physical: "rx_output" },
   ] }],
   ["tx-audio", { meters: [
-    { label: "input", chain: "local_tx", stage: "programme" },
-    { label: "output", chain: "local_tx", stage: "device_output" },
+    { label: "input", chain: "local_tx", stage: "programme", physical: "tx_program" },
+    { label: "output", chain: "local_tx", stage: "device_output", physical: "tx_output" },
   ] }],
   ["peer-audio", { meters: [{ label: "link", chain: "local_tx", stage: "link_mix_input" }] }],
   ["rx-signaling", { indicators: receiveIndicators }],
@@ -91,14 +91,14 @@ function IndicatorTable({ group, entries, t, name }) {
   </table>;
 }
 
-function Level({ value, quality, number, t }) {
+function Level({ value, quality, number, t, lastBlock }) {
   const fresh = quality === "valid" || quality === "silence";
   const numeric = fresh && Number.isFinite(value);
   const label = numeric ? t("front-panel-level", { value: number.format(value) })
     : t("front-panel-" + (quality === "silence" ? "silence" : impairment.has(quality) ? quality : "unavailable"));
   return <>
     <meter aria-hidden="true" min={-60} max={0} value={numeric ? Math.max(-60, Math.min(0, value)) : -60} />
-    <span>{label}</span>
+    <span>{lastBlock && fresh ? t("front-panel-last-block", { level: label }) : label}</span>
   </>;
 }
 
@@ -118,18 +118,20 @@ function MeterTable({ group, definition, cut, port, now, stale, number, t, name 
       <th scope="col">{t("front-panel-peak")}</th>
       <th scope="col">{t("front-panel-clipping")}</th>
     </tr></thead>
-    <tbody>{definition.map(({ label, chain, stage }) => {
+    <tbody>{definition.map(({ label, chain, stage, physical }) => {
       const reading = meterReading(port, chain, stage);
       const quality = meterQuality(reading, readingAge(cut, reading, now), stale);
       const peak = reading?.peak_hold_dbfs;
-      // The producer counts a clipped sample at full scale. Its held peak bounds
-      // the indicator to the producer's hold interval, even after joining a feed.
-      const clip = clippingState(peak, quality);
+      const heldPeak = (quality === "valid" || quality === "silence") && Number.isFinite(peak);
+      const raw = physical && !heldPeak && physicalAudioReading(port, cut, physical, now, stale);
+      const latest = raw && (!reading || raw.quality === "valid" || raw.quality === "silence");
+      // The held peak bounds this indicator to the producer's hold interval.
+      const values = latest ? raw : { rms: reading?.rms_dbfs, peak, quality, clip: clippingState(peak, quality) };
       return <tr key={label}>
         <th scope="row">{t("front-panel-" + label)}</th>
-        <td><Level value={reading?.rms_dbfs} quality={quality} number={number} t={t} /></td>
-        <td><Level value={peak} quality={quality} number={number} t={t} /></td>
-        <td><Lamp state={clip} t={t} /></td>
+        <td><Level value={values.rms} quality={values.quality} number={number} t={t} /></td>
+        <td><Level value={values.peak} quality={values.quality} number={number} t={t} lastBlock={latest} /></td>
+        <td><Lamp state={values.clip} t={t} /></td>
       </tr>;
     })}</tbody>
   </table>;

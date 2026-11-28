@@ -38,3 +38,4 @@ front-panel-tuning-indicators = Signals
 front-panel-input = Input
 front-panel-output = Output
 front-panel-link = Link
+front-panel-last-block = Last block { $level }
