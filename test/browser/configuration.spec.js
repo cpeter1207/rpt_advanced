@@ -1458,7 +1458,7 @@ test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) =
   expect(operations[0].path).not.toBe(operations[1].path);
 });
 
-test('Radio declines DTMF when the active owner changed', async ({ page }) => {
+test('Radio keeps unsent DTMF when the active owner changed', async ({ page }) => {
   const { operations, updateOwner } = await installPortManagement(page, undefined, { dtmf: true });
   await page.goto('/?port=' + portId);
   const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
@@ -1466,13 +1466,14 @@ test('Radio declines DTMF when the active owner changed', async ({ page }) => {
   updateOwner({ revision: 2, generation: 4 });
   await digits.press('Enter');
   await expect(page.getByRole('alert')).toContainText('the active configuration changed');
-  await expect(digits).toHaveValue('');
+  await expect(digits).toHaveValue('*806#');
   expect(operations).toHaveLength(0);
 
-  await digits.fill('*806#');
   await digits.press('Enter');
   await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  await expect(digits).toHaveValue('');
   expect(operations).toHaveLength(1);
+  expect(operations[0].body.action.digits).toBe('*806#');
   expect(operations[0].body.expected_active_revision).toBe('fixture-2');
 });
 
