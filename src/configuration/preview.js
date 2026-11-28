@@ -37,30 +37,41 @@ export function createSettingsPreview({ api, entry, collection, report, canApply
     uncertain = false;
   }
 
-  function accept(resource) {
-    if (resource.body?.phase !== 'applied' || !strongValidator.test(resource.etag ?? '')) {
+  function accept(resource, restoring = false) {
+    const phase = resource.body?.phase;
+    if ((phase !== 'applied' && !(restoring && phase === 'restoring'))
+        || !strongValidator.test(resource.etag ?? '')) {
       throw new HalError('invalid_response', resource.status);
     }
     etag = resource.etag;
     uncertain = false;
   }
 
-  async function recoverMember() {
+  async function recoverMember(restoring) {
     if (!uncertain) return;
     try {
-      accept(await api.get(member, { signal: AbortSignal.timeout(requestDeadline) }));
+      accept(await api.get(member, { signal: AbortSignal.timeout(requestDeadline) }), restoring);
     } catch (error) {
       if (!gone(error)) throw error;
       forget();
     }
   }
 
+  async function removeMember() {
+    if (!etag) return;
+    uncertain = true;
+    await api.write(entry, member, 'DELETE', { etag, signal: AbortSignal.timeout(requestDeadline) });
+  }
+
   async function restore() {
     try {
-      await recoverMember();
-      if (etag) {
-        uncertain = true;
-        await api.write(entry, member, 'DELETE', { etag, signal: AbortSignal.timeout(requestDeadline) });
+      await recoverMember(true);
+      try {
+        await removeMember();
+      } catch (error) {
+        if (error?.status !== 412) throw error;
+        await recoverMember(true);
+        await removeMember();
       }
     } catch (error) {
       if (!gone(error)) return 'config-preview-restore-failed';

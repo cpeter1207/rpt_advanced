@@ -35,7 +35,7 @@ function fixture(context, fault) {
     assert.match(path.slice(collectionPath.length), /^[0-9a-f-]{36}\/$/u);
     if (method === 'GET') {
       reads.push(path);
-      return member ? reply(200, { phase: 'applied' }, member.etag) : reply(404, { error: 'not_found' });
+      return member ? reply(200, { phase: member.phase ?? 'applied' }, member.etag) : reply(404, { error: 'not_found' });
     }
     const write = {
       method, path, match: headers.get('if-match'), none: headers.get('if-none-match'),
@@ -43,7 +43,9 @@ function fixture(context, fault) {
       body: request.body === undefined ? undefined : JSON.parse(request.body),
     };
     writes.push(write);
-    const overridden = await fault?.(write, writes.length, () => { member = { etag: '"preview-1"' }; });
+    const overridden = await fault?.(write, writes.length, (phase = 'applied') => {
+      member = { phase, etag: '"preview-' + (phase === 'restoring' ? 'restoring' : '1') + '"' };
+    });
     if (overridden) return overridden;
     if (method === 'DELETE') {
       assert.equal(write.match, member?.etag);
@@ -179,5 +181,42 @@ test('an unconfirmed restoration uses member GET before the next conditional DEL
   assert.deepEqual(reads, [writes[0].path]);
   assert.equal(writes[2].match, '"preview-1"');
   assert.equal(notices.at(-1), null);
+  assert.equal(hasMember(), false);
+});
+
+test('discard retries only the same member when expiry changes the applied validator', async context => {
+  const { handle, writes, reads, notices, tick, hasMember } = fixture(context, (request, count, accept) => {
+    if (request.method === 'DELETE' && count === 2) {
+      accept('restoring');
+      return new Response(JSON.stringify({ error: 'precondition_failed' }), { status: 412 });
+    }
+  });
+  handle.update(settings(-4));
+  await tick(250);
+  await handle.clear();
+  assert.deepEqual(reads, [writes[0].path]);
+  assert.deepEqual(writes.slice(1).map(write => [write.path, write.match]), [
+    [writes[0].path, '"preview-1"'], [writes[0].path, '"preview-restoring"'],
+  ]);
+  assert.equal(notices.at(-1), null);
+  assert.equal(hasMember(), false);
+});
+
+test('a restoring GET validator cannot be used to apply a draft but can release a lost acknowledgement', async context => {
+  const { handle, writes, reads, tick, hasMember } = fixture(context, (_, count, accept) => {
+    if (count === 1) {
+      accept('restoring');
+      throw new Error('lost acknowledgment');
+    }
+  });
+  handle.update(settings(-4));
+  await tick(250);
+  handle.update(settings(-8));
+  await tick(250);
+  assert.equal(writes.length, 1);
+
+  await handle.clear();
+  assert.deepEqual(reads, [writes[0].path, writes[0].path]);
+  assert.deepEqual(writes.slice(1).map(write => [write.method, write.match]), [['DELETE', '"preview-restoring"']]);
   assert.equal(hasMember(), false);
 });
