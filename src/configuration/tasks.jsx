@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { publicName } from '../display-names.js';
+import { settingsRevisionMatches } from './authoring.js';
 import { Editor, Feedback, editorData, scopeResource, useRead } from './resource.jsx';
 
 const groups = [
@@ -19,6 +20,7 @@ const collections = {
   alarms: 'alarm', fans: 'fan',
 };
 const protocols = new Set(['allstarlink', 'echolink', 'phone-patch']);
+const newMember = Symbol('new collection member');
 const portOnlyTasks = new Set([...protocols, 'control', 'interface']);
 const portOnlyPaths = {
   interface: ['/configuration'],
@@ -50,7 +52,7 @@ const relations = (api, resource, name) => api.links(resource, 'rpt:' + name);
 const internalUri = /^(?:[a-z][a-z\d+.-]*:\/\/|urn:|file:|\.{0,2}\/)/i;
 
 function memberName(resource, fallback) {
-  const { name, label, callsign, node_number } = resource.body.configuration ?? {};
+  const { name, label, callsign, node_number } = resource.body.configuration ?? resource.body.effective ?? {};
   const candidates = [name, label, callsign, node_number, resource.body.key]
     .filter(value => typeof value !== 'string' || !internalUri.test(value.trim()));
   return publicName(...candidates) ?? fallback;
@@ -137,9 +139,11 @@ function settingsContext(api, entry, resource, scope, task) {
 }
 
 function SettingsEditor({ api, entry, resource, scope, task, title, t, label, onSaved, onReadback,
-  create = false, credential = false, Heading = "h2" }) {
-  const context = useMemo(() => create || credential ? undefined : settingsContext(api, entry, resource, scope, task),
-    [api, entry, resource, scope, task, create, credential]);
+  create = false, inherited, credential = false, Heading = "h2" }) {
+  const context = useMemo(() => {
+    if (inherited) return { scope: 'port', inherited };
+    return create || credential ? undefined : settingsContext(api, entry, resource, scope, task);
+  }, [api, entry, resource, scope, task, create, inherited, credential]);
   const result = useRead(signal => editorData(api, entry, resource, signal, create, context),
     [api, entry, resource, create, context]);
   const info = result.data;
@@ -180,8 +184,25 @@ function CollectionMemberSettings({ resource, ...props }) {
   return <SettingsResource resource={openedResource} {...props} />;
 }
 
-function CollectionSettings({ resource, task, member, title, api, entry, t, onSaved, onMembersReadback,
+async function inheritedMembers(api, collection, authored, signal) {
+  try {
+    const effective = await api.follow(collection, 'rpt:effective', { signal });
+    if (!settingsRevisionMatches(collection, effective)) return [];
+    const keys = new Set(authored.map(({ body }) => body.key));
+    return (await members(api, effective, signal, true)).filter(item =>
+      settingsRevisionMatches(collection, item) && typeof item.body.key === 'string' && item.body.key
+      && !keys.has(item.body.key) && api.links(item, 'rpt:source').length);
+  } catch (error) {
+    if (![403, 404, 503].includes(error.status)) throw error;
+    return [];
+  }
+}
+
+function CollectionSettings({ resource, task, member, title, api, entry, t, scope, onSaved, onMembersReadback,
   onReadback, ...props }) {
+  // Mailboxes shadow a complete identity, including its own PIN. They cannot be sparse overrides.
+  const inheriting = scope !== 'site' && Object.hasOwn(collections, task) && task !== 'ports' && task !== 'mailboxes';
+  const memberKey = item => inheriting && item.body.key ? item.body.key : item.url;
   const [version, setVersion] = useState(0);
   const [current, setCurrent] = useState();
   const [selection, setSelection] = useState(null);
@@ -191,8 +212,9 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
   const result = useRead(async signal => {
     const collection = version ? await api.get(resource.url, { signal }) : resource;
     const [items, methods] = await Promise.all([members(api, collection, signal, true), api.methods(entry, collection)]);
-    return { version, collection, items, canCreate: methods.has('POST') };
-  }, [api, entry, resource, version]);
+    const inherited = inheriting ? await inheritedMembers(api, collection, items, signal) : [];
+    return { version, collection, items, inherited, canCreate: methods.has('POST') };
+  }, [api, entry, resource, version, inheriting]);
   // The previous read can still be rendered before the next request starts.
   const refreshed = result.data?.version === version ? result.data : undefined;
   useEffect(() => {
@@ -209,12 +231,14 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
     });
     onReadback(fresh);
   });
-  const { collection, items, canCreate } = loaded;
-  const named = items.map((resource, index) => ({
-    resource, title: memberName(resource, t('config-task-unnamed', { number: index + 1 })),
+  const { collection, items, inherited, canCreate } = loaded;
+  const named = [...items, ...inherited].map((resource, index) => ({
+    resource, key: memberKey(resource), inherited: inherited.includes(resource),
+    title: memberName(resource, t('config-task-unnamed', { number: index + 1 })),
   }));
-  const active = selection === 'create' || items.some(item => item.url === selection)
-    ? selection : items[0]?.url;
+  const active = selection === newMember || named.some(item => item.key === selection)
+    || (inheriting && loaded.version !== version && selection !== null) ? selection : named[0]?.key;
+  const activeUrl = named.find(item => item.key === active)?.resource.url ?? '';
   const addTitle = t('config-task-add-' + member);
   const activate = next => {
     if (active) setVisited(value => new Set(value).add(active));
@@ -226,40 +250,50 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
     if (method === 'DELETE') {
       setCurrent(previous => {
         const roster = previous ?? loaded;
-        return { ...roster, items: roster.items.filter(item => item.url !== target) };
+        return { ...roster, items: roster.items.filter(item => memberKey(item) !== target) };
       });
     }
-    setSelection(previous => previous === target ? null : previous);
-    setVisited(previous => {
-      const remaining = new Set(previous);
-      remaining.delete(target);
-      return remaining;
-    });
+    if (inheriting && target !== newMember) {
+      // Keep the logical selection while the effective and authored member URLs change.
+      if (active === target) setSelection(previous => previous ?? target);
+    } else {
+      setSelection(previous => previous === target ? null : previous);
+      setVisited(previous => {
+        const remaining = new Set(previous);
+        remaining.delete(target);
+        return remaining;
+      });
+    }
     setVersion(value => value + 1);
-    if (active === target) (method === 'POST' ? add.current : heading.current)?.focus();
+    if (active === target) (target === newMember ? add.current : heading.current)?.focus();
   };
   return <section className="config-collection">
     <h2 ref={heading} tabIndex={-1}>{title}</h2>
     {result.error && <Progress result={result} t={t} />}
-    {items.length > 0 && <label>
+    {named.length > 0 && <label>
       {t('config-task-choose-member')}
-      <select value={active === 'create' ? '' : active ?? ''}
-        onChange={event => activate(event.target.value)}>
-        {active === 'create' && <option value="">{t('config-choose')}</option>}
+      <select value={activeUrl} onChange={event => {
+        const item = named.find(({ resource }) => resource.url === event.target.value);
+        if (item) activate(item.key);
+      }}>
+        {!activeUrl && <option value="">{t('config-choose')}</option>}
         {named.map(({ resource, title }) => <option value={resource.url} key={resource.url}>{title}</option>)}
       </select>
     </label>}
-    {canCreate && <button ref={add} type="button" onClick={() => activate('create')}>{addTitle}</button>}
-    {(active === 'create' || visited.has('create')) && <div hidden={active !== 'create'}>
-      <SettingsEditor key={version} api={api} entry={entry} resource={collection} task={task}
-        title={addTitle} t={t} onSaved={changed('create')} {...props} Heading="h3" create />
+    {canCreate && <button ref={add} type="button" onClick={() => activate(newMember)}>{addTitle}</button>}
+    {(active === newMember || visited.has(newMember)) && <div hidden={active !== newMember}>
+      <SettingsEditor key={version} api={api} entry={entry} resource={collection} scope={scope} task={task}
+        title={addTitle} t={t} onSaved={changed(newMember)} {...props} Heading="h3" create />
     </div>}
-    {named.filter(({ resource }) => visited.has(resource.url) || resource.url === active)
-      .map(({ resource, title }) => <div key={resource.url} hidden={resource.url !== active}>
-        <CollectionMemberSettings api={api} entry={entry} resource={resource} task={task} title={title}
-          t={t} onSaved={changed(resource.url)} onReadback={readMember} {...props} Heading="h3" />
+    {named.filter(({ key }) => visited.has(key) || key === active)
+      .map(({ resource, key, title, inherited: fromSite }) => <div key={resource.url} hidden={key !== active}>
+        {fromSite
+          ? <SettingsEditor api={api} entry={entry} resource={collection} scope={scope} task={task} title={title}
+            t={t} onSaved={changed(key)} {...props} Heading="h3" create inherited={resource} />
+          : <CollectionMemberSettings api={api} entry={entry} resource={resource} scope={scope} task={task} title={title}
+            t={t} onSaved={changed(key)} onReadback={readMember} {...props} Heading="h3" />}
       </div>)}
-    {!items.length && !canCreate && <p>{t('config-task-empty')}</p>}
+    {!named.length && !canCreate && <p>{t('config-task-empty')}</p>}
   </section>;
 }
 

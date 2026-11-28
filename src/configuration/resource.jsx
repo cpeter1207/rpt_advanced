@@ -180,6 +180,17 @@ export function Activation({ api, receipt, t }) {
 }
 
 async function readSettings(api, resource, signal, context) {
+  const inherited = context?.inherited;
+  if (inherited) {
+    const effective = settingsRevisionMatches(resource, inherited) ? inherited
+      : await api.get(inherited.url, { signal }).catch(error => {
+        if (error.status === 404 || error.status === 503) return undefined;
+        throw error;
+      });
+    if (effective?.body?.key === inherited.body.key && Object.hasOwn(effective.body, 'effective')
+        && settingsRevisionMatches(resource, effective)) return { effective, siteEffective: effective };
+    return { effective: inherited, comparisonBlocked: true };
+  }
   const effective = await api.follow(resource, 'rpt:effective', { signal }).catch(error => {
     if (error.status === 404 || error.status === 503) return undefined;
     throw error;
@@ -221,12 +232,13 @@ function canResetSetting(path, bindings, profile, siteEffective) {
 
 /** Read the authoring resource's active profile, schema, ETag, and effective projection. */
 export async function editorData(api, entry, resource, signal, create, context) {
-  const profile = await api.follow(resource, 'profile', { signal });
+  const inherited = context?.inherited;
+  const profile = await api.follow(inherited ?? resource, 'profile', { signal });
   const methods = await api.methods(entry, resource);
   const [schema, readings] = await Promise.all([
-    create ? api.requestSchema(entry, resource, 'POST', { signal })
+    create && (!inherited || methods.has('POST')) ? api.requestSchema(entry, resource, 'POST', { signal })
       : api.follow(profile, 'describedby', { signal }).then(result => result?.body),
-    create ? undefined : readSettings(api, resource, signal, context),
+    create && !inherited ? undefined : readSettings(api, resource, signal, context),
   ]);
   return { schema, methods, profile: profile?.body?.profile ?? schema?.title, ...readings, context };
 }
@@ -246,13 +258,16 @@ function fieldMessage(input, t) {
 
 export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, DetailHeading }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
+  const inherited = info.context?.inherited;
   const secretFields = credentialFields(info.schema);
-  const showSecrets = create || profile?.endsWith('-credentials');
+  const showSecrets = (create && !inherited) || profile?.endsWith('-credentials');
   const direct = Boolean(info.context && !showSecrets);
   const bindings = info.context?.portOnlyPaths ?? [];
-  const showSetting = info.context?.scope === 'site' ? path => !portOnlySetting(path, bindings) : undefined;
+  const showSetting = inherited ? path => path[0] !== 'key'
+    : info.context?.scope === 'site' ? path => !portOnlySetting(path, bindings) : undefined;
   const effectiveDocument = projection => projection && publicAuthored(sparse(projection, true), secretFields);
-  const localDocument = resource => publicAuthored(create ? fieldDefault(info.schema, info.schema) : sparse(resource), secretFields);
+  const localDocument = resource => inherited ? { key: inherited.body.key, configuration: {} }
+    : publicAuthored(create ? fieldDefault(info.schema, info.schema) : sparse(resource), secretFields);
   const [resource, setResource] = useState(initial);
   const [baseline, setBaseline] = useState(() => localDocument(initial));
   const [draft, setDraft] = useState(baseline);
@@ -302,7 +317,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     }
   }, [draft, edits, fieldErrors]);
   const patch = showSecrets && !create ? [] : draftPatch(baseline, localDraft);
-  const hasChanges = create || showSecrets || patch.length > 0;
+  const hasChanges = (create && !inherited) || showSecrets || patch.length > 0;
   const lifecycleBlocked = stale || readbackRequired;
   const writeBlocked = lifecycleBlocked || comparisonBlocked;
   const canWrite = Boolean(resource.etag);
@@ -398,6 +413,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       setLatest(null);
       setRemove(false);
       if (membershipChange) {
+        if (inherited) setEdits([]);
         onSaved?.(accepted, method);
       } else {
         await syncAccepted(signal, focusSettings);
@@ -478,11 +494,12 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     }}>{t(latest ? 'config-review-current' : 'config-stale-refresh')}</button>}
     <form noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
       <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired}>
-        <legend>{t(create ? 'config-create-fields' : 'config-settings')}</legend>
+        <legend>{t(create && !inherited ? 'config-create-fields' : 'config-settings')}</legend>
+        {inherited && <p>{t('config-inherited-resource')}</p>}
         {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
           schema={info.schema} draft={settingsDraft.display} effective={effectiveFields} direct={direct} authored={localDraft}
           sources={effective?.body?.meta?.sources} profile={profile} t={t} label={label} api={api}
-          base={resource.url} update={update} readOnly={!writable} creating={create}
+          base={resource.url} update={update} readOnly={!writable} creating={create && !inherited}
           fieldMessages={fieldMessages} showSetting={showSetting}
           clearFieldError={updateFieldError} /> : null}
         {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
@@ -492,7 +509,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
         {edits.some(edit => edit.reset) && <p>{t('config-reset-defaults-staged')}</p>}
         {writable && <div>
           <button type="submit" disabled={writeBlocked || !hasChanges}>
-            {t(create ? 'config-create' : 'config-saved-submit')}
+            {t(create && !inherited ? 'config-create' : 'config-saved-submit')}
           </button>{' '}
           {direct && <button type="button" disabled={writeBlocked || (!resetPaths.length && !edits.length)} onClick={() => {
             setEdits(resetPaths.map(path => ({ path, reset: true })));
