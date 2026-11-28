@@ -103,6 +103,17 @@ test("late grants after cancellation are released before another request is allo
   assert.equal(timing.length, 0)
 })
 
+test("releasing an expired ungranted request preserves its warning and fence", () => {
+  const { talk, advance } = talkFixture()
+  talk.ready("2", "binding")
+  assert.equal(talk.start(), true)
+  advance(2_000)
+  assert.equal(talk.state, "expired")
+  talk.stop()
+  assert.equal(talk.state, "expired")
+  assert.equal(talk.canStart(), false)
+})
+
 test("restart fences canceled talk and requires a new deliberate request", () => {
   const { talk, control, microphone, timing, advance } = talkFixture()
   talk.ready("2", "binding")

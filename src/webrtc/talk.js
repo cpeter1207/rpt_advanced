@@ -63,7 +63,7 @@ export class Talk {
     if (grant) this.#release(grant)
     if (this.#pending) {
       this.#pending.canceled = true
-      if (state === "idle") state = "canceling"
+      if (state === "idle") state = this.state === "expired" ? "expired" : "canceling"
     }
     this.#set(state)
   }

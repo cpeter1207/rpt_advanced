@@ -267,6 +267,42 @@ test("keyboard Push to Talk starts once on keydown and releases on keyup or focu
   expect(await radioState()).toMatchObject({ microphoneEnabled: false, requests: [{ ice_generation: "1" }, { ice_generation: "1" }] })
 })
 
+test("an ungranted keyboard hold keeps its recovery warning and safely returns a late grant", async ({ page }) => {
+  await installRadio(page)
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const radio = page.getByRole("region", { name: "Radio connection" })
+  const state = () => page.evaluate(() => window.radioFixture.state())
+  await radio.getByRole("button", { name: "Connect to transmit" }).press("Enter")
+  const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
+  const warning = radio.getByRole("status").filter({ hasText: /expired/i })
+  await holdKey(page, talk)
+  await expect.poll(async () => (await state()).requests.length).toBe(1)
+  await expect(warning).toBeVisible()
+  await page.keyboard.up("Enter")
+  await expect(talk).toBeFocused()
+  await expect(talk).toBeDisabled()
+
+  const spoken = await warning.evaluate(async element => {
+    const { readStructure } = await import("/test/browser/reader.js")
+    return readStructure(element)
+  })
+  expect(spoken.join(" ")).toMatch(/expired.*(?:reconnect|disconnect.*connect)/is)
+  await page.keyboard.press("Enter")
+  expect(await state()).toMatchObject({ microphoneEnabled: false, requests: [{ ice_generation: "1" }], leases: [], releases: [] })
+
+  await page.evaluate(() => window.radioFixture.grants())
+  await expect.poll(async () => (await state()).releases).toEqual([{ type: "release_talk", grant: "1", epoch: "1" }])
+  await expect(talk).toBeEnabled()
+  await expect(warning).toHaveCount(0)
+  expect(await state()).toMatchObject({ microphoneEnabled: false, requests: [{ ice_generation: "1" }], leases: [] })
+  const closed = page.waitForResponse(response =>
+    new URL(response.url()).pathname === member && response.request().method() === "DELETE")
+  await radio.getByRole("button", { name: "Disconnect", exact: true }).click()
+  await closed
+  await page.unrouteAll({ behavior: "wait" })
+})
+
 test("microphone permission denial leaves audio playable and allows a keyboard retry", async ({ page }) => {
   await installRadio(page, { denyMicrophone: true })
   await page.goto("/?port=" + port)
