@@ -114,6 +114,8 @@ test("keyboard reaches a fully visible Push to Talk with enlarged text and relea
     await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
     await page.evaluate(() => window.radioFixture.observe())
     await expect.poll(async () => (await state()).leases.length).toBeGreaterThan(0)
+    await expect(radio.getByText("Transmit grant active. Sending timed microphone audio.", { exact: true })).toBeVisible()
+    await expect(talk).toBeInViewport({ ratio: 1 })
 
     await page.keyboard.press("Shift+Tab")
     await expect(volume).toBeFocused()
