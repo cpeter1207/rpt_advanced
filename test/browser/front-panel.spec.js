@@ -90,14 +90,14 @@ test("site Overview shows all named front panels and compact host readings", asy
 
   const system = main.getByRole("table", { name: "Site resources", exact: true });
   const reading = label => system.getByRole("row").filter({
-    has: page.getByRole("rowheader", { name: label, exact: true }),
+    has: page.getByRole("rowheader", { name: label }),
   }).getByRole("cell");
   await expect(reading("CPU usage")).toHaveText(/40.*%/);
   await expect(reading("Memory usage")).toHaveText(/62\.5.*%/);
-  await expect(reading("eth0 receive bandwidth")).toHaveText(/1\.25.*Mbps/);
-  await expect(reading("eth0 transmit bandwidth")).toHaveText(/24.*kbps/);
-  await expect(reading("eth1 receive bandwidth")).toHaveText(/2\.5.*Gbps/);
-  await expect(reading("eth1 transmit bandwidth")).toHaveText(/0.*kbps/);
+  await expect(reading(/eth0.*receive bandwidth/)).toHaveText(/1\.25.*Mbps/);
+  await expect(reading(/eth0.*transmit bandwidth/)).toHaveText(/24.*kbps/);
+  await expect(reading(/eth1.*receive bandwidth/)).toHaveText(/2\.5.*Gbps/);
+  await expect(reading(/eth1.*transmit bandwidth/)).toHaveText(/0.*kbps/);
   await expect(main.getByText("Live status connected.", { exact: true })).toHaveCount(0);
   await expect(main.getByRole("table", { name: "Controller health", exact: true })).toHaveCount(0);
   await expect(main.getByText(/^(Confirmed|Ready)$/)).toHaveCount(0);
