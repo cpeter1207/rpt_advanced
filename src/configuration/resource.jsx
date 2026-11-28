@@ -223,11 +223,14 @@ function inheritSetting(path, profile, siteEffective) {
 
 function canResetSetting(path, bindings, profile, siteEffective) {
   if (portOnlySetting(path, bindings)) return false;
-  if (profile !== 'macro' || pointer(path) !== '/configuration/actions') return true;
-  // A registered macro needs at least one effective action. Only port macros can inherit actions.
-  const actions = siteEffective && inheritSetting(path, profile, siteEffective)
+  const field = pointer(path);
+  const needsItems = (profile === 'macro' && field === '/configuration/actions')
+    || (profile === 'permanent-group' && field === '/configuration/remote_node');
+  if (!needsItems) return true;
+  // These lists may only be removed when the port can inherit nonempty site values.
+  const inherited = siteEffective && inheritSetting(path, profile, siteEffective)
     ? fieldsAt(sparse(siteEffective, true), path) : undefined;
-  return Array.isArray(actions) && actions.length > 0;
+  return Array.isArray(inherited) && inherited.length > 0;
 }
 
 /** Read the authoring resource's active profile, schema, ETag, and effective projection. */
@@ -552,10 +555,13 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     </form>
     {canRemove && <div>
       {remove && <p>{t('config-delete-confirm')}</p>}
-      <button ref={removeButton} type="button" disabled={busy || lifecycleBlocked} onClick={() => {
-        if (remove) void submit('DELETE');
-        else setRemove(true);
-      }}>{t(remove ? 'config-delete-confirm-button' : 'config-delete')}</button>
+      <button ref={removeButton} type="button" disabled={busy || lifecycleBlocked}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && event.repeat) event.preventDefault();
+        }} onClick={() => {
+          if (remove) void submit('DELETE');
+          else setRemove(true);
+        }}>{t(remove ? 'config-delete-confirm-button' : 'config-delete')}</button>
       {remove && <button type="button" onClick={() => {
         setRemove(false);
         removeButton.current?.focus();

@@ -200,7 +200,14 @@ test('service account setup is port-only and site permanent links remain availab
   expect(requested.some(path => path.includes('/site/protocol-defaults/'))).toBe(false);
   const remove = edited.getByRole('button', { name: 'Remove resource', exact: true });
   const confirm = edited.getByRole('button', { name: 'Confirm resource removal', exact: true });
-  await remove.press('Enter');
+  await remove.focus();
+  await page.keyboard.down('Enter');
+  try {
+    await expect(confirm).toBeFocused();
+    await page.keyboard.down('Enter'); // A held key repeats before its first keyup.
+  } finally {
+    await page.keyboard.up('Enter');
+  }
   await expect(confirm).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(edited.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();

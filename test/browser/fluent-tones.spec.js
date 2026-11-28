@@ -137,6 +137,29 @@ test('a permanent group rejects duplicate remote nodes and preserves leading zer
   ] }]);
 });
 
+test('resetting a site permanent group preserves its destinations in priority order', async ({ page }) => {
+  const collection = site + 'permanent-groups/';
+  const calls = await editableResource(page, {
+    name: 'permanent-group', rel: 'rpt:permanent-groups', collection,
+    target: collection + '71243aed-cc06-435b-9c90-18a53528de52/', key: 'evening-net',
+    schema: $defs.permanentLink, definitions: { nodeId: $defs.nodeId },
+    configuration: { remote_node: ['001205', '1206'], group_name: 'Evening net' },
+  });
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'Permanent groups');
+  const nodes = panel.getByRole('group', { name: 'Remote node number', exact: true }).getByRole('textbox');
+  await expect(panel.getByRole('textbox', { name: 'Link group', exact: true })).toHaveValue('Evening net');
+  await panel.getByRole('button', { name: 'Reset to Defaults', exact: true }).press('Enter');
+  await expect(nodes).toHaveCount(2);
+  await expect(nodes.nth(0)).toHaveValue('001205');
+  await expect(nodes.nth(1)).toHaveValue('1206');
+  expect(calls).toHaveLength(0);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls).toEqual([{ etag: '"named-draft"', body: [
+    { op: 'remove', path: '/configuration/group_name' },
+  ] }]);
+});
+
 test('changing a DTMF mapping action preserves its command and lock requirement', async ({ page }) => {
   const key = 'local/console~admin';
   const calls = await editableResource(page, {
