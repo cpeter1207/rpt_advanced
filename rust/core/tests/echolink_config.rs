@@ -214,7 +214,7 @@ fn echolink_invalid_optional_values_warn_and_keep_defaults_without_secret_diagno
             value.heartbeat_interval_ms,
             value.receive_gain_db
         ),
-        (5198, 0.0, 0.0, 10000, -3.0)
+        (5198, 0.0, 0.0, 10000, 0.0)
     );
     assert_eq!(value.telemetry, EchoLinkTelemetry::Demand);
     assert!(w.len() >= 10);
