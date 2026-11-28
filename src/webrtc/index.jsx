@@ -111,9 +111,9 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       {transceive && <>
         <dl>
           <dt>{t("radio-microphone")}</dt>
-          <dd ref={microphoneStatus} role="status" tabIndex={-1}>{t("radio-microphone-" + state.microphone)}</dd>
+          <dd><span ref={microphoneStatus} role="status" tabIndex={-1}>{t("radio-microphone-" + state.microphone)}</span></dd>
           <dt>{t("radio-talk")}</dt>
-          <dd role="status">{t("radio-talk-" + state.talk)}</dd>
+          <dd><span role="status">{t("radio-talk-" + state.talk)}</span></dd>
         </dl>
         {microphoneRetry && <p><button type="button" onClick={() => {
           microphoneStatus.current?.focus()

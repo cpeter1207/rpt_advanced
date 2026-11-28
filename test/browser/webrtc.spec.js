@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright"
 import { expect, test } from "./runner.js"
 import { collection, installRadio, member, port } from "./radio-fixture.js"
 
@@ -250,6 +251,15 @@ test("microphone permission denial leaves audio playable and allows a keyboard r
   await expect(page.getByText("Permission denied", { exact: true })).toBeVisible()
   await expect(button("Start transmitting")).toBeDisabled()
   expect(await radioState()).toMatchObject({ microphoneRequests: 1, requests: [], leases: [] })
+
+  const accessibility = await new AxeBuilder({ page })
+    .options({ rules: { "color-contrast-enhanced": { enabled: true } } })
+    .withRules(["aria-allowed-role", "definition-list", "color-contrast-enhanced"])
+    .analyze()
+  expect(accessibility.violations).toEqual([])
+  expect(accessibility.passes.map(({ id }) => id)).toEqual(expect.arrayContaining([
+    "aria-allowed-role", "definition-list", "color-contrast-enhanced",
+  ]))
 
   await expect(page.getByText("Select Play audio to begin playback.")).toBeVisible()
   await button("Play audio").press("Enter")
