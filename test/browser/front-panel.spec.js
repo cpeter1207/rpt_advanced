@@ -77,7 +77,7 @@ test("the front panel distinguishes unavailable observations from clear or off",
   await expect(ptt.getByRole("cell")).toHaveText("Unavailable");
 });
 
-test("the front panel retains a clipped peak during silence and clears it on the next reported window", async ({ page }) => {
+test("the front panel retains a clipped peak during silence and clears it on the next reported window", async ({ page, browserName }) => {
   const streamHref = "/api/v1/status/stream/";
   const programmeKey = "local_tx:programme:mono";
   let cut;
@@ -114,6 +114,27 @@ test("the front panel retains a clipped peak during silence and clears it on the
   }
   observe("2", "120", 0, "valid");
   await expect(programme).toHaveText(["Silence", /0.*dBFS/, "Clipping"]);
+  if (browserName === "chromium") {
+    await page.emulateMedia({ forcedColors: "active" });
+    expect(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)).toBe(true);
+    const clip = panel.getByRole("cell", { name: "Clipping", exact: true });
+    await expect(clip).toBeVisible();
+    const colors = await clip.evaluate(cell => {
+      const surface = cell.closest(".front-panel");
+      const swatch = document.createElement("span");
+      swatch.style.cssText = "forced-color-adjust:none;color:CanvasText;background:Canvas";
+      surface.append(swatch);
+      const { color: canvasText, backgroundColor: canvas } = getComputedStyle(swatch);
+      swatch.remove();
+      const { backgroundColor, borderTopColor } = getComputedStyle(surface);
+      return { canvas, canvasText, backgroundColor, borderTopColor, color: getComputedStyle(cell).color };
+    });
+    expect(colors.canvasText).not.toBe(colors.canvas);
+    expect(colors).toMatchObject({
+      backgroundColor: colors.canvas, borderTopColor: colors.canvasText, color: colors.canvasText,
+    });
+    await expect(panel.getByRole("meter")).toHaveCount(0);
+  }
   observe("3", "2050", null, "valid");
   await expect(programme).toHaveText(["Silence", "Silence", "Clear"]);
   await expect(panel.getByRole("status")).toHaveCount(0);
@@ -127,7 +148,10 @@ test("the front panel retains a clipped peak during silence and clears it on the
 
   observe("4", "2100", null, "fault");
   await expect(programme).toHaveText(["Fault", "Fault", "Fault"]);
-  await expect(diagnostics.getByRole("alert")).toHaveText("Meter readings are unavailable due to a fault.");
+  const fault = diagnostics.getByRole("alert");
+  await expect(fault).toHaveText("Meter readings are unavailable due to a fault.");
+  await expect(fault).toBeVisible();
+  await expect(stages).toBeFocused();
   await expect(diagnostics.getByRole("meter")).toHaveCount(0);
 
   observe("5", "2200", null, "valid");
