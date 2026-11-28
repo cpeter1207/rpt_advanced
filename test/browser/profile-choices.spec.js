@@ -292,7 +292,7 @@ test('disabling an offset saves the entered zero when it becomes valid', async (
   ] }]);
 });
 
-test('frequency limit ranges keep ordered MHz endpoints from review to the conditional write', async ({ page }) => {
+test('frequency limit ranges require ordered MHz endpoints for the conditional write', async ({ page }) => {
   const calls = await profileFixture(page, {
     name: 'limits', section: 'limits', properties: $defs.radio.properties.limits.properties,
     definitions: { frequencyRangeMHz: $defs.frequencyRangeMHz },
@@ -310,9 +310,18 @@ test('frequency limit ranges keep ordered MHz endpoints from review to the condi
   const upper = tx.getByRole('spinbutton', { name: 'Upper frequency (MHz)', exact: true });
   await expect(lower).toHaveValue('');
   await expect(upper).toHaveValue('');
-  await lower.fill('144.000001');
   await upper.fill('144');
   const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await save.click();
+  const missingLower = panel.getByRole('alert').getByRole('link', { name: 'Lower frequency (MHz)', exact: true });
+  await expect(missingLower).toBeVisible();
+  await missingLower.press('Enter');
+  await expect(lower).toBeFocused();
+  await expect(lower).toHaveAccessibleDescription('Provide a value for this field.');
+  await expect(upper).toHaveValue('144');
+  expect(calls).toHaveLength(0);
+
+  await lower.fill('144.000001');
   await save.click();
   const error = panel.getByRole('alert').getByRole('link', { name: 'Upper frequency (MHz)', exact: true });
   await expect(error).toBeVisible();

@@ -169,6 +169,19 @@ test('service account setup is port-only and site permanent links remain availab
   await expect(latitude).toHaveValue('0');
   await latitude.clear();
   await expect(latitude).toHaveValue('');
+
+  const location = creation.getByRole('textbox', { name: 'Location', exact: true });
+  await location.fill('Temporary club location');
+  await expect(location).toHaveValue('Temporary club location');
+  await location.clear();
+  await expect(location).toHaveValue('');
+
+  const announcement = creation.getByRole('combobox', { name: 'Announcement', exact: true });
+  await announcement.selectOption({ label: 'Both' });
+  await expect(announcement.locator('option:checked')).toHaveText('Both');
+  await announcement.selectOption('');
+  await expect(announcement).toHaveValue('');
+
   await creation.getByRole('combobox', { name: /Change.*Password/ }).selectOption('replace');
   await creation.getByLabel('Password', { exact: true }).fill(replacement);
   expect((await creation.textContent()).includes(replacement)).toBe(false);
