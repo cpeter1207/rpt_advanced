@@ -46,6 +46,7 @@ config-built-in = Built-in default
 config-derived = Derived from configuration
 config-this-resource = Set here
 config-inherited-resource = Inherited from another resource
+config-inherited-list-unavailable = Inherited settings could not be refreshed.
 config-effective-value = Effective value { $value }
 config-settings = Settings
 config-create-fields = New member settings

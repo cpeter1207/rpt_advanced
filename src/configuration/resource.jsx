@@ -187,7 +187,7 @@ async function readSettings(api, resource, signal, context) {
         if (error.status === 404 || error.status === 503) return undefined;
         throw error;
       });
-    if (effective?.body?.key === inherited.body.key && Object.hasOwn(effective.body, 'effective')
+    if (effective?.body?.key === inherited.body.key && api.links(effective, 'rpt:source').length
         && settingsRevisionMatches(resource, effective)) return { effective, siteEffective: effective };
     return { effective: inherited, comparisonBlocked: true };
   }
@@ -256,7 +256,7 @@ function fieldMessage(input, t) {
   return t('config-invalid-format');
 }
 
-export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, DetailHeading }) {
+export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, onDiscard, DetailHeading }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const inherited = info.context?.inherited;
   const secretFields = credentialFields(info.schema);
@@ -266,7 +266,10 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const showSetting = inherited ? path => path[0] !== 'key'
     : info.context?.scope === 'site' ? path => !portOnlySetting(path, bindings) : undefined;
   const effectiveDocument = projection => projection && publicAuthored(sparse(projection, true), secretFields);
-  const localDocument = resource => inherited ? { key: inherited.body.key, configuration: {} }
+  const localDocument = resource => inherited ? {
+    key: inherited.body.key,
+    ...(Object.hasOwn(info.schema?.properties ?? {}, 'configuration') && { configuration: {} }),
+  }
     : publicAuthored(create ? fieldDefault(info.schema, info.schema) : sparse(resource), secretFields);
   const [resource, setResource] = useState(initial);
   const [baseline, setBaseline] = useState(() => localDocument(initial));
@@ -524,6 +527,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
             setSecretVersion(version => version + 1);
             setError(null);
             setFieldErrors([]);
+            if (inherited && writeBlocked) onDiscard?.();
           }}>{t('config-discard')}</button>
         </div>}
       </fieldset>

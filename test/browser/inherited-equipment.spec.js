@@ -40,6 +40,10 @@ async function installEquipment(page) {
   const writes = [];
   let revision = 1;
   let local;
+  function createOverride(configuration) {
+    local = configuration;
+    revision++;
+  }
 
   await installFixture(page, { resources: {
     [api + '/']: { _links: { 'rpt:site': link(site), 'rpt:ports': link(api + '/configuration/ports/'),
@@ -122,11 +126,11 @@ async function installEquipment(page) {
     const contentType = request.headers()['content-type'];
     const body = request.postDataJSON();
     writes.push({ method, pathname, match, contentType, body });
-    if (method === 'POST' && pathname === portSensors && !local) {
+    if (method === 'POST' && pathname === portSensors) {
       if (match !== etag('collection', revision)) return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
+      if (local && body?.key === key) return route.fulfill({ status: 409, json: { error: 'conflict' } });
       if (contentType !== media || body?.key !== key) return route.fulfill({ status: 422, json: { error: 'invalid' } });
-      local = body.configuration;
-      revision++;
+      createOverride(body.configuration);
       return route.fulfill({ status: 201, headers: { Location: portMember },
         json: { ...receipt(portMember), created: override } });
     }
@@ -138,11 +142,11 @@ async function installEquipment(page) {
     }
     return route.fulfill({ status: 405, json: { error: 'method_not_allowed' } });
   });
-  return writes;
+  return { writes, createOverride };
 }
 
 test('saving an inherited sensor creates a sparse port override and removing it reveals the site settings', async ({ page }) => {
-  const writes = await installEquipment(page);
+  const { writes } = await installEquipment(page);
   await page.goto('/?view=configuration&port=' + port);
   const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
   const roster = panel.getByRole('combobox', { name: 'Select a member', exact: true });
@@ -170,4 +174,110 @@ test('saving an inherited sensor creates a sparse port override and removing it 
   await expect(precision).toHaveValue('3');
   await expect(remove).toHaveCount(0);
   await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
+});
+
+test('saving one inherited sensor preserves the other sensor draft and its reviewed validator', async ({ page }) => {
+  const { writes } = await installEquipment(page);
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
+  const roster = panel.getByRole('combobox', { name: 'Select a member', exact: true });
+  const precision = panel.getByRole('spinbutton', { name: 'Precision', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await roster.selectOption({ label: 'Outside temperature' });
+  await expect(precision).toHaveValue('3');
+  await precision.fill('1');
+  await roster.selectOption({ label: name });
+  await precision.fill('2');
+  await save.press('Enter');
+  await expect(panel.getByRole('button', { name: 'Remove resource', exact: true })).toBeVisible();
+  await roster.selectOption({ label: 'Outside temperature' });
+  await expect(precision).toHaveValue('1');
+  await expect(save).toBeEnabled();
+  expect(writes).toHaveLength(1);
+
+  await save.press('Enter');
+  await expect.poll(() => writes.map(({ method, pathname, match, body }) => ({ method, pathname, match, body })))
+    .toEqual([
+      { method: 'POST', pathname: portSensors, match: '"collection-1"', body: { key, configuration: { precision: 2 } } },
+      { method: 'POST', pathname: portSensors, match: '"collection-1"',
+        body: { key: 'outside-temperature', configuration: { precision: 1 } } },
+    ]);
+  await expect(save).toBeDisabled();
+  await expect(precision).toHaveValue('1');
+});
+
+test('discarding a stale inherited draft rediscovers a concurrent override without replaying the write', async ({ page }) => {
+  const { writes, createOverride } = await installEquipment(page);
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
+  const roster = panel.getByRole('combobox', { name: 'Select a member', exact: true });
+  const precision = panel.getByRole('spinbutton', { name: 'Precision', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await roster.selectOption({ label: name });
+  await expect(precision).toHaveValue('3');
+  await precision.fill('2');
+  createOverride({ precision: 1 });
+  await save.press('Enter');
+  await expect.poll(() => writes).toEqual([{ method: 'POST', pathname: portSensors, match: '"collection-1"',
+    contentType: 'application/hal+json', body: { key, configuration: { precision: 2 } } }]);
+  await expect(save).toBeDisabled();
+  await expect(precision).toHaveValue('2');
+  await panel.getByRole('button', { name: 'Discard draft', exact: true }).press('Enter');
+  await expect(roster).toHaveValue(new URL(portSensors + override + '/', page.url()).href);
+  await expect(precision).toHaveValue('1');
+  await expect(panel.getByRole('button', { name: 'Remove resource', exact: true })).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
+  expect(writes).toHaveLength(1);
+});
+
+test('a failed effective collection read after sibling Save keeps the selected inherited draft through retry', async ({ page }) => {
+  const { writes } = await installEquipment(page);
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
+  const roster = panel.getByRole('combobox', { name: 'Select a member', exact: true });
+  const precision = panel.getByRole('spinbutton', { name: 'Precision', exact: true });
+  const retry = panel.getByRole('button', { name: 'Read current settings', exact: true });
+  const outsideUrl = new URL(effective(portSensors) + outside + '/', page.url()).href;
+  await roster.selectOption({ label: 'Outside temperature' });
+  await expect(precision).toHaveValue('3');
+  await precision.fill('1');
+  await roster.selectOption({ label: name });
+  await precision.fill('2');
+
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let effectiveReads = 0;
+  await page.route('**' + effective(portSensors), async route => {
+    effectiveReads++;
+    if (effectiveReads !== 1) return route.fallback();
+    pending.resolve();
+    await release.promise;
+    return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+  });
+  try {
+    await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+    await pending.promise;
+    await roster.selectOption({ label: 'Outside temperature' });
+    await expect(precision).toHaveValue('1');
+  } finally {
+    release.resolve();
+  }
+
+  await expect(retry).toBeVisible();
+  await expect(roster).toHaveValue(outsideUrl);
+  await expect(precision).toHaveValue('1');
+  expect(effectiveReads).toBe(1);
+  await retry.press('Enter');
+  await expect(panel.getByRole('heading', { name: 'Sensors', exact: true })).toBeFocused();
+  // The new authored member URL proves the successful retry updated the roster.
+  const authoredUrl = new URL(portSensors + override + '/', page.url()).href;
+  await expect(roster.locator('option[value="' + authoredUrl + '"]')).toHaveCount(1);
+  await expect(retry).toHaveCount(0);
+  await expect(roster).toHaveValue(outsideUrl);
+  await expect(precision).toHaveValue('1');
+  await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
+  expect(effectiveReads).toBe(2);
+  expect(writes).toEqual([{ method: 'POST', pathname: portSensors, match: '"collection-1"',
+    contentType: 'application/hal+json', body: { key, configuration: { precision: 2 } } }]);
 });

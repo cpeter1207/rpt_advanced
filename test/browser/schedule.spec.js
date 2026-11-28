@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, openConfigurationTask } from './fixture.js';
+import { installFixture, openConfigurationTask, port } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const api = '/api/v1/';
@@ -195,4 +195,98 @@ test('adding an end time requires its end macro before a scheduled event can be 
   await expect.poll(() => calls).toEqual([{ etag: '"event-draft"', body: [
     { op: 'add', path: '/end', value: { at, macro: 'notice' } },
   ] }]);
+});
+
+test('saving an inherited schedule event posts only the changed root-level boundary on the port', async ({ page }) => {
+  const owner = api + 'configuration/ports/' + port + '/';
+  const collection = owner + 'schedule/events/';
+  const effective = url => url.replace('/configuration/', '/effective/');
+  const localId = 'd7356f32-0596-4a3d-b5b1-9e3274611f02';
+  const localEvent = collection + localId + '/';
+  const inheritedEvent = effective(collection) + id + '/';
+  const key = 'evening-net';
+  const at = 'every day at 19:00 in America/Chicago';
+  const changed = 'every day at 19:05 in America/Chicago';
+  const start = { at, macro: 'notice' };
+  const profile = api + 'profiles/event/';
+  const schema = api + 'schemas/event/';
+  const openapi = api + 'openapi.json';
+  const media = 'application/hal+json';
+  const event = { ...$defs.event, title: 'event', $defs: { eventStartBoundary: $defs.eventStartBoundary,
+    eventBoundary: $defs.eventBoundary, eventWarning: $defs.eventWarning, hronExpression: $defs.hronExpression } };
+  const create = { ...event, title: 'event-collection-create',
+    properties: { ...event.properties, key: { type: 'string' } }, required: ['key'] };
+  const writes = [];
+  let created = false;
+  const revision = () => created ? 'schedule-2' : 'schedule-1';
+
+  await installFixture(page, { resources: {
+    [api]: { _links: { 'rpt:site': link(site), 'rpt:ports': link(api + 'configuration/ports/'), describedby: link(openapi) } },
+    [owner]: { id: port, key: 'two-meters', configuration: { name: '2 m repeater' }, _links: { 'rpt:events': link(collection) } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: { 'rpt:events': link(events) } },
+    [profile]: { profile: 'event', _links: { describedby: link(schema) } },
+    [schema]: event,
+    [openapi]: { servers: [{ url: api }], paths: {
+      '/configuration/ports/{port}/schedule/events/': {
+        get: {}, post: { parameters: [{ name: 'If-Match', in: 'header', required: true, schema: { type: 'string' } }],
+          requestBody: { content: { [media]: { schema: create } } } },
+      },
+      '/configuration/ports/{port}/schedule/events/{member}/': { get: {}, patch: {
+        parameters: [{ name: 'If-Match', in: 'header', required: true, schema: { type: 'string' } }],
+        requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
+      } },
+    } },
+  } });
+  await page.route('**/api/v1/**', route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== 'GET') {
+      writes.push({ path, method: request.method(), contentType: request.headers()['content-type'],
+        etag: request.headers()['if-match'], body: request.postDataJSON() });
+      if (path !== collection || request.method() !== 'POST') return route.fulfill({ status: 405 });
+      if (request.headers()['if-match'] !== '"events-1"') return route.fulfill({ status: 412 });
+      created = true;
+      return route.fulfill({ status: 201, headers: { Location: localEvent }, json: {
+        created: localId, desired_revision: revision(), _links: { self: link(localEvent), up: link(collection) },
+      } });
+    }
+    const members = (url, ids, field) => ({ [field]: { members: ids },
+      _links: { self: link(url), item: ids.map(member => link(url + member + '/')),
+        ...(field === 'configuration' && { 'rpt:effective': link(effective(url)) }) } });
+    const flat = (member, fields, relations) => ({ id: member, key, ...fields, _links: { profile: link(profile), ...relations } });
+    const data = {
+      [events]: members(events, [id], 'configuration'),
+      [collection]: members(collection, created ? [localId] : [], 'configuration'),
+      [effective(collection)]: members(effective(collection), [created ? localId : id], 'effective'),
+      [eventPath]: flat(id, { start }, { 'rpt:effective': link(effective(eventPath)) }),
+      [effective(eventPath)]: flat(id, { start }, { 'rpt:source': link(eventPath) }),
+      [inheritedEvent]: !created && flat(id, { start }, { 'rpt:source': link(eventPath) }),
+      [localEvent]: created && flat(localId, { start: { at: changed } }, { 'rpt:effective': link(effective(localEvent)) }),
+      [effective(localEvent)]: created && flat(localId, { start: { ...start, at: changed } }, { 'rpt:source': link(localEvent) }),
+    };
+    if (!Object.hasOwn(data, path)) return route.fallback();
+    if (!data[path]) return route.fulfill({ status: 404 });
+    const etag = path === collection ? (created ? '"events-2"' : '"events-1"') : '"event-resource"';
+    return route.fulfill({ headers: { ETag: etag }, json: { ...data[path], meta: { configuration_revision: revision() } } });
+  });
+
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'Events');
+  const startTime = panel.getByRole('textbox', { name: 'Start time', exact: true });
+  const macro = panel.getByRole('textbox', { name: 'Start macro', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(startTime).toHaveValue(at);
+  await expect(macro).toHaveValue('notice');
+  await expect(save).toBeDisabled();
+  await startTime.fill(changed);
+  await expect(save).toBeEnabled();
+  expect(writes).toEqual([]);
+  await save.press('Enter');
+  await expect.poll(() => writes).toEqual([{ path: collection, method: 'POST', contentType: media,
+    etag: '"events-1"', body: { key, start: { at: changed } } }]);
+  await expect(panel.getByRole('combobox', { name: 'Select a member', exact: true }))
+    .toHaveValue(new URL(localEvent, page.url()).href);
+  await expect(startTime).toHaveValue(changed);
+  await expect(macro).toHaveValue('notice');
+  await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
 });

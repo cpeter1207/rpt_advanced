@@ -138,7 +138,7 @@ function settingsContext(api, entry, resource, scope, task) {
   };
 }
 
-function SettingsEditor({ api, entry, resource, scope, task, title, t, label, onSaved, onReadback,
+function SettingsEditor({ api, entry, resource, scope, task, title, t, label, onSaved, onReadback, onDiscard,
   create = false, inherited, credential = false, Heading = "h2" }) {
   const context = useMemo(() => {
     if (inherited) return { scope: 'port', inherited };
@@ -151,7 +151,7 @@ function SettingsEditor({ api, entry, resource, scope, task, title, t, label, on
     <Heading>{title}</Heading>
     {info?.schema && (info.schema.properties || !info.schema.readOnly)
       ? <Editor api={api} entry={entry} initial={resource} info={info} t={t} label={label}
-        create={create} onSaved={onSaved} onReadback={onReadback} DetailHeading={Heading === "h2" ? "h3" : "h4"} /> : <Progress result={result} t={t} />}
+        create={create} onSaved={onSaved} onReadback={onReadback} onDiscard={onDiscard} DetailHeading={Heading === "h2" ? "h3" : "h4"} /> : <Progress result={result} t={t} />}
   </section>;
 }
 
@@ -184,17 +184,26 @@ function CollectionMemberSettings({ resource, ...props }) {
   return <SettingsResource resource={openedResource} {...props} />;
 }
 
+function InheritedMemberSettings({ collection, resource, ...props }) {
+  // Reopening a settings editor starts a new draft. A sibling save does not.
+  const [opened] = useState(() => ({ collection, resource }));
+  return <SettingsEditor resource={opened.collection} inherited={opened.resource} {...props} create />;
+}
+
 async function inheritedMembers(api, collection, authored, signal) {
   try {
     const effective = await api.follow(collection, 'rpt:effective', { signal });
-    if (!settingsRevisionMatches(collection, effective)) return [];
+    if (!effective) return [];
+    const projected = await members(api, effective, signal);
+    if (!settingsRevisionMatches(collection, effective, ...projected)) {
+      throw new Error('Inherited settings have a different configuration revision');
+    }
     const keys = new Set(authored.map(({ body }) => body.key));
-    return (await members(api, effective, signal, true)).filter(item =>
-      settingsRevisionMatches(collection, item) && typeof item.body.key === 'string' && item.body.key
+    return projected.filter(item => typeof item.body.key === 'string' && item.body.key
       && !keys.has(item.body.key) && api.links(item, 'rpt:source').length);
   } catch (error) {
-    if (![403, 404, 503].includes(error.status)) throw error;
-    return [];
+    if (error.status === 403) return [];
+    throw error;
   }
 }
 
@@ -212,17 +221,28 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, scop
   const result = useRead(async signal => {
     const collection = version ? await api.get(resource.url, { signal }) : resource;
     const [items, methods] = await Promise.all([members(api, collection, signal, true), api.methods(entry, collection)]);
-    const inherited = inheriting ? await inheritedMembers(api, collection, items, signal) : [];
-    return { version, collection, items, inherited, canCreate: methods.has('POST') };
+    const roster = { version, collection, items, inherited: [], canCreate: methods.has('POST') };
+    if (!inheriting) return roster;
+    try {
+      return { ...roster, inherited: await inheritedMembers(api, collection, items, signal) };
+    } catch {
+      signal.throwIfAborted();
+      return { ...roster, inheritedUnavailable: true };
+    }
   }, [api, entry, resource, version, inheriting]);
   // The previous read can still be rendered before the next request starts.
   const refreshed = result.data?.version === version ? result.data : undefined;
   useEffect(() => {
     if (!refreshed) return;
-    setCurrent(refreshed);
+    setCurrent(previous => {
+      if (!refreshed.inheritedUnavailable || !previous) return refreshed;
+      const authored = new Set(refreshed.items.map(item => item.body.key));
+      return { ...refreshed, inherited: previous.inherited.filter(item => !authored.has(item.body.key)) };
+    });
     if (refreshed.version) onMembersReadback?.(refreshed.items);
   }, [refreshed, onMembersReadback]);
-  const loaded = current?.version === version ? current : refreshed ?? current;
+  const loaded = current?.version === version || (refreshed?.inheritedUnavailable && current)
+    ? current : refreshed ?? current;
   if (!loaded) return <Progress result={result} t={t} />;
   const readMember = onReadback && (fresh => {
     setCurrent(previous => {
@@ -243,6 +263,14 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, scop
   const activate = next => {
     if (active) setVisited(value => new Set(value).add(active));
     setSelection(next);
+  };
+  const retryRoster = () => {
+    setVersion(value => value + 1);
+    heading.current?.focus();
+  };
+  const reopen = target => {
+    setSelection(previous => previous ?? target);
+    retryRoster();
   };
   const changed = target => (receipt, method) => {
     onSaved(receipt, method);
@@ -270,6 +298,12 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, scop
   return <section className="config-collection">
     <h2 ref={heading} tabIndex={-1}>{title}</h2>
     {result.error && <Progress result={result} t={t} />}
+    {loaded.inheritedUnavailable && <div>
+      <p role="alert">{t('config-inherited-list-unavailable')}</p>
+      <button type="button" disabled={loaded.version !== version} onClick={retryRoster}>
+        {t('config-stale-refresh')}
+      </button>
+    </div>}
     {named.length > 0 && <label>
       {t('config-task-choose-member')}
       <select value={activeUrl} onChange={event => {
@@ -288,8 +322,9 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, scop
     {named.filter(({ key }) => visited.has(key) || key === active)
       .map(({ resource, key, title, inherited: fromSite }) => <div key={resource.url} hidden={key !== active}>
         {fromSite
-          ? <SettingsEditor api={api} entry={entry} resource={collection} scope={scope} task={task} title={title}
-            t={t} onSaved={changed(key)} {...props} Heading="h3" create inherited={resource} />
+          ? <InheritedMemberSettings api={api} entry={entry} collection={collection} resource={resource}
+            scope={scope} task={task} title={title} t={t} onSaved={changed(key)}
+            onDiscard={() => reopen(key)} {...props} Heading="h3" />
           : <CollectionMemberSettings api={api} entry={entry} resource={resource} scope={scope} task={task} title={title}
             t={t} onSaved={changed(key)} onReadback={readMember} {...props} Heading="h3" />}
       </div>)}
