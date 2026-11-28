@@ -59,7 +59,7 @@ test('a paired event validates the grouped calendar fields and preserves their e
   const startTime = start.getByRole('textbox', { name: 'Start time', exact: true });
   const endTime = end.getByRole('textbox', { name: 'End time', exact: true });
   const warningTime = warnings.getByRole('textbox', { name: 'Start warning time', exact: true });
-  const review = page.getByRole('button', { name: 'Review draft' });
+  const save = page.getByRole('button', { name: 'Save changes' });
   const trigger = page.getByRole('button', { name: 'When the controller starts' });
   const startEdit = 'every weekday at 19:05 in America/Chicago';
   const endEdit = 'every weekday at 20:15 in America/New_York';
@@ -71,17 +71,17 @@ test('a paired event validates the grouped calendar fields and preserves their e
   await expect(endTime).toHaveJSProperty('required', true);
   await expect(warningTime).toHaveAccessibleDescription(/local time zone.*calendar expression/);
   await startTime.fill('');
-  await review.click();
+  await save.click();
   const alert = page.getByRole('alert');
   await expect(alert.getByRole('link', { name: 'Start time' })).toBeVisible();
   await startTime.fill('controller_start');
-  await review.click();
+  await save.click();
   await expect(alert.getByRole('link', { name: 'Start time' })).toBeVisible();
   await startTime.fill(startEdit);
   await expect(endTime).toHaveValue('every day at 20:00 in America/New_York');
   await endTime.fill('controller_start');
   await warningTime.fill('controller_start');
-  await review.click();
+  await save.click();
   await expect(alert.getByRole('link', { name: 'End time', exact: true })).toBeVisible();
   await alert.getByRole('link', { name: 'Start warning time', exact: true }).click();
   await expect(warningTime).toBeFocused();
@@ -90,7 +90,6 @@ test('a paired event validates the grouped calendar fields and preserves their e
 
   await endTime.fill(endEdit);
   await warningTime.fill(warningEdit);
-  await review.click();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
@@ -122,7 +121,6 @@ test('the controller-start trigger changes only the start occurrence', async ({ 
   await expect(end).toHaveCount(0);
   await expect(startTime).toHaveAccessibleDescription(/start-only event with restart recovery off/);
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"event-draft"', body: [
@@ -166,7 +164,6 @@ test('adding an event leaves its optional end blank and submits only entered set
   const at = 'every day at 19:00 in America/Chicago';
   await draft.getByRole('textbox', { name: 'Start time', exact: true }).fill(at);
   await draft.getByRole('textbox', { name: 'Start macro', exact: true }).fill('notice');
-  await draft.getByRole('button', { name: 'Review draft', exact: true }).click();
   await draft.getByRole('button', { name: 'Create member', exact: true }).click();
   await expect.poll(() => calls).toEqual([{ key: 'evening-net', start: { at, macro: 'notice' } }]);
 });
@@ -178,12 +175,12 @@ test('adding an end time requires its end macro before a scheduled event can be 
   const end = page.getByRole('group', { name: 'End', exact: true });
   const endTime = end.getByRole('textbox', { name: 'End time', exact: true });
   const endMacro = end.getByRole('textbox', { name: 'End macro', exact: true });
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
   await expect(endMacro).toHaveJSProperty('required', false);
 
   const at = 'every day at 20:00 in America/Chicago';
   await endTime.fill(at);
-  await review.click();
+  await save.click();
   const macroError = page.getByRole('alert').getByRole('link', { name: 'End macro', exact: true });
   await expect(macroError).toBeVisible();
   await macroError.click();
@@ -193,8 +190,6 @@ test('adding an end time requires its end macro before a scheduled event can be 
   expect(calls).toHaveLength(0);
 
   await endMacro.fill('notice');
-  await review.click();
-  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect.poll(() => calls).toEqual([{ etag: '"event-draft"', body: [

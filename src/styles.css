@@ -210,6 +210,7 @@ summary {
   outline-offset: 3px;
 }
 .config-collection > :is(label, button) { margin-inline-end: .55rem; }
+.config-collection > label > select { max-inline-size: calc(100% - .4em - .55rem); }
 .config-settings-editor { min-inline-size: 0; overflow-wrap: anywhere; }
 
 .radio-talk-control {

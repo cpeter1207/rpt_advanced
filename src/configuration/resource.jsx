@@ -118,23 +118,6 @@ function SecretEdit({ field, flags, create, name, t, fieldMessages, clearFieldEr
   </fieldset>;
 }
 
-function Review({ patch, label, profile, t, Heading }) {
-  const reference = t('config-controller-reference');
-  return <section>
-    <Heading>{t('config-draft-review')}</Heading>
-    <ul>
-      {patch.map(({ op, path, value }) => {
-        const key = path.split('/').at(-1).replaceAll('~1', '/').replaceAll('~0', '~');
-        const name = label({ profile, pointer: path, key }) ?? publicSettingText(key, reference);
-        return <li key={path}>
-          {t('config-review-field', { operation: t('config-' + op), field: name })}
-          {value !== undefined && <pre>{publicSettingPreview(value, reference, 2)}</pre>}
-        </li>;
-      })}
-    </ul>
-  </section>;
-}
-
 function Difference({ rows, t, Heading, heading = 'config-stale-current' }) {
   const reference = t('config-controller-reference');
   return <section>
@@ -285,7 +268,6 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const resetPaths = direct
     ? resetSettingPaths(info.schema, baseline, profile, label, path => canResetSetting(path, bindings, profile, siteEffective))
     : [];
-  const [review, setReview] = useState(false);
   const [latest, setLatest] = useState(null);
   const [stale, setStale] = useState(false);
   const [receipt, setReceipt] = useState(null);
@@ -319,6 +301,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     }
   }, [draft, edits, fieldErrors]);
   const patch = showSecrets && !create ? [] : draftPatch(baseline, localDraft);
+  const hasChanges = create || showSecrets || patch.length > 0;
   const lifecycleBlocked = stale || readbackRequired;
   const writeBlocked = lifecycleBlocked || comparisonBlocked;
   const canWrite = Boolean(resource.etag);
@@ -329,7 +312,6 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const update = (path, value) => {
     if (direct) setEdits(current => recordSettingEdit(current, formDraft(current).display, path, value));
     else setDraft(current => setField(current, path, value));
-    setReview(false);
   };
   const readBack = async (target, signal, allowNoComparison = false) => {
     const fresh = await api.get(target, { signal });
@@ -410,7 +392,6 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       const accepted = await api.write(entry, resource, method, { etag: resource.etag, body, signal });
       const membershipChange = method === 'POST' || method === 'DELETE';
       setReceipt(membershipChange && onSaved ? null : accepted);
-      setReview(false);
       setLatest(null);
       setRemove(false);
       if (membershipChange) {
@@ -432,7 +413,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   };
   const validateForm = event => {
     event.preventDefault();
-    if (!writable || busy || writeBlocked) return;
+    if (!writable || busy || writeBlocked || !hasChanges) return;
     const form = event.currentTarget;
     if (showSecrets) {
       for (const field of secretFields) validateCredentialInput(form.elements.namedItem(field.path), field, t);
@@ -447,13 +428,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       })));
       return;
     }
-    setError(null);
-    setFieldErrors([]);
-    if (!review) {
-      setReview(true);
-      return;
-    }
-    const method = create ? 'POST' : event.nativeEvent.submitter?.value === 'replace' || !canPatch ? 'PUT' : 'PATCH';
+    const method = create ? 'POST' : canPatch ? 'PATCH' : 'PUT';
     void submit(method, form);
   };
   const updateFieldError = (id, input) => {
@@ -465,10 +440,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     setFieldErrors(remaining);
     if (!remaining.length) setError(null);
   };
-  const updateFieldErrors = event => {
-    if (showSecrets) setReview(false);
-    updateFieldError(event.target.id, event.target);
-  };
+  const updateFieldErrors = event => updateFieldError(event.target.id, event.target);
   return <>
     <Feedback error={error} fields={fieldErrors} t={t} />
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
@@ -499,7 +471,6 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       setLatest(null);
       setStale(false);
       setError(null);
-      setReview(false);
       settings.current?.focus();
     }}>{t(latest ? 'config-review-current' : 'config-stale-refresh')}</button>}
     <form noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
@@ -515,21 +486,14 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
           field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}
           clearFieldError={updateFieldError}
           name={label({ profile, pointer: pointer(field.tokens), key: field.key }) ?? t('config-credential')} />)}</div>}
-        {review && (patch.length > 0 || showSecrets) && <Review Heading={DetailHeading} patch={patch} t={t} label={label} profile={profile} />}
-        {review && showSecrets && <p>{t('config-credential-confirm')}</p>}
-        {review && <p>{t('config-change-impact')}</p>}
         {edits.some(edit => edit.reset) && <p>{t('config-reset-defaults-staged')}</p>}
         {writable && <div>
-          <button type="submit" disabled={writeBlocked || (!create && !showSecrets && patch.length === 0)}>
-            {t(review ? create ? 'config-create' : 'config-saved-submit' : 'config-review')}
+          <button type="submit" disabled={writeBlocked || !hasChanges}>
+            {t(create ? 'config-create' : 'config-saved-submit')}
           </button>{' '}
-          {review && !direct && canPatch && canReplace && <button type="submit" value="replace" disabled={writeBlocked}>
-            {t('config-replace-resource')}
-          </button>}{' '}
           {direct && <button type="button" disabled={writeBlocked || (!resetPaths.length && !edits.length)} onClick={() => {
             setEdits(resetPaths.map(path => ({ path, reset: true })));
             setDraftVersion(version => version + 1);
-            setReview(false);
             setError(null);
             setFieldErrors([]);
           }}>{t('config-reset-defaults')}</button>}{' '}
@@ -538,7 +502,6 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
             setEdits([]);
             setDraftVersion(version => version + 1);
             setSecretVersion(version => version + 1);
-            setReview(false);
             setError(null);
             setFieldErrors([]);
           }}>{t('config-discard')}</button>

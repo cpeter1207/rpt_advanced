@@ -377,6 +377,9 @@ test("the live feed retires a selected port while its observations are paused", 
   await page.goto("/?port=" + port);
   await expect(page.getByText("Live status connected.")).toBeVisible();
   await page.getByRole("button", { name: "Pause status updates" }).press("Space");
+  await page.route("**/api/v1/configuration/ports/", route => route.fulfill({
+    json: { configuration: { members: [] }, _links: { item: [] } },
+  }));
   sendStatusEvent(streams[0], {
     scope: { port_id: port }, subject: { type: "port", id: port },
     operation: "remove", kind: "port.removed", data: {},
@@ -425,7 +428,9 @@ async function aggregateStatus(page) {
       return route.fulfill({ status: 503, json: { error: "unavailable" } });
     }
     const ids = retired ? [otherPort] : [port, otherPort];
-    return route.fulfill({ json: { _links: { item: ids.map((id) => ({ href: portCollection + id + "/" })) } } });
+    return route.fulfill({ json: {
+      configuration: { members: ids }, _links: { item: ids.map((id) => ({ href: portCollection + id + "/" })) },
+    } });
   });
   await page.route("**/api/v1/status/snapshot/**", (route) => {
     const selection = new URL(route.request().url()).searchParams;
@@ -517,6 +522,29 @@ test("a missing selected-port snapshot clears held status and leaves the survivi
   await expect.poll(() => streams.length).toBe(subscriptions + 1);
   expect(new URL(streams.at(-1).url()).searchParams.getAll("port")).toEqual([otherPort]);
   await expect(pause).toBeVisible();
+});
+
+test("a deleted port retires after its accepted configuration roster recovers", async ({ page }) => {
+  const { streams, retire, failReads, failedReads } = await aggregateStatus(page);
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  await scope.selectOption(port);
+  await expect.poll(() => streams.length).toBe(2);
+  await expect(page.getByText("Live status connected.", { exact: true })).toBeVisible();
+
+  retire();
+  failReads(true);
+  sendStatusEvent(streams[1], {
+    scope: { port_id: port }, subject: { type: "port", id: port, generation: "12" },
+    operation: "remove", kind: "port.removed", data: { id: port, reason: "retired" },
+  });
+  await expect.poll(failedReads).toBeGreaterThan(0);
+  await expect(scope).toHaveValue(port);
+  failReads(false);
+
+  await expect(scope).toHaveValue("site");
+  await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
+  await expect(scope.locator("option", { hasText: "70 cm repeater" })).toHaveCount(1);
+  await expect(page.getByText("after-retirement", { exact: true })).toBeVisible();
 });
 
 test("an unchanged port roster permits one automatic snapshot retry", async ({ page }) => {

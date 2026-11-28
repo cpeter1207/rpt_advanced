@@ -114,8 +114,7 @@ async function openAudio(page) {
   await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
 }
 
-async function reviewAndSave(page) {
-  await page.getByRole('button', { name: 'Review draft', exact: true }).click();
+async function saveSettings(page) {
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
 }
 
@@ -130,7 +129,7 @@ test('port controls edit inherited values directly and Reset stages sparse remov
   await expect(page.getByRole('button', { name: /Override/ })).toHaveCount(0);
   await enabled.check();
   await gain.fill('-31');
-  await page.getByRole('button', { name: 'Review draft', exact: true }).click();
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect(gain).toHaveAccessibleDescription('Enter a number within the allowed range.');
   await gain.fill('-4.25');
 
@@ -147,9 +146,6 @@ test('port controls edit inherited values directly and Reset stages sparse remov
   await expect(output).toBeFocused();
   expect(calls).toHaveLength(0);
 
-  await page.getByRole('button', { name: 'Review draft', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
-  expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect(page.getByText(/Active revision.*settings-2/)).toBeVisible();
   expect(calls).toEqual([{ etag: tag(1), body: [
@@ -162,7 +158,7 @@ test('port controls edit inherited values directly and Reset stages sparse remov
   await expect(enabled).not.toBeChecked();
   await expect(gain).toHaveValue('-4.25');
   expect(calls).toHaveLength(1);
-  await reviewAndSave(page);
+  await saveSettings(page);
   await expect(page.getByText(/Active revision.*settings-3/)).toBeVisible();
   expect(calls[1]).toEqual({ etag: tag(2), body: [
     { op: 'remove', path: '/configuration/enabled' },
@@ -175,12 +171,12 @@ test('an unavailable site default blocks a port save until the typed edit can be
   const calls = await installAudio(page, { siteAvailable: () => available });
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
   await expect(page.getByText(
     'Site defaults could not be read at the same configuration revision. Read the current settings before saving.',
   )).toBeVisible();
   await gain.fill('-4.25');
-  await expect(review).toBeDisabled();
+  await expect(save).toBeDisabled();
   expect(calls).toHaveLength(0);
 
   available = true;
@@ -191,7 +187,7 @@ test('an unavailable site default blocks a port save until the typed edit can be
   await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
   await expect(gain).toHaveValue('-4.25');
   expect(calls).toHaveLength(0);
-  await reviewAndSave(page);
+  await saveSettings(page);
   await expect(page.getByText(/Active revision.*settings-2/)).toBeVisible();
   expect(calls).toEqual([{ etag: tag(1), body: [{ op: 'remove', path: '/configuration/input_gain_db' }] }]);
 });
@@ -201,12 +197,12 @@ test('a stale site value is compared again against the preserved typed edit', as
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   await gain.fill('-4.25');
-  await reviewAndSave(page);
+  await saveSettings(page);
   await expect(page.getByRole('heading', { name: 'Current site defaults' })).toBeVisible();
   await page.getByRole('button', { name: 'Review draft against current values' }).click();
   await expect(gain).toHaveValue('-4.25');
   expect(calls).toHaveLength(1);
-  await reviewAndSave(page);
+  await saveSettings(page);
   await expect(page.getByText(/Active revision.*settings-3/)).toBeVisible();
   expect(calls).toEqual([
     { etag: tag(1), body: [{ op: 'remove', path: '/configuration/input_gain_db' }] },
@@ -219,7 +215,7 @@ test('an accepted port Reset waits for matching readback without replaying the w
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
   const readSaved = page.getByRole('button', { name: 'Read saved settings', exact: true });
   const removals = [
     { op: 'remove', path: '/configuration/input_gain_db' },
@@ -230,12 +226,12 @@ test('an accepted port Reset waits for matching readback without replaying the w
   await reset.press('Enter');
   await expect(gain).toHaveValue('-4.25');
   expect(calls).toHaveLength(0);
-  await reviewAndSave(page);
+  await saveSettings(page);
 
   await expect(page.getByText('The saved settings could not be read. Refresh them before making another change.')).toBeVisible();
   await expect(gain).toHaveValue('-4.25');
   await expect(gain).toBeDisabled();
-  await expect(review).toBeDisabled();
+  await expect(save).toBeDisabled();
   await expect(reset).toBeDisabled();
   expect(calls).toEqual([{ etag: tag(1), body: removals }]);
 
@@ -244,11 +240,11 @@ test('an accepted port Reset waits for matching readback without replaying the w
   await expect(gain).toBeEnabled();
   await expect(gain).toHaveValue('-6.5');
   await expect(readSaved).toHaveCount(0);
-  await expect(review).toBeDisabled();
+  await expect(save).toBeDisabled();
   expect(calls).toEqual([{ etag: tag(1), body: removals }]);
 
   await gain.fill('3.75');
-  await reviewAndSave(page);
+  await saveSettings(page);
   await expect(page.getByText(/Active revision.*settings-4/)).toBeVisible();
   expect(calls[1]).toEqual({ etag: tag(3), body: [
     { op: 'add', path: '/configuration/input_gain_db', value: 3.75 },
@@ -269,17 +265,17 @@ test('Reset survives a stale validator and leaves another settings draft intact'
   await expect(reset).toHaveCount(1);
   await reset.click();
   await expect(receiveGain).toHaveValue('-4.25');
-  await expect(panel.getByText('Defaults are ready for review.', { exact: false })).toBeVisible();
+  await expect(panel.getByText('Save to apply these defaults.', { exact: false })).toBeVisible();
   await expect(panel.getByRole('status')).toHaveCount(0);
   expect(calls).toHaveLength(0);
-  await reviewAndSave(page);
+  await saveSettings(page);
 
   await expect(panel.getByRole('heading', { name: 'Current site defaults' })).toBeVisible();
   await panel.getByRole('button', { name: 'Review draft against current values' }).click();
   await expect(receiveGain).toHaveValue('-6.5');
-  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
+  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeEnabled();
   expect(calls).toHaveLength(1);
-  await reviewAndSave(page);
+  await saveSettings(page);
   await expect(panel.getByText(/Active revision.*settings-3/)).toBeVisible();
   const removals = [
     { op: 'remove', path: '/configuration/input_gain_db' },
@@ -289,4 +285,80 @@ test('Reset survives a stale validator and leaves another settings draft intact'
 
   await openConfigurationTask(page, 'Radio & Audio', 'TX audio');
   await expect(transmitGain).toHaveValue('8');
+});
+
+test('a successful port save retains its editor through runtime owner replacement', async ({ page }) => {
+  const calls = await installAudio(page);
+  const status = mount + '/status/ports/' + port + '/';
+  const snapshotPath = mount + '/status/snapshot/';
+  const streamPath = mount + '/status/stream/';
+  let cut;
+  let stream;
+  let checking = false;
+  let rosterReads = 0;
+  await page.route('**' + portsPath, route => {
+    if (!checking) return route.fallback();
+    rosterReads++;
+    return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+  });
+  await page.route('**' + portPath, route => route.fulfill({ json: {
+    id: port, configuration: { name: 'Radio port' }, _links: { ...audio, 'rpt:status': link(status) },
+  } }));
+  await page.route('**' + status, route => route.fulfill({ json: {
+    _links: { 'rpt:status-snapshot': link(snapshotPath), 'rpt:status-stream': link(streamPath) },
+  } }));
+  await page.route('**' + snapshotPath + '**', route => {
+    const params = new URL(route.request().url()).searchParams;
+    cut = {
+      snapshot_id: 'activation-cut', boot_id: 'test-boot', state_cursor: '1', monotonic_ms: '100',
+      observed_at: null, page_index: 0, complete: true, active_revision: 'settings-1',
+      selection: { site: false, ports: [port], topics: params.get('topics').split(',') },
+      status: { ports: { [port]: {
+        identity: { id: port, key: 'radio-port', generation: '1', state: 'active' },
+        radio_signals: { physical_transmit: { quality: 'valid', physical_ptt: true } },
+      } } },
+    };
+    return route.fulfill({ json: cut });
+  });
+  await page.routeWebSocket('**' + streamPath + '**', socket => {
+    stream = socket;
+    stream.send(JSON.stringify({ boot_id: cut.boot_id, type: 'snapshot', seq: '1', data: cut }));
+  });
+
+  await openAudio(page);
+  const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
+  const ptt = page.getByRole('table', { name: 'Transmit indicators', exact: true }).getByRole('row')
+    .filter({ has: page.getByRole('rowheader', { name: 'PTT', exact: true }) }).getByRole('cell');
+  await expect.poll(() => Boolean(stream)).toBe(true);
+  await expect(ptt).toHaveText('On');
+  await gain.fill('3.75');
+  await saveSettings(page);
+  await expect(page.getByText(/Active revision.*settings-2/)).toBeVisible();
+  expect(calls).toHaveLength(1);
+
+  function event(seq, kind, operation, subject, data) {
+    stream.send(JSON.stringify({
+      type: 'event', boot_id: cut.boot_id, seq, state_cursor: seq, monotonic_ms: String(100 + Number(seq)),
+      scope: { port_id: port }, kind, operation, subject, data,
+    }));
+  }
+
+  checking = true;
+  event('2', 'port.removed', 'remove', { type: 'port', id: port, generation: '1' }, {});
+  await expect(ptt.getByText('On', { exact: true })).toHaveCount(0);
+  await expect(scope).toHaveValue(port);
+  await expect.poll(() => rosterReads).toBe(1);
+  event('3', 'port.added', 'upsert', { type: 'port', id: port, generation: '2' },
+    { id: port, key: 'radio-port', generation: '2', state: 'active' });
+  event('4', 'transmit.physical_changed', 'upsert', { type: 'radio', id: 'physical_transmit', generation: '2' },
+    { quality: 'valid', physical_ptt: false });
+
+  await expect(ptt).toHaveText('Off');
+  await expect(scope).toHaveValue(port);
+  await expect(page.getByRole('tab', { name: 'Radio & Audio', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(gain).toHaveValue('3.75');
+  await expect(page).toHaveURL('/?view=configuration&port=' + port);
+  await expect(page.getByText('That port is unavailable. Showing the site.')).toHaveCount(0);
+  expect(calls).toHaveLength(1);
 });

@@ -193,10 +193,14 @@ test('saving the site name updates the header and title from controller readback
 
   const draftName = 'Fixture  station annex';
   const savedName = 'Fixture station annex';
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(save).toBeDisabled();
   await name.fill(draftName);
-  await panel.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
+  await expect(save).toBeEnabled();
+  await expect(panel.getByRole('button', { name: 'Review draft', exact: true })).toHaveCount(0);
   await expect(banner.getByText('Fixture station', { exact: true })).toBeVisible();
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  expect(calls).toHaveLength(0);
+  await save.press('Enter');
 
   await expect(name).toHaveValue(savedName);
   await expect(banner.getByText(savedName, { exact: true })).toBeVisible();
@@ -238,7 +242,6 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
 
     const draft = 'North  ridge port';
     await name.fill(draft);
-    await panel.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
     const beforeSave = requested.length;
     saving = true;
     try {
@@ -278,8 +281,6 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
   await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await page.getByRole('checkbox', { name: 'Enable receive audio' }).uncheck();
   expect(calls).toHaveLength(0);
-  await page.getByRole('button', { name: 'Review draft' }).click();
-  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByRole('alert')).toContainText('changed after you opened');
   await expect(page.getByText('/configuration/input_gain_db')).toBeVisible();
@@ -288,7 +289,6 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
   await expect(page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true })).toHaveValue('2');
   expect(calls).toHaveLength(1);
   await page.evaluate(token => { document.cookie = '__Host-rpt-csrf=' + token; }, secondToken);
-  await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByText(/Active revision.*fixture-3/)).toBeVisible();
   expect(calls.map(({ body, etag }) => ({ body, etag }))).toEqual(['"fixture-1"', '"fixture-2"'].map(etag => ({
@@ -299,7 +299,6 @@ test('sparse patch survives stale ETag and needs deliberate review against curre
   await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toHaveCount(0);
   await expect(page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true })).toHaveCount(0);
   expect(calls).toHaveLength(2);
-  await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByText(/Active revision.*fixture-4/)).toBeVisible();
   expect(calls[2].body).toEqual([
@@ -313,11 +312,10 @@ async function saveAudioChange(page) {
   await page.goto('/?view=configuration');
   await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await page.getByRole('checkbox', { name: 'Enable receive audio' }).uncheck();
-  await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
 }
 
-test('a denied settings save focuses the alert and leaves the reviewed draft open', async ({ page }) => {
+test('a denied settings save focuses the alert and leaves the draft open', async ({ page }) => {
   const calls = await installAuthoring(page, { denyAudioWrite: true });
   await saveAudioChange(page);
 
@@ -326,7 +324,6 @@ test('a denied settings save focuses the alert and leaves the reviewed draft ope
   const enable = page.getByRole('checkbox', { name: 'Enable receive audio', exact: true });
   await expect(enable).toBeEnabled();
   await expect(enable).not.toBeChecked();
-  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
   await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
   expect(calls).toEqual([{
     method: 'PATCH', pathname: audioPath, etag: validator(1), csrf: undefined,
@@ -355,13 +352,12 @@ test('changing scope while a save response is held preserves the controller comm
     releaseReceipt.resolve();
   }
   await expect(receipt).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toHaveCount(0);
   await expect(page.getByRole('alert')).toHaveCount(0);
 
   await scope.selectOption('site');
   const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await expect(panel.getByRole('checkbox', { name: 'Enable receive audio', exact: true })).not.toBeChecked();
-  await expect(panel.getByRole('button', { name: 'Review draft', exact: true })).toBeDisabled();
+  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeDisabled();
   expect(calls).toEqual([{
     method: 'PATCH', pathname: audioPath, etag: validator(1), csrf: undefined,
     body: [{ op: 'replace', path: '/configuration/enabled', value: false }],
@@ -382,7 +378,7 @@ test('a save with uncertain durability can be checked against current settings w
   await page.getByRole('link', { name: 'Configuration', exact: true }).click();
   const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await expect(panel.getByRole('checkbox', { name: 'Enable receive audio', exact: true })).not.toBeChecked();
-  await expect(panel.getByRole('button', { name: 'Review draft', exact: true })).toBeDisabled();
+  await expect(panel.getByRole('button', { name: 'Save changes', exact: true })).toBeDisabled();
   expect(calls).toHaveLength(1);
 });
 
@@ -393,7 +389,6 @@ test('a stale save blocks another write until the current settings can be review
   await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   const enable = page.getByRole('checkbox', { name: 'Enable receive audio' });
   await enable.uncheck();
-  await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
   const save = page.getByRole('button', { name: 'Save changes', exact: true });
   await save.press('Enter');
   await expect(page.getByRole('alert')).toContainText('The configuration changed and the current values could not be read.');
@@ -412,7 +407,6 @@ test('a stale save blocks another write until the current settings can be review
   await expect(page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true })).toHaveValue('2');
   expect(calls).toHaveLength(1);
 
-  await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
   await save.press('Enter');
   await expect(page.getByText(/Active revision.*fixture-3/)).toBeVisible();
   expect(calls[1]).toMatchObject({ method: 'PATCH', etag: validator(2),
@@ -425,7 +419,6 @@ test('advertised PUT replaces the public resource even when effective values are
   await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   await gain.fill('3.5');
-  await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
   await expect(page.getByText(/Active revision.*fixture-2/)).toBeVisible();
@@ -510,14 +503,14 @@ test('an accepted write with failed readback can recover without issuing another
   await saveAudioChange(page);
   await expect(page.getByText(/Desired revision.*fixture-2.*saved/)).toBeVisible();
   await expect(page.getByText('The saved settings could not be read. Refresh them before making another change.')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Review draft' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
   await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeDisabled();
   readable = true;
   await page.getByRole('button', { name: 'Read saved settings' }).press('Enter');
   await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
   await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeEnabled();
   await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).not.toBeChecked();
-  await expect(page.getByRole('button', { name: 'Review draft' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
   expect(calls).toHaveLength(1);
 });
 
@@ -561,7 +554,7 @@ test('create and remove a port through the advertised collection and member', as
   await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
   const displayName = page.getByRole('textbox', { name: 'Port display name', exact: true });
   const reason = 'Provide a value for this field.';
-  await page.getByRole('button', { name: 'Review draft' }).click();
+  await page.getByRole('button', { name: 'Create member' }).click();
   const summary = page.getByRole('alert');
   await expect(summary).toContainText(reason);
   await expect(displayName).toHaveAttribute('aria-invalid', 'true');
@@ -584,7 +577,6 @@ test('create and remove a port through the advertised collection and member', as
   await displayName.fill('Two meter repeater');
   await expect(summary).toHaveCount(0);
   await expect(displayName).not.toHaveAttribute('aria-invalid', 'true');
-  await page.getByRole('button', { name: 'Review draft' }).click();
   await page.getByRole('button', { name: 'Create member' }).click();
   await expect(page.getByText(/Desired revision.*fixture-2/)).toHaveCount(1);
   expect(calls).toEqual([{ method: 'POST', pathname: portsPath, etag: '"fixture-1"',
@@ -614,7 +606,7 @@ test('create and remove a port through the advertised collection and member', as
   expect(calls[1]).toMatchObject({ method: 'DELETE', pathname: portPath, etag: '"fixture-2"' });
 });
 
-test('a draft preview wraps unbroken values at 320 pixels with enlarged text', async ({ page }) => {
+test('the saved port name wraps unbroken text at 320 pixels with enlarged text', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await installAuthoring(page);
   await page.goto('/?view=configuration');
@@ -624,15 +616,14 @@ test('a draft preview wraps unbroken values at 320 pixels with enlarged text', a
   await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
   const name = 'Repeater'.repeat(12);
   await page.getByRole('textbox', { name: 'Port display name', exact: true }).fill(name);
-  await page.getByRole('button', { name: 'Review draft' }).click();
-  const preview = page.locator('pre').filter({ hasText: name });
-  await expect(preview).toBeVisible();
-  const size = await preview.evaluate(element => ({
+  await page.getByRole('button', { name: 'Create member', exact: true }).click();
+  const member = page.getByRole('heading', { name, exact: true });
+  await expect(member).toBeVisible();
+  expect(await member.evaluate(element => ({
     viewport: window.innerWidth,
     pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    previewOverflow: element.scrollWidth - element.clientWidth,
-  }));
-  expect(size).toEqual({ viewport: 320, pageOverflow: 0, previewOverflow: 0 });
+    nameOverflow: element.scrollWidth - element.clientWidth,
+  }))).toEqual({ viewport: 320, pageOverflow: 0, nameOverflow: 0 });
 });
 
 test('a concurrently removed settings target leaves the rejected draft available for inspection', async ({ page }) => {
@@ -643,13 +634,11 @@ test('a concurrently removed settings target leaves the rejected draft available
   await type.selectOption('string');
   const pin = panel.getByRole('textbox', { name: 'Clip led pin', exact: true });
   await pin.fill('004');
-  await panel.getByRole('button', { name: 'Review draft', exact: true }).click();
   await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
 
   const missing = panel.getByRole('alert').getByText('This resource is no longer available.', { exact: true });
   await expect(missing).toBeFocused();
   await expect(pin).toHaveValue('004');
-  await expect(panel.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Sign out', exact: true })).toBeVisible();
   await expect(page.getByText(/Settings saved\.|Desired revision.*was saved/)).toHaveCount(0);
 
@@ -670,7 +659,6 @@ test('the clip LED can use a numbered or named pin and Reset preserves its bindi
   const numeric = page.getByRole('spinbutton', { name: 'Clip led pin', exact: true });
   const text = page.getByRole('textbox', { name: 'Clip led pin', exact: true });
   const save = async (revision) => {
-    await page.getByRole('button', { name: 'Review draft' }).click();
     expect(calls).toHaveLength(revision - 2);
     await page.getByRole('button', { name: 'Save changes' }).click();
     await expect(page.getByText(new RegExp('Active revision.*fixture-' + revision))).toBeVisible();
@@ -683,7 +671,7 @@ test('the clip LED can use a numbered or named pin and Reset preserves its bindi
   await save(2);
 
   await type.selectOption('string');
-  await page.getByRole('button', { name: 'Review draft' }).click();
+  await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(text).toHaveAccessibleDescription('Provide a value for this field.');
   expect(calls).toHaveLength(1);
   await type.selectOption('null');
@@ -844,9 +832,7 @@ test('credential edits omit, mask, replace and clear while refreshing the valida
   await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
   await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
   await expect(page.getByText('Credential configured', { exact: true })).toBeVisible();
-  const review = page.getByRole('button', { name: 'Review draft' });
   const save = page.getByRole('button', { name: 'Save changes' });
-  await review.click();
   await save.click();
   expect(credentials).toHaveLength(0);
   const choice = page.getByRole('combobox', { name: /Change.*Password/ });
@@ -855,21 +841,17 @@ test('credential edits omit, mask, replace and clear while refreshing the valida
   await expect(password).toHaveAttribute('type', 'password');
   await expect(password).toHaveAttribute('autocomplete', 'new-password');
   await password.fill(synthetic);
-  await review.click();
-  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
   expect((await page.locator('main').textContent()).includes(synthetic)).toBe(false);
   await page.getByRole('button', { name: 'Discard draft' }).click();
   await expect(password).toHaveCount(0);
   expect(credentials).toHaveLength(0);
   await choice.selectOption('replace');
   await password.fill(synthetic);
-  await review.click();
   await save.click();
   await expect(page.getByText(/Desired revision.*fixture-2/)).toBeVisible();
   await expect.poll(() => credentialReads).toContain('"fixture-2"');
   await expect(password).toHaveCount(0);
   await choice.selectOption('clear');
-  await review.click();
   await save.click();
   await expect(page.getByText('Credential unconfigured', { exact: true })).toBeVisible();
   expect(credentials).toEqual([
@@ -887,11 +869,9 @@ test('a stale credential save requires a fresh deliberate password replacement',
 
   const choice = page.getByRole('combobox', { name: /Change.*Password/ });
   const password = page.getByLabel('Password', { exact: true });
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
   const save = page.getByRole('button', { name: 'Save changes', exact: true });
   await choice.selectOption('replace');
   await password.fill(globalThis.crypto.randomUUID());
-  await review.click();
   await save.click();
 
   await expect(page.getByRole('alert')).toContainText('The configuration changed after you opened this draft.');
@@ -907,7 +887,6 @@ test('a stale credential save requires a fresh deliberate password replacement',
 
   await choice.selectOption('replace');
   await password.fill(replacement);
-  await review.click();
   expect(credentials).toHaveLength(1);
   await save.click();
   await expect(page.getByText(/Desired revision.*fixture-3/)).toBeVisible();
@@ -962,7 +941,7 @@ async function mailboxCredentials(page, replacement) {
   return calls;
 }
 
-test('mailbox hash validation retains the masked edit and blocks review before any write', async ({ page }) => {
+test('mailbox hash validation retains the masked edit and blocks invalid saves', async ({ page }) => {
   // Public shape-only bytes. No PIN or derived credential is used in this fixture.
   const encoded = size => btoa('x'.repeat(size)).replace(/=+$/, '');
   const replacement = `$argon2id$v=19$m=19456,t=2,p=1$${encoded(16)}$${encoded(32)}`;
@@ -970,7 +949,6 @@ test('mailbox hash validation retains the masked edit and blocks review before a
   const calls = await mailboxCredentials(page, replacement);
   const choice = page.getByRole('combobox', { name: /Change.*Mailbox PIN hash/ });
   const hash = page.getByLabel('Mailbox PIN hash', { exact: true });
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
   const save = page.getByRole('button', { name: 'Save changes', exact: true });
   const feedback = page.getByRole('alert');
   const error = /Paste an Argon2id PHC encoded hash.*Enter a valid replacement password or encoded credential hash/;
@@ -978,30 +956,28 @@ test('mailbox hash validation retains the masked edit and blocks review before a
   await choice.selectOption('replace');
   await expect(hash).toHaveAttribute('type', 'password');
   await hash.fill(malformed);
-  await review.click();
+  await save.click();
   await expect(hash).toHaveAccessibleDescription(error);
   await expect(hash).toHaveAttribute('aria-invalid', 'true');
   await feedback.getByRole('link', { name: 'Mailbox PIN hash', exact: true }).press('Enter');
   await expect(hash).toBeFocused();
   expect(await hash.evaluate((field, expected) => field.value === expected, malformed)).toBe(true);
   expect((await page.locator('main').textContent()).includes(malformed)).toBe(false);
-  await expect(save).toHaveCount(0);
+  await expect(save).toBeEnabled();
   expect(calls).toHaveLength(0);
 
   await hash.fill(replacement);
   await expect(feedback).toHaveCount(0);
   await hash.evaluate((field, invalid) => { field.value = invalid; }, malformed);
-  await review.click();
+  await save.click();
   await expect(hash).toHaveAccessibleDescription(error);
-  await expect(save).toHaveCount(0);
+  await expect(save).toBeEnabled();
   expect(calls).toHaveLength(0);
   await choice.selectOption('omit');
   await expect(hash).toHaveCount(0);
   await expect(feedback).toHaveCount(0);
   await choice.selectOption('replace');
   await hash.fill(replacement);
-  await review.click();
-  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
   expect((await page.locator('main').textContent()).includes(replacement)).toBe(false);
   expect(calls).toHaveLength(0);
   await save.click();

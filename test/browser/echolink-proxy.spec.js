@@ -125,8 +125,6 @@ test('EchoLink proxy settings and write-only credentials follow the advertised p
   await expect(password).toHaveAttribute('type', 'password');
   await expect(password).toHaveValue('');
   await password.fill(replacement);
-  await panel.getByRole('button', { name: 'Review draft', exact: true }).click();
-  await expect(panel.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
   expect((await panel.textContent()).includes(replacement)).toBe(false);
   expect(writes).toHaveLength(0);
 

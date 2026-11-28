@@ -69,7 +69,6 @@ test('a named message preserves multiline Fluent text through review and save', 
   const content = page.getByRole('textbox', { name: 'Content', exact: true });
   await expect(content).toHaveValue(original);
   await content.fill(updated);
-  await page.getByRole('button', { name: 'Review draft' }).click();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
@@ -90,19 +89,15 @@ test('mailbox callsign review links the format error and accepts a portable call
   await expect(panel.getByRole('heading', { name: 'Mailboxes', level: 2 })).toBeVisible();
   await expect(panel.getByRole('heading', { name: 'N0CALL', level: 3 })).toBeVisible();
   const callsign = panel.getByRole('textbox', { name: 'Callsign', exact: true });
-  const review = panel.getByRole('button', { name: 'Review draft', exact: true });
   const save = panel.getByRole('button', { name: 'Save changes', exact: true });
   await callsign.fill('BAD CALL!');
-  await review.press('Enter');
+  await save.press('Enter');
   await expect(callsign).toHaveAccessibleDescription('Enter a value in the required format.');
-  await expect(save).toHaveCount(0);
+  await expect(save).toBeEnabled();
   await panel.getByRole('alert').getByRole('link', { name: 'Callsign', exact: true }).press('Enter');
   await expect(callsign).toBeFocused();
   await callsign.fill('N0CALL/P-1');
   await expect(panel.getByRole('alert')).toHaveCount(0);
-  await review.press('Enter');
-  await expect(save).toBeEnabled();
-  await expect(panel.getByRole('heading', { name: 'Draft changes', level: 4 })).toBeVisible();
   expect(calls).toHaveLength(0);
   await save.press('Enter');
   await expect.poll(() => calls.length).toBe(1);
@@ -138,20 +133,19 @@ test('CTCSS presets respect the active profile while custom tones and DCS keep t
   await exact.fill('108.4');
 
   const code = page.getByRole('textbox', { name: 'Receive DCS code', exact: true });
-  const review = page.getByRole('button', { name: 'Review draft' });
+  const save = page.getByRole('button', { name: 'Save changes' });
   await expect(code).toHaveValue('023');
   await code.clear();
-  await review.click();
+  await save.click();
   await expect(code).toHaveAccessibleDescription('Provide a value for this field.');
   for (const invalid of ['02', '028']) {
     await code.fill(invalid);
-    await review.click();
+    await save.click();
     await expect(code).toHaveAccessibleDescription('Enter a value in the required format.');
   }
   await code.fill('023');
   await page.getByRole('combobox', { name: 'DCS polarity' }).selectOption('I');
   await expect(code).toHaveValue('023');
-  await review.click();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
@@ -172,8 +166,6 @@ test('an omitted DCS code does not block a CTCSS edit when effective signaling i
   const code = page.getByRole('textbox', { name: 'Receive DCS code', exact: true });
   await expect(code).toHaveValue('');
   await page.getByRole('spinbutton', { name: 'Receive CTCSS tone (Hz)', exact: true }).fill('108.4');
-  await page.getByRole('button', { name: 'Review draft' }).click();
-  await expect(page.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
   await expect(page.getByRole('combobox', { name: 'DCS polarity' })).toBeDisabled();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes' }).click();

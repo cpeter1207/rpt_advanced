@@ -222,7 +222,14 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
 });
 
 test("a retired port returns to site scope and leaves the selector", async ({ page }) => {
-  await page.route("**/api/v1/status/ports/" + port + "/", (route) => route.fulfill({ status: 404, json: {} }));
+  let retired = false;
+  await page.route("**/api/v1/configuration/ports/", route => retired
+    ? route.fulfill({ json: { configuration: { members: [] }, _links: { item: [] } } })
+    : route.fallback());
+  await page.route("**/api/v1/status/ports/" + port + "/", route => {
+    retired = true;
+    return route.fulfill({ status: 404, json: {} });
+  });
   await page.goto("/?view=connections&port=" + port);
   await expect(page.getByRole("alert")).toHaveText("That port is unavailable. Showing the site.");
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");

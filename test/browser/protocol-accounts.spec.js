@@ -171,8 +171,6 @@ test('service account setup is port-only and site permanent links remain availab
   await expect(latitude).toHaveValue('');
   await creation.getByRole('combobox', { name: /Change.*Password/ }).selectOption('replace');
   await creation.getByLabel('Password', { exact: true }).fill(replacement);
-  await creation.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
-  await expect(creation.getByRole('heading', { name: 'Draft changes' })).toBeVisible();
   expect((await creation.textContent()).includes(replacement)).toBe(false);
   expect(writes).toHaveLength(0);
   await creation.getByRole('button', { name: 'Create member', exact: true }).press('Enter');

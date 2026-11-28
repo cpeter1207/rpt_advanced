@@ -13,7 +13,7 @@ function visibleCut(cut, portIds) {
 
 /** Replace the entire feed when the account, visible view, or selected scope changes. */
 export function useStatus({
-  snapshotHref, streamHref, portId, portIds, view, accountKey, onUnauthorized, onPortRemoved, refreshPorts,
+  snapshotHref, streamHref, portId, portIds, view, accountKey, onUnauthorized, onPortRemoved, isConfiguredPort, refreshPorts,
 }) {
   const selection = statusSelection({ portId, portIds, view });
   const selectionKey = JSON.stringify(selection);
@@ -69,9 +69,10 @@ export function useStatus({
       unauthorized.current?.();
     }
 
-    function retry() {
+    function retry(reconnect = connect) {
       update({ phase: 'stale', telemetryFault: null });
-      timer = setTimeout(connect, 1_500);
+      clearTimeout(timer);
+      timer = setTimeout(reconnect, 1_500);
     }
 
     function subscribe(href, source) {
@@ -80,6 +81,7 @@ export function useStatus({
       const connection = new WebSocket(url, 'rptadv.status.v1');
       socket = connection;
       const consume = statusStream(selection);
+      let latest;
       const lost = (event) => {
         if (socket !== connection || controller.signal.aborted) return;
         closeSocket();
@@ -99,17 +101,32 @@ export function useStatus({
         }
         if (!next) return;
         const { cut, event } = next;
+        latest = cut;
+        update({ cut, phase: 'live', ...(event?.kind === 'telemetry.failed' ? { telemetryFault: event } : {}) });
         const removedPort = event?.kind === 'port.removed' && event.operation === 'remove'
           && event.subject.type === 'port' && event.subject.id === event.scope.port_id
           && selection.ports.includes(event.scope.port_id)
           && !Object.hasOwn(cut.status.ports ?? {}, event.scope.port_id) ? event.scope.port_id : null;
-        if (removedPort && removedPort === portId) {
-          retire('removed');
-          closeSocket();
-        } else {
-          update({ cut, phase: 'live', ...(event?.kind === 'telemetry.failed' ? { telemetryFault: event } : {}) });
-          if (removedPort) onPortRemoved?.(removedPort);
-        }
+        if (!removedPort) return;
+        // A new runtime owner also retires the old status record for the same configured port.
+        void isConfiguredPort(removedPort, controller.signal).then(configured => {
+          if (controller.signal.aborted || socket !== connection
+              || Object.hasOwn(latest.status.ports ?? {}, removedPort)) return;
+          if (configured === undefined) {
+            retry(() => {
+              // A live successor can arrive while we wait to recheck an unavailable roster.
+              if (socket !== connection || selection.ports.every(id => Object.hasOwn(latest.status.ports ?? {}, id))) return;
+              closeSocket();
+              connect();
+            });
+            return;
+          }
+          if (configured) return;
+          if (removedPort === portId) {
+            retire('removed');
+            closeSocket();
+          } else onPortRemoved?.(removedPort);
+        });
       };
     }
 
@@ -129,8 +146,12 @@ export function useStatus({
         if (controller.signal.aborted) return;
         if (error.status === 401) endSession();
         else if (error.status === 403) retire('denied');
-        else if (error.status === 404 && portId) retire('removed');
-        else if (error.status === 404 && selection.ports.length) {
+        else if (error.status === 404 && portId) {
+          const configured = await isConfiguredPort(portId, controller.signal);
+          if (controller.signal.aborted) return;
+          if (configured === false) retire('removed');
+          else retry();
+        } else if (error.status === 404 && selection.ports.length) {
           update({ phase: 'stale', telemetryFault: null });
           if (recoveredSelection.current === key) return;
           recoveredSelection.current = key;
@@ -149,7 +170,7 @@ export function useStatus({
       clearTimeout(timer);
       closeSocket();
     };
-  }, [generation, key, selectionKey, snapshotHref, streamHref, portId, onPortRemoved, refreshPorts]);
+  }, [generation, key, selectionKey, snapshotHref, streamHref, portId, onPortRemoved, isConfiguredPort, refreshPorts]);
 
   const enabled = selectionKey !== 'null' && snapshotHref;
   const scoped = state.key === key && enabled ? state : { ...empty, phase: enabled ? 'loading' : 'unavailable' };

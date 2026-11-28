@@ -121,6 +121,11 @@ function Console() {
   }, [forgetPort, move]);
 
   const entry = resources?.entry;
+  const isConfiguredPort = useCallback(async (id, signal) => {
+    const roster = await api.follow(entry, "rpt:ports", { signal }).catch(() => undefined);
+    const members = roster?.body?.configuration?.members;
+    return Array.isArray(members) && members.every(isUuid) ? members.includes(id) : undefined;
+  }, [api, entry]);
   const updateMetadata = useCallback((fresh) => {
     setResources((current) => {
       if (!current || current.entry !== entry) return current;
@@ -175,16 +180,31 @@ function Console() {
   useEffect(() => {
     if (!hasPort || signedOut) return undefined;
     const controller = new AbortController();
-    const readStatus = portStatusHref ? api.get(portStatusHref, { signal: controller.signal }) : Promise.resolve();
-    readStatus.then((value) => {
-      if (!controller.signal.aborted) setPortStatus({ scope, value });
-    }).catch((error) => {
-      if (!controller.signal.aborted && error.status === 404) {
-        retirePort(scope, view);
+    const { signal } = controller;
+    let retry;
+    async function readStatus() {
+      try {
+        const value = portStatusHref ? await api.get(portStatusHref, { signal }) : undefined;
+        if (!signal.aborted) setPortStatus({ scope, value });
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error.status === 404) {
+          const configured = await isConfiguredPort(scope, signal);
+          if (signal.aborted) return;
+          if (configured === false) {
+            retirePort(scope, view);
+            return;
+          }
+        } else if (error.status && error.status < 500) return;
+        retry = setTimeout(readStatus, 1_500);
       }
-    });
-    return () => controller.abort();
-  }, [api, hasPort, portStatusHref, scope, signedOut, view, retirePort]);
+    }
+    readStatus();
+    return () => {
+      controller.abort();
+      clearTimeout(retry);
+    };
+  }, [api, hasPort, isConfiguredPort, portStatusHref, scope, signedOut, view, retirePort]);
 
   const scopedStatus = portStatus?.scope === scope ? portStatus : null;
   const current = port ? scopedStatus && (scopedStatus.value ?? resources?.status) : resources?.status;
@@ -194,7 +214,7 @@ function Console() {
     portId: port?.body.id,
     portIds: scope === "site" && view === "overview" ? summaryPorts : undefined,
     view: signedOut ? null : view,
-    onUnauthorized, onPortRemoved: forgetPort, refreshPorts,
+    onUnauthorized, onPortRemoved: forgetPort, isConfiguredPort, refreshPorts,
   });
   useEffect(() => {
     if (activity.phase === "removed" && port) retirePort(scope, view);

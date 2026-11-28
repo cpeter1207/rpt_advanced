@@ -115,11 +115,10 @@ test('reviewing a stale port macro reset preserves its actions when the site mac
   });
   const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
   const duration = page.getByRole('spinbutton', { name: 'Duration (ms)', exact: true });
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
   await expect(duration).toHaveValue('150');
   await reset.click();
   await expect(duration).toHaveValue('75');
-  await review.click();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('The configuration changed after you opened this draft.');
@@ -128,7 +127,7 @@ test('reviewing a stale port macro reset preserves its actions when the site mac
   await expect(page.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
   await expect(duration).toHaveValue('150');
   await expect(reset).toBeDisabled();
-  await expect(review).toBeDisabled();
+  await expect(save).toBeDisabled();
   expect(calls).toEqual([{ etag: '"macro-draft"', patch: [
     { op: 'remove', path: '/configuration/actions' },
   ] }]);
@@ -155,7 +154,7 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
   await expect(pin).toHaveAttribute('min', '2');
   await expect(pin).toHaveAttribute('max', '9');
   await expect(pin).toHaveValue('1');
-  await page.getByRole('button', { name: 'Review draft' }).click();
+  await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(pin).toHaveAccessibleDescription('Enter a number within the allowed range.');
   expect(writes).toHaveLength(0);
   await pin.fill('4');
@@ -164,10 +163,10 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
   await expect(duration).toHaveCount(0);
   await state.selectOption({ label: 'Pulse' });
   await expect(duration).toHaveAttribute('step', '100');
-  await page.getByRole('button', { name: 'Review draft' }).click();
+  await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(duration).toHaveAccessibleDescription('Provide a value for this field.');
   await duration.fill('150');
-  await page.getByRole('button', { name: 'Review draft' }).click();
+  await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(duration).toHaveAccessibleDescription(/Enter a number in increments of .*100/);
   await page.getByRole('alert').getByRole('link', { name: 'Duration (ms)', exact: true }).press('Enter');
   await expect(duration).toBeFocused();
@@ -201,13 +200,12 @@ test('a versioned macro edits typed operands and reorders actions from the keybo
   const fourth = rows.nth(3);
   await fourth.getByRole('combobox', { name: 'Action', exact: true }).selectOption('interface_control');
   await fourth.getByRole('combobox', { name: 'Action options' }).selectOption({ label: 'Write pin' });
-  await page.getByRole('button', { name: 'Review draft' }).click();
+  await page.getByRole('button', { name: 'Save changes' }).click();
   await expect(page.getByRole('alert').getByRole('link', { name: 'Domain', exact: true })).toBeVisible();
   await fourth.getByRole('button', { name: /Remove row.*4/ }).click();
   await expect(rows).toHaveCount(3);
   await expect(page.getByRole('alert')).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Review draft' }).click();
   expect(writes).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
@@ -238,6 +236,6 @@ test('Reset keeps the actions of a site macro that has no default definition', a
   await duration.fill('225');
   await reset.click();
   await expect(duration).toHaveValue('150');
-  await expect(page.getByRole('button', { name: 'Review draft', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Save changes', exact: true })).toBeDisabled();
   expect(writes).toEqual([]);
 });

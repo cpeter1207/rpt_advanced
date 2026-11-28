@@ -103,7 +103,6 @@ test('creating and removing a sibling keeps the original message draft when the 
   await panel.getByRole('button', { name: 'Add message', exact: true }).click();
   await panel.getByRole('textbox', { name: 'Key', exact: true }).fill('net-closing');
   await field.fill('Closing message');
-  await panel.getByRole('button', { name: 'Review draft', exact: true }).click();
   await panel.getByRole('button', { name: 'Create member', exact: true }).click();
 
   await expect(roster.getByRole('option', { name: 'net-closing' })).toBeAttached();
@@ -130,7 +129,6 @@ test('creating and removing a sibling keeps the original message draft when the 
   await expect(page.getByText(/Desired revision.*messages-3.*was saved/)).toHaveCount(1);
   await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(1);
   expect(openingReads).toContain('"opening-2"');
-  await panel.getByRole('button', { name: 'Review draft', exact: true }).click();
   await panel.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect(panel.getByRole('alert').getByText('The configuration changed after you opened this draft.',
     { exact: true })).toBeVisible();

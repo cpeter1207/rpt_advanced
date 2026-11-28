@@ -61,7 +61,7 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   const calls = await scanLists(page);
   const inherited = page.getByRole('group', { name: inheritedName, exact: true });
   const regional = page.getByRole('group', { name: 'regional', exact: true });
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
   const number = (group, row) => group.getByRole('spinbutton', { name: new RegExp('Memory number for row.*' + row) });
   await expect(inherited).toContainText('Inherited from another resource');
   await expect(number(inherited, 1)).toHaveValue('2');
@@ -70,7 +70,7 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   await inherited.getByRole('button', { name: /Add a row to.*Collection members/ }).click();
   const newReference = number(inherited, 3);
   await expect(newReference).toHaveValue('');
-  await review.click();
+  await save.click();
   await expect(newReference).toHaveAccessibleDescription('Provide a value for this field.');
   expect(calls).toHaveLength(0);
   await newReference.fill('5');
@@ -89,15 +89,14 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   const firstNewReference = number(added, 1);
   await expect(firstNewReference).toHaveValue('');
   await expect(firstNewReference).toHaveAttribute('min', '1');
-  await review.click();
+  await save.click();
   await expect(firstNewReference).toHaveAccessibleDescription('Provide a value for this field.');
   expect(calls).toHaveLength(0);
   await added.getByRole('spinbutton', { name: 'Selector', exact: true }).fill('9');
   await firstNewReference.fill('0');
-  await review.click();
+  await save.click();
   await expect(firstNewReference).toHaveAccessibleDescription('Enter a number within the allowed range.');
   await firstNewReference.fill('1');
-  await review.click();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect.poll(() => calls.length).toBe(1);
@@ -130,8 +129,6 @@ test('keyboard scan reordering keeps focus with the moved memory and preserves t
   await expect(move(3, 'up')).toBeFocused();
   await expect(inherited.getByRole('spinbutton', { name: 'Priority', exact: true })).toHaveValue('2');
 
-  await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
-  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
   await expect.poll(() => calls.length).toBe(1);
@@ -173,21 +170,20 @@ test('review blocks a duplicate scan member and retains its draft when another r
   await expect(first).toHaveValue('2');
   await expect(second).toHaveValue('4');
   await second.fill('2');
-  const review = page.getByRole('button', { name: 'Review draft', exact: true });
-  await review.click();
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  await save.click();
   const alert = page.getByRole('alert');
   const error = 'This memory number already appears in an earlier row.';
   await expect(second).toHaveAccessibleDescription(error);
   await expect(second).toHaveAttribute('aria-invalid', 'true');
   await alert.getByRole('link', { name: /Memory number for row.*2/ }).press('Enter');
   await expect(second).toBeFocused();
-  await expect(page.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
+  await expect(save).toBeEnabled();
   expect(calls).toHaveLength(0);
 
   await first.fill('3');
   await expect(alert).toHaveCount(0);
   await expect(second).toHaveValue('2');
-  await review.click();
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect.poll(() => calls.length).toBe(1);
