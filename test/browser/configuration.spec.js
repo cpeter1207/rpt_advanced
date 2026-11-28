@@ -1021,29 +1021,36 @@ test('a stale credential save requires a fresh deliberate password replacement',
   ]);
 });
 
-async function mailboxCredentials(page, replacement) {
+async function hashCredentials(page, replacement, kind = 'mailbox') {
   const id = '35007ba8-a4c1-4dd3-8474-1ab091dd8d1c';
   const collection = sitePath + 'mailboxes/';
   const mailbox = collection + id + '/';
-  const target = mailbox + 'credentials/';
-  const profile = profilePath('mailbox-credentials');
-  const schema = schemaPath('mailbox-credentials');
+  const command = kind === 'command';
+  const resource = command ? sitePath + 'command/settings/' : mailbox;
+  const section = command ? resource : collection;
+  const routePath = command ? '/configuration/site/command/settings/credentials/' : '/configuration/site/mailboxes/{member}/credentials/';
+  const flags = command ? { lock_configured: true, unlock_configured: true } : { pin_configured: true };
+  const target = resource + 'credentials/';
+  const profile = profilePath(kind + '-credentials');
+  const schema = schemaPath(kind + '-credentials');
   const openapi = mount + '/openapi.json';
+  const hash = { type: 'string', writeOnly: true };
   const calls = [];
   let revision = 1;
   await installFixture(page, { resources: {
     [mount + '/']: { _links: { 'rpt:site': link(sitePath), describedby: link(openapi) } },
     [sitePath]: { configuration: { name: 'Fixture station' }, _links: {
-      'rpt:sections': [link(collection)], 'rpt:mailboxes': link(collection),
+      'rpt:sections': [link(section)], [command ? 'rpt:command' : 'rpt:mailboxes']: link(section),
     } },
     [collection]: { configuration: { members: [id] }, _links: { item: [link(mailbox)] } },
-    [mailbox]: { id, key: '5712', configuration: { callsign: 'N0CALL' }, _links: {
+    [resource]: { ...(command ? { configuration: { muting: false } }
+      : { id, key: '5712', configuration: { callsign: 'N0CALL' } }), _links: {
       'rpt:sections': [link('credentials/')], 'rpt:credentials': link('credentials/'),
     } },
-    [profile]: { profile: 'mailbox-credentials', _links: { describedby: link(schema) } },
-    [schema]: configuration(object({ pin_hash: { type: 'string', writeOnly: true } })),
+    [profile]: { profile: kind + '-credentials', _links: { describedby: link(schema) } },
+    [schema]: configuration(object(command ? { admin: object({ lock_hash: hash, unlock_hash: hash }) } : { pin_hash: hash })),
     [openapi]: { servers: [{ url: mount }], paths: {
-      '/configuration/site/mailboxes/{member}/credentials/': { get: {}, patch: write('application/json-patch+json') },
+      [routePath]: { get: {}, patch: write('application/json-patch+json') },
     } },
   } });
   await page.route('**' + target, route => {
@@ -1056,22 +1063,48 @@ async function mailboxCredentials(page, replacement) {
       return route.fulfill({ status: 202, json: { desired_revision: 'fixture-' + revision } });
     }
     return route.fulfill({ headers: { ETag: validator(revision) }, json: {
-      meta: { credentials: { pin_configured: true }, secrets_state: 'ready' },
+      meta: { credentials: flags, secrets_state: 'ready' },
       _links: { self: link(target), profile: link(profile) },
     } });
   });
   await page.goto('/?view=configuration');
-  await openConfigurationTask(page, 'Messages & Automation', 'Mailboxes');
+  await openConfigurationTask(page, 'Messages & Automation', command ? 'DTMF and commands' : 'Mailboxes');
   await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
   return calls;
 }
+
+test('DTMF lock credential rejects a truncated PHC output before saving', async ({ page }) => {
+  // Public shape-only bytes, independent of any DTMF code.
+  const prefix = '$argon2id$v=19$m=8192,t=2,p=1$' + btoa('example-test-salt').replace(/=+$/, '') + '$';
+  const replacement = prefix + btoa('x'.repeat(32)).replace(/=+$/, '');
+  const calls = await hashCredentials(page, replacement, 'command');
+  const name = 'DTMF lock credential hash';
+  await page.getByRole('combobox', { name: /Change.*DTMF lock credential hash/ }).selectOption('replace');
+  const input = page.getByLabel(name, { exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(input).toHaveAttribute('type', 'password');
+  await input.fill(prefix + 'A');
+  await save.click();
+  const feedback = page.getByRole('alert');
+  await feedback.getByRole('link', { name, exact: true }).press('Enter');
+  await expect(input).toBeFocused();
+  await expect(input).toHaveAccessibleDescription(/DTMF administration credential.*Enter a valid replacement/);
+  expect(calls).toHaveLength(0);
+  await input.fill(replacement);
+  await expect(feedback).toHaveCount(0);
+  await save.click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: validator(1), op: 'replace', path: '/configuration/admin/lock_hash',
+    replacementMatched: true, extra: 0 }]);
+  await expect(input).toHaveCount(0);
+});
 
 test('mailbox hash validation retains the masked edit and blocks invalid saves', async ({ page }) => {
   // Public shape-only bytes. No PIN or derived credential is used in this fixture.
   const encoded = size => btoa('x'.repeat(size)).replace(/=+$/, '');
   const replacement = `$argon2id$v=19$m=19456,t=2,p=1$${encoded(16)}$${encoded(32)}`;
   const malformed = replacement.replace('m=19456', 'm=1024');
-  const calls = await mailboxCredentials(page, replacement);
+  const calls = await hashCredentials(page, replacement);
   const choice = page.getByRole('combobox', { name: /Change.*Mailbox PIN hash/ });
   const hash = page.getByLabel('Mailbox PIN hash', { exact: true });
   const save = page.getByRole('button', { name: 'Save changes', exact: true });
@@ -1375,6 +1408,33 @@ test('Radio declines DTMF when the active owner changed', async ({ page }) => {
   await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
   expect(operations).toHaveLength(1);
   expect(operations[0].body.expected_active_revision).toBe('fixture-2');
+});
+
+test('Radio sends the first DTMF command using the newly loaded port descriptor', async ({ page }) => {
+  const { operations, updateOwner } = await installPortManagement(page, undefined, { dtmf: true });
+  await page.goto('/?port=' + portId);
+  const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
+  const completed = page.getByText(/Operation state.*Completed/);
+  await digits.fill('*70#');
+  await digits.press('Enter');
+  await expect(completed).toBeVisible();
+  expect(operations.map(write => write.body.expected_active_revision)).toEqual(['fixture-1']);
+
+  updateOwner({ revision: 2, generation: 4 });
+  const descriptor = page.waitForResponse(response => new URL(response.url()).pathname === portStatusPath);
+  const controls = page.waitForResponse(response => new URL(response.url()).pathname === schemaPath('operation'));
+  await page.getByRole('link', { name: 'Diagnostics', exact: true }).press('Enter');
+  await descriptor;
+  await controls;
+  await expect(digits).toBeVisible();
+
+  await digits.fill('*70#');
+  await digits.press('Enter');
+  await expect.poll(() => operations.map(write => write.body.expected_active_revision))
+    .toEqual(['fixture-1', 'fixture-2']);
+  await expect(completed).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: /active configuration changed/ })).toHaveCount(0);
+  await expect(page.getByRole('combobox', { name: 'Site or port', exact: true })).toHaveValue(portId);
 });
 
 test('Radio omits DTMF when the operation profile does not advertise it', async ({ page }) => {

@@ -932,3 +932,53 @@ test("Overview keeps same-key site and port sensor readings under their own tabl
   await expect(main).not.toContainText(siteSensor);
   await expect(main).not.toContainText(portSensor);
 });
+
+test("a replacement port restores its unchanged equipment from a complete status cut", async ({ page }) => {
+  const alarmId = "9bcc48db-e0db-4e21-8e39-b1474ae1602e";
+  let generation = "12";
+  let cut;
+  const streams = [];
+  await installFixture(page, {
+    resources: { [portCollection]: { configuration: { members: [port] }, _links: {
+      item: [{ href: portCollection + port + "/" }],
+    } } },
+    statusSnapshot: (selection, snapshot) => {
+      if (selection.ports.includes(port)) Object.assign(snapshot.status.ports[port], {
+        identity: { id: port, key: "two-meters", generation, state: "active" },
+        equipment: { [alarmId]: { key: "Cabinet alarm", active: true, acknowledged: false,
+          unsafe: true, reset_ready: false } },
+      });
+      cut = { ...snapshot, snapshot_id: "owner-" + generation, state_cursor: generation === "12" ? "1" : "3",
+        _links: { "rpt:status-stream": { href: streamHref } } };
+      return cut;
+    },
+  });
+  await page.routeWebSocket("**" + streamHref + "**", socket => {
+    streams.push(socket);
+    socket.send(JSON.stringify({ boot_id: cut.boot_id, type: "snapshot", seq: "1", data: cut }));
+  });
+
+  await page.goto("/?port=" + port);
+  const main = page.getByRole("main");
+  const alarm = main.getByRole("table", { name: "Cabinet alarm", exact: true });
+  const active = alarm.getByRole("row", { name: "Active Yes", exact: true });
+  await expect(active).toBeVisible();
+  await expect(main.getByText("Live status connected.", { exact: true })).toBeVisible();
+  const pause = main.getByRole("button", { name: "Pause status updates" });
+  await pause.focus();
+  sendStatusEvent(streams[0], {
+    scope: { port_id: port }, subject: { type: "port", id: port, generation },
+    operation: "remove", kind: "port.removed", data: { id: port, reason: "retired" },
+  });
+  await expect(alarm).toHaveCount(0);
+  generation = "13";
+  sendStatusEvent(streams[0], {
+    seq: "3", state_cursor: "3", scope: { port_id: port }, subject: { type: "port", id: port, generation },
+    operation: "upsert", kind: "port.added", data: { id: port, key: "two-meters", generation, state: "active" },
+  });
+  // The native publisher sends no equipment.changed for an unchanged alarm.
+  await expect(active).toBeVisible();
+  await expect(main.getByText("Live status connected.", { exact: true })).toBeVisible();
+  await expect(pause).toBeFocused();
+  await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue(port);
+});

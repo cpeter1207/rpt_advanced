@@ -101,17 +101,24 @@ export function useStatus({
         }
         if (!next) return;
         const { cut, event } = next;
+        const eventPort = event?.subject.type === 'port' && event.subject.id === event.scope.port_id
+          && selection.ports.includes(event.subject.id) ? event.subject.id : null;
+        if (eventPort && event.kind === 'port.added' && event.operation === 'upsert'
+            && !Object.hasOwn(latest.status.ports ?? {}, eventPort)) {
+          // The identity upsert omits unchanged equipment and other surviving records.
+          update({ phase: 'loading', telemetryFault: null });
+          closeSocket();
+          connect();
+          return;
+        }
         latest = cut;
         update({ cut, phase: 'live', ...(event?.kind === 'telemetry.failed' ? { telemetryFault: event } : {}) });
-        const removedPort = event?.kind === 'port.removed' && event.operation === 'remove'
-          && event.subject.type === 'port' && event.subject.id === event.scope.port_id
-          && selection.ports.includes(event.scope.port_id)
-          && !Object.hasOwn(cut.status.ports ?? {}, event.scope.port_id) ? event.scope.port_id : null;
-        if (!removedPort) return;
+        if (!eventPort || event.kind !== 'port.removed' || event.operation !== 'remove'
+            || Object.hasOwn(cut.status.ports ?? {}, eventPort)) return;
         // A new runtime owner also retires the old status record for the same configured port.
-        void isConfiguredPort(removedPort, controller.signal).then(configured => {
+        void isConfiguredPort(eventPort, controller.signal).then(configured => {
           if (controller.signal.aborted || socket !== connection
-              || Object.hasOwn(latest.status.ports ?? {}, removedPort)) return;
+              || Object.hasOwn(latest.status.ports ?? {}, eventPort)) return;
           if (configured === undefined) {
             retry(() => {
               // A live successor can arrive while we wait to recheck an unavailable roster.
@@ -122,10 +129,10 @@ export function useStatus({
             return;
           }
           if (configured) return;
-          if (removedPort === portId) {
+          if (eventPort === portId) {
             retire('removed');
             closeSocket();
-          } else onPortRemoved?.(removedPort);
+          } else onPortRemoved?.(eventPort);
         });
       };
     }

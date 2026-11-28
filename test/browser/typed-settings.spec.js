@@ -358,6 +358,7 @@ test('a successful port save keeps the new runtime owner when an older roster ch
   let cut;
   let stream;
   let checking = false;
+  let generation = '1';
   let rosterReads = 0;
   const requested = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -377,12 +378,12 @@ test('a successful port save keeps the new runtime owner when an older roster ch
   await page.route('**' + snapshotPath + '**', route => {
     const params = new URL(route.request().url()).searchParams;
     cut = {
-      snapshot_id: 'activation-cut', boot_id: 'test-boot', state_cursor: '1', monotonic_ms: '100',
-      observed_at: null, page_index: 0, complete: true, active_revision: 'settings-1',
+      snapshot_id: 'activation-' + generation, boot_id: 'test-boot', state_cursor: generation === '1' ? '1' : '4', monotonic_ms: '100',
+      observed_at: null, page_index: 0, complete: true, active_revision: 'settings-' + generation,
       selection: { site: false, ports: [port], topics: params.get('topics').split(',') },
       status: { ports: { [port]: {
-        identity: { id: port, key: 'radio-port', generation: '1', state: 'active' },
-        radio_signals: { physical_transmit: { quality: 'valid', physical_ptt: true } },
+        identity: { id: port, key: 'radio-port', generation, state: 'active' },
+        radio_signals: { physical_transmit: { quality: 'valid', physical_ptt: generation === '1' } },
       } } },
     };
     return route.fulfill({ json: cut });
@@ -417,6 +418,7 @@ test('a successful port save keeps the new runtime owner when an older roster ch
     await requested.promise;
     await expect(ptt).toHaveText('Unavailable');
     await expect(scope).toHaveValue(port);
+    generation = '2';
     event('3', 'port.added', 'upsert', { type: 'port', id: port, generation: '2' },
       { id: port, key: 'radio-port', generation: '2', state: 'active' });
     event('4', 'transmit.physical_changed', 'upsert', { type: 'radio', id: 'physical_transmit', generation: '2' },

@@ -19,7 +19,7 @@ export function RadioDtmf({ api, entry, portId, status, t, label }) {
 
   const { data: controls } = useRead(signal => status ? discoverOperationRequest(api, entry, signal) : undefined,
     [api, entry, status]);
-  const owner = freshOwner ?? operationOwner(status);
+  const owner = (freshOwner?.descriptor === status && freshOwner?.value) || operationOwner(status);
   const variant = controls?.actions.get('execute_dtmf')?.[0];
   if (!owner || !variant) return null;
   const digitsSchema = schemaNode(controls.schema, variant.properties?.digits);
@@ -40,7 +40,7 @@ export function RadioDtmf({ api, entry, portId, status, t, label }) {
     setReceipt(null);
     try {
       const active = operationOwner(await api.get(status.url, { signal }));
-      setFreshOwner(active);
+      setFreshOwner({ descriptor: status, value: active });
       if (!sameOperationOwner(owner, active)) throw new HalError('conflict', 409);
       await submitPortOperation(api, entry, controls.operations, {
         action: { action: 'execute_dtmf', digits },

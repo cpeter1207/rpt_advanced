@@ -146,6 +146,17 @@ test('mailbox and administration hashes use their distinct advertised policies',
   assert.throws(() => replace('lock_hash', 'raw passphrase'), /credential_invalid/);
 });
 
+test('DTMF administration hashes require a complete PHC output', () => {
+  const encode = size => btoa('x'.repeat(size)).replace(/=+$/, '');
+  const field = { key: 'unlock_hash', path: '/configuration/admin/unlock_hash', valueType: 'hash' };
+  const edit = digest => credentialPatch([field], name => name.endsWith(':mode') ? 'replace'
+    : '$argon2id$v=19$m=8192,t=2,p=1$' + encode(16) + '$' + digest);
+  for (const length of [10, 64]) assert.equal(edit(encode(length)).length, 1);
+  for (const digest of [encode(9), encode(65), 'A'.repeat(17), encode(32).slice(0, -1) + 'h']) {
+    assert.throws(() => edit(digest), { code: 'credential_invalid' });
+  }
+});
+
 test('mailbox hashes enforce canonical PHC fields', async t => {
   // Public shape-only bytes exercise parsing without a PIN or derived credential.
   const encode = length => btoa('x'.repeat(length)).replace(/=+$/, '');

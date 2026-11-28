@@ -267,12 +267,15 @@ export function validCredentialValue({ key, valueType }, value) {
 
 function validHash(value, key) {
   const match = /^\$argon2id\$(?:v=(\d+)\$)?(?:([a-z0-9-]+=[a-zA-Z0-9/+.-]+(?:,[a-z0-9-]+=[a-zA-Z0-9/+.-]+)*)\$)?([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$/.exec(value);
-  if (key !== 'pin_hash') return Boolean(match);
-  if (!match || value.length > 256) return false;
+  if (!match) return false;
   const [, version, encoded, salt, hash] = match;
-  if (version !== '19' || salt.length > 64 || !/^(?:[mtp]=[1-9]\d*,){2}[mtp]=[1-9]\d*$/.test(encoded)) return false;
-  const { m: memory, t: time, p: lanes } = Object.fromEntries(encoded.split(',').map(item => item.split('=')));
   try {
+    if (key !== 'pin_hash') {
+      // The controller's PHC parser permits 10 to 64 decoded output bytes.
+      return hash.length >= 14 && hash.length <= 86 && canonicalBase64Length(hash) > 0;
+    }
+    if (value.length > 256 || version !== '19' || salt.length > 64 || !/^(?:[mtp]=[1-9]\d*,){2}[mtp]=[1-9]\d*$/.test(encoded)) return false;
+    const { m: memory, t: time, p: lanes } = Object.fromEntries(encoded.split(',').map(item => item.split('=')));
     return Number(memory) >= 19456 && Number(memory) <= 65536 && Number(time) >= 2 && Number(time) <= 5
       && Number(lanes) >= 1 && Number(lanes) <= 4 && canonicalBase64Length(salt) >= 16 && canonicalBase64Length(hash) === 32;
   } catch {
