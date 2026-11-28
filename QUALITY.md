@@ -51,5 +51,23 @@ technology qualification for those checks. The fixture checks size and reflow,
 and the device matrix records the actual environment used.
 [Apple layout guidance](https://developer.apple.com/design/human-interface-guidelines/layout)
 
+## Operator usability checks
+
+Use the configuration, radio and connection workflows to review console
+usability. [IxDF user interface guidelines](https://ixdf.org/literature/article/user-interface-design-guidelines-10-rules-of-thumb)
+
+- Verify that Save shows progress and the controller's outcome in the editor.
+  Routine meter and keying changes stay visible and quiet.
+- Check familiar radio terms, friendly port and link names, consistent action
+  labels, and persistent field instructions for constrained values.
+- Check Back, forward navigation, draft retention after a rejected request,
+  and a deliberate retry. When transmission of a command is uncertain, keep
+  its receipt or error visible so the operator can verify the outcome.
+- Check native input validation, discrete choices when available, confirmation
+  of disruptive actions, and recovery guidance specific to the errors shown.
+- Check that frequent actions work directly. One Save applies a settings
+  draft. Keyboard shortcuts and DTMF remain available while navigating.
+  Keep detailed diagnostics off the front panel.
+
 Keep reusable workflow implementation in the companion repository and verify
 workflow-only changes there independently of production test results.
