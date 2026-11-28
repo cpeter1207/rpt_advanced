@@ -830,14 +830,19 @@ const operationsPath = mount + '/operations/';
 const bootId = '2452bb78-32d4-484a-937c-787a20c0671b';
 const requestPath = operationsPath + bootId + '/';
 const credentialSlot = '/configuration/credentials/password';
+const fixtureDial = '0015550100';
+const fixtureOutgoingCall = '4234893f-26ae-4f44-b908-7725df34e642';
 
-async function installPortManagement(page, syntheticReplacement, { dtmf = false, staleCredential = false, phoneAccount = true } = {}) {
+async function installPortManagement(page, syntheticReplacement, {
+  dtmf = false, staleCredential = false, phoneAccount = true, outboundPhone = false,
+} = {}) {
   let revision = 1;
   let ownerGeneration = 3;
   let configured = true;
   const credentials = [];
   const operations = [];
   const credentialReads = [];
+  let outgoing = false;
   const paths = {
     '/configuration/ports/{port}/protocols/echolink/{member}/credentials/': {
       get: {}, patch: write('application/json-patch+json'),
@@ -855,9 +860,14 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
   };
   const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
   const linkActions = $defs.linkCommandAction.oneOf.filter(variant => ['connect', 'disconnect'].includes(variant.properties.action.const));
-  const hangup = $defs.phoneCommandAction.oneOf.find(variant => variant.properties.action.const === 'phone_hangup');
+  const phoneActions = $defs.phoneCommandAction.oneOf.filter(({ properties }) =>
+    properties.action.const === 'phone_hangup' || (outboundPhone && properties.action.const === 'phone_dial'));
   const phonePath = portPath + 'protocols/phone-patch/';
   const phoneMembers = phoneAccount ? ['2e706903-b83d-4569-8329-6894d95fa9c1'] : [];
+  const phoneCall = outboundPhone ? {
+    call_id: fixtureOutgoingCall, account: phoneMembers[0], generation: 1,
+    direction: 'outgoing', phase: 'attached', attached: true, muted: false, active: true,
+  } : { call_id: accountId, active: true };
   const digits = { ...object({ action: { const: 'execute_dtmf' },
     digits: { type: 'string', minLength: 1, maxLength: 4096, pattern: '^[0-9A-D*#]+$' } }),
     required: ['action', 'digits'] };
@@ -894,13 +904,14 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
       { type: 'echolink', node: '000521', muted: false, active: true },
       { type: 'webrtc', media_binding: bootId, active: true },
     ] } }),
-    [statusPath + 'calls/']: () => ({ _embedded: { item: phoneAccount ? [{ call_id: accountId, active: true }] : [] } }),
+    [statusPath + 'calls/']: () => ({ _embedded: { item: phoneAccount && (!outboundPhone || outgoing)
+      ? [phoneCall] : [] } }),
     [operationsPath]: () => ({ boot_id: bootId, _links: {
       'rpt:request': { href: requestPath + '{request}/', templated: true },
     } }),
     [schemaPath('operation')]: () => ({
       ...configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: [
-        ...linkActions, hangup, ...$defs.receiveControlAction.oneOf, ...(dtmf ? [digits] : []),
+        ...linkActions, ...phoneActions, ...$defs.receiveControlAction.oneOf, ...(dtmf ? [digits] : []),
       ] } })),
       $defs: { actionParameter: $defs.actionParameter },
     }),
@@ -908,13 +919,17 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
       desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
   };
   const admitted = action => action.parameter === '000521' || (dtmf && action.action === 'execute_dtmf')
-    || (phoneAccount && action.action === 'rx_mute_toggle' && action.target === 'phone_patch' && action.parameter === undefined);
+    || (phoneAccount && action.action === 'rx_mute_toggle' && action.target === 'phone_patch' && action.parameter === undefined)
+    || (outboundPhone && phoneAccount && ((action.action === 'phone_dial' && action.parameter === fixtureDial)
+      || (action.action === 'phone_hangup' && action.parameter === undefined)));
   await page.route('**/api/v1/**', async route => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     const method = request.method();
     if (method === 'GET') {
       const record = operations.find(entry => entry.path === pathname && admitted(entry.body.action));
+      if (outboundPhone && record?.body.action.action === 'phone_dial') outgoing = true;
+      if (outboundPhone && record?.body.action.action === 'phone_hangup') outgoing = false;
       const body = record ? {
         _links: { self: link(pathname) },
         receipt: { state: 'completed', outcomes: [{ target: portId, outcome: 'admitted',
@@ -1334,6 +1349,46 @@ for (const phoneAccount of [false, true]) {
     });
   });
 }
+
+test('Connections dials and hangs up through advertised PhonePatch actions', async ({ page }) => {
+  const { operations } = await installPortManagement(page, undefined, { outboundPhone: true });
+  await page.goto('/?view=connections&port=' + portId);
+
+  const main = page.getByRole('main');
+  const action = main.getByRole('combobox', { name: 'Action', exact: true });
+  const parameter = main.getByRole('textbox', { name: 'Parameter', exact: true });
+  const review = main.getByRole('button', { name: 'Review action', exact: true });
+  const submit = main.getByRole('button', { name: 'Submit action', exact: true });
+  const completed = main.getByText(/Operation state.*Completed/);
+  const call = main.getByRole('table', { name: 'Unnamed call', exact: true });
+  await expect(call).toHaveCount(0);
+  await action.selectOption('phone_dial');
+  await parameter.fill(fixtureDial);
+  await review.press('Enter');
+  await expect(submit).toBeFocused();
+  expect(operations).toHaveLength(0);
+  await submit.press('Enter');
+  await expect(completed).toBeVisible();
+  await expect(call).toBeVisible();
+  await expect(call.getByRole('cell', { name: 'Outgoing', exact: true })).toBeVisible();
+
+  await action.selectOption('phone_hangup');
+  await expect(parameter).toHaveCount(0);
+  await review.press('Enter');
+  await expect(submit).toBeFocused();
+  expect(operations).toHaveLength(1);
+  await submit.press('Enter');
+  await expect(call).toHaveCount(0);
+  await expect(completed).toBeVisible();
+  expect(operations.map(({ create, body }) => ({ create, body }))).toEqual([
+    { create: '*', body: { submitted: true, targets: [portId], expected_active_revision: 'fixture-1',
+      action: { action: 'phone_dial', parameter: fixtureDial } } },
+    { create: '*', body: { submitted: true, targets: [portId], expected_active_revision: 'fixture-1',
+      action: { action: 'phone_hangup' } } },
+  ]);
+  expect(operations[0].path).not.toEqual(operations[1].path);
+  await expect(main).not.toContainText(fixtureOutgoingCall);
+});
 
 test('live actions require a new review when the active revision or owner changes', async ({ page }) => {
   const { operations, updateOwner } = await installPortManagement(page);
