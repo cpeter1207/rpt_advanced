@@ -121,7 +121,7 @@ export function FrontPanel({ status, portId, locale, t }) {
   const title = useId();
   const cut = status.latestCut;
   const port = cut?.status?.ports?.[portId];
-  const stale = status.phase === "stale";
+  const stale = Boolean(port) && (status.phase === "stale" || status.phase === "loading");
   const now = useClock(250);
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
   const props = { cut, port, now, stale, number, t };

@@ -76,3 +76,107 @@ test("the front panel distinguishes unavailable observations from clear or off",
     .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) });
   await expect(ptt.getByRole("cell")).toHaveText("Unavailable");
 });
+
+test("the front-panel landmark and tables remain readable with enlarged text", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await installFixture(page, { statusSnapshot: addFrontPanelStatus });
+  await page.goto("/?view=diagnostics&port=" + port);
+  const panel = page.getByRole("region", { name: "Front panel", exact: true });
+  const receive = panel.getByRole("table", { name: "Receive meters", exact: true });
+  await expect(receive.getByRole("cell", { name: /-14.*dBFS/ })).toBeVisible();
+  await page.addStyleTag({ content: `
+    html { font-size: 200%; }
+    * { line-height: 1.5 !important; letter-spacing: .12em !important; word-spacing: .16em !important; }
+    p { margin-block-end: 2em !important; }
+  ` });
+
+  for (const [table, cues] of [
+    [receive, /Receive meters.*column\s*header, RMS.*column\s*header, Peak.*row\s*header, Local receive output.*-14.*dBFS.*-3.*dBFS/is],
+    [panel.getByRole("table", { name: "Receive indicators", exact: true }),
+      /Receive indicators.*column\s*header, State.*row\s*header, COS.*\bOn\b.*row\s*header, DCS.*\bOff\b/is],
+    [panel.getByRole("table", { name: "Transmit meters", exact: true }),
+      /Transmit meters.*row\s*header, Voice and telemetry output.*-8.*dBFS.*Clipping/is],
+    [panel.getByRole("table", { name: "Transmit indicators", exact: true }),
+      /Transmit indicators.*row\s*header, PTT.*\bOn\b.*row\s*header, CTCSS.*Requested/is],
+  ]) {
+    const spoken = await table.evaluate(async element => {
+      const { readStructure } = await import("/test/browser/reader.js");
+      return readStructure(element);
+    });
+    expect(spoken[0]).toMatch(/^table\b/i);
+    expect(spoken.join("\n")).toMatch(cues);
+  }
+
+  for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
+    await page.setViewportSize(viewport);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
+    await expect(panel.getByRole("heading", { name: "Front panel", level: 2 })).toBeVisible();
+  }
+});
+
+test("the front panel keeps retained observations stale while a refresh is pending", async ({ page }) => {
+  const start = new Date("2026-11-27T12:00:00Z");
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(new Date(start.getTime() + 1000));
+  const requested = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let attempts = 0;
+  await installFixture(page, { statusSnapshot: (selection, snapshot) => {
+    addFrontPanelStatus(selection, snapshot);
+    if (attempts === 3) {
+      const observed = snapshot.status.ports[port];
+      observed.radio_signals.physical_transmit.physical_ptt = false;
+      observed.radio.receiver_signaling.ctcss_decode_index = null;
+    }
+    return snapshot;
+  } });
+  await page.route("**/api/v1/status/snapshot/**", async route => {
+    attempts++;
+    if (attempts === 2) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    if (attempts === 3) {
+      requested.resolve();
+      await release.promise;
+    }
+    return route.fallback();
+  });
+  await page.goto("/?view=diagnostics&port=" + port);
+
+  const panel = page.getByRole("region", { name: "Front panel", exact: true });
+  const lamp = (group, name) => panel.getByRole("table", { name: group, exact: true }).getByRole("row")
+    .filter({ has: page.getByRole("rowheader", { name, exact: true }) }).getByRole("cell");
+  const ptt = lamp("Transmit indicators", "PTT");
+  const ctcss = lamp("Receive indicators", "CTCSS");
+  const refresh = page.getByRole("button", { name: "Refresh status" });
+  await expect(ptt).toHaveText("On");
+  await expect(ctcss).toHaveText("On");
+
+  await refresh.press("Space");
+  await expect(page.getByRole("alert").filter({ hasText: "Status feed interrupted" })).toBeVisible();
+  await expect(ptt).toHaveText("Stale");
+  await expect(ctcss).toHaveText("Stale");
+
+  try {
+    await refresh.press("Space");
+    await requested.promise;
+    await expect(page.getByText("Loading controller status.", { exact: true })).toBeVisible();
+    await expect(ptt).toHaveText("Stale");
+    await expect(ctcss).toHaveText("Stale");
+  } finally {
+    release.resolve();
+  }
+
+  await expect(ptt).toHaveText("Off");
+  await expect(ctcss).toHaveText("Off");
+});
+
+test("an initial snapshot failure leaves unsampled front-panel indicators unavailable", async ({ page }) => {
+  await installFixture(page);
+  await page.route("**/api/v1/status/snapshot/**", route =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }));
+  await page.goto("/?view=diagnostics&port=" + port);
+  await expect(page.getByRole("alert").filter({ hasText: "Status feed interrupted" })).toBeVisible();
+  const panel = page.getByRole("region", { name: "Front panel", exact: true });
+  const ptt = panel.getByRole("table", { name: "Transmit indicators" }).getByRole("row")
+    .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) });
+  await expect(ptt.getByRole("cell")).toHaveText("Unavailable");
+});
