@@ -222,7 +222,9 @@ test('discarding a stale inherited draft rediscovers a concurrent override witho
     contentType: 'application/hal+json', body: { key, configuration: { precision: 2 } } }]);
   await expect(save).toBeDisabled();
   await expect(precision).toHaveValue('2');
-  await panel.getByRole('button', { name: 'Discard draft', exact: true }).press('Enter');
+  const discard = panel.getByRole('button', { name: 'Discard draft', exact: true });
+  await expect(discard).toBeEnabled();
+  await discard.press('Enter');
   await expect(roster).toHaveValue(new URL(portSensors + override + '/', page.url()).href);
   await expect(precision).toHaveValue('1');
   await expect(panel.getByRole('button', { name: 'Remove resource', exact: true })).toBeVisible();
