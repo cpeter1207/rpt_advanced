@@ -100,7 +100,6 @@ config-wire-number = Number
 config-wire-boolean = On or off
 config-wire-null = No value
 config-wire-disabled = Disabled
-connections-select-port = Choose a port to view and operate its connections.
 connections-no-active = No current connections.
 connections-identity = Connection identity
 connections-peers = Peers

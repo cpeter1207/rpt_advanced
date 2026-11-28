@@ -156,13 +156,8 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
 
 /** Show current peers and callers and check owner admission before a deliberate live action. */
 export function Connections({ api, entry, scope, t, label }) {
-  return <ScopeConnections key={scope} api={api} entry={entry} scope={scope} t={t} label={label} />;
-}
-
-function ScopeConnections({ api, entry, scope, t, label }) {
   const [refresh, setRefresh] = useState(0);
   const result = useRead(async signal => {
-    if (scope === 'site') return undefined;
     const resource = await scopeResource(api, entry, scope, signal);
     return { resource, status: await api.follow(resource, 'rpt:status', { signal }) };
   }, [api, entry, scope]);
@@ -173,7 +168,6 @@ function ScopeConnections({ api, entry, scope, t, label }) {
   const controls = useRead(signal => status
     ? operationControls(api, entry, result.data.resource, status, signal) : undefined,
   [api, entry, status]);
-  if (scope === 'site') return <p>{t('connections-select-port')}</p>;
   if (!status) return <Progress t={t} result={result} />;
   return <>
     <button type="button" onClick={() => setRefresh(value => value + 1)}>{t('connections-refresh')}</button>
