@@ -58,9 +58,14 @@ function Lamp({ state, t }) {
   </span>;
 }
 
-function IndicatorTable({ group, entries, t }) {
+function tableCaption(t, group, type, name) {
+  const table = t("front-panel-" + group + "-" + type);
+  return name ? t("front-panel-port-table", { name, table }) : table;
+}
+
+function IndicatorTable({ group, entries, t, name }) {
   return <table className="front-panel-table front-panel-indicators">
-    <caption className="status-table-caption">{t("front-panel-" + group + "-indicators")}</caption>
+    <caption className="status-table-caption">{tableCaption(t, group, "indicators", name)}</caption>
     <thead><tr>
       <th scope="col">{t("front-panel-indicator")}</th>
       <th scope="col">{t("front-panel-state")}</th>
@@ -90,9 +95,9 @@ function clippingState(peak, quality) {
   return quality === "silence" ? "clear" : "unavailable";
 }
 
-function MeterTable({ group, definition, cut, port, now, stale, number, t }) {
+function MeterTable({ group, definition, cut, port, now, stale, number, t, name }) {
   return <table className="front-panel-table front-panel-meters">
-    <caption className="status-table-caption">{t("front-panel-" + group + "-meters")}</caption>
+    <caption className="status-table-caption">{tableCaption(t, group, "meters", name)}</caption>
     <thead><tr>
       <th scope="col">{t("front-panel-meter")}</th>
       <th scope="col">{t("front-panel-rms")}</th>
@@ -118,25 +123,29 @@ function MeterTable({ group, definition, cut, port, now, stale, number, t }) {
 
 /** The compact, always-current observations above the shared port controls. */
 export function FrontPanel({ status, portId, locale, t }) {
-  const title = useId();
-  const cut = status.latestCut;
-  const port = cut?.status?.ports?.[portId];
-  const stale = Boolean(port) && (status.phase === "stale" || status.phase === "loading");
   const now = useClock(250);
+  return <PortFrontPanel cut={status.latestCut} portId={portId} now={now} locale={locale} t={t}
+    stale={status.phase === "stale" || status.phase === "loading"} />;
+}
+
+export function PortFrontPanel({ cut, portId, now, stale, locale, t, name }) {
+  const title = useId();
+  const port = cut?.status?.ports?.[portId];
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
-  const props = { cut, port, now, stale, number, t };
+  const outdated = Boolean(port) && stale;
+  const props = { cut, port, now, stale: outdated, number, t, name };
   return <section className="front-panel" aria-labelledby={title}>
-    <h2 id={title}>{t("front-panel-title")}</h2>
+    <h2 id={title}>{name ? t("front-panel-port-title", { name }) : t("front-panel-title")}</h2>
     <div className="front-panel-sections">
       <section>
         <h3>{t("front-panel-receive")}</h3>
         <MeterTable group="receive" definition={receiveMeters} {...props} />
-        <IndicatorTable group="receive" entries={receiveIndicators(port, stale)} t={t} />
+        <IndicatorTable group="receive" entries={receiveIndicators(port, outdated)} t={t} name={name} />
       </section>
       <section>
         <h3>{t("front-panel-transmit")}</h3>
         <MeterTable group="transmit" definition={transmitMeters} {...props} />
-        <IndicatorTable group="transmit" entries={transmitIndicators(port, stale)} t={t} />
+        <IndicatorTable group="transmit" entries={transmitIndicators(port, outdated)} t={t} name={name} />
       </section>
     </div>
   </section>;

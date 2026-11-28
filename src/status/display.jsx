@@ -86,7 +86,7 @@ export function StatusWarnings({ status: { latestCut, phase, telemetryFault }, t
   </>;
 }
 
-export function Feed({ status, display }) {
+export function Feed({ status, display, showLive = true }) {
   const { t } = display;
   const { cut, phase, pausedAt, refresh, togglePause } = status;
   const paused = pausedAt != null;
@@ -98,7 +98,8 @@ export function Feed({ status, display }) {
     if (phase === 'snapshot' || phase === 'live') setRefreshAnnouncement(t('status-refreshed'));
   }, [phase, refreshing, t]);
   const feedback = t(`status-feed-${phase}`);
-  const showFeedback = !feedFailures.has(phase) && (!paused || phase === 'loading');
+  const showFeedback = !feedFailures.has(phase) && (!paused || phase === 'loading')
+    && (showLive || phase !== 'live');
   return <div className="status-feed">
     {showFeedback && <p>{feedback}</p>}
     {paused && <p>{t('status-feed-paused')}</p>}

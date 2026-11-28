@@ -1,6 +1,7 @@
 import React from 'react';
 import { Feed, Fields, isStatusObservation, useDisplay } from './display.jsx';
 import { Meters } from './meters.jsx';
+import { SiteOverview } from './site-overview.jsx';
 import { useRegistrationLabels } from './registrations.js';
 import { entityName } from '../display-names.js';
 import { describePort } from '../navigation.js';
@@ -26,8 +27,11 @@ function Equipment({ equipment, display, Heading = 'h3' }) {
   </section>;
 }
 
-/** Site health and per-port summaries from the current complete status cut. */
-export function Overview({ status, portId, portResources = [], ...localization }) {
+export function Overview({ portId, ...props }) {
+  return portId ? <PortOverview portId={portId} {...props} /> : <SiteOverview {...props} />;
+}
+
+function PortOverview({ status, portId, portResources = [], ...localization }) {
   const display = useDisplay(localization);
   const { t } = display;
   const site = status.cut?.status?.site;

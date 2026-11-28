@@ -1,4 +1,6 @@
 front-panel-title = Front panel
+front-panel-port-title = { $name } front panel
+front-panel-port-table = { $name } · { $table }
 front-panel-receive = Receive
 front-panel-transmit = Transmit
 front-panel-receive-meters = Receive meters

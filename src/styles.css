@@ -163,6 +163,11 @@ summary {
   gap: 1rem;
   min-inline-size: 0;
 }
+.site-front-panels {
+  display: grid;
+  gap: 1rem;
+  min-inline-size: 0;
+}
 .controller-status > section {
   min-inline-size: 0;
   overflow-wrap: anywhere;

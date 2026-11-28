@@ -84,7 +84,12 @@ test("Diagnostics freezes and reads a complete meter set and reconnects after a 
     .getByText("Live status connected.", { exact: true })).toHaveCount(0);
 });
 
-async function liveStatus(page) {
+const cpuResources = percent => ({ cpu: { host: { percent, quality: "valid" } } });
+const cpuReading = page => page.getByRole("table", { name: "Site resources", exact: true })
+  .getByRole("row").filter({ has: page.getByRole("rowheader", { name: "CPU usage", exact: true }) })
+  .getByRole("cell");
+
+async function liveStatus(page, readCpu) {
   const streams = [];
   let snapshot;
   let revision = "initial-status";
@@ -93,6 +98,7 @@ async function liveStatus(page) {
     socket.send(JSON.stringify({
       boot_id: "test-boot", type: "snapshot", seq: "1",
       data: { ...snapshot, status: { ...snapshot.status, site: {
+        ...(readCpu && { resources: cpuResources(readCpu("stream")) }),
         identity: { active_revision: streams.length === 1 ? revision : "new-stream-status" },
       } } },
     }));
@@ -102,7 +108,8 @@ async function liveStatus(page) {
       ["/api/v1/status/ports/" + port + "/"]: { _links: { "rpt:status-snapshot": { href: "/api/v1/status/snapshot/" } } },
     },
     statusSnapshot: (_, cut) => {
-      snapshot = { ...cut, status: { ...cut.status, site: { identity: { active_revision: revision } } },
+      snapshot = { ...cut, status: { ...cut.status, site: { identity: { active_revision: revision },
+        ...(readCpu && { resources: cpuResources(readCpu("snapshot")) }) } },
         _links: { "rpt:status-stream": { href: streamHref } } };
       return snapshot;
     },
@@ -413,7 +420,10 @@ async function aggregateStatus(page) {
         ...cut,
         _links: { "rpt:status-stream": { href: streamHref } },
         status: {
-          site: { identity: { active_revision: retired ? "after-retirement" : "before-retirement" } },
+          site: {
+            identity: { active_revision: retired ? "after-retirement" : "before-retirement" },
+            ...(selection.topics.includes("resources") && { resources: cpuResources(retired ? 36 : 18) }),
+          },
           ports: Object.fromEntries(selection.ports.map((id) => [id, {
             identity: { id, key: id === port ? "two-meters" : "70cm", generation: "12" },
           }])),
@@ -439,7 +449,8 @@ async function aggregateStatus(page) {
       : route.fallback();
   });
   await page.goto("/");
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect.poll(() => streams.length).toBe(1);
+  await expect(cpuReading(page)).toHaveText(/18.*%/);
   return {
     streams,
     retire: () => { retired = true; },
@@ -461,8 +472,11 @@ test("site Overview drops a retired port announced by its status stream", async 
   await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
   await expect(scope).toHaveValue("site");
   await expect(scope.locator("option", { hasText: "70 cm repeater" })).toHaveCount(1);
-  await expect(page.getByText("after-retirement", { exact: true })).toBeVisible();
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/36.*%/);
+  await expect(page.getByRole("region", { name: /2 m repeater.*front panel/i })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: /70 cm repeater.*front panel/i })).toBeVisible();
+  await expect.poll(() => streams.at(-1) && new URL(streams.at(-1).url()).searchParams.getAll("port"))
+    .toEqual([otherPort]);
 });
 
 test("site Overview recovers a missed retirement through the advertised port collection", async ({ page }) => {
@@ -472,15 +486,18 @@ test("site Overview recovers a missed retirement through the advertised port col
   await streams[0].close({ code: 1001 });
   await expect.poll(failedReads).toBe(1);
   await expect(page.getByRole("alert")).toContainText("Status feed interrupted");
-  await expect(page.getByText("before-retirement", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: /2 m repeater.*front panel/i })).toBeVisible();
 
   failReads(false);
   await page.getByRole("button", { name: "Refresh status" }).click();
   const scope = page.getByRole("combobox", { name: "Site or port" });
   await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
   await expect(scope.locator("option", { hasText: "70 cm repeater" })).toHaveCount(1);
-  await expect(page.getByText("after-retirement", { exact: true })).toBeVisible();
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/36.*%/);
+  await expect(page.getByRole("region", { name: /2 m repeater.*front panel/i })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: /70 cm repeater.*front panel/i })).toBeVisible();
+  await expect.poll(() => streams.at(-1) && new URL(streams.at(-1).url()).searchParams.getAll("port"))
+    .toEqual([otherPort]);
 });
 
 test("a missing selected-port snapshot clears held status and leaves the surviving port selectable", async ({ page }) => {
@@ -513,8 +530,9 @@ test("a missing selected-port snapshot clears held status and leaves the survivi
   await expect(main.getByRole("heading", { name: "Overview", exact: true })).toBeFocused();
   await expect(resume).toHaveCount(0);
   await expect(main.getByText("before-retirement", { exact: true })).toHaveCount(0);
-  await expect(main.getByText("after-retirement", { exact: true })).toBeVisible();
-  await expect(main.getByText("Live status connected.")).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/36.*%/);
+  await expect.poll(() => streams.length).toBe(3);
+  expect(new URL(streams.at(-1).url()).searchParams.getAll("port")).toEqual([otherPort]);
 
   const subscriptions = streams.length;
   await scope.selectOption(otherPort);
@@ -544,7 +562,7 @@ test("a deleted port retires after its accepted configuration roster recovers", 
   await expect(scope).toHaveValue("site");
   await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
   await expect(scope.locator("option", { hasText: "70 cm repeater" })).toHaveCount(1);
-  await expect(page.getByText("after-retirement", { exact: true })).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/36.*%/);
 });
 
 test("a selected port survives a snapshot 404 while it is still configured", async ({ page }) => {
@@ -563,7 +581,10 @@ test("a selected port survives a snapshot 404 while it is still configured", asy
 });
 
 test("an unchanged port roster permits one automatic snapshot retry", async ({ page }) => {
-  await installFixture(page);
+  await installFixture(page, { statusSnapshot: (selection, cut) => {
+    if (selection.topics.includes("resources")) cut.status.site.resources = cpuResources(27);
+    return cut;
+  } });
   let rosterReads = 0;
   const snapshotPorts = [];
   await page.route("**/api/v1/configuration/ports/", route => {
@@ -584,7 +605,7 @@ test("an unchanged port roster permits one automatic snapshot retry", async ({ p
   expect(rosterReads).toBe(2);
 
   await page.getByRole("button", { name: "Refresh status" }).click();
-  await expect(page.getByText("test-1", { exact: true })).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/27.*%/);
   expect(snapshotPorts).toEqual([[port], [port], [port]]);
   expect(rosterReads).toBe(3);
 });
@@ -603,7 +624,7 @@ test("expired authorization clears the paused observations and moves focus to si
 test("authorization expiry preserves focus on persistent navigation", async ({ page }) => {
   const { streams } = await liveStatus(page);
   await page.goto("/");
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect.poll(() => streams.length).toBe(1);
   const diagnostics = page.getByRole("link", { name: "Diagnostics", exact: true });
   await diagnostics.focus();
   await streams[0].close({ code: 1008, reason: "authorization_expired" });
@@ -628,7 +649,7 @@ test("site and port summaries expose named native tables with row headers", asyn
       return snapshot;
     },
   });
-  await page.goto("/");
+  await page.goto("/?port=" + port);
   const controller = page.getByRole("table", { name: "Controller health" });
   await expect(controller.getByRole("columnheader")).toHaveText(["Indicator", "Value"]);
   await expect(controller.getByRole("rowheader", { name: "Active revision" })).toHaveAttribute("scope", "row");
@@ -669,6 +690,9 @@ test("Overview uses a generic name for an unnamed port and hides UUID revisions"
     },
   });
   await page.goto("/");
+  await expect(page.getByRole("region", { name: /Unnamed port.*front panel/i })).toBeVisible();
+  await expect(page.getByRole("main")).not.toContainText(port);
+  await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
   await expect(page.getByRole("table", { name: "Unnamed port", exact: true })).toBeVisible();
   await expect(page.getByRole("table", { name: "Controller health" })).not.toContainText(port);
   await expect(page.getByRole("main")).not.toContainText(port);
@@ -852,7 +876,7 @@ test("Overview reads the controller's activation and storage states as named hea
       return cut;
     },
   });
-  await page.goto("/");
+  await page.goto("/?port=" + port);
   const health = page.getByRole("table", { name: "Controller health", exact: true });
   const value = name => health.getByRole("row")
     .filter({ has: page.getByRole("rowheader", { name, exact: true }) }).getByRole("cell");
@@ -880,7 +904,7 @@ test("Overview distinguishes an unknown alarm condition from a healthy latched a
       return cut;
     },
   });
-  await page.goto("/");
+  await page.goto("/?port=" + port);
   const alarm = page.getByRole("table", { name: "Unnamed equipment", exact: true });
   const portSummary = page.getByRole("table", { name: "2 m repeater", exact: true });
   const refresh = page.getByRole("button", { name: "Refresh status" });
@@ -917,7 +941,7 @@ test("Overview keeps same-key site and port sensor readings under their own tabl
     },
   });
 
-  await page.goto("/");
+  await page.goto("/?view=diagnostics");
   const main = page.getByRole("main");
   const table = (name) => main.getByRole("table", { name, exact: true });
   const value = (sensor) => sensor.getByRole("row").filter({
@@ -928,6 +952,7 @@ test("Overview keeps same-key site and port sensor readings under their own tabl
   await expect(value(site)).toHaveText("5");
   await expect(override).toHaveCount(0);
   await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
+  await page.getByRole("link", { name: "Overview", exact: true }).press("Enter");
   await expect(value(override)).toHaveText("10");
   await expect(value(site)).toHaveText("5");
   const spoken = await override.evaluate(async element => {
@@ -998,7 +1023,8 @@ test("a replacement port restores its unchanged equipment from a complete status
 });
 
 test("refreshing paused site Overview discovers a new port and keeps the current snapshot until Resume", async ({ page }) => {
-  const { streams, revise } = await liveStatus(page);
+  let snapshotCpu = 15;
+  const { streams } = await liveStatus(page, source => source === "stream" ? 61 : snapshotCpu);
   const writes = [];
   page.on("request", request => {
     if (!["GET", "HEAD"].includes(request.method())) writes.push(request.method());
@@ -1016,25 +1042,25 @@ test("refreshing paused site Overview discovers a new port and keeps the current
   const scope = page.getByRole("combobox", { name: "Site or port" });
   const refresh = main.getByRole("button", { name: "Refresh status" });
   const resume = main.getByRole("button", { name: "Resume status updates" });
-  await expect(main.getByText("Live status connected.")).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/61.*%/);
   await expect(scope.getByRole("option")).toHaveCount(1);
   await main.getByRole("button", { name: "Pause status updates" }).press("Space");
 
   members = [port];
-  revise("after-port-added");
+  snapshotCpu = 42;
   await refresh.press("Space");
   await expect(scope.getByRole("option", { name: /2 m repeater/ })).toHaveCount(1);
   await expect(scope).toHaveValue("site");
-  await expect(main.getByText("2 m repeater", { exact: true })).toBeVisible();
-  await expect(main.getByText("after-port-added", { exact: true })).toBeVisible();
+  await expect(main.getByRole("region", { name: /2 m repeater.*front panel/i })).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/42.*%/);
   await expect(main.getByText("Status snapshot refreshed.", { exact: true })).toBeVisible();
   await expect(refresh).toBeFocused();
   await expect.poll(() => streams.length).toBe(2);
   expect(new URL(streams[1].url()).searchParams.getAll("port")).toEqual([port]);
-  await expect(main.getByText("new-stream-status", { exact: true })).toHaveCount(0);
+  await expect(cpuReading(page)).toHaveText(/42.*%/);
 
   await resume.press("Space");
-  await expect(main.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/61.*%/);
   await expect(main.getByRole("button", { name: "Pause status updates" })).toBeFocused();
   expect(rosterReads).toBe(2);
   expect(writes).toEqual([]);

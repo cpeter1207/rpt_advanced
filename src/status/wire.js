@@ -19,7 +19,8 @@ export function statusSelection({ portId, portIds = [], view }) {
   const viewTopics = own(topicsForView, view);
   if (!viewTopics || (!portId && view === 'configuration')) return null;
   const panelTopics = view === 'diagnostics' ? ['radio', 'meters', 'telemetry'] : ['radio', 'meters'];
-  const topics = portId ? [...new Set([...viewTopics, ...panelTopics])] : viewTopics;
+  const topics = portId ? [...new Set([...viewTopics, ...panelTopics])]
+    : view === 'overview' ? ['radio', 'meters', 'resources'] : viewTopics;
   const ports = portId ? [portId] : view === 'overview' ? [...new Set(portIds)] : [];
   return { site: !portId || view === 'overview' || view === 'diagnostics', ports, topics };
 }

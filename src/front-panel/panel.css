@@ -12,7 +12,7 @@
   padding: .55rem .7rem;
 }
 .front-panel h2,
-.front-panel h3 { margin-block: 0 .45rem; }
+.front-panel h3 { margin-block: 0 .45rem; overflow-wrap: anywhere; }
 .front-panel-sections {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);

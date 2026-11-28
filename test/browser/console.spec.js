@@ -126,7 +126,7 @@ test("Guidepup virtual reader recognizes the main heading", async ({ page }) => 
 });
 
 test("a complete scoped snapshot renders an observed controller revision", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?port=" + port);
   await expect(page.getByText("test-1")).toBeVisible();
   const request = page.waitForRequest((entry) => {
     const url = new URL(entry.url());

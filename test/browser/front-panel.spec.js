@@ -2,8 +2,8 @@ import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "./runner.js";
 import { installFixture, port } from "./fixture.js";
 
-function addFrontPanelStatus(selection, snapshot) {
-  if (!selection.ports.includes(port)) return snapshot;
+function addFrontPanelStatus(selection, snapshot, selected = port) {
+  if (!selection.ports.includes(selected)) return snapshot;
   const graphs = Object.fromEntries(
     [["local_rx", ["station_input"]], ["local_tx", ["link_mix_input", "programme"]]]
       .map(([chain_id, stages]) => [chain_id, { chain_id, graph_generation: "1",
@@ -15,11 +15,11 @@ function addFrontPanelStatus(selection, snapshot) {
     ["local_tx", "programme", -8, 0],
   ].map(([chain_id, stage_id, rms_dbfs, peak_hold_dbfs]) => [
     [chain_id, stage_id, "mono"].join(":"),
-    { chain_id, stage_id, signal: "mono", port_id: port, graph_generation: "1",
+    { chain_id, stage_id, signal: "mono", port_id: selected, graph_generation: "1",
       measurement_epoch: "1", monotonic_ms: "10", freshness_ms: 60000, quality: "valid",
       signal_state: "present", rms_dbfs, peak_hold_dbfs },
   ]));
-  Object.assign(snapshot.status.ports[port], {
+  Object.assign(snapshot.status.ports[selected], {
     graphs, meters,
     radio: { receiver_signaling: { carrier_detected: true, ctcss_decode_index: 0, dcs_valid: false } },
     radio_signals: {
@@ -30,6 +30,92 @@ function addFrontPanelStatus(selection, snapshot) {
   });
   return snapshot;
 }
+
+
+test("site Overview shows all named front panels and compact host readings", async ({ page }) => {
+  const second = "d74a271e-a87c-4218-8c90-f23c39451ab5";
+  const ports = "/api/v1/configuration/ports/";
+  const streamPath = "/api/v1/status/stream/";
+  const streams = [];
+  let cut;
+  await page.routeWebSocket("**" + streamPath + "**", socket => {
+    streams.push(socket);
+    socket.send(JSON.stringify({ boot_id: cut.boot_id, type: "snapshot", seq: "1", data: cut }));
+  });
+  await installFixture(page, {
+    resources: {
+      [ports]: { _links: { item: [port, second].map(id => ({ href: ports + id + "/" })) } },
+      [ports + second + "/"]: { id: second, key: second, configuration: { name: second }, _links: {
+        "rpt:status": { href: "/api/v1/status/ports/" + second + "/" },
+      } },
+    },
+    statusSnapshot: (selection, snapshot) => {
+      addFrontPanelStatus(selection, snapshot);
+      addFrontPanelStatus(selection, snapshot, second);
+      if (selection.ports.includes(second)) {
+        const radio = snapshot.status.ports[second];
+        radio.identity.key = second;
+        radio.radio_signals.physical_transmit.physical_ptt = false;
+        radio.meters["local_rx:station_input:mono"].rms_dbfs = -32;
+      }
+      if (selection.site) {
+        Object.assign(snapshot.status.site.identity, { activation: "confirmed", storage: "ready" });
+        snapshot.status.site.resources = {
+          cpu: { host: { percent: 40, quality: "valid" }, process: { percent: 150, quality: "valid" } },
+          memory: { host: { total_bytes: "1600", available_bytes: "600", quality: "valid" } },
+          network: { interfaces: {
+            eth0: { rx_bps: "1250000", tx_bps: "24000", quality: "valid" },
+            eth1: { rx_bps: "2500000000", tx_bps: "0", quality: "valid" },
+          } },
+        };
+      }
+      cut = { ...snapshot, _links: { "rpt:status-stream": { href: streamPath } } };
+      return cut;
+    },
+  });
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto("/");
+  const main = page.getByRole("main");
+  const firstPanel = main.getByRole("region", { name: /2 m repeater.*front panel/i });
+  const secondPanel = main.getByRole("region", { name: /Unnamed port.*front panel/i });
+  const rx = main.getByRole("table", { name: /2 m repeater.*Receive meters/i });
+  const tx = panel => panel.getByRole("table", { name: /Transmit indicators/i })
+    .getByRole("row").filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) });
+  await expect(firstPanel).toBeVisible();
+  await expect(secondPanel).toBeVisible();
+  await expect(rx.getByRole("cell", { name: /-14.*dBFS/ })).toBeVisible();
+  await expect(secondPanel.getByRole("cell", { name: /-32.*dBFS/ })).toBeVisible();
+  await expect(tx(firstPanel).getByRole("cell")).toHaveText("On");
+  await expect(tx(secondPanel).getByRole("cell")).toHaveText("Off");
+
+  const system = main.getByRole("table", { name: "Site resources", exact: true });
+  const reading = label => system.getByRole("row").filter({
+    has: page.getByRole("rowheader", { name: label, exact: true }),
+  }).getByRole("cell");
+  await expect(reading("CPU usage")).toHaveText(/40.*%/);
+  await expect(reading("Memory usage")).toHaveText(/62\.5.*%/);
+  await expect(reading("eth0 receive bandwidth")).toHaveText(/1\.25.*Mbps/);
+  await expect(reading("eth0 transmit bandwidth")).toHaveText(/24.*kbps/);
+  await expect(reading("eth1 receive bandwidth")).toHaveText(/2\.5.*Gbps/);
+  await expect(reading("eth1 transmit bandwidth")).toHaveText(/0.*kbps/);
+  await expect(main.getByText("Live status connected.", { exact: true })).toHaveCount(0);
+  await expect(main.getByRole("table", { name: "Controller health", exact: true })).toHaveCount(0);
+  await expect(main.getByText(/^(Confirmed|Ready)$/)).toHaveCount(0);
+  await expect(main).not.toContainText(second);
+  await expect(main.getByRole("region", { name: "Radio connection", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  await expect.poll(() => streams.length).toBe(1);
+  const query = new URL(streams[0].url()).searchParams;
+  expect(query.getAll("port").sort()).toEqual([port, second].sort());
+  expect(query.get("topics").split(",")).toEqual(expect.arrayContaining(["radio", "meters", "resources"]));
+  expect(query.get("meter_hz")).toBe("10");
+
+  const scope = page.getByRole("combobox", { name: "Site or port", exact: true });
+  await scope.selectOption(port);
+  await expect(main.getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
+  await expect(secondPanel).toHaveCount(0);
+});
 
 test("the front panel presents grouped radio meters and LEDs while configuring", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 });
