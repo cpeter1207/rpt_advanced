@@ -68,6 +68,42 @@ test("only current Ready, grant, and observed RTP enable microphone leases", () 
   assert.equal(timing.length, 2)
 })
 
+test("fresh receiver observations keep a held lease on the media clock", () => {
+  const { talk, timing, advance } = talkFixture()
+  const first = BigInt(observed().reference.source_sample)
+  const feedback = (offset, receivedAt, overrides) => {
+    const sample = String(first + offset)
+    return {
+      ...observed({ source_sample: sample, rtp_timestamp: sample, ...overrides }),
+      received_at_ns: receivedAt,
+    }
+  }
+
+  talk.ready("2", "binding")
+  talk.start()
+  talk.receive(grant())
+  talk.receive(observed())
+  for (let i = 0; i < 16; i++) advance(25)
+
+  talk.receive(feedback(14_000n, "90300000000"))
+  advance(25)
+  assert.equal(timing.at(-1).end, String(first + 32_000n))
+  assert.equal(timing.at(-1).start, String(first + 3_200n))
+  assert.equal(timing.at(-1).sequence, "18")
+
+  // A stale station receipt, reordered sample, or changed SSRC cannot steer the range.
+  for (const invalid of [
+    feedback(16_000n, "90300000000"),
+    feedback(13_000n, "90400000000"),
+    feedback(16_000n, "90400000000", { ssrc: 18 }),
+    feedback(16_000n, "90400000000", { epoch: "2" }),
+  ]) talk.receive(invalid)
+  advance(25)
+  assert.equal(timing.at(-1).end, String(first + 33_200n))
+  assert.equal(timing.at(-1).sequence, "19")
+  assert.equal(talk.state, "leased")
+})
+
 test("a grant without observed RTP expires and a late observation cannot start a lease", () => {
   const { talk, control, microphone, timing, advance } = talkFixture()
   talk.ready("2", "binding")

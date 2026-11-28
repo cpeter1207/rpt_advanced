@@ -94,14 +94,20 @@ export class Talk {
       this.#sentAt = undefined
       this.io.microphone(true)
       this.#set("granted")
-    } else if (message.type === "observed_rtp" && this.#grant && !this.#observation) {
+    } else if (message.type === "observed_rtp" && this.#grant) {
       const reference = message.reference
       if (reference?.binding !== this.#binding || reference.epoch !== this.#grant.epoch ||
-          reference.source_generation !== this.#generation || !isSsrc(reference.ssrc) ||
-          coordinate(message.received_at_ns) === undefined) return
-      const first = coordinate(reference.source_sample)
-      if (first === undefined || first !== coordinate(reference.rtp_timestamp)) return
-      this.#observation = { first, at: this.io.now() }
+          reference.source_generation !== this.#generation || !isSsrc(reference.ssrc)) return
+      const sample = coordinate(reference.source_sample)
+      const receivedAt = coordinate(message.received_at_ns)
+      if (sample === undefined || sample !== coordinate(reference.rtp_timestamp) ||
+          receivedAt === undefined) return
+      const previous = this.#observation
+      if (previous && (reference.ssrc !== previous.ssrc || sample <= previous.sample ||
+          receivedAt <= previous.receivedAt)) return
+      this.#observation = {
+        first: previous?.first ?? sample, sample, receivedAt, ssrc: reference.ssrc, at: this.io.now(),
+      }
       this.tick()
     }
   }
@@ -121,8 +127,8 @@ export class Talk {
 
     // Bound the moving window around relative RTP time. The small overlap
     // covers capture/receipt variation and includes no pre-observation samples.
-    const { first, at } = this.#observation
-    const estimate = first + BigInt(Math.round(Math.max(0, now - at) * 48))
+    const { first, sample, at } = this.#observation
+    const estimate = sample + BigInt(Math.round(Math.max(0, now - at) * 48))
     const start = estimate - 12_000n > first ? estimate - 12_000n : first
     const end = estimate + 16_800n
     if (end > MAX || !this.io.timing({
