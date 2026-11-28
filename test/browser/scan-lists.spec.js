@@ -108,6 +108,38 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   ] }]);
 });
 
+test('keyboard scan reordering keeps focus with the moved memory and preserves the reviewed order', async ({ page }) => {
+  const calls = await scanLists(page);
+  const inherited = page.getByRole('group', { name: inheritedName, exact: true });
+  const number = row => inherited.getByRole('spinbutton', { name: new RegExp('Memory number for row.*' + row) });
+  const move = (row, direction) => inherited.getByRole('button', { name: new RegExp('Move row.*' + row + '.*' + direction) });
+  await expect(number(1)).toHaveValue('2');
+  const movedId = await number(1).getAttribute('id');
+
+  await inherited.getByRole('button', { name: /Add a row to.*Collection members/ }).press('Enter');
+  await number(3).fill('5');
+  await move(1, 'down').press('Enter');
+  await expect(number(1)).toHaveValue('4');
+  await expect(number(2)).toHaveValue('2');
+  await expect(move(2, 'down')).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(number(2)).toHaveValue('5');
+  await expect(number(3)).toHaveValue('2');
+  await expect(number(3)).toHaveAttribute('id', movedId);
+  await expect(move(3, 'down')).toBeDisabled();
+  await expect(move(3, 'up')).toBeFocused();
+  await expect(inherited.getByRole('spinbutton', { name: 'Priority', exact: true })).toHaveValue('2');
+
+  await page.getByRole('button', { name: 'Review draft', exact: true }).press('Enter');
+  await expect(page.getByRole('heading', { name: 'Draft changes', exact: true })).toBeVisible();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls).toEqual([{ etag: '"scans-draft"', patch: [
+    { op: 'add', path: '/configuration/night~1watch~0plan/members', value: [4, 5, 2] },
+  ] }]);
+});
+
 test('review blocks a duplicate scan member and retains its draft when another row changes', async ({ page }) => {
   const calls = await scanLists(page);
   const inherited = page.getByRole('group', { name: inheritedName, exact: true });

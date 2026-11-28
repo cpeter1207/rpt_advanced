@@ -237,7 +237,15 @@ function scanMemberList(context, key, schema) {
 function ArrayRows({ schema, value, update, context, path, name, scanMembers }) {
   const id = useId();
   const next = useRef(value.length);
+  const moveControl = useRef(null);
   const [identities, setIdentities] = useState(() => value.map((_, index) => index));
+  useLayoutEffect(() => {
+    const button = moveControl.current;
+    moveControl.current = null;
+    if (!button) return;
+    const target = button.disabled ? button.parentElement?.querySelector('[data-row-move]:enabled') : button;
+    target?.focus();
+  }, [identities]);
   const { t, root } = context;
   const item = schema.items ?? {};
   const firstScanRows = useMemo(() => {
@@ -251,7 +259,8 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
   const rowContext = path.at(-1) === 'pin' ? { ...context, pinChoice: true }
     : firstScanRows ? { ...context, firstScanRows } : context;
   const editable = !context.readOnly;
-  const move = (from, to) => {
+  const move = (from, to, button) => {
+    if (button.ownerDocument.activeElement === button) moveControl.current = button;
     const reordered = [...value];
     const keys = [...identities];
     [reordered[from], reordered[to]] = [reordered[to], reordered[from]];
@@ -270,10 +279,10 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
             update(rows);
           }} />
         {editable && <div>
-          <button type="button" disabled={index === 0} onClick={() => move(index, index - 1)}>
+          <button type="button" data-row-move disabled={index === 0} onClick={event => move(index, index - 1, event.currentTarget)}>
             {t('config-row-up', { index: index + 1 })}
           </button>{' '}
-          <button type="button" disabled={index + 1 === value.length} onClick={() => move(index, index + 1)}>
+          <button type="button" data-row-move disabled={index + 1 === value.length} onClick={event => move(index, index + 1, event.currentTarget)}>
             {t('config-row-down', { index: index + 1 })}
           </button>{' '}
           <button type="button" disabled={value.length <= (schema.minItems ?? 0)} onClick={() => {
