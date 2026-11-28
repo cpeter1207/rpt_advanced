@@ -240,3 +240,65 @@ test("an initial snapshot failure leaves unsampled front-panel indicators unavai
     .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) });
   await expect(ptt.getByRole("cell")).toHaveText("Unavailable");
 });
+
+test("native receiver lamp updates follow the live radio record independently of source events", async ({ page }) => {
+  const streamHref = "/api/v1/status/stream/";
+  let stream, cut;
+  let sequence = 1;
+  let snapshots = 0;
+  let physical = { quality: "valid", carrier_detected: false, ctcss_decode_index: null, dcs_valid: false };
+  await page.routeWebSocket("**" + streamHref + "**", socket => {
+    stream = socket;
+    stream.send(JSON.stringify({ type: "snapshot", boot_id: cut.boot_id, seq: "1", data: cut }));
+  });
+  await installFixture(page, { statusSnapshot: (selection, snapshot) => {
+    addFrontPanelStatus(selection, snapshot);
+    snapshots++;
+    const owner = snapshot.status.ports[port];
+    owner.identity.generation = "1";
+    owner.radio.receiver_signaling = { ...physical, monotonic_ms: snapshot.monotonic_ms };
+    owner.radio_signals.source.vad.speech = false;
+    cut = { ...snapshot, _links: { "rpt:status-stream": { href: streamHref } } };
+    return cut;
+  } });
+  await page.goto("/?view=configuration&port=" + port);
+  const lamps = page.getByRole("region", { name: "Front panel", exact: true })
+    .getByRole("table", { name: "Receive indicators", exact: true });
+  const lamp = name => lamps.getByRole("row")
+    .filter({ has: page.getByRole("rowheader", { name, exact: true }) }).getByRole("cell");
+  const check = async (cos, ctcss, dcs, vad) => {
+    for (const [name, value] of [["COS", cos], ["CTCSS", ctcss], ["DCS", dcs], ["VAD", vad]]) {
+      await expect(lamp(name)).toHaveText(value);
+    }
+  };
+  const emit = (id, kind, data) => {
+    const seq = String(++sequence);
+    stream.send(JSON.stringify({
+      type: "event", boot_id: cut.boot_id, seq, state_cursor: seq, monotonic_ms: String(10 + sequence),
+      scope: { port_id: port }, subject: { type: "radio", id, generation: "1" },
+      kind, operation: "upsert", data,
+    }));
+  };
+  const physicalChange = patch => {
+    physical = { ...physical, ...patch, monotonic_ms: String(11 + sequence) };
+    emit(port, "radio.changed", { quality: "valid", receiver_signaling: physical });
+  };
+
+  await expect.poll(() => Boolean(stream)).toBe(true);
+  await check("Off", "Off", "Off", "Off");
+  physicalChange({ carrier_detected: true });
+  await check("On", "Off", "Off", "Off");
+  physicalChange({ ctcss_decode_index: 0 });
+  await check("On", "On", "Off", "Off");
+  physicalChange({ dcs_valid: true });
+  await check("On", "On", "On", "Off");
+
+  emit("source", "radio.rx.source_changed", {
+    quality: "valid", raw_keyed: true, qualified_carrier: true,
+    physical_cos: null, ctcss: null, dcs: null, vad: { mode: "continuous", speech: true },
+  });
+  await check("On", "On", "On", "On");
+  emit(port, "radio.changed", { quality: "valid", receiver_signaling: null });
+  await check("Unavailable", "Unavailable", "Unavailable", "On");
+  expect(snapshots).toBe(1);
+});
