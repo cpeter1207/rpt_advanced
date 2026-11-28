@@ -127,6 +127,26 @@ test("Guidepup virtual reader recognizes the main heading", async ({ page }) => 
   expect(spoken).toMatch(/heading.*Overview|Overview.*heading/i);
 });
 
+test("Guidepup reads port Overview before the front panel and radio controls", async ({ page }) => {
+  await page.goto("/?port=" + port);
+  await expect(page.getByRole("main").getByRole("heading", { name: "Overview", level: 1 })).toBeVisible();
+  const footer = page.getByRole("contentinfo");
+  await expect(footer.getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
+  await expect(footer.getByRole("region", { name: "Radio connection", exact: true })).toBeVisible();
+  const spoken = await page.locator("body").evaluate(async body => {
+    const { readStructure } = await import("/test/browser/reader.js");
+    return readStructure(body);
+  });
+  const headingIndex = name => spoken.findIndex(phrase => /\bheading\b/i.test(phrase) && phrase.includes(name));
+  const overview = headingIndex("Overview");
+  const frontPanel = headingIndex("Front panel");
+  const radio = headingIndex("Radio connection");
+  expect(overview).toBeGreaterThanOrEqual(0);
+  expect(frontPanel).toBeGreaterThan(overview);
+  expect(radio).toBeGreaterThan(frontPanel);
+  expect(spoken.join("\n")).not.toMatch(/Controller sections/i);
+});
+
 test("a complete scoped snapshot renders an observed controller revision", async ({ page }) => {
   await page.goto("/?port=" + port);
   await expect(page.getByText("test-1")).toBeVisible();
