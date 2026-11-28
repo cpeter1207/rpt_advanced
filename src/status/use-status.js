@@ -13,9 +13,10 @@ function visibleCut(cut, portIds) {
 
 /** Replace the entire feed when the account, visible view, or selected scope changes. */
 export function useStatus({
-  snapshotHref, streamHref, portId, portIds, view, accountKey, onUnauthorized, onPortRemoved, isConfiguredPort, refreshPorts,
+  snapshotHref, streamHref, portId, portIds, allPorts, view, accountKey,
+  onUnauthorized, onPortRemoved, isConfiguredPort, refreshPorts,
 }) {
-  const selection = statusSelection({ portId, portIds, view });
+  const selection = statusSelection({ portId, portIds, allPorts, view });
   const selectionKey = JSON.stringify(selection);
   const key = JSON.stringify([accountKey, view, portId, snapshotHref, streamHref]);
   const [generation, restart] = useReducer((value) => value + 1, 0);
@@ -32,6 +33,7 @@ export function useStatus({
     if (recoveredSelection.current !== key) recoveredSelection.current = null;
     if (selectionKey === 'null' || !snapshotHref) return;
     const selection = JSON.parse(selectionKey);
+    const retainSelected = (cut) => selection.all_ports ? cut : visibleCut(cut, selection.ports);
     const base = window.location.href;
     const controller = new AbortController();
     let timer;
@@ -43,12 +45,12 @@ export function useStatus({
         const scoped = current.key === key ? current : empty;
         let held = scoped.held;
         if (held) {
-          const heldCut = visibleCut(held.cut, selection.ports);
+          const heldCut = retainSelected(held.cut);
           if (refreshedAt != null) held = { cut: next.cut, at: refreshedAt, stale: false };
           else if (heldCut !== held.cut) held = { ...held, cut: heldCut };
         }
         return {
-          ...scoped, cut: visibleCut(scoped.cut, selection.ports), held, ...next, key,
+          ...scoped, cut: retainSelected(scoped.cut), held, ...next, key,
           ...(refreshedAt != null && { refreshedAt }),
         };
       });
@@ -103,10 +105,11 @@ export function useStatus({
         if (!next) return;
         const { cut, event } = next;
         const eventPort = event?.subject.type === 'port' && event.subject.id === event.scope.port_id
-          && selection.ports.includes(event.subject.id) ? event.subject.id : null;
+          && (selection.all_ports || selection.ports.includes(event.subject.id)) ? event.subject.id : null;
         if (eventPort && event.kind === 'port.added' && event.operation === 'upsert'
             && !Object.hasOwn(latest.status.ports ?? {}, eventPort)) {
           // The identity upsert omits unchanged equipment and other surviving records.
+          if (selection.all_ports) void refreshPorts(controller.signal).catch(() => undefined);
           update({ phase: 'loading', telemetryFault: null });
           closeSocket();
           connect();
@@ -123,7 +126,7 @@ export function useStatus({
           if (configured === undefined) {
             retry(() => {
               // A live successor can arrive while we wait to recheck an unavailable roster.
-              if (socket !== connection || selection.ports.every(id => Object.hasOwn(latest.status.ports ?? {}, id))) return;
+              if (socket !== connection || latest.status.ports?.[eventPort]) return;
               closeSocket();
               connect();
             });
@@ -152,7 +155,7 @@ export function useStatus({
           const handoff = { key };
           requestedRefresh.current = handoff;
           const ports = await refreshPorts(controller.signal).catch(() => undefined);
-          if (controller.signal.aborted || (ports && !samePorts(ports))) return;
+          if (controller.signal.aborted || (ports && !selection.all_ports && !samePorts(ports))) return;
           if (requestedRefresh.current === handoff) requestedRefresh.current = null;
         }
         const source = selectStatusUrl(snapshotHref, base, selection);
@@ -209,9 +212,10 @@ export function useStatus({
   }
   // Continue admitting the live transport while presenting a fixed cut for inspection.
   const { cut, held, telemetryFault, phase } = scoped;
+  const visiblePorts = selection?.all_ports ? portIds ?? [] : selection?.ports ?? [];
   return {
-    cut: visibleCut(held?.cut ?? cut, selection?.ports ?? []),
-    latestCut: cut, phase, telemetryFault, pausedAt: held?.at, refreshedAt: scoped.refreshedAt,
+    cut: visibleCut(held?.cut ?? cut, visiblePorts),
+    latestCut: visibleCut(cut, visiblePorts), phase, telemetryFault, pausedAt: held?.at, refreshedAt: scoped.refreshedAt,
     stale: held?.stale ?? (phase === 'stale'), refresh, togglePause,
   };
 }

@@ -1,3 +1,5 @@
+import { isUuid } from '../display-names.js';
+
 /** Scoped HAL status snapshots and the read-only rptadv.status.v1 stream. */
 const topicsForView = {
   overview: ['radio', 'equipment'],
@@ -15,12 +17,15 @@ export function decimal(value) {
 }
 
 /** Include the front panel observations whenever a port is selected. */
-export function statusSelection({ portId, portIds = [], view }) {
+export function statusSelection({ portId, portIds = [], view, allPorts = false }) {
   const viewTopics = own(topicsForView, view);
   if (!viewTopics || (!portId && view === 'configuration')) return null;
   const panelTopics = view === 'diagnostics' ? ['radio', 'meters', 'telemetry'] : ['radio', 'meters'];
   const topics = portId ? [...new Set([...viewTopics, ...panelTopics])]
     : view === 'overview' ? ['radio', 'meters', 'resources'] : viewTopics;
+  if (!portId && view === 'overview' && allPorts) {
+    return { site: true, all_ports: true, ports: [], topics };
+  }
   const ports = portId ? [portId] : view === 'overview' ? [...new Set(portIds)] : [];
   return { site: !portId || view === 'overview' || view === 'diagnostics', ports, topics };
 }
@@ -39,6 +44,7 @@ export function selectStatusUrl(target, base, selection, stream = false) {
   const url = statusUrl(target, base);
   url.search = '';
   if (selection.site) url.searchParams.set('site', 'true');
+  if (selection.all_ports) url.searchParams.set('all_ports', 'true');
   for (const port of selection.ports) url.searchParams.append('port', port);
   url.searchParams.set('topics', selection.topics.join(','));
   if (stream && selection.topics.includes('meters')) url.searchParams.set('meter_hz', '10');
@@ -46,10 +52,15 @@ export function selectStatusUrl(target, base, selection, stream = false) {
 }
 
 function matchesSelection(actual, expected) {
-  return actual?.site === expected.site && ['ports', 'topics'].every((key) =>
+  return actual?.site === expected.site && (actual.all_ports ?? false) === Boolean(expected.all_ports)
+    && ['ports', 'topics'].every((key) =>
     Array.isArray(actual[key]) && actual[key].length === expected[key].length
       && actual[key].every((item) => expected[key].includes(item))
       && new Set(actual[key]).size === actual[key].length);
+}
+
+function includesPort(selection, id) {
+  return selection.all_ports ? isUuid(id) : selection.ports.includes(id);
 }
 
 function mergeRecords(previous, next) {
@@ -69,7 +80,7 @@ function admitPage(pending, page, selection, now) {
       || typeof page.complete !== 'boolean' || !matchesSelection(page.selection, selection)
       || (site !== undefined && (!selection.site || !object(site)))
       || (ports !== undefined && (!object(ports) || Object.entries(ports).some(
-        ([id, record]) => !selection.ports.includes(id) || !object(record))))
+        ([id, record]) => !includesPort(selection, id) || !object(record))))
       || page.page_index !== (pending ? pending.page_index + 1 : 0)
       || (pending && ['snapshot_id', 'boot_id', 'state_cursor', 'monotonic_ms', 'active_revision', 'observed_at']
         .some((key) => page[key] !== pending[key]))) {
@@ -176,7 +187,7 @@ function stateEvent(cut, frame, now) {
     throw new Error('Invalid status event');
   }
   const root = scope.site === true ? ['site'] : ['ports', scope.port_id];
-  if (!(scope.site === true ? cut.selection.site : cut.selection.ports.includes(scope.port_id))) {
+  if (!(scope.site === true ? cut.selection.site : includesPort(cut.selection, scope.port_id))) {
     throw new Error('Unselected status event');
   }
   let owner = root.reduce(own, cut.status);

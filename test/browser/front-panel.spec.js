@@ -118,6 +118,74 @@ test("site Overview shows all named front panels and compact host readings", asy
   await expect(secondPanel).toHaveCount(0);
 });
 
+test("a large site uses one advertised compact live scope and freezes all its panels together", async ({ page }) => {
+  const site = "/api/v1/status/";
+  const collection = "/api/v1/configuration/ports/";
+  const ids = Array.from({ length: 48 }, (_, index) =>
+    "361c602c-7664-4600-990d-" + String(index + 1).padStart(12, "0"));
+  const lastPort = ids.at(-1);
+  const statusStream = site + "stream/?site=true&all_ports=true";
+  const readers = [];
+  let cut;
+  await page.routeWebSocket("**" + site + "stream/**", socket => {
+    readers.push(socket);
+    socket.send(JSON.stringify({ boot_id: cut.boot_id, type: "snapshot", seq: "1", data: cut }));
+  });
+  await installFixture(page, {
+    resources: {
+      [site]: { _links: {
+        "rpt:status-snapshot": { href: site + "snapshot/" },
+        "rpt:status-all-ports": { href: site + "snapshot/?site=true&all_ports=true" },
+      } },
+      [collection]: { _links: { item: ids.map(id => ({ href: collection + id + "/" })) } },
+      ...Object.fromEntries(ids.map((id, index) => [collection + id + "/", {
+        id, configuration: { name: "Radio port " + (index + 1) }, _links: {},
+      }])),
+    },
+    statusSnapshot: (selection, snapshot) => {
+      if (selection.all_ports) {
+        snapshot.status.ports = Object.fromEntries(ids.map(id => [id, {
+          identity: { id, generation: "1" },
+          radio_signals: { physical_transmit: { quality: "valid", physical_ptt: false } },
+        }]));
+        snapshot._links["rpt:status-stream"] = { href: statusStream };
+      }
+      cut = snapshot;
+      return cut;
+    },
+  });
+  const requests = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === site + "snapshot/") requests.push(new URL(request.url()));
+  });
+  await page.goto("/");
+  const main = page.getByRole("main");
+  await expect(main.getByRole("region", { name: /Radio port .* front panel/i })).toHaveCount(48);
+  const last = main.getByRole("region", { name: /Radio port 48.*front panel/i });
+  const reading = last.getByRole("table", { name: /Transmit indicators/i }).getByRole("row")
+    .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) }).getByRole("cell");
+  await expect(reading).toHaveText("Off");
+  await expect.poll(() => readers.length).toBe(1);
+  expect(requests).toHaveLength(1);
+  for (const url of [requests[0], new URL(readers[0].url())]) {
+    expect(url.searchParams.get("all_ports")).toBe("true");
+    expect(url.searchParams.getAll("port")).toEqual([]);
+    expect((url.pathname + url.search).length).toBeLessThan(2048);
+  }
+
+  await main.getByRole("button", { name: "Pause status updates" }).click();
+  readers[0].send(JSON.stringify({
+    type: "event", boot_id: cut.boot_id, seq: "2", state_cursor: "2", monotonic_ms: "20",
+    scope: { port_id: lastPort }, subject: { type: "radio", id: "physical_transmit", generation: "1" },
+    operation: "upsert", kind: "transmit.physical_changed",
+    data: { quality: "valid", physical_ptt: true },
+  }));
+  await expect(reading).toHaveText("Off");
+  await main.getByRole("button", { name: "Resume status updates" }).click();
+  await expect(reading).toHaveText("On");
+  expect(readers).toHaveLength(1);
+});
+
 test("the front panel presents grouped radio meters and LEDs while configuring", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 });
   await installFixture(page, { statusSnapshot: addFrontPanelStatus });

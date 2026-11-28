@@ -210,9 +210,12 @@ function Console() {
 
   const scopedStatus = portStatus?.scope === scope ? portStatus : null;
   const current = port ? scopedStatus && (scopedStatus.value ?? resources?.status) : resources?.status;
+  const allPortsHref = scope === "site" && view === "overview"
+    ? api.links(current, "rpt:status-all-ports")[0] : undefined;
   const activity = useStatus({
-    snapshotHref: current && api.links(current, "rpt:status-snapshot")[0],
-    streamHref: current && api.links(current, "rpt:status-stream")[0],
+    snapshotHref: allPortsHref ?? (current && api.links(current, "rpt:status-snapshot")[0]),
+    streamHref: !allPortsHref && current ? api.links(current, "rpt:status-stream")[0] : undefined,
+    allPorts: Boolean(allPortsHref),
     portId: port?.body.id,
     portIds: scope === "site" && view === "overview" ? summaryPorts : undefined,
     view: signedOut ? null : view,

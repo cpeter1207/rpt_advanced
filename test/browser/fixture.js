@@ -16,6 +16,7 @@ export async function installFixture(page, { statusSnapshot, resources: extraRes
       const selection = {
         site: url.searchParams.get("site") === "true",
         ports: url.searchParams.getAll("port"),
+        ...(url.searchParams.get("all_ports") === "true" && { all_ports: true }),
         topics: url.searchParams.get("topics").split(","),
       };
       const snapshot = {

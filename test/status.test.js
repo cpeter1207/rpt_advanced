@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadSnapshot, statusSelection, statusStream } from '../src/status/wire.js';
+import { loadSnapshot, selectStatusUrl, statusSelection, statusStream } from '../src/status/wire.js';
 import { meterQuality, meterStages, playbackLevels } from '../src/status/levels.js';
 
 const origin = 'https://console.example';
@@ -32,6 +32,57 @@ test('selected-port views keep the front panel live while site configuration has
   for (const topic of ['resources', 'radio', 'telemetry', 'meters']) assert.ok(diagnostics.topics.includes(topic));
   assert.deepEqual(diagnostics.ports, [port]);
   assert.equal(diagnostics.site, true);
+});
+
+test('the advertised all-port scope keeps one compact selection across pages and live topology', async () => {
+  const ports = Array.from({ length: 48 }, (_, index) =>
+    '361c602c-7664-4600-990d-' + String(index).padStart(12, '0'));
+  const selected = statusSelection({ view: 'overview', portIds: ports, allPorts: true });
+  const href = '/api/v1/status/snapshot/?site=true&all_ports=true';
+  const next = href + '&cursor=cut&page=1';
+  const url = selectStatusUrl(href, origin, selected);
+  assert.equal(url.searchParams.get('all_ports'), 'true');
+  assert.equal(url.searchParams.has('port'), false);
+  const [firstPort] = ports;
+  const lastPort = ports.at(-1);
+  const resources = { cpu: { host: { percent: 40, quality: 'valid' } } };
+  const first = page({ site: { resources }, ports: {
+    [firstPort]: { identity: { id: firstPort, generation: '1' } },
+  } }, { selection: selected, complete: false, _links: { next: { href: next } } });
+  const second = page({ ports: {
+    [lastPort]: { identity: { id: lastPort, generation: '2' } },
+  } }, { selection: selected, page_index: 1 });
+  const pages = [first, second];
+  const urls = [];
+  const cut = await loadSnapshot(url, selected, { fetcher: async url => {
+    urls.push(url.pathname + url.search);
+    return Response.json(pages.shift());
+  }, now: () => 400 });
+  assert.deepEqual(Object.keys(cut.status.ports), [firstPort, lastPort]);
+  assert.deepEqual(cut.status.site.resources, resources);
+  assert.equal(urls.at(-1), next);
+  const stream = statusStream(selected);
+  const receive = (seq, type, extras) => stream({ boot_id: 'boot', seq, type, ...extras }, 400);
+  assert.equal(receive('1', 'snapshot', { data: first }), undefined);
+  assert.deepEqual(receive('2', 'snapshot', { data: second }).cut.status, cut.status);
+  const retire = receive('3', 'event', {
+    state_cursor: '9007199254740995', monotonic_ms: '1601', scope: { port_id: lastPort },
+    subject: { type: 'port', id: lastPort, generation: '2' },
+    kind: 'port.removed', operation: 'remove', data: {},
+  });
+  assert.equal(Object.hasOwn(retire.cut.status.ports, lastPort) && retire.cut.status.ports[lastPort] != null, false);
+
+  for (const invalid of [
+    { ...selected, all_ports: false },
+    { ...selected, ports: [firstPort] },
+  ]) {
+    await assert.rejects(loadSnapshot(url, selected, {
+      fetcher: async () => Response.json({ ...second, selection: invalid, page_index: 0 }),
+    }), /Inconsistent status snapshot/);
+  }
+  await assert.rejects(loadSnapshot(url, selected, {
+    fetcher: async () => Response.json({ ...second, page_index: 0, status: { ports: { invalid: {} } } }),
+  }), /Inconsistent status snapshot/);
 });
 
 test('loads only a whole selected cut and discards pages of an expired cut', async () => {
