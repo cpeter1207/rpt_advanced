@@ -113,7 +113,8 @@ test("site Overview shows all named front panels and compact host readings", asy
 
   const scope = page.getByRole("combobox", { name: "Site or port", exact: true });
   await scope.selectOption(port);
-  await expect(main.getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
+  await expect(main.getByRole("region", { name: "Front panel", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("contentinfo").getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
   await expect(secondPanel).toHaveCount(0);
 });
 
