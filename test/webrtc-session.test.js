@@ -173,6 +173,58 @@ test("receive-only handles a pending owner response and ordered trickle ICE with
   assert.equal(writes.at(-1).target, "/session/?ice_generation=1")
 })
 
+test("changing audio devices during listening requires fresh receiver observations for meter alignment", async (t) => {
+  const { owner, peer, microphones } = fixture()
+  const devices = Object.assign(new EventTarget(), owner.browser.mediaDevices)
+  owner.browser.mediaDevices = devices
+  let now = 100
+  t.mock.method(performance, "now", () => now)
+  t.after(() => owner.close())
+  await owner.connect("receive_only")
+  await until(() => peer.remoteDescription)
+  const control = peer.channels.control
+  control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+  const anchor = { binding: "binding", ssrc: 17, epoch: "1", source_generation: "1",
+    source_sample: "48000", rtp_timestamp: "48000" }
+  let source = { source: 17, timestamp: now, rtpTimestamp: 51840 }
+  peer.dispatchEvent(Object.assign(new Event("track"), {
+    track: { kind: "audio" }, streams: [{}], receiver: { getSynchronizationSources: () => [source] },
+  }))
+  control.receive({ type: "anchor", reference: anchor })
+  const correlation = { anchor, binding: anchor.binding, direction: "egress", track: "audio", quality: "valid" }
+  const graph = { chain_id: "link:webrtc:binding:egress", graph_generation: "1",
+    sample_rate_hz: 48000, media_correlation: correlation }
+  function meter(end) {
+    const first = String(end - 4800)
+    return owner.timeline.meter({
+      chain_id: graph.chain_id, graph_generation: "1", stage_id: "opus_encoder_input", quality: "valid",
+      audio_position: { rate_hz: 48000, source_generation: "1", end_sample: String(end) },
+      media_correlation: { ...correlation, window: { first_sample: first, end_sample: String(end),
+        first_rtp_timestamp: first, end_rtp_timestamp: String(end) } },
+    }, graph, now)
+  }
+
+  assert.equal(meter(52800).quality, "pending")
+  now = 120
+  source = { ...source, timestamp: now, rtpTimestamp: 52800 }
+  assert.equal(meter(52800).quality, "aligned")
+  now = 125
+  devices.dispatchEvent(new Event("devicechange"))
+  // The receiver still reports its last packet from before the device change.
+  assert.deepEqual(meter(53760), { quality: "pending" })
+  now = 140
+  source = { ...source, timestamp: now, rtpTimestamp: 53760 }
+  assert.deepEqual(meter(53760), { quality: "stale" })
+  assert.deepEqual(meter(54720), { quality: "pending" })
+  now = 160
+  source = { ...source, timestamp: now, rtpTimestamp: 54720 }
+  const restored = meter(54720)
+  assert.equal(restored.quality, "aligned")
+  assert.equal(restored.delivery, now)
+  assert.equal(owner.view().phase, "connected")
+  assert.equal(microphones(), 0)
+})
+
 test("a receive-only HAL schema prevents a transmit offer and microphone access", async () => {
   const { owner, peer, writes, microphones } = fixture(() => assert.fail("ICE is unnecessary for unsupported transmit"))
   owner.api.requestSchema = async () => ({ properties: { direction: { enum: ["receive_only"] } } })
