@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { createRoot } from "react-dom/client";
 import { createHalClient } from "./hal/client.js";
 import { useStatus, Overview, Diagnostics } from "./status/index.jsx";
+import { StatusWarnings } from "./status/display.jsx";
 import { FrontPanel } from "./front-panel/index.jsx";
 import { RadioConnection } from "./webrtc/index.jsx";
 import { createLocalization } from "./localization.js";
@@ -281,6 +282,7 @@ function Console() {
         }}>{t("console-retry")}</button>
       </div>}
       {!signedOut && resources && <div className="view-content">
+        <StatusWarnings status={activity} t={t} />
         {port && <div className="console-panel" key={scope}>
           <FrontPanel status={activity} portId={port.body.id} locale={statusLocale} t={t} />
           <RadioConnection {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={reportMedia}

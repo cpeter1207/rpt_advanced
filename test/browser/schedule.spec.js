@@ -128,6 +128,54 @@ test('the controller-start trigger changes only the start occurrence', async ({ 
   ] }]);
 });
 
+test('restart recovery and permanent group replacement require a scheduled end', async ({ page }) => {
+  const calls = await scheduledEvent(page, {
+    start: { at: 'every day at 19:00 in America/Chicago', macro: 'notice' },
+  });
+  const recovery = page.getByRole('checkbox', { name: 'Restart recovery', exact: true });
+  const group = page.getByRole('textbox', { name: 'Replace permanent', exact: true });
+  const startup = page.getByRole('button', { name: 'When the controller starts' });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const end = page.getByRole('group', { name: 'End', exact: true });
+  const time = end.getByRole('textbox', { name: 'End time', exact: true });
+  const macro = end.getByRole('textbox', { name: 'End macro', exact: true });
+
+  await recovery.check();
+  await save.press('Enter');
+  const alert = page.getByRole('alert');
+  await alert.getByRole('link', { name: 'End time', exact: true }).press('Enter');
+  await expect(time).toBeFocused();
+  await expect(alert.getByRole('link', { name: 'End macro', exact: true })).toBeVisible();
+  await expect(startup).toBeDisabled();
+  expect(calls).toHaveLength(0);
+  await recovery.uncheck();
+  await expect(time).toHaveJSProperty('required', false);
+  await expect(macro).toHaveJSProperty('required', false);
+  await expect(startup).toBeEnabled();
+
+  await group.fill('evening-links');
+  await save.press('Enter');
+  await alert.getByRole('link', { name: 'End macro', exact: true }).press('Enter');
+  await expect(macro).toBeFocused();
+  await expect(time).toHaveJSProperty('required', true);
+  await expect(startup).toBeDisabled();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Discard draft', exact: true }).press('Enter');
+  await expect(group).toHaveValue('');
+  await startup.press('Enter');
+  await group.fill('evening-links');
+  await save.press('Enter');
+  await alert.getByRole('link', { name: 'Start time', exact: true }).press('Enter');
+  await expect(page.getByRole('textbox', { name: 'Start time', exact: true })).toBeFocused();
+  expect(calls).toHaveLength(0);
+  await page.getByRole('button', { name: 'Discard draft', exact: true }).press('Enter');
+  await startup.press('Enter');
+  await save.press('Enter');
+  await expect.poll(() => calls).toEqual([{ etag: '"event-draft"', body: [
+    { op: 'replace', path: '/start/at', value: 'controller_start' },
+  ] }]);
+});
+
 test('clearing the optional end time keeps a new schedule start-only', async ({ page }) => {
   const openapi = api + 'openapi.json';
   const event = $defs.event;

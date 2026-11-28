@@ -283,6 +283,57 @@ test('saving one inherited sensor preserves the other sensor draft and its revie
   await expect(precision).toHaveValue('1');
 });
 
+for (const [race, target] of [
+  ['changes revision before the effective collection is read', effective(portSensors)],
+  ['replaces a member between collection and member reads', effective(portSensors) + shared + '/'],
+]) test('reading the sensor list recovers when a concurrent override ' + race, async ({ page }) => {
+  const { writes, createOverride } = await installEquipment(page);
+  await page.route('**' + target, route => {
+    createOverride({ precision: 2 });
+    return route.fallback();
+  }, { times: 1 });
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
+  const roster = panel.getByRole('combobox', { name: 'Select a member', exact: true });
+  const warning = panel.getByRole('alert').filter({ hasText: 'Inherited settings could not be refreshed.' });
+  await expect(warning).toBeVisible();
+  await expect(roster).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Read current settings', exact: true }).press('Enter');
+  await expect(panel.getByRole('heading', { name: 'Sensors', exact: true })).toBeFocused();
+  await expect(roster).toHaveValue(new URL(portSensors + override + '/', page.url()).href);
+  await expect(roster.getByRole('option', { name: 'Outside temperature', exact: true })).toHaveCount(1);
+  await expect(panel.getByRole('spinbutton', { name: 'Precision', exact: true })).toHaveValue('2');
+  await expect(warning).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+test('an inherited sensor draft survives a denied read of its current value after a conflict', async ({ page }) => {
+  const { writes, createOverride } = await installEquipment(page);
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Equipment', 'Sensors');
+  await panel.getByRole('combobox', { name: 'Select a member', exact: true }).selectOption({ label: 'Outside temperature' });
+  const precision = panel.getByRole('spinbutton', { name: 'Precision', exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(precision).toHaveValue('3');
+  await precision.fill('1');
+  createOverride({ precision: 2 });
+  await page.route('**' + effective(portSensors) + outside + '/', route =>
+    route.fulfill({ status: 403, json: { error: 'forbidden' } }), { times: 1 });
+  await save.press('Enter');
+  const problem = panel.getByRole('alert').getByText('The configuration changed and the current values could not be read. Read them before updating this draft.');
+  await expect(problem).toBeFocused();
+  await expect(save).toBeDisabled();
+  await expect(precision).toHaveValue('1');
+  await panel.getByRole('button', { name: 'Read current settings', exact: true }).press('Enter');
+  await panel.getByRole('button', { name: 'Review draft against current values', exact: true }).press('Enter');
+  await expect(panel.getByRole('group', { name: 'Settings', exact: true })).toBeFocused();
+  await expect(problem).toHaveCount(0);
+  await expect(precision).toHaveValue('1');
+  await expect(save).toBeEnabled();
+  expect(writes).toEqual([{ method: 'POST', pathname: portSensors, match: '"collection-1"',
+    contentType: 'application/hal+json', body: { key: 'outside-temperature', configuration: { precision: 1 } } }]);
+});
+
 test('discarding a stale inherited draft rediscovers a concurrent override without replaying the write', async ({ page }) => {
   const { writes, createOverride } = await installEquipment(page);
   await page.goto('/?view=configuration&port=' + port);

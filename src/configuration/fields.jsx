@@ -165,9 +165,9 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
     ? (declared.anyOf ?? [declared]).map(node => schemaNode(root, node)) : [];
   const recurrence = triggers.find(node => node.type === 'string');
   const startup = triggers.some(node => node.const === 'controller_start');
-  const startupAllowed = startup && context.startupAllowed !== false;
+  const startupAllowed = startup && !context.endRequired;
   const calendarOnly = !startupAllowed && recurrence?.not?.const === 'controller_start';
-  const occurrenceRequired = path.length !== 2 || path[0] !== 'end' || context.endPresent;
+  const occurrenceRequired = path.length !== 2 || path[0] !== 'end' || context.endRequired;
   const message = context.fieldMessages?.get(id);
   const omitBlank = context.creating && !required;
   const editText = next => update(omitBlank && next === '' ? undefined : next);
@@ -402,7 +402,7 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   const active = activeObjectSchema(root, schema, value, effective);
   const entries = [...new Set([...Object.keys(value ?? {}), ...Object.keys(effective ?? {})])];
   const fields = [...objectProperties(active, entries)];
-  const requireEndMacro = profile === 'event' && path.length === 1 && path[0] === 'end' && context.endPresent;
+  const requireEndBoundary = profile === 'event' && path.length === 1 && path[0] === 'end' && context.endRequired;
   const requireCalibrationPoint = context.requireCalibrationPoints && path.at(-2) === 'calibration';
   let fieldContext = context;
   let hideEnd = false;
@@ -412,9 +412,10 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   }
   if (profile === 'event' && path.length === 0) {
     const eventValue = path => fieldsAt(value, path) ?? fieldsAt(effective, path);
-    const endPresent = eventValue(['end']) !== undefined;
-    const startupAllowed = !endPresent && eventValue(['restart_recovery']) !== true;
-    fieldContext = { ...context, endPresent, startupAllowed };
+    const group = eventValue(['replace_permanent']);
+    const endRequired = eventValue(['end']) !== undefined || eventValue(['restart_recovery']) === true
+      || (typeof group === 'string' && group.length > 0);
+    fieldContext = { ...context, endRequired };
     hideEnd = eventValue(['start', 'at']) === 'controller_start';
   }
   return <>
@@ -430,8 +431,9 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
       return <Field key={key} node={node} path={tokens} name={name} value={fieldsAt(value, [key])}
         effective={inherited} context={fieldContext}
         required={(requireCalibrationPoint && (key === 'low' || key === 'high')) ||
+          (requireEndBoundary && (key === 'at' || key === 'macro')) ||
           (!context.unenteredCreateGroup && ((schema.required ?? []).includes(key)
-            || (key === 'macro' && requireEndMacro) || (inherited === undefined && active.required?.includes(key))))}
+            || (inherited === undefined && active.required?.includes(key))))}
         update={next => update(tokens, next)} />;
     })}
     {!context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties) &&

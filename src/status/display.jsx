@@ -71,12 +71,24 @@ export function Fields({ record, fields, display, caption, visibleCaption = fals
     headers={headers} />;
 }
 
-export function Feed({ status, display, showLiveMessage = true }) {
-  const { t } = display;
-  const { cut, latestCut, phase, telemetryFault, pausedAt, refresh, togglePause } = status;
-  const paused = pausedAt != null;
+const feedFailures = new Set(['stale', 'denied']);
+
+export function StatusWarnings({ status: { latestCut, phase, telemetryFault }, t }) {
   const receiverFault = Object.values(latestCut?.status?.ports ?? {})
     .some(port => port.radio_signals?.source?.quality === 'fault');
+  return <>
+    {feedFailures.has(phase) && <p role="alert">{t(`status-feed-${phase}`)}</p>}
+    {receiverFault && <p role="alert">{t('status-event-receiver-fault')}</p>}
+    {telemetryFault && <p role="alert" key={JSON.stringify([telemetryFault.boot_id, telemetryFault.state_cursor])}>
+      {t('status-event-telemetry-failed')}
+    </p>}
+  </>;
+}
+
+export function Feed({ status, display }) {
+  const { t } = display;
+  const { cut, phase, pausedAt, refresh, togglePause } = status;
+  const paused = pausedAt != null;
   const [refreshing, setRefreshing] = useState(false);
   const [refreshAnnouncement, setRefreshAnnouncement] = useState('');
   useEffect(() => {
@@ -85,10 +97,9 @@ export function Feed({ status, display, showLiveMessage = true }) {
     if (phase === 'snapshot' || phase === 'live') setRefreshAnnouncement(t('status-refreshed'));
   }, [phase, refreshing, t]);
   const feedback = t(`status-feed-${phase}`);
-  const failure = phase === 'stale' || phase === 'denied';
-  const showFeedback = (showLiveMessage || phase !== 'live') && (!paused || failure || phase === 'loading');
+  const showFeedback = !feedFailures.has(phase) && (!paused || phase === 'loading');
   return <div className="status-feed">
-    {showFeedback && <p role={failure ? 'alert' : undefined}>{feedback}</p>}
+    {showFeedback && <p>{feedback}</p>}
     {paused && <p>{t('status-feed-paused')}</p>}
     {cut && <button type="button" onClick={togglePause}>
       {t(paused ? 'status-resume' : 'status-pause')}
@@ -99,9 +110,5 @@ export function Feed({ status, display, showLiveMessage = true }) {
       refresh();
     }}>{t('status-refresh')}</button>}
     {refreshAnnouncement && <p>{refreshAnnouncement}</p>}
-    {receiverFault && <p role="alert">{t('status-event-receiver-fault')}</p>}
-    {telemetryFault && <p role="alert" key={JSON.stringify([telemetryFault.boot_id, telemetryFault.state_cursor])}>
-      {t('status-event-telemetry-failed')}
-    </p>}
   </div>;
 }

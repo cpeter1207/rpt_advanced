@@ -326,3 +326,67 @@ test("native receiver lamp updates follow the live radio record independently of
   await check("Unavailable", "Unavailable", "Unavailable", "On");
   expect(snapshots).toBe(1);
 });
+
+test("Configuration reports a lost front-panel feed once and keeps the operator's place", async ({ page }) => {
+  let cut, socket, denied = false;
+  let snapshots = 0;
+  const streamHref = "/api/v1/status/stream/";
+  await page.routeWebSocket("**" + streamHref + "**", current => {
+    socket = current;
+    current.send(JSON.stringify({ type: "snapshot", boot_id: cut.boot_id, seq: "1", data: cut }));
+  });
+  await installFixture(page, { statusSnapshot: (selection, snapshot) => {
+    addFrontPanelStatus(selection, snapshot);
+    cut = { ...snapshot, _links: { "rpt:status-stream": { href: streamHref } } };
+    return cut;
+  } });
+  await page.route("**/api/v1/status/snapshot/**", route => {
+    snapshots++;
+    return denied ? route.fulfill({ status: 403, json: {} }) : route.fallback();
+  });
+  await page.goto("/?view=configuration&port=" + port);
+  const panel = page.getByRole("region", { name: "Front panel", exact: true });
+  const ptt = panel.getByRole("table", { name: "Transmit indicators" }).getByRole("row")
+    .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) }).getByRole("cell");
+  const general = page.getByRole("tab", { name: "General", exact: true });
+  const alert = text => page.getByRole("alert").filter({ hasText: text });
+  const interruption = alert("Status feed interrupted.");
+  const access = alert("Access to this status view was denied.");
+  await expect(ptt).toHaveText("On");
+  await expect.poll(() => Boolean(socket)).toBe(true);
+  await general.focus();
+  socket.send(JSON.stringify({ type: "event", boot_id: cut.boot_id, seq: "2", state_cursor: "2",
+    monotonic_ms: "20", scope: { port_id: port }, subject: { type: "radio", id: "physical_transmit" },
+    operation: "upsert", kind: "transmit.physical_changed", data: { quality: "valid", physical_ptt: false } }));
+  await expect(ptt).toHaveText("Off");
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await expect(general).toBeFocused();
+
+  await socket.close({ code: 1011, reason: "fixture interruption" });
+  await expect(ptt).toHaveText("Stale");
+  await expect(interruption).toHaveCount(1);
+  await expect(general).toBeFocused();
+  await expect(ptt).toHaveText("On");
+  await expect(interruption).toHaveCount(0);
+  await expect(general).toBeFocused();
+
+  denied = true;
+  const nav = page.getByRole("navigation");
+  await nav.getByRole("link", { name: "Diagnostics", exact: true }).press("Enter");
+  await expect(access).toHaveCount(1);
+  await expect(page.getByRole("heading", { level: 1, name: "Diagnostics" })).toBeFocused();
+  await nav.getByRole("link", { name: "Configuration", exact: true }).press("Enter");
+  await expect(access).toHaveCount(1);
+  await expect(page.getByRole("heading", { level: 1, name: "Configuration" })).toBeFocused();
+  const spoken = await access.evaluate(async warning => {
+    const { readStructure } = await import("/test/browser/reader.js");
+    return readStructure(warning.parentElement);
+  });
+  expect(spoken.join(" ")).toContain("Access to this status view was denied.");
+  await expect(ptt).toHaveText("Unavailable");
+  const portReads = snapshots;
+  await page.getByRole("combobox", { name: "Site or port" }).selectOption("site");
+  await expect(panel).toHaveCount(0);
+  await expect(access).toHaveCount(0);
+  expect(snapshots).toBe(portReads);
+});
