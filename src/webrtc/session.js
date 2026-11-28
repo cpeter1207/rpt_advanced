@@ -356,7 +356,8 @@ export class RadioSession {
     try {
       const media = this.browser.mediaDevices
       if (!media?.getUserMedia) throw new Error("microphone-unavailable")
-      const audio = this.#microphoneId ? { deviceId: { exact: this.#microphoneId } } : true
+      const audio = { autoGainControl: false, echoCancellation: false }
+      if (this.#microphoneId) audio.deviceId = { exact: this.#microphoneId }
       const stream = await media.getUserMedia({ audio })
       const [track] = stream.getAudioTracks()
       if (signal.aborted || track?.readyState !== "live") {

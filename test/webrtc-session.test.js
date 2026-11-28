@@ -471,6 +471,8 @@ test("a failed control send leaves the talk request idle and retryable", async (
   }
 })
 
+const captureOptions = { autoGainControl: false, echoCancellation: false }
+
 test("selecting a microphone before connecting waits for transceive admission", async (t) => {
   const { owner, peer } = fixture()
   t.after(() => owner.close())
@@ -481,7 +483,7 @@ test("selecting a microphone before connecting waits for transceive admission", 
   assert.equal(acquire.mock.callCount(), 0)
   peer.channels.control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
   await until(() => owner.view().canTalk)
-  assert.deepEqual(acquire.mock.calls[0].arguments, [{ audio: { deviceId: { exact: "usb" } } }])
+  assert.deepEqual(acquire.mock.calls[0].arguments, [{ audio: { ...captureOptions, deviceId: { exact: "usb" } } }])
 })
 
 test("changing an active microphone releases talk and retires the old track before capture", async (t) => {
@@ -497,15 +499,15 @@ test("changing an active microphone releases talk and retires the old track befo
   assert.equal(peer.sending, track)
 
   const replacement = Object.assign(new EventTarget(), { readyState: "live", stop() { this.readyState = "ended" } })
-  owner.browser.mediaDevices.getUserMedia = async constraints => {
-    assert.deepEqual(constraints, { audio: { deviceId: { exact: "headset" } } })
+  const acquire = t.mock.method(owner.browser.mediaDevices, "getUserMedia", async () => {
     assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
     assert.equal(track.enabled, false)
     assert.equal(track.readyState, "ended")
     assert.equal(peer.sending, null)
     return { getAudioTracks: () => [replacement], getTracks: () => [replacement] }
-  }
+  })
   await owner.selectMicrophone("headset")
+  assert.deepEqual(acquire.mock.calls[0].arguments, [{ audio: { ...captureOptions, deviceId: { exact: "headset" } } }])
   track.dispatchEvent(new Event("ended"))
   track.dispatchEvent(new Event("mute"))
   assert.equal(owner.view().canTalk, true)
@@ -528,11 +530,9 @@ test("a superseded microphone acquisition cannot replace or deny the current dev
     await until(() => peer.remoteDescription)
     peer.channels.control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
     assert.equal(owner.view().microphone, "requesting")
-    media.getUserMedia = constraints => {
-      assert.deepEqual(constraints, { audio: true })
-      return current()
-    }
+    const acquire = t.mock.method(media, "getUserMedia", current)
     await owner.selectMicrophone("")
+    assert.deepEqual(acquire.mock.calls[0].arguments, [{ audio: captureOptions }])
     assert.equal(owner.view().canTalk, true)
     const stale = { stopped: false, readyState: "live", stop() { this.stopped = true } }
     if (denied) first.reject(new DOMException("denied", "NotAllowedError"))
@@ -579,6 +579,7 @@ test("a microphone that ends during acquisition can be retried on the same trans
   t.after(() => { owner.close(); peer.channels.control?.finishClosing() })
   const permission = Promise.withResolvers()
   const media = owner.browser.mediaDevices
+  const capture = media.getUserMedia
   const acquire = t.mock.method(media, "getUserMedia", () => permission.promise)
   await owner.connect("transceive")
   await until(() => peer.remoteDescription)
@@ -598,8 +599,12 @@ test("a microphone that ends during acquisition can be retried on the same trans
   owner.startTalk()
   assert.deepEqual(control.sent, [])
 
-  acquire.mock.restore()
+  acquire.mock.mockImplementation(capture)
   await owner.openMicrophone()
+  assert.deepEqual(acquire.mock.calls.map(call => call.arguments), [
+    [{ audio: captureOptions }],
+    [{ audio: captureOptions }],
+  ])
   assert.equal(owner.view().microphone, "ready")
   assert.equal(owner.view().canTalk, true)
   assert.equal(track.enabled, false)
