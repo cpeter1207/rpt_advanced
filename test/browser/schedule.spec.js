@@ -170,8 +170,16 @@ test('clearing the optional end time keeps a new schedule start-only', async ({ 
 
   await endTime.fill('every day at 20:00 in America/Chicago');
   await expect(endMacro).toHaveJSProperty('required', true);
+  await endMacro.fill('close-net');
   await endTime.clear();
   await expect(endTime).toHaveValue('');
+  await expect(endMacro).toHaveValue('close-net');
+  await expect(endTime).toHaveJSProperty('required', true);
+  await draft.getByRole('button', { name: 'Create member', exact: true }).press('Enter');
+  await section.getByRole('alert').getByRole('link', { name: 'End time', exact: true }).press('Enter');
+  await expect(endTime).toBeFocused();
+  expect(calls).toHaveLength(0);
+  await endMacro.clear();
   await expect(endTime).toHaveJSProperty('required', false);
   await expect(endMacro).toHaveJSProperty('required', false);
   expect(calls).toHaveLength(0);

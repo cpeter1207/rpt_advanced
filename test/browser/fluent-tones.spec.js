@@ -106,6 +106,27 @@ test('mailbox callsign review links the format error and accepts a portable call
   ] });
 });
 
+test('a permanent group preserves leading zeros in its remote node number', async ({ page }) => {
+  const collection = site + 'permanent-groups/';
+  const calls = await editableResource(page, {
+    name: 'permanent-group', rel: 'rpt:permanent-groups', collection,
+    target: collection + '71243aed-cc06-435b-9c90-18a53528de52/', key: 'evening-net',
+    schema: $defs.permanentLink, definitions: { nodeId: $defs.nodeId },
+    configuration: { remote_node: ['1200'] },
+  });
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'Permanent groups');
+  const node = panel.getByRole('group', { name: 'Remote node number', exact: true }).getByRole('textbox');
+  await expect(node).toHaveAttribute('inputmode', 'numeric');
+  await expect(node).toHaveValue('1200');
+  await node.fill('001205');
+  expect(calls).toHaveLength(0);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls).toEqual([{ etag: '"named-draft"', body: [
+    { op: 'replace', path: '/configuration/remote_node/0', value: '001205' },
+  ] }]);
+});
+
 test('changing a DTMF mapping action preserves its command and lock requirement', async ({ page }) => {
   const key = 'local/console~admin';
   const calls = await editableResource(page, {
