@@ -84,7 +84,7 @@ export function createHalClient({
     }
     const location = reply.headers.get('Location');
     return { body: data, url, etag: reply.headers.get('ETag'), status: reply.status,
-      location: location ? resolve(location, { base: url }) : undefined };
+      location: location ? resolveAdvertised(location, { base: url }) : undefined };
   }
 
   async function get(target, options) {

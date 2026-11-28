@@ -27,7 +27,8 @@ const write = (type, schema) => ({
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
   normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false,
-  uncertainAudioWrite = false, beforeAudioReceipt, receiptRevision, removePortOnInterfaceSave = false } = {}) {
+  uncertainAudioWrite = false, beforeAudioReceipt, receiptRevision, portReceiptLocation,
+  removePortOnInterfaceSave = false } = {}) {
   const calls = [];
   let revision = 1;
   let siteName = 'Fixture station';
@@ -165,7 +166,8 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     if (method === 'PATCH' && pathname === portPath && port) {
       port.configuration.name = body.find(change => change.path === '/configuration/name').value.replace(/\s+/g, ' ');
       revision++;
-      return route.fulfill({ status: 202, json: receipt(portPath, portsPath) });
+      return route.fulfill({ status: 202, json: receipt(portPath, portsPath),
+        ...(portReceiptLocation && { headers: { Location: portReceiptLocation } }) });
     }
     if (method === 'POST' && pathname === portsPath) {
       port = body;
@@ -269,6 +271,34 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
     }]);
   });
 }
+
+test('a save accepts the HAL receipt when a proxy supplies an unusable Location', async ({ page }) => {
+  const portReceiptLocation = 'https://internal.invalid' + portPath;
+  const calls = await installAuthoring(page, { configuredPort: true, portReceiptLocation });
+  const outside = [];
+  await page.route('https://internal.invalid/**', route => {
+    outside.push(route.request().method());
+    return route.abort();
+  });
+  await page.goto('/?view=configuration&port=' + portId);
+  const panel = await openConfigurationTask(page, 'General', 'Port settings');
+  const name = panel.getByRole('textbox', { name: 'Port display name', exact: true });
+  await expect(name).toHaveValue('Fixture port');
+
+  await name.fill('North  ridge port');
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+
+  await expect(name).toHaveValue('North ridge port');
+  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
+  await expect(scope).toHaveValue(portId);
+  await expect(scope.getByRole('option', { name: /North ridge port/ })).toHaveCount(1);
+  await expect(page.getByText(/Desired revision.*fixture-2.*was saved/)).toHaveCount(1);
+  expect(outside).toEqual([]);
+  expect(calls).toEqual([{
+    method: 'PATCH', pathname: portPath, etag: validator(1), csrf: undefined,
+    body: [{ op: 'replace', path: '/configuration/name', value: 'North  ridge port' }],
+  }]);
+});
 
 test('returning after an accepted port rename refreshes the scope label without another write', async ({ page }) => {
   const calls = await installAuthoring(page, { configuredPort: true });

@@ -853,3 +853,34 @@ test("Overview reads the controller's activation and storage states as named hea
   await expect(value("Configuration storage")).toHaveText("Ready");
   await expect(refresh).toBeFocused();
 });
+
+test("Overview distinguishes an unknown alarm condition from a healthy latched alarm", async ({ page }) => {
+  const alarmId = "9bcc48db-e0db-4e21-8e39-b1474ae1602e";
+  let unsafe = true;
+  await installFixture(page, {
+    statusSnapshot: (selection, cut) => {
+      if (selection.site) cut.status.site.equipment = {
+        [alarmId]: { active: true, acknowledged: true, unsafe, reset_ready: unsafe === false },
+      };
+      if (selection.ports.includes(port)) cut.status.ports[port].identity.state = "active";
+      return cut;
+    },
+  });
+  await page.goto("/");
+  const alarm = page.getByRole("table", { name: "Unnamed equipment", exact: true });
+  const portSummary = page.getByRole("table", { name: "2 m repeater", exact: true });
+  const refresh = page.getByRole("button", { name: "Refresh status" });
+  await expect(portSummary.getByRole("row", { name: "State Active", exact: true })).toBeVisible();
+  await expect(alarm.getByRole("columnheader")).toHaveText(["Indicator", "Value"]);
+  await expect(alarm.getByRole("rowheader")).toHaveText(["Active", "Acknowledged", "Unsafe condition", "Reset ready"]);
+  await expect(alarm.getByRole("cell")).toHaveText(["Yes", "Yes", "Yes", "No"]);
+  await expect(page.getByRole("main")).not.toContainText(alarmId);
+
+  unsafe = null;
+  await refresh.press("Space");
+  await expect(alarm.getByRole("cell")).toHaveText(["Yes", "Yes", "Unavailable", "No"]);
+  unsafe = false;
+  await refresh.press("Space");
+  await expect(alarm.getByRole("cell")).toHaveText(["Yes", "Yes", "No", "Yes"]);
+  await expect(refresh).toBeFocused();
+});

@@ -13,6 +13,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
   const owner = useRef(null)
   const audio = useRef(null)
   const volumeControl = useRef(null)
+  const connectionControl = useRef(null)
   const talkControl = useRef(null)
   const shortcutControl = useRef(null)
   const title = useId()
@@ -55,7 +56,10 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       if (button && button.ownerDocument.activeElement === button) volumeControl.current?.focus()
       setPlaybackIssue(null)
     } catch (error) {
-      if (element.srcObject === stream) setPlaybackIssue(error?.name === "NotAllowedError" ? "blocked" : "failed")
+      if (element.srcObject !== stream) return
+      const blocked = error?.name === "NotAllowedError"
+      if (!blocked && button && button.ownerDocument.activeElement === button) connectionControl.current?.focus()
+      setPlaybackIssue(blocked ? "blocked" : "failed")
     }
   }
 
@@ -131,7 +135,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     <section aria-labelledby={title}>
       <h2 id={title}>{t("radio-connection")}</h2>
       {available ? <div>
-        <button type="button" onClick={connect}>
+        <button ref={connectionControl} type="button" onClick={connect}>
           {t(connected ? "radio-disconnect" : "radio-connect-transmit")}
         </button>
       </div> : <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}

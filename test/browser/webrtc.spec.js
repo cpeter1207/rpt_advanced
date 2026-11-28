@@ -115,6 +115,30 @@ test("keyboard playback volume changes the receiving audio independently of cont
   expect(configurationWrites).toEqual([])
 })
 
+test("a failed playback retry moves focus to Disconnect", async ({ page }) => {
+  await installRadio(page)
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const radio = page.getByRole("region", { name: "Radio connection", exact: true })
+  const play = radio.getByRole("button", { name: "Play audio", exact: true })
+  const disconnect = radio.getByRole("button", { name: "Disconnect", exact: true })
+
+  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
+  await expect(play).toBeVisible()
+  await radio.locator("audio").evaluate(audio => {
+    audio.play = () => Promise.reject(new DOMException("Fixture playback failure", "NotSupportedError"))
+  })
+  await play.press("Enter")
+
+  const warning = radio.getByRole("status").filter({
+    hasText: /^Audio playback could not start\. Disconnect and reconnect to try again\.$/,
+  })
+  await expect(warning).toHaveCount(1)
+  await expect(warning).toBeVisible()
+  await expect(play).toHaveCount(0)
+  await expect(disconnect).toBeFocused()
+})
+
 test("a lost status stream leaves active WebRTC audio and talk leases intact", async ({ page }) => {
   const streamHref = "/api/v1/status/stream/"
   const streams = []
@@ -265,6 +289,36 @@ test("keyboard Push to Talk starts once on keydown and releases on keyup or focu
   await page.evaluate(() => window.radioFixture.grants())
   await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1", "2"])
   expect(await radioState()).toMatchObject({ microphoneEnabled: false, requests: [{ ice_generation: "1" }, { ice_generation: "1" }] })
+})
+
+test("failed pointer capture cancels talk before the mouse button is released", async ({ page }) => {
+  await installRadio(page)
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const radio = page.getByRole("region", { name: "Radio connection", exact: true })
+  const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
+  const state = () => page.evaluate(() => window.radioFixture.state())
+
+  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
+  await expect(talk).toBeEnabled()
+  await talk.focus()
+  await talk.evaluate(button => {
+    const capture = button.setPointerCapture.bind(button)
+    // Preserve the real pointerdown and let the browser reject an inactive pointer ID.
+    button.setPointerCapture = () => capture(-1)
+  })
+  await talk.hover()
+  await page.mouse.down()
+  try {
+    await expect(radio.getByText("Transmit canceled. Waiting for the controller to settle the request.")).toBeVisible()
+    await expect.poll(async () => (await state()).requests.length).toBe(1)
+    await page.evaluate(() => window.radioFixture.grants())
+    await expect.poll(async () => (await state()).releases).toEqual([{ type: "release_talk", grant: "1", epoch: "1" }])
+    expect(await state()).toMatchObject({ microphoneEnabled: false, leases: [] })
+  } finally {
+    await page.mouse.up()
+  }
+  await expect(talk).toBeEnabled()
 })
 
 test("an ungranted keyboard hold keeps its recovery warning and safely returns a late grant", async ({ page }) => {
