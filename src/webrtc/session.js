@@ -293,7 +293,9 @@ export class RadioSession {
         typeof message.binding === "string" && message.binding) {
       round.binding = message.binding
       this.#sync()
-    } else if (message?.type === "anchor" && round?.ready && message.reference?.binding === round.binding) {
+    } else if (message?.type === "anchor" && round?.binding && !round.abort.signal.aborted &&
+        message.reference?.binding === round.binding) {
+      // Ordered control can deliver the first anchor before the local timing channel opens.
       this.timeline.bind(message.reference)
     } else if (message?.type === "talk_granted" || message?.type === "observed_rtp") {
       if ((!this.#usable() || !this.#micReady()) && ["requested", "granted", "leased"].includes(this.talk.state)) {

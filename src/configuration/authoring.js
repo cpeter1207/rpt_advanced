@@ -60,13 +60,16 @@ export function portOnlySetting(path, bindings, includeEnclosing = false) {
 }
 
 /** Keep array replacements whole for inheritance, including edits within an object row. */
-export function recordSettingEdit(edits, display, path, value, remove = false) {
+export function recordSettingEdit(edits, display, path, value, { remove, baseline } = {}) {
   const enclosing = edits.find(edit => edit.value !== undefined &&
     edit.path.length < path.length && includesPath(edit.path, path))?.path;
   const arrayIndex = path.findIndex((_, index) => Array.isArray(fieldsAt(display, path.slice(0, index))));
   const owner = enclosing ?? (arrayIndex >= 0 ? path.slice(0, arrayIndex) : path);
   const next = owner.length === path.length ? value : setField(fieldsAt(display, owner), path.slice(owner.length), value);
-  return [...edits.filter(edit => !includesPath(owner, edit.path)), { path: owner, value: next, ...(remove && { remove: true }) }];
+  const remaining = edits.filter(edit => !includesPath(owner, edit.path));
+  // Cancel draft-only definitions without leaving a deletion for stale review to replay.
+  if (remove && next === undefined && baseline !== undefined && fieldsAt(baseline, owner) === undefined) return remaining;
+  return [...remaining, { path: owner, value: next, ...(remove && { remove }) }];
 }
 
 export const pendingSettingDefault = Symbol('pending controller default');
@@ -82,8 +85,9 @@ export function applySettingEdits(baseline, effective, site, edits, canInherit =
     if (!sameSetting(fieldsAt(local, path), desired)) local = setField(local, path, desired);
     const shown = value === undefined ? fallback : typed;
     if (shown !== undefined) display = setField(display, path, shown);
-    else if (reset) display = setField(display, path, pendingSettingDefault);
-    else if (remove) display = setField(display, path, undefined);
+    else if (reset || (remove === 'controller-default' && fieldsAt(baseline, path) !== undefined)) {
+      display = setField(display, path, pendingSettingDefault);
+    } else if (remove === true) display = setField(display, path, undefined);
   }
   return { local, display };
 }

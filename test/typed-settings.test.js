@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  applySettingEdits, draftPatch, recordSettingEdit, resetSettingPaths, settingsRevisionMatches,
+  applySettingEdits, draftPatch, pendingSettingDefault, recordSettingEdit, resetSettingPaths, settingsRevisionMatches,
 } from '../src/configuration/authoring.js';
 
 const document = configuration => ({ configuration });
@@ -92,6 +92,37 @@ test('reset stages ordinary fields and retains protected fields and presence', (
   assert.deepEqual(display.configuration.processing, { enabled: false, input_gain_db: 2 });
   assert.equal(display.configuration.enabled, false);
   assert.equal(local.configuration.future_mode, 'vendor-mode');
+});
+
+test('removing an authored command can await its controller default without hiding a known fallback', () => {
+  const path = ['configuration', 'mappings', 'status'];
+  const authored = document({ mappings: { status: { command: '*781' } } });
+  const builtIn = document({ mappings: { status: { command: '*70' } } });
+  const removed = recordSettingEdit([], authored, path, undefined, { remove: 'controller-default', baseline: authored });
+  const waiting = applySettingEdits(authored, authored, undefined, removed);
+  assert.deepEqual(draftPatch(authored, waiting.local), [{ op: 'remove', path: '/configuration/mappings/status' }]);
+  assert.equal(waiting.display.configuration.mappings.status, pendingSettingDefault);
+  assert.deepEqual(applySettingEdits(authored, authored, builtIn, removed).display, builtIn);
+
+  const noLocal = document({ mappings: {} });
+  const alreadyRemoved = applySettingEdits(noLocal, builtIn, undefined, removed);
+  assert.deepEqual(alreadyRemoved.local, noLocal);
+  assert.deepEqual(alreadyRemoved.display, builtIn);
+});
+
+test('canceling a draft-only mapping cannot delete a concurrent definition after review', () => {
+  const path = ['configuration', 'mappings', 'net-check'];
+  const before = document({ inactivity_timeout_ms: 1500, mappings: {} });
+  const mapping = { action: 'link_status', command: '*780', protected: true };
+  const added = recordSettingEdit([], before, path, mapping);
+  const draft = applySettingEdits(before, before, undefined, added).display;
+  const removed = recordSettingEdit(added, draft, path, undefined, { remove: 'controller-default', baseline: before });
+  const edits = recordSettingEdit(removed, before, ['configuration', 'inactivity_timeout_ms'], 2000);
+  const concurrent = document({ inactivity_timeout_ms: 1500, mappings: { 'net-check': mapping } });
+  const { local } = applySettingEdits(concurrent, concurrent, undefined, edits);
+  assert.deepEqual(draftPatch(concurrent, local), [
+    { op: 'replace', path: '/configuration/inactivity_timeout_ms', value: 2000 },
+  ]);
 });
 
 test('a comparison requires the complete matching configuration revision', () => {

@@ -336,7 +336,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const canRemove = canWrite && info.methods.has('DELETE') && !create;
   const writable = create ? canWrite && info.methods.has('POST') : canPatch || canReplace;
   const update = (path, value, remove) => {
-    if (direct) setEdits(current => recordSettingEdit(current, formDraft(current).display, path, value, remove));
+    if (direct) setEdits(current => recordSettingEdit(current, formDraft(current).display, path, value, { remove, baseline }));
     else setDraft(current => {
       const clearingEnd = create && profile === 'event' && path[0] === 'end'
         && (value === '' || value === undefined);

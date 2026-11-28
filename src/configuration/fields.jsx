@@ -406,8 +406,10 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   const keyInput = useRef(null);
   const [memberVersions, setMemberVersions] = useState(null);
   const scanListMap = profile === 'scan-lists' && path.length === 1 && path[0] === 'configuration';
+  const commandMap = profile === 'command' && path.length === 2 && path[0] === 'configuration' && path[1] === 'mappings';
+  const removableMap = scanListMap || commandMap;
   const draftKeys = Object.keys(value ?? {});
-  const entries = context.direct && scanListMap
+  const entries = context.direct && removableMap
     ? draftKeys : [...new Set([...draftKeys, ...Object.keys(effective ?? {})])];
   const fields = [...objectProperties(active, entries)];
   const canEditNamed = !context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties);
@@ -443,13 +445,13 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
         (!context.unenteredCreateGroup && ((schema.required ?? []).includes(key)
           || (inherited === undefined && active.required?.includes(key))));
       const local = context.direct ? fieldsAt(context.authored, tokens) : current;
-      const removeControl = scanListMap && canEditNamed && dynamic && !required && local !== undefined
+      const removeControl = removableMap && canEditNamed && dynamic && !required && local !== undefined
         ? <button type="button" onClick={event => {
           if (event.currentTarget.ownerDocument.activeElement === event.currentTarget) keyInput.current?.focus();
           setMemberVersions(versions => new Map(versions).set(key, (versions?.get(key) ?? 0) + 1));
-          update(tokens, undefined, true);
-        }}>{t('config-map-remove', { name })}</button> : null;
-      const fieldKey = scanListMap ? JSON.stringify([key, memberVersions?.get(key)]) : key;
+          update(tokens, undefined, commandMap ? 'controller-default' : true);
+        }}>{t(commandMap ? 'config-map-remove-definition' : 'config-map-remove', { name })}</button> : null;
+      const fieldKey = removableMap ? JSON.stringify([key, memberVersions?.get(key)]) : key;
       return <Field key={fieldKey} node={node} path={tokens} name={name} value={current}
         effective={inherited} context={fieldContext} required={required} removeControl={removeControl}
         update={(next, remove) => update(tokens, next, remove)} />;

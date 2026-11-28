@@ -190,6 +190,104 @@ test('resetting a site permanent group preserves its destinations in priority or
   ] }]);
 });
 
+test('removing local DTMF definitions preserves a sibling and restores the built-in status mapping', async ({ page }) => {
+  const target = site + 'command/settings/';
+  const effective = target.replace('/configuration/', '/effective/');
+  const profile = api + 'profiles/command/';
+  const schema = api + 'schemas/command/';
+  const openapi = api + 'openapi.json';
+  const changes = api + 'changes/';
+  const custom = 'local/console~admin';
+  const sibling = 'net-check';
+  const mappings = {
+    [custom]: { action: 'link_status', command: '*781', protected: true },
+    status: { command: '*780', protected: true },
+    [sibling]: { action: 'link_status', command: '*782', protected: true },
+  };
+  const command = structuredClone($defs.commandSettings);
+  delete command.properties.macros;
+  const builtin = command.properties.mappings.default.status;
+  let revision = 1;
+  const etag = () => '"commands-' + revision + '"';
+  const version = () => 'commands-' + revision;
+  const writes = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith(api) && request.method() !== 'GET') {
+      writes.push({ method: request.method(), path, etag: request.headers()['if-match'], body: request.postDataJSON() });
+    }
+  });
+  await installFixture(page, { resources: {
+    [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
+    [site]: { configuration: { name: 'Fixture station' }, _links: { 'rpt:command': link(target) } },
+    [profile]: { profile: 'command', _links: { describedby: link(schema) } },
+    [schema]: { ...object({ configuration: command }), $defs },
+    [openapi]: { servers: [{ url: api }], paths: { '/configuration/site/command/settings/': { get: {}, patch: {
+      parameters: [{ in: 'header', name: 'If-Match', required: true }],
+      requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
+    } } } },
+  } });
+  await page.route('**' + target, route => {
+    const request = route.request();
+    if (request.method() === 'GET') return route.fulfill({ headers: { ETag: etag() }, json: {
+      configuration: { mappings }, meta: { configuration_revision: version() },
+      _links: { self: link(target), profile: link(profile), 'rpt:effective': link(effective) },
+    } });
+    if (request.method() !== 'PATCH') return route.fulfill({ status: 405 });
+    if (request.headers()['if-match'] !== etag()) return route.fulfill({ status: 412 });
+    const patch = request.postDataJSON();
+    const key = new Map([['/configuration/mappings/local~1console~0admin', custom], ['/configuration/mappings/status', 'status']]).get(patch[0]?.path);
+    if (patch.length !== 1 || patch[0].op !== 'remove' || !Object.hasOwn(mappings, key)) return route.fulfill({ status: 422 });
+    delete mappings[key];
+    revision++;
+    return route.fulfill({ status: 202, json: { desired_revision: version(), _links: { self: link(target), 'rpt:changes': link(changes) } } });
+  });
+  await page.route('**' + effective, route => route.fulfill({ headers: { ETag: etag() }, json: {
+    effective: { mappings: { ...mappings, status: { ...builtin, ...mappings.status } } }, meta: { configuration_revision: version() },
+  } }));
+  await page.route('**' + changes, route => route.fulfill({ json: { status: {
+    desired_revision: version(), active_revision: version(), historical_activation: 'confirmed', storage: 'ready',
+  } } }));
+
+  await page.goto('/?view=configuration');
+  const panel = await openConfigurationTask(page, 'Messages & Automation', 'DTMF and commands');
+  const editor = panel.getByRole('group', { name: 'Mappings', exact: true });
+  const row = name => editor.getByRole('group', { name, exact: true });
+  const remove = name => editor.getByRole('button', { name: new RegExp('^Remove local definition.*' + name) });
+  const digits = name => row(name).getByRole('textbox', { name: 'Command', exact: true });
+  const protectedField = name => row(name).getByRole('checkbox', { name: 'Protected', exact: true });
+  const pending = editor.getByText('The controller will resolve this default when you save.', { exact: true });
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  const expected = [];
+  async function removeAndSave(name, path) {
+    await remove(name).press('Enter');
+    await expect(editor.getByRole('textbox', { name: 'New member key', exact: true })).toBeFocused();
+    await expect(pending).toBeVisible();
+    await expect(digits(sibling)).toHaveValue('*782');
+    await expect(protectedField(sibling)).toBeChecked();
+    expect(writes).toEqual(expected);
+    expected.push({ method: 'PATCH', path: target, etag: etag(), body: [{ op: 'remove', path }] });
+    const nextTag = '"commands-' + (revision + 1) + '"';
+    const readback = page.waitForResponse(response => new URL(response.url()).pathname === effective && response.headers().etag === nextTag);
+    await save.press('Enter');
+    await readback;
+    await expect(pending).toHaveCount(0);
+    await expect(save).toBeDisabled();
+    expect(writes).toEqual(expected);
+  }
+  await expect(digits(custom)).toHaveValue('*781');
+  await removeAndSave(custom, '/configuration/mappings/local~1console~0admin');
+  await expect(row(custom)).toHaveCount(0);
+  await expect(digits('status')).toHaveValue('*780');
+  await expect(protectedField('status')).toBeChecked();
+  await removeAndSave('status', '/configuration/mappings/status');
+  await expect(digits('status')).toHaveValue('*70');
+  await expect(protectedField('status')).not.toBeChecked();
+  await expect(remove('status')).toHaveCount(0);
+  await expect(digits(sibling)).toHaveValue('*782');
+  await expect(protectedField(sibling)).toBeChecked();
+});
+
 test('changing a DTMF mapping action preserves its command and lock requirement', async ({ page }) => {
   const key = 'local/console~admin';
   const calls = await editableResource(page, {

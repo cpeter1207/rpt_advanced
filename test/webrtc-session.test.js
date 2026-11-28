@@ -173,6 +173,71 @@ test("receive-only handles a pending owner response and ordered trickle ICE with
   assert.equal(writes.at(-1).target, "/session/?ice_generation=1")
 })
 
+function receiverMeter(owner, anchor, end, now) {
+  const correlation = { anchor, binding: anchor.binding, direction: "egress", track: "audio", quality: "valid" }
+  const graph = { chain_id: "link:webrtc:binding:egress", graph_generation: "1",
+    sample_rate_hz: 48000, media_correlation: correlation }
+  const first = String(end - 4800)
+  return owner.timeline.meter({
+    chain_id: graph.chain_id, graph_generation: "1", stage_id: "opus_encoder_input", quality: "valid",
+    audio_position: { rate_hz: 48000, source_generation: "1", end_sample: String(end) },
+    media_correlation: { ...correlation, window: { first_sample: first, end_sample: String(end),
+      first_rtp_timestamp: first, end_rtp_timestamp: String(end) } },
+  }, graph, now)
+}
+
+test("an authorized playout anchor survives Ready arriving before the local timing channel opens", async (t) => {
+  const credentials = Promise.withResolvers()
+  const { owner, peer, microphones } = fixture()
+  t.after(() => { owner.close(); credentials.resolve([]); peer.channels.control?.finishClosing() })
+  t.mock.method(peer, "setRemoteDescription", async answer => {
+    peer.remoteDescription = answer
+    peer.channels.control.readyState = "open"
+    peer.iceConnectionState = "connected"
+    peer.dispatchEvent(new Event("iceconnectionstatechange"))
+  })
+  let now = 100
+  t.mock.method(performance, "now", () => now)
+  await owner.connect("transceive")
+  await until(() => peer.remoteDescription)
+  const { control, timing } = peer.channels
+  const anchor = { binding: "binding", ssrc: 17, epoch: "1", source_generation: "1",
+    source_sample: "48000", rtp_timestamp: "48000" }
+  let source = { source: 17, timestamp: now, rtpTimestamp: 51840 }
+  peer.dispatchEvent(Object.assign(new Event("track"), {
+    track: { kind: "audio" }, streams: [{}], receiver: { getSynchronizationSources: () => [source] },
+  }))
+  const meter = () => receiverMeter(owner, anchor, 52800, now)
+  const sendAnchor = reference => control.receive({ type: "anchor", reference })
+
+  control.receive({ type: "ready", binding: "binding", ice_generation: "0" })
+  sendAnchor(anchor)
+  assert.equal(meter().quality, "unaligned")
+  control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+  sendAnchor({ ...anchor, binding: "another-session", epoch: "9" })
+  sendAnchor(anchor)
+  assert.equal(owner.view().phase, "connecting")
+  assert.equal(owner.startTalk(), false)
+  assert.equal(microphones(), 0)
+  assert.deepEqual(control.sent, [])
+
+  timing.readyState = "open"
+  timing.dispatchEvent(new Event("open"))
+  await until(() => owner.view().canTalk)
+  assert.equal(meter().quality, "pending")
+  now = 120
+  source = { ...source, timestamp: now, rtpTimestamp: 52800 }
+  assert.equal(meter().quality, "aligned")
+
+  // Old control traffic can arrive while the next generation is fetching its ICE servers.
+  owner.getIceServers = () => credentials.promise
+  const restart = owner.restart()
+  sendAnchor(anchor)
+  assert.equal(meter().quality, "unaligned")
+  credentials.resolve([])
+  await restart
+})
+
 test("changing audio devices during listening requires fresh receiver observations for meter alignment", async (t) => {
   const { owner, peer, microphones } = fixture()
   const devices = Object.assign(new EventTarget(), owner.browser.mediaDevices)
@@ -191,18 +256,7 @@ test("changing audio devices during listening requires fresh receiver observatio
     track: { kind: "audio" }, streams: [{}], receiver: { getSynchronizationSources: () => [source] },
   }))
   control.receive({ type: "anchor", reference: anchor })
-  const correlation = { anchor, binding: anchor.binding, direction: "egress", track: "audio", quality: "valid" }
-  const graph = { chain_id: "link:webrtc:binding:egress", graph_generation: "1",
-    sample_rate_hz: 48000, media_correlation: correlation }
-  function meter(end) {
-    const first = String(end - 4800)
-    return owner.timeline.meter({
-      chain_id: graph.chain_id, graph_generation: "1", stage_id: "opus_encoder_input", quality: "valid",
-      audio_position: { rate_hz: 48000, source_generation: "1", end_sample: String(end) },
-      media_correlation: { ...correlation, window: { first_sample: first, end_sample: String(end),
-        first_rtp_timestamp: first, end_rtp_timestamp: String(end) } },
-    }, graph, now)
-  }
+  const meter = end => receiverMeter(owner, anchor, end, now)
 
   assert.equal(meter(52800).quality, "pending")
   now = 120
