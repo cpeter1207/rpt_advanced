@@ -26,8 +26,8 @@ impl Lease {
         )
     }
 
-    fn phase(&self) -> &'static str {
-        if Instant::now() < self.until {
+    fn phase(&self, admitted: bool) -> &'static str {
+        if admitted && Instant::now() < self.until {
             "applied"
         } else {
             "restoring"
@@ -129,7 +129,7 @@ impl<R: Runtime> Backend<R> {
             if !row.is_active(port, &live) {
                 return Err(Fault::Gone);
             }
-            let phase = row.phase();
+            let phase = row.phase(self.runtime.permits_save(&row.revision));
             return Ok(preview_reply(
                 StatusCode::OK,
                 route,
@@ -150,7 +150,7 @@ impl<R: Runtime> Backend<R> {
             if req.headers.contains_key("if-none-match") {
                 return Err(Fault::PreconditionFailed);
             }
-            let phase = row.phase();
+            let phase = row.phase(self.runtime.permits_save(&row.revision));
             require(&req.headers, &row.etag(path, phase))?;
             if req.method == Method::DELETE {
                 self.restore_radio_preview(port, row, &live)?;
