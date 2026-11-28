@@ -500,6 +500,42 @@ test("microphone permission can be retried without starting a talk request", asy
   }
 })
 
+test("a microphone that ends during acquisition can be retried on the same transceive session", async (t) => {
+  const { owner, peer, track } = fixture()
+  t.after(() => { owner.close(); peer.channels.control?.finishClosing() })
+  const permission = Promise.withResolvers()
+  const media = owner.browser.mediaDevices
+  const acquire = t.mock.method(media, "getUserMedia", () => permission.promise)
+  await owner.connect("transceive")
+  await until(() => peer.remoteDescription)
+  const { control, timing } = peer.channels
+  control.receive({ type: "ready", binding: "binding", ice_generation: "1" })
+  assert.equal(owner.view().microphone, "requesting")
+
+  const interrupted = Object.assign(new EventTarget(), { readyState: "live", stop() { this.readyState = "ended" } })
+  permission.resolve({ getAudioTracks: () => [interrupted], getTracks: () => [interrupted] })
+  // The device disconnects before the resumed acquisition can attach track listeners.
+  interrupted.readyState = "ended"
+  interrupted.dispatchEvent(new Event("ended"))
+  await new Promise(setImmediate)
+  assert.equal(owner.view().phase, "connected")
+  assert.equal(owner.view().microphone, "unavailable")
+  assert.equal(owner.view().canTalk, false)
+  owner.startTalk()
+  assert.deepEqual(control.sent, [])
+
+  acquire.mock.restore()
+  await owner.openMicrophone()
+  assert.equal(owner.view().microphone, "ready")
+  assert.equal(owner.view().canTalk, true)
+  assert.equal(track.enabled, false)
+  assert.equal(peer.sending, undefined)
+  assert.deepEqual(control.sent, [])
+  assert.deepEqual(timing.sent, [])
+  owner.startTalk()
+  assert.deepEqual(control.sent, [{ type: "request_observed_talk", ice_generation: "1" }])
+})
+
 test("an unavailable browser microphone leaves the connected audio session intact", async () => {
   const { owner, peer } = fixture()
   owner.browser.mediaDevices = undefined
