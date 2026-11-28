@@ -514,16 +514,16 @@ test('advertised PUT replaces the public resource even when effective values are
     body: { configuration: { enabled: true, input_gain_db: 3.5 } } });
 });
 
-test('activation distinguishes UUID revisions without displaying their identifiers', async ({ page }) => {
+test('accepted Save waits through interrupted storage bookkeeping until confirmed', async ({ page }) => {
   const previous = 'c910e75f-1fe1-4050-bb8c-f550db071695';
   const desired = 'd000745b-db07-45c7-88c4-331f16f5d209';
   const revisions = new RegExp(previous + '|' + desired, 'i');
-  let adopted = false;
+  let phase = 'accepted';
   const calls = await installAuthoring(page, { receiptRevision: desired, changes: () => ({ status: {
-    active_revision: adopted ? desired : previous,
+    active_revision: phase === 'accepted' ? previous : desired,
     desired_revision: desired,
-    storage: 'ready',
-    historical_activation: adopted ? 'confirmed' : 'pending',
+    storage: phase === 'confirmed' ? 'ready' : 'interrupted',
+    historical_activation: phase === 'confirmed' ? 'confirmed' : 'pending',
   } }) });
   await saveAudioChange(page);
 
@@ -539,11 +539,15 @@ test('activation distinguishes UUID revisions without displaying their identifie
   await expect(page.locator('body')).not.toContainText(revisions);
   expect(await notice.ariaSnapshot()).not.toMatch(revisions);
 
-  adopted = true;
-  await page.getByRole('button', { name: 'Refresh activation status', exact: true }).click();
+  await expect(notice.getByRole('alert')).toHaveCount(0);
+  phase = 'activated';
   await expect(active).toBeVisible();
+  await expect(waiting).toBeVisible();
+  await expect(notice.getByRole('alert')).toHaveCount(0);
+  phase = 'confirmed';
   await expect(previousActive).toHaveCount(0);
   await expect(waiting).toHaveCount(0);
+  await expect(active).toBeVisible();
   await expect(notice.getByText('Settings saved.', { exact: true })).toHaveCount(1);
   await expect(page.locator('body')).not.toContainText(revisions);
   expect(await notice.ariaSnapshot()).not.toMatch(revisions);

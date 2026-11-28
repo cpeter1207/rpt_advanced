@@ -133,6 +133,9 @@ const ACTIVATION_CHECKS = 12;
 
 function activationOutcome(status, accepted) {
   if (!status) return undefined;
+  // The controller publishes the accepted revision before its activation is confirmed.
+  if (status.desired_revision === accepted && status.storage === 'interrupted'
+      && status.historical_activation === 'pending') return 'config-pending-activation';
   if (status.storage && status.storage !== 'ready') return 'config-recovery';
   if (status.desired_revision && status.desired_revision !== accepted) return 'config-newer-revision';
   if (['failed', 'recovery_required'].includes(status.historical_activation)) return 'config-recovery';
