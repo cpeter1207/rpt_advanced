@@ -812,6 +812,11 @@ test("Radio selects audio devices without opening a microphone until connected",
     { audio: { ...captureAudio, deviceId: { exact: "test-input" } } }, { audio: captureAudio },
   ])
   expect((await state()).requests).toEqual([])
+  const closed = page.waitForResponse(response =>
+    new URL(response.url()).pathname === member && response.request().method() === "DELETE")
+  await radio.getByRole("button", { name: "Disconnect", exact: true }).click()
+  await closed
+  await page.unrouteAll({ behavior: "wait" })
 })
 
 test("Radio applies an unlisted speaker from the operating system picker and retains it on cancellation", async ({ page }) => {
