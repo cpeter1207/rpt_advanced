@@ -403,6 +403,77 @@ test("status authorization expiry releases active WebRTC talk and focuses sign-i
 test.describe("radio touch", () => {
   test.use({ hasTouch: true })
 
+  test("native touch cancels held talk and a late grant cannot rekey it", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "Native touch cancellation requires Chromium CDP")
+    await installRadio(page)
+    await page.goto("/?port=" + port)
+    test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+    const radio = page.getByRole("region", { name: "Radio connection", exact: true })
+    const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
+    const radioState = () => page.evaluate(() => window.radioFixture.state())
+    const requests = async () => (await radioState()).requests.length
+    const releases = async () => (await radioState()).releases.map(row => row.grant)
+
+    await radio.getByRole("button", { name: "Connect to transmit", exact: true }).tap()
+    await expect(talk).toBeEnabled()
+    await talk.scrollIntoViewIfNeeded()
+    const target = await talk.boundingBox()
+    const point = { x: target.x + target.width / 2, y: target.y + target.height / 2 }
+    await talk.evaluate(button => {
+      for (const type of ["pointermove", "pointercancel", "pointerup"]) {
+        button.addEventListener(type, event => {
+          if (event.isTrusted && event.pointerType === "touch") button.dataset.touchEvent = event.type
+        })
+      }
+    })
+    const touch = await page.context().newCDPSession(page)
+    let held = false
+    const dispatch = async (type, touchPoints = []) => {
+      await touch.send("Input.dispatchTouchEvent", { type, touchPoints })
+      held = touchPoints.length > 0
+    }
+    try {
+      await dispatch("touchStart", [point])
+      await expect.poll(requests).toBe(1)
+      await page.evaluate(() => window.radioFixture.grants())
+      await page.waitForFunction(() => Number.isInteger(window.radioFixture.observation()?.rtpTimestamp))
+      await page.evaluate(() => window.radioFixture.observe())
+      await expect.poll(async () => (await radioState()).leases.length).toBeGreaterThan(0)
+
+      await dispatch("touchMove", [{ x: Math.max(0, target.x - 4), y: point.y }])
+      await expect(talk).toHaveAttribute("data-touch-event", "pointermove")
+      expect(await releases()).toEqual([])
+      expect((await radioState()).microphoneEnabled).toBe(true)
+      await dispatch("touchCancel")
+      await expect(talk).toHaveAttribute("data-touch-event", "pointercancel")
+      await expect.poll(releases).toEqual(["1"])
+      await expect(talk).toBeEnabled()
+      expect((await radioState()).microphoneEnabled).toBe(false)
+
+      await dispatch("touchStart", [point])
+      await expect.poll(requests).toBe(2)
+      await dispatch("touchEnd")
+      await expect(talk).toHaveAttribute("data-touch-event", "pointerup")
+      await expect(radio.getByText("Transmit canceled. Waiting for the controller to settle the request.")).toBeVisible()
+      await expect(talk).toBeDisabled()
+
+      // Keep a fresh contact down while the canceled request awaits its late grant.
+      await dispatch("touchStart", [point])
+      await page.evaluate(() => window.radioFixture.grants())
+      await expect.poll(releases).toEqual(["1", "2"])
+      await expect(radio.getByText("Idle", { exact: true })).toBeVisible()
+      expect(await requests()).toBe(2)
+      await dispatch("touchEnd")
+      const final = await radioState()
+      expect(final.requests).toHaveLength(2)
+      expect(final.leases.every(lease => lease.grant === "1")).toBe(true)
+      expect(final.microphoneEnabled).toBe(false)
+    } finally {
+      if (held) await dispatch("touchCancel")
+      await touch.detach()
+    }
+  })
+
   test("abandoning a held touch releases talk when HAL cleanup is unreachable", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "Splitting native touch start and end requires Chromium CDP")
     await installRadio(page)

@@ -24,7 +24,12 @@ test("mobile scope and navigation preserve context and put focus on the heading"
 
 
 test("a saved Radio link opens Diagnostics for the selected port and replaces the legacy URL", async ({ page }) => {
-  await page.goto("/");
+  await page.addInitScript(() => {
+    // A saved link can be followed from the console's same-document history.
+    const savedLink = location.href;
+    history.replaceState(null, "", "/");
+    history.pushState(null, "", savedLink);
+  });
   await page.goto("/?view=radio&port=" + port + "#main-content");
   const diagnostics = page.getByRole("heading", { name: "Diagnostics", level: 1 });
   await expect(diagnostics).toBeFocused();
@@ -36,9 +41,13 @@ test("a saved Radio link opens Diagnostics for the selected port and replaces th
   await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toHaveAttribute("aria-current", "page");
 
   await page.goBack();
-  const overview = page.getByRole("heading", { name: "Overview", level: 1 });
-  await expect(overview).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Overview", level: 1 })).toBeFocused();
+  expect(new URL(page.url()).search).toBe("");
+});
+
+test("a saved Radio link without a port opens the site Overview", async ({ page }) => {
   await page.goto("/?view=radio");
+  const overview = page.getByRole("heading", { name: "Overview", level: 1 });
   await expect(overview).toBeFocused();
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   expect(new URL(page.url()).search).toBe("");

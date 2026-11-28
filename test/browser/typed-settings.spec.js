@@ -22,7 +22,9 @@ const audio = {
 };
 const tag = revision => '"settings-' + revision + '"';
 
-async function installAudio(page, { stale = false, siteAvailable = () => true, changeSiteOnReadback = false } = {}) {
+async function installAudio(page, {
+  stale = false, siteAvailable = () => true, changeSiteOnReadback = false, waitForReadback,
+} = {}) {
   const calls = [];
   let revision = 1;
   const local = { input_gain_db: 4, output_gain_db: 2 };
@@ -82,6 +84,7 @@ async function installAudio(page, { stale = false, siteAvailable = () => true, c
       if (path === effective(siteAudio) && !siteAvailable()) {
         return route.fulfill({ status: 503, json: { error: 'unavailable' } });
       }
+      if (path === portAudio && revision > 1) await waitForReadback?.(revision);
       const body = responses[path]?.();
       return route.fulfill({ status: body ? 200 : 404, headers: { ETag: tag(revision) }, json: body ?? {} });
     }
@@ -164,6 +167,40 @@ test('port controls edit inherited values directly and Reset stages sparse remov
     { op: 'remove', path: '/configuration/enabled' },
     { op: 'remove', path: '/configuration/output_gain_db' },
   ] });
+});
+
+test('keyboard Save restores Settings focus unless the operator moved focus during readback', async ({ page }) => {
+  const readback = Promise.withResolvers();
+  const calls = await installAudio(page, { waitForReadback: revision => revision === 3 ? readback.promise : undefined });
+  await openAudio(page);
+  const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const settings = page.getByRole('group', { name: 'Settings', exact: true });
+  await gain.fill('7');
+  await save.press('Enter');
+  await expect(page.getByText(/Active revision.*settings-2/)).toBeVisible();
+  await expect(settings).toBeFocused();
+  await expect(gain).toHaveValue('7');
+  await expect(save).toBeDisabled();
+
+  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
+  await gain.fill('8');
+  await save.press('Enter');
+  try {
+    await expect(page.getByText(/Active revision.*settings-3/)).toBeVisible();
+    await expect(gain).toBeDisabled();
+    await scope.focus();
+    await expect(scope).toBeFocused();
+  } finally {
+    readback.resolve();
+  }
+  await expect(gain).toBeEnabled();
+  await expect(gain).toHaveValue('8');
+  await expect(scope).toBeFocused();
+  expect(calls).toEqual([
+    { etag: tag(1), body: [{ op: 'replace', path: '/configuration/input_gain_db', value: 7 }] },
+    { etag: tag(2), body: [{ op: 'replace', path: '/configuration/input_gain_db', value: 8 }] },
+  ]);
 });
 
 test('an unavailable site default blocks a port save until the typed edit can be compared again', async ({ page }) => {

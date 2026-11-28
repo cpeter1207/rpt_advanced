@@ -288,7 +288,8 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   useEffect(() => {
     if (!busy && !readbackRequired && restoreFocus.current) {
       restoreFocus.current = false;
-      settings.current?.focus();
+      const fieldset = settings.current;
+      if (fieldset && fieldset.ownerDocument.activeElement === fieldset.ownerDocument.body) fieldset.focus();
     }
   }, [busy, readbackRequired]);
   useEffect(() => {
@@ -319,10 +320,11 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     if (next.comparisonBlocked && !allowNoComparison) throw new Error('settings_defaults_unavailable');
     return { fresh, local: localDocument(fresh), readings: next };
   };
-  const syncAccepted = async signal => {
+  const syncAccepted = async (signal, focusSettings = false) => {
     try {
       const { fresh, local, readings: next } = await readBack(resource.url, signal);
       signal.throwIfAborted();
+      restoreFocus.current = focusSettings;
       setResource(fresh);
       setBaseline(local);
       setDraft(local);
@@ -365,6 +367,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     }
   };
   const submit = async (method, form) => {
+    const focusSettings = form?.contains(form.ownerDocument.activeElement);
     const data = form ? new FormData(form) : undefined;
     const controller = new AbortController();
     action.current = controller;
@@ -397,7 +400,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       if (membershipChange) {
         onSaved?.(accepted, method);
       } else {
-        await syncAccepted(signal);
+        await syncAccepted(signal, focusSettings);
       }
     } catch (failure) {
       if (signal.aborted) return;

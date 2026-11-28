@@ -189,6 +189,9 @@ test('memory offset accepts disabled zero and requires a positive MHz value when
   const offset = page.getByRole('group', { name: 'Offset', exact: true });
   const enabled = offset.getByRole('checkbox', { name: 'Enabled', exact: true });
   const frequency = offset.getByRole('spinbutton', { name: 'Offset magnitude (MHz)', exact: true });
+  const base = page.getByRole('spinbutton', { name: 'Memory frequency (MHz)', exact: true });
+  await expect(base).toHaveValue('146.52');
+  await expect(base).toHaveAttribute('step', '0.000001');
   await expect(frequency).toHaveValue('0');
   expect(await frequency.evaluate(field => field.validity.valid)).toBe(true);
   await enabled.check();
@@ -207,10 +210,17 @@ test('memory offset accepts disabled zero and requires a positive MHz value when
   await expect(frequency).toHaveAccessibleDescription(/Enter a number in increments of .*0\.000001\b/);
   expect(calls).toHaveLength(0);
   await frequency.fill('0.000001');
+  await base.fill('146.5200015');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await expect(base).toHaveAccessibleDescription(/Enter a number in increments of .*0\.000001\b/);
   expect(calls).toHaveLength(0);
+
+  await base.fill('146.520001');
+  await expect(page.getByRole('alert')).toHaveCount(0);
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"profile-draft"', body: [
+    { op: 'replace', path: '/configuration/entries/0/frequency', value: 146.520001 },
     { op: 'replace', path: '/configuration/entries/0/offset/enabled', value: true },
     { op: 'replace', path: '/configuration/entries/0/offset/frequency', value: 0.000001 },
   ] }]);

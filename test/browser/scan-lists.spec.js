@@ -84,7 +84,9 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
   await expect(add).toBeDisabled();
   const newName = 'backup/day~scan';
   await key.fill(newName);
-  await add.click();
+  await add.press('Enter');
+  await expect(key).toBeFocused();
+  await expect(key).toHaveValue('');
   const added = page.getByRole('group', { name: newName, exact: true });
   const firstNewReference = number(added, 1);
   await expect(firstNewReference).toHaveValue('');

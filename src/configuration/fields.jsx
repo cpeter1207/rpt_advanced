@@ -328,6 +328,7 @@ function ArrayRows({ schema, value, update, context, path, name, scanMembers }) 
 
 function DynamicRow({ schema, entries, context, update, path }) {
   const id = useId();
+  const keyInput = useRef(null);
   const [key, setKey] = useState('');
   const { t, root } = context;
   const keySchema = schemaNode(root, schema.propertyNames);
@@ -340,9 +341,12 @@ function DynamicRow({ schema, entries, context, update, path }) {
     key.length >= (keySchema.minLength ?? 0) && key.length <= (keySchema.maxLength ?? Infinity);
   return <div>
     <label htmlFor={id}>{t('config-map-key')}</label>{' '}
-    <input id={id} value={key} {...fieldErrorAttributes(id, message)} onChange={event => setKey(event.target.value)} />
+    <input ref={keyInput} id={id} value={key} {...fieldErrorAttributes(id, message)}
+      onChange={event => setKey(event.target.value)} />
     <FieldError id={id} message={message} />
-    <button type="button" disabled={!valid} onClick={() => {
+    <button type="button" disabled={!valid} onClick={event => {
+      const button = event.currentTarget;
+      if (button.ownerDocument.activeElement === button) keyInput.current?.focus();
       const defaults = fieldDefault(root, descriptor);
       const members = schemaNode(root, schemaNode(root, descriptor).properties?.members);
       update([...path, key], scanMemberList(context, 'members', members) ? { ...defaults, members: [null] } : defaults);
