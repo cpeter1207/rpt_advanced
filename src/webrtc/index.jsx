@@ -1,29 +1,43 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { RadioDevices } from "./radio-devices.jsx"
 import { RadioSession } from "./session.js"
+import { createTalkHold, loadShortcut, loadToggleTalk, shortcutFromKey, storeShortcut, storeToggleTalk, watchShortcut } from "./shortcut.js"
 
 const idle = { phase: "idle", talk: "idle", microphone: "idle" }
 const live = new Set(["connecting", "connected", "restarting", "lost"])
+const phaseFailures = new Set(["lost", "unavailable", "denied", "unauthorized"])
+const microphoneFailures = new Set(["denied", "unavailable", "ended"])
 
 /** Interactive browser audio and PTT for the currently selected HAL port. */
 export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, onUnauthorized, getIceServers }) {
   const owner = useRef(null)
-  const pressedEnter = useRef(null)
   const audio = useRef(null)
-  const microphoneStatus = useRef(null)
+  const volumeControl = useRef(null)
+  const talkControl = useRef(null)
+  const shortcutControl = useRef(null)
   const title = useId()
+  const shortcutHelp = useId()
+  const holdHelp = useId()
+  const [hold] = useState(() => createTalkHold(() => owner.current))
+  const [shortcut, setShortcut] = useState(loadShortcut)
+  const [recordingShortcut, setRecordingShortcut] = useState(false)
+  const [toggleTalk, setToggleTalk] = useState(loadToggleTalk)
   const [state, setState] = useState(idle)
-  const [playing, setPlaying] = useState(false)
-  const [blocked, setBlocked] = useState(false)
+  const [playbackIssue, setPlaybackIssue] = useState(null)
   const [volume, setVolume] = useState(100)
+  const [microphoneId, setMicrophoneId] = useState("")
+
+  useEffect(() => watchShortcut(recordingShortcut ? "" : shortcut, hold), [hold, recordingShortcut, shortcut])
 
   useLayoutEffect(() => {
     setState(idle)
     return () => {
+      hold.stop()
       const session = owner.current
       owner.current = null
       session?.close()
     }
-  }, [api, entry, scope, sessionsHref])
+  }, [api, entry, hold, scope, sessionsHref])
 
   useEffect(() => {
     if (!state.receiver || !owner.current) return
@@ -31,22 +45,23 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     return () => onMedia?.(null)
   }, [state.receiver, onMedia])
 
-  async function play() {
+  async function play(button) {
     const element = audio.current
     const stream = element?.srcObject
     if (!stream) return
     try {
       await element.play()
-      if (element.srcObject === stream) setBlocked(false)
-    } catch {
-      if (element.srcObject === stream) setBlocked(true)
+      if (element.srcObject !== stream) return
+      if (button && button.ownerDocument.activeElement === button) volumeControl.current?.focus()
+      setPlaybackIssue(null)
+    } catch (error) {
+      if (element.srcObject === stream) setPlaybackIssue(error?.name === "NotAllowedError" ? "blocked" : "failed")
     }
   }
 
   useEffect(() => {
     const element = audio.current
-    setBlocked(false)
-    setPlaying(false)
+    setPlaybackIssue(null)
     element.srcObject = state.stream ?? null
     if (state.stream) play()
     return () => {
@@ -57,10 +72,12 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
 
   useEffect(() => { audio.current.volume = volume / 100 }, [volume])
 
-  function connect(direction) {
+  function connect() {
     const current = owner.current
-    if (current && !current.view().closed && live.has(current.view().phase)) {
-      if (direction === current.view().direction) current.close()
+    const view = current?.view()
+    if (view && !view.closed && live.has(view.phase)) {
+      hold.stop()
+      current.close()
       return
     }
     const session = new RadioSession({
@@ -68,84 +85,160 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       onChange: value => { if (owner.current === session) setState(value) },
     })
     owner.current = session
-    session.connect(direction)
+    void session.selectMicrophone(microphoneId)
+    session.connect("transceive")
+  }
+
+  function changeShortcut(value) {
+    storeShortcut(value)
+    setShortcut(value)
+    setRecordingShortcut(false)
+  }
+
+  function recordShortcut(event) {
+    if (!recordingShortcut) return
+    if (event.key === "Escape") {
+      event.preventDefault()
+      setRecordingShortcut(false)
+      return
+    }
+    const value = shortcutFromKey(event)
+    if (!value || event.repeat) return
+    event.preventDefault()
+    changeShortcut(value)
   }
 
   const browserRtc = typeof globalThis.RTCPeerConnection === "function"
   const available = Boolean(sessionsHref && browserRtc)
   const connected = !state.closed && live.has(state.phase)
-  const transceive = connected && state.direction === "transceive"
+  const phaseText = available ? t("radio-phase-" + state.phase) : ""
+  const phaseFailure = phaseFailures.has(state.phase)
+  const microphoneFailed = microphoneFailures.has(state.microphone)
+  const microphoneWarning = microphoneFailed || state.microphone === "muted"
+  const microphoneText = t("radio-microphone-" + state.microphone)
+  const talkWarning = state.talk === "expired"
+  const talkText = t("radio-talk-" + state.talk)
   const stop = ["requested", "granted", "leased"].includes(state.talk)
-  const canToggle = stop || state.canTalk
-  const microphoneRetry = state.phase === "connected" && ["denied", "unavailable", "ended"].includes(state.microphone)
+  const talkEnabled = stop || state.canTalk
+  const captureSupported = typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function"
+  const microphoneRetry = captureSupported && state.phase === "connected" && microphoneFailed
 
   return (
     <section aria-labelledby={title}>
       <h2 id={title}>{t("radio-connection")}</h2>
       {available ? <div>
-        <button type="button" disabled={connected && state.direction !== "receive_only"}
-          onClick={() => connect("receive_only")}>
-          {t(connected && state.direction === "receive_only" ? "radio-disconnect" : "radio-listen")}
-        </button>
-        <button type="button" disabled={connected && state.direction !== "transceive"}
-          onClick={() => connect("transceive")}>
-          {t(transceive ? "radio-disconnect" : "radio-connect-transmit")}
+        <button type="button" onClick={connect}>
+          {t(connected ? "radio-disconnect" : "radio-connect-transmit")}
         </button>
       </div> : <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}
-      <p role="status">{available ? t("radio-phase-" + state.phase) : ""}</p>
-
-      <audio ref={audio} aria-hidden="true" onPlaying={() => { setPlaying(true); setBlocked(false) }}
-        onPause={() => setPlaying(false)} />
-      {state.stream && <>
-        <button type="button" onClick={() => playing ? audio.current.pause() : play()}>
-          {t(playing ? "radio-audio-pause" : "radio-audio-play")}
+      <p>{!phaseFailure && phaseText}<span aria-live="assertive">{phaseFailure && phaseText}</span></p>
+      {available && <div>
+        <p id={shortcutHelp}>{recordingShortcut ? t("radio-shortcut-record") : shortcut
+          ? t("radio-shortcut-current", { shortcut: shortcut.replace(/^Control\+/u, "Ctrl+") })
+          : t("radio-shortcut-disabled")}</p>
+        <button ref={shortcutControl} type="button" aria-describedby={shortcutHelp}
+          onClick={() => setRecordingShortcut(true)} onKeyDown={recordShortcut}
+          onBlur={() => setRecordingShortcut(false)}>
+          {t("radio-change-shortcut")}
         </button>
-        {blocked && <p role="status">{t("radio-autoplay-blocked")}</p>}
+        {shortcut && <button type="button" onClick={() => {
+          changeShortcut("")
+          shortcutControl.current?.focus()
+        }}>
+          {t("radio-disable-shortcut")}
+        </button>}
+        <p><label><input type="checkbox" checked={toggleTalk} onChange={event => {
+          const enabled = event.target.checked
+          hold.stop()
+          setToggleTalk(enabled)
+          storeToggleTalk(enabled)
+        }} /> {t("radio-toggle-ptt")}</label></p>
+      </div>}
+
+      <audio ref={audio} aria-hidden="true" />
+      {available && <RadioDevices audio={audio} microphoneId={microphoneId} microphoneState={state.microphone} t={t}
+        onMicrophoneChange={id => {
+          setMicrophoneId(id)
+          void owner.current?.selectMicrophone(id)
+        }}
+        onSpeakerChange={() => owner.current?.timeline.resetSamples()} />}
+      <div role="status">{state.stream && playbackIssue && <p>{t(playbackIssue === "blocked"
+        ? "radio-autoplay-blocked" : "radio-playback-failed")}</p>}</div>
+      {state.stream && <>
+        {playbackIssue === "blocked" && <button type="button" onClick={event => { void play(event.currentTarget) }}>
+          {t("radio-audio-play")}
+        </button>}
         <p><label>{t("radio-volume")}
-          <input type="range" min="0" max="100" step="1" value={volume}
+          <input ref={volumeControl} type="range" min="0" max="100" step="1" value={volume}
             aria-valuetext={t("radio-volume-value", { volume })}
             onChange={event => setVolume(Number(event.target.value))} />
         </label></p>
       </>}
 
-      {transceive && <>
+      {connected && <>
         <dl>
           <dt>{t("radio-microphone")}</dt>
-          <dd><span ref={microphoneStatus} role="status" tabIndex={-1}>{t("radio-microphone-" + state.microphone)}</span></dd>
+          <dd>{!microphoneWarning && microphoneText}<span role="status">{microphoneWarning && microphoneText}</span></dd>
           <dt>{t("radio-talk")}</dt>
-          <dd><span role="status">{t("radio-talk-" + state.talk)}</span></dd>
+          <dd>{!talkWarning && talkText}<span role="status">{talkWarning && talkText}</span></dd>
         </dl>
         {microphoneRetry && <p><button type="button" onClick={() => {
-          microphoneStatus.current?.focus()
+          talkControl.current?.focus()
           owner.current?.openMicrophone()
         }}>
           {t("radio-enable-microphone")}
         </button></p>}
-        <p><button type="button" aria-disabled={!canToggle}
+        <p id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
+        <p><button ref={talkControl} type="button" className="radio-talk-control"
+          aria-disabled={!talkEnabled} aria-describedby={holdHelp}
+          aria-pressed={toggleTalk ? stop && hold.owns("toggle") : undefined}
+          aria-keyshortcuts={talkEnabled && !recordingShortcut && shortcut ? shortcut : undefined}
+          onPointerDown={event => {
+            if (toggleTalk || event.button !== 0 || !event.isPrimary ||
+                !hold.start("pointer", event.pointerId)) return
+            try {
+              event.currentTarget.setPointerCapture(event.pointerId)
+            } catch {
+              hold.stop("pointer", event.pointerId)
+            }
+          }}
+          onPointerUp={event => hold.stop("pointer", event.pointerId)}
+          onPointerCancel={event => hold.stop("pointer", event.pointerId)}
+          onLostPointerCapture={event => hold.stop("pointer", event.pointerId)}
           onKeyDown={event => {
-            if (event.key !== "Enter") return
+            if (toggleTalk || (event.key !== "Enter" && event.key !== " ") ||
+                event.ctrlKey || event.altKey || event.metaKey) return
             event.preventDefault()
-            if (!event.repeat && canToggle) pressedEnter.current = { session: owner.current, stop }
+            if (!event.repeat) hold.start("button", event.key)
           }}
           onKeyUp={event => {
-            if (event.key !== "Enter") return
+            if (toggleTalk || (event.key !== "Enter" && event.key !== " ")) return
             event.preventDefault()
-            const pressed = pressedEnter.current
-            pressedEnter.current = null
-            if (canToggle && pressed?.session === owner.current && pressed.stop === stop) event.currentTarget.click()
+            hold.stop("button", event.key)
           }}
-          onBlur={() => { pressedEnter.current = null }}
-          onClick={() => {
-            pressedEnter.current = null
-            if (stop) owner.current?.stopTalk()
-            else if (state.canTalk) owner.current?.startTalk()
+          onBlur={() => {
+            hold.stop("button")
+            hold.stop("pointer")
+            hold.stop("toggle")
+          }}
+          onClick={event => {
+            if (!toggleTalk) return
+            if (hold.owns("toggle")) {
+              hold.stop("toggle")
+            } else if (state.canTalk) {
+              event.currentTarget.focus()
+              hold.start("toggle")
+            }
           }}>
-          {t(stop ? "radio-stop-transmitting" : "radio-start-transmitting")}
+          {t("radio-push-to-talk")}
         </button></p>
       </>}
 
       {connected && <button type="button" aria-disabled={!state.canRestart}
-        onClick={() => owner.current?.restart()}>
+        onClick={() => {
+          hold.stop()
+          owner.current?.restart()
+        }}>
         {t("controller-ui-option-action-restart")}
       </button>}
     </section>

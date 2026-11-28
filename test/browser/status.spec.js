@@ -205,6 +205,8 @@ test("Radio keeps expired PTT and RX feedback and transmit policy marked until t
   await expect(observed).toHaveText("Unavailable");
   await expect(rendered).toHaveText("Yes");
   await expect(qualified).toHaveText("Unavailable");
+  const receiverWarning = page.getByRole("alert").filter({ hasText: "Radio receiver observation failed." });
+  await expect(receiverWarning).toBeVisible();
   await expect(speech).toHaveText("Unavailable");
   await expect(inhibited).toHaveText("Unavailable");
 
@@ -214,12 +216,13 @@ test("Radio keeps expired PTT and RX feedback and transmit policy marked until t
   update("transmit_policy", "transmit.protection_changed", { ...protection, inhibited: false });
   await expect(observed).toHaveText("No");
   await expect(qualified).toHaveText("No");
+  await expect(receiverWarning).toHaveCount(0);
   await expect(raw).toHaveText("No");
   await expect(inhibited).toHaveText("No");
   await expect(requested).toHaveText("Yes");
 });
 
-test("Radio announces subsequent public telemetry failures only after operator opt-in", async ({ page }) => {
+test("Radio announces failures without reading routine telemetry or changing focus", async ({ page }) => {
   let stream;
   let snapshot;
   await page.routeWebSocket("**" + streamHref + "**", (socket) => {
@@ -236,9 +239,8 @@ test("Radio announces subsequent public telemetry failures only after operator o
   await expect.poll(() => Boolean(stream)).toBe(true);
 
   const main = page.getByRole("main");
-  const announce = main.getByRole("checkbox", { name: "Announce connection changes and observation failures" });
-  const failure = main.getByRole("status").filter({ hasText: /^Public telemetry failed\.$/ });
-  await expect(announce).not.toBeChecked();
+  const failure = main.getByRole("alert").filter({ hasText: /^Public telemetry failed\.$/ });
+  await expect(main.getByRole("checkbox", { name: "Announce connection changes and observation failures" })).toHaveCount(0);
 
   let sequence = 1;
   function playback(id, failed) {
@@ -256,24 +258,28 @@ test("Radio announces subsequent public telemetry failures only after operator o
     });
   }
 
-  for (const [id, optedIn] of [["14", false], ["15", true]]) {
-    if (optedIn) {
-      await announce.press("Space");
-      await expect(announce).toBeChecked();
-      await expect(failure).toHaveCount(0);
-    }
-    playback(id, false);
-    await expect(main.getByRole("heading", { name: "Public telemetry" })).toBeVisible();
-    const table = main.getByRole("table", { name: new RegExp("Telemetry.*" + id) });
-    await expect(table.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
-    await expect(table.getByRole("cell", { name: "Queued", exact: false })).toBeVisible();
-    await expect(failure).toHaveCount(0);
+  playback("14", false);
+  await expect(main.getByRole("heading", { name: "Public telemetry" })).toBeVisible();
+  const table = main.getByRole("table", { name: /Telemetry.*14/ });
+  await expect(table.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(table.getByRole("cell", { name: "Queued", exact: false })).toBeVisible();
+  await expect(main.getByRole("alert")).toHaveCount(0);
 
-    playback(id, true);
-    await expect(table).toHaveCount(0);
-    await expect(failure).toHaveCount(optedIn ? 1 : 0);
-  }
-  await expect(announce).toBeFocused();
+  const feed = main.locator(".status-feed");
+  await feed.getByRole("button", { name: "Pause status updates" }).press("Space");
+  const resume = feed.getByRole("button", { name: "Resume status updates" });
+  await expect(resume).toBeFocused();
+  await expect(feed.getByText("Automatic status updates paused.", { exact: false })).toBeVisible();
+  await expect(feed.getByRole("status")).toHaveCount(0);
+
+  playback("14", true);
+  playback("15", false);
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toBeVisible();
+  await expect(resume).toBeFocused();
+  await expect(table).toBeVisible();
+  await resume.press("Space");
+  await expect(table).toHaveCount(0);
 });
 
 test("status pause holds a scoped cut while live observations and manual refresh continue", async ({ page }) => {

@@ -42,7 +42,7 @@ function Console() {
   const [route, setRoute] = useState(() => readLocation(location.search));
   const [resources, setResources] = useState(null);
   const [discovery, setDiscovery] = useState("loading");
-  const [signedOut, setSignedOut] = useState(false);
+  const [signedOut, setSignedOut] = useState(null);
   const [portUnavailable, setPortUnavailable] = useState(false);
   const [retry, setRetry] = useState(0);
   const [media, setMedia] = useState(null);
@@ -51,12 +51,13 @@ function Console() {
   const heading = useRef(null);
   const signInLink = useRef(null);
 
-  const onUnauthorized = useCallback(() => {
-    setSignedOut(true);
+  const endSession = useCallback((reason) => {
+    setSignedOut(reason);
     setResources(null);
     setPortStatus(null);
     setMedia(null);
   }, []);
+  const onUnauthorized = useCallback(() => endSession("unauthorized"), [endSession]);
   const api = useMemo(() => createHalClient({
     onUnauthorized,
     csrfToken: () => browserCsrfToken(document.cookie, meta("rpt-csrf-token")),
@@ -220,7 +221,7 @@ function Console() {
               if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
               // Revoking the console state replaces the link with Sign in.
               event.preventDefault();
-              onUnauthorized();
+              endSession("signed-out");
               location.assign(signOut);
             }}>{t("console-sign-out")}</a>}
         </div>}
@@ -237,10 +238,10 @@ function Console() {
     </header>
     <main className="console-frame console-main" id="main-content" tabIndex={-1}>
       <h1 tabIndex={-1} ref={heading}>{t("console-" + view)}</h1>
-      <div role="status">
-        {signedOut ? t("console-signed-out") : portUnavailable ? t("console-port-removed") :
-          discovery === "loading" ? t("console-loading") : ""}
-      </div>
+      {signedOut ? <p role={signedOut === "unauthorized" && discovery === "ready" ? "alert" : undefined}>
+        {t("console-signed-out")}
+      </p> : portUnavailable ? <p role="alert">{t("console-port-removed")}</p>
+        : discovery === "loading" && <p>{t("console-loading")}</p>}
       {!signedOut && discovery === "failed" && <div>
         <p role="alert">{t("console-load-failed")}</p>
         <button type="button" onClick={() => {
@@ -250,29 +251,27 @@ function Console() {
         }}>{t("console-retry")}</button>
       </div>}
       {!signedOut && resources && <div className={view === "radio" ? "radio-layout" : "view-content"}>
-        {view === "overview" && <Overview {...statusProps} portResources={resources.ports} />}
-        {view === "radio" && (port
-          ? <>
-            <div className="console-panel">
-              <RadioConnection key={scope} {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={setMedia}
-                onUnauthorized={onUnauthorized} />
-              <Suspense fallback={null}>
-                <RadioDtmf key={scope} {...props} portId={port.body.id} status={portDocument} />
-              </Suspense>
-            </div>
-            <RadioStatus {...statusProps} media={media} />
-          </>
-          : <p>{t("console-select-radio")}</p>)}
-        {view === "connections" && <>
-          <Diagnostics {...statusProps} api={api} portResource={port} mode="connections" />
-          <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
-            <Connections key={scope} {...props} />
+        {port && <div className="console-panel" key={scope}>
+          <RadioConnection {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={setMedia}
+            onUnauthorized={onUnauthorized} />
+          <Suspense fallback={null}>
+            <RadioDtmf {...props} portId={port.body.id} status={portDocument} />
           </Suspense>
-        </>}
-        {view === "configuration" && <Suspense fallback={<p role="status">{t("console-loading")}</p>}>
-          <Configuration key={scope} {...props} onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
-        </Suspense>}
-        {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port} />}
+        </div>}
+        <div className="view-content">
+          {view === "overview" && <Overview {...statusProps} portResources={resources.ports} />}
+          {view === "radio" && (port ? <RadioStatus {...statusProps} media={media} /> : <p>{t("console-select-radio")}</p>)}
+          {view === "connections" && <>
+            <Diagnostics {...statusProps} api={api} portResource={port} mode="connections" />
+            <Suspense fallback={<p>{t("console-loading")}</p>}>
+              <Connections key={scope} {...props} />
+            </Suspense>
+          </>}
+          {view === "configuration" && <Suspense fallback={<p>{t("console-loading")}</p>}>
+            <Configuration key={scope} {...props} onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
+          </Suspense>}
+          {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port} />}
+        </div>
       </div>}
     </main>
   </>;

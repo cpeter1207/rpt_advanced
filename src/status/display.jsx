@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { readingAge } from './levels.js';
 import { decimal } from './wire.js';
 import { containsUuid, isUuid } from '../display-names.js';
@@ -74,32 +74,14 @@ export function Fields({ record, fields, display, caption, visibleCaption = fals
   return <StatusTable caption={caption} visibleCaption={visibleCaption} entries={entries} display={display} />;
 }
 
-const events = {
-  'link.connected': 'status-event-link-connected',
-  'link.disconnected': 'status-event-link-disconnected',
-  'phone_patch.call_attached': 'status-event-call-attached',
-  'phone_patch.call_detached': 'status-event-call-detached',
-  'telemetry.failed': 'status-event-telemetry-failed',
-  'radio.rx.source_lost': 'status-event-receiver-fault',
-};
-
-export function Feed({ status, display, announce = false, showLiveMessage = true }) {
+export function Feed({ status, display, showLiveMessage = true }) {
   const { t } = display;
-  const { cut, phase, lastEvent, pausedAt, refresh, togglePause } = status;
+  const { cut, latestCut, phase, telemetryFault, pausedAt, refresh, togglePause } = status;
   const paused = pausedAt != null;
-  const [enabled, setEnabled] = useState(false);
-  const [announcement, setAnnouncement] = useState('');
-  const seen = useRef(null);
   const now = useClock(1_000, pausedAt);
   const age = readingAge(cut, cut, now);
-  const eventId = Object.hasOwn(events, lastEvent?.kind) ? events[lastEvent.kind] : null;
-  useEffect(() => {
-    if (!lastEvent || seen.current === lastEvent) return;
-    seen.current = lastEvent;
-    if (!enabled || !eventId) return;
-    // Key transitions and meter packets never populate this region.
-    setAnnouncement(t(eventId));
-  }, [enabled, eventId, lastEvent, t]);
+  const receiverFault = Object.values(latestCut?.status?.ports ?? {})
+    .some(port => port.radio_signals?.source?.quality === 'fault');
   const [refreshing, setRefreshing] = useState(false);
   const [refreshAnnouncement, setRefreshAnnouncement] = useState('');
   useEffect(() => {
@@ -108,12 +90,12 @@ export function Feed({ status, display, announce = false, showLiveMessage = true
     if (phase === 'snapshot' || phase === 'live') setRefreshAnnouncement(t('status-refreshed'));
   }, [phase, refreshing, t]);
   const feedback = t(`status-feed-${phase}`);
-  const failure = ['stale', 'removed', 'unauthorized', 'denied'].includes(phase);
+  const failure = phase === 'stale' || phase === 'denied';
   const showAge = age != null && (paused || phase !== 'live');
   const showFeedback = (showLiveMessage || phase !== 'live') && (!paused || failure || phase === 'loading');
   return <div className="status-feed">
     {showFeedback && <p role={failure ? 'alert' : undefined}>{feedback}</p>}
-    <div role="status">{paused ? t('status-feed-paused') : ''}</div>
+    {paused && <p>{t('status-feed-paused')}</p>}
     {showAge && <p>{display.formatAge(age)}</p>}
     {cut && <button type="button" onClick={togglePause}>
       {t(paused ? 'status-resume' : 'status-pause')}
@@ -123,14 +105,10 @@ export function Feed({ status, display, announce = false, showLiveMessage = true
       setRefreshAnnouncement('');
       refresh();
     }}>{t('status-refresh')}</button>}
-    <div role="status">{refreshAnnouncement}</div>
-    {announce && <label>
-      <input type="checkbox" checked={enabled} onChange={(event) => {
-        setEnabled(event.target.checked);
-        setAnnouncement('');
-      }} />
-      {t('status-announce-events')}
-    </label>}
-    <div role="status">{enabled ? announcement : ''}</div>
+    {refreshAnnouncement && <p>{refreshAnnouncement}</p>}
+    {receiverFault && <p role="alert">{t('status-event-receiver-fault')}</p>}
+    {telemetryFault && <p role="alert" key={JSON.stringify([telemetryFault.boot_id, telemetryFault.state_cursor])}>
+      {t('status-event-telemetry-failed')}
+    </p>}
   </div>;
 }

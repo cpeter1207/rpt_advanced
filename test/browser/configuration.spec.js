@@ -449,7 +449,8 @@ test('activation distinguishes UUID revisions without displaying their identifie
   } }) });
   await saveAudioChange(page);
 
-  const notice = page.getByRole('status').filter({ hasText: 'Settings saved.' });
+  const notice = page.getByRole('main');
+  await expect(notice.getByRole('status')).toHaveCount(0);
   const previousActive = notice.getByText('The controller reports a different active configuration.', { exact: true });
   const waiting = notice.getByText('Waiting for activation of this revision.', { exact: true });
   const active = notice.getByText('The saved settings are active.', { exact: true });
@@ -485,7 +486,7 @@ test('activation shows the last active revision and reports a storage fault afte
   await expect(page.getByText('Waiting for activation of this revision.')).toBeVisible();
   adopted = true;
   await expect(page.getByText(/Active revision.*fixture-2/)).toBeVisible();
-  await expect(page.getByText('The controller reports an activation or storage problem.')).toBeVisible();
+  await expect(page.getByRole('alert').getByText('The controller reports an activation or storage problem.')).toBeVisible();
   expect(calls).toHaveLength(1);
 });
 
@@ -495,7 +496,7 @@ test('activation status can be read again after the status link is unavailable',
     active_revision: 'fixture-2', desired_revision: 'fixture-2', storage: 'ready', historical_activation: 'confirmed',
   } }) : null });
   await saveAudioChange(page);
-  await expect(page.getByText('Activation status is unavailable.')).toBeVisible();
+  await expect(page.getByRole('alert').getByText('Activation status is unavailable.')).toBeVisible();
   await expect(page.getByText('Waiting for activation of this revision.')).toHaveCount(0);
   reachable = true;
   await page.getByRole('button', { name: 'Refresh activation status' }).click();

@@ -132,6 +132,7 @@ test("keyboard retry recovers an unavailable controller and keeps focus in the c
     await expect(page.getByRole("alert", { name: "" }).filter({ hasText: "The controller resources could not be loaded." })).toBeVisible();
     await page.getByRole("button", { name: "Try again", exact: true }).press("Enter");
     await expect(loading).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "Loading controller resources" })).toHaveCount(0);
     await expect.poll(() => attempts).toBe(2);
     await expect(heading).toBeFocused();
   } finally {
@@ -207,7 +208,7 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
 test("a retired port returns to site scope and leaves the selector", async ({ page }) => {
   await page.route("**/api/v1/status/ports/" + port + "/", (route) => route.fulfill({ status: 404, json: {} }));
   await page.goto("/?view=radio&port=" + port);
-  await expect(page.getByText("That port is unavailable. Showing the site.")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("That port is unavailable. Showing the site.");
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
   await expect(page).not.toHaveURL(/port=/);

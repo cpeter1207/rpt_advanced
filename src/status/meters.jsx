@@ -112,7 +112,7 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
           aria-valuetext={formatLevel('peak_dbfs', reading, display)} />
       </div>}
       <StatusTable caption={t('status-meter-readings')} entries={entries} display={display} />
-      {notice && <p>{notice}</p>}
+      {notice && <p role={quality === 'fault' ? 'alert' : undefined}>{notice}</p>}
       <button type="button" aria-pressed={Boolean(frozen)} onClick={() => {
         setFrozen(frozen ? null : { cut, levels, age, quality });
       }}>{t('status-freeze-meters')}</button>

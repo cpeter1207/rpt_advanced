@@ -20,6 +20,8 @@ export function sameOperationOwner(first, second) {
     first.owner_generation === second.owner_generation);
 }
 
+export const operationNeedsAttention = state => state === 'rejected' || state === 'indeterminate';
+
 export async function submitPortOperation(api, entry, operations, configuration, signal, onReceipt) {
   const request = globalThis.crypto.randomUUID();
   const [target] = api.links(operations, 'rpt:request', { request });

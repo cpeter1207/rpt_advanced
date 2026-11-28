@@ -42,7 +42,7 @@ export async function installRadio(page, { statusSnapshot, denyMicrophone = fals
     }
     let local = [], generation = "1", grant = 0, microphoneRequests = 0
     let sentReady = false, blocked = false
-    const requests = [], releases = [], leases = []
+    const requests = [], releases = [], leases = [], captureOptions = []
     const stream = () => {
       audio ??= new AudioContext()
       audio.resume().catch(() => {})
@@ -55,8 +55,9 @@ export async function installRadio(page, { statusSnapshot, denyMicrophone = fals
       return output.stream
     }
     Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
-      value: async () => {
+      value: async options => {
         microphoneRequests++
+        captureOptions.push(options)
         if (denyMicrophone && microphoneRequests === 1) {
           throw new DOMException("Fixture permission denial", "NotAllowedError")
         }
@@ -153,7 +154,7 @@ export async function installRadio(page, { statusSnapshot, denyMicrophone = fals
           },
         }))
       },
-      state: () => ({ offeredDirection, microphoneRequests, microphoneEnabled: microphone?.enabled, requests, releases, leases }),
+      state: () => ({ offeredDirection, microphoneRequests, captureOptions, microphoneEnabled: microphone?.enabled, requests, releases, leases }),
     }
   }, { denyMicrophone })
   let generation = "1"

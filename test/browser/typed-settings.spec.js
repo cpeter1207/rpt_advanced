@@ -269,7 +269,8 @@ test('Reset survives a stale validator and leaves another settings draft intact'
   await expect(reset).toHaveCount(1);
   await reset.click();
   await expect(receiveGain).toHaveValue('-4.25');
-  await expect(panel.getByRole('status').filter({ hasText: 'Defaults are ready for review.' })).toBeVisible();
+  await expect(panel.getByText('Defaults are ready for review.', { exact: false })).toBeVisible();
+  await expect(panel.getByRole('status')).toHaveCount(0);
   expect(calls).toHaveLength(0);
   await reviewAndSave(page);
 

@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { loadSnapshot, selectStatusUrl, statusSelection, statusStream } from './wire.js';
 
-const empty = { cut: null, held: null, phase: 'unavailable', lastEvent: null };
+const empty = { cut: null, held: null, phase: 'unavailable', telemetryFault: null };
 
 function visibleCut(cut, portIds) {
   const ports = cut?.status.ports;
@@ -61,7 +61,7 @@ export function useStatus({
     }
 
     function retire(phase) {
-      update({ phase, cut: null, held: null, lastEvent: null });
+      update({ phase, cut: null, held: null, telemetryFault: null });
     }
 
     function endSession() {
@@ -70,7 +70,7 @@ export function useStatus({
     }
 
     function retry() {
-      update({ phase: 'stale', lastEvent: null });
+      update({ phase: 'stale', telemetryFault: null });
       timer = setTimeout(connect, 1_500);
     }
 
@@ -107,7 +107,7 @@ export function useStatus({
           retire('removed');
           closeSocket();
         } else {
-          update({ cut, phase: 'live', ...(event ? { lastEvent: event } : {}) });
+          update({ cut, phase: 'live', ...(event?.kind === 'telemetry.failed' ? { telemetryFault: event } : {}) });
           if (removedPort) onPortRemoved?.(removedPort);
         }
       };
@@ -122,7 +122,7 @@ export function useStatus({
         const cut = await loadSnapshot(source, selection, { signal: controller.signal });
         if (controller.signal.aborted) return;
         recoveredSelection.current = null;
-        update({ phase: 'snapshot', cut, lastEvent: null }, refreshHeld ? performance.now() : undefined);
+        update({ phase: 'snapshot', cut, telemetryFault: null }, refreshHeld ? performance.now() : undefined);
         const target = streamHref === false ? null : streamHref ?? cut._links?.['rpt:status-stream']?.href;
         if (target) subscribe(target, source);
       } catch (error) {
@@ -131,7 +131,7 @@ export function useStatus({
         else if (error.status === 403) retire('denied');
         else if (error.status === 404 && portId) retire('removed');
         else if (error.status === 404 && selection.ports.length) {
-          update({ phase: 'stale', lastEvent: null });
+          update({ phase: 'stale', telemetryFault: null });
           if (recoveredSelection.current === key) return;
           recoveredSelection.current = key;
           // A changed selection reconnects through the effect. Retry an unchanged one once.
@@ -142,7 +142,7 @@ export function useStatus({
       }
     }
 
-    update({ phase: 'loading', lastEvent: null });
+    update({ phase: 'loading', telemetryFault: null });
     connect();
     return () => {
       controller.abort();
@@ -164,14 +164,14 @@ export function useStatus({
     if (!scoped.cut) return;
     const held = { cut: scoped.cut, at: performance.now(), stale: scoped.phase === 'stale' };
     setState((current) => current.key === key && current.cut
-      ? { ...current, held: current.held ? null : held, lastEvent: null }
+      ? { ...current, held: current.held ? null : held, telemetryFault: null }
       : current);
   }
   // Continue admitting the live transport while presenting a fixed cut for inspection.
-  const { cut, held, lastEvent, phase } = scoped;
+  const { cut, held, telemetryFault, phase } = scoped;
   return {
     cut: visibleCut(held?.cut ?? cut, selection?.ports ?? []),
-    phase, lastEvent: held ? null : lastEvent, pausedAt: held?.at, refreshedAt: scoped.refreshedAt,
+    latestCut: cut, phase, telemetryFault, pausedAt: held?.at, refreshedAt: scoped.refreshedAt,
     stale: held?.stale ?? (phase === 'stale'), refresh, togglePause,
   };
 }

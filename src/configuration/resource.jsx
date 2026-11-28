@@ -182,13 +182,15 @@ export function Activation({ api, receipt, t }) {
   const status = observation?.receipt === receipt ? observation.status : undefined;
   const outcome = error ? 'config-activation-unavailable' : waitEnded ? 'config-activation-wait-ended'
     : activationOutcome(status, accepted) ?? 'config-activation-reading';
+  const warning = ['config-activation-unavailable', 'config-activation-wait-ended',
+    'config-newer-revision', 'config-recovery'].includes(outcome);
   return <div>
-    <div role="status">
+    <div>
       <p>{isUuid(accepted) ? t('config-settings-saved') : t('config-saved', { revision: accepted })}</p>
       {status && <p>{isUuid(status.active_revision)
         ? t(status.active_revision === accepted ? 'config-settings-active' : 'config-other-settings-active')
         : t('config-active', { revision: status.active_revision ?? t('config-not-set') })}</p>}
-      {outcome !== 'active' && <p>{t(outcome)}</p>}
+      {outcome !== 'active' && <p role={warning ? 'alert' : undefined}>{t(outcome)}</p>}
     </div>
     <button type="button" onClick={() => setRefresh(value => value + 1)}>{t('config-activation-refresh')}</button>
   </div>;
@@ -473,8 +475,8 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     {readbackRequired && <button type="button" aria-disabled={busy} onClick={event => void refreshReadback(event)}>
       {t('config-readback-refresh')}
     </button>}
-    {fallback && <p role="status">{t('config-fallback')}</p>}
-    {comparisonBlocked && !stale && <p role="status">{t('config-defaults-unavailable')}</p>}
+    {fallback && <p role="alert">{t('config-fallback')}</p>}
+    {comparisonBlocked && !stale && <p role="alert">{t('config-defaults-unavailable')}</p>}
     {latest && <Difference rows={draftPatch(baseline, latest.local).filter(({ path }) =>
       info.context?.scope !== 'site' || !portOnlySetting(path, bindings, true))} t={t} />}
     {latest && siteEffective && latest.readings.siteEffective &&
@@ -516,7 +518,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
         {review && (patch.length > 0 || showSecrets) && <Review patch={patch} t={t} label={label} profile={profile} />}
         {review && showSecrets && <p>{t('config-credential-confirm')}</p>}
         {review && <p>{t('config-change-impact')}</p>}
-        {edits.some(edit => edit.reset) && <p role="status">{t('config-reset-defaults-staged')}</p>}
+        {edits.some(edit => edit.reset) && <p>{t('config-reset-defaults-staged')}</p>}
         {writable && <div>
           <button type="submit" disabled={writeBlocked || (!create && !showSecrets && patch.length === 0)}>
             {t(review ? create ? 'config-create' : 'config-saved-submit' : 'config-review')}

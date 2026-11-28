@@ -1,20 +1,20 @@
 import { expect, test } from "./runner.js"
 import { installRadio, port } from "./radio-fixture.js"
 
-test("Radio Listen paints a high-contrast focus indicator with enlarged text", async ({ page }) => {
+test("Radio Connect to transmit paints a high-contrast focus indicator with enlarged text", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   await installRadio(page)
   await page.goto("/?view=radio&port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await page.evaluate(() => { document.documentElement.style.fontSize = "200%" })
 
-  const listen = page.getByRole("region", { name: "Radio connection" })
-    .getByRole("button", { name: "Listen", exact: true })
-  await expect(listen).toBeEnabled()
+  const connect = page.getByRole("region", { name: "Radio connection" })
+    .getByRole("button", { name: "Connect to transmit", exact: true })
+  await expect(connect).toBeEnabled()
   await page.keyboard.press("Tab")
-  await listen.evaluate(button => button.scrollIntoView({ block: "center" }))
-  await expect(listen).not.toBeFocused()
-  const box = await listen.boundingBox()
+  await connect.evaluate(button => button.scrollIntoView({ block: "center" }))
+  await expect(connect).not.toBeFocused()
+  const box = await connect.boundingBox()
   expect(box.width).toBeGreaterThanOrEqual(44)
   expect(box.height).toBeGreaterThanOrEqual(44)
   const inset = 8
@@ -27,10 +27,10 @@ test("Radio Listen paints a high-contrast focus indicator with enlarged text", a
   expect(x + width).toBeLessThanOrEqual(320)
   expect(y + height).toBeLessThanOrEqual(640)
   const before = (await page.screenshot({ scale: "css" })).toString("base64")
-  await listen.evaluate(button => button.focus({ preventScroll: true }))
-  await expect(listen).toBeFocused()
-  await expect(listen).toBeInViewport({ ratio: 1 })
-  expect(await listen.boundingBox()).toEqual(box)
+  await connect.evaluate(button => button.focus({ preventScroll: true }))
+  await expect(connect).toBeFocused()
+  await expect(connect).toBeInViewport({ ratio: 1 })
+  expect(await connect.boundingBox()).toEqual(box)
   const after = (await page.screenshot({ scale: "css" })).toString("base64")
 
   const contrastedArea = await page.evaluate(async ({ before, after, box, x, y, width, height }) => {

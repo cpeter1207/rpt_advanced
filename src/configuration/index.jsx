@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { discoverOperationRequest, operationOwner, sameOperationOwner, submitPortOperation } from '../hal/operations.js';
+import { discoverOperationRequest, operationNeedsAttention, operationOwner, sameOperationOwner, submitPortOperation } from '../hal/operations.js';
 import { fieldDefault, setField } from './authoring.js';
 import { ProfileFields } from './fields.jsx';
 import { entityName, publicName } from '../display-names.js';
@@ -127,7 +127,7 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
   return <section>
     <h3>{t('connections-actions')}</h3>
     <Feedback error={error} t={t} />
-    {receipt && <div role="status">
+    {receipt && <div role={operationNeedsAttention(receipt.state) ? 'alert' : undefined}>
       <p>{t('connections-receipt', { state: label({ key: 'state', value: receipt.state }) ?? publicName(receipt.state) ?? t('config-not-set') })}</p>
       {receipt.outcomes?.map(({ target, outcome }) => <p key={target}>
         {label({ key: 'outcome', value: outcome }) ?? publicName(outcome) ?? t('config-not-set')}

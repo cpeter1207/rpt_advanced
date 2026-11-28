@@ -24,6 +24,8 @@ export class RadioSession {
   #stream
   #receiver
   #mic
+  #microphoneId = ""
+  #capture
   #micState = "idle"
   #sending = false
   #microphoneChange = 0
@@ -334,39 +336,54 @@ export class RadioSession {
     this.#emit()
   }
 
+  async selectMicrophone(deviceId) {
+    if (this.#closed || deviceId === this.#microphoneId) return
+    this.#microphoneId = deviceId
+    this.#capture?.abort()
+    this.#micState = "idle"
+    this.stopTalk()
+    this.#mic?.stop()
+    this.#mic = undefined
+    await this.openMicrophone()
+  }
+
   async openMicrophone() {
     if (!this.#usable() || this.#direction !== "transceive" || this.#micState === "requesting" || this.#mic) return
+    const capture = this.#capture = new AbortController()
+    const { signal } = capture
     this.#micState = "requesting"
     this.#emit()
     try {
       const media = this.browser.mediaDevices
       if (!media?.getUserMedia) throw new Error("microphone-unavailable")
-      const stream = await media.getUserMedia({ audio: true })
+      const audio = this.#microphoneId ? { deviceId: { exact: this.#microphoneId } } : true
+      const stream = await media.getUserMedia({ audio })
       const [track] = stream.getAudioTracks()
-      if (this.#closed || track?.readyState !== "live") {
+      if (signal.aborted || track?.readyState !== "live") {
         for (const candidate of stream.getTracks()) candidate.stop()
-        if (!this.#closed) this.#micState = "unavailable"
+        if (!signal.aborted) this.#micState = "unavailable"
       } else {
         this.#mic = track
         track.enabled = false
         track.addEventListener("ended", () => {
+          capture.abort()
           this.stopTalk()
           this.#mic = undefined
           this.#micState = "ended"
           this.#emit()
-        }, { once: true, signal: this.#lifetime.signal })
+        }, { once: true, signal })
         track.addEventListener("mute", () => {
           this.#micState = "muted"
           this.stopTalk()
-        }, { signal: this.#lifetime.signal })
+        }, { signal })
         track.addEventListener("unmute", () => {
           this.#micState = "ready"
           this.#emit()
-        }, { signal: this.#lifetime.signal })
+        }, { signal })
         this.#micState = track.muted ? "muted" : "ready"
       }
     } catch (error) {
-      if (!this.#closed) this.#micState = error?.name === "NotAllowedError" ? "denied" : "unavailable"
+      if (!signal.aborted) this.#micState = error?.name === "NotAllowedError" ? "denied" : "unavailable"
     }
     this.#emit()
   }
@@ -383,7 +400,7 @@ export class RadioSession {
   }
 
   startTalk() {
-    if (this.view().canTalk) this.talk.start()
+    return this.view().canTalk && this.talk.start()
   }
 
   stopTalk() { this.talk.stop() }
@@ -412,6 +429,7 @@ export class RadioSession {
     this.#round = undefined
     this.talk.retire()
     this.#lifetime.abort()
+    this.#capture?.abort()
     clearInterval(this.#timer)
     clearInterval(this.#talkTimer)
     this.#mic?.stop()

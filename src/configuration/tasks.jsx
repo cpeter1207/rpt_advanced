@@ -57,8 +57,8 @@ function memberName(resource, fallback) {
 }
 
 export function Progress({ result, t }) {
-  return result.error ? <Feedback error={result.error} t={t} /> :
-    <p role="status">{t(Object.hasOwn(result, 'data') ? 'config-unavailable' : 'config-loading')}</p>;
+  if (result.error) return <Feedback error={result.error} t={t} />;
+  return Object.hasOwn(result, 'data') ? <p role="alert">{t('config-unavailable')}</p> : <p>{t('config-loading')}</p>;
 }
 
 function useChoices(first) {

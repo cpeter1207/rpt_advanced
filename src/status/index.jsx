@@ -33,7 +33,7 @@ export function Overview({ status, portId, portResources = [], ...localization }
   const ports = Object.values(status.cut?.status?.ports ?? {});
   const portNames = new Map(portResources.map(describePort).map(({ id, name }) => [id, name]));
   return <div className="controller-status">
-    <Feed status={status} display={display} />
+    <Feed key={portId} status={status} display={display} />
     {site?.identity && <section>
       <h2>{t('status-controller-health')}</h2>
       <Fields caption={t('status-controller-health')} record={site.identity} fields={statusFields} display={display} />
@@ -75,7 +75,7 @@ export function RadioStatus({ status, portId, media, ...localization }) {
   }
   const telemetry = Object.entries(port?.telemetry ?? {});
   return <div className="controller-status">
-    <Feed status={status} display={display} announce showLiveMessage={false} />
+    <Feed key={portId} status={status} display={display} showLiveMessage={false} />
     {portId && <>
       <section>
         <h2>{t('status-radio-observations')}</h2>
@@ -219,11 +219,11 @@ export function Diagnostics({ status, portId, mode, api, portResource, ...locali
   const site = status.cut?.status?.site;
   const registrationContext = { api, portResource, revision: status.cut?.active_revision, refreshedAt: status.refreshedAt };
   if (mode === 'connections') return <div className="controller-status">
-    <Feed status={status} display={display} announce />
+    <Feed key={portId} status={status} display={display} />
     {portId && status.cut && <Connections port={port} display={display} {...registrationContext} />}
   </div>;
   return <div className="controller-status">
-    <Feed status={status} display={display} announce />
+    <Feed key={portId} status={status} display={display} />
     <Resources resources={site?.resources} display={display} />
     <Equipment equipment={portId ? port?.equipment : site?.equipment} display={display} Heading="h2" />
     {portId && <>

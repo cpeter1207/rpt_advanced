@@ -117,6 +117,7 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 .console-main { padding-block: clamp(1.3rem, 4vw, 3rem); }
 .view-content { min-inline-size: 0; }
+.view-content > .console-panel { margin-block-end: 1rem; }
 .radio-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 1rem; align-items: start; }
 .console-panel {
   min-inline-size: 0;
@@ -214,3 +215,8 @@ summary {
 }
 .config-collection > :is(label, button) { margin-inline-end: .55rem; }
 .config-settings-editor { min-inline-size: 0; overflow-wrap: anywhere; }
+
+.radio-talk-control {
+  touch-action: none;
+  user-select: none;
+}

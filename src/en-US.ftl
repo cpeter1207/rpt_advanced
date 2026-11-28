@@ -17,4 +17,4 @@ console-loading = Loading controller resources…
 console-load-failed = The controller resources could not be loaded.
 console-retry = Try again
 console-port-removed = That port is unavailable. Showing the site.
-console-select-radio = Select a radio port to listen or transmit.
+console-select-radio = Select a radio port to connect.
