@@ -1338,3 +1338,51 @@ test('Radio omits DTMF when the operation profile does not advertise it', async 
   await expect(page.getByRole('textbox', { name: 'DTMF sequence', exact: true })).toHaveCount(0);
   expect(operations).toHaveLength(0);
 });
+
+test('Radio suppresses repeated DTMF submissions while an operation is pending', async ({ page }) => {
+  const { operations } = await installPortManagement(page, undefined, { dtmf: true });
+  const pendingRead = Promise.withResolvers();
+  await page.route(url => url.pathname.startsWith(requestPath), route =>
+    route.request().method() === 'GET' ? pendingRead.promise.then(() => route.fallback()) : route.fallback());
+  await page.goto('/?port=' + portId);
+  const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
+  const send = page.getByRole('button', { name: 'Send DTMF', exact: true });
+  const sequence = '*806#*355553#';
+  try {
+    await digits.fill(sequence);
+    await digits.press('Enter');
+    await expect(page.getByText(/Operation state.*Submitted/)).toBeVisible();
+    await expect(send).toHaveAttribute('aria-disabled', 'true');
+    await expect(digits).toHaveAttribute('readonly', '');
+    await expect(digits).toHaveValue('');
+    await digits.press('Enter');
+    await send.press('Space');
+    expect(operations).toHaveLength(1);
+  } finally {
+    pendingRead.resolve();
+  }
+  await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  await expect(send).toHaveAttribute('aria-disabled', 'false');
+  await expect(page.getByRole('status').filter({ hasText: /Operation state/ })).toHaveCount(0);
+  expect(operations).toHaveLength(1);
+  expect(operations[0].body.action).toEqual({ action: 'execute_dtmf', digits: sequence });
+  await expect(page.getByRole('main')).not.toContainText(sequence);
+});
+
+test('Radio announces a rejected DTMF receipt without revealing the submitted sequence', async ({ page }) => {
+  const { operations } = await installPortManagement(page, undefined, { dtmf: true });
+  await page.route(url => url.pathname.startsWith(requestPath), route =>
+    route.request().method() === 'GET' ? route.fulfill({
+      json: { receipt: { state: 'rejected', outcomes: [{ target: portId, outcome: 'rejected',
+        result: { digits: operations[0].body.action.digits } }] } },
+    }) : route.fallback());
+  await page.goto('/?port=' + portId);
+  const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
+  const sequence = '*806#';
+  await digits.fill(sequence);
+  await digits.press('Enter');
+  await expect(page.getByRole('alert').filter({ hasText: /Operation state.*Rejected/ })).toBeVisible();
+  await expect(digits).toHaveValue('');
+  await expect(page.getByRole('main')).not.toContainText(sequence);
+  expect(operations).toHaveLength(1);
+});

@@ -776,3 +776,36 @@ test("connections names registrations from port accounts and recovers account la
   await expect(page.getByRole("table", { name: "EchoLink", exact: true })).toHaveCount(0);
   for (const id of Object.values(ids)) await expect(page.getByRole("main")).not.toContainText(id);
 });
+
+test("denying a manual status refresh clears paused values without changing the selected port", async ({ page }) => {
+  const { streams, revise } = await liveStatus(page);
+  let denied = false;
+  await page.route("**/api/v1/status/snapshot/**", route => denied
+    ? route.fulfill({ status: 403, json: { error: "forbidden" } })
+    : route.fallback());
+  await page.goto("/?port=" + port);
+  await expect(page.getByText("Live status connected.")).toBeVisible();
+  const selected = page.getByRole("combobox", { name: "Site or port" });
+  const before = page.getByText("initial-status", { exact: true });
+  await expect(before).toBeVisible();
+  await page.getByRole("button", { name: "Pause status updates" }).press("Space");
+  await expect(page.getByRole("button", { name: "Resume status updates" })).toBeFocused();
+
+  denied = true;
+  const refresh = page.getByRole("button", { name: "Refresh status" });
+  await refresh.press("Space");
+  await expect(page.getByRole("alert")).toContainText("Access to this status view was denied");
+  await expect(before).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Resume status updates" })).toHaveCount(0);
+  await expect(selected).toHaveValue(port);
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
+
+  denied = false;
+  revise("recovered-status");
+  await refresh.press("Space");
+  await expect.poll(() => streams.length).toBe(2);
+  await expect(page.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Access to this status view was denied" })).toHaveCount(0);
+  await expect(before).toHaveCount(0);
+  await expect(selected).toHaveValue(port);
+});
