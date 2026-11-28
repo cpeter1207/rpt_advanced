@@ -677,7 +677,7 @@ test("diagnostics shows accessible scoped observations without horizontal overfl
 });
 
 
-test("connections names the registration services from advertised port accounts", async ({ page }) => {
+test("connections names registrations from port accounts and recovers account labels after refresh", async ({ page }) => {
   const portHref = "/api/v1/configuration/ports/" + port + "/";
   const allstarlink = portHref + "protocols/allstarlink/";
   const echolink = portHref + "protocols/echolink/";
@@ -712,11 +712,23 @@ test("connections names the registration services from advertised port accounts"
       return snapshot;
     },
   });
+  let memberUnavailable = true;
+  await page.route("**" + memberHref(ids.echoSecondary), (route) => memberUnavailable
+    ? route.fulfill({ status: 503, json: { error: "unavailable" } })
+    : route.fallback());
+
   await page.goto("/?view=connections&port=" + port);
   await expect(page.getByRole("heading", { name: "Account registrations" })).toBeVisible();
-  for (const service of ["AllStarLink", /EchoLink.*County dispatch/, /EchoLink.*W1EX-R/, "PhonePatch"]) {
+  for (const service of ["AllStarLink", /EchoLink.*County dispatch/, "EchoLink", "PhonePatch"]) {
     const observed = page.getByRole("table", { name: service, exact: typeof service === "string" });
     await expect(observed.getByRole("rowheader", { name: "Registered", exact: true })).toBeVisible();
   }
-  for (const id of Object.values(ids)) await expect(page.getByText(id, { exact: true })).toHaveCount(0);
+
+  memberUnavailable = false;
+  await page.getByRole("button", { name: "Refresh status" }).press("Space");
+  await expect(page.getByText("Status snapshot refreshed.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: /EchoLink.*W1EX-R/ })
+    .getByRole("rowheader", { name: "Registered", exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "EchoLink", exact: true })).toHaveCount(0);
+  for (const id of Object.values(ids)) await expect(page.getByRole("main")).not.toContainText(id);
 });

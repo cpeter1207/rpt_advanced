@@ -120,13 +120,15 @@ export function RadioStatus({ status, portId, media, ...localization }) {
   </div>;
 }
 
-function Connections({ port, display, transport, api, portResource, revision }) {
+function Connections({ port, display, transport, api, portResource, revision, refreshedAt }) {
   const { t } = display;
   const links = Object.entries(port?.links ?? {});
   const calls = Object.entries(port?.phone_patch?.calls ?? {});
   const linkRegistrations = port?.link_registrations?.registrations ?? {};
   const phoneRegistrations = port?.phone_patch?.registrations ?? {};
-  const registrationLabels = useRegistrationLabels(api, portResource, linkRegistrations, phoneRegistrations, revision);
+  const registrationLabels = useRegistrationLabels(
+    api, portResource, linkRegistrations, phoneRegistrations, revision, refreshedAt,
+  );
   const registrations = Object.entries({ ...linkRegistrations, ...phoneRegistrations });
   return <section>
     <h2>{t(transport ? 'status-transport' : 'status-peer-call')}</h2>
@@ -215,7 +217,7 @@ export function Diagnostics({ status, portId, mode, api, portResource, ...locali
   const display = useDisplay(localization);
   const port = portStatus(status, portId);
   const site = status.cut?.status?.site;
-  const registrationContext = { api, portResource, revision: status.cut?.active_revision };
+  const registrationContext = { api, portResource, revision: status.cut?.active_revision, refreshedAt: status.refreshedAt };
   if (mode === 'connections') return <div className="controller-status">
     <Feed status={status} display={display} announce />
     {portId && status.cut && <Connections port={port} display={display} {...registrationContext} />}

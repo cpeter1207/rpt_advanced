@@ -28,8 +28,8 @@ export async function registrationLabels(api, port, linkIds, phoneIds, signal) {
   }))).flat());
 }
 
-/** Keep lookup requests independent of sample updates and fence results by scope and membership. */
-export function useRegistrationLabels(api, port, links, phones, revision) {
+/** Refresh metadata on demand and fence results by scope and membership. */
+export function useRegistrationLabels(api, port, links, phones, revision, refreshedAt) {
   const linkIds = JSON.stringify(Object.keys(links).sort());
   const phoneIds = JSON.stringify(Object.keys(phones).sort());
   const [loaded, setLoaded] = useState();
@@ -43,7 +43,7 @@ export function useRegistrationLabels(api, port, links, phones, revision) {
       if (!signal.aborted) setLoaded({ port, revision, linkIds, phoneIds, labels });
     });
     return () => controller.abort();
-  }, [api, port, revision, linkIds, phoneIds]);
+  }, [api, port, revision, linkIds, phoneIds, refreshedAt]);
   return loaded && loaded.port === port && loaded.revision === revision
     && loaded.linkIds === linkIds && loaded.phoneIds === phoneIds ? loaded.labels : undefined;
 }

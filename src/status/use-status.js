@@ -46,7 +46,10 @@ export function useStatus({
           if (refreshedAt != null) held = { cut: next.cut, at: refreshedAt, stale: false };
           else if (heldCut !== held.cut) held = { ...held, cut: heldCut };
         }
-        return { ...scoped, cut: visibleCut(scoped.cut, selection.ports), held, ...next, key };
+        return {
+          ...scoped, cut: visibleCut(scoped.cut, selection.ports), held, ...next, key,
+          ...(refreshedAt != null && { refreshedAt }),
+        };
       });
     }
 
@@ -168,7 +171,7 @@ export function useStatus({
   const { cut, held, lastEvent, phase } = scoped;
   return {
     cut: visibleCut(held?.cut ?? cut, selection?.ports ?? []),
-    phase, lastEvent: held ? null : lastEvent, pausedAt: held?.at,
+    phase, lastEvent: held ? null : lastEvent, pausedAt: held?.at, refreshedAt: scoped.refreshedAt,
     stale: held?.stale ?? (phase === 'stale'), refresh, togglePause,
   };
 }
