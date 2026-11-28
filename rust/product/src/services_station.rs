@@ -37,6 +37,10 @@ pub(crate) enum StationFinish {
 }
 
 impl HostServices {
+    pub(crate) fn supports_station_binding(&self) -> bool {
+        self.station_ops().is_ok()
+    }
+
     fn station_ops(&self) -> Result<&'static abi::rptadv_station_binding_v1, Error> {
         let raw = self.0.station_binding;
         if raw.is_null() || !raw.is_aligned() || self.0.radio_update.is_none() {

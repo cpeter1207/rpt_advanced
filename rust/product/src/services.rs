@@ -1187,10 +1187,10 @@ impl Radio {
     }
 
     /// Read a typed physical status copy from the existing native control owner.
-    pub(crate) fn physical_receive(
+    pub(crate) fn physical_status(
         &mut self,
         now_ms: u64,
-    ) -> Option<crate::radio_feedback::PhysicalReceive> {
+    ) -> Option<crate::radio_feedback::PhysicalStatus> {
         let control = self.services.0.radio_control?;
         // SAFETY: the flat wrapper holds only initialized scalar/control fields.
         let mut result: abi::rptadv_radio_physical_status_v1 = unsafe { std::mem::zeroed() };
@@ -1219,7 +1219,7 @@ impl Radio {
         {
             return None;
         }
-        crate::radio_feedback::PhysicalReceive::from_status(&result.status, now_ms)
+        crate::radio_feedback::PhysicalStatus::from_status(&result.status, now_ms)
     }
 
     /// Attach both stable endpoints and start the channel.

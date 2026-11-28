@@ -40,6 +40,10 @@ impl Api {
 
     /// Register signaling routes only when a live provider handles them.
     pub fn with_webrtc(mount: &str, available: bool) -> Result<Self, Fault> {
+        Self::with_live_owners(mount, available, false)
+    }
+
+    pub fn with_live_owners(mount: &str, webrtc: bool, preview: bool) -> Result<Self, Fault> {
         if !mount.starts_with('/')
             || mount.split('/').skip(1).any(|s| {
                 s.is_empty()
@@ -50,7 +54,7 @@ impl Api {
         {
             return Err(Fault::Invalid);
         }
-        let routes = routes::inventory_with_webrtc(available);
+        let routes = routes::inventory_with_live_owners(webrtc, preview);
         let openapi = super::openapi::document(mount, &routes);
         Ok(Self {
             mount: mount.to_owned(),
@@ -148,6 +152,16 @@ impl Api {
     ) -> Result<Value, Fault> {
         let mut links = self.links(relative, &r.profile);
         let mut body = json!({});
+        if r.view == Some(View::Configuration)
+            && p.port.is_some()
+            && let Target::Section(kind) = r.target
+            && self
+                .routes
+                .values()
+                .any(|route| route.target == Target::RadioPreviews(kind))
+        {
+            links["rpt:preview"] = self.href(&format!("{relative}preview/"));
+        }
         match r.target {
             Target::OpenApi => return Ok(self.openapi.clone()),
             Target::Schema | Target::Profile => {

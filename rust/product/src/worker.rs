@@ -5,7 +5,7 @@ use crate::{
         InboundConsumer, InboundObserver, InboundPolicy, InboundProducer, InboundRing, Observation,
         RingError,
     },
-    radio_feedback::{self, PhysicalReceive, PhysicalTransmit},
+    radio_feedback::{self, PhysicalStatus, PhysicalTransmit},
     services::{PeerIo, ProcessedPeer, Radio},
     status_meter::{self, Measurement, Quality, Span, Tap},
 };
@@ -1485,7 +1485,7 @@ pub struct RadioWorker {
     latest_receive: Option<MeterSnapshot>,
     latest_transmit: Option<MeterSnapshot>,
     status_meters: [status_meter::Reader; status_meter::LOCAL_TAP_COUNT],
-    last_physical_receive: Option<(u64, Option<PhysicalReceive>)>,
+    last_physical_status: Option<(u64, Option<PhysicalStatus>)>,
     reported_faults: [u64; 6],
     last_report_ms: u64,
 }
@@ -1803,7 +1803,7 @@ impl RadioWorker {
                 tx_regeneration_reader,
                 tx_link_mix_reader,
             ],
-            last_physical_receive: None,
+            last_physical_status: None,
             reported_faults: [0; 6],
             last_report_ms: 0,
         };
@@ -1926,26 +1926,35 @@ impl RadioWorker {
     }
 
     /// Collect the native owner's optional receive snapshot at most four times per second.
-    pub(crate) fn physical_receive(&mut self, now_ms: u64) -> Option<PhysicalReceive> {
-        let sample = self
+    pub(crate) fn physical_status(&mut self, now_ms: u64) -> Option<PhysicalStatus> {
+        let rx = self
             .receive
             .status
-            .receive_sample_ms
-            .load(Ordering::Acquire);
-        if sample == 0 || now_ms.saturating_sub(sample - 1) > radio_feedback::FRESH_MS {
-            self.last_physical_receive = None;
+            .receive_sample_time()
+            .is_some_and(|at| now_ms.saturating_sub(at) <= radio_feedback::FRESH_MS);
+        let tx = self
+            .transmit
+            .status
+            .recent_transmit_request(now_ms)
+            .is_some();
+        if !rx && !tx {
+            self.last_physical_status = None;
             return None;
         }
-        if let Some((at, cached)) = self.last_physical_receive
+        if let Some((at, cached)) = self.last_physical_status
             && now_ms.saturating_sub(at) < 250
         {
-            return cached;
+            // A later callback cannot validate measurements from an earlier stalled direction.
+            let status = cached.and_then(|status| status.with_callbacks(rx, tx));
+            self.last_physical_status = Some((at, status));
+            return status;
         }
         let status = self
             .radio
             .as_mut()
-            .and_then(|radio| radio.physical_receive(now_ms));
-        self.last_physical_receive = Some((now_ms, status));
+            .and_then(|radio| radio.physical_status(now_ms))
+            .and_then(|status| status.with_callbacks(rx, tx));
+        self.last_physical_status = Some((now_ms, status));
         status
     }
 

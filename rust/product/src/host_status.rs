@@ -377,7 +377,7 @@ impl Host {
                 if let Some(worker) = lease.worker.as_mut() {
                     port.meters = worker.meters();
                     port.status_meters = worker.status_meters();
-                    port.physical_receive = worker.physical_receive(now_ms);
+                    port.physical_status = worker.physical_status(now_ms);
                 }
                 port.receive_sample_ms = lease.status.receive_sample_time();
                 port.physical_transmit = lease.status.physical_transmit(now_ms);

@@ -51,6 +51,10 @@ pub enum Target {
     Maintenance,
     /// Conditional, connection-bound tuning lease.
     MaintenanceLease,
+    /// Discover a port section's volatile radio tuning previews.
+    RadioPreviews(Kind),
+    /// Conditioned preview owned by one operator for the selected radio.
+    RadioPreview(Kind),
     /// Discover or create authenticated WebRTC sessions on a port.
     WebRtcSessions,
     /// Read, renew, restart or close an exact WebRTC session.
@@ -90,6 +94,11 @@ pub enum Target {
 }
 
 impl Target {
+    /// Whether the route is a volatile radio setting preview.
+    pub fn is_radio_preview(self) -> bool {
+        matches!(self, Self::RadioPreviews(_) | Self::RadioPreview(_))
+    }
+
     /// Whether the route uses a browser-owned runtime signaling resource.
     pub fn is_webrtc(self) -> bool {
         matches!(
@@ -126,7 +135,7 @@ impl Route {
             (_, Target::WebRtcSession) => &["GET", "PUT", "DELETE"],
             (Some(View::Effective | View::Status), _) => READ,
             (_, Target::Collection(_)) => COLLECTION,
-            (_, Target::Member(_) | Target::MaintenanceLease) => MEMBER,
+            (_, Target::Member(_) | Target::MaintenanceLease | Target::RadioPreview(_)) => MEMBER,
             (_, Target::Metadata) if path.contains("{port}") => MEMBER,
             (
                 _,
@@ -305,6 +314,11 @@ pub fn inventory() -> BTreeMap<String, Route> {
 
 /// Extend the stable route inventory when a live WebRTC signaling owner is installed.
 pub fn inventory_with_webrtc(webrtc: bool) -> BTreeMap<String, Route> {
+    inventory_with_live_owners(webrtc, false)
+}
+
+/// Advertise only the temporary runtime resources backed by this service.
+pub fn inventory_with_live_owners(webrtc: bool, preview: bool) -> BTreeMap<String, Route> {
     let mut routes = BTreeMap::new();
     let mut add = |path: &str, view, target, profile: &str| {
         routes.insert(path.to_owned(), Route::new(path, view, target, profile));
@@ -351,6 +365,22 @@ pub fn inventory_with_webrtc(webrtc: bool) -> BTreeMap<String, Route> {
         ("/rels/{name}/", Target::Relation, "relation"),
     ] {
         add(path, None, target, profile);
+    }
+    if preview {
+        for (kind, section) in [
+            (Kind::RxAudio, "rx/audio"),
+            (Kind::TxAudio, "tx/audio"),
+            (Kind::RxSignaling, "rx/signaling"),
+        ] {
+            let collection = format!("/configuration/ports/{{port}}/{section}/preview/");
+            add(&collection, None, Target::RadioPreviews(kind), "preview");
+            add(
+                &format!("{collection}{{request}}/"),
+                None,
+                Target::RadioPreview(kind),
+                "radio-preview",
+            );
+        }
     }
     if webrtc {
         for (path, target, profile) in [

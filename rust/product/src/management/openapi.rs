@@ -117,6 +117,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
     let mut paths = PathsBuilder::new();
     for route in routes.values() {
         let browser_signaling = route.target.is_webrtc();
+        let radio_preview = matches!(route.target, Target::RadioPreview(_));
         let mut item = PathItemBuilder::new();
         let parameters: Vec<_> = route
             .path
@@ -141,16 +142,21 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                     "Requires an OIDC browser principal asserted by an authorized mutual TLS reverse proxy. Session operations bind the principal, port, service boot and session.",
                 ));
             }
+            if route.target.is_radio_preview() {
+                op = op.description(Some("Requires an authorized browser principal. Changes apply temporarily to one live radio and expire automatically."));
+            }
             let created_session = name == "POST" && route.target == Target::WebRtcSessions;
             let status_capture =
                 matches!(route.target, Target::StatusSnapshot | Target::StatusStream);
             let success = match (name, route.target) {
                 ("GET", Target::StatusStream) => "101",
+                ("DELETE", Target::RadioPreview(_)) => "204",
                 ("GET", _)
                 | (
                     _,
                     Target::Operation
                     | Target::MaintenanceLease
+                    | Target::RadioPreview(_)
                     | Target::WebRtcSession
                     | Target::WebRtcCandidates,
                 ) => "200",
@@ -161,11 +167,14 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 "201" if created_session => "Created a private WebRTC signaling session",
                 "201" => "Created a registered member",
                 "202" => "Accepted desired configuration",
+                "204" => "Restored the saved radio settings",
+                _ if radio_preview => "Current temporary radio settings",
                 _ if browser_signaling => "Current private signaling representation",
                 _ => "Current representation or operation receipt",
             });
             let read = if name == "GET"
                 || browser_signaling
+                || radio_preview
                 || matches!(route.target, Target::Operation | Target::MaintenanceLease)
             {
                 let response_route = if created_session {
@@ -206,7 +215,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                     "Delivery rate for meters. 1, 2, 5, 10 or 20. Default is 20.",
                     Type::Integer,
                 ));
-            } else {
+            } else if success != "204" {
                 result = result.content(media(route), read);
             }
             if status_capture {
@@ -261,14 +270,19 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                         .build(),
                 );
             }
-            if name == "GET" && !status_capture && !browser_signaling {
+            if (name == "GET"
+                && !status_capture
+                && !browser_signaling
+                && !matches!(route.target, Target::RadioPreviews(_)))
+                || (radio_preview && matches!(name, "PUT" | "PATCH"))
+            {
                 result = result.header("ETag", Header::new(Object::with_type(Type::String)));
             }
             if name == "POST" && route.target != Target::WebRtcCandidates {
                 result = result.header("Location", Header::new(Object::with_type(Type::String)));
             }
             let result = result.build();
-            if route.target == Target::MaintenanceLease && name == "PUT" {
+            if name == "PUT" && (route.target == Target::MaintenanceLease || radio_preview) {
                 op = op.response("201", result.clone());
             }
             op = op.response(success, result);
@@ -283,7 +297,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                     continue;
                 }
                 if name == "GET"
-                    && !(browser_signaling && error == Fault::Gone)
+                    && !((browser_signaling || radio_preview) && error == Fault::Gone)
                     && !matches!(
                         error,
                         Fault::Malformed
@@ -325,7 +339,8 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
             }
             if name != "GET" && !browser_signaling {
                 let create = name == "PUT"
-                    && matches!(route.target, Target::Operation | Target::MaintenanceLease);
+                    && (radio_preview
+                        || matches!(route.target, Target::Operation | Target::MaintenanceLease));
                 op = op.parameter(parameter(
                     "If-Match",
                     ParameterIn::Header,

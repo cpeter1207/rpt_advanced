@@ -16,6 +16,7 @@ mod representation;
 pub(crate) mod resources;
 mod schema;
 pub(crate) mod status;
+mod tuning;
 pub(crate) mod webrtc_session;
 
 use crate::{
@@ -228,9 +229,27 @@ impl Adoption {
 pub trait Runtime: Send + Sync + 'static {
     /// An owned prepared transition, independent of borrowed store/private buffers.
     type Prepared: Send;
+    /// Whether this host implements acknowledged volatile station updates.
+    fn supports_radio_preview(&self) -> bool {
+        false
+    }
+    /// Apply one same-radio update, or restore the accepted binding with no candidate.
+    fn apply_radio_preview(
+        &self,
+        _port: Id,
+        _expected_revision: &str,
+        _owner_generation: u64,
+        _configuration: Option<&PreparedConfiguration>,
+    ) -> Result<(), Fault> {
+        Err(Fault::Unavailable)
+    }
     /// Whether this process can authorize an ordinary save against this selected revision.
     /// Recovery operations retain their own explicit authorization and preconditions.
     fn permits_save(&self, revision: &str) -> bool;
+    /// Restore outstanding native tuning before an explicitly authorized recovery.
+    fn recover_radio_previews(&self) -> Result<(), Fault> {
+        Ok(())
+    }
     /// Dispatch one radio operation through the exact, still-live physical grant.
     fn maintenance(
         &self,
@@ -549,6 +568,7 @@ struct Backend<R> {
     boot: Id,
     ledger: RwLock<Option<Arc<operations::Ledger>>>,
     maintenance: std::sync::Mutex<maintenance::Book>,
+    tuning: Mutex<tuning::Book>,
     store: Arc<ManagedStore>,
     key: KeyId,
     inputs: Arc<ProfileInputs>,
@@ -897,6 +917,7 @@ impl<R: Runtime> Backend<R> {
         }
         let candidate = graph.assemble(&manifest)?;
         let compiled = PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
+        self.clear_radio_previews(false)?;
         progress.enter("prepare station and site owners");
         let mut prepared = self
             .runtime
@@ -1044,6 +1065,13 @@ impl<R: Runtime> Backend<R> {
                 Ok((status, body)) => response(status, body, Some(r), "application/hal+json"),
                 Err(e) => error_response(&self.api, relative, &r.profile, e, Some(r)),
             };
+            req.respond(reply);
+            return;
+        }
+        if r.target.is_radio_preview() {
+            let reply = self.radio_preview(&req, r, p).unwrap_or_else(|fault| {
+                error_response(&self.api, relative, &r.profile, fault, Some(r))
+            });
             req.respond(reply);
             return;
         }
@@ -1289,8 +1317,8 @@ impl<R: Runtime> Coordinator<R> {
         cold_start: bool,
         owner: Option<Box<dyn webrtc_session::Transport>>,
     ) -> Result<Self, Fault> {
-        let api = Arc::new(if owner.is_some() {
-            Api::with_webrtc(mount, true)?
+        let api = Arc::new(if owner.is_some() || runtime.supports_radio_preview() {
+            Api::with_live_owners(mount, owner.is_some(), runtime.supports_radio_preview())?
         } else {
             Api::new(mount)?
         });
@@ -1310,6 +1338,7 @@ impl<R: Runtime> Coordinator<R> {
             boot,
             ledger: RwLock::new(initial),
             maintenance: Default::default(),
+            tuning: Default::default(),
             store,
             key,
             inputs,
@@ -1341,15 +1370,24 @@ impl<R: Runtime> Coordinator<R> {
                     }
                     pending.store(false, std::sync::atomic::Ordering::Release);
                 }
-                while let Ok(req) = recv.recv() {
-                    match req {
-                        WriteRequest::Http(req) => writer.process(*req),
-                        WriteRequest::HostReload(reply) => {
+                loop {
+                    match recv.recv_timeout(Duration::from_secs(1)) {
+                        Ok(WriteRequest::Http(req)) => {
+                            let _ = writer.clear_radio_previews(true);
+                            writer.process(*req);
+                        }
+                        Ok(WriteRequest::HostReload(reply)) => {
                             let _ = reply.send(writer.service_reload());
                         }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = writer.clear_radio_previews(true);
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    pending.store(false, std::sync::atomic::Ordering::Release)
+                    pending.store(false, std::sync::atomic::Ordering::Release);
                 }
+                let _ = writer.clear_radio_previews(false);
             })
             .map_err(|_| Fault::Unavailable)?;
         Ok(Self {
@@ -1501,6 +1539,9 @@ impl<R: Runtime> Coordinator<R> {
             }
             if req.method != Method::GET {
                 return Ok(None);
+            }
+            if route.target.is_radio_preview() {
+                return self.backend.radio_preview(&req, route, params).map(Some);
             }
             // Storage observations are made on the separate management thread. During a
             // pending write/adoption, serve the last completed inspection immediately.

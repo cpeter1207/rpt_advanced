@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Calls {
     handle: Option<usize>,
     operations: Vec<u32>,
+    replies: std::collections::VecDeque<i32>,
     unsupported: usize,
 }
 
@@ -19,10 +20,21 @@ unsafe fn record(context: *mut c_void, radio: *mut c_void, operation: u32) -> bo
     true
 }
 
+unsafe fn reply(context: *mut c_void) -> i32 {
+    // SAFETY: the test retains this tracker until all host operations have completed.
+    unsafe { &*context.cast::<Mutex<Calls>>() }
+        .lock()
+        .unwrap()
+        .replies
+        .pop_front()
+        .unwrap_or(0)
+}
+
 unsafe extern "C" fn update(context: *mut c_void, radio: *mut c_void, phase: u32) -> i32 {
     // SAFETY: the unique host control owner serializes these fixture calls.
     if matches!(phase, 1 | 2) && unsafe { record(context, radio, 10 + phase) } {
-        0
+        // SAFETY: record validated the live tracker for this native call.
+        unsafe { reply(context) }
     } else {
         -1
     }
@@ -72,7 +84,8 @@ unsafe extern "C" fn stage(context: *mut c_void, radio: *mut c_void, plan: *cons
         return 1;
     }
     if owner == LOCAL && unsafe { record(context, radio, 10) } {
-        0
+        // SAFETY: record validated the live tracker for this native call.
+        unsafe { reply(context) }
     } else {
         -1
     }
@@ -231,5 +244,132 @@ fn unsupported_physical_update_uses_handoff_and_later_failure_aborts_the_retaine
     // The unsupported station was closed and restored after its new open failed.
     // The first station used its staged reverse on the same live handle.
     assert_eq!(device_counts(), (opens + 1, drops + 1));
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn radio_preview_uses_only_the_retained_station_and_restores_the_saved_binding() {
+    use crate::host::preview::Progress;
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let calls = Box::new(Mutex::new(Calls::default()));
+    let mut host = Host::fixture_start(
+        configuration("usb", &[]),
+        media(),
+        tracked_services(&calls),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let port = LOCAL.parse().unwrap();
+    let revision = host.radio_preparation.revision.clone().unwrap();
+    let generation = host
+        .runtime
+        .node(LOCAL)
+        .unwrap()
+        .command_work()
+        .unwrap()
+        .id();
+    let before = device_counts();
+    let candidate = configuration("usb", &[(Kind::RxAudio, "", json!({"output_gain_db":-6}))]);
+    let controller_only = configuration("usb", &[(Kind::RxAudio, "", json!({"enabled":false}))]);
+    assert!(matches!(
+        host.begin_radio_preview(
+            port,
+            revision.clone(),
+            generation + 1,
+            Some(candidate.runtime())
+        ),
+        Err(RuntimeError::Busy)
+    ));
+    assert!(matches!(
+        host.begin_radio_preview(
+            port,
+            revision.clone(),
+            generation,
+            Some(controller_only.runtime())
+        ),
+        Err(RuntimeError::Rejected)
+    ));
+    let ticket = host
+        .begin_radio_preview(
+            port,
+            revision.clone(),
+            generation,
+            Some(candidate.runtime()),
+        )
+        .unwrap()
+        .unwrap();
+    {
+        let mut trace = calls.lock().unwrap();
+        trace.operations.clear();
+        trace.replies.extend([2, 0, 2, 0]);
+    }
+    assert_eq!(
+        host.poll_radio_preview(&ticket, false).unwrap(),
+        Progress::Pending
+    );
+    assert_eq!(
+        host.poll_radio_preview(&ticket, false).unwrap(),
+        Progress::Pending
+    );
+    assert_eq!(
+        host.poll_radio_preview(&ticket, false).unwrap(),
+        Progress::Complete
+    );
+    assert!(matches!(
+        host.stage_radio_plans(candidate.runtime()),
+        Err(RuntimeError::Busy)
+    ));
+    let ticket = host
+        .begin_radio_preview(port, revision.clone(), generation, None)
+        .unwrap()
+        .unwrap();
+    // Rejecting a handoff leaves the already applied preview intact and retries on the same owner.
+    calls.lock().unwrap().replies.push_back(1);
+    assert_eq!(
+        host.poll_radio_preview(&ticket, false).unwrap(),
+        Progress::Handoff
+    );
+    let superseded = ticket;
+    let ticket = host
+        .begin_radio_preview(port, revision.clone(), generation, None)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        host.poll_radio_preview(&superseded, true),
+        Err(RuntimeError::Busy)
+    ));
+    // Partial adoption followed by an explicit reversal does not clear the prior effective tuning.
+    calls.lock().unwrap().replies.extend([-7, 2, 0]);
+    assert!(host.poll_radio_preview(&ticket, false).is_err());
+    assert_eq!(
+        host.poll_radio_preview(&ticket, true).unwrap(),
+        Progress::Pending
+    );
+    assert_eq!(
+        host.poll_radio_preview(&ticket, true).unwrap(),
+        Progress::Complete
+    );
+    let ticket = host
+        .begin_radio_preview(port, revision.clone(), generation, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        host.poll_radio_preview(&ticket, false).unwrap(),
+        Progress::Complete
+    );
+    assert!(
+        host.begin_radio_preview(port, revision.clone(), generation, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.modular_revision_matches(&revision));
+    assert_eq!(device_counts(), before);
+    assert_eq!(
+        calls.lock().unwrap().operations,
+        [10, 10, 11, 11, 10, 10, 12, 12, 10, 11]
+    );
     assert!(host.fixture_stop(20));
 }
