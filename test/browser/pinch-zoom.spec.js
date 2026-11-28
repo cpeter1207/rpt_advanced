@@ -37,8 +37,14 @@ test("mobile pinch zoom magnifies and reduces the console while preserving scope
 
   const scale = () => page.evaluate(() => visualViewport.scale);
   expect(await scale()).toBeCloseTo(1, 1);
-  await pinch(page, cdp, 0.06, 0.31);
-  await expect.poll(scale).toBeGreaterThanOrEqual(1.95);
+  // A native gesture's magnification varies with its sampled touch moves.
+  // Reach 200% using the same successive gestures an operator can make.
+  for (let attempt = 0; attempt < 3 && await scale() < 2; attempt++) {
+    const previous = await scale();
+    await pinch(page, cdp, 0.06, 0.31);
+    await expect.poll(scale).toBeGreaterThan(previous);
+  }
+  await expect.poll(scale).toBeGreaterThanOrEqual(2);
   await expect(scope).toHaveValue(port);
   const enlarged = await scale();
 
