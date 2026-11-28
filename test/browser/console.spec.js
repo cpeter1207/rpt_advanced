@@ -36,7 +36,7 @@ test("a saved Radio link opens Diagnostics for the selected port and replaces th
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue(port);
   await expect(page).toHaveURL(new RegExp("view=diagnostics&port=" + port + "#main-content$"));
   await expect(page).toHaveTitle("Diagnostics | River County Radio");
-  const nav = page.getByRole("navigation", { name: "Controller sections" });
+  const nav = page.getByRole("navigation", { name: "", exact: true });
   await expect(nav.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
   await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toHaveAttribute("aria-current", "page");
 
@@ -55,7 +55,7 @@ test("a saved Radio link without a port opens the site Overview", async ({ page 
 
 test("site scope hides Connections and returns keyboard focus to Overview", async ({ page }) => {
   await page.goto("/?view=connections&port=00000000-0000-4000-8000-000000000001");
-  const nav = page.getByRole("navigation", { name: "Controller sections" });
+  const nav = page.getByRole("navigation", { name: "", exact: true });
   const scope = page.getByRole("combobox", { name: "Site or port" });
   const overview = page.getByRole("heading", { name: "Overview", exact: true });
   const connections = nav.getByRole("link", { name: "Connections", exact: true });
@@ -63,6 +63,7 @@ test("site scope hides Connections and returns keyboard focus to Overview", asyn
   await expect(page).not.toHaveURL(/port=/);
   await expect(overview).toBeVisible();
   await expect(connections).toHaveCount(0);
+  await expect(page.getByRole("contentinfo")).toHaveCount(0);
   await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toBeVisible();
   await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toBeVisible();
 
@@ -73,6 +74,7 @@ test("site scope hides Connections and returns keyboard focus to Overview", asyn
   await expect(overview).toBeFocused();
   await expect(nav.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(connections).toHaveCount(0);
+  await expect(page.getByRole("contentinfo")).toHaveCount(0);
   expect(new URL(page.url()).search).toBe("");
 });
 

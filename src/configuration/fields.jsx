@@ -524,31 +524,19 @@ function CommandChoice({ options, value, update, path, name, context, required }
   </fieldset>;
 }
 
-function effectiveSource(context, path) {
+function fieldOrigin({ sources, api, base, t }, path) {
   const exact = pointer(path);
   const config = path[0] === 'configuration' ? pointer(path.slice(1)) : exact;
-  return fieldsAt(context.sources, [exact]) ?? fieldsAt(context.sources, [config]);
-}
-
-function EffectiveValue({ context, effective, path }) {
-  const { api, t, base } = context;
-  if (effective === undefined) return null;
-  const source = effectiveSource(context, path);
-  let origin;
-  if (source?.kind === 'built-in') origin = t('config-built-in');
-  if (source?.kind === 'derived') origin = t('config-derived');
+  const source = fieldsAt(sources, [exact]) ?? fieldsAt(sources, [config]);
+  if (source?.kind === 'built-in') return t('config-built-in');
+  if (source?.kind === 'derived') return t('config-derived');
   if (source?.kind === 'resource') {
     try {
-      origin = api.resolve(source.href, { base }) === base ? t('config-this-resource') : t('config-inherited-resource');
+      return api.resolve(source.href, { base }) === base ? t('config-this-resource') : t('config-inherited-resource');
     } catch {
-      origin = undefined;
+      return undefined;
     }
   }
-  const value = effective === null && path.at(-1) === 'clip_led_pin'
-    ? t('config-wire-disabled') : valueText(effective, t) ?? t('config-not-set');
-  return <p>{t('config-effective-value', { value })}
-    {origin && <> · {origin}</>}
-  </p>;
 }
 
 function InactiveField({ name, context, update }) {
@@ -618,9 +606,14 @@ function Field({ node, path, name, value, effective, context, required, update, 
     </fieldset>;
   }
   const scanMembers = scanMemberList(context, path.at(-1), schema);
-  const inherited = <EffectiveValue context={context} effective={effective} path={path} />;
-  if (context.readOnly) return <div><strong>{name}</strong>{effective !== undefined ? inherited :
-    <p>{valueText(value, t) ?? t('config-not-set')}</p>}</div>;
+  const origin = effective !== undefined && fieldOrigin(context, path);
+  const provenance = origin && <p>{origin}</p>;
+  if (context.readOnly) {
+    const shown = effective === undefined ? value : effective;
+    const reading = shown === null && path.at(-1) === 'clip_led_pin'
+      ? t('config-wire-disabled') : valueText(shown, t) ?? t('config-not-set');
+    return <div><strong>{name}</strong><p>{reading}</p>{provenance}</div>;
+  }
   const pinDomains = path.at(-1) === 'pin' ? (schema.oneOf ?? []).map(branch => schemaNode(root, branch)) : [];
   let editor;
   if (context.profile === 'limits' && schema.items === false && schema.prefixItems?.length === 2) {
@@ -639,7 +632,7 @@ function Field({ node, path, name, value, effective, context, required, update, 
     value={value} update={update} context={context} required={required}
     multiline={['#/$defs/messageTemplate', '#/$defs/fluentPattern'].includes(node?.$ref)} />;
   return <div>
-    {editor}{inherited}{removeControl}
+    {editor}{provenance}{removeControl}
   </div>;
 }
 

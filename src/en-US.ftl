@@ -1,5 +1,4 @@
 console-skip = Skip to main content
-console-primary = Controller sections
 console-scope = Site or port
 console-site = Entire site
 console-unnamed-port = Unnamed port

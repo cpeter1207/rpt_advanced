@@ -257,7 +257,7 @@ function Console() {
             }}>{t("console-sign-out")}</a>}
         </div>}
       </div>
-      <nav className="console-frame section-nav" aria-label={t("console-primary")}>
+      <nav className="console-frame section-nav">
         {viewsForScope(visibleScope).map((section) => <a key={section} href={locationFor({ view: section, scope: visibleScope })}
           aria-current={view === section ? "page" : undefined}
           onClick={(event) => {
@@ -283,14 +283,6 @@ function Console() {
       </div>}
       {!signedOut && resources && <div className="view-content">
         <StatusWarnings status={activity} t={t} />
-        {port && <div className="console-panel" key={scope}>
-          <FrontPanel status={activity} portId={port.body.id} locale={statusLocale} t={t} />
-          <RadioConnection {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={reportMedia}
-            onUnauthorized={onUnauthorized} />
-          <Suspense fallback={null}>
-            <RadioDtmf {...props} portId={port.body.id} status={portDocument} />
-          </Suspense>
-        </div>}
         <div className="view-content">
           {view === "overview" && <Overview {...statusProps} portResources={resources.ports} />}
           {view === "connections" && <>
@@ -307,6 +299,16 @@ function Console() {
         </div>
       </div>}
     </main>
+    {!signedOut && port && <footer className="console-frame console-footer">
+      <div className="console-panel" key={scope}>
+        <FrontPanel status={activity} portId={port.body.id} locale={statusLocale} t={t} />
+        <RadioConnection {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={reportMedia}
+          onUnauthorized={onUnauthorized} />
+        <Suspense fallback={null}>
+          <RadioDtmf {...props} portId={port.body.id} status={portDocument} />
+        </Suspense>
+      </div>
+    </footer>}
   </>;
 }
 

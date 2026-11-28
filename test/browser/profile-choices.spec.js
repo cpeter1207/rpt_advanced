@@ -79,7 +79,8 @@ test('a port saves an explicit CTCSS hang when the matching site duration is def
   const panel = await openConfigurationTask(page, 'Radio & Audio', 'TX signaling');
   const ptt = panel.getByRole('group', { name: 'Push-to-talk', exact: true });
   await expect(ptt.getByRole('spinbutton', { name: 'Hang (ms)', exact: true })).toHaveValue('200');
-  await expect(ptt.getByText(/Effective value.*500.*Built-in default/u)).toBeVisible();
+  await expect(ptt.getByRole('spinbutton', { name: 'Settle (ms)', exact: true })).toHaveValue('500');
+  await expect(ptt.getByText('Built-in default', { exact: true })).toBeVisible();
   const ctcss = panel.getByRole('group', { name: 'CTCSS tone', exact: true });
   const hang = ctcss.getByRole('spinbutton', { name: 'Hang (ms)', exact: true });
   await expect(hang).toHaveValue('100');
@@ -354,8 +355,9 @@ test('an unusable source link leaves the effective gain readable and editable wi
   const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   const input = panel.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   await expect(input).toHaveValue('4');
-  await expect(panel.getByText(/^Effective value[\s\u2068\u2069]*4[\s\u2068\u2069]*$/u)).toBeVisible();
-  await expect(panel.getByText(/Effective value.*2.*Built-in default/u)).toBeVisible();
+  await expect(panel.getByRole('spinbutton', { name: 'Receive output gain (dB)', exact: true })).toHaveValue('2');
+  await expect(panel.getByText('Built-in default', { exact: true })).toBeVisible();
+  await expect(panel.getByText(/^Effective value/u)).toHaveCount(0);
   await input.fill('3.75');
   await input.press('Tab');
   await expect(input).toHaveValue('3.75');

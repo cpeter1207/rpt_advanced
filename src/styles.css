@@ -117,7 +117,7 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 .console-main { padding-block: clamp(1.3rem, 4vw, 3rem); }
 .view-content { min-inline-size: 0; }
-.view-content > .console-panel { margin-block-end: 1rem; }
+.console-footer { padding-block-end: clamp(1.3rem, 4vw, 3rem); }
 .console-panel {
   min-inline-size: 0;
   overflow-wrap: anywhere;

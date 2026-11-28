@@ -659,7 +659,7 @@ test('activation distinguishes the end of polling from a newer desired revision'
 test('a normalized save displays the controller value without replaying the draft', async ({ page }) => {
   const calls = await installAuthoring(page, { normalizeAudio: audio => ({ ...audio, enabled: true }) });
   await saveAudioChange(page);
-  await expect(page.getByText('Some settings were normalized or ignored. Review the saved and effective values.')).toBeVisible();
+  await expect(page.getByText('Some settings were normalized or ignored. Review the updated settings.')).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Enable receive audio' })).toBeChecked();
   expect(calls).toHaveLength(1);
 });
@@ -1367,8 +1367,15 @@ test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) =
   const { operations } = await installPortManagement(page, undefined, { dtmf: true });
   const sequence = '*806#*355553#';
   await page.goto('/?port=' + portId);
-  const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
-  const send = page.getByRole('button', { name: 'Send DTMF', exact: true });
+  const main = page.getByRole('main');
+  const footer = page.getByRole('contentinfo');
+  for (const name of ['Front panel', 'Radio connection', 'DTMF commands']) {
+    await expect(footer.getByRole('region', { name, exact: true })).toBeVisible();
+    await expect(main.getByRole('region', { name, exact: true })).toHaveCount(0);
+  }
+  await expect(page.locator('main + footer')).toHaveCount(1);
+  const digits = footer.getByRole('textbox', { name: 'DTMF sequence', exact: true });
+  const send = footer.getByRole('button', { name: 'Send DTMF', exact: true });
   await digits.fill('*806#,bad');
   await send.click();
   expect(await digits.evaluate(input => input.validity.valid)).toBe(false);
@@ -1380,7 +1387,7 @@ test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) =
     await expect.poll(() => operations.length).toBe(index + 1);
     await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
     await expect(digits).toHaveValue('');
-    expect((await page.locator('main').textContent()).includes(sequence)).toBe(false);
+    expect((await footer.textContent()).includes(sequence)).toBe(false);
   }
   expect(operations.map(({ path, create, body }) => ({ create, body, href: path.slice(requestPath.length) })))
     .toEqual([0, 1].map(() => ({
