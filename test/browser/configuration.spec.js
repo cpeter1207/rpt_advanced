@@ -663,7 +663,7 @@ for (const [name, readStatus, path, failure] of [
   await expect(page.getByText(/Desired revision.*fixture-2.*saved/)).toBeVisible();
   const problem = page.getByRole('alert').getByText('The saved settings could not be read. Refresh them before making another change.');
   await expect(problem).toBeFocused();
-  const save = page.getByRole('button', { name: 'Save' });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
   const enabled = page.getByRole('checkbox', { name: 'Enable receive audio' });
   await expect(save).toBeDisabled();
   await expect(enabled).toBeDisabled();
