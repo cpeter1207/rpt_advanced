@@ -467,15 +467,23 @@ fn phone_commands_stay_on_the_current_authenticated_calls_port() {
         matches!(action, Action::Host(HostAction::PhoneGrammar(action))
         if matches!(&*action, PhoneDtmfAction::Attach(None)))
     );
-    for command in ["*31234", "*49999"] {
-        assert!(matches!(
-            commands
-                .match_completed(command)
-                .unwrap()
-                .admit(&ctx, false, true, false),
-            Err(ActionError::SourceOnly)
-        ));
-    }
+    let link = commands
+        .match_completed("*31234")
+        .unwrap()
+        .admit(&ctx, false, true, false)
+        .expect("authenticated callers can connect links on their own port");
+    assert_eq!(link.context.owner, ctx.owner);
+    assert!(matches!(
+        link.action,
+        Action::Link(action) if action.action == LinkAction::Transceive && action.node.as_str() == "1234"
+    ));
+    assert!(matches!(
+        commands
+            .match_completed("*49999")
+            .unwrap()
+            .admit(&ctx, false, true, false),
+        Err(ActionError::SourceOnly)
+    ));
     for command in ["*70", "*99"] {
         let admitted = commands
             .match_completed(command)
