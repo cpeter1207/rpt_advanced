@@ -246,6 +246,10 @@ pub trait Runtime: Send + Sync + 'static {
     /// Whether this process can authorize an ordinary save against this selected revision.
     /// Recovery operations retain their own explicit authorization and preconditions.
     fn permits_save(&self, revision: &str) -> bool;
+    /// Restore outstanding native tuning before an explicitly authorized recovery.
+    fn recover_radio_previews(&self) -> Result<(), Fault> {
+        Ok(())
+    }
     /// Dispatch one radio operation through the exact, still-live physical grant.
     fn maintenance(
         &self,

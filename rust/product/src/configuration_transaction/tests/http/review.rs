@@ -41,6 +41,7 @@ fn authenticated_review_regressions() {
         "native-site-ptt-silence",
         "native-cold",
         "native-reopen",
+        "native-preview-orphan",
         "native-two-live",
         "native-confirm",
         "native-confirm-failure",
@@ -864,6 +865,7 @@ pub(super) fn run(
         | "native-site-ptt-silence"
         | "native-inspection-registered"
         | "native-cold"
+        | "native-preview-orphan"
         | "native-reopen"
         | "native-two-live"
         | "native-confirm"

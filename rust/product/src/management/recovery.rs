@@ -37,6 +37,16 @@ impl<R: Runtime> Backend<R> {
         Ok(validator(&full, &snapshot.revision, &doc))
     }
 
+    fn prepare_recovered_radio(
+        &self,
+        configuration: &PreparedConfiguration,
+        revision: &str,
+    ) -> Result<R::Prepared, Fault> {
+        self.runtime.recover_radio_previews()?;
+        self.clear_radio_previews(false)?;
+        self.runtime.prepare(configuration, revision)
+    }
+
     pub(super) fn prepare_recovery(
         &self,
         tx: &Transaction<'_, '_>,
@@ -64,7 +74,7 @@ impl<R: Runtime> Backend<R> {
             if selected.status == StartupStatus::ExternalEdit || selected.state.journal.is_some() {
                 return Err(Fault::Conflict);
             }
-            let prepared = self.runtime.prepare(configuration, &snapshot.revision)?;
+            let prepared = self.prepare_recovered_radio(configuration, &snapshot.revision)?;
             return Ok(Recovery {
                 expected: selected.digest,
                 target: snapshot.revision,
@@ -107,7 +117,7 @@ impl<R: Runtime> Backend<R> {
             let candidate = loaded.assemble_candidate().map_err(|_| Fault::Invalid)?;
             let compiled =
                 PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
-            let prepared = self.runtime.prepare(&compiled, &target.to_string())?;
+            let prepared = self.prepare_recovered_radio(&compiled, &target.to_string())?;
             let m = retained_manifest(loaded.manifest(), target)?;
             (
                 m,
@@ -141,9 +151,7 @@ impl<R: Runtime> Backend<R> {
             let candidate = graph.assemble(&manifest)?;
             let compiled =
                 PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
-            let prepared = self
-                .runtime
-                .prepare(&compiled, manifest.revision().as_str())?;
+            let prepared = self.prepare_recovered_radio(&compiled, manifest.revision().as_str())?;
             let objects = graph
                 .changed()
                 .into_iter()

@@ -13,12 +13,12 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Preview {
-    effective: Option<Arc<StationBinding>>,
+    effective: Option<Transition>,
     pending: Option<Transition>,
 }
 
 struct Transition {
-    serial: NonZeroU64,
+    proof: Arc<PreviewOwner>,
     binding: Arc<StationBinding>,
     restore: bool,
     staged: bool,
@@ -30,15 +30,20 @@ impl Preview {
     }
 }
 
-/// The exact retained lease and saved binding that began this update.
-#[derive(Clone)]
-pub(crate) struct PreviewTicket {
+/// Identity captured before the first physical effect, also retained on the lease.
+struct PreviewOwner {
     serial: NonZeroU64,
     port: ResourceId,
     revision: String,
     generation: u64,
-    lease: Arc<Mutex<Lease>>,
     saved: Arc<StationBinding>,
+}
+
+/// The receipt can outlive a control pump without putting a strong cycle on the lease.
+#[derive(Clone)]
+pub(crate) struct PreviewTicket {
+    proof: Arc<PreviewOwner>,
+    lease: Arc<Mutex<Lease>>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -148,21 +153,72 @@ impl Host {
         if target.is_none() && owner.binding.preview.effective.is_none() {
             return Ok(None);
         }
-        owner.binding.preview.pending = Some(Transition {
-            serial,
-            restore: target.is_none(),
-            binding: target.unwrap_or_else(|| Arc::clone(&saved)),
-            staged: false,
-        });
-        drop(owner);
-        Ok(Some(PreviewTicket {
+        let proof = Arc::new(PreviewOwner {
             serial,
             port,
             revision,
             generation,
-            lease,
             saved,
-        }))
+        });
+        owner.binding.preview.pending = Some(Transition {
+            proof: Arc::clone(&proof),
+            restore: target.is_none(),
+            binding: target.unwrap_or_else(|| Arc::clone(&proof.saved)),
+            staged: false,
+        });
+        drop(owner);
+        Ok(Some(PreviewTicket { proof, lease }))
+    }
+
+    /// Explicit recovery runs on the same serialized writer. Discover even a first
+    /// preview that failed after native begin but before the HAL resource was created.
+    pub(crate) fn next_preview_recovery(
+        &mut self,
+    ) -> Result<Option<(PreviewTicket, bool)>, RuntimeError> {
+        let retained = self.leases.iter().find_map(|(_, lease)| {
+            let owner = lease.lock().unwrap_or_else(|e| e.into_inner());
+            let preview = &owner.binding.preview;
+            let transition = preview.pending.as_ref().or(preview.effective.as_ref())?;
+            Some((
+                PreviewTicket {
+                    proof: Arc::clone(&transition.proof),
+                    lease: Arc::clone(lease),
+                },
+                preview.pending.is_some(),
+            ))
+        });
+        let Some((ticket, reverse)) = retained else {
+            return Ok(None);
+        };
+        // A port can be reused. Only the captured owner's saved binding is eligible
+        // for reversal or a fresh restore of a committed volatile update.
+        let proof = &ticket.proof;
+        let name = proof.port.to_string();
+        if !self.preview_owner(proof.port, &proof.revision, proof.generation)
+            || !self
+                .leases
+                .iter()
+                .rev()
+                .find(|(local, _)| *local == name)
+                .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &ticket.lease))
+            || !ticket
+                .lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .binding
+                .active
+                .as_ref()
+                .is_some_and(|saved| Arc::ptr_eq(saved, &proof.saved))
+        {
+            return Err(RuntimeError::Restore);
+        }
+        if reverse {
+            return Ok(Some((ticket, true)));
+        }
+        let restore = self
+            .begin_radio_preview(proof.port, proof.revision.clone(), proof.generation, None)?
+            .ok_or(RuntimeError::Restore)?;
+        Ok(Some((restore, false)))
     }
 
     pub(crate) fn poll_radio_preview(
@@ -170,7 +226,13 @@ impl Host {
         ticket: &PreviewTicket,
         reverse: bool,
     ) -> Result<Progress, RuntimeError> {
-        if !reverse && !self.preview_owner(ticket.port, &ticket.revision, ticket.generation) {
+        if !reverse
+            && !self.preview_owner(
+                ticket.proof.port,
+                &ticket.proof.revision,
+                ticket.proof.generation,
+            )
+        {
             return Err(RuntimeError::Busy);
         }
         let mut owner = ticket.lease.lock().unwrap_or_else(|e| e.into_inner());
@@ -186,7 +248,7 @@ impl Host {
             || !binding
                 .active
                 .as_ref()
-                .is_some_and(|saved| Arc::ptr_eq(saved, &ticket.saved))
+                .is_some_and(|saved| Arc::ptr_eq(saved, &ticket.proof.saved))
         {
             return Err(RuntimeError::Restore);
         }
@@ -196,7 +258,7 @@ impl Host {
             .pending
             .as_mut()
             .ok_or(RuntimeError::Restore)?;
-        if transition.serial != ticket.serial {
+        if transition.proof.serial != ticket.proof.serial {
             return Err(RuntimeError::Busy);
         }
         if !reverse && !transition.staged {
@@ -224,7 +286,7 @@ impl Host {
                     .take()
                     .expect("retained preview update");
                 if !reverse {
-                    binding.preview.effective = (!transition.restore).then_some(transition.binding);
+                    binding.preview.effective = (!transition.restore).then_some(transition);
                 }
                 Ok(Progress::Complete)
             }
