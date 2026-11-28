@@ -7,7 +7,7 @@ import { describePort } from '../navigation.js';
 export { useStatus } from './use-status.js';
 
 const portStatus = (status, portId) => status.cut?.status?.ports?.[portId];
-const statusFields = ['availability', 'desired_revision', 'active_revision', 'tx_inhibited'];
+const statusFields = ['availability', 'desired_revision', 'active_revision', 'tx_inhibited', 'activation', 'storage'];
 const peerFields = ['state', 'direction', 'mode', 'active', 'muted', 'transmit_keyed', 'permanent'];
 const callFields = ['direction', 'phase', 'authenticated', 'attached', 'active', 'muted'];
 
@@ -39,8 +39,6 @@ export function Overview({ status, portId, portResources = [], ...localization }
       <h2>{t('status-controller-health')}</h2>
       <Fields caption={t('status-controller-health')} headers={['status-column-indicator']}
         record={site.identity} fields={statusFields} display={display} />
-      {site.identity.activation && <Fields caption={display.field('activation')} record={site.identity.activation} display={display} />}
-      {site.identity.storage && <Fields caption={display.field('storage')} record={site.identity.storage} display={display} />}
       <Equipment equipment={site.equipment} display={display} />
     </section>}
     {ports.length > 0 && <section>

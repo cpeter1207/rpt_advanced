@@ -35,6 +35,7 @@ config-tone-presets = Presets for { $name }
 config-row = Row { $index }
 config-scan-memory-row = Memory number for row { $index }
 config-duplicate-scan-memory = This memory number already appears in an earlier row.
+config-duplicate-row = This value already appears in an earlier row.
 config-duplicate-ptt-port = Enter each PTT port key only once.
 config-row-up = Move row { $index } up
 config-row-down = Move row { $index } down

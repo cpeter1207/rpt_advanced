@@ -22,6 +22,34 @@ test('discovery resolves relative HAL links and drops cross-origin extensions', 
   await assert.rejects(api.get('https://elsewhere.test/'), HalError);
 });
 
+test('OpenAPI discovery keeps the local route when another server is advertised first', async () => {
+  const requests = [];
+  const entry = { url: origin + '/api/', body: { _links: { describedby: { href: 'openapi.json' } } } };
+  const target = '/api/ports/station/';
+  const api = createHalClient({ origin, fetcher: async (url, init) => {
+    requests.push([url, init.method]);
+    if (init.method === 'GET') {
+      assert.equal(url, origin + '/api/openapi.json');
+      return reply({
+        servers: [{ url: 'https://other.test/api' }, { url: 'http://[' }, { url: './' }],
+        paths: { '/ports/{port}/': { patch: {
+          parameters: [{ in: 'header', name: 'If-Match', required: true }],
+          requestBody: { content: { 'application/json-patch+json': {} } },
+        } } },
+      });
+    }
+    assert.equal(url, origin + target);
+    assert.equal(init.headers.get('If-Match'), '"current"');
+    return new Response(null, { status: 204 });
+  } });
+  assert.deepEqual(await api.methods(entry, target), new Set(['PATCH']));
+  const saved = await api.write(entry, target, 'PATCH', { etag: '"current"', body: [] });
+  assert.equal(saved.status, 204);
+  await assert.rejects(api.write(entry, 'https://other.test' + target, 'PATCH', { etag: '"current"', body: [] }),
+    { code: 'link_unavailable' });
+  assert.deepEqual(requests, [[origin + '/api/openapi.json', 'GET'], [origin + target, 'PATCH']]);
+});
+
 test('writes enforce the current advertised method, media and precondition', async () => {
   const updates = [];
   let allowPatch = true;
@@ -151,6 +179,7 @@ test('HAL reports sanitized failures and rejects non-JSON successful resource re
   for (const [response, error] of [
     [reply({ error: 'stale_revision' }, { status: 412 }), { code: 'stale_revision', status: 412 }],
     [reply({ error: 'private operator data' }, { status: 400 }), { code: 'request_failed', status: 400 }],
+    [reply({ error: { toString: null } }, { status: 400 }), { code: 'request_failed', status: 400 }],
     [new Response('<html>configuration</html>'), { code: 'invalid_response', status: 200 }],
   ]) {
     const api = createHalClient({ origin, fetcher: async () => response });

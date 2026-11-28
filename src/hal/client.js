@@ -47,16 +47,19 @@ export function createHalClient({
     return url.href;
   }
 
+  function resolveAdvertised(target, options) {
+    try {
+      return resolve(target, options);
+    } catch (error) {
+      if (!(error instanceof HalError)) throw error;
+      return undefined;
+    }
+  }
+
   function links(resource, rel, variables) {
     const advertised = resource?.body?._links?.[rel];
-    return (Array.isArray(advertised) ? advertised : [advertised]).flatMap(link => {
-      try {
-        return [resolve(link, { base: resource?.url, variables })];
-      } catch (error) {
-        if (error instanceof HalError) return [];
-        throw error;
-      }
-    });
+    return (Array.isArray(advertised) ? advertised : [advertised])
+      .map(link => resolveAdvertised(link, { base: resource?.url, variables })).filter(Boolean);
   }
 
   async function request(url, { method = 'GET', signal, body, headers = new Headers() } = {}) {
@@ -71,8 +74,9 @@ export function createHalClient({
     const data = reply.status === 204 ? undefined : await reply.json().catch(() => undefined);
     signal?.throwIfAborted();
     if (!reply.ok) {
-      const code = /^[a-z][a-z0-9_-]{0,63}$/.test(data?.error) && typeof data.error === 'string'
-        ? data.error : 'request_failed';
+      const failure = data?.error;
+      const code = typeof failure === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(failure)
+        ? failure : 'request_failed';
       throw new HalError(code, reply.status);
     }
     if (reply.status !== 204 && (data === null || typeof data !== 'object')) {
@@ -110,7 +114,9 @@ export function createHalClient({
     const { pathname } = new URL(url);
     for (const [path, item] of Object.entries(doc.body.paths ?? {})) {
       for (const server of item.servers ?? doc.body.servers ?? [{ url: '/' }]) {
-        const serverPath = new URL(resolve(server.url, { base: doc.url })).pathname.replace(/\/$/, '');
+        const base = resolveAdvertised(server?.url, { base: doc.url });
+        if (!base) continue;
+        const serverPath = new URL(base).pathname.replace(/\/$/, '');
         const template = (serverPath + path).split('/');
         const segments = pathname.split('/');
         if (template.length === segments.length && template.every((part, i) =>

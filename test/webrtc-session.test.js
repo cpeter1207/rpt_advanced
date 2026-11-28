@@ -1020,30 +1020,36 @@ test("suspending active media stops leases and releases PTT whenever the control
   }
 })
 
-test("terminal ICE closure releases a lease and retires its session", async () => {
-  const state = fixture()
-  const { owner, peer, track, writes } = state
-  try {
-    const { control, timing } = await leaseTalk(state)
-    const lastLease = timing.sent.length
-    peer.iceConnectionState = "closed"
-    peer.dispatchEvent(new Event("iceconnectionstatechange"))
-    assert.equal(owner.view().phase, "lost")
-    assert.equal(owner.view().closed, true)
-    assert.equal(owner.view().canRestart, false)
-    assert.equal(track.enabled, false)
-    assert.equal(track.readyState, "ended")
-    assert.equal(peer.sending, null)
-    assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
-    assert.deepEqual(writes.filter(({ method }) => method === "DELETE").map(({ target }) => target),
-      ["/session/?ice_generation=1"])
-    control.finishClosing()
-    assert.equal(peer.closed, true)
-    await pause(35)
-    assert.equal(timing.sent.length, lastLease)
-  } finally {
-    owner.close()
-    peer.channels.control?.finishClosing()
+test("terminal ICE loss releases a lease and retires its session", async (t) => {
+  for (const failure of ["closed", "failed"]) {
+    await t.test(failure === "closed" ? "ICE closed" : "ICE failed without restart support", async () => {
+      const state = fixture()
+      const { owner, peer, track, writes } = state
+      try {
+        const { control, timing } = await leaseTalk(state)
+        const lastLease = timing.sent.length
+        if (failure === "failed") peer.restartIce = undefined
+        peer.iceConnectionState = failure
+        peer.dispatchEvent(new Event("iceconnectionstatechange"))
+        assert.equal(owner.view().phase, "lost")
+        assert.equal(owner.view().closed, true)
+        assert.equal(owner.view().canRestart, false)
+        assert.equal(writes.some(({ method }) => method === "PUT"), false)
+        assert.equal(track.enabled, false)
+        assert.equal(track.readyState, "ended")
+        assert.equal(peer.sending, null)
+        assert.deepEqual(control.sent.at(-1), { type: "release_talk", grant: "1", epoch: "1" })
+        assert.deepEqual(writes.filter(({ method }) => method === "DELETE").map(({ target }) => target),
+          ["/session/?ice_generation=1"])
+        control.finishClosing()
+        assert.equal(peer.closed, true)
+        await pause(35)
+        assert.equal(timing.sent.length, lastLease)
+      } finally {
+        owner.close()
+        peer.channels.control?.finishClosing()
+      }
+    })
   }
 })
 

@@ -827,3 +827,29 @@ test("denying a manual status refresh clears paused values without changing the 
   await expect(before).toHaveCount(0);
   await expect(selected).toHaveValue(port);
 });
+
+test("Overview reads the controller's activation and storage states as named health rows", async ({ page }) => {
+  let restored = false;
+  await installFixture(page, {
+    statusSnapshot: (selection, cut) => {
+      if (selection.site) Object.assign(cut.status.site.identity, restored
+        ? { activation: "confirmed", storage: "ready" }
+        : { activation: "recovery_required", storage: "storage_fault" });
+      return cut;
+    },
+  });
+  await page.goto("/");
+  const health = page.getByRole("table", { name: "Controller health", exact: true });
+  const value = name => health.getByRole("row")
+    .filter({ has: page.getByRole("rowheader", { name, exact: true }) }).getByRole("cell");
+  await expect(value("Activation")).toHaveText("Recovery required");
+  await expect(value("Configuration storage")).toHaveText("Storage fault");
+  await expect(page.getByRole("main").getByRole("rowheader", { name: /^\d+$/ })).toHaveCount(0);
+
+  restored = true;
+  const refresh = page.getByRole("button", { name: "Refresh status" });
+  await refresh.press("Space");
+  await expect(value("Activation")).toHaveText("Confirmed");
+  await expect(value("Configuration storage")).toHaveText("Ready");
+  await expect(refresh).toBeFocused();
+});

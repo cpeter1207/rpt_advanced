@@ -171,7 +171,12 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   const message = context.fieldMessages?.get(id);
   const omitBlank = context.creating && !required;
   const editText = next => update(omitBlank && next === '' ? undefined : next);
-  const common = { id, required: required || (!omitBlank && value !== undefined && schema.minLength > 0),
+  const pttPort = context.firstTextRows && profile === 'fan' && path.at(-2) === 'ptt_nodes';
+  const firstRow = context.firstTextRows?.get(value);
+  const duplicate = firstRow !== undefined && firstRow < path.at(-1);
+  const common = { id, required: !pttPort && (required || (!omitBlank && value !== undefined && schema.minLength > 0)),
+    'data-config-label': context.firstTextRows ? name : undefined,
+    'data-config-issue': duplicate ? t(pttPort ? 'config-duplicate-ptt-port' : 'config-duplicate-row') : undefined,
     ...fieldErrorAttributes(id, message, recurrence ? id + '-help' : undefined) };
   let input;
   if (recurrence) {
@@ -235,12 +240,7 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
       presets={presets} omitBlank={omitBlank} required={required || (!omitBlank && value !== undefined)}
       clearFieldError={context.clearFieldError} />;
   } else if (type === 'string' || (type === undefined && typeof value === 'string')) {
-    const pttPort = context.firstPttRows !== undefined;
-    const first = context.firstPttRows?.get(value);
-    const duplicate = first !== undefined && first < path.at(-1);
     const props = { ...common, value: value ?? '', minLength: schema.minLength, maxLength: schema.maxLength,
-      required: pttPort ? false : common.required, 'data-config-label': pttPort ? name : undefined,
-      'data-config-issue': duplicate ? t('config-duplicate-ptt-port') : undefined,
       onChange: event => editText(event.target.value) };
     input = multiline || ['message', 'template'].includes(keyName) ? <textarea {...props} />
       : <input type="text" {...props} {...textPattern(schema, t)}
@@ -306,17 +306,17 @@ function ArrayRows({ schema, value, present, required, update, context, path, na
   }, [identities]);
   const { t, root } = context;
   const item = schema.items ?? {};
-  const pttNodes = context.profile === 'fan' && path.at(-1) === 'ptt_nodes' && schemaNode(root, item).type === 'string';
+  const textRows = schemaNode(root, item).type === 'string';
   const firstRows = useMemo(() => {
-    if (schema.uniqueItems !== true || (!scanMembers && !pttNodes)) return undefined;
+    if (schema.uniqueItems !== true || (!scanMembers && !textRows)) return undefined;
     const rows = new Map();
     value.forEach((entry, index) => {
-      if ((pttNodes ? typeof entry === 'string' : Number.isInteger(entry)) && !rows.has(entry)) rows.set(entry, index);
+      if ((textRows ? typeof entry === 'string' : Number.isInteger(entry)) && !rows.has(entry)) rows.set(entry, index);
     });
     return rows;
-  }, [scanMembers, pttNodes, schema.uniqueItems, value]);
+  }, [scanMembers, textRows, schema.uniqueItems, value]);
   const rowContext = path.at(-1) === 'pin' ? { ...context, pinChoice: true }
-    : firstRows ? { ...context, [pttNodes ? 'firstPttRows' : 'firstScanRows']: firstRows } : context;
+    : firstRows ? { ...context, [textRows ? 'firstTextRows' : 'firstScanRows']: firstRows } : context;
   const editable = !context.readOnly;
   const minimum = schema.minItems ?? 0;
   const minimumError = (required || present) && value.length < minimum

@@ -31,6 +31,35 @@ test("Fluent uses locale fallback, and formats contextual values as text", () =>
   assert.ok(t("console-port", { name: "<em>station</em>" }).includes("<em>station</em>"));
 });
 
+test("localized options and field labels follow their profile and pointer", () => {
+  const { label, t } = createLocalization({
+    locale: "fr",
+    catalog: `field = Mode
+memory = Memory mode
+memory-fm = FM memory
+fm = FM
+announcement = Ready
+`,
+    localized: `memory-fm = Mémoire FM
+announcement = Prêt pour { $unavailable }
+`,
+    entries: [
+      ["field", "*", "mode", "", "field"],
+      ["override", "memories#/entries/*/mode", "mode", "", "memory"],
+      ["option", "memories#/entries/*/mode", "mode", "FM", "memory-fm"],
+      ["option", "*", "*", "FM", "fm"],
+    ],
+  });
+  const memory = { profile: "memories", pointer: "/entries/1/mode", key: "mode" };
+  assert.equal(label(memory), "Memory mode");
+  assert.equal(label({ ...memory, value: "FM" }), "Mémoire FM");
+  assert.equal(label({ ...memory, pointer: "/metadata/mode" }), "Mode");
+  assert.equal(label({ ...memory, profile: "radio", value: "FM" }), "FM");
+  assert.equal(label({ key: "*", value: "FM" }), "FM");
+  assert.equal(t("announcement"), "Ready");
+  assert.equal(t("missing-key"), "missing-key");
+});
+
 test("configuration step messages preserve the schema's one-hertz frequency precision", () => {
   const catalog = readFileSync(new URL("../src/configuration/en-US.ftl", import.meta.url), "utf8");
   const { t } = createLocalization({ catalog, entries: [] });

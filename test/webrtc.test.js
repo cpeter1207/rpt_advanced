@@ -91,8 +91,11 @@ test("fresh receiver observations keep a held lease on the media clock", () => {
   assert.equal(timing.at(-1).start, String(first + 3_200n))
   assert.equal(timing.at(-1).sequence, "18")
 
-  // A stale station receipt, reordered sample, or changed SSRC cannot steer the range.
+  // Unusable coordinates or an obsolete observation cannot steer the active range.
   for (const invalid of [
+    feedback(16_000n, "90400000000", { source_sample: "016000" }),
+    feedback(16_000n, "90400000000", { rtp_timestamp: String(first + 16_001n) }),
+    feedback(16_000n, 90400000000),
     feedback(16_000n, "90300000000"),
     feedback(13_000n, "90400000000"),
     feedback(16_000n, "90400000000", { ssrc: 18 }),

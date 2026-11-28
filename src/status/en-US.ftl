@@ -1,4 +1,17 @@
 status-no-value = Unavailable
+status-configuration-state =
+    { $state ->
+        [pending] Pending
+        [confirmed] Confirmed
+        [failed] Failed
+        [recovery_required] Recovery required
+        [ready] Ready
+        [interrupted] Interrupted
+        [external_edit] External edit
+        [storage_fault] Storage fault
+        [secrets_unavailable] Secrets unavailable
+       *[other] { $state }
+    }
 status-last-observed-value = { $value } (last observed)
 status-yes = Yes
 status-no = No

@@ -23,6 +23,7 @@ export function useDisplay({ t, label, locale = 'en-US' }) {
     if (typeof value !== 'string' || isUuid(value.trim()) || identifierField.test(key) && containsUuid(value)) {
       return t('status-no-value');
     }
+    if (key === 'activation' || key === 'storage') return t('status-configuration-state', { state: value });
     return label?.({ key, value }) ?? value;
   };
   return { t, field, text, number };

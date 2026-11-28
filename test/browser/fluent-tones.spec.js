@@ -106,22 +106,32 @@ test('mailbox callsign review links the format error and accepts a portable call
   ] });
 });
 
-test('a permanent group preserves leading zeros in its remote node number', async ({ page }) => {
+test('a permanent group rejects duplicate remote nodes and preserves leading zeros', async ({ page }) => {
   const collection = site + 'permanent-groups/';
   const calls = await editableResource(page, {
     name: 'permanent-group', rel: 'rpt:permanent-groups', collection,
     target: collection + '71243aed-cc06-435b-9c90-18a53528de52/', key: 'evening-net',
     schema: $defs.permanentLink, definitions: { nodeId: $defs.nodeId },
-    configuration: { remote_node: ['1200'] },
+    configuration: { remote_node: ['1200', '1205'] },
   });
   await page.goto('/?view=configuration');
   const panel = await openConfigurationTask(page, 'Messages & Automation', 'Permanent groups');
-  const node = panel.getByRole('group', { name: 'Remote node number', exact: true }).getByRole('textbox');
-  await expect(node).toHaveAttribute('inputmode', 'numeric');
-  await expect(node).toHaveValue('1200');
-  await node.fill('001205');
+  const nodes = panel.getByRole('group', { name: 'Remote node number', exact: true }).getByRole('textbox');
+  const save = panel.getByRole('button', { name: 'Save changes', exact: true });
+  await expect(nodes.first()).toHaveAttribute('inputmode', 'numeric');
+  await expect(nodes.first()).toHaveValue('1200');
+  await nodes.first().fill('1205');
+  await save.press('Enter');
+  const alert = panel.getByRole('alert');
+  await alert.getByRole('link', { name: /Row.*2/ }).press('Enter');
+  await expect(nodes.nth(1)).toBeFocused();
+  await expect(nodes.nth(1)).toHaveAccessibleDescription('This value already appears in an earlier row.');
   expect(calls).toHaveLength(0);
-  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+
+  await nodes.first().fill('001205');
+  await expect(alert).toHaveCount(0);
+  await expect(nodes.nth(1)).toHaveValue('1205');
+  await save.press('Enter');
   await expect.poll(() => calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/remote_node/0', value: '001205' },
   ] }]);
