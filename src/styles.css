@@ -6,6 +6,13 @@
   --muted: #375068;
   --page: #f2f5f7;
   --surface: #fff;
+  --surface-container: #e8f0f7;
+  --primary: #10496d;
+  --on-primary: #fff;
+  --primary-container: #cfe5f8;
+  --on-primary-container: #142338;
+  --target-size: 48px;
+  --frame-gutter: clamp(.9rem, 3vw, 2.4rem);
   --green: #085940;
   --danger: #902831;
   --line: #65778a;
@@ -16,7 +23,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; min-block-size: 100vh; }
+body { margin: 0; min-block-size: 100vh; padding-block-end: env(safe-area-inset-bottom, 0px); }
 h1, h2, h3, h4 { line-height: 1.22; overflow-wrap: anywhere; }
 h1 { margin-block: 0 1rem; font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: -.025em; }
 h2 { font-size: 1.35rem; }
@@ -26,25 +33,35 @@ p { margin-block: .75em; }
 a { color: var(--focus); text-underline-offset: .19em; }
 button, input, select, textarea { font: inherit; color: var(--ink); }
 button, select, input:not([type="checkbox"]):not([type="radio"]), textarea {
-  min-block-size: 44px;
+  min-block-size: var(--target-size);
   max-inline-size: 100%;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--surface);
 }
 button, select, input:not([type="checkbox"]):not([type="radio"]), textarea { padding: .45em .7em; }
-button { min-inline-size: 44px; font-weight: 650; overflow-wrap: anywhere; cursor: pointer; }
-button:not(:disabled):hover { background: var(--page); }
+button { min-inline-size: var(--target-size); font-weight: 650; overflow-wrap: anywhere; cursor: pointer; }
+button:not(:disabled):hover { background: var(--surface-container); }
+:is(.config-settings-editor button[type="submit"], .radio-talk-control):not(:disabled) {
+  color: var(--on-primary);
+  background: var(--primary);
+  border-color: var(--primary);
+  border-radius: 24px;
+}
+:is(.config-settings-editor button[type="submit"], .radio-talk-control):not(:disabled):hover {
+  color: var(--on-primary-container);
+  background: var(--primary-container);
+}
 button:disabled, select:disabled { opacity: 1; color: var(--muted); cursor: default; }
 input[type="range"] { inline-size: min(18rem, 100%); padding-inline: 0; accent-color: var(--green); }
 input:is([type="checkbox"], [type="radio"]) {
-  inline-size: max(44px, 1.3em);
-  block-size: max(44px, 1.3em);
+  inline-size: max(var(--target-size), 1.3em);
+  block-size: max(var(--target-size), 1.3em);
   accent-color: var(--green);
 }
 label { font-weight: 620; }
 label:has(> input:is([type="checkbox"], [type="radio"])) {
-  display: inline-flex; align-items: center; gap: .55em; min-block-size: 44px;
+  display: inline-flex; align-items: center; gap: .55em; min-block-size: var(--target-size);
 }
 label > :is(select, textarea, input:not([type="checkbox"]):not([type="radio"])) { margin-inline-start: .4em; }
 fieldset { min-inline-size: 0; border: 1px solid var(--line); border-radius: 8px; margin-block: .8em; }
@@ -63,8 +80,8 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 [role="alert"] li > a {
   display: inline-flex;
   align-items: center;
-  min-inline-size: 44px;
-  min-block-size: 44px;
+  min-inline-size: var(--target-size);
+  min-block-size: var(--target-size);
   max-inline-size: 100%;
 }
 
@@ -74,11 +91,21 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 :target { scroll-margin-block: 1rem; }
 
-.console-frame { max-inline-size: 78rem; margin-inline: auto; padding-inline: clamp(.9rem, 3vw, 2.4rem); }
-.console-header { color: var(--surface); background: var(--ink); }
+.console-frame {
+  max-inline-size: 78rem;
+  margin-inline: auto;
+  padding-left: max(var(--frame-gutter), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--frame-gutter), env(safe-area-inset-right, 0px));
+}
+.console-header {
+  color: var(--surface);
+  background: var(--ink);
+  padding-block-start: env(safe-area-inset-top, 0px);
+}
 .console-header a { color: var(--surface); }
 .console-header :focus-visible { outline-color: var(--surface); }
 .console-heading {
+  align-items: end;
   min-block-size: 7rem;
   padding-block: 1rem;
   display: grid;
@@ -95,14 +122,14 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 .scope-select { display: grid; gap: .25em; min-inline-size: 0; max-inline-size: 100%; }
 .scope-select select { margin-inline-start: 0; inline-size: min(17rem, 100%); }
-.account-controls a { display: inline-flex; min-inline-size: 44px; min-block-size: 44px; align-items: center; }
+.account-controls a { display: inline-flex; min-inline-size: var(--target-size); min-block-size: var(--target-size); align-items: center; }
 .section-nav { display: flex; flex-wrap: wrap; gap: .2rem .55rem; padding-block-end: .65rem; }
 .section-nav a {
   display: inline-flex;
   align-items: center;
-  min-inline-size: 44px;
+  min-inline-size: var(--target-size);
   max-inline-size: 100%;
-  min-block-size: 44px;
+  min-block-size: var(--target-size);
   font-weight: 620;
   overflow-wrap: anywhere;
   padding-inline: .65em;
@@ -111,9 +138,10 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 .section-nav a:hover { text-decoration: underline; }
 .section-nav a[aria-current="page"] {
-  background: var(--surface);
-  color: var(--ink);
+  background: var(--primary-container);
+  color: var(--on-primary-container);
   text-decoration: underline;
+  text-underline-offset: .18em;
 }
 .console-main { padding-block: clamp(1.3rem, 4vw, 3rem); }
 .view-content { min-inline-size: 0; }
@@ -123,7 +151,7 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
   overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 16px;
   padding: clamp(.8rem, 2vw, 1.35rem);
 }
 .console-panel button + button { margin-inline-start: .5em; }
@@ -133,8 +161,8 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
   inset-inline-start: .75rem;
   inset-block-start: .75rem;
   max-inline-size: calc(100% - 1.5rem);
-  min-inline-size: 44px;
-  min-block-size: 44px;
+  min-inline-size: var(--target-size);
+  min-block-size: var(--target-size);
   padding: .65em 1em;
   overflow-wrap: anywhere;
   background: var(--surface);
@@ -146,6 +174,13 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 
 @media (forced-colors: active) {
   :root { --ink: CanvasText; --surface: Canvas; --page: Canvas; --line: CanvasText; --focus: Highlight; --muted: CanvasText; --danger: CanvasText; }
+  :root {
+    --surface-container: ButtonFace;
+    --primary: ButtonFace;
+    --on-primary: ButtonText;
+    --primary-container: Canvas;
+    --on-primary-container: CanvasText;
+  }
   .console-header { color: CanvasText; background: Canvas; border-block-end: 1px solid CanvasText; }
   .console-header a { color: LinkText; }
   .console-header :focus-visible { outline-color: Highlight; }
@@ -153,7 +188,7 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 
 summary {
-  min-block-size: 44px;
+  min-block-size: var(--target-size);
   padding-block: .55rem;
   font-weight: 650;
   cursor: pointer;
@@ -173,7 +208,7 @@ summary {
   overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 16px;
   padding: clamp(.8rem, 2vw, 1.35rem);
 }
 .controller-status > section > h2:first-child { margin-block-start: 0; }
@@ -205,6 +240,8 @@ summary {
   margin-block: .8rem;
 }
 .config-task-tabs button[aria-selected="true"] {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
   outline: 2px solid var(--ink);
   outline-offset: -2px;
   text-decoration: underline;
@@ -221,4 +258,17 @@ summary {
 .radio-talk-control {
   touch-action: none;
   user-select: none;
+}
+
+@media (min-width: 60rem) {
+  .console-heading {
+    grid-template-columns: minmax(0, 1fr) minmax(14rem, 17rem) auto;
+  }
+}
+
+@media (max-width: 37.49rem) {
+  .config-task-tabs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  }
 }

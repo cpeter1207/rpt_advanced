@@ -35,5 +35,21 @@ runtime JS and JSX file and reports uncovered code in `coverage/summary.json`
 and `coverage/combined.json`. The regular bundle and Debian package use the
 unmodified sources.
 
+## Adaptive layout checks
+
+Use the site and port views at compact and expanded widths. The layout follows
+Material 3's adaptive size classes and keeps the original navigation and
+radio footer landmarks in their DOM order. Check a 320 CSS pixel viewport, a
+compact landscape viewport, text resizing, and right-to-left content. Console
+controls use 48 CSS pixel touch targets and the browser retains pinch zoom.
+[Material adaptive layout](https://developer.android.com/codelabs/adaptive-material-guidance)
+
+On iOS, check that the header, navigation, and radio footer respect safe areas
+in both orientations. Focus should remain visible through zoom, screen-reader
+navigation and an open onscreen keyboard. Use the browser and assistive
+technology qualification for those checks. The fixture checks size and reflow,
+and the device matrix records the actual environment used.
+[Apple layout guidance](https://developer.apple.com/design/human-interface-guidelines/layout)
+
 Keep reusable workflow implementation in the companion repository and verify
 workflow-only changes there independently of production test results.
