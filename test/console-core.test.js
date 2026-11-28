@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { compileMapping } from "../scripts/compile-mapping.js";
 import { createLocalization } from "../src/localization.js";
 import { createHalClient } from "../src/hal/client.js";
-import { locationFor, readLocation, discoverConsole, discoverPorts, describePort } from "../src/navigation.js";
+import { locationFor, readLocation, discoverConsole, discoverPorts, describePort, viewsForScope } from "../src/navigation.js";
 
 const mappingSource = readFileSync(new URL("../contracts/controller-react-fluent-mapping.tsv", import.meta.url), "utf8");
 const schema = JSON.parse(readFileSync(new URL("../contracts/repeater-management.schema.json", import.meta.url), "utf8"));
@@ -41,8 +41,12 @@ test("configuration step messages preserve the schema's one-hertz frequency prec
 
 const uuid = "be09725c-7817-4c84-9521-6a70bd882612";
 test("deep links keep exact scope UUIDs and a recoverable view", () => {
-  const route = locationFor({ view: "radio", scope: uuid });
-  assert.deepEqual(readLocation(route), { view: "radio", scope: uuid });
+  const route = locationFor({ view: "diagnostics", scope: uuid });
+  assert.deepEqual(readLocation(route), { view: "diagnostics", scope: uuid });
+  assert.deepEqual(readLocation("?view=radio&port=" + uuid), { view: "diagnostics", scope: uuid });
+  assert.deepEqual(readLocation("?view=radio&port=invalid"), { view: "overview", scope: "site" });
+  assert.deepEqual(viewsForScope(uuid), ["overview", "connections", "configuration", "diagnostics"]);
+  assert.deepEqual(viewsForScope("site"), ["overview", "configuration", "diagnostics"]);
   assert.deepEqual(readLocation("?view=other&port=524950"), { view: "overview", scope: "site" });
   assert.deepEqual(readLocation("?view=radio"), { view: "overview", scope: "site" });
   assert.deepEqual(readLocation("?view=connections&port=invalid"), { view: "overview", scope: "site" });

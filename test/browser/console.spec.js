@@ -11,11 +11,11 @@ test("mobile scope and navigation preserve context and put focus on the heading"
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
   await expect(page.getByText("River County Radio")).toBeVisible();
   await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
-  await page.getByRole("link", { name: "Radio", exact: true }).click();
-  const heading = page.getByRole("heading", { name: "Radio", exact: true });
+  await page.getByRole("link", { name: "Diagnostics", exact: true }).click();
+  const heading = page.getByRole("heading", { name: "Diagnostics", level: 1 });
   await expect(heading).toBeFocused();
-  await expect(page).toHaveURL(new RegExp("view=radio&port=" + port));
-  await expect(page).toHaveTitle("Radio | River County Radio");
+  await expect(page).toHaveURL(new RegExp("view=diagnostics&port=" + port));
+  await expect(page).toHaveTitle("Diagnostics | River County Radio");
   await page.goBack();
   await expect(page.getByRole("heading", { name: "Overview" })).toBeFocused();
   await expect(page).toHaveTitle("Overview | River County Radio");
@@ -23,33 +23,49 @@ test("mobile scope and navigation preserve context and put focus on the heading"
 });
 
 
-for (const [section, label, search] of [
-  ["radio", "Radio", ""],
-  ["connections", "Connections", "&port=00000000-0000-4000-8000-000000000001"],
-]) {
-  test("site scope hides " + label + " and returns keyboard focus to Overview", async ({ page }) => {
-    await page.goto("/?view=" + section + search);
-    const nav = page.getByRole("navigation", { name: "Controller sections" });
-    const scope = page.getByRole("combobox", { name: "Site or port" });
-    const overview = page.getByRole("heading", { name: "Overview", exact: true });
-    await expect(scope).toBeEnabled();
-    if (search) await expect(page).not.toHaveURL(/port=/);
-    await expect(overview).toBeVisible();
-    await expect(nav.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
-    await expect(nav.getByRole("link", { name: "Connections", exact: true })).toHaveCount(0);
-    await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toBeVisible();
-    await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toBeVisible();
+test("a saved Radio link opens Diagnostics for the selected port and replaces the legacy URL", async ({ page }) => {
+  await page.goto("/");
+  await page.goto("/?view=radio&port=" + port + "#main-content");
+  const diagnostics = page.getByRole("heading", { name: "Diagnostics", level: 1 });
+  await expect(diagnostics).toBeFocused();
+  await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue(port);
+  await expect(page).toHaveURL(new RegExp("view=diagnostics&port=" + port + "#main-content$"));
+  await expect(page).toHaveTitle("Diagnostics | River County Radio");
+  const nav = page.getByRole("navigation", { name: "Controller sections" });
+  await expect(nav.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toHaveAttribute("aria-current", "page");
 
-    await scope.selectOption(port);
-    await nav.getByRole("link", { name: label, exact: true }).press("Enter");
-    await expect(page.getByRole("heading", { name: label, exact: true })).toBeFocused();
-    await scope.selectOption("site");
-    await expect(overview).toBeFocused();
-    await expect(nav.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
-    await expect(nav.getByRole("link", { name: label, exact: true })).toHaveCount(0);
-    expect(new URL(page.url()).search).toBe("");
-  });
-}
+  await page.goBack();
+  const overview = page.getByRole("heading", { name: "Overview", level: 1 });
+  await expect(overview).toBeVisible();
+  await page.goto("/?view=radio");
+  await expect(overview).toBeFocused();
+  await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
+  expect(new URL(page.url()).search).toBe("");
+});
+
+test("site scope hides Connections and returns keyboard focus to Overview", async ({ page }) => {
+  await page.goto("/?view=connections&port=00000000-0000-4000-8000-000000000001");
+  const nav = page.getByRole("navigation", { name: "Controller sections" });
+  const scope = page.getByRole("combobox", { name: "Site or port" });
+  const overview = page.getByRole("heading", { name: "Overview", exact: true });
+  const connections = nav.getByRole("link", { name: "Connections", exact: true });
+  await expect(scope).toBeEnabled();
+  await expect(page).not.toHaveURL(/port=/);
+  await expect(overview).toBeVisible();
+  await expect(connections).toHaveCount(0);
+  await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toBeVisible();
+
+  await scope.selectOption(port);
+  await connections.press("Enter");
+  await expect(page.getByRole("heading", { name: "Connections", level: 1 })).toBeFocused();
+  await scope.selectOption("site");
+  await expect(overview).toBeFocused();
+  await expect(nav.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(connections).toHaveCount(0);
+  expect(new URL(page.url()).search).toBe("");
+});
 
 test("the shared header keeps the site name and labeled scope on separate lines", async ({ page }) => {
   await page.goto("/");
@@ -207,7 +223,7 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
 
 test("a retired port returns to site scope and leaves the selector", async ({ page }) => {
   await page.route("**/api/v1/status/ports/" + port + "/", (route) => route.fulfill({ status: 404, json: {} }));
-  await page.goto("/?view=radio&port=" + port);
+  await page.goto("/?view=connections&port=" + port);
   await expect(page.getByRole("alert")).toHaveText("That port is unavailable. Showing the site.");
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);

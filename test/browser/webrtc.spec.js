@@ -22,7 +22,7 @@ test("radio uses timed PTT without a status socket where browser WebRTC is avail
     if (new URL(socket.url()).pathname.includes("/status/")) sockets.push(socket.url())
   })
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
 
   const button = name => page.getByRole("button", { name, exact: true })
   if (!(await page.evaluate(() => typeof RTCPeerConnection === "function"))) {
@@ -89,7 +89,7 @@ test("keyboard playback volume changes the receiving audio independently of cont
     if (new URL(request.url()).pathname.startsWith("/api/v1/configuration/") &&
         ["PATCH", "PUT", "POST", "DELETE"].includes(request.method())) configurationWrites.push(request.method())
   })
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const connection = page.getByRole("region", { name: "Radio connection" })
   await connection.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
@@ -126,7 +126,7 @@ test("a lost status stream leaves active WebRTC audio and talk leases intact", a
     snapshot = { ...cut, _links: streaming ? { "rpt:status-stream": { href: streamHref } } : {} }
     return snapshot
   } })
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await expect.poll(() => streams.length).toBe(1)
 
@@ -167,7 +167,7 @@ test("a lost status stream leaves active WebRTC audio and talk leases intact", a
 
 test("browser ICE restart retires PTT and requires a fresh Ready before another request", async ({ page }) => {
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
 
   const button = name => page.getByRole("button", { name, exact: true })
@@ -216,7 +216,7 @@ test("browser ICE restart retires PTT and requires a fresh Ready before another 
 
 test("keyboard Push to Talk starts once on keydown and releases on keyup or focus loss", async ({ page }) => {
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const radioState = () => page.evaluate(() => window.radioFixture.state())
   const talk = page.getByRole("button", { name: "Push to Talk", exact: true })
@@ -251,7 +251,7 @@ test("keyboard Push to Talk starts once on keydown and releases on keyup or focu
 
 test("microphone permission denial leaves audio playable and allows a keyboard retry", async ({ page }) => {
   await installRadio(page, { denyMicrophone: true })
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const button = name => page.getByRole("button", { name, exact: true })
   const radioState = () => page.evaluate(() => window.radioFixture.state())
@@ -307,7 +307,7 @@ test("microphone permission denial leaves audio playable and allows a keyboard r
 test("signing out releases the active talk lease when HAL cleanup cannot complete", async ({ page }) => {
   await installRadio(page)
   await page.route("**/oauth2/**", route => route.fulfill({ status: 204 }))
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const button = name => page.getByRole("button", { name, exact: true })
   const radioState = () => page.evaluate(() => window.radioFixture.state())
@@ -346,7 +346,7 @@ test("status authorization expiry releases active WebRTC talk and focuses sign-i
     snapshot = { ...cut, _links: { "rpt:status-stream": { href: streamHref } } }
     return snapshot
   } })
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await expect.poll(() => Boolean(stream)).toBe(true)
 
@@ -388,7 +388,7 @@ test.describe("radio touch", () => {
   test("abandoning a held touch releases talk when HAL cleanup is unreachable", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "Splitting native touch start and end requires Chromium CDP")
     await installRadio(page)
-    await page.goto("/?view=radio&port=" + port)
+    await page.goto("/?port=" + port)
     test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")),
       "Browser does not expose RTCPeerConnection")
     const radioState = () => page.evaluate(() => window.radioFixture.state())
@@ -426,13 +426,28 @@ test.describe("radio touch", () => {
 })
 
 test("a matching codec meter aligns with the real receiving audio track", async ({ page }) => {
+  await verifyReceiverMeter(page, false)
+})
+
+test("Diagnostics aligns a matching codec meter after same-port navigation", async ({ page }) => {
+  await verifyReceiverMeter(page, true)
+})
+
+async function verifyReceiverMeter(page, navigate) {
   const streamHref = "/api/v1/status/stream/"
+  const ownership = []
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname
+    if ((path === collection && request.method() === "POST") || (path === member && request.method() === "DELETE")) {
+      ownership.push(request.method())
+    }
+  })
   let stream
   await page.routeWebSocket("**" + streamHref + "**", socket => { stream = socket })
   await installRadio(page, { statusSnapshot: (_selection, snapshot) => ({
     ...snapshot, _links: { "rpt:status-stream": { href: streamHref } },
   }) })
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto((navigate ? "/?port=" : "/?view=diagnostics&port=") + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await page.getByRole("button", { name: "Connect to transmit", exact: true }).click()
   await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
@@ -444,6 +459,16 @@ test("a matching codec meter aligns with the real receiving audio track", async 
   test.skip(!observation, "Browser does not report a track RTP timestamp")
 
   const anchor = await page.evaluate(() => window.radioFixture.sendAnchor())
+  if (navigate) {
+    const radioStream = stream
+    const audio = page.getByRole("region", { name: "Radio connection" }).locator("audio")
+    const received = await audio.evaluateHandle(element => element.srcObject)
+    await page.getByRole("navigation").getByRole("link", { name: "Diagnostics", exact: true }).press("Enter")
+    await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeFocused()
+    await expect.poll(() => stream !== radioStream).toBe(true)
+    expect(await audio.evaluate((element, before) => element.srcObject === before, received)).toBe(true)
+    await received.dispose()
+  }
   const correlation = { anchor, binding: anchor.binding, direction: "egress", track: "audio", quality: "valid" }
   const chain = "link:webrtc:fixture-binding:egress"
   const stage = "opus_encoder_input"
@@ -452,12 +477,14 @@ test("a matching codec meter aligns with the real receiving audio track", async 
     chain_id: chain, graph_generation: generation, sample_rate_hz: 48000, media_correlation: correlation,
     stages: [{ id: stage, state: "active", signals: ["mono"] }],
   }
-  const topics = new URL(stream.url()).searchParams.get("topics").split(",")
+  const selection = new URL(stream.url()).searchParams
+  const topics = selection.get("topics").split(",")
+  expect(selection.getAll("port")).toEqual([port])
   stream.send(JSON.stringify({
     boot_id: "test-boot", type: "snapshot", seq: "1", data: {
       snapshot_id: "receiver-meter", boot_id: "test-boot", state_cursor: "1", monotonic_ms: "1000",
       observed_at: null, page_index: 0, complete: true, active_revision: "test-1",
-      selection: { site: false, ports: [port], topics },
+      selection: { site: selection.get("site") === "true", ports: [port], topics },
       status: { ports: { [port]: {
         identity: { id: port, key: "two-meters" }, graphs: { [chain]: graph },
       } } },
@@ -491,19 +518,22 @@ test("a matching codec meter aligns with the real receiving audio track", async 
     await expect(aligned).toBeVisible({ timeout: 350 })
     await expect(meter).toHaveAttribute("value", "-17")
   }).toPass({ intervals: [50], timeout: 4000 })
+  expect(ownership).toEqual(["POST"])
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click()
+  await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
+  await expect(page.getByText("Playback alignment unavailable.", { exact: true })).toBeVisible()
+  await expect.poll(() => ownership).toEqual(["POST", "DELETE"])
   stream.send(JSON.stringify({
     boot_id: "test-boot", type: "event", seq: String(++sequence), state_cursor: "2",
     monotonic_ms: String(measured), scope: { port_id: port },
     subject: { type: "graph", id: chain, generation }, operation: "remove", data: {},
   }))
   await expect(meter).toHaveCount(0)
-  await page.getByRole("button", { name: "Disconnect", exact: true }).click()
-  await expect(page.getByText("Disconnected", { exact: true })).toBeVisible()
-})
+}
 
 test("Radio holds PTT on Ctrl+Space and releases when either key is lifted", async ({ page }) => {
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const radio = page.getByRole("region", { name: "Radio connection" })
   const start = radio.getByRole("button", { name: "Push to Talk", exact: true })
@@ -553,7 +583,7 @@ test("Radio holds PTT on Ctrl+Space and releases when either key is lifted", asy
 
 test("Radio uses the recorded PTT shortcut and cancels a held request when the window loses focus", async ({ page }) => {
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const radio = page.getByRole("region", { name: "Radio connection" })
   const change = radio.getByRole("button", { name: "Change push-to-talk shortcut" })
@@ -598,7 +628,7 @@ test("Radio selects audio devices without opening a microphone until connected",
       },
     })
   })
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const radio = page.getByRole("region", { name: "Radio connection" })
   const input = radio.getByRole("combobox", { name: "Microphone input" })
@@ -626,7 +656,7 @@ test("Radio selects audio devices without opening a microphone until connected",
 
 test("recorded Space does not replace the focused shortcut button's ordinary activation", async ({ page }) => {
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   const radio = page.getByRole("region", { name: "Radio connection" })
   const change = radio.getByRole("button", { name: "Change push-to-talk shortcut" })
   await change.press("Enter")
@@ -641,7 +671,7 @@ test("recorded Space does not replace the focused shortcut button's ordinary act
 
 test("optional toggle permits click-only activation and releases when Push to Talk loses focus", async ({ page }) => {
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   const radio = page.getByRole("region", { name: "Radio connection" })
   const state = () => page.evaluate(() => window.radioFixture.state())
   await radio.getByRole("button", { name: "Connect to transmit" }).click()
@@ -669,7 +699,7 @@ test("Radio uses system audio when the browser cannot enumerate or route devices
     Object.defineProperty(navigator.mediaDevices, "enumerateDevices", { value: undefined })
     Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", { value: undefined })
   })
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   const radio = page.getByRole("region", { name: "Radio connection" })
   await expect(radio.getByText("Choose your speaker in your system sound settings.")).toBeVisible()
   await expect(radio.getByRole("combobox", { name: "Speaker output" })).toHaveCount(0)

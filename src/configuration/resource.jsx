@@ -118,10 +118,10 @@ function SecretEdit({ field, flags, create, name, t, fieldMessages, clearFieldEr
   </fieldset>;
 }
 
-function Review({ patch, label, profile, t }) {
+function Review({ patch, label, profile, t, Heading }) {
   const reference = t('config-controller-reference');
   return <section>
-    <h3>{t('config-draft-review')}</h3>
+    <Heading>{t('config-draft-review')}</Heading>
     <ul>
       {patch.map(({ op, path, value }) => {
         const key = path.split('/').at(-1).replaceAll('~1', '/').replaceAll('~0', '~');
@@ -135,10 +135,10 @@ function Review({ patch, label, profile, t }) {
   </section>;
 }
 
-function Difference({ rows, t, heading = 'config-stale-current' }) {
+function Difference({ rows, t, Heading, heading = 'config-stale-current' }) {
   const reference = t('config-controller-reference');
   return <section>
-    <h3>{t(heading)}</h3>
+    <Heading>{t(heading)}</Heading>
     {rows.length ? <dl>{rows.map(({ path, value }) => <div key={path}>
       <dt><code>{path.split('/').map(token => publicSettingText(token, reference)).join('/')}</code></dt>
       <dd>{value === undefined ? t('config-not-set') : <pre>{publicSettingPreview(value, reference, 2)}</pre>}</dd>
@@ -261,7 +261,7 @@ function fieldMessage(input, t) {
   return t('config-invalid-format');
 }
 
-export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback }) {
+export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, DetailHeading }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const secretFields = credentialFields(info.schema);
   const showSecrets = create || profile?.endsWith('-credentials');
@@ -477,10 +477,10 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     </button>}
     {fallback && <p role="alert">{t('config-fallback')}</p>}
     {comparisonBlocked && !stale && <p role="alert">{t('config-defaults-unavailable')}</p>}
-    {latest && <Difference rows={draftPatch(baseline, latest.local).filter(({ path }) =>
+    {latest && <Difference Heading={DetailHeading} rows={draftPatch(baseline, latest.local).filter(({ path }) =>
       info.context?.scope !== 'site' || !portOnlySetting(path, bindings, true))} t={t} />}
     {latest && siteEffective && latest.readings.siteEffective &&
-      <Difference rows={draftPatch(siteFields, effectiveDocument(latest.readings.siteEffective))
+      <Difference Heading={DetailHeading} rows={draftPatch(siteFields, effectiveDocument(latest.readings.siteEffective))
         .filter(({ path }) => !portOnlySetting(path, bindings, true))}
         heading="config-stale-site-defaults" t={t} />}
     {(stale || comparisonBlocked) && <button type="button" aria-disabled={busy} onClick={event => {
@@ -515,7 +515,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
           field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}
           clearFieldError={updateFieldError}
           name={label({ profile, pointer: pointer(field.tokens), key: field.key }) ?? t('config-credential')} />)}</div>}
-        {review && (patch.length > 0 || showSecrets) && <Review patch={patch} t={t} label={label} profile={profile} />}
+        {review && (patch.length > 0 || showSecrets) && <Review Heading={DetailHeading} patch={patch} t={t} label={label} profile={profile} />}
         {review && showSecrets && <p>{t('config-credential-confirm')}</p>}
         {review && <p>{t('config-change-impact')}</p>}
         {edits.some(edit => edit.reset) && <p>{t('config-reset-defaults-staged')}</p>}

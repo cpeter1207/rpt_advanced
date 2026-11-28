@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createHalClient } from "./hal/client.js";
-import { useStatus, Overview, Diagnostics, RadioStatus } from "./status/index.jsx";
+import { useStatus, Overview, Diagnostics } from "./status/index.jsx";
+import { FrontPanel } from "./front-panel/index.jsx";
 import { RadioConnection } from "./webrtc/index.jsx";
 import { createLocalization } from "./localization.js";
 import { browserIceServers } from "./ice-config.js";
@@ -80,11 +81,18 @@ function Console() {
   }, [api, retry, signedOut]);
 
   useEffect(() => {
-    const pop = () => {
-      setRoute(readLocation(location.search));
+    const syncLocation = (popstate = false) => {
+      const query = new URLSearchParams(location.search);
+      const legacyRadio = query.get("view") === "radio";
+      if (!popstate && !legacyRadio) return;
+      const next = readLocation(query);
+      if (legacyRadio) history.replaceState(history.state, "", locationFor(next) + location.hash);
+      setRoute(next);
       setPortUnavailable(false);
       setFocusRevision((revision) => revision + 1);
     };
+    const pop = () => syncLocation(true);
+    syncLocation();
     window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);
   }, []);
@@ -136,6 +144,7 @@ function Console() {
   }, [api, entry, updatePorts]);
 
   const { scope } = route;
+  const reportMedia = useCallback((value) => setMedia(value && { scope, value }), [scope]);
   const port = resources?.ports.find(({ body }) => body.id === scope);
   const visibleScope = port ? scope : "site";
   const { view } = normalizeRoute({ view: route.view, scope: visibleScope });
@@ -250,9 +259,10 @@ function Console() {
           setRetry((value) => value + 1);
         }}>{t("console-retry")}</button>
       </div>}
-      {!signedOut && resources && <div className={view === "radio" ? "radio-layout" : "view-content"}>
+      {!signedOut && resources && <div className="view-content">
         {port && <div className="console-panel" key={scope}>
-          <RadioConnection {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={setMedia}
+          <FrontPanel status={activity} portId={port.body.id} locale={statusLocale} t={t} />
+          <RadioConnection {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={reportMedia}
             onUnauthorized={onUnauthorized} />
           <Suspense fallback={null}>
             <RadioDtmf {...props} portId={port.body.id} status={portDocument} />
@@ -260,7 +270,6 @@ function Console() {
         </div>}
         <div className="view-content">
           {view === "overview" && <Overview {...statusProps} portResources={resources.ports} />}
-          {view === "radio" && (port ? <RadioStatus {...statusProps} media={media} /> : <p>{t("console-select-radio")}</p>)}
           {view === "connections" && <>
             <Diagnostics {...statusProps} api={api} portResource={port} mode="connections" />
             <Suspense fallback={<p>{t("console-loading")}</p>}>
@@ -270,7 +279,8 @@ function Console() {
           {view === "configuration" && <Suspense fallback={<p>{t("console-loading")}</p>}>
             <Configuration key={scope} {...props} onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
           </Suspense>}
-          {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port} />}
+          {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port}
+            media={media?.scope === scope ? media.value : null} />}
         </div>
       </div>}
     </main>

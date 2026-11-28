@@ -4,7 +4,7 @@ import { installRadio, port } from "./radio-fixture.js"
 test("Radio Connect to transmit paints a high-contrast focus indicator with enlarged text", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await page.evaluate(() => { document.documentElement.style.fontSize = "200%" })
 

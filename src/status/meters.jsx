@@ -9,7 +9,7 @@ const stageNames = new Set([
   'local_ring_output', 'station_input', 'voice', 'telemetry_input', 'telemetry', 'incoming_text',
   'regeneration', 'programme', 'radio_transmit_dsp', 'signaling', 'device_output', 'decoded',
   'jitter_resample', 'provider_dsp_output', 'native_ring_output', 'provider_dsp_pcm_output',
-  'station_mix_input', 'mix_minus', 'opus_encoder_input', 'rtp_transport',
+  'station_mix_input', 'link_mix_input', 'mix_minus', 'opus_encoder_input', 'rtp_transport',
 ]);
 
 function formatLevel(key, reading, display) {
@@ -74,11 +74,9 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
     ? playbackLevels(raw, timing ?? { quality: pausedAt == null && timeline && raw ? 'pending' : 'unaligned' })
     : { reading: raw });
   const { reading, alignment } = levels;
-  const age = frozen?.age ?? readingAge(view, reading, now);
-  const quality = frozen?.quality ?? meterQuality(reading, age, stale);
+  const quality = frozen?.quality ?? meterQuality(reading, readingAge(view, reading, now), stale);
   const entries = levelKeys.filter((key, index) => index < 4 || Object.hasOwn(reading ?? {}, key))
     .map((key) => [field(key), formatLevel(key, reading, display)]);
-  if (reading && age !== null) entries.push([t('status-age'), display.formatAge(age)]);
   if (reading?.signal_state && quality !== 'silence') {
     entries.push([field('signal_state'), text('signal_state', reading.signal_state)]);
   }
@@ -111,10 +109,11 @@ export function Meters({ cut, portId, stale, pausedAt, display, media }) {
         <meter id={meterId} min={-60} max={0} value={Math.min(0, Math.max(-60, peak ?? -60))}
           aria-valuetext={formatLevel('peak_dbfs', reading, display)} />
       </div>}
-      <StatusTable caption={t('status-meter-readings')} entries={entries} display={display} />
+      <StatusTable caption={t('status-meter-readings')} entries={entries} display={display}
+        headers={['status-column-meter', 'status-column-level']} />
       {notice && <p role={quality === 'fault' ? 'alert' : undefined}>{notice}</p>}
       <button type="button" aria-pressed={Boolean(frozen)} onClick={() => {
-        setFrozen(frozen ? null : { cut, levels, age, quality });
+        setFrozen(frozen ? null : { cut, levels, quality });
       }}>{t('status-freeze-meters')}</button>
       <button type="button" onClick={readCurrentLevels}>{t('status-read-levels')}</button>
     </> : <p>{t('status-no-stages')}</p>}

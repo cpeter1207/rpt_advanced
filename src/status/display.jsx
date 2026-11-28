@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { readingAge } from './levels.js';
 import { decimal } from './wire.js';
 import { containsUuid, isUuid } from '../display-names.js';
 
@@ -26,15 +25,11 @@ export function useDisplay({ t, label, locale = 'en-US' }) {
     }
     return label?.({ key, value }) ?? value;
   };
-  const formatAge = milliseconds => {
-    const age = Math.round(milliseconds / 100) / 10;
-    return t('status-age-value', { age, value: number.format(age) });
-  };
-  return { t, field, text, number, formatAge };
+  return { t, field, text, number };
 }
 
-/** Refresh age independently of wire events without creating live-region text. */
-export function useClock(interval = 1_000, pausedAt) {
+/** Refresh the meter freshness clock independently of wire events. */
+export function useClock(interval, pausedAt) {
   const [now, setNow] = useState(() => performance.now());
   useEffect(() => {
     if (pausedAt != null) return;
@@ -44,12 +39,13 @@ export function useClock(interval = 1_000, pausedAt) {
   return pausedAt ?? now;
 }
 
-export function StatusTable({ caption, visibleCaption, entries, display }) {
+export function StatusTable({ caption, visibleCaption, entries, display, headers = ['status-column-detail'] }) {
+  const [labelHeader, valueHeader] = headers;
   return <table className="status-table">
     <caption>{visibleCaption ? caption : <span className="status-table-caption">{caption}</span>}</caption>
     <thead><tr>
-      <th scope="col">{display.t('status-observation')}</th>
-      <th scope="col">{display.field('value')}</th>
+      <th scope="col">{display.t(labelHeader)}</th>
+      <th scope="col">{valueHeader ? display.t(valueHeader) : display.field('value')}</th>
     </tr></thead>
     <tbody>{entries.map(([name, value, key = name]) => <tr key={key}>
       <th scope="row">{name}</th><td>{value}</td>
@@ -59,10 +55,10 @@ export function StatusTable({ caption, visibleCaption, entries, display }) {
 
 export function isStatusObservation(key) {
   return !containsUuid(key) && !key.split('_').includes('quality') && key !== 'window'
-    && key !== 'window_ms' && !key.endsWith('_window_ms');
+    && key !== 'window_ms' && !key.endsWith('_window_ms') && key !== 'age' && key !== 'age_ms';
 }
 
-export function Fields({ record, fields, display, caption, visibleCaption = false }) {
+export function Fields({ record, fields, display, caption, visibleCaption = false, headers }) {
   const keys = fields ?? Object.keys(record ?? {});
   const visible = keys.filter((key) => {
     const value = record?.[key];
@@ -71,15 +67,14 @@ export function Fields({ record, fields, display, caption, visibleCaption = fals
   });
   if (!visible.length) return visibleCaption ? <strong>{caption}</strong> : null;
   const entries = visible.map((key) => [display.field(key), display.text(key, record[key]), key]);
-  return <StatusTable caption={caption} visibleCaption={visibleCaption} entries={entries} display={display} />;
+  return <StatusTable caption={caption} visibleCaption={visibleCaption} entries={entries} display={display}
+    headers={headers} />;
 }
 
 export function Feed({ status, display, showLiveMessage = true }) {
   const { t } = display;
   const { cut, latestCut, phase, telemetryFault, pausedAt, refresh, togglePause } = status;
   const paused = pausedAt != null;
-  const now = useClock(1_000, pausedAt);
-  const age = readingAge(cut, cut, now);
   const receiverFault = Object.values(latestCut?.status?.ports ?? {})
     .some(port => port.radio_signals?.source?.quality === 'fault');
   const [refreshing, setRefreshing] = useState(false);
@@ -91,12 +86,10 @@ export function Feed({ status, display, showLiveMessage = true }) {
   }, [phase, refreshing, t]);
   const feedback = t(`status-feed-${phase}`);
   const failure = phase === 'stale' || phase === 'denied';
-  const showAge = age != null && (paused || phase !== 'live');
   const showFeedback = (showLiveMessage || phase !== 'live') && (!paused || failure || phase === 'loading');
   return <div className="status-feed">
     {showFeedback && <p role={failure ? 'alert' : undefined}>{feedback}</p>}
     {paused && <p>{t('status-feed-paused')}</p>}
-    {showAge && <p>{display.formatAge(age)}</p>}
     {cut && <button type="button" onClick={togglePause}>
       {t(paused ? 'status-resume' : 'status-pause')}
     </button>}

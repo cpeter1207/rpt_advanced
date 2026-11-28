@@ -1014,9 +1014,11 @@ test('mailbox hash validation retains the masked edit and blocks review before a
 test('live connection actions preserve the typed target and follow the receipt', async ({ page }) => {
   const { operations } = await installPortManagement(page);
   await page.goto('/?view=connections&port=' + portId);
-  for (const caption of ['000521', 'Unnamed peer', 'Unnamed call']) {
+  for (const [caption, header] of [
+    ['000521', 'Peer detail'], ['Unnamed peer', 'Peer detail'], ['Unnamed call', 'Call detail'],
+  ]) {
     const table = page.getByRole('table', { name: caption, exact: true });
-    await expect(table.getByRole('columnheader')).toHaveText(['Observation', 'Value']);
+    await expect(table.getByRole('columnheader')).toHaveText([header, 'Value']);
     await expect(table.getByRole('rowheader', { name: 'Active', exact: true })).toBeVisible();
   }
   await expect(page.getByRole('main')).not.toContainText(bootId);
@@ -1044,9 +1046,11 @@ test('live connection actions preserve the typed target and follow the receipt',
   await page.keyboard.press('Enter');
   await expect(submit).toBeFocused();
   expect(operations).toHaveLength(0);
-  await page.getByRole('button', { name: 'Submit action' }).click();
+  await page.keyboard.press('Enter');
   await expect(page.getByText(/Operation state.*Submitted/)).toBeVisible();
   await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  await expect(review).toBeFocused();
+  await expect(page.getByRole('status').filter({ hasText: /Operation state.*Completed/ })).toHaveCount(0);
   await expect(page.getByRole('main')).not.toContainText(bootId);
   expect(operations).toHaveLength(1);
   expect(operations[0]).toMatchObject({
@@ -1056,9 +1060,10 @@ test('live connection actions preserve the typed target and follow the receipt',
   });
   expect(operations[0].path.slice(requestPath.length)).toMatch(/^[0-9a-f-]{36}\/$/);
   await parameter.fill('000522');
-  await page.getByRole('button', { name: 'Review action' }).click();
-  await page.getByRole('button', { name: 'Submit action' }).click();
-  await expect(page.getByRole('alert')).toContainText('controller denied this request');
+  await review.press('Enter');
+  await expect(submit).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('alert').getByText('The controller denied this request.', { exact: true })).toBeFocused();
   await expect(page.getByText(/Operation state.*Completed/)).toHaveCount(0);
   expect(operations).toHaveLength(2);
 });
@@ -1104,8 +1109,20 @@ test('refreshing connections updates peer and call tables while preserving a rev
   await expect(submit).toBeEnabled();
   expect(writes).toEqual([]);
 
-  await submit.press('Enter');
+  const settle = Promise.withResolvers();
+  await page.route(url => url.pathname.startsWith(requestPath), async route => {
+    if (route.request().method() === 'GET') await settle.promise;
+    return route.fallback();
+  });
+  try {
+    await submit.press('Enter');
+    await expect(page.getByText(/Operation state.*Submitted/)).toBeVisible();
+    await refresh.focus();
+  } finally {
+    settle.resolve();
+  }
   await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  await expect(refresh).toBeFocused();
   expect(writes).toEqual(['PUT']);
   expect(operations).toHaveLength(1);
   expect(operations[0].body).toEqual({
@@ -1184,7 +1201,7 @@ test('live actions require a new review when the active revision or owner change
 test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) => {
   const { operations } = await installPortManagement(page, undefined, { dtmf: true });
   const sequence = '*806#*355553#';
-  await page.goto('/?view=radio&port=' + portId);
+  await page.goto('/?port=' + portId);
   const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
   const send = page.getByRole('button', { name: 'Send DTMF', exact: true });
   await digits.fill('*806#,bad');
@@ -1212,7 +1229,7 @@ test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) =
 
 test('Radio declines DTMF when the active owner changed', async ({ page }) => {
   const { operations, updateOwner } = await installPortManagement(page, undefined, { dtmf: true });
-  await page.goto('/?view=radio&port=' + portId);
+  await page.goto('/?port=' + portId);
   const digits = page.getByRole('textbox', { name: 'DTMF sequence', exact: true });
   await digits.fill('*806#');
   updateOwner({ revision: 2, generation: 4 });
@@ -1231,7 +1248,7 @@ test('Radio declines DTMF when the active owner changed', async ({ page }) => {
 test('Radio omits DTMF when the operation profile does not advertise it', async ({ page }) => {
   const { operations } = await installPortManagement(page);
   const discovery = page.waitForResponse(response => new URL(response.url()).pathname === schemaPath('operation'));
-  await page.goto('/?view=radio&port=' + portId);
+  await page.goto('/?port=' + portId);
   await discovery;
   await expect(page.getByRole('textbox', { name: 'DTMF sequence', exact: true })).toHaveCount(0);
   expect(operations).toHaveLength(0);

@@ -1,7 +1,7 @@
 /** Scoped HAL status snapshots and the read-only rptadv.status.v1 stream. */
 const topicsForView = {
   overview: ['radio', 'equipment'],
-  radio: ['radio', 'telemetry', 'meters'],
+  configuration: [],
   connections: ['links', 'phone_patch'],
   diagnostics: ['links', 'phone_patch', 'equipment', 'resources', 'diagnostics', 'meters'],
 };
@@ -14,10 +14,12 @@ export function decimal(value) {
   return number <= (1n << 64n) - 1n ? number : null;
 }
 
-/** Select streams only for views with live observations. */
+/** Include the front panel observations whenever a port is selected. */
 export function statusSelection({ portId, portIds = [], view }) {
-  const topics = own(topicsForView, view);
-  if (!topics) return null;
+  const viewTopics = own(topicsForView, view);
+  if (!viewTopics || (!portId && view === 'configuration')) return null;
+  const panelTopics = view === 'diagnostics' ? ['radio', 'meters', 'telemetry'] : ['radio', 'meters'];
+  const topics = portId ? [...new Set([...viewTopics, ...panelTopics])] : viewTopics;
   const ports = portId ? [portId] : view === 'overview' ? [...new Set(portIds)] : [];
   return { site: !portId || view === 'overview' || view === 'diagnostics', ports, topics };
 }

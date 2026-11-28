@@ -1,20 +1,28 @@
 import { decimal, meterKey } from './wire.js';
 
+function describeStage(port, graph, stage, signal) {
+  const coordinate = { chain_id: graph.chain_id, stage_id: stage.id, signal, ...stage.measurement_ref };
+  const reading = port.meters?.[meterKey(coordinate)];
+  const sourceGraph = port.graphs[coordinate.chain_id] ?? graph;
+  const generation = coordinate.graph_generation ?? sourceGraph.graph_generation;
+  return {
+    graph, stage, signal, sourceGraph,
+    reading: reading?.graph_generation === generation ? reading : undefined,
+    key: meterKey({ chain_id: graph.chain_id, stage_id: stage.id, signal }),
+  };
+}
+
 /** Return stages (including unavailable taps) and current reading references for one port. */
 export function meterStages(port) {
-  const graphs = port?.graphs ?? {};
-  return Object.values(graphs).flatMap((graph) => (graph.stages ?? []).flatMap((stage) =>
-    (stage.signals?.length ? stage.signals : ['mono']).map((signal) => {
-      const coordinate = { chain_id: graph.chain_id, stage_id: stage.id, signal, ...stage.measurement_ref };
-      const reading = port.meters?.[meterKey(coordinate)];
-      const sourceGraph = graphs[coordinate.chain_id] ?? graph;
-      const generation = coordinate.graph_generation ?? sourceGraph.graph_generation;
-      return {
-        graph, stage, signal, sourceGraph,
-        reading: reading?.graph_generation === generation ? reading : undefined,
-        key: meterKey({ chain_id: graph.chain_id, stage_id: stage.id, signal }),
-      };
-    })));
+  return Object.values(port?.graphs ?? {}).flatMap(graph => (graph.stages ?? []).flatMap(stage =>
+    (stage.signals?.length ? stage.signals : ['mono']).map(signal => describeStage(port, graph, stage, signal))));
+}
+
+/** Look up a named tap without enumerating unrelated peer graphs. */
+export function meterReading(port, chain, stageId) {
+  const graph = port?.graphs?.[chain];
+  const stage = graph?.stages?.find(({ id }) => id === stageId);
+  return stage && describeStage(port, graph, stage, 'mono').reading;
 }
 
 /** Convert the estimated service-clock age to a display value. */

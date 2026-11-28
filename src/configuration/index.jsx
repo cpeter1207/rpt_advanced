@@ -43,14 +43,16 @@ const rosterFields = ['type', 'direction', 'state', 'phase', 'mode', 'muted', 'a
 
 function ConnectionsTable({ rows, title, t, label }) {
   const display = useDisplay({ t, label });
+  const calls = title === 'connections-calls';
   return <section>
     <h3>{t(title)}</h3>
     {!rows.length && <p>{t('connections-no-active')}</p>}
     {rows.map((row, index) => {
       const { node, call_id: call, media_binding: binding } = row;
-      const caption = entityName(row) ?? t(title === 'connections-calls' ? 'status-unnamed-call' : 'status-unnamed-peer');
+      const caption = entityName(row) ?? t(calls ? 'status-unnamed-call' : 'status-unnamed-peer');
       return <Fields key={binding ?? call ?? (row.type + ':' + (node ?? index))}
-        caption={caption} visibleCaption display={display} record={row} fields={rosterFields} />;
+        caption={caption} headers={[calls ? 'status-column-call' : 'status-column-peer']}
+        visibleCaption display={display} record={row} fields={rosterFields} />;
     })}
   </section>;
 }
@@ -84,13 +86,17 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
   const [reviewed, setReviewed] = useState(null);
   const action = useRef(null);
   const submitButton = useRef(null);
+  const returnToSubmit = useRef(false);
   useEffect(() => () => action.current?.abort(), []);
   useEffect(() => {
+    if (busy) return;
+    const restore = reviewed || returnToSubmit.current;
+    returnToSubmit.current = false;
     const button = submitButton.current;
-    if (!busy && reviewed && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
+    if (!error && restore && button && button.ownerDocument.activeElement === button.ownerDocument.body) {
       button.focus();
     }
-  }, [busy, reviewed]);
+  }, [busy, error, reviewed]);
   const submit = async event => {
     event.preventDefault();
     if (!draft.action?.action || busy) return;
@@ -100,6 +106,8 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
     setBusy(true);
     setError(null);
     if (reviewed) {
+      const button = submitButton.current;
+      returnToSubmit.current = button === button?.ownerDocument.activeElement;
       setReviewed(null);
       setReceipt(null);
     }

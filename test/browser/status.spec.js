@@ -12,7 +12,7 @@ const measurement = (peak, time) => ({
   peak_dbfs: peak, peak_hold_dbfs: peak, rms_dbfs: peak - 3, lufs: peak - 5,
 });
 
-test("radio freezes and reads a complete meter set and reconnects after a stream gap", async ({ page }) => {
+test("Diagnostics freezes and reads a complete meter set and reconnects after a stream gap", async ({ page }) => {
   const streams = [];
   await page.routeWebSocket("**" + streamHref + "**", (socket) => {
     streams.push(socket);
@@ -23,7 +23,7 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
         snapshot_id: "stream-cut", boot_id: "test-boot", state_cursor: "1",
         monotonic_ms: "1000", observed_at: null, page_index: 0, complete: true,
         active_revision: "test-1", selection: {
-          site: false, ports: [port], topics: url.searchParams.get("topics").split(","),
+          site: url.searchParams.get("site") === "true", ports: [port], topics: url.searchParams.get("topics").split(","),
         },
         status: {
           ports: { [port]: {
@@ -40,11 +40,11 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   });
   await installFixture(page, { statusSnapshot: (selection, snapshot) => selection.ports.includes(port)
     ? { ...snapshot, _links: { "rpt:status-stream": { href: streamHref } } } : snapshot });
-  await page.goto("/?view=radio&port=" + port);
+  await page.goto("/?view=diagnostics&port=" + port);
   const peak = page.getByRole("meter");
   await expect(peak).toHaveAttribute("value", "-20");
   const meterReadings = page.getByRole("table", { name: "Audio meter readings" });
-  await expect(meterReadings.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(meterReadings.getByRole("columnheader")).toHaveText(["Meter", "Level"]);
   await expect(meterReadings.getByRole("rowheader", { name: "Quality", exact: true })).toHaveCount(0);
   const peakRow = meterReadings.getByRole("row").filter({
     has: page.getByRole("rowheader", { name: "Peak (dBFS)", exact: true }),
@@ -65,7 +65,7 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await expect(meterAnnouncements).toContainText("Reading");
   await expect(meterAnnouncements).toContainText(/Peak \(dBFS\)[\s\u2068\u2069]+-20/);
   await expect(meterAnnouncements).toContainText(/RMS audio level \(dBFS\)[\s\u2068\u2069]+-23/);
-  await expect(meterAnnouncements).not.toContainText(/\bQuality\b/);
+  await expect(meterAnnouncements).not.toContainText(/\b(?:Age|Quality|seconds? old)\b/);
   const captured = await meterAnnouncements.textContent();
   await freeze.press("Space");
   await expect(peak).toHaveAttribute("value", "-10");
@@ -80,7 +80,8 @@ test("radio freezes and reads a complete meter set and reconnects after a stream
   await expect(peak).toHaveAttribute("value", "-10");
   await expect.poll(() => streams.length).toBe(2);
   await expect(peak).toHaveAttribute("value", "-20");
-  await expect(page.getByText("Live status connected.", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Front panel", exact: true })
+    .getByText("Live status connected.", { exact: true })).toHaveCount(0);
 });
 
 async function liveStatus(page) {
@@ -146,7 +147,7 @@ test("Radio keeps expired PTT and RX feedback and transmit policy marked until t
       return snapshot;
     },
   });
-  await page.goto("/?view=radio&port=" + port);
+  await page.goto("/?view=diagnostics&port=" + port);
   await expect.poll(() => Boolean(stream)).toBe(true);
 
   const read = (table, name) => page.getByRole("table", { name: table, exact: true }).getByRole("row").filter({
@@ -154,6 +155,13 @@ test("Radio keeps expired PTT and RX feedback and transmit policy marked until t
   }).getByRole("cell");
   const requested = read("Transmit", "PTT requested");
   const observed = read("Transmit", "Observed PTT");
+  for (const [name, headers] of [
+    ["Receive", ["Signal", "Reading"]],
+    ["Transmit", ["Signal", "Reading"]],
+    ["Transmit policy", ["Condition", "State"]],
+  ]) {
+    await expect(page.getByRole("table", { name, exact: true }).getByRole("columnheader")).toHaveText(headers);
+  }
   const rendered = read("Transmit", "Rendered PTT");
   const serviced = read("Transmit", "Serviced PTT");
   const qualified = read("Receive", "Qualified carrier");
@@ -235,7 +243,7 @@ test("Radio announces failures without reading routine telemetry or changing foc
       return snapshot;
     },
   });
-  await page.goto("/?view=radio&port=" + port);
+  await page.goto("/?view=diagnostics&port=" + port);
   await expect.poll(() => Boolean(stream)).toBe(true);
 
   const main = page.getByRole("main");
@@ -261,7 +269,7 @@ test("Radio announces failures without reading routine telemetry or changing foc
   playback("14", false);
   await expect(main.getByRole("heading", { name: "Public telemetry" })).toBeVisible();
   const table = main.getByRole("table", { name: /Telemetry.*14/ });
-  await expect(table.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(table.getByRole("columnheader")).toHaveText(["Telemetry detail", "Value"]);
   await expect(table.getByRole("cell", { name: "Queued", exact: false })).toBeVisible();
   await expect(main.getByRole("alert")).toHaveCount(0);
 
@@ -579,16 +587,17 @@ test("site and port summaries expose named native tables with row headers", asyn
   });
   await page.goto("/");
   const controller = page.getByRole("table", { name: "Controller health" });
-  await expect(controller.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(controller.getByRole("columnheader")).toHaveText(["Indicator", "Value"]);
   await expect(controller.getByRole("rowheader", { name: "Active revision" })).toHaveAttribute("scope", "row");
   await expect(controller.getByRole("cell")).toHaveText("test-1");
   const summary = page.getByRole("table", { name: "2 m repeater", exact: true });
+  await expect(summary.getByRole("columnheader")).toHaveText(["Indicator", "Value"]);
   await expect(summary.getByRole("rowheader", { name: "Observed PTT" })).toBeVisible();
   await expect(summary.getByRole("cell")).toHaveText("No");
 
   for (const [table, spokenOrder] of [
-    [controller, /Controller health.*column\s*header, Observation.*column\s*header, Value.*row\s*header, Active revision.*\btest-1\b/is],
-    [summary, /2 m repeater.*column\s*header, Observation.*column\s*header, Value.*row\s*header, Observed PTT.*\bNo\b/is],
+    [controller, /Controller health.*column\s*header, Indicator.*column\s*header, Value.*row\s*header, Active revision.*\btest-1\b/is],
+    [summary, /2 m repeater.*column\s*header, Indicator.*column\s*header, Value.*row\s*header, Observed PTT.*\bNo\b/is],
   ]) {
     const spoken = await table.evaluate(async element => {
       const { readStructure } = await import("/test/browser/reader.js");
@@ -662,7 +671,7 @@ test("diagnostics shows accessible scoped observations without horizontal overfl
   await expect(page.getByRole("heading", { name: "Site resources" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "radio0" })).toBeVisible();
   const bandwidth = page.getByRole("table", { name: /Network interface.*radio0/ });
-  await expect(bandwidth.getByRole("columnheader")).toHaveText(["Observation", "Value"]);
+  await expect(bandwidth.getByRole("columnheader")).toHaveText(["Direction", "Rate"]);
   await expect(bandwidth.getByRole("rowheader", { name: "Received bandwidth (bit/s)" })).toBeVisible();
   await expect(bandwidth.getByRole("rowheader", { name: "Transmitted bandwidth (bit/s)" })).toBeVisible();
   await expect(bandwidth.getByRole("cell", { name: "64,000" })).toBeVisible();
@@ -727,6 +736,7 @@ test("connections names registrations from port accounts and recovers account la
   await expect(page.getByRole("heading", { name: "Account registrations" })).toBeVisible();
   for (const service of ["AllStarLink", /EchoLink.*County dispatch/, "EchoLink", "PhonePatch"]) {
     const observed = page.getByRole("table", { name: service, exact: typeof service === "string" });
+    await expect(observed.getByRole("columnheader")).toHaveText(["Registration detail", "Value"]);
     await expect(observed.getByRole("rowheader", { name: "Registered", exact: true })).toBeVisible();
   }
 

@@ -1,0 +1,143 @@
+import { useId } from "react";
+import { useClock } from "../status/display.jsx";
+import { meterQuality, meterReading, readingAge } from "../status/levels.js";
+import "./panel.css";
+
+const receiveMeters = [
+  { label: "local-receive-output", chain: "local_rx", stage: "station_input" },
+  { label: "link-output", chain: "local_tx", stage: "link_mix_input" },
+];
+const transmitMeters = [
+  { label: "voice-telemetry-output", chain: "local_tx", stage: "programme" },
+];
+
+const impairment = new Set(["stale", "fault", "warming"]);
+
+function indicator(value, quality, stale) {
+  if (stale) return "stale";
+  if (impairment.has(quality)) return quality;
+  if (value === true) return "on";
+  if (value === false) return "off";
+  return "unavailable";
+}
+
+function receiveIndicators(port, stale) {
+  const native = port?.radio?.receiver_signaling;
+  const source = port?.radio_signals?.source;
+  const ctcss = native?.ctcss_decode_index;
+  // A valid receiver record reports null for an idle tone decoder. Zero is a tone index.
+  const tonePresent = Number.isInteger(ctcss) ? ctcss >= 0 : ctcss === null ? false : undefined;
+  const vad = indicator(source?.vad?.speech, source?.quality, stale);
+  return [
+    ["cos", indicator(native?.carrier_detected, source?.quality, stale)],
+    ["ctcss", indicator(tonePresent, source?.quality, stale)],
+    ["dcs", indicator(native?.dcs_valid, source?.quality, stale)],
+    ["vad", source?.vad?.mode === "disabled" && !stale && !impairment.has(source?.quality) ? "disabled" : vad],
+  ];
+}
+
+function transmitIndicators(port, stale) {
+  const physical = port?.radio_signals?.physical_transmit;
+  const transmit = port?.radio_signals?.transmit;
+  let tone = indicator(transmit?.ctcss_encoded, transmit?.quality, stale);
+  // Encode requests have their own state when device readback is absent.
+  if (tone === "unavailable") {
+    if (transmit?.ctcss_requested === true) tone = "requested";
+    if (transmit?.ctcss_requested === false) tone = "idle";
+  }
+  return [
+    ["ptt", indicator(physical?.physical_ptt, physical?.quality, stale)],
+    ["ctcss", tone],
+  ];
+}
+
+function Lamp({ state, t }) {
+  return <span className="front-panel-lamp-reading">
+    <span className="front-panel-lamp" data-state={state} aria-hidden="true" />
+    <span>{t("front-panel-" + state)}</span>
+  </span>;
+}
+
+function IndicatorTable({ group, entries, t }) {
+  return <table className="front-panel-table front-panel-indicators">
+    <caption className="status-table-caption">{t("front-panel-" + group + "-indicators")}</caption>
+    <thead><tr>
+      <th scope="col">{t("front-panel-indicator")}</th>
+      <th scope="col">{t("front-panel-state")}</th>
+    </tr></thead>
+    <tbody>{entries.map(([label, state]) => <tr key={label}>
+      <th scope="row">{t("front-panel-" + label)}</th>
+      <td><Lamp state={state} t={t} /></td>
+    </tr>)}</tbody>
+  </table>;
+}
+
+function Level({ value, quality, number, t }) {
+  const fresh = quality === "valid" || quality === "silence";
+  const numeric = fresh && Number.isFinite(value);
+  const label = numeric ? t("front-panel-level", { value: number.format(value) })
+    : t("front-panel-" + (quality === "silence" ? "silence" : impairment.has(quality) ? quality : "unavailable"));
+  return <>
+    <meter aria-hidden="true" min={-60} max={0} value={numeric ? Math.max(-60, Math.min(0, value)) : -60} />
+    <span>{label}</span>
+  </>;
+}
+
+function clippingState(peak, quality) {
+  if (impairment.has(quality)) return quality;
+  if (quality !== "valid" && quality !== "silence") return "unavailable";
+  if (Number.isFinite(peak)) return peak >= 0 ? "clipping" : "clear";
+  return quality === "silence" ? "clear" : "unavailable";
+}
+
+function MeterTable({ group, definition, cut, port, now, stale, number, t }) {
+  return <table className="front-panel-table front-panel-meters">
+    <caption className="status-table-caption">{t("front-panel-" + group + "-meters")}</caption>
+    <thead><tr>
+      <th scope="col">{t("front-panel-meter")}</th>
+      <th scope="col">{t("front-panel-rms")}</th>
+      <th scope="col">{t("front-panel-peak")}</th>
+      <th scope="col">{t("front-panel-clipping")}</th>
+    </tr></thead>
+    <tbody>{definition.map(({ label, chain, stage }) => {
+      const reading = meterReading(port, chain, stage);
+      const quality = meterQuality(reading, readingAge(cut, reading, now), stale);
+      const peak = reading?.peak_hold_dbfs;
+      // The producer counts a clipped sample at full scale. Its held peak bounds
+      // the indicator to the producer's hold interval, even after joining a feed.
+      const clip = clippingState(peak, quality);
+      return <tr key={label}>
+        <th scope="row">{t("front-panel-" + label)}</th>
+        <td><Level value={reading?.rms_dbfs} quality={quality} number={number} t={t} /></td>
+        <td><Level value={peak} quality={quality} number={number} t={t} /></td>
+        <td><Lamp state={clip} t={t} /></td>
+      </tr>;
+    })}</tbody>
+  </table>;
+}
+
+/** The compact, always-current observations above the shared port controls. */
+export function FrontPanel({ status, portId, locale, t }) {
+  const title = useId();
+  const cut = status.latestCut;
+  const port = cut?.status?.ports?.[portId];
+  const stale = status.phase === "stale";
+  const now = useClock(250);
+  const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+  const props = { cut, port, now, stale, number, t };
+  return <section className="front-panel" aria-labelledby={title}>
+    <h2 id={title}>{t("front-panel-title")}</h2>
+    <div className="front-panel-sections">
+      <section>
+        <h3>{t("front-panel-receive")}</h3>
+        <MeterTable group="receive" definition={receiveMeters} {...props} />
+        <IndicatorTable group="receive" entries={receiveIndicators(port, stale)} t={t} />
+      </section>
+      <section>
+        <h3>{t("front-panel-transmit")}</h3>
+        <MeterTable group="transmit" definition={transmitMeters} {...props} />
+        <IndicatorTable group="transmit" entries={transmitIndicators(port, stale)} t={t} />
+      </section>
+    </div>
+  </section>;
+}

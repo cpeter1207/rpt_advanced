@@ -17,7 +17,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; min-block-size: 100vh; }
-h1, h2, h3 { line-height: 1.22; overflow-wrap: anywhere; }
+h1, h2, h3, h4 { line-height: 1.22; overflow-wrap: anywhere; }
 h1 { margin-block: 0 1rem; font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: -.025em; }
 h2 { font-size: 1.35rem; }
 p, li, dt, dd { max-inline-size: 74ch; overflow-wrap: anywhere; }
@@ -118,7 +118,6 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 .console-main { padding-block: clamp(1.3rem, 4vw, 3rem); }
 .view-content { min-inline-size: 0; }
 .view-content > .console-panel { margin-block-end: 1rem; }
-.radio-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 1rem; align-items: start; }
 .console-panel {
   min-inline-size: 0;
   overflow-wrap: anywhere;
@@ -145,9 +144,6 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 .skip-link:focus { transform: none; }
 
-@media (max-width: 48em) {
-  .radio-layout { grid-template-columns: minmax(0, 1fr); }
-}
 @media (forced-colors: active) {
   :root { --ink: CanvasText; --surface: Canvas; --page: Canvas; --line: CanvasText; --focus: Highlight; --muted: CanvasText; --danger: CanvasText; }
   .console-header { color: CanvasText; background: Canvas; border-block-end: 1px solid CanvasText; }

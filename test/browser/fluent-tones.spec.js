@@ -87,6 +87,8 @@ test('mailbox callsign review links the format error and accepts a portable call
   });
   await page.goto('/?view=configuration');
   const panel = await openConfigurationTask(page, 'Messages & Automation', 'Mailboxes');
+  await expect(panel.getByRole('heading', { name: 'Mailboxes', level: 2 })).toBeVisible();
+  await expect(panel.getByRole('heading', { name: 'N0CALL', level: 3 })).toBeVisible();
   const callsign = panel.getByRole('textbox', { name: 'Callsign', exact: true });
   const review = panel.getByRole('button', { name: 'Review draft', exact: true });
   const save = panel.getByRole('button', { name: 'Save changes', exact: true });
@@ -100,6 +102,7 @@ test('mailbox callsign review links the format error and accepts a portable call
   await expect(panel.getByRole('alert')).toHaveCount(0);
   await review.press('Enter');
   await expect(save).toBeEnabled();
+  await expect(panel.getByRole('heading', { name: 'Draft changes', level: 4 })).toBeVisible();
   expect(calls).toHaveLength(0);
   await save.press('Enter');
   await expect.poll(() => calls.length).toBe(1);

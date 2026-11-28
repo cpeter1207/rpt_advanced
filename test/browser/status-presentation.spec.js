@@ -70,9 +70,21 @@ test.describe("localized Diagnostics", () => {
 
     await page.clock.runFor(500);
     await page.getByRole("button", { name: "Pause status updates" }).press("Space");
-    await expect(page.locator(".status-feed").getByText(/0,5.*seconds old/)).toBeVisible();
-    const readings = page.getByRole("table", { name: "Audio meter readings" });
-    const age = readings.getByRole("row").filter({ has: page.getByRole("rowheader", { name: "Age", exact: true }) });
-    await expect(age.getByRole("cell")).toHaveText(/0,8.*seconds old/);
+    const main = page.getByRole("main");
+    const readings = main.getByRole("table", { name: "Audio meter readings" });
+    await expect(readings.getByRole("cell", { name: "-12,5", exact: true })).toBeVisible();
+    await expect(readings.getByRole("rowheader", { name: "Age", exact: true })).toHaveCount(0);
+    await expect(main.getByText(/seconds? old/)).toHaveCount(0);
+
+    const stale = main.getByText("Meter readings are stale.", { exact: true });
+    await page.clock.runFor(500);
+    await expect(stale).toHaveCount(0);
+    await main.getByRole("button", { name: "Resume status updates" }).press("Space");
+    await page.clock.runFor(500);
+    await expect(stale).toBeVisible();
+    await main.getByRole("button", { name: "Read current levels" }).press("Space");
+    const readout = main.locator(".status-meters").getByRole("status");
+    await expect(readout).toContainText("Meter readings are stale.");
+    await expect(readout).not.toContainText(/\b(?:Age|seconds? old)\b/);
   });
 });

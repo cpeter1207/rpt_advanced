@@ -11,7 +11,7 @@ test("the selected port keeps radio audio and timed PTT across console views", a
     }
   })
   await installRadio(page)
-  await page.goto("/?view=radio&port=" + port)
+  await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
 
   const radio = page.getByRole("region", { name: "Radio connection" })

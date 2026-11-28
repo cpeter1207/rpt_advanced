@@ -5,7 +5,7 @@ import { meterQuality, meterStages, playbackLevels } from '../src/status/levels.
 
 const origin = 'https://console.example';
 const port = '361c602c-7664-4600-990d-6bd6cae4b32c';
-const selection = statusSelection({ portId: port, view: 'radio' });
+const selection = { site: false, ports: [port], topics: ['radio', 'telemetry', 'meters'] };
 const link = { href: '/api/v1/status/snapshot/?cursor=cut&page=1' };
 const monitor = {
   chain_id: 'rx', graph_generation: '28',
@@ -22,6 +22,16 @@ const page = (status, extras = {}) => ({
   snapshot_id: 'cut', boot_id: 'boot', active_revision: 'revision',
   observed_at: null, monotonic_ms: '1600', state_cursor: '9007199254740994',
   selection, page_index: 0, complete: true, status, ...extras,
+});
+
+test('selected-port views keep the front panel live while site configuration has no status feed', () => {
+  assert.equal(statusSelection({ view: 'configuration' }), null);
+  assert.deepEqual(statusSelection({ portId: port, view: 'configuration' }),
+    { site: false, ports: [port], topics: ['radio', 'meters'] });
+  const diagnostics = statusSelection({ portId: port, view: 'diagnostics' });
+  for (const topic of ['resources', 'radio', 'telemetry', 'meters']) assert.ok(diagnostics.topics.includes(topic));
+  assert.deepEqual(diagnostics.ports, [port]);
+  assert.equal(diagnostics.site, true);
 });
 
 test('loads only a whole selected cut and discards pages of an expired cut', async () => {

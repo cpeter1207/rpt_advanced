@@ -17,7 +17,8 @@ function Equipment({ equipment, display, Heading = 'h3' }) {
   return <section>
     <Heading>{display.t('status-equipment')}</Heading>
     <ul>{rows.map(([id, record]) => <li key={id}>
-      <Fields caption={entityName(record, id) ?? display.t('status-unnamed-equipment')} visibleCaption record={{ ...record, ...(Object.hasOwn(record, 'unsafe') ? { unsafe_condition: record.unsafe } : {}) }} fields={[
+      <Fields caption={entityName(record, id) ?? display.t('status-unnamed-equipment')} visibleCaption
+        headers={['status-column-indicator']} record={{ ...record, ...(Object.hasOwn(record, 'unsafe') ? { unsafe_condition: record.unsafe } : {}) }} fields={[
         'active', 'acknowledged', 'unsafe_condition', 'reset_ready', 'fault', 'requested_on',
         'requested_duty', 'value', 'smoothed', 'minimum', 'maximum',
       ]} display={display} />
@@ -36,7 +37,8 @@ export function Overview({ status, portId, portResources = [], ...localization }
     <Feed key={portId} status={status} display={display} />
     {site?.identity && <section>
       <h2>{t('status-controller-health')}</h2>
-      <Fields caption={t('status-controller-health')} record={site.identity} fields={statusFields} display={display} />
+      <Fields caption={t('status-controller-health')} headers={['status-column-indicator']}
+        record={site.identity} fields={statusFields} display={display} />
       {site.identity.activation && <Fields caption={display.field('activation')} record={site.identity.activation} display={display} />}
       {site.identity.storage && <Fields caption={display.field('storage')} record={site.identity.storage} display={display} />}
       <Equipment equipment={site.equipment} display={display} />
@@ -44,7 +46,8 @@ export function Overview({ status, portId, portResources = [], ...localization }
     {ports.length > 0 && <section>
       <h2>{t('status-port-summaries')}</h2>
       <ul>{ports.map(({ identity, radio }) => identity && <li key={identity.id}>
-        <Fields caption={portNames.get(identity.id) ?? entityName(identity) ?? t('console-unnamed-port')} visibleCaption display={display} record={{
+        <Fields caption={portNames.get(identity.id) ?? entityName(identity) ?? t('console-unnamed-port')} visibleCaption
+          headers={['status-column-indicator']} display={display} record={{
           ...(Object.hasOwn(identity, 'state') && { state: identity.state }),
           ...(radio && Object.hasOwn(radio, 'physical_ptt') && { physical_ptt: radio.physical_ptt }),
         }} />
@@ -54,11 +57,9 @@ export function Overview({ status, portId, portResources = [], ...localization }
   </div>;
 }
 
-/** Current receiver, transmitter, public telemetry and signal levels for a port. */
-export function RadioStatus({ status, portId, media, ...localization }) {
-  const display = useDisplay(localization);
+/** Detailed receiver, transmitter and public telemetry observations. */
+function RadioObservations({ port, display }) {
   const { t } = display;
-  const port = portStatus(status, portId);
   const radio = port?.radio;
   const signals = port?.radio_signals;
   const receive = radio?.receiver_signaling;
@@ -74,50 +75,50 @@ export function RadioStatus({ status, portId, media, ...localization }) {
       ? t('status-last-observed-value', { value: display.text(field, value) }) : value;
   }
   const telemetry = Object.entries(port?.telemetry ?? {});
-  return <div className="controller-status">
-    <Feed key={portId} status={status} display={display} showLiveMessage={false} />
-    {portId && <>
-      <section>
-        <h2>{t('status-radio-observations')}</h2>
-        <h3>{t('status-receive')}</h3>
-        <Fields caption={t('status-receive')} record={{
-          carrier_detected: signalValue(receive, 'carrier_detected', signalValue(source, 'physical_cos')),
-          raw_keyed: signalValue(source, 'raw_keyed'),
-          qualified_carrier: signalValue(admission, 'qualified',
-            signalValue(receive, 'qualified', signalValue(source, 'qualified_carrier'))),
-          subaudible_detected: receive?.subaudible_detected,
-          ctcss_decode_index: receive?.ctcss_decode_index,
-          dcs_valid: receive?.dcs_valid,
-          speech: signalValue(source?.vad, 'speech', source?.vad === null ? null : undefined, source?.quality),
-        }} display={display} />
-        <h3>{t('status-transmit')}</h3>
-        <Fields caption={t('status-transmit')} record={{
-          transmit_key_requested: signalValue(requested, 'transmit_key_requested', radio?.transmit_key_requested),
-          physical_ptt: signalValue(physical, 'physical_ptt', radio?.physical_ptt),
-          rendered_ptt: signalValue(physical, 'rendered_ptt', radio?.feedback?.rendered_ptt),
-          serviced_ptt: signalValue(physical, 'serviced_ptt', radio?.feedback?.serviced_ptt),
-        }} display={display} />
-        <Fields caption={display.field('transmit_policy')} record={{
-          inhibited: signalValue(policy, 'inhibited'),
-          timed_out: signalValue(policy, 'timed_out'),
-          traffic_holding: signalValue(policy, 'traffic_holding'),
-        }} display={display} />
-        <Fields caption={t('status-frequency-mode')} record={radio}
-          fields={['frequency_mhz', 'rx_frequency_mhz', 'tx_frequency_mhz', 'mode']} display={display} />
-      </section>
-      {telemetry.length > 0 && <section>
-        <h2>{t('status-public-telemetry')}</h2>
-        <ul>{telemetry.map(([id, record]) => {
-          const name = entityName(record, id);
-          return <li key={id}>
-            <Fields caption={name ? t('status-telemetry-instance', { name }) : t('status-unnamed-telemetry')}
-              record={record} fields={['category', 'audience', 'phase', 'reason']} display={display} />
-          </li>;
-        })}</ul>
-      </section>}
-      <Meters key={portId} cut={status.cut} stale={status.stale} pausedAt={status.pausedAt} portId={portId} display={display} media={media} />
-    </>}
-  </div>;
+  return <>
+    <section>
+      <h2>{t('status-radio-observations')}</h2>
+      <h3>{t('status-receive')}</h3>
+      <Fields caption={t('status-receive')} headers={['status-column-signal', 'status-column-reading']}
+        record={{
+        carrier_detected: signalValue(receive, 'carrier_detected', signalValue(source, 'physical_cos')),
+        raw_keyed: signalValue(source, 'raw_keyed'),
+        qualified_carrier: signalValue(admission, 'qualified',
+          signalValue(receive, 'qualified', signalValue(source, 'qualified_carrier'))),
+        subaudible_detected: receive?.subaudible_detected,
+        ctcss_decode_index: receive?.ctcss_decode_index,
+        dcs_valid: receive?.dcs_valid,
+        speech: signalValue(source?.vad, 'speech', source?.vad === null ? null : undefined, source?.quality),
+      }} display={display} />
+      <h3>{t('status-transmit')}</h3>
+      <Fields caption={t('status-transmit')} headers={['status-column-signal', 'status-column-reading']}
+        record={{
+        transmit_key_requested: signalValue(requested, 'transmit_key_requested', radio?.transmit_key_requested),
+        physical_ptt: signalValue(physical, 'physical_ptt', radio?.physical_ptt),
+        rendered_ptt: signalValue(physical, 'rendered_ptt', radio?.feedback?.rendered_ptt),
+        serviced_ptt: signalValue(physical, 'serviced_ptt', radio?.feedback?.serviced_ptt),
+      }} display={display} />
+      <Fields caption={display.field('transmit_policy')} headers={['status-column-condition', 'status-column-state']}
+        record={{
+        inhibited: signalValue(policy, 'inhibited'),
+        timed_out: signalValue(policy, 'timed_out'),
+        traffic_holding: signalValue(policy, 'traffic_holding'),
+      }} display={display} />
+      <Fields caption={t('status-frequency-mode')} headers={['status-column-parameter']} record={radio}
+        fields={['frequency_mhz', 'rx_frequency_mhz', 'tx_frequency_mhz', 'mode']} display={display} />
+    </section>
+    {telemetry.length > 0 && <section>
+      <h2>{t('status-public-telemetry')}</h2>
+      <ul>{telemetry.map(([id, record]) => {
+        const name = entityName(record, id);
+        return <li key={id}>
+          <Fields caption={name ? t('status-telemetry-instance', { name }) : t('status-unnamed-telemetry')}
+            headers={['status-column-telemetry']} record={record}
+            fields={['category', 'audience', 'phase', 'reason']} display={display} />
+        </li>;
+      })}</ul>
+    </section>}
+  </>;
 }
 
 function Connections({ port, display, transport, api, portResource, revision, refreshedAt }) {
@@ -138,13 +139,14 @@ function Connections({ port, display, transport, api, portResource, revision, re
       const caption = name ? t('status-peer-name', { type: display.text('type', row.type), node: name })
         : t('status-unnamed-peer');
       return <li key={id}>
-        <Fields caption={caption} visibleCaption record={row} fields={peerFields} display={display} />
+        <Fields caption={caption} visibleCaption headers={['status-column-peer']} record={row} fields={peerFields} display={display} />
         {transport && <MediaCounters caption={t('status-media-counters')} record={row.media} display={display} />}
       </li>;
     })}</ul> : <p>{t('status-no-peers')}</p>}
     <h3>{t('status-calls')}</h3>
     {calls.length ? <ul>{calls.map(([id, row]) => <li key={id}>
-      <Fields caption={entityName(row) ?? t('status-unnamed-call')} visibleCaption record={row} fields={callFields} display={display} />
+      <Fields caption={entityName(row) ?? t('status-unnamed-call')} visibleCaption
+        headers={['status-column-call']} record={row} fields={callFields} display={display} />
     </li>)}</ul> : <p>{t('status-no-calls')}</p>}
     {registrations.length > 0 && <>
       <h3>{t('status-registrations')}</h3>
@@ -155,7 +157,7 @@ function Connections({ port, display, transport, api, portResource, revision, re
         const name = match?.name;
         const caption = name ? t('status-registration-name', { service, name }) : service;
         return <li key={id}>
-          <Fields caption={caption} visibleCaption record={row}
+          <Fields caption={caption} visibleCaption headers={['status-column-registration']} record={row}
             fields={['state', 'registered', 'fresh', 'available']} display={display} />
         </li>;
       })}</ul>
@@ -166,14 +168,14 @@ function Connections({ port, display, transport, api, portResource, revision, re
 function MediaCounters({ record, display, caption }) {
   if (record == null || typeof record !== 'object') return null;
   return <>
-    <Fields caption={caption} record={record} display={display} />
+    <Fields caption={caption} headers={['status-column-metric']} record={record} display={display} />
     {Object.entries(record).filter(([key, row]) =>
       isStatusObservation(key) && row != null && typeof row === 'object').map(([key, row]) => (
       <details key={key}>
         <summary>{display.field(key)}</summary>
         {Array.isArray(row) ? row.map((sample, index) => <Fields key={index}
           caption={display.t('status-media-sample', { name: display.field(key), index: index + 1 })}
-          record={sample} display={display} />)
+          headers={['status-column-metric']} record={sample} display={display} />)
           : <MediaCounters caption={display.field(key)} record={row} display={display} />}
       </details>
     ))}
@@ -186,17 +188,18 @@ function Resources({ resources, display }) {
   return <section>
     <h2>{t('status-system-resources')}</h2>
     <h3>{field('cpu')}</h3>
-    <Fields caption={field('cpu')} record={resources.cpu} fields={['online_count']} display={display} />
+    <Fields caption={field('cpu')} headers={['status-column-metric']}
+      record={resources.cpu} fields={['online_count']} display={display} />
     {['host', 'process'].map((key) => resources.cpu?.[key] && <React.Fragment key={key}>
       <h4>{field(key)}</h4>
       <Fields caption={t('status-resource-group', { resource: field('cpu'), group: field(key) })}
-        record={resources.cpu[key]} fields={['percent']} display={display} />
+        headers={['status-column-metric']} record={resources.cpu[key]} fields={['percent']} display={display} />
     </React.Fragment>)}
     <h3>{field('memory')}</h3>
     {['host', 'process', 'service'].map((key) => resources.memory?.[key] && <React.Fragment key={key}>
       <h4>{field(key)}</h4>
       <Fields caption={t('status-resource-group', { resource: field('memory'), group: field(key) })}
-        record={resources.memory[key]} fields={[
+        headers={['status-column-metric']} record={resources.memory[key]} fields={[
         'available_bytes', 'total_bytes', 'resident_bytes', 'current_bytes', 'limit_bytes',
       ]} display={display} />
     </React.Fragment>)}
@@ -205,15 +208,15 @@ function Resources({ resources, display }) {
       const name = entityName(row, id) ?? t('status-unnamed-interface');
       return <React.Fragment key={id}>
         <h4>{name}</h4>
-        <Fields caption={t('status-interface', { name })} record={row}
-          fields={['rx_bps', 'tx_bps']} display={display} />
+        <Fields caption={t('status-interface', { name })} headers={['status-column-direction', 'status-column-rate']}
+          record={row} fields={['rx_bps', 'tx_bps']} display={display} />
       </React.Fragment>;
     })}
   </section>;
 }
 
 /** Diagnostics and the independent connection and call observations. */
-export function Diagnostics({ status, portId, mode, api, portResource, ...localization }) {
+export function Diagnostics({ status, portId, mode, api, portResource, media, ...localization }) {
   const display = useDisplay(localization);
   const port = portStatus(status, portId);
   const site = status.cut?.status?.site;
@@ -228,7 +231,8 @@ export function Diagnostics({ status, portId, mode, api, portResource, ...locali
     <Equipment equipment={portId ? port?.equipment : site?.equipment} display={display} Heading="h2" />
     {portId && <>
       {status.cut && <Connections port={port} display={display} transport {...registrationContext} />}
-      <Meters key={portId} cut={status.cut} stale={status.stale} pausedAt={status.pausedAt} portId={portId} display={display} />
+      <RadioObservations port={port} display={display} />
+      <Meters key={portId} cut={status.cut} stale={status.stale} pausedAt={status.pausedAt} portId={portId} display={display} media={media} />
     </>}
   </div>;
 }

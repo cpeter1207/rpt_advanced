@@ -137,17 +137,17 @@ function settingsContext(api, entry, resource, scope, task) {
 }
 
 function SettingsEditor({ api, entry, resource, scope, task, title, t, label, onSaved, onReadback,
-  create = false, credential = false }) {
+  create = false, credential = false, Heading = "h2" }) {
   const context = useMemo(() => create || credential ? undefined : settingsContext(api, entry, resource, scope, task),
     [api, entry, resource, scope, task, create, credential]);
   const result = useRead(signal => editorData(api, entry, resource, signal, create, context),
     [api, entry, resource, create, context]);
   const info = result.data;
   return <section className="config-settings-editor">
-    <h3>{title}</h3>
+    <Heading>{title}</Heading>
     {info?.schema && (info.schema.properties || !info.schema.readOnly)
       ? <Editor api={api} entry={entry} initial={resource} info={info} t={t} label={label}
-        create={create} onSaved={onSaved} onReadback={onReadback} /> : <Progress result={result} t={t} />}
+        create={create} onSaved={onSaved} onReadback={onReadback} DetailHeading={Heading === "h2" ? "h3" : "h4"} /> : <Progress result={result} t={t} />}
   </section>;
 }
 
@@ -239,7 +239,7 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
     if (active === target) (method === 'POST' ? add.current : heading.current)?.focus();
   };
   return <section className="config-collection">
-    <h3 ref={heading} tabIndex={-1}>{title}</h3>
+    <h2 ref={heading} tabIndex={-1}>{title}</h2>
     {result.error && <Progress result={result} t={t} />}
     {items.length > 0 && <label>
       {t('config-task-choose-member')}
@@ -252,12 +252,12 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, onSa
     {canCreate && <button ref={add} type="button" onClick={() => activate('create')}>{addTitle}</button>}
     {(active === 'create' || visited.has('create')) && <div hidden={active !== 'create'}>
       <SettingsEditor key={version} api={api} entry={entry} resource={collection} task={task}
-        title={addTitle} t={t} onSaved={changed('create')} {...props} create />
+        title={addTitle} t={t} onSaved={changed('create')} {...props} Heading="h3" create />
     </div>}
     {named.filter(({ resource }) => visited.has(resource.url) || resource.url === active)
       .map(({ resource, title }) => <div key={resource.url} hidden={resource.url !== active}>
         <CollectionMemberSettings api={api} entry={entry} resource={resource} task={task} title={title}
-          t={t} onSaved={changed(resource.url)} onReadback={readMember} {...props} />
+          t={t} onSaved={changed(resource.url)} onReadback={readMember} {...props} Heading="h3" />
       </div>)}
     {!items.length && !canCreate && <p>{t('config-task-empty')}</p>}
   </section>;
