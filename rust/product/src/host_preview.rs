@@ -49,7 +49,7 @@ pub(crate) enum Progress {
 }
 
 impl Host {
-    fn preview_owner(&self, port: ResourceId, revision: &str, generation: u64) -> bool {
+    fn preview_owner(&mut self, port: ResourceId, revision: &str, generation: u64) -> bool {
         self.modular_revision_matches(revision)
             && self
                 .runtime

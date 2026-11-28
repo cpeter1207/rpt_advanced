@@ -19,7 +19,11 @@ struct Lease {
 
 impl Lease {
     fn etag(&self, path: &str, phase: &str) -> String {
-        validator(path, &self.revision, &json!([self.version, phase]))
+        validator(
+            path,
+            &self.revision,
+            &json!([self.version.to_string(), phase]),
+        )
     }
 
     fn phase(&self) -> &'static str {
@@ -293,7 +297,8 @@ impl<R: Runtime> Backend<R> {
             .expect("section draft")
             .clone();
         graph.replace(binding, fields)?;
-        let candidate = graph.assemble(&graph.manifest(fresh()?)?)?;
+        let manifest = graph.manifest(fresh()?)?;
+        let candidate = graph.assemble(&manifest)?;
         drop(guard);
         let zone = crate::schedule_zone::capture();
         let compiled = PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;

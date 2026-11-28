@@ -275,7 +275,7 @@ impl Runtime for NativeRuntime {
         };
         // Pending is a callback acknowledgement, not adoption. Leave the control
         // executor free between bounded polls so media and ordinary work progress.
-        let bounded = |reverse| {
+        let bounded = |reverse: bool| {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 if !reverse && !self.engine.permits_modular_save(expected_revision) {
