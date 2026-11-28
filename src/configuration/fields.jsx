@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ctcssTonePresets } from '../generated/mapping.js';
 import { activeObjectSchema, objectProperties, actionVariants, fieldDefault, fieldsAt, isObject, pendingSettingDefault, pointer, scalarVariants, schemaNode } from './authoring.js';
 
@@ -422,7 +422,8 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
     fieldContext = { ...context, requireCalibrationPoints: mode === 'two_point' };
   }
   if (profile === 'event' && path.length === 0) {
-    const eventValue = path => fieldsAt(value, path) ?? fieldsAt(effective, path);
+    // Direct edits already project the inherited or absent end after a local removal.
+    const eventValue = path => fieldsAt(value, path) ?? (context.direct ? undefined : fieldsAt(effective, path));
     const group = eventValue(['replace_permanent']);
     const endRequired = eventValue(['end']) !== undefined || eventValue(['restart_recovery']) === true
       || (typeof group === 'string' && group.length > 0);
@@ -582,6 +583,20 @@ function PinAddress({ variants, name, path, value, update, context, required }) 
   </fieldset>;
 }
 
+function EventEnd({ name, children, remove, t }) {
+  const [version, setVersion] = useState(0);
+  return <fieldset tabIndex={-1}>
+    <legend>{name}</legend>
+    <Fragment key={version}>{children}</Fragment>
+    {remove && <button type="button" onClick={event => {
+      event.currentTarget.parentElement.focus();
+      // Rebuild the inputs so an unfinished numeric edit cannot survive removing its boundary.
+      setVersion(current => current + 1);
+      remove();
+    }}>{t('config-event-remove-end')}</button>}
+  </fieldset>;
+}
+
 function Field({ node, path, name, value, effective, context, required, update, removeControl }) {
   const { t, root } = context;
   if (value === pendingSettingDefault) return <div><strong>{name}</strong><p>{t('config-default-pending')}</p></div>;
@@ -598,10 +613,15 @@ function Field({ node, path, name, value, effective, context, required, update, 
   if (children && !commandOptions.size) {
     const childContext = context.creating && !required && value === undefined
       ? { ...context, unenteredCreateGroup: true } : context;
+    const fields = <ObjectFields schema={schema} value={value} effective={effective} context={childContext}
+      path={path} update={context.update} />;
+    if (context.direct && context.profile === 'event' && path.length === 1 && path[0] === 'end') {
+      const remove = !context.readOnly && !required && isObject(authored) ? () => update(undefined, true) : undefined;
+      return <EventEnd name={name} remove={remove} t={t}>{fields}</EventEnd>;
+    }
     return <fieldset>
       <legend>{name}</legend>
-      <ObjectFields schema={schema} value={value} effective={effective} context={childContext}
-        path={path} update={context.update} />
+      {fields}
       {removeControl}
     </fieldset>;
   }

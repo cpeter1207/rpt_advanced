@@ -10,7 +10,7 @@ const id = 'd7356f32-0596-4a3d-b5b1-9e3274611f01';
 const eventPath = events + id + '/';
 const link = href => ({ href });
 
-async function scheduledEvent(page, authored) {
+async function scheduledEvent(page, authored, applyWrite) {
   const profile = api + 'profiles/event/';
   const schema = api + 'schemas/event/';
   const effective = api + 'effective/site/schedule/events/' + id + '/';
@@ -25,19 +25,21 @@ async function scheduledEvent(page, authored) {
     [profile]: { profile: 'event', _links: { describedby: link(schema) } },
     [schema]: { ...$defs.event, $defs: { eventStartBoundary: $defs.eventStartBoundary,
       eventBoundary: $defs.eventBoundary, eventWarning: $defs.eventWarning, hronExpression: $defs.hronExpression } },
-    [effective]: { id, key: 'evening-net', ...authored },
     [openapi]: { servers: [{ url: api }], paths: { '/configuration/site/schedule/events/{member}/': { get: {}, patch: {
       parameters: [{ in: 'header', name: 'If-Match', required: true }],
       requestBody: { content: { 'application/json-patch+json': { schema: { type: 'array' } } } },
     } } } },
   } });
+  await page.route('**' + effective, route => route.fulfill({ json: { id, key: 'evening-net', ...authored } }));
   await page.route('**' + eventPath, route => {
     const request = route.request();
     if (request.method() === 'PATCH') {
-      calls.push({ etag: request.headers()['if-match'], body: request.postDataJSON() });
+      const body = request.postDataJSON();
+      calls.push({ etag: request.headers()['if-match'], body });
+      if (applyWrite) authored = applyWrite(authored, body);
       return route.fulfill({ status: 202, json: { desired_revision: 'next' } });
     }
-    return route.fulfill({ headers: { ETag: '"event-draft"' }, json: {
+    return route.fulfill({ headers: { ETag: calls.length ? '"event-saved"' : '"event-draft"' }, json: {
       id, key: 'evening-net', ...authored, _links: { profile: link(profile), self: link(eventPath), 'rpt:effective': link(effective) },
     } });
   });
@@ -98,6 +100,54 @@ test('a paired event validates the grouped calendar fields and preserves their e
     { op: 'replace', path: '/start/at', value: startEdit },
     { op: 'replace', path: '/start/warnings/0/at', value: warningEdit },
   ] }]);
+});
+
+test('removing a saved scheduled end preserves the start and submits one conditional change', async ({ page }) => {
+  const start = { at: 'every day at 19:00 in America/Chicago', macro: 'notice',
+    warnings: [{ at: 'every day at 18:50 in America/Chicago', macro: 'warning' }] };
+  const end = { at: 'every day at 20:00 in America/Chicago', macro: 'close', politeness_minutes: 5 };
+  const patch = [{ op: 'remove', path: '/end' }];
+  const calls = await scheduledEvent(page, { start, end, sequence_number: 3, restart_recovery: false }, (saved, operations) => {
+    expect(operations).toEqual(patch);
+    const next = { ...saved };
+    delete next.end;
+    return next;
+  });
+  const group = page.getByRole('group', { name: 'End', exact: true });
+  const remove = group.getByRole('button', { name: 'Remove local end', exact: true });
+  const endTime = group.getByRole('textbox', { name: 'End time', exact: true });
+  const save = page.getByRole('button', { name: 'Save changes', exact: true });
+  const minutes = group.getByRole('spinbutton', { name: 'Politeness minutes', exact: true });
+  await minutes.fill('-1');
+  await remove.press('Enter');
+  await expect(group).toBeFocused();
+  await expect(minutes).toHaveValue('');
+  await expect(endTime).toHaveValue('');
+  await expect(endTime).toHaveJSProperty('required', false);
+  await page.getByRole('button', { name: 'Discard draft', exact: true }).press('Enter');
+  await expect(endTime).toHaveValue(end.at);
+  await expect(minutes).toHaveValue('5');
+  await remove.press('Enter');
+
+  const recovery = page.getByRole('checkbox', { name: 'Restart recovery', exact: true });
+  await recovery.check();
+  await save.press('Enter');
+  await expect(page.getByRole('alert').getByRole('link', { name: 'End time', exact: true })).toBeVisible();
+  await recovery.uncheck();
+  expect(calls).toHaveLength(0);
+  const readback = page.waitForResponse(response => new URL(response.url()).pathname ===
+    '/api/v1/effective/site/schedule/events/' + id + '/' && response.ok());
+  await save.press('Enter');
+  const applied = await (await readback).json();
+  expect(applied).toMatchObject({ start, sequence_number: 3 });
+  expect(applied).not.toHaveProperty('end');
+  await expect.poll(() => calls).toEqual([{ etag: '"event-draft"', body: patch }]);
+  await expect(save).toBeDisabled();
+  await expect(remove).toHaveCount(0);
+  await expect(endTime).toHaveValue('');
+  await expect(page.getByRole('textbox', { name: 'Start time', exact: true })).toHaveValue(start.at);
+  await expect(page.getByRole('textbox', { name: 'Start warning time', exact: true })).toHaveValue(start.warnings[0].at);
+  await expect(page.getByRole('spinbutton', { name: 'Sequence number', exact: true })).toHaveValue('3');
 });
 
 test('the controller-start trigger changes only the start occurrence', async ({ page }) => {
