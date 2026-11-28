@@ -77,6 +77,66 @@ test("the front panel distinguishes unavailable observations from clear or off",
   await expect(ptt.getByRole("cell")).toHaveText("Unavailable");
 });
 
+test("the front panel retains a clipped peak during silence and clears it on the next reported window", async ({ page }) => {
+  const streamHref = "/api/v1/status/stream/";
+  const programmeKey = "local_tx:programme:mono";
+  let cut;
+  let stream;
+  await page.routeWebSocket("**" + streamHref + "**", socket => {
+    stream = socket;
+    socket.send(JSON.stringify({ boot_id: cut.boot_id, type: "snapshot", seq: "1", data: cut }));
+  });
+  await installFixture(page, { statusSnapshot: (selection, snapshot) => {
+    addFrontPanelStatus(selection, snapshot);
+    const owner = snapshot.status.ports[port];
+    owner.radio_signals.source.vad = { mode: "disabled", speech: false };
+    owner.radio_signals.transmit.ctcss_requested = false;
+    cut = { ...snapshot, _links: { "rpt:status-stream": { href: streamHref } } };
+    return cut;
+  } });
+  await page.goto("/?view=diagnostics&port=" + port);
+
+  const panel = page.getByRole("region", { name: "Front panel", exact: true });
+  const reading = (table, name) => panel.getByRole("table", { name: table, exact: true })
+    .getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) }).getByRole("cell");
+  const programme = reading("Transmit meters", "Voice and telemetry output");
+  await expect(programme).toHaveText([/-8.*dBFS/, /0.*dBFS/, "Clipping"]);
+  await expect(reading("Receive indicators", "VAD")).toHaveText("Disabled");
+  await expect(reading("Transmit indicators", "CTCSS")).toHaveText("Idle");
+  await expect.poll(() => Boolean(stream)).toBe(true);
+
+  const initial = cut.status.ports[port].meters[programmeKey];
+  function observe(sequence, time, heldPeak, quality) {
+    stream.send(JSON.stringify({ boot_id: cut.boot_id, type: "meters", seq: sequence, data: [{
+      ...initial, monotonic_ms: time, quality, signal_state: "silence",
+      rms_dbfs: null, peak_dbfs: null, peak_hold_dbfs: heldPeak, lufs: null,
+    }] }));
+  }
+  observe("2", "120", 0, "valid");
+  await expect(programme).toHaveText(["Silence", /0.*dBFS/, "Clipping"]);
+  observe("3", "2050", null, "valid");
+  await expect(programme).toHaveText(["Silence", "Silence", "Clear"]);
+  await expect(panel.getByRole("status")).toHaveCount(0);
+
+  const diagnostics = page.locator(".status-meters");
+  const stages = diagnostics.getByRole("combobox", { name: "Meter stage", exact: true });
+  await stages.focus();
+  await stages.selectOption(programmeKey);
+  await expect(stages).toBeFocused();
+  await expect(diagnostics.getByRole("meter")).toHaveAttribute("aria-valuetext", "Silence");
+
+  observe("4", "2100", null, "fault");
+  await expect(programme).toHaveText(["Fault", "Fault", "Fault"]);
+  await expect(diagnostics.getByRole("alert")).toHaveText("Meter readings are unavailable due to a fault.");
+  await expect(diagnostics.getByRole("meter")).toHaveCount(0);
+
+  observe("5", "2200", null, "valid");
+  await expect(programme).toHaveText(["Silence", "Silence", "Clear"]);
+  await expect(diagnostics.getByRole("alert")).toHaveCount(0);
+  await expect(diagnostics.getByRole("status")).toBeEmpty();
+  await expect(stages).toBeFocused();
+});
+
 test("the front-panel landmark and tables remain readable with enlarged text", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   await installFixture(page, { statusSnapshot: addFrontPanelStatus });

@@ -31,7 +31,8 @@ async function profileFixture(page, { name, section, properties, definitions, co
     ...(siteDefaults && {
       [siteTarget]: { configuration: siteDefaults.configuration, meta: revision,
         _links: { 'rpt:effective': link(siteEffectivePath) } },
-      [siteEffectivePath]: { effective: siteDefaults.effective, meta: { ...revision, sources: siteDefaults.sources } },
+      [siteEffectivePath]: { effective: siteDefaults.effective,
+        meta: { ...revision, sources: siteDefaults.sources, deferred_relationships: siteDefaults.deferredRelationships } },
     }),
     ...(onPort && {
       [ports]: { _links: { item: [link(portPath)] } },
@@ -58,6 +59,38 @@ async function profileFixture(page, { name, section, properties, definitions, co
   });
   return calls;
 }
+
+test('a port saves an explicit CTCSS hang when the matching site duration is deferred', async ({ page }) => {
+  const siteCtcss = { timing: { hang_ms: 100 } };
+  const configuration = { ptt: { timing: { hang_ms: 200 } } };
+  const calls = await profileFixture(page, {
+    name: 'tx-signaling', section: 'tx/signaling', onPort: true,
+    properties: {
+      ptt: { type: 'object', properties: { timing: $defs.ptt.properties.timing } },
+      ctcss: { type: 'object', properties: { timing: $defs.txCtcss.properties.timing } },
+    },
+    configuration,
+    effective: { ctcss: siteCtcss, ptt: { timing: { hang_ms: 200, settle_ms: 500 } } },
+    sources: { '/ptt/timing/settle_ms': { kind: 'built-in' } },
+    siteDefaults: { configuration: { ctcss: siteCtcss }, effective: { ctcss: siteCtcss, ptt: { timing: { hang_ms: 0 } } },
+      deferredRelationships: ['hang_ms'] },
+  });
+  await page.goto('/?view=configuration&port=' + port);
+  const panel = await openConfigurationTask(page, 'Radio & Audio', 'TX signaling');
+  const ptt = panel.getByRole('group', { name: 'Push-to-talk', exact: true });
+  await expect(ptt.getByRole('spinbutton', { name: 'Hang (ms)', exact: true })).toHaveValue('200');
+  await expect(ptt.getByText(/Effective value.*500.*Built-in default/u)).toBeVisible();
+  const ctcss = panel.getByRole('group', { name: 'CTCSS tone', exact: true });
+  const hang = ctcss.getByRole('spinbutton', { name: 'Hang (ms)', exact: true });
+  await expect(hang).toHaveValue('100');
+  await hang.fill('125');
+  await hang.fill('100');
+  expect(calls).toHaveLength(0);
+  await panel.getByRole('button', { name: 'Save changes', exact: true }).press('Enter');
+  await expect.poll(() => calls).toEqual([{
+    etag: '"profile-draft"', body: [{ op: 'add', path: '/configuration/ctcss', value: siteCtcss }],
+  }]);
+});
 
 test('carrier pin controls follow the advertised source domain', async ({ page }) => {
   const calls = await profileFixture(page, {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHalClient, HalError } from '../src/hal/client.js';
+import { submitPortOperation } from '../src/hal/operations.js';
 
 const origin = 'https://console.test';
 const reply = (body, init) => Response.json(body, init);
@@ -171,4 +172,68 @@ test('a canceled HAL write never sends a mutation while discovery is still finis
   } });
   await assert.rejects(api.write(description, '/api/ports/', 'POST', { signal: controller.signal }), { name: 'AbortError' });
   assert.equal(writes, 0);
+});
+
+test('unavailable HAL discovery does not advertise or send a resource mutation', async () => {
+  const sent = [];
+  const api = createHalClient({ origin, fetcher: async (url, init) => {
+    sent.push([url, init.method]);
+    return reply({});
+  } });
+  const entry = { body: { _links: { self: { href: '/api/' } } }, url: origin + '/api/' };
+  const member = '/api/configuration/ports/two-meters/';
+  assert.deepEqual(await api.methods(undefined, member), new Set());
+  assert.deepEqual(await api.methods(entry, member), new Set());
+  await assert.rejects(api.write(entry, member, 'DELETE'), { code: 'method_unavailable' });
+  assert.deepEqual(sent, []);
+});
+
+test('polls a submitted operation on its original HAL member when the receipt link is off-origin', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const boot = '2452bb78-32d4-484a-937c-787a20c0671b';
+  const config = {
+    action: { action: 'link_status' },
+    targets: ['be09725c-7817-4c84-9521-6a70bd882612'],
+    expected_active_revision: 'revision-1',
+  };
+  const entry = { body: { _links: { describedby: { href: 'openapi.json' } } }, url: origin + '/api/' };
+  const operations = { body: { _links: { 'rpt:request': { href: boot + '/{request}/', templated: true } } },
+    url: origin + '/api/operations/' };
+  const submitted = Promise.withResolvers();
+  const requests = [];
+  const receipts = [];
+  let member;
+  const api = createHalClient({ origin, fetcher: async (url, init) => {
+    if (url === origin + '/api/openapi.json') {
+      return reply({ servers: [{ url: '/api' }], paths: {
+        '/operations/{boot}/{request}/': { get: {}, put: {
+          parameters: [{ in: 'header', name: 'If-None-Match', required: false }],
+          requestBody: { content: { 'application/hal+json': {} } },
+        } },
+      } });
+    }
+    requests.push([init.method, url]);
+    if (init.method === 'PUT') {
+      assert.equal(new URL(url).origin, origin);
+      assert.ok(new URL(url).pathname.startsWith('/api/operations/' + boot + '/'));
+      member = url;
+      assert.equal(init.headers.get('If-None-Match'), '*');
+      assert.deepEqual(JSON.parse(init.body), { configuration: { ...config, submitted: true } });
+      return reply({ receipt: { state: 'submitted' }, _links: {
+        self: { href: 'https://elsewhere.test' + new URL(url).pathname },
+      } }, { status: 201 });
+    }
+    assert.equal(url, member);
+    return reply({ receipt: { state: 'completed' } });
+  } });
+
+  const task = submitPortOperation(api, entry, operations, config, new AbortController().signal, receipt => {
+    receipts.push(receipt.state);
+    if (receipt.state === 'submitted') submitted.resolve();
+  });
+  await Promise.race([submitted.promise, task]);
+  t.mock.timers.tick(500);
+  await task;
+  assert.deepEqual(receipts, ['submitted', 'completed']);
+  assert.deepEqual(requests, [['PUT', member], ['GET', member]]);
 });

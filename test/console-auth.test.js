@@ -20,3 +20,9 @@ test("account links keep redirects on the console origin and recover the current
   assert.equal(new URL(accountLink("/oauth2/start", "https://console.example//other", true)).searchParams.get("rd"), "/");
   assert.equal(new URL(accountLink("/oauth2/sign_out?rd=/", base)).searchParams.get("rd"), "/");
 });
+
+test("missing and malformed account endpoints do not produce navigation targets", () => {
+  const base = "https://console.example/?view=diagnostics";
+  assert.equal(accountLink(undefined, base), undefined);
+  assert.equal(accountLink("https://[", base, true), undefined);
+});

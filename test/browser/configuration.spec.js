@@ -538,6 +538,28 @@ test('activation shows the last active revision and reports a storage fault afte
   expect(calls).toHaveLength(1);
 });
 
+test('failed activation with ready storage keeps the accepted and active revisions distinct', async ({ page }) => {
+  let activation = 'pending';
+  const calls = await installAuthoring(page, { changes: () => ({ status: {
+    active_revision: activation === 'confirmed' ? 'fixture-2' : 'fixture-1',
+    desired_revision: 'fixture-2', storage: 'ready', historical_activation: activation,
+  } }) });
+  await saveAudioChange(page);
+  const pending = page.getByText('Waiting for activation of this revision.', { exact: true });
+  await expect(pending).toBeVisible();
+  activation = 'failed';
+  const problem = page.getByRole('alert').getByText('The controller reports an activation or storage problem.');
+  await expect(problem).toBeVisible();
+  await expect(pending).toHaveCount(0);
+  await expect(page.getByText(/Desired revision.*fixture-2.*saved/)).toBeVisible();
+  await expect(page.getByText(/Active revision.*fixture-1/)).toBeVisible();
+  activation = 'confirmed';
+  await page.getByRole('button', { name: 'Refresh activation status', exact: true }).press('Enter');
+  await expect(problem).toHaveCount(0);
+  await expect(page.getByText(/Active revision.*fixture-2/)).toBeVisible();
+  expect(calls).toHaveLength(1);
+});
+
 test('activation status can be read again after the status link is unavailable', async ({ page }) => {
   let reachable = false;
   const calls = await installAuthoring(page, { changes: () => reachable ? ({ status: {
