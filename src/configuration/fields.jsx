@@ -4,6 +4,24 @@ import { activeObjectSchema, objectProperties, actionVariants, fieldDefault, fie
 
 import { publicSettingPreview, publicSettingText } from './presentation.js';
 
+// Standard DCS presets. The active provider validates any exact code entered.
+// https://www.kenwood.com/usa/Support/pdf/TM-V71%20English%20O-M.pdf
+const dcsCodePresets = [
+  '023', '025', '026', '031', '032', '036', '043', '047',
+  '051', '053', '054', '065', '071', '072', '073', '074',
+  '114', '115', '116', '122', '125', '131', '132', '134',
+  '143', '145', '152', '155', '156', '162', '165', '172',
+  '174', '205', '212', '223', '225', '226', '243', '244',
+  '245', '246', '251', '252', '255', '261', '263', '265',
+  '266', '271', '274', '306', '311', '315', '325', '331',
+  '332', '343', '346', '351', '356', '364', '365', '371',
+  '411', '412', '413', '423', '431', '432', '445', '446',
+  '452', '454', '455', '462', '464', '465', '466', '503',
+  '506', '516', '523', '526', '532', '546', '565', '606',
+  '612', '624', '627', '631', '632', '654', '662', '664',
+  '703', '712', '723', '731', '732', '734', '743', '754',
+];
+
 const inputPattern = (schema) => {
   if (!schema.pattern) return undefined;
   try {
@@ -188,6 +206,17 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
       <input {...common} type="text" inputMode="numeric" pattern="[0-7]{3}" value={code}
         required={!unentered && (!omitBlank || code !== '')}
         onChange={event => editText(event.target.value === '' && omitBlank ? '' : event.target.value + polarity)} />
+      <div>
+        <label htmlFor={id + '-presets'}>{t('config-tone-presets', { name })}</label>{' '}
+        <select id={id + '-presets'} value={dcsCodePresets.includes(code) ? code : ''}
+          onChange={event => {
+            update(event.target.value + polarity);
+            context.clearFieldError?.(id);
+          }}>
+          <option value="" disabled>{t('config-choose')}</option>
+          {dcsCodePresets.map(preset => <option key={preset} value={preset}>{preset}</option>)}
+        </select>
+      </div>
       <select aria-label={t('config-dcs-polarity')} value={polarity} disabled={(omitBlank || unentered) && !code}
         onChange={event => update(code + event.target.value)}>
         <option value="N">{t('config-normal-polarity')}</option>

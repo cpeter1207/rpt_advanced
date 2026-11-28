@@ -134,7 +134,9 @@ test('CTCSS presets respect the active profile while custom tones and DCS keep t
 
   const code = page.getByRole('textbox', { name: 'Receive DCS code', exact: true });
   const save = page.getByRole('button', { name: 'Save changes' });
+  const dcsPresets = page.getByRole('combobox', { name: /Presets for.*Receive DCS code/ });
   await expect(code).toHaveValue('023');
+  await expect(dcsPresets).toHaveValue('023');
   await code.clear();
   await save.click();
   await expect(code).toHaveAccessibleDescription('Provide a value for this field.');
@@ -143,15 +145,23 @@ test('CTCSS presets respect the active profile while custom tones and DCS keep t
     await save.click();
     await expect(code).toHaveAccessibleDescription('Enter a value in the required format.');
   }
-  await code.fill('023');
-  await page.getByRole('combobox', { name: 'DCS polarity' }).selectOption('I');
+  await dcsPresets.selectOption('023');
   await expect(code).toHaveValue('023');
+  await expect(code).not.toHaveAttribute('aria-invalid', 'true');
+  await page.getByRole('combobox', { name: 'DCS polarity' }).selectOption('I');
+  await expect(dcsPresets.locator('option:not([disabled])')).toHaveCount(104);
+  await dcsPresets.selectOption('025');
+  await expect(code).toHaveValue('025');
+  await expect(page.getByRole('combobox', { name: 'DCS polarity' })).toHaveValue('I');
+  await code.fill('007');
+  await expect(dcsPresets).toHaveValue('');
+  await expect(code).toHaveValue('007');
   expect(calls).toHaveLength(0);
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => calls.length).toBe(1);
   expect(calls).toEqual([{ etag: '"named-draft"', body: [
     { op: 'replace', path: '/configuration/ctcss/frequency_hz', value: 108.4 },
-    { op: 'replace', path: '/configuration/dcs/code', value: '023I' },
+    { op: 'replace', path: '/configuration/dcs/code', value: '007I' },
   ] }]);
 });
 
