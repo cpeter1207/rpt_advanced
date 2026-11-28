@@ -11,7 +11,7 @@ export function Configuration({ scope, ...props }) {
   return <ScopeConfiguration key={scope} scope={scope} {...props} />;
 }
 
-function ScopeConfiguration({ api, entry, scope, t, label, onMetadataReadback, onPortsReadback }) {
+function ScopeConfiguration({ api, entry, scope, t, label, activity, statusLocale, onMetadataReadback, onPortsReadback }) {
   const [receipt, setReceipt] = useState(null);
   const result = useRead(signal => scopeResource(api, entry, scope, signal), [api, entry, scope]);
   useEffect(() => {
@@ -20,7 +20,8 @@ function ScopeConfiguration({ api, entry, scope, t, label, onMetadataReadback, o
   return <>
     {receipt && <Activation api={api} receipt={receipt} t={t} />}
     {result.data ? <ConfigurationTasks api={api} entry={entry} owner={result.data} scope={scope}
-      t={t} label={label} onSaved={setReceipt} onMetadataReadback={onMetadataReadback} onPortsReadback={onPortsReadback} />
+      t={t} label={label} activity={activity} statusLocale={statusLocale} onSaved={setReceipt}
+      onMetadataReadback={onMetadataReadback} onPortsReadback={onPortsReadback} />
       : <Progress result={result} t={t} />}
   </>;
 }

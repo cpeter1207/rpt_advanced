@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { publicName } from '../display-names.js';
+import { PortTuningReadout } from '../front-panel/index.jsx';
 import { settingsRevisionMatches } from './authoring.js';
 import { Editor, Feedback, editorData, scopeResource, useRead } from './resource.jsx';
 
@@ -340,7 +341,7 @@ function TaskEditor({ task, api, t, onMembersReadback, ...props }) {
     : <SettingsResource {...common} />;
 }
 
-function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSaved, onOwnerReadback,
+function SettingsPanel({ family, names, api, entry, owner, scope, t, label, activity, statusLocale, onSaved, onOwnerReadback,
   onMetadataReadback, onPortsReadback }) {
   const pending = useRead(signal => family === 'accounts'
     ? api.follow(owner, 'rpt:protocols', { signal }) : undefined, [api, owner, family]);
@@ -348,14 +349,19 @@ function SettingsPanel({ family, names, api, entry, owner, scope, t, label, onSa
   const selection = useChoices(tasks[0]?.key);
   if (!tasks.length) return <Progress result={pending} t={t} />;
   return <Choices caption={t('config-task-choose-settings')} choices={tasks} selection={selection}>
-    {task => <TaskEditor task={task} api={api} entry={entry} scope={scope} t={t} label={label} onSaved={onSaved}
-      onReadback={task.key === 'metadata' ? onOwnerReadback : task.key === 'ports' ? onMetadataReadback : undefined}
-      onMembersReadback={task.key === 'ports' ? onPortsReadback : undefined} />}
+    {task => <>
+      {activity && task.key === selection.active &&
+        <PortTuningReadout task={task.key} status={activity} portId={scope} locale={statusLocale} t={t} />}
+      <TaskEditor task={task} api={api} entry={entry} scope={scope} t={t} label={label} onSaved={onSaved}
+        onReadback={task.key === 'metadata' ? onOwnerReadback : task.key === 'ports' ? onMetadataReadback : undefined}
+        onMembersReadback={task.key === 'ports' ? onPortsReadback : undefined} />
+    </>}
   </Choices>;
 }
 
 /** Manual-activation tabs preserve visited task panels without exposing inactive controls. */
-export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved, onMetadataReadback, onPortsReadback }) {
+export function ConfigurationTasks({ api, entry, owner, scope, t, label, activity, statusLocale,
+  onSaved, onMetadataReadback, onPortsReadback }) {
   const id = useId();
   const tabs = useRef(new Map());
   const selection = useChoices('general');
@@ -406,6 +412,7 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, onSaved
       aria-labelledby={id + '-tab-' + family} hidden={family !== selection.active} tabIndex={0}>
       {selection.visited(family) && <SettingsPanel family={family} names={names} api={api} entry={entry}
         owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} onOwnerReadback={updateOwner}
+        activity={family === 'radio' && family === selection.active ? activity : null} statusLocale={statusLocale}
         onMetadataReadback={onMetadataReadback} onPortsReadback={onPortsReadback} />}
     </div>)}
   </>;

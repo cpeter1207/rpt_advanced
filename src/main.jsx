@@ -295,7 +295,8 @@ function Console() {
             </Suspense>
           </>}
           {view === "configuration" && <Suspense fallback={<p>{t("console-loading")}</p>}>
-            <Configuration key={scope} {...props} onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
+            <Configuration key={scope} {...props} activity={port ? activity : null} statusLocale={statusLocale}
+              onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
           </Suspense>}
           {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port}
             media={media?.scope === scope ? media.value : null} />}
