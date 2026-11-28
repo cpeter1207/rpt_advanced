@@ -184,18 +184,6 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       </>}
 
       {connected && <>
-        <dl>
-          <dt>{t("radio-microphone")}</dt>
-          <dd>{!microphoneWarning && microphoneText}<span role="status">{microphoneWarning && microphoneText}</span></dd>
-          <dt>{t("radio-talk")}</dt>
-          <dd>{!talkWarning && talkText}<span role="status">{talkWarning && talkText}</span></dd>
-        </dl>
-        {microphoneRetry && <p><button type="button" onClick={() => {
-          talkControl.current?.focus()
-          owner.current?.openMicrophone()
-        }}>
-          {t("radio-enable-microphone")}
-        </button></p>}
         <p id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
         <p><button ref={talkControl} type="button" className="radio-talk-control"
           aria-disabled={!talkEnabled} aria-describedby={holdHelp}
@@ -236,6 +224,19 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
           }}>
           {t("radio-push-to-talk")}
         </button></p>
+        {/* Readback text can wrap without moving the talk control. */}
+        <dl>
+          <dt>{t("radio-microphone")}</dt>
+          <dd>{!microphoneWarning && microphoneText}<span role="status">{microphoneWarning && microphoneText}</span></dd>
+          <dt>{t("radio-talk")}</dt>
+          <dd>{!talkWarning && talkText}<span role="status">{talkWarning && talkText}</span></dd>
+        </dl>
+        {microphoneRetry && <p><button type="button" onClick={() => {
+          talkControl.current?.focus()
+          owner.current?.openMicrophone()
+        }}>
+          {t("radio-enable-microphone")}
+        </button></p>}
       </>}
     </section>
   )
