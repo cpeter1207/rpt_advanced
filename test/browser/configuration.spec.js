@@ -781,7 +781,8 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
     },
   };
   const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
-  const action = $defs.linkCommandAction.oneOf.find(variant => variant.properties.action.const === 'connect');
+  const linkActions = $defs.linkCommandAction.oneOf.filter(variant => ['connect', 'disconnect'].includes(variant.properties.action.const));
+  const hangup = $defs.phoneCommandAction.oneOf.find(variant => variant.properties.action.const === 'phone_hangup');
   const phonePath = portPath + 'protocols/phone-patch/';
   const phoneMembers = phoneAccount ? ['2e706903-b83d-4569-8329-6894d95fa9c1'] : [];
   const digits = { ...object({ action: { const: 'execute_dtmf' },
@@ -826,7 +827,7 @@ async function installPortManagement(page, syntheticReplacement, { dtmf = false,
     } }),
     [schemaPath('operation')]: () => ({
       ...configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: [
-        action, ...$defs.receiveControlAction.oneOf, ...(dtmf ? [digits] : []),
+        ...linkActions, hangup, ...$defs.receiveControlAction.oneOf, ...(dtmf ? [digits] : []),
       ] } })),
       $defs: { actionParameter: $defs.actionParameter },
     }),
@@ -1097,6 +1098,37 @@ test('live connection actions preserve the typed target and follow the receipt',
   await expect(page.getByRole('alert').getByText('The controller denied this request.', { exact: true })).toBeFocused();
   await expect(page.getByText(/Operation state.*Completed/)).toHaveCount(0);
   expect(operations).toHaveLength(2);
+});
+
+test('disconnecting a direct peer requires review of the current port owner', async ({ page }) => {
+  const { operations, updateOwner } = await installPortManagement(page, undefined, { phoneAccount: false });
+  await page.goto('/?view=connections&port=' + portId);
+  await expect(page.getByRole('table', { name: '000521', exact: true })).toBeVisible();
+  const action = page.getByRole('combobox', { name: 'Action', exact: true });
+  await action.selectOption('disconnect');
+  await expect(action.locator('option[value="phone_hangup"]')).toHaveCount(0);
+  const parameter = page.getByRole('textbox', { name: 'Parameter', exact: true });
+  await parameter.fill('000521');
+  const review = page.getByRole('button', { name: 'Review action', exact: true });
+  const submit = page.getByRole('button', { name: 'Submit action', exact: true });
+  await review.press('Enter');
+  await expect(submit).toBeFocused();
+  updateOwner({ revision: 1, generation: 4 });
+  await submit.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('the active configuration changed');
+  await expect(parameter).toHaveValue('000521');
+  expect(operations).toHaveLength(0);
+
+  await review.press('Enter');
+  await expect(submit).toBeFocused();
+  expect(operations).toHaveLength(0);
+  await submit.press('Enter');
+  await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  expect(operations).toEqual([{
+    path: expect.stringMatching(new RegExp('^' + requestPath + '[0-9a-f-]{36}/$')),
+    create: '*', body: { submitted: true, targets: [portId], expected_active_revision: 'fixture-1',
+      action: { action: 'disconnect', parameter: '000521' } },
+  }]);
 });
 
 test('refreshing connections updates peer and call tables while preserving a reviewed action', async ({ page }) => {

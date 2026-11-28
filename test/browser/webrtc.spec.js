@@ -743,6 +743,59 @@ test("Radio selects audio devices without opening a microphone until connected",
   expect((await state()).requests).toEqual([])
 })
 
+test("Radio applies an unlisted speaker from the operating system picker and retains it on cancellation", async ({ page }) => {
+  await installRadio(page)
+  await page.addInitScript(() => {
+    const picker = { calls: 0, routes: [], cancel: null }
+    window.speakerPicker = picker
+    Object.defineProperty(navigator.mediaDevices, "enumerateDevices", { value: async () => [] })
+    Object.defineProperty(navigator.mediaDevices, "selectAudioOutput", {
+      value: async () => {
+        if (++picker.calls === 1) {
+          return { kind: "audiooutput", deviceId: "picked-output", label: "USB speaker" }
+        }
+        return new Promise((resolve, reject) => {
+          picker.cancel = () => reject(new DOMException("Fixture picker canceled", "NotAllowedError"))
+        })
+      },
+    })
+    Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", {
+      value: async function (id) {
+        picker.routes.push(id)
+        Object.defineProperty(this, "sinkId", { value: id, configurable: true })
+      },
+    })
+  })
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const radio = page.getByRole("region", { name: "Radio connection" })
+  const choose = radio.getByRole("button", { name: "Choose a speaker", exact: true })
+  const output = radio.getByRole("combobox", { name: "Speaker output", exact: true })
+  const audio = radio.locator("audio")
+  await expect(output).toHaveCount(0)
+  await choose.press("Enter")
+  await expect(output).toHaveValue("picked-output")
+  await expect(output.locator("option:checked")).toHaveText("USB speaker")
+  await expect(choose).toBeFocused()
+  await expect(audio).toHaveJSProperty("sinkId", "picked-output")
+
+  await choose.press("Enter")
+  await expect(choose).toBeDisabled()
+  await page.evaluate(() => window.speakerPicker.cancel())
+  await expect(radio.getByRole("alert")).toHaveText(/The speaker could not be selected/)
+  await expect(choose).toBeEnabled()
+  await expect(choose).toBeFocused()
+  await expect(choose).toHaveAccessibleDescription(/Choose another speaker or use the system default/)
+  await expect(output).toHaveValue("picked-output")
+  await expect(output.locator("option:checked")).toHaveText("USB speaker")
+  await expect(audio).toHaveJSProperty("sinkId", "picked-output")
+  expect(await page.evaluate(() => ({
+    pickerCalls: window.speakerPicker.calls,
+    routed: window.speakerPicker.routes,
+    microphoneRequests: window.radioFixture.state().microphoneRequests,
+  }))).toEqual({ pickerCalls: 2, routed: ["picked-output"], microphoneRequests: 0 })
+})
+
 test("recorded Space does not replace the focused shortcut button's ordinary activation", async ({ page }) => {
   await installRadio(page)
   await page.goto("/?port=" + port)
