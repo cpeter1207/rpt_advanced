@@ -101,8 +101,6 @@ export function Feed({ status, display, showLive = true }) {
   const showFeedback = !feedFailures.has(phase) && (!paused || phase === 'loading')
     && (showLive || phase !== 'live');
   return <div className="status-feed">
-    {showFeedback && <p>{feedback}</p>}
-    {paused && <p>{t('status-feed-paused')}</p>}
     {cut && <button type="button" onClick={togglePause}>
       {t(paused ? 'status-resume' : 'status-pause')}
     </button>}
@@ -111,6 +109,8 @@ export function Feed({ status, display, showLive = true }) {
       setRefreshAnnouncement('');
       refresh();
     }}>{t('status-refresh')}</button>}
+    {showFeedback && <p>{feedback}</p>}
+    {paused && <p>{t('status-feed-paused')}</p>}
     {refreshAnnouncement && <p>{refreshAnnouncement}</p>}
   </div>;
 }

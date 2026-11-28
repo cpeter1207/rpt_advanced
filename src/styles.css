@@ -46,7 +46,6 @@ button:not(:disabled):hover { background: var(--surface-container); }
   color: var(--on-primary);
   background: var(--primary);
   border-color: var(--primary);
-  border-radius: 24px;
 }
 :is(.config-settings-editor button[type="submit"], .radio-talk-control):not(:disabled):hover {
   color: var(--on-primary-container);
