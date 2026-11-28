@@ -310,7 +310,7 @@ test("failed pointer capture cancels talk before the mouse button is released", 
   await talk.hover()
   await page.mouse.down()
   try {
-    await expect(radio.getByText("Transmit canceled. Waiting for the controller to settle the request.")).toBeVisible()
+    await expect(radio.getByText("Transmit canceled. Waiting for controller.", { exact: true })).toBeVisible()
     await expect.poll(async () => (await state()).requests.length).toBe(1)
     await page.evaluate(() => window.radioFixture.grants())
     await expect.poll(async () => (await state()).releases).toEqual([{ type: "release_talk", grant: "1", epoch: "1" }])
@@ -546,7 +546,7 @@ test.describe("radio touch", () => {
       await expect.poll(requests).toBe(2)
       await dispatch("touchEnd")
       await expect(talk).toHaveAttribute("data-touch-event", "pointerup")
-      await expect(radio.getByText("Transmit canceled. Waiting for the controller to settle the request.")).toBeVisible()
+      await expect(radio.getByText("Transmit canceled. Waiting for controller.", { exact: true })).toBeVisible()
       await expect(talk).toBeDisabled()
 
       // Keep a fresh contact down while the canceled request awaits its late grant.
@@ -776,7 +776,7 @@ test("Radio holds PTT on Ctrl+Space and releases when either key is lifted", asy
   await page.keyboard.down("Space")
   await expect.poll(async () => (await radioState()).requests.length).toBe(2)
   await page.keyboard.up("Space")
-  await expect(radio.getByText("Transmit canceled. Waiting for the controller to settle the request.")).toBeVisible()
+  await expect(radio.getByText("Transmit canceled. Waiting for controller.", { exact: true })).toBeVisible()
   await page.evaluate(() => window.radioFixture.grants())
   await expect.poll(async () => (await radioState()).releases.map(row => row.grant)).toEqual(["1", "2"])
   await page.keyboard.up("Control")
@@ -808,7 +808,7 @@ test("Radio uses the recorded PTT shortcut and cancels a held request when the w
   await page.keyboard.down("k")
   await expect.poll(async () => (await state()).requests.length).toBe(1)
   await page.evaluate(() => window.dispatchEvent(new Event("blur")))
-  await expect(radio.getByText("Transmit canceled. Waiting for the controller to settle the request.")).toBeVisible()
+  await expect(radio.getByText("Transmit canceled. Waiting for controller.", { exact: true })).toBeVisible()
   await page.evaluate(() => window.radioFixture.grants())
   await expect.poll(async () => (await state()).releases.map(row => row.grant)).toEqual(["1"])
   await page.keyboard.up("k")
