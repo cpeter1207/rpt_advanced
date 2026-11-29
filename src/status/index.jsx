@@ -1,29 +1,37 @@
 import React from 'react';
 import { Feed, Fields, isStatusObservation, useDisplay } from './display.jsx';
 import { Meters } from './meters.jsx';
-import { SiteOverview } from './site-overview.jsx';
+import { SiteOverview, SiteResources } from './site-overview.jsx';
 import { useRegistrationLabels } from './registrations.js';
 import { entityName } from '../display-names.js';
-import { describePort } from '../navigation.js';
 export { useStatus } from './use-status.js';
 
 const portStatus = (status, portId) => status.cut?.status?.ports?.[portId];
-const statusFields = ['availability', 'desired_revision', 'active_revision', 'tx_inhibited', 'activation', 'storage'];
 const peerFields = ['state', 'direction', 'mode', 'active', 'muted', 'transmit_keyed', 'permanent'];
 const callFields = ['direction', 'phase', 'authenticated', 'attached', 'active', 'muted'];
 
 function Equipment({ equipment, display, Heading = 'h3' }) {
   const rows = Object.entries(equipment ?? {});
+  const group = record => Object.hasOwn(record, 'value') ? 'inputs'
+    : Object.hasOwn(record, 'requested_on') || Object.hasOwn(record, 'requested_duty') ? 'outputs'
+      : 'alarms';
   if (!rows.length) return null;
+  const Group = Heading === 'h2' ? 'h3' : 'h4';
   return <section>
     <Heading>{display.t('status-equipment')}</Heading>
-    <ul>{rows.map(([id, record]) => <li key={id}>
-      <Fields caption={entityName(record, id) ?? display.t('status-unnamed-equipment')} visibleCaption
-        headers={['status-column-indicator']} record={{ ...record, ...(Object.hasOwn(record, 'unsafe') ? { unsafe_condition: record.unsafe } : {}) }} fields={[
-        'active', 'acknowledged', 'unsafe_condition', 'reset_ready', 'fault', 'requested_on',
-        'requested_duty', 'value', 'smoothed', 'minimum', 'maximum',
-      ]} display={display} />
-    </li>)}</ul>
+    {['inputs', 'outputs', 'alarms'].map(kind => {
+      const items = rows.filter(([, record]) => group(record) === kind);
+      return items.length > 0 && <section key={kind}>
+        <Group>{display.t('status-equipment-' + kind)}</Group>
+        <ul>{items.map(([id, record]) => <li key={id}>
+          <Fields caption={entityName(record, id) ?? display.t('status-unnamed-equipment')} visibleCaption
+            headers={['status-column-indicator']} record={{ ...record, ...(Object.hasOwn(record, 'unsafe') ? { unsafe_condition: record.unsafe } : {}) }} fields={[
+              'active', 'acknowledged', 'unsafe_condition', 'reset_ready', 'fault', 'requested_on',
+              'requested_duty', 'value', 'smoothed', 'minimum', 'maximum',
+            ]} display={display} />
+        </li>)}</ul>
+      </section>;
+    })}
   </section>;
 }
 
@@ -31,31 +39,12 @@ export function Overview({ portId, ...props }) {
   return portId ? <PortOverview portId={portId} {...props} /> : <SiteOverview {...props} />;
 }
 
-function PortOverview({ status, portId, portResources = [], ...localization }) {
+function PortOverview({ status, ...localization }) {
   const display = useDisplay(localization);
-  const { t } = display;
-  const site = status.cut?.status?.site;
-  const ports = Object.values(status.cut?.status?.ports ?? {});
-  const portNames = new Map(portResources.map(describePort).map(({ id, name }) => [id, name]));
   return <div className="controller-status">
-    <Feed key={portId} status={status} display={display} />
-    {site?.identity && <section>
-      <h2>{t('status-controller-health')}</h2>
-      <Fields caption={t('status-controller-health')} headers={['status-column-indicator']}
-        record={site.identity} fields={statusFields} display={display} />
-      <Equipment equipment={site.equipment} display={display} />
-    </section>}
-    {ports.length > 0 && <section>
-      <h2>{t('status-port-summaries')}</h2>
-      <ul>{ports.map(({ identity, radio }) => identity && <li key={identity.id}>
-        <Fields caption={portNames.get(identity.id) ?? entityName(identity) ?? t('console-unnamed-port')} visibleCaption
-          headers={['status-column-indicator']} display={display} record={{
-          ...(Object.hasOwn(identity, 'state') && { state: identity.state }),
-          ...(radio && Object.hasOwn(radio, 'physical_ptt') && { physical_ptt: radio.physical_ptt }),
-        }} />
-      </li>)}</ul>
-      <Equipment equipment={portStatus(status, portId)?.equipment} display={display} />
-    </section>}
+    <Feed status={status} display={display} showLive={false} />
+    <SiteResources resources={status.cut?.status?.site?.resources} display={display} locale={localization.locale}
+      stale={status.stale || (status.pausedAt == null && status.phase === 'loading')} />
   </div>;
 }
 
@@ -127,43 +116,56 @@ function Connections({ port, display, transport, api, portResource, revision, re
   const { t } = display;
   const links = Object.entries(port?.links ?? {});
   const calls = Object.entries(port?.phone_patch?.calls ?? {});
-  const linkRegistrations = port?.link_registrations?.registrations ?? {};
-  const phoneRegistrations = port?.phone_patch?.registrations ?? {};
-  const registrationLabels = useRegistrationLabels(
-    api, portResource, linkRegistrations, phoneRegistrations, revision, refreshedAt,
-  );
-  const registrations = Object.entries({ ...linkRegistrations, ...phoneRegistrations });
+  const registrations = { ...port?.link_registrations?.registrations, ...port?.phone_patch?.registrations };
+  const accounts = useRegistrationLabels(api, portResource, revision, refreshedAt);
+  const linkDisplay = {
+    ...display,
+    field: key => key === 'mode' ? t('status-link-mode') : key === 'transmit_keyed'
+      ? t('status-link-transmitting') : display.field(key),
+    text: (key, value) => key === 'mode' && ['listen', 'monitor', 'receive_only'].includes(value)
+      ? 'RCV' : key === 'mode' && value === 'transceive' ? 'XCV' : display.text(key, value),
+  };
+  const registrationDisplay = {
+    ...display,
+    field: key => key === 'state' ? t('status-registration-reason') : display.field(key),
+    text: (key, value) => key === 'registered' ? t(value === true ? 'status-registered'
+      : value === false ? 'status-not-registered' : 'status-no-value') : display.text(key, value),
+  };
+  const types = [['allstarlink', 'rpt:allstarlink'], ['echolink', 'rpt:echolink'], ['webrtc', 'status-webrtc']];
+  const knownTypes = new Set(types.map(([type]) => type));
+  if (links.some(([, row]) => !knownTypes.has(row.type))) types.push(['other', 'status-other-links']);
   return <section>
     <h2>{t(transport ? 'status-transport' : 'status-peer-call')}</h2>
+    {accounts.length > 0 && <section>
+      <h3>{t('status-registrations')}</h3>
+      <ul>{accounts.map(({ id, service, name }) => {
+        const title = display.field('rpt:' + service);
+        const caption = name ? t('status-registration-name', { service: title, name }) : title;
+        const row = registrations[id] ?? { registered: null, state: 'unavailable' };
+        return <li key={id}>
+          <Fields caption={caption} visibleCaption headers={['status-column-registration']} record={row}
+            fields={row.registered === true ? ['registered'] : ['registered', 'state']} display={registrationDisplay} />
+        </li>;
+      })}</ul>
+    </section>}
     <h3>{t('status-peers')}</h3>
-    {links.length ? <ul>{links.map(([id, row]) => {
-      const name = entityName(row);
-      const caption = name ? t('status-peer-name', { type: display.text('type', row.type), node: name })
-        : t('status-unnamed-peer');
-      return <li key={id}>
-        <Fields caption={caption} visibleCaption headers={['status-column-peer']} record={row} fields={peerFields} display={display} />
-        {transport && <MediaCounters caption={t('status-media-counters')} record={row.media} display={display} />}
-      </li>;
-    })}</ul> : <p>{t('status-no-peers')}</p>}
+    {!links.length && <p>{t('status-no-peers')}</p>}
+    {types.map(([type, label]) => {
+      const group = links.filter(([, row]) => type === 'other' ? !knownTypes.has(row.type) : row.type === type);
+      return group.length > 0 && <section key={type}>
+        <h4>{label.startsWith('rpt:') ? display.field(label) : t(label)}</h4>
+        <ul>{group.map(([id, row]) => <li key={id}>
+          <Fields caption={entityName(row) ?? t('status-unnamed-peer')} visibleCaption
+            headers={['status-column-peer']} record={row} fields={peerFields} display={linkDisplay} />
+          {transport && <MediaCounters caption={t('status-media-counters')} record={row.media} display={display} />}
+        </li>)}</ul>
+      </section>;
+    })}
     <h3>{t('status-calls')}</h3>
     {calls.length ? <ul>{calls.map(([id, row]) => <li key={id}>
       <Fields caption={entityName(row) ?? t('status-unnamed-call')} visibleCaption
         headers={['status-column-call']} record={row} fields={callFields} display={display} />
     </li>)}</ul> : <p>{t('status-no-calls')}</p>}
-    {registrations.length > 0 && <>
-      <h3>{t('status-registrations')}</h3>
-      <ul>{registrations.map(([id, row]) => {
-        const match = registrationLabels?.get(id);
-        const service = Object.hasOwn(phoneRegistrations, id) ? t('status-phone-patch-service')
-          : match ? display.field(match.service) : t('status-link-registration');
-        const name = match?.name;
-        const caption = name ? t('status-registration-name', { service, name }) : service;
-        return <li key={id}>
-          <Fields caption={caption} visibleCaption headers={['status-column-registration']} record={row}
-            fields={['state', 'registered', 'fresh', 'available']} display={display} />
-        </li>;
-      })}</ul>
-    </>}
   </section>;
 }
 

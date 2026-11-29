@@ -2,7 +2,7 @@ import { isUuid } from '../display-names.js';
 
 /** Scoped HAL status snapshots and the read-only rptadv.status.v1 stream. */
 const topicsForView = {
-  overview: ['radio', 'equipment'],
+  overview: ['radio', 'resources'],
   configuration: [],
   connections: ['links', 'phone_patch'],
   diagnostics: ['links', 'phone_patch', 'equipment', 'resources', 'diagnostics', 'meters'],

@@ -15,6 +15,9 @@ import "./styles.css";
 
 const Configuration = lazy(() => import("./configuration/index.jsx").then(({ Configuration }) => ({ default: Configuration })));
 const Connections = lazy(() => import("./configuration/index.jsx").then(({ Connections }) => ({ default: Connections })));
+const Accounts = lazy(() => import("./account/index.jsx").then(({ Accounts }) => ({ default: Accounts })));
+const PortHomeAction = lazy(() => import("./configuration/index.jsx").then(({ PortHomeAction }) => ({ default: PortHomeAction })));
+const RemoteRig = lazy(() => import("./remote-rig.jsx").then(({ RemoteRig }) => ({ default: RemoteRig })));
 const RadioDtmf = lazy(() => import("./radio-dtmf.jsx").then(({ RadioDtmf }) => ({ default: RadioDtmf })));
 
 const catalogs = import.meta.glob(["./*.ftl", "./*/*.ftl"], { eager: true, query: "?raw", import: "default" });
@@ -50,11 +53,22 @@ function Console() {
   const [media, setMedia] = useState(null);
   const [portStatus, setPortStatus] = useState(null);
   const [focusRevision, setFocusRevision] = useState(0);
+  const [connectedPort, setConnectedPort] = useState(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [radioSize, setRadioSize] = useState(50);
+  const [diagnosticsSize, setDiagnosticsSize] = useState(45);
+  const [portAction, setPortAction] = useState(null);
+  const [preferencesHost, setPreferencesHost] = useState(null);
   const heading = useRef(null);
+  const scopeControl = useRef(null);
   const signInLink = useRef(null);
 
   const endSession = useCallback((reason) => {
     setSignedOut(reason);
+    setConnectedPort(null);
+    setPortAction(null);
     setResources(null);
     setPortStatus(null);
     setMedia(null);
@@ -99,6 +113,7 @@ function Console() {
   }, []);
 
   const move = useCallback((target, replace = false) => {
+    setMenuOpen(false);
     const next = normalizeRoute(target);
     if (replace) history.replaceState(null, "", locationFor(next));
     else history.pushState(null, "", locationFor(next));
@@ -108,6 +123,7 @@ function Console() {
   }, []);
 
   const forgetPort = useCallback((id) => {
+    setConnectedPort(current => current?.id === id ? null : current);
     setResources((current) => current && {
       ...current,
       ports: current.ports.filter(({ body }) => body.id !== id),
@@ -141,6 +157,7 @@ function Console() {
   }, [entry]);
   const updatePorts = useCallback((roster) => {
     const ports = roster.filter(({ body }) => isUuid(body?.id));
+    setConnectedPort(current => current && ports.some(({ body }) => body.id === current.id) ? current : null);
     setResources((current) => current?.entry === entry ? { ...current, ports } : current);
   }, [entry]);
   const refreshPorts = useCallback(async (signal) => {
@@ -151,7 +168,6 @@ function Console() {
   }, [api, entry, updatePorts]);
 
   const { scope } = route;
-  const reportMedia = useCallback((value) => setMedia(value && { scope, value }), [scope]);
   const port = resources?.ports.find(({ body }) => body.id === scope);
   const visibleScope = port ? scope : "site";
   const { view } = normalizeRoute({ view: route.view, scope: visibleScope });
@@ -165,8 +181,8 @@ function Console() {
 
   const siteName = publicName(resources?.site?.body.configuration?.name);
   useEffect(() => {
-    document.title = [t("console-" + view), siteName].filter(Boolean).join(" | ");
-  }, [t, view, siteName]);
+    document.title = [t(view === "overview" && !port ? "console-home" : "console-" + view), siteName].filter(Boolean).join(" | ");
+  }, [t, view, siteName, port]);
 
   useEffect(() => {
     if (focusRevision > 0) heading.current?.focus();
@@ -176,6 +192,16 @@ function Console() {
     // The expired view may have contained the focused control.
     if (signedOut && document.activeElement === document.body) signInLink.current?.focus();
   }, [signedOut]);
+
+  useEffect(() => {
+    function keepScopeVisible() {
+      if (document.activeElement === scopeControl.current) {
+        scopeControl.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+    window.addEventListener("resize", keepScopeVisible);
+    return () => window.removeEventListener("resize", keepScopeVisible);
+  }, []);
 
   const hasPort = Boolean(port);
   const [portStatusHref] = api.links(port, "rpt:status");
@@ -212,13 +238,16 @@ function Console() {
   const current = port ? scopedStatus && (scopedStatus.value ?? resources?.status) : resources?.status;
   const allPortsHref = scope === "site" && view === "overview"
     ? api.links(current, "rpt:status-all-ports")[0] : undefined;
+  let statusView = view;
+  if (port && ["preferences", "accounts"].includes(view)) statusView = "overview";
+  if (diagnosticsOpen && port && (!connectedPort || connectedPort.id === scope)) statusView = "diagnostics";
   const activity = useStatus({
     snapshotHref: allPortsHref ?? (current && api.links(current, "rpt:status-snapshot")[0]),
     streamHref: !allPortsHref && current ? api.links(current, "rpt:status-stream")[0] : undefined,
     allPorts: Boolean(allPortsHref),
     portId: port?.body.id,
     portIds: scope === "site" && view === "overview" ? summaryPorts : undefined,
-    view: signedOut ? null : view,
+    view: signedOut ? null : statusView,
     onUnauthorized, onPortRemoved: forgetPort, isConfiguredPort, refreshPorts,
   });
   useEffect(() => {
@@ -226,20 +255,59 @@ function Console() {
   }, [activity.phase, port, scope, view, retirePort]);
 
   const portDocument = scopedStatus?.value;
-  const sessionsHref = portDocument && api.links(portDocument, "rpt:webrtc-sessions")[0];
+  const pinned = connectedPort && resources?.ports.some(({ body }) => body.id === connectedPort.id)
+    ? connectedPort : null;
+  const radioPort = pinned?.id ?? port?.body.id;
+  const radioResource = pinned?.resource ?? port;
+  const radioDocument = pinned && pinned.id !== scope ? pinned.descriptor : portDocument ?? pinned?.descriptor;
+  const sessionsHref = radioDocument && api.links(radioDocument, "rpt:webrtc-sessions")[0];
+  const samePort = radioPort === port?.body.id;
+  const detached = useStatus({
+    snapshotHref: !samePort && api.links(radioDocument, "rpt:status-snapshot")[0],
+    streamHref: !samePort && api.links(radioDocument, "rpt:status-stream")[0],
+    portId: radioPort, view: pinned && !samePort ? (diagnosticsOpen ? "diagnostics" : "overview") : null,
+    onUnauthorized, onPortRemoved: forgetPort, isConfiguredPort, refreshPorts,
+  });
+  const radioActivity = samePort ? activity : detached;
+  const reportMedia = useCallback((value) => setMedia(value && { scope: radioPort, value }), [radioPort]);
   const statusProps = { status: activity, t, label, locale: statusLocale, portId: port?.body.id };
   const props = { api, entry: resources?.entry, scope, t, label };
+  const hasAccounts = api.links(entry, "rpt:access-users").length > 0 && api.links(entry, "rpt:api-keys").length > 0;
+  const radioShown = Boolean(radioPort);
+  const embeddedDiagnostics = radioPort && diagnosticsOpen && !minimized && (view !== "diagnostics" || !samePort);
+  const split = radioShown && (view !== "overview" || !samePort);
+  function homeAction(action, resource) {
+    if (action === "connect" || action === "configure") {
+      setMinimized(false);
+      setDiagnosticsOpen(false);
+      move({ view: action === "connect" ? "overview" : "configuration", scope: resource.body.id });
+    } else setPortAction({ action, resource });
+  }
   const signIn = accountLink(meta("rpt-sign-in"), location.href, true) ?? location.href;
   const signOut = resources && accountLink(meta("rpt-sign-out"), location.href);
 
   return <>
     <a className="skip-link" href="#main-content">{t("console-skip")}</a>
     <header className="console-header">
+      <nav className="console-frame section-nav" aria-label={t("console-menu")}>
+        <button type="button" className="menu-toggle" aria-expanded={menuOpen} aria-controls="console-pages"
+          onClick={() => setMenuOpen(!menuOpen)}>{t("console-menu")}</button>
+        <div className="page-list" id="console-pages" data-open={menuOpen}>
+        {viewsForScope(visibleScope).filter(section => section !== "accounts" || hasAccounts).map((section) => <a key={section} href={locationFor({ view: section, scope: visibleScope })}
+          aria-current={view === section ? "page" : undefined}
+          onClick={(event) => {
+            if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+            event.preventDefault();
+            if (section !== view) move({ view: section, scope: visibleScope });
+            else { setMenuOpen(false); heading.current?.focus(); }
+          }}>{t(section === "overview" && !port ? "console-home" : "console-" + section)}</a>)}
+        </div>
+      </nav>
       <div className="console-frame console-heading">
         {siteName && <p className="site-name"><bdi>{siteName}</bdi></p>}
         <div className="scope-select">
           <label htmlFor="console-scope">{t("console-scope")}</label>
-          <select id="console-scope" value={port ? scope : "site"} disabled={!resources || signedOut}
+          <select id="console-scope" ref={scopeControl} value={port ? scope : "site"} disabled={!resources || signedOut}
             onChange={(event) => move({ view, scope: event.target.value })}>
             <option value="site">{t("console-site")}</option>
             {resources?.ports.map(describePort).map(({ id, name, identity }) => {
@@ -260,18 +328,10 @@ function Console() {
             }}>{t("console-sign-out")}</a>}
         </div>}
       </div>
-      <nav className="console-frame section-nav">
-        {viewsForScope(visibleScope).map((section) => <a key={section} href={locationFor({ view: section, scope: visibleScope })}
-          aria-current={view === section ? "page" : undefined}
-          onClick={(event) => {
-            if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-            event.preventDefault();
-            if (section !== view) move({ view: section, scope: visibleScope });
-          }}>{t("console-" + section)}</a>)}
-      </nav>
+
     </header>
     <main className="console-frame console-main" id="main-content" tabIndex={-1}>
-      <h1 tabIndex={-1} ref={heading}>{t("console-" + view)}</h1>
+      <h1 tabIndex={-1} ref={heading}>{t(view === "overview" && !port ? "console-home" : "console-" + view)}</h1>
       {signedOut ? <p role={signedOut === "unauthorized" && discovery === "ready" ? "alert" : undefined}>
         {t("console-signed-out")}
       </p> : portUnavailable ? <p role="alert">{t("console-port-removed")}</p>
@@ -286,14 +346,30 @@ function Console() {
       </div>}
       {!signedOut && resources && <div className="view-content">
         <StatusWarnings status={activity} t={t} />
-        <div className="view-content">
-          {view === "overview" && <Overview {...statusProps} portResources={resources.ports} />}
+        {split && !minimized && <label className="pane-size">{t("console-radio-size")}
+          <input type="range" min="25" max="75" step="5" value={radioSize} onChange={e => setRadioSize(Number(e.target.value))} />
+        </label>}
+        <div className={split ? "workspace split" + (minimized ? " minimized" : "") : "workspace"}
+          style={{ "--radio-size": radioSize + "%", "--diagnostics-size": diagnosticsSize + "%" }}>
+        <div className="view-content workspace-page">
+          {view === "overview" && <>
+            <Overview {...statusProps} portResources={resources.ports} onPortAction={homeAction} />
+            {port && !samePort && <>
+              <h2>{describePort(port).name ?? t("console-unnamed-port")}</h2>
+              <FrontPanel status={activity} portId={scope} locale={statusLocale} t={t} />
+              <Suspense fallback={null}><RadioDtmf key={scope} {...props} portId={scope} status={portDocument} /></Suspense>
+            </>}
+          </>}
           {view === "connections" && <>
             <Diagnostics {...statusProps} api={api} portResource={port} mode="connections" />
             <Suspense fallback={<p>{t("console-loading")}</p>}>
               <Connections key={scope} {...props} />
             </Suspense>
           </>}
+          {view === "accounts" && hasAccounts && <Suspense fallback={<p>{t("console-loading")}</p>}>
+            <Accounts {...props} />
+          </Suspense>}
+          {view === "preferences" && <div ref={setPreferencesHost} />}
           {view === "configuration" && <Suspense fallback={<p>{t("console-loading")}</p>}>
             <Configuration key={scope} {...props} activity={port ? activity : null} statusLocale={statusLocale}
               onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
@@ -301,18 +377,40 @@ function Console() {
           {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port}
             media={media?.scope === scope ? media.value : null} />}
         </div>
+        <div className="workspace-radio console-panel" hidden={!radioShown}>
+          {radioPort && <h2>{t("console-radio-title", { name: describePort(radioResource).name ?? t("console-unnamed-port") })}</h2>}
+          {pinned && <button onClick={() => setMinimized(!minimized)}>{t(minimized ? "console-expand-radio" : "console-minimize-radio")}</button>}
+          <div className={embeddedDiagnostics ? "radio-split" : undefined}>
+            <div className="radio-controls">
+              {radioPort && !minimized && <FrontPanel status={radioActivity} portId={radioPort} locale={statusLocale} t={t} />}
+              <RadioConnection {...props} scope={radioPort} sessionsHref={sessionsHref} getIceServers={getIceServers}
+                onMedia={reportMedia} onUnauthorized={onUnauthorized} minimized={minimized} preferencesHost={preferencesHost}
+                onOpen={() => setConnectedPort({ id: radioPort, resource: radioResource, descriptor: radioDocument })}
+                onClose={() => { setConnectedPort(null); setMinimized(false); }} />
+              {radioPort && <div hidden={minimized}><Suspense fallback={null}>
+                <RemoteRig key={"rig-" + radioPort} {...props} port={radioResource} status={radioDocument} />
+                <RadioDtmf key={radioPort} {...props} portId={radioPort} status={radioDocument} />
+              </Suspense></div>}
+              {radioPort && view === "overview" && !minimized && <button type="button" onClick={() => move({ view: "diagnostics", scope: radioPort })}>{t("console-diagnostics")}</button>}
+              {radioPort && !minimized && (view !== "diagnostics" || !samePort) && <button aria-expanded={diagnosticsOpen}
+                onClick={() => setDiagnosticsOpen(!diagnosticsOpen)}>{t(diagnosticsOpen ? "console-hide-diagnostics" : "console-show-diagnostics")}</button>}
+              {embeddedDiagnostics && <label className="pane-size">{t("console-diagnostics-size")}
+                <input type="range" min="20" max="75" step="5" value={diagnosticsSize}
+                  onChange={e => setDiagnosticsSize(Number(e.target.value))} /></label>}
+            </div>
+            {embeddedDiagnostics &&
+              <section className="radio-diagnostics" aria-label={t("console-diagnostics")}>
+                <h2>{t("console-diagnostics")}</h2>
+                <Diagnostics {...statusProps} status={radioActivity} portId={radioPort} api={api} portResource={radioResource}
+                  media={media?.scope === radioPort ? media.value : null} />
+              </section>}
+          </div>
+        </div>
+        </div>
+        {portAction && <Suspense fallback={null}><PortHomeAction {...props} action={portAction.action}
+          port={portAction.resource} onClose={() => setPortAction(null)} onPortsReadback={updatePorts} /></Suspense>}
       </div>}
     </main>
-    {!signedOut && port && <footer className="console-frame console-footer">
-      <div className="console-panel" key={scope}>
-        <FrontPanel status={activity} portId={port.body.id} locale={statusLocale} t={t} />
-        <RadioConnection {...props} sessionsHref={sessionsHref} getIceServers={getIceServers} onMedia={reportMedia}
-          onUnauthorized={onUnauthorized} />
-        <Suspense fallback={null}>
-          <RadioDtmf {...props} portId={port.body.id} status={portDocument} />
-        </Suspense>
-      </div>
-    </footer>}
   </>;
 }
 

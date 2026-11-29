@@ -8,9 +8,10 @@ test.beforeEach(({ page }) => installFixture(page));
 test("mobile scope and navigation preserve context and put focus on the heading", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   await expect(page.getByText("River County Radio")).toBeVisible();
   await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
   await page.getByRole("link", { name: "Diagnostics", exact: true }).click();
   const heading = page.getByRole("heading", { name: "Diagnostics", level: 1 });
   await expect(heading).toBeFocused();
@@ -23,7 +24,7 @@ test("mobile scope and navigation preserve context and put focus on the heading"
 });
 
 
-test("a saved Radio link opens Diagnostics for the selected port and replaces the legacy URL", async ({ page }) => {
+test("a saved Radio link opens Overview for the selected port and replaces the legacy URL", async ({ page }) => {
   await page.addInitScript(() => {
     // A saved link can be followed from the console's same-document history.
     const savedLink = location.href;
@@ -31,23 +32,23 @@ test("a saved Radio link opens Diagnostics for the selected port and replaces th
     history.pushState(null, "", savedLink);
   });
   await page.goto("/?view=radio&port=" + port + "#main-content");
-  const diagnostics = page.getByRole("heading", { name: "Diagnostics", level: 1 });
-  await expect(diagnostics).toBeFocused();
+  const overviewHeading = page.getByRole("heading", { name: "Overview", level: 1 });
+  await expect(overviewHeading).toBeFocused();
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue(port);
-  await expect(page).toHaveURL(new RegExp("view=diagnostics&port=" + port + "#main-content$"));
-  await expect(page).toHaveTitle("Diagnostics | River County Radio");
-  const nav = page.getByRole("navigation", { name: "", exact: true });
+  await expect(page).toHaveURL(new RegExp("\\?port=" + port + "#main-content$"));
+  await expect(page).toHaveTitle("Overview | River County Radio");
+  const nav = page.getByRole("navigation", { name: "Menu", exact: true });
   await expect(nav.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
-  await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(nav.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
 
   await page.goBack();
-  await expect(page.getByRole("heading", { name: "Overview", level: 1 })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeFocused();
   expect(new URL(page.url()).search).toBe("");
 });
 
 test("a saved Radio link without a port opens the site Overview", async ({ page }) => {
   await page.goto("/?view=radio");
-  const overview = page.getByRole("heading", { name: "Overview", level: 1 });
+  const overview = page.getByRole("heading", { name: "Home", level: 1 });
   await expect(overview).toBeFocused();
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   expect(new URL(page.url()).search).toBe("");
@@ -55,9 +56,9 @@ test("a saved Radio link without a port opens the site Overview", async ({ page 
 
 test("site scope hides Connections and returns keyboard focus to Overview", async ({ page }) => {
   await page.goto("/?view=connections&port=00000000-0000-4000-8000-000000000001");
-  const nav = page.getByRole("navigation", { name: "", exact: true });
+  const nav = page.getByRole("navigation", { name: "Menu", exact: true });
   const scope = page.getByRole("combobox", { name: "Site or port" });
-  const overview = page.getByRole("heading", { name: "Overview", exact: true });
+  const overview = page.getByRole("heading", { name: "Home", exact: true });
   const connections = nav.getByRole("link", { name: "Connections", exact: true });
   await expect(scope).toBeEnabled();
   await expect(page).not.toHaveURL(/port=/);
@@ -72,7 +73,7 @@ test("site scope hides Connections and returns keyboard focus to Overview", asyn
   await expect(page.getByRole("heading", { name: "Connections", level: 1 })).toBeFocused();
   await scope.selectOption("site");
   await expect(overview).toBeFocused();
-  await expect(nav.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(nav.getByRole("link", { name: "Home", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(connections).toHaveCount(0);
   await expect(page.getByRole("contentinfo")).toHaveCount(0);
   expect(new URL(page.url()).search).toBe("");
@@ -87,7 +88,7 @@ test("the shared header keeps the site name and labeled scope on separate lines"
   const scope = header.getByRole("combobox", { name: "Site or port", exact: true });
   await expect(name).toBeVisible();
   await expect(scope).toBeEnabled();
-  await expect(page).toHaveTitle("Overview | River County Radio");
+  await expect(page).toHaveTitle("Home | River County Radio");
   const spoken = await header.evaluate(async element => {
     const { readStructure } = await import("/test/browser/reader.js");
     return readStructure(element);
@@ -124,15 +125,15 @@ test("Guidepup virtual reader recognizes the main heading", async ({ page }) => 
     const { readConsole } = await import("/test/browser/reader.js");
     return readConsole();
   });
-  expect(spoken).toMatch(/heading.*Overview|Overview.*heading/i);
+  expect(spoken).toMatch(/heading.*Home|Home.*heading/i);
 });
 
 test("Guidepup reads port Overview before the front panel and radio controls", async ({ page }) => {
   await page.goto("/?port=" + port);
   await expect(page.getByRole("main").getByRole("heading", { name: "Overview", level: 1 })).toBeVisible();
-  const footer = page.getByRole("contentinfo");
-  await expect(footer.getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
-  await expect(footer.getByRole("region", { name: "Radio connection", exact: true })).toBeVisible();
+  const panel = page.getByRole("main");
+  await expect(panel.getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
+  await expect(panel.getByRole("region", { name: "Radio connection", exact: true })).toBeVisible();
   const spoken = await page.locator("body").evaluate(async body => {
     const { readStructure } = await import("/test/browser/reader.js");
     return readStructure(body);
@@ -147,9 +148,9 @@ test("Guidepup reads port Overview before the front panel and radio controls", a
   expect(spoken.join("\n")).not.toMatch(/Controller sections/i);
 });
 
-test("a complete scoped snapshot renders an observed controller revision", async ({ page }) => {
+test("a port Overview opens scoped Diagnostics from its resources", async ({ page }) => {
   await page.goto("/?port=" + port);
-  await expect(page.getByText("test-1")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Site resources" })).toBeVisible();
   const request = page.waitForRequest((entry) => {
     const url = new URL(entry.url());
     return url.pathname.endsWith("/snapshot/") && url.searchParams.get("topics")?.includes("meters");
@@ -239,12 +240,16 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
   else await page.keyboard.press("Tab");
   await expect(skip).toBeFocused();
   await page.keyboard.press("Tab");
+  const menu = page.getByRole("button", { name: "Menu", exact: true });
+  await expect(menu).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(scope).toBeFocused();
   const style = await scope.evaluate((element) => {
     const { outlineColor, outlineWidth } = getComputedStyle(element);
     return { outlineColor, outlineWidth, width: document.documentElement.scrollWidth };
   });
   expect(style).toEqual({ outlineColor: "rgb(255, 255, 255)", outlineWidth: "3px", width: 320 });
+  await menu.click();
   for (const link of await page.getByRole("navigation").getByRole("link").all()) {
     const rect = await link.boundingBox();
     expect(rect.width).toBeGreaterThanOrEqual(44);
@@ -266,7 +271,7 @@ test("a retired port returns to site scope and leaves the selector", async ({ pa
   await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
   await expect(page).not.toHaveURL(/port=/);
-  await expect(page.getByRole("heading", { name: "Overview", exact: true })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Home", exact: true })).toBeFocused();
   await expect(page.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
 });
 
@@ -339,11 +344,13 @@ test("right-to-left reflow keeps a long skip link fully visible with enlarged, s
   ` });
   const skip = page.locator(".skip-link");
   await skip.evaluate((link) => { link.textContent = "انتقالإلىالمحتوىالرئيسي".repeat(3); });
-  const navigation = page.getByRole("navigation").getByRole("link");
+  const navigation = page.getByRole("navigation").locator("a");
   const order = await navigation.allTextContents();
 
   for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
     await page.setViewportSize(viewport);
+    const menu = page.getByRole("button", { name: "Menu", exact: true });
+    if (await menu.isVisible() && await menu.getAttribute("aria-expanded") !== "true") await menu.click();
     await skip.focus();
     await expect(skip).toBeInViewport({ ratio: 1 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
@@ -395,15 +402,15 @@ test.describe("mixed-script controller names", () => {
     const overview = page.getByRole("heading", { name: "Overview", exact: true });
     await expect(overview).toBeFocused();
     await expect(scope).toHaveValue(port);
-    const summary = page.getByRole("table", { name: portName, exact: true });
-    await expect(summary.getByRole("rowheader", { name: "Observed PTT" })).toBeVisible();
+    const radioHeading = page.getByRole("heading", { name: new RegExp("radio$") }).filter({ hasText: portName });
+    await expect(radioHeading).toBeVisible();
 
     for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
       await page.setViewportSize(viewport);
       await scope.focus();
       await expect(scope).toBeInViewport({ ratio: 1 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
-      for (const name of [site, summary.locator("caption")]) {
+      for (const name of [site, radioHeading]) {
         expect(await name.evaluate(element => {
           const text = document.createRange();
           text.selectNodeContents(element);
@@ -435,5 +442,6 @@ test("forced colors keep the active navigation and focused scope distinguishable
   expect(outline.outlineStyle).toBe("solid");
   expect(Number.parseFloat(outline.outlineWidth)).toBeGreaterThanOrEqual(2);
   expect(outline.outlineColor).not.toBe(outline.backgroundColor);
-  await expect(page.getByRole("link", { name: "Overview", exact: true })).toHaveCSS("border-block-start-style", "solid");
+  await page.getByRole("button", { name: "Menu", exact: true }).press("Enter");
+  await expect(page.getByRole("link", { name: "Home", exact: true })).toHaveCSS("border-block-start-style", "solid");
 });

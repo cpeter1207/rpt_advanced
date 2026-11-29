@@ -113,8 +113,8 @@ test("site Overview shows all named front panels and compact host readings", asy
 
   const scope = page.getByRole("combobox", { name: "Site or port", exact: true });
   await scope.selectOption(port);
-  await expect(main.getByRole("region", { name: "Front panel", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("contentinfo").getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
+  await expect(page.getByRole("contentinfo")).toHaveCount(0);
+  await expect(main.getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
   await expect(secondPanel).toHaveCount(0);
 });
 
@@ -198,12 +198,12 @@ test("the front panel presents grouped radio meters and LEDs while configuring",
   await expect(receive.getByRole("columnheader")).toHaveText(["Meter", "RMS", "Peak", "Clipping"]);
   const reading = (table, name) => table.getByRole("row")
     .filter({ has: page.getByRole("rowheader", { name, exact: true }) });
-  const local = reading(receive, "Local receive output");
+  const local = reading(receive, "Receiver");
   await expect(local.getByRole("cell", { name: /-14.*dBFS/ })).toBeVisible();
   await expect(local.getByRole("cell", { name: /-3.*dBFS/ })).toBeVisible();
   await expect(local.locator("meter").first()).toHaveCSS("background-image", /repeating-linear-gradient/);
-  await expect(reading(receive, "Link output").getByRole("cell", { name: /-26.*dBFS/ })).toBeVisible();
-  await expect(reading(transmit, "Voice and telemetry output").getByRole("cell", { name: "Clipping" })).toBeVisible();
+  await expect(reading(receive, "Link").getByRole("cell", { name: /-26.*dBFS/ })).toBeVisible();
+  await expect(reading(transmit, "Transmitter").getByRole("cell", { name: "Clipping" })).toBeVisible();
   const rx = panel.getByRole("table", { name: "Receive indicators", exact: true });
   const tx = panel.getByRole("table", { name: "Transmit indicators", exact: true });
   for (const [table, name, value] of [[rx, "COS", "On"], [rx, "CTCSS", "On"], [rx, "DCS", "Off"],
@@ -216,6 +216,7 @@ test("the front panel presents grouped radio meters and LEDs while configuring",
     .options({ rules: { "color-contrast-enhanced": { enabled: true } } }).analyze();
   expect(accessibility.violations).toEqual([]);
   expect(accessibility.passes.some(rule => rule.id === "color-contrast-enhanced")).toBe(true);
+  await page.getByRole("button", { name: "Menu", exact: true }).press("Enter");
   await page.getByRole("link", { name: "Diagnostics", exact: true }).press("Enter");
   await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeFocused();
   await expect(panel.getByRole("table", { name: "Receive meters", exact: true })).toBeVisible();
@@ -226,7 +227,7 @@ test("the front panel distinguishes unavailable observations from clear or off",
   await page.goto("/?port=" + port);
   const panel = page.getByRole("region", { name: "Front panel", exact: true });
   const link = panel.getByRole("table", { name: "Receive meters" }).getByRole("row")
-    .filter({ has: page.getByRole("rowheader", { name: "Link output", exact: true }) });
+    .filter({ has: page.getByRole("rowheader", { name: "Link", exact: true }) });
   await expect(link.getByRole("cell")).toHaveText(["Unavailable", "Unavailable", "Unavailable"]);
   const ptt = panel.getByRole("table", { name: "Transmit indicators" }).getByRole("row")
     .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) });
@@ -255,7 +256,7 @@ test("the front panel retains a clipped peak during silence and clears it on the
   const panel = page.getByRole("region", { name: "Front panel", exact: true });
   const reading = (table, name) => panel.getByRole("table", { name: table, exact: true })
     .getByRole("row").filter({ has: page.getByRole("rowheader", { name, exact: true }) }).getByRole("cell");
-  const programme = reading("Transmit meters", "Voice and telemetry output");
+  const programme = reading("Transmit meters", "Transmitter");
   await expect(programme).toHaveText([/-8.*dBFS/, /0.*dBFS/, "Clipping"]);
   await expect(reading("Receive indicators", "VAD")).toHaveText("Disabled");
   await expect(reading("Transmit indicators", "CTCSS")).toHaveText("Idle");
@@ -331,11 +332,11 @@ test("the front-panel landmark and tables remain readable with enlarged text", a
   ` });
 
   for (const [table, cues] of [
-    [receive, /Receive meters.*column\s*header, RMS.*column\s*header, Peak.*row\s*header, Local receive output.*-14.*dBFS.*-3.*dBFS/is],
+    [receive, /Receive meters.*column\s*header, RMS.*column\s*header, Peak.*row\s*header, Receiver.*-14.*dBFS.*-3.*dBFS/is],
     [panel.getByRole("table", { name: "Receive indicators", exact: true }),
       /Receive indicators.*column\s*header, State.*row\s*header, COS.*\bOn\b.*row\s*header, DCS.*\bOff\b/is],
     [panel.getByRole("table", { name: "Transmit meters", exact: true }),
-      /Transmit meters.*row\s*header, Voice and telemetry output.*-8.*dBFS.*Clipping/is],
+      /Transmit meters.*row\s*header, Transmitter.*-8.*dBFS.*Clipping/is],
     [panel.getByRole("table", { name: "Transmit indicators", exact: true }),
       /Transmit indicators.*row\s*header, PTT.*\bOn\b.*row\s*header, CTCSS.*Requested/is],
   ]) {

@@ -13,6 +13,7 @@ export function RadioDtmf({ api, entry, portId, status, t, label }) {
   const pending = useRef(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [response, setResponse] = useState(null);
   const [receipt, setReceipt] = useState(null);
   const [freshOwner, setFreshOwner] = useState(null);
   useEffect(() => () => pending.current?.abort(), []);
@@ -46,7 +47,11 @@ export function RadioDtmf({ api, entry, portId, status, t, label }) {
         action: { action: 'execute_dtmf', digits },
         targets: [portId],
         expected_active_revision: active.active_revision,
-      }, signal, result => setReceipt(visibleStates.has(result?.state) ? result.state : null));
+      }, signal, result => {
+        setReceipt(visibleStates.has(result?.state) ? result.state : null);
+        const text = result?.outcomes?.find(row => row.target === portId)?.result?.text;
+        if (typeof text === 'string' && text.trim()) setResponse(text);
+      });
     } catch (error) {
       if (!signal.aborted) setError(error);
     } finally {
@@ -71,5 +76,9 @@ export function RadioDtmf({ api, entry, portId, status, t, label }) {
       <button type="submit" aria-disabled={busy}>{t('radio-dtmf-send')}</button>
       <p id={help}>{t('radio-dtmf-help')}</p>
     </form>
+    <section>
+      <h3>{t('radio-last-response')}</h3>
+      <p>{response ?? t('radio-no-response')}</p>
+    </section>
   </section>;
 }

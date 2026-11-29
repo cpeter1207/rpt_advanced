@@ -752,7 +752,7 @@ test("diagnostics shows accessible scoped observations without horizontal overfl
   await expect(page.getByText(/506315/)).toBeVisible();
   await expect(page.getByRole("table", { name: "Fixture phone call", exact: true })).toBeVisible();
   await expect(page.getByRole("table", { name: "Unnamed call", exact: true })).toBeVisible();
-  await expect(page.getByRole("table", { name: "Unnamed peer", exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Unnamed link", exact: true })).toBeVisible();
   await expect(page.getByRole("option", { name: /Audio path.*Device input/ })).toBeAttached();
   const main = page.getByRole("main");
   await expect(main.getByRole("table", { name: /receiver quality|calibrated rssi/i })).toHaveCount(0);

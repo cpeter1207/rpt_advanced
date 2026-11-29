@@ -143,7 +143,6 @@ meter { inline-size: min(16rem, 100%); block-size: 1.4rem; accent-color: var(--g
 }
 .console-main { padding-block: clamp(1.3rem, 4vw, 3rem); }
 .view-content { min-inline-size: 0; }
-.console-footer { padding-block-end: clamp(1.3rem, 4vw, 3rem); }
 .console-panel {
   min-inline-size: 0;
   overflow-wrap: anywhere;
@@ -329,4 +328,30 @@ summary {
     border-radius: 50%;
     background: var(--audio-knob);
   }
+}
+
+.section-nav { display: block; padding-block: .55rem; }
+.page-list { display: none; }
+.page-list[data-open="true"] { display: flex; flex-direction: column; align-items: start; }
+.port-actions, .pane-size { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.port-actions { margin-block: .5rem 1rem; }
+.workspace { display: grid; gap: 1rem; min-inline-size: 0; }
+.workspace-radio[hidden], [hidden] { display: none !important; }
+.workspace.split { block-size: max(70dvh, 32rem); grid-template-rows: minmax(0, 1fr) minmax(0, var(--radio-size)); }
+.workspace.split.minimized { block-size: auto; grid-template-rows: auto auto; }
+.workspace.split > *, .radio-split > * { min-inline-size: 0; min-block-size: 0; overflow: auto; }
+.workspace.split > *, .radio-split > * { scroll-padding: .5rem; }
+.workspace-radio { padding: clamp(.75rem, 2vw, 1.5rem); }
+.workspace-radio > h2 { margin-block-start: 0; }
+.workspace-radio .front-panel, .workspace-radio .radio-controls { font-size: clamp(1.05rem, 1.2vw, 1.25rem); }
+.workspace-radio .radio-talk-control { min-block-size: 3.25em; }
+.pane-size { margin-block-end: .75rem; }
+.radio-split { display: grid; gap: .75rem; block-size: max(60dvh, 28rem);
+  grid-template-rows: minmax(0, 1fr) minmax(0, var(--diagnostics-size)); }
+.radio-split > div, .radio-split > section { padding: .35rem; }
+@media (min-width: 48rem) {
+  .menu-toggle { display: none; }
+  .page-list, .page-list[data-open="true"] { display: flex; flex-direction: row; flex-wrap: wrap; gap: .2rem .55rem; }
+  .workspace.split { grid-template-rows: auto; grid-template-columns: minmax(0,1fr) minmax(0,var(--radio-size)); }
+  .workspace.split.minimized { grid-template-rows: auto; grid-template-columns: minmax(0,1fr) minmax(12rem, 22%); }
 }

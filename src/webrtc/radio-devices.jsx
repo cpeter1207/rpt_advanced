@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react"
+import { readPreference, writePreference } from "./shortcut.js"
 import { routeSpeaker, watchAudioDevices } from "./devices.js"
 
 const systemDefault = { deviceId: "", label: "" }
@@ -20,7 +21,7 @@ function DeviceSelect({ name, devices, selected, unavailable, unnamed, onChange,
 export function RadioDevices({ audio, microphoneId, microphoneState, onMicrophoneChange, onSpeakerChange, t }) {
   const media = globalThis.navigator?.mediaDevices
   const [devices, setDevices] = useState([])
-  const [speaker, setSpeaker] = useState(systemDefault)
+  const [speaker, setSpeaker] = useState(() => ({ deviceId: audio.current?.sinkId ?? readPreference("rpt-console-speaker") ?? "", label: "" }))
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const switching = useRef(false)
@@ -43,6 +44,7 @@ export function RadioDevices({ audio, microphoneId, microphoneState, onMicrophon
     try {
       const selected = await routeSpeaker(element, media, device)
       if (audio.current === element) {
+        writePreference("rpt-console-speaker", selected.deviceId)
         setSpeaker(selected)
         onSpeakerChange()
       }

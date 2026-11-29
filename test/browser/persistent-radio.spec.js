@@ -54,7 +54,36 @@ test("the selected port keeps radio audio and timed PTT across console views", a
   await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeVisible()
 
   await page.getByRole("combobox", { name: "Site or port", exact: true }).selectOption("site")
-  await expect(radio).toHaveCount(0)
+  await expect(radio).toHaveCount(1)
+  await expect(talk).toBeEnabled()
+  expect(await radio.locator("audio").evaluate((audio, previous) => audio.srcObject === previous, stream)).toBe(true)
+  const size = page.getByRole("slider", { name: "Radio pane size" })
+  await size.press("Home")
+  await expect(size).toHaveValue("25")
+  await page.getByRole("button", { name: "Show diagnostics pane" }).click()
+  const diagnosticSize = page.getByRole("slider", { name: "Diagnostics pane size" })
+  await diagnosticSize.press("End")
+  await expect(diagnosticSize).toHaveValue("75")
+  await page.getByRole("button", { name: "Hide diagnostics" }).click()
+  await expect(diagnosticSize).toHaveCount(0)
+  await page.getByRole("button", { name: "Minimize radio" }).click()
+  await expect(talk).toBeVisible()
+  await talk.focus()
+  await page.keyboard.down("Space")
+  try {
+    await expect.poll(async () => (await read()).requests.length).toBe(2)
+  } finally {
+    await page.keyboard.up("Space")
+  }
+  await page.evaluate(() => window.radioFixture.grants())
+  await expect.poll(async () => (await read()).releases.map(row => row.grant)).toEqual(["1", "2"])
+  await expect(radio.getByRole("button", { name: "Disconnect" })).toBeHidden()
+  await page.getByRole("button", { name: "Expand radio" }).click()
+  const closed = page.waitForResponse(response => new URL(response.url()).pathname === member
+    && response.request().method() === "DELETE")
+  await radio.getByRole("button", { name: "Disconnect" }).click()
+  await closed
   await expect.poll(() => ownership).toEqual(["POST", "DELETE"])
   await stream.dispose()
+  await page.unrouteAll({ behavior: "wait" })
 })

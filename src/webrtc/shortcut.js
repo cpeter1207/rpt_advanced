@@ -27,7 +27,7 @@ export function shortcutFromKey(event) {
   return [...pressed, key].join("+")
 }
 
-function readPreference(name) {
+export function readPreference(name) {
   try {
     return window.localStorage.getItem(name)
   } catch {
@@ -35,7 +35,7 @@ function readPreference(name) {
   }
 }
 
-function writePreference(name, value) {
+export function writePreference(name, value) {
   try {
     window.localStorage.setItem(name, value)
   } catch {

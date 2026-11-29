@@ -117,7 +117,7 @@ test("Diagnostics keeps the selected stage frozen and resumes its latest sample"
   const read = panel.getByRole("button", { name: "Read current levels" });
   const readout = panel.getByRole("status");
   const frontReceive = page.getByRole("table", { name: "Receive meters", exact: true }).getByRole("row")
-    .filter({ has: page.getByRole("rowheader", { name: "Local receive output", exact: true }) });
+    .filter({ has: page.getByRole("rowheader", { name: "Receiver", exact: true }) });
   await expect.poll(() => Boolean(stream)).toBe(true);
   await expect(stagePicker).toHaveValue(key(providerStage));
   await expect(meter).toHaveAttribute("aria-valuetext", "-20");

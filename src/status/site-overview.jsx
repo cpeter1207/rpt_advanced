@@ -19,7 +19,7 @@ function bandwidth(value, format, t) {
   return t('status-bandwidth-kbps', { value: format.format(Number(bits) / 1e3) });
 }
 
-function SiteResources({ resources, display, locale, stale }) {
+export function SiteResources({ resources, display, locale, stale }) {
   const { t, text } = display;
   const cpu = resources?.cpu?.host;
   const percent = cpu?.percent;
@@ -50,7 +50,7 @@ function SiteResources({ resources, display, locale, stale }) {
   </section>;
 }
 
-export function SiteOverview({ status, portResources = [], ...localization }) {
+export function SiteOverview({ status, portResources = [], onPortAction, ...localization }) {
   const display = useDisplay(localization);
   const { locale, t } = localization;
   const { cut } = status;
@@ -58,10 +58,19 @@ export function SiteOverview({ status, portResources = [], ...localization }) {
   const stale = status.stale || (status.pausedAt == null && status.phase === 'loading');
   return <div className="controller-status">
     <Feed status={status} display={display} showLive={false} />
+    <button type="button" onClick={() => onPortAction('add')}>{t('console-add-port')}</button>
     <div className="site-front-panels">
-      {portResources.map(describePort).map(({ id, name }) =>
+      {portResources.map(resource => {
+        const { id, name } = describePort(resource);
+        return <div key={id} className="site-port-card">
         <PortFrontPanel key={id} portId={id} name={name ?? t('console-unnamed-port')} cut={cut}
-          now={now} stale={stale} locale={locale} t={t} />)}
+          now={now} stale={stale} locale={locale} t={t} />
+          <div className="port-actions" role="group" aria-label={name ?? t('console-unnamed-port')}>
+            {['connect', 'configure', 'remove'].map(action => <button key={action} type="button"
+              onClick={() => onPortAction(action, resource)}>{t('console-' + action + '-port')}</button>)}
+          </div>
+        </div>;
+      })}
     </div>
     <SiteResources resources={cut?.status?.site?.resources} display={display} locale={locale} stale={stale} />
   </div>;

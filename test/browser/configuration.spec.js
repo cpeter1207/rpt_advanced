@@ -875,7 +875,7 @@ const fixtureDial = '0015550100';
 const fixtureOutgoingCall = '4234893f-26ae-4f44-b908-7725df34e642';
 
 async function installPortManagement(page, syntheticReplacement, {
-  dtmf = false, staleCredential = false, phoneAccount = true, outboundPhone = false,
+  dtmf = false, staleCredential = false, phoneAccount = true, outboundPhone = false, rig = false,
 } = {}) {
   let revision = 1;
   let ownerGeneration = 3;
@@ -921,7 +921,12 @@ async function installPortManagement(page, syntheticReplacement, {
     [portPath]: () => ({ configuration: { name: 'Fixture port' }, id: portId, _links: {
       'rpt:sections': [link(echoPath)], 'rpt:echolink': link(echoPath), 'rpt:status': link(statusPath),
       'rpt:phone-patch': link(phonePath),
+      ...(rig && { 'rpt:control': link(portPath + 'control/'), 'rpt:limits': link(portPath + 'limits/') }),
     } }),
+    [portPath + 'control/']: () => ({ _links: { 'rpt:effective': link(portPath + 'effective-control/') } }),
+    [portPath + 'effective-control/']: () => ({ effective: { enabled: true } }),
+    [portPath + 'limits/']: () => ({ _links: { 'rpt:effective': link(portPath + 'effective-limits/') } }),
+    [portPath + 'effective-limits/']: () => ({ effective: { modes: ['AM', 'USB'] } }),
     [phonePath]: () => ({ configuration: { members: phoneMembers },
       _links: { item: phoneMembers.map(id => link(phonePath + id + '/')) } }),
     [echoPath]: () => ({ configuration: { members: [accountId] }, _links: { item: [link(accountPath)] } }),
@@ -952,14 +957,14 @@ async function installPortManagement(page, syntheticReplacement, {
     } }),
     [schemaPath('operation')]: () => ({
       ...configuration(object({ submitted: { type: 'boolean' }, action: { oneOf: [
-        ...linkActions, ...phoneActions, ...$defs.receiveControlAction.oneOf, ...(dtmf ? [digits] : []),
+        ...linkActions, ...phoneActions, ...$defs.receiveControlAction.oneOf, ...(dtmf ? [digits] : []), ...(rig ? $defs.radioCommand.oneOf : []),
       ] } })),
       $defs: { actionParameter: $defs.actionParameter },
     }),
     [changesPath]: () => ({ status: { active_revision: 'fixture-' + revision,
       desired_revision: 'fixture-' + revision, historical_activation: 'confirmed' } }),
   };
-  const admitted = action => action.parameter === '000521' || (dtmf && action.action === 'execute_dtmf')
+  const admitted = action => (rig && action.action === 'radio') || action.parameter === '000521' || (dtmf && action.action === 'execute_dtmf')
     || (phoneAccount && action.action === 'rx_mute_toggle' && action.target === 'phone_patch' && action.parameter === undefined)
     || (outboundPhone && phoneAccount && ((action.action === 'phone_dial' && action.parameter === fixtureDial)
       || (action.action === 'phone_hangup' && action.parameter === undefined)));
@@ -973,8 +978,11 @@ async function installPortManagement(page, syntheticReplacement, {
       if (outboundPhone && record?.body.action.action === 'phone_hangup') outgoing = false;
       const body = record ? {
         _links: { self: link(pathname) },
-        receipt: { state: 'completed', outcomes: [{ target: portId, outcome: 'admitted',
-          result: record.body.action.action === 'execute_dtmf' ? { digits: record.body.action.digits } : { id: bootId },
+        receipt: { state: 'completed', outcomes: [
+          ...(record.body.action.action === 'execute_dtmf' ? [{ target: bootId, outcome: 'admitted',
+            result: { text: 'Other fixture port response' } }] : []),
+          { target: portId, outcome: 'admitted',
+          result: record.body.action.action === 'execute_dtmf' ? { text: 'Remote reporting enabled' } : { id: bootId },
         }] },
       } : resources[pathname]?.();
       return route.fulfill({ status: body ? 200 : 404, headers: { ETag: validator(revision) }, json: body ?? {} });
@@ -1468,14 +1476,12 @@ test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) =
   const sequence = '*806#*355553#';
   await page.goto('/?port=' + portId);
   const main = page.getByRole('main');
-  const footer = page.getByRole('contentinfo');
+  await expect(page.getByRole('contentinfo')).toHaveCount(0);
   for (const name of ['Front panel', 'Radio connection', 'DTMF']) {
-    await expect(footer.getByRole('region', { name, exact: true })).toBeVisible();
-    await expect(main.getByRole('region', { name, exact: true })).toHaveCount(0);
+    await expect(main.getByRole('region', { name, exact: true })).toBeVisible();
   }
-  await expect(page.locator('main + footer')).toHaveCount(1);
-  const digits = footer.getByRole('textbox', { name: 'DTMF sequence', exact: true });
-  const send = footer.getByRole('button', { name: 'Send DTMF', exact: true });
+  const digits = main.getByRole('textbox', { name: 'DTMF sequence', exact: true });
+  const send = main.getByRole('button', { name: 'Send DTMF', exact: true });
   await digits.fill('*806#,bad');
   await send.click();
   expect(await digits.evaluate(input => input.validity.valid)).toBe(false);
@@ -1486,8 +1492,10 @@ test('Radio sends one exact DTMF operation on Enter or Send', async ({ page }) =
     await submit();
     await expect.poll(() => operations.length).toBe(index + 1);
     await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+    await expect(main.getByText('Remote reporting enabled', { exact: true })).toBeVisible();
+    await expect(main.getByText('Other fixture port response')).toHaveCount(0);
     await expect(digits).toHaveValue('');
-    expect((await footer.textContent()).includes(sequence)).toBe(false);
+    expect((await main.textContent()).includes(sequence)).toBe(false);
   }
   expect(operations.map(({ path, create, body }) => ({ create, body, href: path.slice(requestPath.length) })))
     .toEqual([0, 1].map(() => ({
@@ -1600,4 +1608,24 @@ test('Radio announces a rejected DTMF receipt without revealing the submitted se
   await expect(digits).toHaveValue('');
   await expect(page.getByRole('main')).not.toContainText(sequence);
   expect(operations).toHaveLength(1);
+});
+
+test('a configured remote base uses reviewed frequency, offset and permitted modes for its own port', async ({ page }) => {
+  const { operations } = await installPortManagement(page, undefined, { rig: true });
+  await page.goto('/?port=' + portId);
+  await page.getByRole('spinbutton', { name: 'Frequency (MHz)' }).fill('145.575');
+  await page.getByRole('combobox', { name: 'Offset direction' }).selectOption('minus');
+  await page.getByRole('button', { name: 'Set frequency and offset' }).click();
+  await expect(page.getByText(/Operation state.*Completed/)).toBeVisible();
+  const mode = page.getByRole('combobox', { name: 'Operating mode' });
+  await expect(mode.locator('option')).toHaveText(['AM', 'USB']);
+  await mode.selectOption('USB');
+  await page.getByRole('button', { name: 'Set mode' }).press('Enter');
+  await expect.poll(() => operations.length).toBe(2);
+  expect(operations.map(row => row.body)).toEqual([
+    { action: { action: 'radio', operation: 'set_frequency', frequency_mhz: 145.575, offset_direction: 'minus' },
+      submitted: true, targets: [portId], expected_active_revision: 'fixture-1' },
+    { action: { action: 'radio', operation: 'set_mode', selector: 3 },
+      submitted: true, targets: [portId], expected_active_revision: 'fixture-1' },
+  ]);
 });

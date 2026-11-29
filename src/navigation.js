@@ -1,6 +1,6 @@
 import { publicName } from "./display-names.js";
 
-const VIEWS = ["overview", "connections", "configuration", "diagnostics"];
+const VIEWS = ["overview", "connections", "configuration", "diagnostics", "preferences", "accounts"];
 const SITE_VIEWS = VIEWS.filter(view => view !== "connections");
 const resourceId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
@@ -17,7 +17,7 @@ export function readLocation(search) {
   const params = new URLSearchParams(search);
   const view = params.get("view");
   const scope = params.get("port");
-  return normalizeRoute({ view: view === "radio" && resourceId.test(scope) ? "diagnostics" : view, scope });
+  return normalizeRoute({ view: view === "radio" ? "overview" : view, scope });
 }
 
 export function locationFor(route) {
