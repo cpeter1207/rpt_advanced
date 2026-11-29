@@ -1,4 +1,4 @@
-import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ctcssTonePresets } from '../generated/mapping.js';
 import { activeObjectSchema, objectProperties, actionVariants, fieldDefault, fieldsAt, isObject, pendingSettingDefault, pointer, scalarVariants, schemaNode } from './authoring.js';
 
@@ -414,6 +414,11 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   const entries = context.direct && removableMap
     ? draftKeys : [...new Set([...draftKeys, ...Object.keys(effective ?? {})])];
   const fields = [...objectProperties(active, entries)];
+  if (profile === 'event' && path.length === 0) {
+    const start = fields.findIndex(([key]) => key === 'start');
+    const end = fields.findIndex(([key]) => key === 'end');
+    if (end >= 0 && start > end) fields.splice(end, 0, fields.splice(start, 1)[0]);
+  }
   const canEditNamed = !context.readOnly && (isObject(schema.additionalProperties) || schema.patternProperties);
   const requireEndBoundary = profile === 'event' && path.length === 1 && path[0] === 'end' && context.endRequired;
   const requireCalibrationPoint = context.requireCalibrationPoints && path.at(-2) === 'calibration';
@@ -438,8 +443,18 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
       const tokens = [...path, key];
       if (context.showSetting?.(tokens) === false) return null;
       const dynamic = !Object.hasOwn(active.properties ?? {}, key);
-      const name = dynamic ? publicSettingText(key, t('config-controller-reference'))
+      let name = dynamic ? publicSettingText(key, t('config-controller-reference'))
         : label({ profile, pointer: pointer(tokens), key });
+      if (key === 'enabled' && schemaNode(root, node).type === 'boolean') {
+        const subject = path.at(-1) === 'configuration' ? profile : path.at(-1);
+        const title = label({ profile, pointer: pointer(path), key: subject });
+        if (subject === 'agc') name = t('config-agc-enabled');
+        else if (['metadata', 'port', 'ports'].includes(subject) && context.base?.includes('/ports/')) name = t('config-port-enabled');
+        else if (title && title !== name) name = t('config-enabled-subject', { name: title });
+      }
+      if (['scan_fast_ms', 'scan_medium_ms', 'scan_slow_ms'].includes(key)) {
+        name = t('config-scan-' + key.split('_')[1]);
+      }
       if (!name || schemaNode(root, node).writeOnly) return null;
       const inherited = fieldsAt(effective, [key]);
       const current = fieldsAt(value, [key]);
@@ -531,11 +546,10 @@ function fieldOrigin({ sources, api, base, t }, path) {
   const exact = pointer(path);
   const config = path[0] === 'configuration' ? pointer(path.slice(1)) : exact;
   const source = fieldsAt(sources, [exact]) ?? fieldsAt(sources, [config]);
-  if (source?.kind === 'built-in') return t('config-built-in');
   if (source?.kind === 'derived') return t('config-derived');
   if (source?.kind === 'resource') {
     try {
-      return api.resolve(source.href, { base }) === base ? t('config-this-resource') : t('config-inherited-resource');
+      return api.resolve(source.href, { base }) === base ? undefined : t('config-inherited-resource');
     } catch {
       return undefined;
     }
@@ -583,6 +597,65 @@ function PinAddress({ variants, name, path, value, update, context, required }) 
       value={address.pin} required={selected.required?.includes('pin')} context={context}
       update={pin => update({ ...address, pin })} />}
   </fieldset>;
+}
+
+function EventReference({ value, update, name, warning, context, required }) {
+  const id = useId();
+  const { t, eventReferences } = context;
+  const [creating, setCreating] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState(false);
+  const source = useRef(null);
+  useEffect(() => () => source.current?.abort(), []);
+  const kind = warning ? 'messages' : 'macros';
+  const choices = warning ? eventReferences.messages : eventReferences.macros;
+  const message = warning ? eventReferences.currentMessage(value) : undefined;
+  const selected = message ?? (!warning && choices.some(row => row.key === value) ? value : '');
+  const chooseMessage = async item => {
+    const controller = new AbortController();
+    source.current = controller;
+    setBusy(true);
+    setFailure(false);
+    try {
+      const key = await eventReferences.configureWarning(item, controller.signal);
+      if (!controller.signal.aborted) update(key);
+    } catch {
+      if (!controller.signal.aborted) setFailure(true);
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  };
+  return <div>
+    <label htmlFor={id}>{warning ? t('config-warning-message') : name}</label>
+    <select id={id} required={required} disabled={busy}
+      value={selected ? 'item:' + selected : value ? 'current' : ''}
+      {...fieldErrorAttributes(id, context.fieldMessages?.get(id))}
+      onChange={event => {
+        const selectedItem = event.target.value;
+        if (selectedItem === 'current') return;
+        const key = selectedItem.slice(5);
+        if (warning) {
+          const item = choices.find(row => row.key === key);
+          if (item) void chooseMessage(item);
+        } else {
+          update(key || undefined);
+          context.clearFieldError?.(id);
+        }
+      }}>
+      <option value="">{t('config-choose')}</option>
+      {value && !selected && <option value="current">{t('config-existing-macro', { name: value })}</option>}
+      {choices.map(item => <option key={item.key} value={'item:' + item.key}>{item.title}</option>)}
+    </select>
+    <FieldError id={id} message={context.fieldMessages?.get(id)} />
+    {failure && <p role="alert">{t('config-event-reference-failed')}</p>}
+    {eventReferences.canCreate(kind) && <button type="button" disabled={busy} onClick={() => setCreating(true)}>
+      {t(warning ? 'config-task-add-message' : 'config-task-add-macro')}
+    </button>}
+    {creating && eventReferences.create(kind, () => setCreating(false), item => {
+      if (warning) void chooseMessage(item);
+      else update(item.key);
+    }, () => setFailure(true))}
+  </div>;
 }
 
 function EventEnd({ name, children, remove, t }) {
@@ -638,7 +711,10 @@ function Field({ node, path, name, value, effective, context, required, update, 
   }
   const pinDomains = path.at(-1) === 'pin' ? (schema.oneOf ?? []).map(branch => schemaNode(root, branch)) : [];
   let editor;
-  if (context.profile === 'limits' && schema.items === false && schema.prefixItems?.length === 2) {
+  if (context.profile === 'event' && path.at(-1) === 'macro' && context.eventReferences) {
+    editor = <EventReference value={value} update={update} name={name} warning={path.includes('warnings')}
+      context={context} required={required} />;
+  } else if (context.profile === 'limits' && schema.items === false && schema.prefixItems?.length === 2) {
     editor = <FrequencyRange schema={schema} value={value} update={update} context={context} path={path} name={name} />;
   } else if (schema.type === 'array') editor = <ArrayRows schema={schema} value={Array.isArray(value) ? value : []}
     present={Array.isArray(value)} required={required} update={update} context={context}
@@ -659,8 +735,8 @@ function Field({ node, path, name, value, effective, context, required, update, 
 }
 
 /** Render known fields through their advertised schema and Fluent vocabulary. */
-export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting, creating }) {
-  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting, creating };
+export function ProfileFields({ schema, draft, effective, sources, profile, t, label, api, base, update, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting, creating, eventReferences }) {
+  const context = { root: schema, update, t, label, profile, sources, api, base, readOnly, editableAll, fieldMessages, clearFieldError, direct, authored, showSetting, creating, eventReferences };
   if (!schema) return null;
   return <ObjectFields schema={schemaNode(schema, schema)} value={draft} effective={effective}
     context={context} path={[]} update={update} />;

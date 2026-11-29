@@ -10,17 +10,21 @@ const id = 'd7356f32-0596-4a3d-b5b1-9e3274611f01';
 const eventPath = events + id + '/';
 const link = href => ({ href });
 
-async function scheduledEvent(page, authored, applyWrite) {
+async function scheduledEvent(page, authored, applyWrite, referenceResources = {}) {
   const profile = api + 'profiles/event/';
   const schema = api + 'schemas/event/';
   const effective = api + 'effective/site/schedule/events/' + id + '/';
   const openapi = api + 'openapi.json';
   const calls = [];
+  const macros = site + 'command/macros/';
+  const messages = site + 'messages/';
   await installFixture(page, { resources: {
     [api]: { _links: { 'rpt:site': link(site), describedby: link(openapi) } },
     [site]: { configuration: { name: 'Fixture station' }, _links: {
       'rpt:sections': [link(events)], 'rpt:events': link(events),
+      ...(referenceResources[macros] && { 'rpt:macros': link(macros), 'rpt:messages': link(messages) }),
     } },
+    ...referenceResources,
     [events]: { configuration: { members: [id] }, _links: { item: [link(eventPath)] } },
     [profile]: { profile: 'event', _links: { describedby: link(schema) } },
     [schema]: { ...$defs.event, $defs: { eventStartBoundary: $defs.eventStartBoundary,
@@ -45,7 +49,8 @@ async function scheduledEvent(page, authored, applyWrite) {
   });
   await page.goto('/?view=configuration');
   await openConfigurationTask(page, 'Messages & Automation', 'Events');
-  await expect(page.getByRole('heading', { name: 'evening-net', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /Edit.*evening-net/ }).click();
+  await expect(page.getByRole('dialog', { name: 'evening-net', exact: true })).toBeVisible();
   return calls;
 }
 
@@ -100,6 +105,36 @@ test('a paired event validates the grouped calendar fields and preserves their e
     { op: 'replace', path: '/start/at', value: startEdit },
     { op: 'replace', path: '/start/warnings/0/at', value: warningEdit },
   ] }]);
+});
+
+test('event editors select named macros and reuse a configured warning message action', async ({ page }) => {
+  const macros = site + 'command/macros/';
+  const messages = site + 'messages/';
+  const refs = {
+    [macros]: { _links: { item: [link(macros + 'alternate/'), link(macros + 'warning/')] } },
+    [macros + 'alternate/']: { key: 'alternate', configuration: { actions: [{ action: 'pause' }] } },
+    [macros + 'warning/']: { key: 'warning', configuration: { actions: [
+      { action: 'message', message: '{ net-opening }', destination: 'local' },
+    ] } },
+    [messages]: { _links: { item: [link(messages + 'net-opening/')] } },
+    [messages + 'net-opening/']: { key: 'net-opening', configuration: { content: 'The net is about to begin.' } },
+  };
+  const calls = await scheduledEvent(page, {
+    start: { at: 'every day at 19:00 in America/Chicago', macro: 'old',
+      warnings: [{ at: 'every day at 18:55 in America/Chicago', macro: 'old' }] },
+    end: { at: 'every day at 20:00 in America/Chicago', macro: 'old' },
+  }, undefined, refs);
+  const dialog = page.getByRole('dialog', { name: 'evening-net' });
+  const boundaries = dialog.getByRole('group', { name: /^(Start|End)$/ });
+  await expect(boundaries.first()).toHaveAccessibleName('Start');
+  const start = boundaries.first();
+  await start.getByRole('combobox', { name: 'Start macro' }).selectOption({ label: 'alternate' });
+  await start.getByRole('combobox', { name: 'Warning message' }).selectOption({ label: 'net-opening' });
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect.poll(() => calls[0]?.body).toEqual([
+    { op: 'replace', path: '/start/macro', value: 'alternate' },
+    { op: 'replace', path: '/start/warnings/0/macro', value: 'warning' },
+  ]);
 });
 
 test('removing a saved scheduled end preserves the start and submits one conditional change', async ({ page }) => {

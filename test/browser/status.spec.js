@@ -92,14 +92,14 @@ const cpuReading = page => page.getByRole("table", { name: "Site resources", exa
 async function liveStatus(page, readCpu) {
   const streams = [];
   let snapshot;
-  let revision = "initial-status";
+  let percent = 12;
   await page.routeWebSocket("**" + streamHref + "**", (socket) => {
     streams.push(socket);
     socket.send(JSON.stringify({
       boot_id: "test-boot", type: "snapshot", seq: "1",
       data: { ...snapshot, status: { ...snapshot.status, site: {
-        ...(readCpu && { resources: cpuResources(readCpu("stream")) }),
-        identity: { active_revision: streams.length === 1 ? revision : "new-stream-status" },
+        resources: cpuResources(readCpu ? readCpu("stream") : streams.length === 1 ? percent : 56),
+        identity: snapshot.status.site.identity,
       } } },
     }));
   });
@@ -108,13 +108,13 @@ async function liveStatus(page, readCpu) {
       ["/api/v1/status/ports/" + port + "/"]: { _links: { "rpt:status-snapshot": { href: "/api/v1/status/snapshot/" } } },
     },
     statusSnapshot: (_, cut) => {
-      snapshot = { ...cut, status: { ...cut.status, site: { identity: { active_revision: revision },
-        ...(readCpu && { resources: cpuResources(readCpu("snapshot")) }) } },
+      snapshot = { ...cut, status: { ...cut.status, site: { identity: cut.status.site?.identity,
+        resources: cpuResources(readCpu ? readCpu("snapshot") : percent) } },
         _links: { "rpt:status-stream": { href: streamHref } } };
       return snapshot;
     },
   });
-  return { streams, revise: (next) => { revision = next } };
+  return { streams, revise: next => { percent = next; } };
 }
 
 function sendStatusEvent(socket, changes) {
@@ -300,34 +300,34 @@ test("Radio announces failures without reading routine telemetry or changing foc
 test("status pause holds a scoped cut while live observations and manual refresh continue", async ({ page }) => {
   const { streams, revise } = await liveStatus(page);
   await page.goto("/?port=" + port);
-  await expect(page.getByText("initial-status", { exact: true })).toBeVisible();
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect(cpuReading(page).filter({ hasText: /12.*%/ })).toBeVisible();
+  await expect.poll(() => streams.length).toBeGreaterThan(0);
 
   await page.getByRole("button", { name: "Pause status updates" }).press("Space");
   const resume = page.getByRole("button", { name: "Resume status updates" });
   await expect(resume).toBeFocused();
   await expect(page.getByText("Automatic status updates paused. Showing the last captured status.")).toBeVisible();
   sendStatusEvent(streams[0], {
-    scope: { site: true }, subject: { type: "site", id: "site" },
-    operation: "upsert", kind: "site.updated", data: { active_revision: "hidden-live-status" },
+    scope: { site: true }, subject: { type: "resources", id: "site" },
+    operation: "upsert", kind: "resources.sampled", data: cpuResources(21),
   });
-  await expect(page.getByText("initial-status", { exact: true })).toBeVisible();
+  await expect(cpuReading(page).filter({ hasText: /12.*%/ })).toBeVisible();
   await resume.press("Space");
-  await expect(page.getByText("hidden-live-status", { exact: true })).toBeVisible();
+  await expect(cpuReading(page).filter({ hasText: /21.*%/ })).toBeVisible();
   const pause = page.getByRole("button", { name: "Pause status updates" });
   await expect(pause).toBeFocused();
   await pause.press("Space");
 
-  revise("manual-status");
+  revise(29);
   await page.getByRole("button", { name: "Refresh status" }).press("Space");
   await expect(page.getByText("Status snapshot refreshed.")).toBeVisible();
   await expect.poll(() => streams.length).toBe(2);
-  await expect(page.getByText("manual-status", { exact: true })).toBeVisible();
-  await expect(page.getByText("new-stream-status", { exact: true })).toHaveCount(0);
+  await expect(cpuReading(page).filter({ hasText: /29.*%/ })).toBeVisible();
+  await expect(cpuReading(page).filter({ hasText: /56.*%/ })).toHaveCount(0);
   await expect(resume).toBeVisible();
 
   await resume.press("Space");
-  await expect(page.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(cpuReading(page).filter({ hasText: /56.*%/ })).toBeVisible();
   await expect(pause).toBeFocused();
   await pause.press("Space");
   await page.getByRole("link", { name: "Diagnostics" }).press("Enter");
@@ -352,13 +352,13 @@ test("recovering from a failed refresh keeps the paused snapshot until Resume", 
     ? route.fulfill({ status: 503, json: { error: "unavailable" } })
     : route.fallback());
   await page.goto("/?port=" + port);
-  await expect(page.getByText("Live status connected.")).toBeVisible();
-  const original = page.getByText("initial-status", { exact: true });
+  await expect.poll(() => streams.length).toBeGreaterThan(0);
+  const original = cpuReading(page).filter({ hasText: /12.*%/ });
   await expect(original).toBeVisible();
   await page.getByRole("button", { name: "Pause status updates" }).press("Space");
 
   failSnapshots = true;
-  revise("background-recovery-status");
+  revise(42);
   const rejected = page.waitForResponse(response => response.url().includes("/api/v1/status/snapshot/")
     && response.status() === 503);
   await page.getByRole("button", { name: "Refresh status" }).press("Space");
@@ -371,18 +371,18 @@ test("recovering from a failed refresh keeps the paused snapshot until Resume", 
   await expect.poll(() => streams.length).toBe(2);
   await expect(interruption).toHaveCount(0);
   await expect(original).toBeVisible();
-  await expect(page.getByText("background-recovery-status", { exact: true })).toHaveCount(0);
+  await expect(cpuReading(page).filter({ hasText: /42.*%/ })).toHaveCount(0);
   await expect(page.getByText("Status snapshot refreshed.", { exact: true })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Resume status updates" }).press("Space");
-  await expect(page.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(cpuReading(page).filter({ hasText: /56.*%/ })).toBeVisible();
   await expect(page.getByRole("button", { name: "Pause status updates" })).toBeFocused();
 });
 
 test("the live feed retires a selected port while its observations are paused", async ({ page }) => {
   const { streams } = await liveStatus(page);
   await page.goto("/?port=" + port);
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect.poll(() => streams.length).toBeGreaterThan(0);
   await page.getByRole("button", { name: "Pause status updates" }).press("Space");
   await page.route("**/api/v1/configuration/ports/", route => route.fulfill({
     json: { configuration: { members: [] }, _links: { item: [] } },
@@ -510,10 +510,10 @@ test("a missing selected-port snapshot clears held status and leaves the survivi
   await scope.selectOption(port);
   await expect.poll(() => streams.length).toBe(2);
   expect(new URL(streams[1].url()).searchParams.getAll("port")).toEqual([port]);
-  await expect(main.getByText("Live status connected.")).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/18.*%/);
   await pause.press("Space");
   await expect(resume).toBeFocused();
-  await expect(main.getByText("before-retirement", { exact: true })).toBeVisible();
+  await expect(cpuReading(page)).toHaveText(/18.*%/);
 
   retire();
   await Promise.all([
@@ -527,9 +527,9 @@ test("a missing selected-port snapshot clears held status and leaves the survivi
   await expect(scope).toHaveValue("site");
   await expect(scope.locator("option", { hasText: "2 m repeater" })).toHaveCount(0);
   await expect(page).not.toHaveURL(/port=/);
-  await expect(main.getByRole("heading", { name: "Overview", exact: true })).toBeFocused();
+  await expect(main.getByRole("heading", { name: "Home", exact: true })).toBeFocused();
   await expect(resume).toHaveCount(0);
-  await expect(main.getByText("before-retirement", { exact: true })).toHaveCount(0);
+  await expect(cpuReading(page)).not.toHaveText(/18.*%/);
   await expect(cpuReading(page)).toHaveText(/36.*%/);
   await expect.poll(() => streams.length).toBe(3);
   expect(new URL(streams.at(-1).url()).searchParams.getAll("port")).toEqual([otherPort]);
@@ -547,7 +547,7 @@ test("a deleted port retires after its accepted configuration roster recovers", 
   const scope = page.getByRole("combobox", { name: "Site or port" });
   await scope.selectOption(port);
   await expect.poll(() => streams.length).toBe(2);
-  await expect(page.getByText("Live status connected.", { exact: true })).toBeVisible();
+  await expect.poll(() => streams.length).toBeGreaterThan(0);
 
   retire();
   failReads(true);
@@ -566,7 +566,7 @@ test("a deleted port retires after its accepted configuration roster recovers", 
 });
 
 test("a selected port survives a snapshot 404 while it is still configured", async ({ page }) => {
-  await liveStatus(page);
+  const { streams } = await liveStatus(page);
   let missing = true;
   await page.route("**/api/v1/status/snapshot/**", route => missing
     ? route.fulfill({ status: 404, json: { error: "not_found" } })
@@ -576,7 +576,7 @@ test("a selected port survives a snapshot 404 while it is still configured", asy
   const scope = page.getByRole("combobox", { name: "Site or port" });
   await expect(scope).toHaveValue(port);
   missing = false;
-  await expect(page.getByText("Live status connected.", { exact: true })).toBeVisible();
+  await expect.poll(() => streams.length).toBeGreaterThan(0);
   await expect(scope).toHaveValue(port);
 });
 
@@ -613,11 +613,11 @@ test("an unchanged port roster permits one automatic snapshot retry", async ({ p
 test("expired authorization clears the paused observations and moves focus to sign-in", async ({ page }) => {
   const { streams } = await liveStatus(page);
   await page.goto("/?port=" + port);
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect.poll(() => streams.length).toBeGreaterThan(0);
   await page.getByRole("button", { name: "Pause status updates" }).press("Space");
   await streams[0].close({ code: 1008, reason: "authorization_expired" });
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeFocused();
-  await expect(page.getByText("initial-status", { exact: true })).toHaveCount(0);
+  await expect(cpuReading(page).filter({ hasText: /12.*%/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Resume status updates" })).toHaveCount(0);
 });
 
@@ -642,34 +642,23 @@ test("a scoped status denial leaves authorized console navigation available", as
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
 });
 
-test("site and port summaries expose named native tables with row headers", async ({ page }) => {
+test("port Overview presents current resources as a named table and omits controller health", async ({ page }) => {
   await installFixture(page, {
-    statusSnapshot: (selection, snapshot) => {
-      if (selection.ports.includes(port)) snapshot.status.ports[port].radio = { physical_ptt: false };
-      return snapshot;
+    statusSnapshot: (selection, cut) => {
+      if (selection.site) cut.status.site.resources = cpuResources(27);
+      return cut;
     },
   });
   await page.goto("/?port=" + port);
-  const controller = page.getByRole("table", { name: "Controller health" });
-  await expect(controller.getByRole("columnheader")).toHaveText(["Indicator", "Value"]);
-  await expect(controller.getByRole("rowheader", { name: "Active revision" })).toHaveAttribute("scope", "row");
-  await expect(controller.getByRole("cell")).toHaveText("test-1");
-  const summary = page.getByRole("table", { name: "2 m repeater", exact: true });
-  await expect(summary.getByRole("columnheader")).toHaveText(["Indicator", "Value"]);
-  await expect(summary.getByRole("rowheader", { name: "Observed PTT" })).toBeVisible();
-  await expect(summary.getByRole("cell")).toHaveText("No");
-
-  for (const [table, spokenOrder] of [
-    [controller, /Controller health.*column\s*header, Indicator.*column\s*header, Value.*row\s*header, Active revision.*\btest-1\b/is],
-    [summary, /2 m repeater.*column\s*header, Indicator.*column\s*header, Value.*row\s*header, Observed PTT.*\bNo\b/is],
-  ]) {
-    const spoken = await table.evaluate(async element => {
-      const { readStructure } = await import("/test/browser/reader.js");
-      return readStructure(element);
-    });
-    expect(spoken[0]).toMatch(/^table\b/i);
-    expect(spoken.join("\n")).toMatch(spokenOrder);
-  }
+  const table = page.getByRole("table", { name: "Site resources", exact: true });
+  await expect(table.getByRole("rowheader", { name: "CPU usage" })).toHaveAttribute("scope", "row");
+  await expect(cpuReading(page)).toHaveText(/27.*%/);
+  await expect(page.getByRole("table", { name: "Controller health" })).toHaveCount(0);
+  const spoken = await table.evaluate(async element => {
+    const { readStructure } = await import("/test/browser/reader.js");
+    return readStructure(element);
+  });
+  expect(spoken.join("\n")).toMatch(/Site resources.*row\s*header, CPU usage.*27.*%/is);
 });
 
 test("Overview uses a generic name for an unnamed port and hides UUID revisions", async ({ page }) => {
@@ -693,8 +682,8 @@ test("Overview uses a generic name for an unnamed port and hides UUID revisions"
   await expect(page.getByRole("region", { name: /Unnamed port.*front panel/i })).toBeVisible();
   await expect(page.getByRole("main")).not.toContainText(port);
   await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
-  await expect(page.getByRole("table", { name: "Unnamed port", exact: true })).toBeVisible();
-  await expect(page.getByRole("table", { name: "Controller health" })).not.toContainText(port);
+  await expect(page.getByRole("heading", { name: /Unnamed port.*radio/i })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Controller health" })).toHaveCount(0);
   await expect(page.getByRole("main")).not.toContainText(port);
 });
 
@@ -777,6 +766,7 @@ test("connections names registrations from port accounts and recovers account la
   const portHref = "/api/v1/configuration/ports/" + port + "/";
   const allstarlink = portHref + "protocols/allstarlink/";
   const echolink = portHref + "protocols/echolink/";
+  const phonepatch = portHref + "protocols/phone-patch/";
   const ids = {
     asl: "4e79627d-8ca5-4be1-a582-601ef842a658",
     echoPrimary: "78902d7d-e82b-4531-bbb0-a13d0d9c3ce4",
@@ -790,8 +780,10 @@ test("connections names registrations from port accounts and recovers account la
       [portHref]: { id: port, key: "two-meters", configuration: { name: "2 m repeater" }, _links: {
         "rpt:status": { href: "/api/v1/status/ports/" + port + "/" },
         "rpt:allstarlink": { href: allstarlink }, "rpt:echolink": { href: echolink },
+        "rpt:phone-patch": { href: phonepatch },
       } },
       [allstarlink]: { configuration: { members: [ids.asl] } },
+      [phonepatch]: { configuration: { members: [ids.phone] } },
       [echolink]: { configuration: { members: [ids.echoPrimary, ids.echoSecondary] }, _links: {
         item: [{ href: memberHref(ids.echoSecondary) }, { href: memberHref(ids.echoPrimary) }],
       } },
@@ -816,8 +808,10 @@ test("connections names registrations from port accounts and recovers account la
   }
 
   await page.goto("/?view=connections&port=" + port);
+  await expect(page.getByRole("heading", { name: "Connections status", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account registrations" })).toBeVisible();
-  for (const service of ["Link service registration", /EchoLink.*County dispatch/, "EchoLink", "PhonePatch"]) {
+  await expect(page.getByRole("table", { name: "Link service registration", exact: true })).toHaveCount(0);
+  for (const service of [/EchoLink.*County dispatch/, "EchoLink", "Phone patch"]) {
     const observed = page.getByRole("table", { name: service, exact: typeof service === "string" });
     await expect(observed.getByRole("columnheader")).toHaveText(["Registration detail", "Value"]);
     await expect(observed.getByRole("rowheader", { name: "Registered", exact: true })).toBeVisible();
@@ -840,9 +834,9 @@ test("denying a manual status refresh clears paused values without changing the 
     ? route.fulfill({ status: 403, json: { error: "forbidden" } })
     : route.fallback());
   await page.goto("/?port=" + port);
-  await expect(page.getByText("Live status connected.")).toBeVisible();
+  await expect.poll(() => streams.length).toBeGreaterThan(0);
   const selected = page.getByRole("combobox", { name: "Site or port" });
-  const before = page.getByText("initial-status", { exact: true });
+  const before = cpuReading(page).filter({ hasText: /12.*%/ });
   await expect(before).toBeVisible();
   await page.getByRole("button", { name: "Pause status updates" }).press("Space");
   await expect(page.getByRole("button", { name: "Resume status updates" })).toBeFocused();
@@ -857,42 +851,16 @@ test("denying a manual status refresh clears paused values without changing the 
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
 
   denied = false;
-  revise("recovered-status");
+  revise(48);
   await refresh.press("Space");
   await expect.poll(() => streams.length).toBe(2);
-  await expect(page.getByText("new-stream-status", { exact: true })).toBeVisible();
+  await expect(cpuReading(page).filter({ hasText: /56.*%/ })).toBeVisible();
   await expect(page.getByRole("alert").filter({ hasText: "Access to this status view was denied" })).toHaveCount(0);
   await expect(before).toHaveCount(0);
   await expect(selected).toHaveValue(port);
 });
 
-test("Overview reads the controller's activation and storage states as named health rows", async ({ page }) => {
-  let restored = false;
-  await installFixture(page, {
-    statusSnapshot: (selection, cut) => {
-      if (selection.site) Object.assign(cut.status.site.identity, restored
-        ? { activation: "confirmed", storage: "ready" }
-        : { activation: "recovery_required", storage: "storage_fault" });
-      return cut;
-    },
-  });
-  await page.goto("/?port=" + port);
-  const health = page.getByRole("table", { name: "Controller health", exact: true });
-  const value = name => health.getByRole("row")
-    .filter({ has: page.getByRole("rowheader", { name, exact: true }) }).getByRole("cell");
-  await expect(value("Activation")).toHaveText("Recovery required");
-  await expect(value("Configuration storage")).toHaveText("Storage fault");
-  await expect(page.getByRole("main").getByRole("rowheader", { name: /^\d+$/ })).toHaveCount(0);
-
-  restored = true;
-  const refresh = page.getByRole("button", { name: "Refresh status" });
-  await refresh.press("Space");
-  await expect(value("Activation")).toHaveText("Confirmed");
-  await expect(value("Configuration storage")).toHaveText("Ready");
-  await expect(refresh).toBeFocused();
-});
-
-test("Overview distinguishes an unknown alarm condition from a healthy latched alarm", async ({ page }) => {
+test("site Diagnostics distinguishes an unknown alarm condition from a healthy latched alarm", async ({ page }) => {
   const alarmId = "9bcc48db-e0db-4e21-8e39-b1474ae1602e";
   let unsafe = true;
   await installFixture(page, {
@@ -904,11 +872,9 @@ test("Overview distinguishes an unknown alarm condition from a healthy latched a
       return cut;
     },
   });
-  await page.goto("/?port=" + port);
+  await page.goto("/?view=diagnostics");
   const alarm = page.getByRole("table", { name: "Unnamed equipment", exact: true });
-  const portSummary = page.getByRole("table", { name: "2 m repeater", exact: true });
   const refresh = page.getByRole("button", { name: "Refresh status" });
-  await expect(portSummary.getByRole("row", { name: "State Active", exact: true })).toBeVisible();
   await expect(alarm.getByRole("columnheader")).toHaveText(["Indicator", "Value"]);
   await expect(alarm.getByRole("rowheader")).toHaveText(["Active", "Acknowledged", "Unsafe condition", "Reset ready"]);
   await expect(alarm.getByRole("cell")).toHaveText(["Yes", "Yes", "Yes", "No"]);
@@ -923,7 +889,7 @@ test("Overview distinguishes an unknown alarm condition from a healthy latched a
   await expect(refresh).toBeFocused();
 });
 
-test("Overview keeps same-key site and port sensor readings under their own table captions", async ({ page }) => {
+test("Diagnostics keeps same-key site and port sensor readings under their own table captions", async ({ page }) => {
   const siteSensor = "419334bf-e4c2-4437-b816-98ebbece3ed3";
   const portSensor = "8171a948-71a5-45b9-95f9-5a0124085e35";
   const reading = (value, name) => ({
@@ -952,9 +918,8 @@ test("Overview keeps same-key site and port sensor readings under their own tabl
   await expect(value(site)).toHaveText("5");
   await expect(override).toHaveCount(0);
   await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
-  await page.getByRole("link", { name: "Overview", exact: true }).press("Enter");
   await expect(value(override)).toHaveText("10");
-  await expect(value(site)).toHaveText("5");
+  await expect(site).toHaveCount(0);
   const spoken = await override.evaluate(async element => {
     const { readStructure } = await import("/test/browser/reader.js");
     return readStructure(element);
@@ -966,7 +931,7 @@ test("Overview keeps same-key site and port sensor readings under their own tabl
   await refresh.press("Space");
   await expect(value(table("sense"))).toHaveText("10");
   await expect(override).toHaveCount(0);
-  await expect(value(site)).toHaveText("5");
+  await expect(site).toHaveCount(0);
   await expect(refresh).toBeFocused();
   await expect(main).not.toContainText(siteSensor);
   await expect(main).not.toContainText(portSensor);
@@ -997,7 +962,7 @@ test("a replacement port restores its unchanged equipment from a complete status
     socket.send(JSON.stringify({ boot_id: cut.boot_id, type: "snapshot", seq: "1", data: cut }));
   });
 
-  await page.goto("/?port=" + port);
+  await page.goto("/?view=diagnostics&port=" + port);
   const main = page.getByRole("main");
   const alarm = main.getByRole("table", { name: "Cabinet alarm", exact: true });
   const active = alarm.getByRole("row", { name: "Active Yes", exact: true });

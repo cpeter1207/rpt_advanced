@@ -56,7 +56,7 @@ async function optionalEchoLink(page, syntheticPassword) {
       'rpt:protocols': link(siteProtocols), 'rpt:allstarlink': link(siteProtocols + 'allstarlink/'),
       'rpt:echolink': link(defaults), 'rpt:phone-patch': link(siteProtocols + 'phone-patch/'),
       'rpt:permanent-groups': link(permanentGroups), 'rpt:sections': [link(siteProtocols), link(permanentGroups)] } },
-    [portRoute]: { id: port, key: 'two-meters', configuration: { name: '2 m repeater' }, _links: { self: link(portRoute),
+    [portRoute]: { id: port, key: 'two-meters', configuration: { name: '2 m repeater', callsign: 'N0CALL/R' }, _links: { self: link(portRoute),
       'rpt:protocols': link(portProtocols), 'rpt:echolink': link(accounts), 'rpt:phone-patch': link(phonePatch),
       'rpt:sections': [link(portProtocols), link(accounts), link(phonePatch)] } },
     [siteProtocols]: { _links: { profile: link(profile('protocols')), self: link(siteProtocols),
@@ -141,20 +141,23 @@ test('service account setup is port-only and site permanent links remain availab
   const { writes, requested } = await optionalEchoLink(page, replacement);
   await page.goto('/?view=configuration');
   await expect(page.getByRole('tab', { name: 'General' })).toBeVisible();
-  await expect(page.getByRole('tab', { name: 'Link & Phone Accounts' })).toHaveCount(0);
-  const automation = await openConfigurationTask(page, 'Messages & Automation', 'Permanent groups');
-  await expect(automation.getByRole('button', { name: 'Add permanent group' })).toBeEnabled();
+  await expect(page.getByRole('tab', { name: 'Links and Phone Patch' })).toHaveCount(0);
+  const automation = await openConfigurationTask(page, 'Messages & Automation', 'Permanent Connections');
+  await expect(automation.getByRole('button', { name: 'Add permanent connection' })).toBeEnabled();
   for (const service of ['AllStarLink', 'EchoLink', 'PhonePatch']) {
     await expect(page.getByRole('option', { name: service, exact: true })).toHaveCount(0);
   }
   expect(requested.some(path => path.includes('/site/protocol-defaults/'))).toBe(false);
 
   await page.getByRole('combobox', { name: 'Site or port' }).selectOption(port);
+  const accountTab = page.getByRole('tab', { name: 'Links and Phone Patch', exact: true });
+  await accountTab.click();
+  const accountsPanel = page.getByRole('tabpanel', { name: 'Links and Phone Patch', exact: true });
+  const table = accountsPanel.getByRole('table');
+  await expect(table.getByRole('rowheader')).toHaveText(['AllStarLink', 'EchoLink', 'Phone patch']);
   for (const service of ['AllStarLink', 'PhonePatch']) {
-    const servicePanel = await openConfigurationTask(page, 'Link & Phone Accounts', service);
-    await expect(servicePanel.getByRole('button', { name: 'Add ' + service + ' account' })).toBeEnabled();
+    await expect(table.getByRole('button', { name: 'Add ' + service + ' account' })).toBeEnabled();
   }
-  const accountsPanel = await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
   const add = page.getByRole('button', { name: 'Add EchoLink account', exact: true });
   await expect(add).toBeVisible();
   await expect(page.getByText(account, { exact: true })).toHaveCount(0);
@@ -162,7 +165,9 @@ test('service account setup is port-only and site permanent links remain availab
   await add.press('Enter');
   const creation = page.getByRole('group', { name: 'New member settings' });
   await expect(creation.getByRole('button', { name: /Override/ })).toHaveCount(0);
-  await creation.getByRole('textbox', { name: 'Callsign', exact: true }).fill('N0CALL');
+  const callsign = creation.getByRole('textbox', { name: 'Callsign', exact: true });
+  await expect(callsign).toHaveValue('N0CALL-R');
+  await callsign.fill('N0CALL');
   await creation.getByRole('spinbutton', { name: 'Node number', exact: true }).fill('5712');
   const latitude = creation.getByRole('spinbutton', { name: 'Latitude', exact: true });
   await latitude.fill('0');
@@ -187,15 +192,14 @@ test('service account setup is port-only and site permanent links remain availab
   expect((await creation.textContent()).includes(replacement)).toBe(false);
   expect(writes).toHaveLength(0);
   await creation.getByRole('button', { name: 'Create member', exact: true }).press('Enter');
-  const accountHeading = accountsPanel.getByRole('heading', { name: 'N0CALL', exact: true });
-  await expect(accountHeading).toBeVisible();
-  await expect(add).toBeFocused();
+  const edit = accountsPanel.getByRole('button', { name: /Edit.*EchoLink/ });
+  await expect(edit).toBeVisible();
+  await expect(add).toHaveCount(0);
   expect(writes[0]).toEqual({ method: 'POST', path: accounts, etag: validator(1),
     config: { callsign: 'N0CALL', node_number: 5712 }, passwordMatched: true });
 
-  const edited = accountsPanel.locator('.config-settings-editor').filter({
-    has: page.getByRole('heading', { name: 'N0CALL', exact: true }),
-  });
+  await edit.click();
+  const edited = page.getByRole('dialog', { name: /Edit.*EchoLink/ });
   await expect(edited.getByRole('textbox', { name: 'Location', exact: true })).toHaveValue('County Dispatch');
   expect(requested.some(path => path.includes('/site/protocol-defaults/'))).toBe(false);
   const remove = edited.getByRole('button', { name: 'Remove resource', exact: true });
@@ -219,8 +223,8 @@ test('service account setup is port-only and site permanent links remain availab
   await page.keyboard.press('Enter');
   await expect(confirm).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(accountHeading).toHaveCount(0);
-  await expect(accountsPanel.getByRole('heading', { name: 'EchoLink', exact: true })).toBeFocused();
+  await expect(edit).toHaveCount(0);
+  await expect(accountsPanel.getByRole('table')).toBeFocused();
   expect(writes[1]).toEqual({ method: 'DELETE', path: member, etag: validator(2) });
   expect(writes).toHaveLength(2);
 });

@@ -38,7 +38,7 @@ test('configuration tabs select on Enter, load on demand and keep an edited draf
 
   const tabs = page.getByRole('tablist', { name: 'Configuration tasks' });
   const general = tabs.getByRole('tab', { name: 'General', exact: true });
-  const radio = tabs.getByRole('tab', { name: 'Radio & Audio', exact: true });
+  const radio = tabs.getByRole('tab', { name: 'Radio', exact: true });
   await expect(tabs.getByRole('tab')).toHaveCount(2);
   await expect(general).toHaveAttribute('aria-selected', 'true');
   await general.focus();
@@ -61,7 +61,7 @@ test('configuration tabs select on Enter, load on demand and keep an edited draf
   await expect(radio).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(radio).toHaveAttribute('aria-selected', 'true');
-  const radioPanel = page.getByRole('tabpanel', { name: 'Radio & Audio' });
+  const radioPanel = page.getByRole('tabpanel', { name: 'Radio' });
   await expect(radioPanel.getByRole('option', { name: /^(Interface|Rig control)$/ })).toHaveCount(0);
   await radio.press('Tab');
   await expect(radioPanel).toBeFocused();
@@ -90,9 +90,9 @@ test('configuration tabs select on Enter, load on demand and keep an edited draf
   expect(requested).not.toContain(rig);
   expect(requested).not.toContain(device);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
-  const overview = page.getByRole('navigation').getByRole('link', { name: 'Overview' });
+  const menu = page.getByRole('navigation').getByRole('button', { name: 'Menu', exact: true });
   const scope = page.getByRole('combobox', { name: 'Site or port' });
-  for (const target of [overview, scope, general, radio, input]) {
+  for (const target of [menu, scope, general, radio, input]) {
     const box = await target.boundingBox();
     expect(box.width).toBeGreaterThanOrEqual(48);
     expect(box.height).toBeGreaterThanOrEqual(48);

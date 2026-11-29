@@ -1,49 +1,42 @@
 import { useEffect, useState } from 'react';
 import { entityName } from '../display-names.js';
 
-/** Resolve registration kinds from the current port's advertised account collections. */
-export async function registrationLabels(api, port, linkIds, phoneIds, signal) {
-  return new Map((await Promise.all([
-    ['allstarlink', linkIds], ['echolink', linkIds], ['phone-patch', phoneIds.length > 1 ? phoneIds : []],
-  ].map(async ([service, wanted]) => {
-    if (!wanted.length) return [];
+const services = ['allstarlink', 'echolink', 'phone-patch'];
+
+/** Resolve only configured registrations through the selected port's HAL account collections. */
+async function configuredAccounts(api, port, signal) {
+  return (await Promise.all(services.map(async service => {
     try {
       const accounts = await api.follow(port, 'rpt:' + service, { signal });
       const available = accounts?.body.configuration?.members;
-      const members = Array.isArray(available) ? wanted.filter(id => available.includes(id)) : [];
-      // A single registration needs only its service name. Read public names
-      // when several members of the same service need to be distinguished.
-      const names = new Map(members.length > 1 ? (await Promise.all(api.links(accounts, 'item').map(async url => {
-        try {
-          const { body } = await api.get(url, { signal });
-          return [body.id, entityName(body.configuration ?? {}, body.key)];
-        } catch {
-          return [];
-        }
-      }))).filter(([id]) => id) : []);
-      return members.map((id) => [id, { service, name: names.get(id) }]);
+      if (!Array.isArray(available)) return [];
+      const names = new Map(available.length > 1
+        ? (await Promise.all(api.links(accounts, 'item').map(async url => {
+          try {
+            const { body } = await api.get(url, { signal });
+            return [body.id, entityName(body.configuration ?? {}, body.key)];
+          } catch {
+            return [];
+          }
+        }))).filter(([id]) => id) : []);
+      return available.map(id => ({ id, service, name: names.get(id) }));
     } catch {
       return [];
     }
-  }))).flat());
+  }))).flat();
 }
 
-/** Refresh metadata on demand and fence results by scope and membership. */
-export function useRegistrationLabels(api, port, links, phones, revision, refreshedAt) {
-  const linkIds = JSON.stringify(Object.keys(links).sort());
-  const phoneIds = JSON.stringify(Object.keys(phones).sort());
+/** Refresh account metadata on demand and fence results by scope and revision. */
+export function useRegistrationLabels(api, port, revision, refreshedAt) {
   const [loaded, setLoaded] = useState();
   useEffect(() => {
-    const links = JSON.parse(linkIds);
-    const phones = JSON.parse(phoneIds);
-    if (!api || !port || (!links.length && phones.length < 2)) return;
+    if (!api || !port) return;
     const controller = new AbortController();
     const { signal } = controller;
-    registrationLabels(api, port, links, phones, signal).then(labels => {
-      if (!signal.aborted) setLoaded({ port, revision, linkIds, phoneIds, labels });
+    configuredAccounts(api, port, signal).then(accounts => {
+      if (!signal.aborted) setLoaded({ port, revision, accounts });
     });
     return () => controller.abort();
-  }, [api, port, revision, linkIds, phoneIds, refreshedAt]);
-  return loaded && loaded.port === port && loaded.revision === revision
-    && loaded.linkIds === linkIds && loaded.phoneIds === phoneIds ? loaded.labels : undefined;
+  }, [api, port, revision, refreshedAt]);
+  return loaded && loaded.port === port && loaded.revision === revision ? loaded.accounts : [];
 }

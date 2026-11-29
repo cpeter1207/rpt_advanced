@@ -298,21 +298,25 @@ function useSettingsPreview({ api, entry, collection, form, payload, edit }) {
 }
 
 export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, onDiscard,
-  DetailHeading, previewActive }) {
+  DetailHeading, previewActive, visiblePath, defaults, removalOnly, eventReferences }) {
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const inherited = info.context?.inherited;
   const secretFields = credentialFields(info.schema);
   const showSecrets = (create && !inherited) || profile?.endsWith('-credentials');
   const direct = Boolean(info.context && !showSecrets);
   const bindings = info.context?.portOnlyPaths ?? [];
-  const showSetting = inherited ? path => path[0] !== 'key'
-    : info.context?.scope === 'site' ? path => !portOnlySetting(path, bindings) : undefined;
+  const showSetting = path => {
+    if (path.at(-1) === 'inherit_from' || visiblePath?.(path) === false) return false;
+    if (inherited) return path[0] !== 'key';
+    return info.context?.scope !== 'site' || !portOnlySetting(path, bindings);
+  };
   const effectiveDocument = projection => projection && publicAuthored(sparse(projection, true), secretFields);
   const localDocument = resource => inherited ? {
     key: inherited.body.key,
     ...(Object.hasOwn(info.schema?.properties ?? {}, 'configuration') && { configuration: {} }),
   }
-    : publicAuthored(create ? fieldDefault(info.schema, info.schema) : sparse(resource), secretFields);
+    : publicAuthored(create ? (defaults?.(fieldDefault(info.schema, info.schema)) ?? fieldDefault(info.schema, info.schema))
+      : sparse(resource), secretFields);
   const [resource, setResource] = useState(initial);
   const [baseline, setBaseline] = useState(() => localDocument(initial));
   const [draft, setDraft] = useState(baseline);
@@ -326,7 +330,8 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
   const settingsDraft = direct ? formDraft(edits) : { local: draft, display: draft };
   const localDraft = settingsDraft.local;
   const resetPaths = direct
-    ? resetSettingPaths(info.schema, baseline, profile, label, path => canResetSetting(path, bindings, profile, siteEffective))
+    ? resetSettingPaths(info.schema, baseline, profile, label, path => showSetting(path) &&
+      canResetSetting(path, bindings, profile, siteEffective))
     : [];
   const [latest, setLatest] = useState(null);
   const [stale, setStale] = useState(false);
@@ -571,7 +576,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       setError(null);
       settings.current?.focus();
     }}>{t(latest ? 'config-review-current' : 'config-stale-refresh')}</button>}
-    <form ref={editorForm} noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
+    {!removalOnly && <form ref={editorForm} noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
       <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired}>
         <legend>{t(create && !inherited ? 'config-create-fields' : 'config-settings')}</legend>
         {inherited && <p>{t('config-inherited-resource')}</p>}
@@ -579,7 +584,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
           schema={info.schema} draft={settingsDraft.display} effective={effectiveFields} direct={direct} authored={localDraft}
           sources={effective?.body?.meta?.sources} profile={profile} t={t} label={label} api={api}
           base={resource.url} update={update} readOnly={!writable} creating={create && !inherited}
-          fieldMessages={fieldMessages} showSetting={showSetting}
+          fieldMessages={fieldMessages} showSetting={showSetting} eventReferences={eventReferences}
           clearFieldError={updateFieldError} /> : null}
         {showSecrets && <div key={secretVersion}>{secretFields.map(field => <SecretEdit key={field.path}
           field={field} flags={resource.body.meta?.credentials} create={create} t={t} fieldMessages={fieldMessages}
@@ -612,7 +617,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
         {collection && <div role="status">{preview.message && preview.message !== 'config-preview-active'
           && <p>{t(preview.message)}</p>}</div>}
       </fieldset>
-    </form>
+    </form>}
     {canRemove && <div>
       {remove && <p>{t('config-delete-confirm')}</p>}
       <button ref={removeButton} type="button" disabled={busy || lifecycleBlocked}

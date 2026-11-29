@@ -1,0 +1,21 @@
+.config-dialog {
+  box-sizing: border-box;
+  width: min(42rem, calc(100% - 1rem));
+  max-height: calc(100dvh - 1rem);
+  overflow: auto;
+  padding: clamp(.75rem, 3vw, 1.5rem);
+  border: 2px solid currentColor;
+  color: CanvasText;
+  background: Canvas;
+  overflow-wrap: anywhere;
+}
+
+.config-dialog::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+@media (width <= 32rem) {
+  .config-account-number {
+    display: none;
+  }
+}

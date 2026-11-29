@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { discoverOperationRequest, operationNeedsAttention, operationOwner, sameOperationOwner, submitPortOperation } from '../hal/operations.js';
 import { fieldDefault, setField } from './authoring.js';
 import { ProfileFields } from './fields.jsx';
-import { entityName, publicName } from '../display-names.js';
-import { Fields, useDisplay } from '../status/display.jsx';
+import { publicName } from '../display-names.js';
 import { Activation, Feedback, scopeResource, useRead } from './resource.jsx';
 import { ConfigurationTasks, Progress } from './tasks.jsx';
+export { PortHomeAction } from './tasks.jsx';
 
 export function Configuration({ scope, ...props }) {
   return <ScopeConfiguration key={scope} scope={scope} {...props} />;
@@ -31,36 +31,6 @@ const commands = new Set(['connect', 'disconnect', 'disconnect_all', 'link_statu
   'phone_dial', 'phone_hangup']);
 const linkNames = ['allstarlink', 'echolink'];
 
-async function roster(api, status, rel, signal) {
-  const rows = [];
-  const visited = new Set();
-  let page = await api.follow(status, rel, { signal });
-  while (page && !visited.has(page.url)) {
-    visited.add(page.url);
-    rows.push(...page.body._embedded?.item ?? []);
-    page = await api.follow(page, 'next', { signal });
-  }
-  return rows;
-}
-
-const rosterFields = ['type', 'direction', 'state', 'phase', 'mode', 'muted', 'active', 'permanent', 'transmit_keyed'];
-
-function ConnectionsTable({ rows, title, t, label }) {
-  const display = useDisplay({ t, label });
-  const calls = title === 'connections-calls';
-  return <section>
-    <h3>{t(title)}</h3>
-    {!rows.length && <p>{t('connections-no-active')}</p>}
-    {rows.map((row, index) => {
-      const { node, call_id: call, media_binding: binding } = row;
-      const caption = entityName(row) ?? t(calls ? 'status-unnamed-call' : 'status-unnamed-peer');
-      return <Fields key={binding ?? call ?? (row.type + ':' + (node ?? index))}
-        caption={caption} headers={[calls ? 'status-column-call' : 'status-column-peer']}
-        visibleCaption display={display} record={row} fields={rosterFields} />;
-    })}
-  </section>;
-}
-
 async function operationControls(api, entry, resource, status, signal) {
   const request = await discoverOperationRequest(api, entry, signal);
   if (!request || !operationOwner(status)) return;
@@ -82,7 +52,7 @@ async function operationControls(api, entry, resource, status, signal) {
   return { operations, schema: { ...schema, type: 'object', properties: { action: { oneOf: choices } } } };
 }
 
-function OperationForm({ api, entry, controls, resource, status, t, label, onComplete }) {
+function OperationForm({ api, entry, controls, resource, status, t, label }) {
   const [draft, setDraft] = useState({});
   const [receipt, setReceipt] = useState(null);
   const [error, setError] = useState(null);
@@ -119,7 +89,6 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
       const active = operationOwner(await api.get(status.url, { signal }));
       if (!active || reviewed && !sameOperationOwner(reviewed, active)) {
         setError({ status: 409 });
-        onComplete();
         return;
       }
       if (!reviewed) {
@@ -129,7 +98,6 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
       await submitPortOperation(api, entry, controls.operations, {
         action: draft.action, targets: [resource.body.id], expected_active_revision: active.active_revision,
       }, signal, setReceipt);
-      onComplete();
     } catch (error) {
       if (!signal.aborted) setError(error);
     } finally {
@@ -166,29 +134,18 @@ function OperationForm({ api, entry, controls, resource, status, t, label, onCom
   </section>;
 }
 
-/** Show current peers and callers and check owner admission before a deliberate live action. */
+/** Run live connection operations against the current port owner. */
 export function Connections({ api, entry, scope, t, label }) {
-  const [refresh, setRefresh] = useState(0);
   const result = useRead(async signal => {
     const resource = await scopeResource(api, entry, scope, signal);
     return { resource, status: await api.follow(resource, 'rpt:status', { signal }) };
   }, [api, entry, scope]);
   const status = result.data?.status;
-  const connections = useRead(signal => status ? Promise.all([
-    roster(api, status, 'rpt:peers', signal), roster(api, status, 'rpt:calls', signal),
-  ]) : undefined, [api, status, refresh]);
   const controls = useRead(signal => status
     ? operationControls(api, entry, result.data.resource, status, signal) : undefined,
   [api, entry, status]);
   if (!status) return <Progress t={t} result={result} />;
-  return <>
-    <button type="button" onClick={() => setRefresh(value => value + 1)}>{t('connections-refresh')}</button>
-    {connections.data ? <>
-      <ConnectionsTable rows={connections.data[0]} title="connections-peers" label={label} t={t} />
-      <ConnectionsTable rows={connections.data[1]} title="connections-calls" label={label} t={t} />
-    </> : <Progress t={t} result={connections} />}
-    {controls.data ? <OperationForm api={api} entry={entry} controls={controls.data}
-      resource={result.data.resource} status={status} t={t} label={label}
-      onComplete={() => setRefresh(value => value + 1)} /> : <Progress t={t} result={controls} />}
-  </>;
+  return controls.data ? <OperationForm api={api} entry={entry} controls={controls.data}
+    resource={result.data.resource} status={status} t={t} label={label} />
+    : <Progress t={t} result={controls} />;
 }
