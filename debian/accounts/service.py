@@ -287,10 +287,10 @@ def form_body(state, token, rejected):
 
 
 class PamRequest(BaseHTTPRequestHandler):
-    def prepare(self, status):
+    def prepare(self, status, *, referrer_policy="no-referrer"):
         self.send_response(status)
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", referrer_policy)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -305,7 +305,8 @@ class PamRequest(BaseHTTPRequestHandler):
     def show(self, state, rejected=False):
         token = secrets.token_urlsafe(32)
         body = form_body(state, token, rejected)
-        self.prepare(200)
+        # Preserve the form POST Origin without sending the sign-in URL or state.
+        self.prepare(200, referrer_policy="strict-origin")
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Set-Cookie", set_cookie(CSRF, token, 300))

@@ -1,5 +1,6 @@
 """Isolated account-helper privilege and lifecycle checks."""
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -64,7 +65,14 @@ class ManagedAccounts(unittest.TestCase):
         self.assertIsNone(proofs.take(token, "matching-state"))
 
     def test_each_sign_in_serves_a_fresh_password_form(self):
-        form = ACCOUNTS.form_body("sign-in-state", "csrf-test", False).decode()
+        handler = ACCOUNTS.PamRequest.__new__(ACCOUNTS.PamRequest)
+        handler.request_version = "HTTP/1.1"
+        handler.requestline = "GET /oidc/callback/pam HTTP/1.1"
+        handler.wfile = BytesIO()
+        with patch.object(ACCOUNTS.secrets, "token_urlsafe", return_value="csrf-test"):
+            handler.show("sign-in-state")
+        headers, _, form = handler.wfile.getvalue().decode().partition("\r\n\r\n")
+        self.assertIn("Referrer-Policy: strict-origin", headers.splitlines())
         self.assertIn('name="password" autocomplete="current-password"', form)
         self.assertIn('name="csrf" value="csrf-test"', form)
         self.assertNotIn('Authorization', form)
