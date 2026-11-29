@@ -12,6 +12,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct LeaseBindings {
+    pub(super) preview: super::preview::Preview,
     pub(super) active: Option<Arc<crate::services::StationBinding>>,
     pub(super) next: Option<Arc<crate::services::StationBinding>>,
 }
@@ -25,6 +26,17 @@ pub(crate) struct RadioTicket {
 }
 
 impl RadioTicket {
+    pub(super) fn next_serial() -> Result<std::num::NonZeroU64, RuntimeError> {
+        static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = NEXT_SERIAL
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_add(1),
+            )
+            .map_err(|_| RuntimeError::Preparation)?;
+        std::num::NonZeroU64::new(serial).ok_or(RuntimeError::Preparation)
+    }
     pub(crate) fn attempt(&self) -> std::num::NonZeroU64 {
         self.serial
     }
@@ -68,7 +80,7 @@ unsafe impl Send for Plans {}
 
 #[derive(Default)]
 pub(super) struct RadioPreparation {
-    api: Option<RadioPreparationApi>,
+    pub(super) api: Option<RadioPreparationApi>,
     pub(super) staged: Option<(Weak<()>, Plans)>,
     pub(super) active: Plans,
     pub(super) core: Option<super::modular::CoreCandidate>,
@@ -116,6 +128,16 @@ impl Host {
         &mut self,
         configuration: &RuntimeConfiguration,
     ) -> Result<RadioTicket, RuntimeError> {
+        if self.leases.iter().any(|(_, lease)| {
+            lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .binding
+                .preview
+                .occupied()
+        }) {
+            return Err(RuntimeError::Busy);
+        }
         if !self.reap_abandoned_accounts()? || self.radio_preparation.account_owner.is_some() {
             return Err(RuntimeError::Busy);
         }
@@ -198,15 +220,7 @@ impl Host {
                 },
             );
         }
-        static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let serial = NEXT_SERIAL
-            .fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |n| n.checked_add(1),
-            )
-            .map_err(|_| RuntimeError::Preparation)?;
-        let serial = std::num::NonZeroU64::new(serial).ok_or(RuntimeError::Preparation)?;
+        let serial = RadioTicket::next_serial()?;
         let key = Arc::new(());
         owner.staged = Some((Arc::downgrade(&key), plans));
         Ok(RadioTicket {

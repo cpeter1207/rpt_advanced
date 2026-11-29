@@ -25,7 +25,7 @@ pub(crate) struct Port {
     pub(crate) transmit_key_requested: Option<bool>,
     pub(crate) transmit_policy: Option<(u64, rpt_advanced_core::controller::TransmitPolicyStatus)>,
     pub(crate) physical_transmit: Option<crate::radio_feedback::PhysicalTransmit>,
-    pub(crate) physical_receive: Option<crate::radio_feedback::PhysicalReceive>,
+    pub(crate) physical_status: Option<crate::radio_feedback::PhysicalStatus>,
     pub(crate) meters: [Option<Meter>; 2],
     pub(crate) audio_generation: Option<u64>,
     pub(crate) link_meters: BTreeMap<(String, u64), crate::link::status_audio::PeerMeasurements>,

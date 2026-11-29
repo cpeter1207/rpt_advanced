@@ -85,6 +85,10 @@ impl Host {
             return Effect::Rejected;
         };
         let mut lease = owner.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "linux")]
+        if lease.binding.preview.occupied() {
+            return Effect::Rejected;
+        }
         if lease.quiesced || lease.quiescing || lease.worker.is_none() {
             return Effect::Rejected;
         }

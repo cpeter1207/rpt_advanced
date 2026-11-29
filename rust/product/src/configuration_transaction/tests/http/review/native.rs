@@ -113,7 +113,11 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
     ) -> i32 {
         -1
     }
-    host.radio_update = Some(no_radio_update);
+    host.radio_update = if case == "native-preview-orphan" {
+        Some(preview_update)
+    } else {
+        Some(no_radio_update)
+    };
     // SAFETY: all fixture descriptors and callback state outlive the confirmed stop below.
     let engine = unsafe {
         Engine::start_management(
@@ -125,7 +129,12 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
         )
     }
     .unwrap();
-    if two_live || matches!(case, "native-reopen" | "native-maintenance-session") {
+    if two_live
+        || matches!(
+            case,
+            "native-reopen" | "native-maintenance-session" | "native-preview-orphan"
+        )
+    {
         engine.start_fixture_ticker();
     }
     let runtime = Arc::new(NativeRuntime::new(Arc::clone(&engine)));
@@ -205,6 +214,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 || matches!(
                     case,
                     "native-stop"
+                        | "native-preview-orphan"
                         | "native-reopen"
                         | "native-two-live"
                         | "native-site-views"
@@ -445,6 +455,10 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     .unwrap(),
                 generation
             );
+            if case == "native-preview-orphan" {
+                first_preview_recovery(client, &resource, &runtime, &counters);
+                return;
+            }
             if case == "native-maintenance-session" {
                 maintenance_session::exercise(client, &resource, &counters);
                 return;
@@ -1180,6 +1194,8 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
 
 #[derive(Default)]
 struct Counters {
+    preview_reverse: AtomicBool,
+    preview_reversals: std::sync::atomic::AtomicUsize,
     maintenance: Mutex<Vec<(u32, i64)>>,
     port: std::sync::Mutex<Option<rpt_advanced_core::config::resources::candidate::ResourceId>>,
     allow_open: AtomicBool,
@@ -1192,6 +1208,101 @@ struct Counters {
     prepared: std::sync::atomic::AtomicUsize,
     refused: std::sync::atomic::AtomicUsize,
     released: std::sync::atomic::AtomicUsize,
+}
+
+unsafe extern "C" fn preview_update(
+    context: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+    phase: u32,
+) -> i32 {
+    // SAFETY: the native test retains these counters through confirmed engine shutdown.
+    let counters = unsafe { &*context.cast::<Counters>() };
+    if phase == 2 {
+        counters.preview_reversals.fetch_add(1, Ordering::AcqRel);
+        if counters.preview_reverse.load(Ordering::Acquire) {
+            return 0;
+        }
+    }
+    -1
+}
+
+fn first_preview_recovery(
+    client: &Client<'_>,
+    port: &str,
+    runtime: &NativeRuntime,
+    counters: &Counters,
+) {
+    let section = format!("{port}rx/audio/");
+    let saved = client.get(&section);
+    let collection = saved.body["_links"]["rpt:preview"]["href"]
+        .as_str()
+        .unwrap();
+    let session = format!("{collection}1136ca71-4894-46cb-8280-6e3c4e71a45d/");
+    let draft = json!({"base_etag": saved.headers["etag"], "configuration":{"input_gain_db": -4}});
+    let create = || {
+        client.send_as(
+            "PUT",
+            &session,
+            Some(("If-None-Match", "*")),
+            Some(&draft),
+            Some("alice"),
+        )
+    };
+    let desired = || client.etag(DESIRED);
+    let revision = runtime.observed().active_revision.unwrap();
+    let tag = desired();
+    let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
+    let reversals = counters.preview_reversals.load(Ordering::Acquire);
+    assert!(runtime.permits_save(&revision));
+    counters.stage.store(0, Ordering::Release);
+    assert_eq!(create().code, 503);
+    assert_eq!(
+        client
+            .send_as("GET", &session, None, None, Some("alice"))
+            .code,
+        404
+    );
+    assert_eq!(
+        counters.preview_reversals.load(Ordering::Acquire),
+        reversals + 1
+    );
+    assert!(!runtime.permits_save(&revision));
+    assert_eq!(create().code, 409);
+    let apply = |etag: &str| {
+        operation(
+            client,
+            json!({"submitted":true,"action":{"action":"apply_configuration"},"desired_etag":etag}),
+        )
+    };
+    assert_eq!(apply("stale").code, 412);
+    assert_eq!(
+        counters.preview_reversals.load(Ordering::Acquire),
+        reversals + 1
+    );
+    assert_eq!(apply(&tag).code, 503);
+    assert_eq!(
+        counters.preview_reversals.load(Ordering::Acquire),
+        reversals + 2
+    );
+    assert!(!runtime.permits_save(&revision));
+    counters.preview_reverse.store(true, Ordering::Release);
+    let recovered = apply(&tag);
+    assert_eq!(
+        recovered.body["receipt"]["state"], "completed",
+        "{}",
+        recovered.body
+    );
+    assert_eq!(
+        counters.preview_reversals.load(Ordering::Acquire),
+        reversals + 3
+    );
+    assert!(runtime.permits_save(&revision));
+    assert_eq!(desired(), tag);
+    assert_eq!(
+        client.get(&section).body["configuration"],
+        saved.body["configuration"]
+    );
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
 }
 
 /// A provisioned, radio-free site runs its real acquisition worker and thermal policy.

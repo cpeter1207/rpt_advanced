@@ -86,6 +86,10 @@ pub const MAXIMUM_FRAMES: usize = 4096;
 #[path = "host_site.rs"]
 mod site;
 
+#[cfg(target_os = "linux")]
+#[path = "host_preview.rs"]
+pub(crate) mod preview;
+
 #[path = "host_maintenance.rs"]
 mod maintenance;
 

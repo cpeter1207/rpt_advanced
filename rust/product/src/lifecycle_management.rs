@@ -78,6 +78,10 @@ impl Engine {
         }
         // Storage trust is independent of the last observation confirmed by the physical owner.
     }
+    pub(crate) fn supports_radio_preview(&self) -> bool {
+        self.services.supports_station_binding()
+    }
+
     pub(crate) fn modular_observed(&self) -> Observed {
         let mut observed = self
             .management_state

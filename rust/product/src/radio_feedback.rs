@@ -107,6 +107,78 @@ impl PhysicalTransmit {
     }
 }
 
+/// Latest normalized peak and RMS copied from the physical provider's audio block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Level {
+    pub(crate) peak: f32,
+    pub(crate) rms: f32,
+}
+
+impl Level {
+    fn measured(peak: f32, rms: f32) -> Option<Self> {
+        (peak.is_finite() && peak >= 0.0 && rms.is_finite() && rms >= 0.0)
+            .then_some(Self { peak, rms })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiveLevels {
+    pub(crate) input: Option<Level>,
+    pub(crate) output: Option<Level>,
+    pub(crate) input_rails: u64,
+    pub(crate) output_rails: u64,
+    pub(crate) device_clips: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TransmitLevels {
+    pub(crate) program: Option<Level>,
+    pub(crate) output: Option<Level>,
+    pub(crate) device_clips: u64,
+}
+
+/// Physical control read shared by signaling and latest-block level observations.
+/// Neither the snapshot clock nor these values imply a sample position or a meter window.
+#[derive(Clone, Copy)]
+pub(crate) struct PhysicalStatus {
+    pub(crate) at_ms: u64,
+    pub(crate) receiver: Option<PhysicalReceive>,
+    pub(crate) rx: Option<ReceiveLevels>,
+    pub(crate) tx: Option<TransmitLevels>,
+}
+
+impl PhysicalStatus {
+    pub(crate) fn from_status(s: &abi::UrpNativePhysicalStatus, at_ms: u64) -> Option<Self> {
+        (s.running == 1).then(|| Self {
+            at_ms,
+            receiver: PhysicalReceive::from_status(s, at_ms),
+            rx: Some(ReceiveLevels {
+                input: Level::measured(s.receive_input_peak, s.receive_input_rms),
+                output: Level::measured(s.receive_output_peak, s.receive_output_rms),
+                input_rails: s.receive_input_rail_samples,
+                output_rails: s.receive_output_rail_samples,
+                device_clips: s.input_clip_sample_count,
+            }),
+            tx: Some(TransmitLevels {
+                program: Level::measured(s.transmit_program_peak, s.transmit_program_rms),
+                output: Level::measured(s.transmit_output_peak, s.transmit_output_rms),
+                device_clips: s.output_clip_sample_count,
+            }),
+        })
+    }
+
+    pub(crate) fn with_callbacks(mut self, rx: bool, tx: bool) -> Option<Self> {
+        if !rx {
+            self.receiver = None;
+            self.rx = None;
+        }
+        if !tx {
+            self.tx = None;
+        }
+        (self.rx.is_some() || self.tx.is_some()).then_some(self)
+    }
+}
+
 /// Settings-independent receive facts from the current native provider.
 #[derive(Clone, Copy)]
 pub(crate) struct PhysicalReceive {
@@ -178,6 +250,81 @@ mod tests {
         assert_eq!(read(&wire).observed, None);
         wire.struct_size -= 1;
         assert!(unsafe { PhysicalTransmit::read(&wire, 20) }.is_none());
+    }
+
+    #[test]
+    fn native_audio_exposes_each_measured_stage_and_expires_directions_independently() {
+        // SAFETY: the scalar physical status record admits a fully initialized zero value.
+        let mut wire: abi::UrpNativePhysicalStatus = unsafe { std::mem::zeroed() };
+        assert!(PhysicalStatus::from_status(&wire, 99).is_none());
+        wire.running = 1;
+        wire.receive_input_peak = 0.75;
+        wire.receive_input_rms = 0.5;
+        wire.receive_output_peak = 0.375;
+        wire.receive_output_rms = 0.25;
+        wire.receive_input_rail_samples = 3;
+        wire.receive_output_rail_samples = 1;
+        wire.transmit_program_peak = 0.25;
+        wire.transmit_program_rms = 0.125;
+        wire.transmit_output_peak = 0.625;
+        wire.transmit_output_rms = 0.3125;
+        wire.input_clip_sample_count = 21;
+        wire.output_clip_sample_count = 34;
+        let observed = PhysicalStatus::from_status(&wire, 99).unwrap();
+        let rx = observed.rx.unwrap();
+        let tx = observed.tx.unwrap();
+        assert_eq!(observed.at_ms, 99);
+        assert_eq!(
+            rx.input.unwrap(),
+            Level {
+                peak: 0.75,
+                rms: 0.5
+            }
+        );
+        assert_eq!(
+            rx.output.unwrap(),
+            Level {
+                peak: 0.375,
+                rms: 0.25
+            }
+        );
+        assert_eq!(
+            (rx.input_rails, rx.output_rails, rx.device_clips),
+            (3, 1, 21)
+        );
+        assert_eq!(
+            tx.program.unwrap(),
+            Level {
+                peak: 0.25,
+                rms: 0.125
+            }
+        );
+        assert_eq!(
+            tx.output.unwrap(),
+            Level {
+                peak: 0.625,
+                rms: 0.3125
+            }
+        );
+        assert_eq!(tx.device_clips, 34);
+        let tx_only = observed.with_callbacks(false, true).unwrap();
+        assert!(tx_only.receiver.is_none() && tx_only.rx.is_none() && tx_only.tx.is_some());
+        assert!(tx_only.with_callbacks(true, false).is_none());
+        assert!(observed.with_callbacks(true, false).unwrap().tx.is_none());
+        wire.receive_input_rms = f32::NAN;
+        wire.transmit_output_peak = -1.0;
+        wire.transmit_program_rms = 0.0;
+        wire.transmit_program_peak = 0.0;
+        let invalid = PhysicalStatus::from_status(&wire, 100).unwrap();
+        assert!(invalid.rx.unwrap().input.is_none());
+        assert!(invalid.tx.unwrap().output.is_none());
+        assert_eq!(
+            invalid.tx.unwrap().program.unwrap(),
+            Level {
+                peak: 0.0,
+                rms: 0.0
+            }
+        );
     }
 
     #[test]
