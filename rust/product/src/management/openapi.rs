@@ -117,6 +117,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
     let mut paths = PathsBuilder::new();
     for route in routes.values() {
         let browser_signaling = route.target.is_webrtc();
+        let access = route.target.is_access();
         let radio_preview = matches!(route.target, Target::RadioPreview(_));
         let mut item = PathItemBuilder::new();
         let parameters: Vec<_> = route
@@ -126,6 +127,8 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
             .map(|name| {
                 let desc = if name == "name" {
                     "Public profile or relation name"
+                } else if name == "username" {
+                    "Linux login name"
                 } else {
                     "Canonical lowercase UUID"
                 };
@@ -150,6 +153,8 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 matches!(route.target, Target::StatusSnapshot | Target::StatusStream);
             let success = match (name, route.target) {
                 ("GET", Target::StatusStream) => "101",
+                ("DELETE", _) if access => "204",
+                ("PUT" | "PATCH", _) if access => "200",
                 ("DELETE", Target::RadioPreview(_)) => "204",
                 ("GET", _)
                 | (
@@ -172,10 +177,11 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 _ if browser_signaling => "Current private signaling representation",
                 _ => "Current representation or operation receipt",
             });
-            let read = if name == "GET"
-                || browser_signaling
-                || radio_preview
-                || matches!(route.target, Target::Operation | Target::MaintenanceLease)
+            let read = if !access
+                && (name == "GET"
+                    || browser_signaling
+                    || radio_preview
+                    || matches!(route.target, Target::Operation | Target::MaintenanceLease))
             {
                 let response_route = if created_session {
                     routes
@@ -212,7 +218,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                     "meter_hz",
                     ParameterIn::Query,
                     false,
-                    "Delivery rate for meters. 1, 2, 5, 10 or 20. Default is 20.",
+                    "Maximum rate for changed meter readings. 1, 2, 5, 10 or 15. Default is 15.",
                     Type::Integer,
                 ));
             } else if success != "204" {
@@ -273,6 +279,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
             if (name == "GET"
                 && !status_capture
                 && !browser_signaling
+                && !access
                 && !matches!(route.target, Target::RadioPreviews(_)))
                 || (radio_preview && matches!(name, "PUT" | "PATCH"))
             {
@@ -337,7 +344,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                     Type::String,
                 ));
             }
-            if name != "GET" && !browser_signaling {
+            if name != "GET" && !browser_signaling && !access {
                 let create = name == "PUT"
                     && (radio_preview
                         || matches!(route.target, Target::Operation | Target::MaintenanceLease));
@@ -369,7 +376,11 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                         .required(Some(Required::True))
                         .content(
                             content,
-                            Content::new(Some(Ref::new(format!("{mount}/schemas/{profile}/")))),
+                            if access && name != "PATCH" {
+                                Content::new(Some(Object::with_type(Type::Object)))
+                            } else {
+                                Content::new(Some(Ref::new(format!("{mount}/schemas/{profile}/"))))
+                            },
                         )
                         .build(),
                 ));

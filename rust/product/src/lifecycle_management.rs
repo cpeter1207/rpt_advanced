@@ -624,6 +624,10 @@ impl Engine {
         let epoch = self.revision.load(Ordering::Acquire);
         let expected = expected.to_owned();
         let clock = self.clock();
+        let dtmf = matches!(
+            &invocation.action,
+            rpt_advanced_core::command_language::Action::ExecuteDtmf(_)
+        );
         let result = self.run(move |host| {
             if gate.load(Ordering::Acquire) || !host.modular_revision_matches(&expected) {
                 return Err(RuntimeError::Rejected);
@@ -631,6 +635,23 @@ impl Engine {
             host.runtime.management_invocation(invocation, clock)
         });
         match result {
+            Ok((local, LinkEffect::CommandQueued(response))) if dtmf => {
+                // The independent station owner advances mapped commands. Give immediate
+                // replies time to finish while keeping long-running macros asynchronous.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+                while response.outcome().is_none() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let Ok(text) =
+                    self.run(move |host| Ok(host.runtime.command_feedback(&local, &response)))
+                else {
+                    return Effect::Admitted;
+                };
+                text.filter(|text| !text.is_empty() && text.len() <= 4096)
+                    .map_or(Effect::Admitted, |text| {
+                        Effect::Query(crate::management::maintenance::QueryResult::Message { text })
+                    })
+            }
             Ok((local, effect)) => {
                 if self.effect(local, effect, epoch).is_ok() {
                     Effect::Admitted

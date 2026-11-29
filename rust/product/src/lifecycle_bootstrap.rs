@@ -35,6 +35,8 @@ const STORE_LIMITS: CaptureLimits = CaptureLimits {
 #[serde(deny_unknown_fields)]
 struct Provisioning {
     store_path: PathBuf,
+    #[serde(default)]
+    access: Option<crate::management::access::AccessProvisioning>,
     store_uuid: String,
     write_key_id: String,
     listen: SocketAddr,
@@ -73,6 +75,7 @@ impl Provisioning {
                 .store_path
                 .components()
                 .any(|p| p == Component::ParentDir)
+            || input.access.as_ref().is_some_and(|config| !config.valid())
             || !input.listen.ip().is_loopback()
             || input
                 .webrtc_bind_address
@@ -244,7 +247,16 @@ unsafe extern "C" fn start_management(
                 .transpose()
                 .map_err(|_| RuntimeError::Preparation)?;
             let runtime = Arc::new(NativeRuntime::new(Arc::clone(&engine)));
-            let coordinator = if let Some(webrtc) = webrtc {
+            let coordinator = if config.access.is_some() {
+                Coordinator::for_service_with_access(
+                    store,
+                    key,
+                    runtime,
+                    ProfileInputs::installed(),
+                    webrtc,
+                    config.access,
+                )
+            } else if let Some(webrtc) = webrtc {
                 Coordinator::for_service_with_webrtc(
                     store,
                     key,

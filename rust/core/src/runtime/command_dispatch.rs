@@ -758,7 +758,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     LinkAction::Status,
                     match source {
                         CommandSource::Connection { reply, .. } => Some(reply.clone()),
-                        CommandSource::Receiver => None,
+                        CommandSource::Receiver | CommandSource::Management(_) => None,
                         _ => return Err(RuntimeError::Unavailable),
                     },
                 ));

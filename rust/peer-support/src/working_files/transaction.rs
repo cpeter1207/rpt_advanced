@@ -427,6 +427,31 @@ impl EditGuard<'_> {
         )
     }
 
+    /// Read the API key digests under the store edit guard. No recoverable secret is stored.
+    pub fn read_access_keys(&self, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
+        self.check_lock()?;
+        let bytes = self.read_leaf(&self.store.root, Path::new("access-keys.json"), limit)?;
+        self.check_lock()?;
+        Ok(bytes)
+    }
+
+    /// Compare-and-swap the complete API key roster and synchronize the store directory.
+    pub fn replace_access_keys(
+        &self,
+        expected: Option<&[u8; 32]>,
+        bytes: &[u8],
+        limit: u64,
+    ) -> Result<(), InstallError> {
+        self.replace_root_record(
+            Path::new("access-keys.json"),
+            expected,
+            bytes,
+            limit,
+            || Ok(()),
+            || Ok(()),
+        )
+    }
+
     fn replace_root_record(
         &self,
         name: &Path,

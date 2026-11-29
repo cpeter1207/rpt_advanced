@@ -23,6 +23,8 @@ use super::{
     ServiceId, ServiceTrust, Shared, StatusStream, TransportError, dispatch, status,
 };
 
+mod compression;
+
 const HEADERS: usize = 64;
 const HEADER_BYTES: usize = 16 * 1024;
 const TARGET_BYTES: usize = 2048;
@@ -102,6 +104,33 @@ pub(super) fn single(
 
 const BROWSER_ISSUER: HeaderName = HeaderName::from_static("x-rpt-advanced-oidc-issuer");
 const BROWSER_SUBJECT: HeaderName = HeaderName::from_static("x-rpt-advanced-oidc-subject");
+const BROWSER_USERNAME: HeaderName = HeaderName::from_static("x-rpt-advanced-linux-username");
+
+fn api_credential(
+    headers: &HeaderMap,
+    trust: &ServiceTrust,
+    chain: &Chain,
+) -> Result<Option<zeroize::Zeroizing<String>>, StatusCode> {
+    let Some(value) = single(headers, header::AUTHORIZATION)? else {
+        return Ok(None);
+    };
+    if !trust.allows_browser_principal(chain) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let key = value
+        .to_str()
+        .ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|key| {
+            key.starts_with("rptadv_")
+                && key.len() <= 128
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(Some(zeroize::Zeroizing::new(key.to_owned())))
+}
 
 /// Extract the proxy-derived OIDC issuer and subject without forwarding request headers.
 fn browser_principal(
@@ -109,7 +138,10 @@ fn browser_principal(
     trust: &ServiceTrust,
     chain: &Chain,
 ) -> Result<Option<BrowserPrincipal>, StatusCode> {
-    if !headers.contains_key(&BROWSER_ISSUER) && !headers.contains_key(&BROWSER_SUBJECT) {
+    if !headers.contains_key(&BROWSER_ISSUER)
+        && !headers.contains_key(&BROWSER_SUBJECT)
+        && !headers.contains_key(&BROWSER_USERNAME)
+    {
         return Ok(None);
     }
     if !trust.allows_browser_principal(chain) {
@@ -142,6 +174,14 @@ fn browser_principal(
     Ok(Some(BrowserPrincipal {
         issuer: issuer.to_owned(),
         subject: subject.to_owned(),
+        username: single(headers, BROWSER_USERNAME)?
+            .map(|value| {
+                value
+                    .to_str()
+                    .map(str::to_owned)
+                    .map_err(|_| StatusCode::BAD_REQUEST)
+            })
+            .transpose()?,
     }))
 }
 
@@ -235,6 +275,7 @@ async fn read_body(mut input: Incoming, allowed: bool) -> Result<RequestBody, St
 }
 
 struct Upgrade {
+    compressed: bool,
     offer: hyper::upgrade::OnUpgrade,
     actor: ServiceId,
     stream: StatusStream,
@@ -264,8 +305,23 @@ impl Connection {
             .ok_or(StatusCode::FORBIDDEN)?;
         let target = target(request.uri())?;
         self.policy.check(request.headers())?;
-        let browser_principal = browser_principal(request.headers(), &trust, &self.chain)?;
+        let api_credential = api_credential(request.headers(), &trust, &self.chain)?;
+        let browser_principal = if api_credential.is_some() {
+            // Older backends reject this marker as an invalid OIDC assertion. Keep the
+            // machine ingress closed if the proxy and controller are upgraded separately.
+            if !single(request.headers(), BROWSER_ISSUER)?
+                .is_some_and(|value| value == "rptadv-machine-key")
+                || request.headers().contains_key(&BROWSER_SUBJECT)
+                || request.headers().contains_key(&BROWSER_USERNAME)
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            None
+        } else {
+            browser_principal(request.headers(), &trust, &self.chain)?
+        };
         let allowed = media(request.method(), request.headers())?;
+        let gzip = compression::accepts_gzip(request.headers());
         let upgrade = status::accept_key(
             target.path(),
             request.method(),
@@ -282,11 +338,12 @@ impl Connection {
             header::IF_NONE_MATCH,
         ] {
             for value in parts.headers.get_all(&name) {
-                headers.append(
-                    name.clone(),
-                    HeaderValue::from_bytes(value.as_bytes())
-                        .map_err(|_| StatusCode::BAD_REQUEST)?,
-                );
+                let value = if name == header::IF_MATCH || name == header::IF_NONE_MATCH {
+                    compression::canonical_validators(value)
+                } else {
+                    value.clone()
+                };
+                headers.append(name.clone(), value);
             }
         }
         let body = timeout(BODY_TIME, read_body(body, allowed))
@@ -302,12 +359,13 @@ impl Connection {
                 headers,
                 body,
                 browser_principal,
+                api_credential,
                 status_upgrade: upgrade.is_some(),
             },
         )
         .await;
         match reply {
-            CoordinatorReply::Http(reply) => Ok(encode(reply)),
+            CoordinatorReply::Http(reply) => Ok(encode(compression::apply(reply, gzip))),
             CoordinatorReply::Status(stream) => {
                 let (key, offer) = upgrade.ok_or(StatusCode::BAD_REQUEST)?;
                 if !self.authorized(&actor) {
@@ -317,6 +375,7 @@ impl Connection {
                     offer,
                     actor,
                     stream,
+                    compressed: key.compression.is_some(),
                 });
                 Ok(status::switch(key))
             }
@@ -390,7 +449,12 @@ pub(super) fn encode(response: Response<Vec<u8>>) -> Response<Full<Bytes>> {
     if let Some(connection) = connection {
         headers.insert(header::CONNECTION, HeaderValue::from_static(connection));
     }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let cache = if compression::no_transform(headers) {
+        "no-store, no-transform"
+    } else {
+        "no-store"
+    };
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     // Reserve space for the canonical status line, Date, framing, a generated
     // connection header and the final CRLF, including for HTTP/1.0 clients.
     if headers.len() > HEADERS - 3
@@ -473,11 +537,11 @@ pub(super) async fn serve(
                         _ = timeout(CONNECTION_TIME, run) => {}
                     }
                     let upgrade = connection.upgrade.lock().expect("upgraded connection").take();
-                    if let Some(Upgrade { offer, actor, stream }) = upgrade {
+                    if let Some(Upgrade { offer, actor, stream, compressed }) = upgrade {
                         // Return HTTP capacity at upgrade; the same task remains owned by
                         // the listener's JoinSet with the TLS proof through stream shutdown.
                         drop(http_slot);
-                        status::run(offer, stream, connection.stream_authorization(&actor), shutdown).await;
+                        status::run(offer, stream, compressed, connection.stream_authorization(&actor), shutdown).await;
                     }
                 });
             }

@@ -1,4 +1,5 @@
 //! Authenticated HAL management of the durable desired state, outside the media plane.
+pub(crate) mod access;
 mod authoring;
 mod graph;
 pub(crate) mod live;
@@ -79,6 +80,8 @@ pub enum Fault {
     Gone,
     /// The authenticated caller lacks the source required for this effect.
     Forbidden,
+    /// No current key authorizes this machine request.
+    Unauthorized,
     /// Body exceeds staging limits.
     TooLarge,
     /// Invalid authoring projection.
@@ -98,6 +101,7 @@ impl Fault {
         match self {
             Gone => (StatusCode::GONE, "expired_boot"),
             Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Missing => (StatusCode::NOT_FOUND, "not_found"),
             Malformed => (StatusCode::BAD_REQUEST, "malformed"),
             PreconditionRequired => (StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
@@ -1255,6 +1259,7 @@ impl Drop for StatusProjection {
 
 /// Bounded authenticated request consumer. Call from a management thread.
 pub struct Coordinator<R> {
+    access: Option<access::Access>,
     status: Arc<status::StatusApi>,
     status_projection: StatusProjection,
     webrtc: Option<Mutex<webrtc_session::Signaling>>,
@@ -1285,7 +1290,7 @@ impl<R: Runtime> Coordinator<R> {
         runtime: Arc<R>,
         inputs: Arc<ProfileInputs>,
     ) -> Result<Self, Fault> {
-        Self::start(store, key, mount, runtime, inputs, false, None)
+        Self::start(store, key, mount, runtime, inputs, false, None, None)
     }
 
     pub(crate) fn for_service(
@@ -1305,7 +1310,18 @@ impl<R: Runtime> Coordinator<R> {
         inputs: Arc<ProfileInputs>,
         owner: Option<Box<dyn webrtc_session::Transport>>,
     ) -> Result<Self, Fault> {
-        Self::start(store, key, "/api/v1", runtime, inputs, true, owner)
+        Self::for_service_with_access(store, key, runtime, inputs, owner, None)
+    }
+
+    pub(crate) fn for_service_with_access(
+        store: Arc<ManagedStore>,
+        key: KeyId,
+        runtime: Arc<R>,
+        inputs: Arc<ProfileInputs>,
+        owner: Option<Box<dyn webrtc_session::Transport>>,
+        access: Option<access::AccessProvisioning>,
+    ) -> Result<Self, Fault> {
+        Self::start(store, key, "/api/v1", runtime, inputs, true, owner, access)
     }
 
     fn start(
@@ -1316,8 +1332,16 @@ impl<R: Runtime> Coordinator<R> {
         inputs: Arc<ProfileInputs>,
         cold_start: bool,
         owner: Option<Box<dyn webrtc_session::Transport>>,
+        access: Option<access::AccessProvisioning>,
     ) -> Result<Self, Fault> {
-        let api = Arc::new(if owner.is_some() || runtime.supports_radio_preview() {
+        let api = Arc::new(if access.is_some() {
+            Api::with_access_owner(
+                mount,
+                owner.is_some(),
+                runtime.supports_radio_preview(),
+                true,
+            )?
+        } else if owner.is_some() || runtime.supports_radio_preview() {
             Api::with_live_owners(mount, owner.is_some(), runtime.supports_radio_preview())?
         } else {
             Api::new(mount)?
@@ -1391,6 +1415,7 @@ impl<R: Runtime> Coordinator<R> {
             })
             .map_err(|_| Fault::Unavailable)?;
         Ok(Self {
+            access: access.map(access::Access::new),
             status,
             status_projection,
             webrtc,
@@ -1449,7 +1474,7 @@ impl<R: Runtime> Coordinator<R> {
         true
     }
 
-    fn serve(&self, req: AdmittedRequest) {
+    fn serve(&self, mut req: AdmittedRequest) {
         let path = req.target.path();
         let (route, params) = match self.api.lookup(path) {
             Ok(v) => v,
@@ -1461,6 +1486,52 @@ impl<R: Runtime> Coordinator<R> {
         let rel = &path[self.api.mount.len()..];
         let media = openapi::media(route);
         let send_error = |fault| error_response(&self.api, rel, &route.profile, fault, Some(route));
+        let machine = req.api_credential().is_some();
+        let status_upgrade = req.is_status_upgrade();
+        let authorization = if let Some(token) = req.api_credential() {
+            self.access
+                .as_ref()
+                .ok_or(Fault::Unauthorized)
+                .and_then(|access| access.machine(&self.backend.store, token))
+                .and_then(|identity| {
+                    if route.target.is_access() || route.target.is_webrtc() || status_upgrade {
+                        return Err(Fault::Forbidden);
+                    }
+                    Ok(Some(identity))
+                })
+        } else if let Some((access, principal)) = self.access.as_ref().zip(req.browser_principal())
+        {
+            access.browser_allowed(principal).map(|()| None)
+        } else {
+            Ok(None)
+        };
+        match authorization {
+            Ok(Some(identity)) => req.actor = identity,
+            Ok(None) => {}
+            Err(fault) => {
+                let mut reply = send_error(fault);
+                if machine && fault == Fault::Unauthorized {
+                    reply
+                        .headers_mut()
+                        .insert("www-authenticate", "Bearer".parse().expect("challenge"));
+                }
+                req.respond(reply);
+                return;
+            }
+        }
+        if route.target.is_access() {
+            let reply = if req.is_status_upgrade() || !accepts(&req.headers, media) {
+                send_error(Fault::Accept)
+            } else {
+                self.access
+                    .as_ref()
+                    .expect("routed access owner")
+                    .request(&self.api, &self.backend.store, &req, route, params)
+                    .unwrap_or_else(send_error)
+            };
+            req.respond(reply);
+            return;
+        }
         if matches!(route.target, Target::StatusSnapshot | Target::StatusStream) {
             if route.target == Target::StatusSnapshot && !accepts(&req.headers, media) {
                 let reply = send_error(Fault::Accept);

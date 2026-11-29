@@ -140,14 +140,16 @@ impl Query {
                     );
                 }
                 "meter_hz" if stream && meter_hz.is_none() => {
-                    meter_hz = Some(match value.as_ref() {
-                        "1" => 1,
-                        "2" => 2,
-                        "5" => 5,
-                        "10" => 10,
-                        "20" => 20,
-                        _ => return Err(Fault::Malformed),
-                    });
+                    meter_hz = Some(
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|rate| {
+                                super::STATUS_METER_RATES.contains(rate)
+                                    && rate.to_string() == value.as_ref()
+                            })
+                            .ok_or(Fault::Malformed)?,
+                    );
                 }
                 "cursor" if !stream && cursor.is_none() => cursor = Some(id(&value)?),
                 "page" if !stream && page.is_none() => {
@@ -168,7 +170,7 @@ impl Query {
         }
         let topics = topics.unwrap_or_else(|| BTreeSet::from(Topic::STATE));
         let meter_hz = match (stream && topics.contains(&Topic::Meters), meter_hz) {
-            (true, rate) => Some(rate.unwrap_or(20)),
+            (true, rate) => Some(rate.unwrap_or(super::STATUS_MAX_HZ)),
             (false, _) => None,
         };
         Ok(Self {
@@ -209,7 +211,7 @@ mod tests {
         );
         assert_eq!(
             Query::parse(Some("topics=meters"), true).unwrap().meter_hz,
-            Some(20)
+            Some(15)
         );
     }
 

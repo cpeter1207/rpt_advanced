@@ -184,6 +184,16 @@ impl RecordKey {
         .document()
     }
 
+    pub(super) fn meter_row(&self, value: &Arc<Value>) -> rptadv_peer_support::https::StatusMeter {
+        let Owner::Port(port) = self.owner else {
+            unreachable!("meters belong to a port")
+        };
+        rptadv_peer_support::https::StatusMeter::new(
+            format!("{port}/{}", self.id),
+            Arc::clone(value),
+        )
+    }
+
     pub(super) fn is_meter(&self) -> bool {
         self.class == "meter"
     }
@@ -606,7 +616,7 @@ fn physical_audio(
 
 pub(super) fn meter_profile() -> Value {
     json!({"peak_window_ms":100,"rms_window_ms":100,"loudness_window_ms":400,
-        "peak_hold_window_ms":2000,"level_unit":"dBFS","loudness_unit":"LUFS","default_hz":20})
+        "peak_hold_window_ms":2000,"level_unit":"dBFS","loudness_unit":"LUFS","default_hz":rptadv_peer_support::https::STATUS_MAX_HZ})
 }
 
 pub(super) fn meter_observation(

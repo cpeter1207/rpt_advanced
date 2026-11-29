@@ -76,6 +76,11 @@ pub enum QueryResult {
         /// The exact 64 native words.
         words: Vec<u16>,
     },
+    /// A localized response to the originating management DTMF submission.
+    Message {
+        /// The controller's terminal reply without the submitted digits.
+        text: String,
+    },
     /// The corresponding public HAL view for status/configuration queries.
     View {
         /// Service-relative public representation.
@@ -88,6 +93,7 @@ impl QueryResult {
         match self {
             Self::Mixer { level } => *level <= 999,
             Self::Eeprom { words } => words.len() == 64,
+            Self::Message { text } => !text.is_empty() && text.len() <= 4096,
             Self::View { href } => {
                 let Some(path) = href.strip_prefix('/') else {
                     return false;

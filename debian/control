@@ -25,7 +25,7 @@ Rules-Requires-Root: no
 
 Package: rpt-advanced
 Architecture: amd64 arm64
-Depends: ${misc:Depends}, ${shlibs:Depends}, adduser,
+Depends: ${misc:Depends}, ${shlibs:Depends}, adduser, python3, python3-pamela,
  rpt-advanced-cli (= ${binary:Version}),
  libsofia-sip-ua0 (>= 1.13.19),
  librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6),

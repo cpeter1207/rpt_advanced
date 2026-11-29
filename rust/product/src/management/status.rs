@@ -15,8 +15,9 @@ pub(super) fn scoped_view(path: &str, query: &str) -> String {
 use query::{Query, Selection};
 use rpt_advanced_core::management::routes::{Route, Target};
 use rptadv_peer_support::https::{
-    AdmittedRequest, BrowserPrincipal, Method, Response, ServiceId, StatusCode, StatusPublisher,
-    StatusResyncReason, StatusStream,
+    AdmittedRequest, BrowserPrincipal, Method, Response, STATUS_MAX_HZ, STATUS_METER_RATES,
+    ServiceId, StatusCode, StatusMeter, StatusPublisher, StatusResyncReason, StatusStream,
+    same_status_observation,
 };
 use serde_json::{Value, json};
 use std::{
@@ -42,8 +43,8 @@ pub(super) fn profile(stream: bool) -> Value {
     if stream {
         fields["subprotocol"] = json!("rptadv.status.v1");
         fields["frame_types"] = json!(["snapshot", "event", "meters", "resync_required"]);
-        fields["default_meter_hz"] = json!(20);
-        fields["meter_hz"] = json!([1, 2, 5, 10, 20]);
+        fields["default_meter_hz"] = json!(STATUS_MAX_HZ);
+        fields["meter_hz"] = json!(STATUS_METER_RATES);
         fields["connection"] = json!({"authentication":"mutual_tls","browser_origin":"allow_list",
             "read_only":true,"idle_ping_seconds":15,"pong_timeout_seconds":15});
     }
@@ -88,6 +89,17 @@ struct Published {
     fast: BTreeMap<RecordKey, FastRecord>,
 }
 
+fn selected_meters<'a>(
+    capture: &'a Capture,
+    selection: &'a Selection,
+) -> impl Iterator<Item = StatusMeter> + 'a {
+    capture
+        .records
+        .iter()
+        .filter(move |(key, _)| key.is_meter() && key.selected(selection))
+        .map(|(key, value)| key.meter_row(value))
+}
+
 impl Published {
     fn capture(&self, selection: &Selection) -> Result<Arc<Capture>, Fault> {
         let capture = self.latest.as_ref().ok_or(Fault::Unavailable)?;
@@ -112,6 +124,7 @@ impl Published {
         self.subscribers
             .try_reserve(1)
             .map_err(|_| Fault::Unavailable)?;
+        sink.seed_meters(selected_meters(&capture, &selection));
         self.subscribers.push(Subscriber { selection, sink });
         Ok(capture)
     }
@@ -191,11 +204,8 @@ impl Published {
             });
             let upserts = next.records.iter().filter_map(|(key, new)| {
                 let old = previous.records.get(key).map(Arc::as_ref);
-                (!key.is_meter() && old != Some(new.as_ref())).then_some((
-                    key,
-                    old,
-                    Some(new.as_ref()),
-                ))
+                (!key.is_meter() && old.is_none_or(|old| !same_status_observation(old, new)))
+                    .then_some((key, old, Some(new.as_ref())))
             });
             // Drop the pending measurement lane before any topology event can retire its key.
             if removals.clone().next().is_some() {
@@ -218,21 +228,17 @@ impl Published {
                 }
             }
         }
-        let mut batches = BTreeMap::<&Selection, Arc<[Arc<Value>]>>::new();
+        let mut batches = BTreeMap::<&Selection, Vec<StatusMeter>>::new();
         for subscriber in self
             .subscribers
             .iter()
             .filter(|sub| sub.selection.topics.contains(&query::Topic::Meters))
         {
             let selection = &subscriber.selection;
-            let meters = batches.entry(selection).or_insert_with(|| {
-                next.records
-                    .iter()
-                    .filter(|(key, _)| key.is_meter() && key.selected(selection))
-                    .map(|(_, value)| Arc::clone(value))
-                    .collect()
-            });
-            subscriber.sink.meters(Arc::clone(meters));
+            let meters = batches
+                .entry(selection)
+                .or_insert_with(|| selected_meters(&next, selection).collect());
+            subscriber.sink.meters(meters);
         }
         self.cursor = next.cursor;
         self.latest = Some(Arc::new(next));

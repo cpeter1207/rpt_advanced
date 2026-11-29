@@ -7560,3 +7560,47 @@ fn webrtc_ingress_checks_exact_session_and_current_endpoint() {
     assert_eq!(links.ingress_receive_status().count(), 1);
     assert!(!links.ingress_receive_status().next().unwrap().1.active);
 }
+
+#[test]
+fn management_dtmf_receipt_keeps_the_controller_link_status_text() {
+    use crate::{command_language::prepare_runtime_action, runtime::links::LinkEffect};
+    let mut runtime = command_runtime(serde_json::json!({}), &[]);
+    let port = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+    let action =
+        prepare_runtime_action(&serde_json::json!({"action":"execute_dtmf","digits":"*70#"}))
+            .unwrap();
+    let (_, LinkEffect::CommandQueued(response)) = runtime
+        .management_action(port, "operator", &action, clock())
+        .unwrap()
+    else {
+        panic!("DTMF application command queued");
+    };
+    assert!(runtime.command_feedback(PORT, &response).is_none());
+    let Some((LinkEffect::Telemetry(crate::command::LinkAction::Status, None), admission)) =
+        runtime.advance_commands(PORT, clock()).unwrap()
+    else {
+        panic!("mapped status command");
+    };
+    admission.settle(true);
+    assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+    assert!(
+        runtime
+            .command_feedback(PORT, &response)
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("no links")
+    );
+
+    let other =
+        prepare_runtime_action(&serde_json::json!({"action":"execute_dtmf","digits":"123#"}))
+            .unwrap();
+    let (_, LinkEffect::CommandQueued(other_response)) = runtime
+        .management_action(port, "operator", &other, clock())
+        .unwrap()
+    else {
+        panic!("non-command queued for evaluation");
+    };
+    assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+    assert!(runtime.command_feedback(PORT, &other_response).is_none());
+    assert!(runtime.command_feedback(PORT, &response).is_some());
+}

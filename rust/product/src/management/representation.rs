@@ -44,6 +44,15 @@ impl Api {
     }
 
     pub fn with_live_owners(mount: &str, webrtc: bool, preview: bool) -> Result<Self, Fault> {
+        Self::with_access_owner(mount, webrtc, preview, false)
+    }
+
+    pub fn with_access_owner(
+        mount: &str,
+        webrtc: bool,
+        preview: bool,
+        access: bool,
+    ) -> Result<Self, Fault> {
         if !mount.starts_with('/')
             || mount.split('/').skip(1).any(|s| {
                 s.is_empty()
@@ -54,7 +63,7 @@ impl Api {
         {
             return Err(Fault::Invalid);
         }
-        let routes = routes::inventory_with_live_owners(webrtc, preview);
+        let routes = routes::inventory_with_access(webrtc, preview, access);
         let openapi = super::openapi::document(mount, &routes);
         Ok(Self {
             mount: mount.to_owned(),
@@ -259,6 +268,14 @@ impl Api {
                     ("help", "/docs"),
                 ] {
                     links[rel] = self.href(path);
+                }
+                for (rel, path) in [
+                    ("rpt:access-users", "/access/users/"),
+                    ("rpt:api-keys", "/access/api-keys/"),
+                ] {
+                    if self.routes.contains_key(path) {
+                        links[rel] = self.href(path);
+                    }
                 }
             }
             Target::Navigation if r.path == "/status/" && s.is_none() => {

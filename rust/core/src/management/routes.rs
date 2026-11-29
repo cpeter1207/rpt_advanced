@@ -63,6 +63,14 @@ pub enum Target {
     WebRtcCandidates,
     /// Read-only operation inventory.
     Operations,
+    /// Linux account roster.
+    AccessUsers,
+    /// One Linux account.
+    AccessUser,
+    /// API key roster. Key material appears only when a key is first created.
+    ApiKeys,
+    /// Metadata and revocation for one API key.
+    ApiKey,
     /// Read-only change inventory.
     Changes,
     /// Durable desired selector used for explicit recovery preconditions.
@@ -94,6 +102,14 @@ pub enum Target {
 }
 
 impl Target {
+    /// Whether the route manages sign-in and credentials.
+    pub fn is_access(self) -> bool {
+        matches!(
+            self,
+            Self::AccessUsers | Self::AccessUser | Self::ApiKeys | Self::ApiKey
+        )
+    }
+
     /// Whether the route is a volatile radio setting preview.
     pub fn is_radio_preview(self) -> bool {
         matches!(self, Self::RadioPreviews(_) | Self::RadioPreview(_))
@@ -131,7 +147,15 @@ pub struct Route {
 impl Route {
     fn new(path: &str, view: Option<View>, target: Target, profile: &str) -> Self {
         let methods: &'static [&'static str] = match (view, target) {
-            (_, Target::WebRtcSessions | Target::WebRtcCandidates) => &["GET", "POST"],
+            (
+                _,
+                Target::AccessUsers
+                | Target::ApiKeys
+                | Target::WebRtcSessions
+                | Target::WebRtcCandidates,
+            ) => &["GET", "POST"],
+            (_, Target::AccessUser) => &["GET", "PUT", "PATCH", "DELETE"],
+            (_, Target::ApiKey) => &["GET", "DELETE"],
             (_, Target::WebRtcSession) => &["GET", "PUT", "DELETE"],
             (Some(View::Effective | View::Status), _) => READ,
             (_, Target::Collection(_)) => COLLECTION,
@@ -179,6 +203,7 @@ impl Route {
                 "{boot}" => params.boot = Some(canonical_id(segment)?),
                 "{request}" | "{lease}" => params.request = Some(canonical_id(segment)?),
                 "{session}" => params.session = Some(canonical_id(segment)?),
+                "{username}" if linux_username(segment) => params.name = Some(segment),
                 "{name}"
                     if !segment.is_empty()
                         && segment
@@ -193,6 +218,16 @@ impl Route {
         }
         actual.next().is_none().then_some(params)
     }
+}
+
+/// Validate the portable Debian login name accepted by account operations.
+pub fn linux_username(input: &str) -> bool {
+    let mut bytes = input.bytes();
+    input.len() <= 32
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
 fn canonical_id(input: &str) -> Option<ResourceId> {
@@ -319,6 +354,11 @@ pub fn inventory_with_webrtc(webrtc: bool) -> BTreeMap<String, Route> {
 
 /// Advertise only the temporary runtime resources backed by this service.
 pub fn inventory_with_live_owners(webrtc: bool, preview: bool) -> BTreeMap<String, Route> {
+    inventory_with_access(webrtc, preview, false)
+}
+
+/// Include the managed access resources only when a service owner is configured.
+pub fn inventory_with_access(webrtc: bool, preview: bool, access: bool) -> BTreeMap<String, Route> {
     let mut routes = BTreeMap::new();
     let mut add = |path: &str, view, target, profile: &str| {
         routes.insert(path.to_owned(), Route::new(path, view, target, profile));
@@ -365,6 +405,20 @@ pub fn inventory_with_live_owners(webrtc: bool, preview: bool) -> BTreeMap<Strin
         ("/rels/{name}/", Target::Relation, "relation"),
     ] {
         add(path, None, target, profile);
+    }
+    if access {
+        for (path, target, profile) in [
+            ("/access/users/", Target::AccessUsers, "access-users"),
+            (
+                "/access/users/{username}/",
+                Target::AccessUser,
+                "access-user",
+            ),
+            ("/access/api-keys/", Target::ApiKeys, "api-keys"),
+            ("/access/api-keys/{request}/", Target::ApiKey, "api-key"),
+        ] {
+            add(path, None, target, profile);
+        }
     }
     if preview {
         for (kind, section) in [

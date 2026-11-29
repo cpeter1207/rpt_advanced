@@ -5,7 +5,10 @@ mod review_tests;
 mod status;
 mod trust;
 pub use self::http::OriginPolicy;
-pub use status::{StatusPublisher, StatusResyncReason, StatusStream};
+pub use status::{
+    STATUS_MAX_HZ, STATUS_METER_RATES, StatusMeter, StatusPublisher, StatusResyncReason,
+    StatusStream, same_status_observation,
+};
 pub use trust::{ServerIdentity, ServiceId, ServiceTrust};
 
 use std::collections::VecDeque;
@@ -86,6 +89,19 @@ impl Drop for ConnectionOwner {
 pub struct BrowserPrincipal {
     issuer: String,
     subject: String,
+    username: Option<String>,
+}
+
+impl BrowserPrincipal {
+    /// Exact issuer asserted by the approved browser ingress.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// PAM-backed login name if the approved ingress asserted one.
+    pub fn username(&self) -> Option<&str> {
+        self.username.as_deref()
+    }
 }
 
 impl fmt::Debug for BrowserPrincipal {
@@ -111,6 +127,7 @@ pub struct AdmittedRequest {
     /// Owned bounded input.
     pub body: RequestBody,
     browser_principal: Option<BrowserPrincipal>,
+    api_credential: Option<Zeroizing<String>>,
     status_upgrade: bool,
     reply: oneshot::Sender<CoordinatorReply>,
 }
@@ -129,6 +146,11 @@ impl AdmittedRequest {
     /// Exact issuer/subject of this request's verified browser, when the proxy asserted it.
     pub fn browser_principal(&self) -> Option<&BrowserPrincipal> {
         self.browser_principal.as_ref()
+    }
+
+    /// Borrow a credential forwarded only by a provisioned API ingress proxy.
+    pub fn api_credential(&self) -> Option<&str> {
+        self.api_credential.as_ref().map(|key| key.as_str())
     }
 
     /// Whether the request offered the authorized status WebSocket subprotocol.
@@ -473,7 +495,7 @@ fn refresh_pending(state: &Shared) {
                     p.request.id,
                     p.chain.clone(),
                     p.request.actor.clone(),
-                    p.request.browser_principal.is_some(),
+                    p.request.browser_principal.is_some() || p.request.api_credential.is_some(),
                 )
             })
             .collect();
@@ -502,6 +524,7 @@ struct HttpInput {
     headers: HeaderMap,
     body: RequestBody,
     browser_principal: Option<BrowserPrincipal>,
+    api_credential: Option<Zeroizing<String>>,
     status_upgrade: bool,
 }
 
@@ -516,7 +539,12 @@ async fn dispatch(
     let deadline = Instant::now() + ADMISSION;
     let trust = state.lock().expect("management state").trust();
     let Some(proof) = trust.and_then(|trust| {
-        ClaimProof::verify(trust, &chain, &actor, input.browser_principal.is_some())
+        ClaimProof::verify(
+            trust,
+            &chain,
+            &actor,
+            input.browser_principal.is_some() || input.api_credential.is_some(),
+        )
     }) else {
         return error(StatusCode::FORBIDDEN);
     };
@@ -543,6 +571,7 @@ async fn dispatch(
             headers: input.headers,
             body: input.body,
             browser_principal: input.browser_principal,
+            api_credential: input.api_credential,
             status_upgrade: input.status_upgrade,
             reply,
         };

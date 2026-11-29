@@ -4,3 +4,8 @@ usr/lib/*/rpt_advanced/librptadv_sip_adapter.so.2
 usr/share/doc/rpt-advanced/**
 usr/share/rpt-advanced/messages/en-US.ftl
 debian/nginx/* usr/share/rpt-advanced/nginx/
+debian/accounts/service.py usr/libexec/rpt-advanced/
+debian/accounts/rpt-advanced-accounts.service usr/lib/systemd/system/
+debian/accounts/rpt-advanced-console etc/pam.d/
+debian/accounts/dex-boundary.nft usr/share/rpt-advanced/accounts/
+debian/accounts/rpt-advanced-dex-boundary.service usr/lib/systemd/system/

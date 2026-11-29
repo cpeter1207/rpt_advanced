@@ -8,7 +8,13 @@ use crate::runtime::{
     dtmf::{CommandProfile, MappedCollector},
     scheduler::{BeginDecision, EventTicket, MacroAdmission},
 };
-use std::{collections::VecDeque, sync::atomic::AtomicU8};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU8},
+    },
+};
 
 const QUEUE_CAPACITY: usize = 64;
 struct Input {
@@ -49,7 +55,7 @@ impl Program {
     ) -> Self {
         Self {
             _collector: None,
-            terminal: CommandResponse(Arc::new(AtomicU8::new(0))),
+            terminal: CommandResponse::default(),
             budget: MacroBudget::start(profile.language.clone(), context, now),
             frames: vec![frame],
             due: now,
@@ -139,10 +145,12 @@ impl Program {
                         }
                         continue;
                     };
-                    profile
+                    let mapped = profile
                         .language
                         .match_completed(&input_result.symbols)
-                        .ok_or(MacroOutcome::Rejected)?
+                        .ok_or(MacroOutcome::Rejected)?;
+                    self.terminal.0.mapped.store(true, Ordering::Release);
+                    mapped
                         .admit(&input.context, grant, radio, true)
                         .map_err(|_| MacroOutcome::Rejected)?
                 }
@@ -197,12 +205,19 @@ impl Drop for CommandReceipt {
 }
 
 /// A pollable terminal result retained by the owner of one admitted invocation.
-#[derive(Clone)]
-pub struct CommandResponse(Arc<AtomicU8>);
+#[derive(Clone, Default)]
+pub struct CommandResponse(Arc<ResponseState>);
+
+#[derive(Default)]
+struct ResponseState {
+    outcome: AtomicU8,
+    mapped: AtomicBool,
+    text: Mutex<Option<String>>,
+}
 impl CommandResponse {
     /// None while pending; a terminal result remains readable after subsequent invocations.
     pub fn outcome(&self) -> Option<MacroOutcome> {
-        match self.0.load(Ordering::Acquire) {
+        match self.0.outcome.load(Ordering::Acquire) {
             1 => Some(MacroOutcome::Completed),
             2 => Some(MacroOutcome::Rejected),
             3 => Some(MacroOutcome::Cancelled),
@@ -219,9 +234,36 @@ impl CommandResponse {
         };
         let _ = self
             .0
+            .outcome
             .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire);
     }
 }
+impl<A: Send, C: Send> Runtime<A, C> {
+    /// Localize the terminal reply of one mapped management DTMF submission.
+    pub fn command_feedback(&mut self, local: &str, response: &CommandResponse) -> Option<String> {
+        use crate::messages::{Message, OperationResult};
+        if !response.0.mapped.load(Ordering::Acquire) {
+            return None;
+        }
+        let result = match response.outcome()? {
+            MacroOutcome::Completed => {
+                if let Some(text) = response.0.text.lock().expect("command feedback").clone() {
+                    return Some(text);
+                }
+                OperationResult::Completed
+            }
+            MacroOutcome::Rejected => OperationResult::Unavailable,
+            MacroOutcome::Cancelled | MacroOutcome::Limit => OperationResult::Failed,
+        };
+        self.node(local)?
+            .control
+            .catalog
+            .format(&Message::OperationResult { result })
+            .ok()
+            .map(|forms| forms.text)
+    }
+}
+
 impl Drop for Program {
     fn drop(&mut self) {
         self.terminal.finish(MacroOutcome::Cancelled);
@@ -457,6 +499,24 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     Some((p.deadline, p.ticket.as_ref())),
                 ) {
                     Ok(effect) => {
+                        if p.terminal.0.mapped.load(Ordering::Acquire)
+                            && matches!(&p.budget.context().source, CommandSource::Management(_))
+                            && matches!(
+                                effect,
+                                LinkEffect::Telemetry(
+                                    crate::command::LinkAction::Status
+                                        | crate::command::LinkAction::FullStatus,
+                                    None
+                                )
+                            )
+                            && let Some(node) = self.node(local)
+                            && let Ok((forms, _)) = super::render::direct_status(
+                                node.links.manager(),
+                                &node.control.catalog,
+                            )
+                        {
+                            *p.terminal.0.text.lock().expect("command feedback") = Some(forms.text);
+                        }
                         let receipt = Arc::new(AtomicU8::new(0));
                         p.receipt = Some(receipt.clone());
                         self.node(local)
