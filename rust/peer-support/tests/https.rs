@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rptadv_peer_support::https::{
-    CoordinatorInbox, Listener, OriginPolicy, ServerIdentity, ServiceId, ServiceTrust,
+    CoordinatorInbox, Listener, OriginPolicy, ServerIdentity, ServiceId, ServiceTrust, StatusMeter,
+    StatusStream,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -19,8 +20,6 @@ use tokio_tungstenite::tungstenite::{
     Message, WebSocket,
     protocol::{Role, frame::coding::CloseCode},
 };
-
-use rptadv_peer_support::https::StatusStream;
 
 struct Pki(PathBuf);
 
@@ -221,6 +220,10 @@ fn expect_close(client: &mut StatusSocket, expected: CloseCode) {
     assert_eq!(close.code, expected);
 }
 
+fn meter(key: &str, value: Value) -> StatusMeter {
+    StatusMeter::new(key.into(), Arc::new(value))
+}
+
 #[test]
 fn status_stream_orders_snapshot_pages_state_and_latest_meters() {
     let pki = Pki::new();
@@ -240,12 +243,10 @@ fn status_stream_orders_snapshot_pages_state_and_latest_meters() {
     let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(10));
     assert!(publisher.event(Arc::new(json!({"state_cursor":"21","kind":"rx.keyed"}))));
     assert!(publisher.event(Arc::new(json!({"state_cursor":"22","kind":"rx.unkeyed"}))));
-    publisher.meters(Arc::from([Arc::new(
-        json!({"epoch":"1","peak_dbfs":-12.0}),
-    )]));
+    publisher.meters(&[meter("rx", json!({"epoch":"1","peak_dbfs":-12.0}))]);
     publisher.invalidate_meters();
-    publisher.meters(Arc::from([Arc::new(json!({"epoch":"2","peak_dbfs":-6.0}))]));
-    publisher.meters(Arc::from([Arc::new(json!({"epoch":"2","peak_dbfs":-3.0}))]));
+    publisher.meters(&[meter("rx", json!({"epoch":"2","peak_dbfs":-6.0}))]);
+    publisher.meters(&[meter("rx", json!({"epoch":"2","peak_dbfs":-3.0}))]);
     let pages = vec![page(0, false), page(1, true)];
     stream.set_snapshot_pages(pages.clone());
     admitted.respond_status_stream(stream);
@@ -299,11 +300,17 @@ fn status_stream_divides_large_meter_batches_without_resync() {
     send_status(&mut connection, "localhost", "");
     let admitted = claim(&mut inbox);
     let (publisher, stream) =
-        StatusStream::new("boot".into(), vec![json!({"complete":true})], Some(20));
-    publisher.meters(Arc::from([
-        Arc::new(json!({"signal":"a","fixture":"a".repeat(2 * 1024 * 1024)})),
-        Arc::new(json!({"signal":"b","fixture":"b".repeat(2 * 1024 * 1024 + 8192)})),
-    ]));
+        StatusStream::new("boot".into(), vec![json!({"complete":true})], Some(10));
+    publisher.meters(&[
+        meter(
+            "a",
+            json!({"signal":"a","fixture":"a".repeat(2 * 1024 * 1024)}),
+        ),
+        meter(
+            "b",
+            json!({"signal":"b","fixture":"b".repeat(2 * 1024 * 1024 + 8192)}),
+        ),
+    ]);
     admitted.respond_status_stream(stream);
 
     let mut socket = status_socket(connection);

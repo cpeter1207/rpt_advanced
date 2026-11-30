@@ -309,8 +309,8 @@ impl Connection {
         let browser_principal = if api_credential.is_some() {
             // Older backends reject this marker as an invalid OIDC assertion. Keep the
             // machine ingress closed if the proxy and controller are upgraded separately.
-            if !single(request.headers(), BROWSER_ISSUER)?
-                .is_some_and(|value| value == "rptadv-machine-key")
+            if single(request.headers(), BROWSER_ISSUER)?
+                .is_none_or(|value| value != "rptadv-machine-key")
                 || request.headers().contains_key(&BROWSER_SUBJECT)
                 || request.headers().contains_key(&BROWSER_USERNAME)
             {

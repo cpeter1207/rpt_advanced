@@ -358,9 +358,9 @@ impl Access {
             Method::POST | Method::PUT => {
                 let body = body.as_ref().ok_or(Fault::Invalid)?;
                 let create = request.method == Method::POST;
-                if !body
+                if body
                     .as_object()
-                    .is_some_and(|fields| fields.len() == if create { 2 } else { 1 })
+                    .is_none_or(|fields| fields.len() != if create { 2 } else { 1 })
                 {
                     return Err(Fault::Invalid);
                 }
@@ -376,7 +376,7 @@ impl Access {
                 let op = &ops[0];
                 if !matches!(op["op"].as_str(), Some("add" | "replace"))
                     || op["path"] != "/password"
-                    || !op.as_object().is_some_and(|fields| fields.len() == 3)
+                    || op.as_object().is_none_or(|fields| fields.len() != 3)
                 {
                     return Err(Fault::Invalid);
                 }
@@ -426,7 +426,7 @@ impl Access {
             (Method::POST, None) => {
                 let value = rptadv_json::decode_value(request.body.as_bytes())
                     .map_err(|_| Fault::Invalid)?;
-                if !value.as_object().is_some_and(|fields| fields.len() == 1) {
+                if value.as_object().is_none_or(|fields| fields.len() != 1) {
                     return Err(Fault::Invalid);
                 }
                 let name = value["name"]

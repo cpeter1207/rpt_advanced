@@ -1272,6 +1272,12 @@ pub struct Coordinator<R> {
     send: Option<Arc<SyncSender<WriteRequest>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
+#[derive(Default)]
+struct ServiceOwners {
+    webrtc: Option<Box<dyn webrtc_session::Transport>>,
+    access: Option<access::AccessProvisioning>,
+}
+
 impl<R: Runtime> Coordinator<R> {
     /// Open a public management snapshot on the control plane and start one serialized write worker.
     pub fn new(
@@ -1290,7 +1296,15 @@ impl<R: Runtime> Coordinator<R> {
         runtime: Arc<R>,
         inputs: Arc<ProfileInputs>,
     ) -> Result<Self, Fault> {
-        Self::start(store, key, mount, runtime, inputs, false, None, None)
+        Self::start(
+            store,
+            key,
+            mount,
+            runtime,
+            inputs,
+            false,
+            ServiceOwners::default(),
+        )
     }
 
     pub(crate) fn for_service(
@@ -1321,7 +1335,18 @@ impl<R: Runtime> Coordinator<R> {
         owner: Option<Box<dyn webrtc_session::Transport>>,
         access: Option<access::AccessProvisioning>,
     ) -> Result<Self, Fault> {
-        Self::start(store, key, "/api/v1", runtime, inputs, true, owner, access)
+        Self::start(
+            store,
+            key,
+            "/api/v1",
+            runtime,
+            inputs,
+            true,
+            ServiceOwners {
+                webrtc: owner,
+                access,
+            },
+        )
     }
 
     fn start(
@@ -1331,8 +1356,10 @@ impl<R: Runtime> Coordinator<R> {
         runtime: Arc<R>,
         inputs: Arc<ProfileInputs>,
         cold_start: bool,
-        owner: Option<Box<dyn webrtc_session::Transport>>,
-        access: Option<access::AccessProvisioning>,
+        ServiceOwners {
+            webrtc: owner,
+            access,
+        }: ServiceOwners,
     ) -> Result<Self, Fault> {
         let api = Arc::new(if access.is_some() {
             Api::with_access_owner(
