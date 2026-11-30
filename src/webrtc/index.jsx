@@ -2,6 +2,7 @@ import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, use
 import { createPortal } from "react-dom"
 import { RadioDevices, useRadioDevices } from "./radio-devices.jsx"
 import { RadioSession } from "./session.js"
+import { useSpeakerPlayback } from "./speaker-playback.js"
 import { readPreference, writePreference, createTalkHold, loadShortcut, loadToggleTalk, shortcutFromKey, storeShortcut, storeToggleTalk, watchShortcut } from "./shortcut.js"
 
 const idle = { phase: "idle", talk: "idle", microphone: "idle" }
@@ -35,6 +36,10 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
 
   const resetPlayout = useCallback(() => owner.current?.timeline.resetSamples(), [])
   const routing = useRadioDevices(audio, state.microphone, resetPlayout)
+  const speakerPlayback = useSpeakerPlayback(state.stream, routing.handsetSpeaker)
+  const retryHandsetSpeaker = speakerPlayback.handsetWebKit ? routing.retryHandsetSpeaker : null
+  const bridged = speakerPlayback.bridge
+  const playbackStream = bridged?.stream ?? state.stream
   const refreshSpeaker = routing.refresh
   const prepareSpeaker = () => refreshSpeaker(true)
 
@@ -70,6 +75,10 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
     } catch (error) {
       if (element.srcObject !== stream) return
       const blocked = error?.name === "NotAllowedError"
+      if ((!blocked || button) && bridged?.stream === stream) {
+        speakerPlayback.stop()
+        return
+      }
       if (!blocked && button && button.ownerDocument.activeElement === button) {
         (connectionControl.current ?? radioSizeControl.current)?.focus()
       }
@@ -80,18 +89,23 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
   useEffect(() => {
     const element = audio.current
     setPlaybackIssue(null)
-    element.srcObject = state.stream ?? null
-    if (state.stream) {
+    element.srcObject = playbackStream ?? null
+    if (playbackStream) {
       refreshSpeaker()
+      resetPlayout()
       play()
     }
     return () => {
       element.pause()
       element.srcObject = null
     }
-  }, [refreshSpeaker, state.stream])
+  }, [playbackStream, refreshSpeaker, resetPlayout])
 
-  useEffect(() => { audio.current.volume = volume / 100 }, [volume])
+  useEffect(() => {
+    const level = volume / 100
+    if (bridged) bridged.level.gain.value = level
+    audio.current.volume = bridged ? 1 : level
+  }, [bridged, volume])
 
   function disconnect() {
     hold.stop()
@@ -219,11 +233,13 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
       </>, preferencesHost)}
       <div role="status">{state.stream && playbackIssue && <p>{t(playbackIssue === "blocked"
         ? "radio-autoplay-blocked" : "radio-playback-failed")}</p>}</div>
-      {state.stream && playbackIssue === "blocked" && <button type="button" onClick={event => {
+      {state.stream && (playbackIssue === "blocked" || speakerPlayback.waiting || retryHandsetSpeaker) && <button type="button" onClick={event => {
+        retryHandsetSpeaker?.()
+        speakerPlayback.resume()
         prepareSpeaker()
         void play(event.currentTarget)
       }}>
-          {t("radio-audio-play")}
+          {t(playbackIssue === "blocked" ? "radio-audio-play" : "radio-use-speaker")}
         </button>}
 
       {connected && <>

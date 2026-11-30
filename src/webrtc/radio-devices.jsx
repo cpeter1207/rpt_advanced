@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { readPreference, writePreference } from "./shortcut.js"
-import { routeSpeaker, speakerphone, watchAudioDevices } from "./devices.js"
+import { handsetSpeaker, routeSpeaker, speakerphone, watchAudioDevices } from "./devices.js"
 
 const speakerPreference = "rpt-console-speaker"
 const automatic = "automatic"
@@ -8,7 +8,9 @@ const systemDefault = { deviceId: "", label: "" }
 
 export function useRadioDevices(audio, microphoneState, onSpeakerChange) {
   const media = globalThis.navigator?.mediaDevices
-  const [devices, setDevices] = useState([])
+  const [{ devices, defaultOutput }, setCatalog] = useState({ devices: [], defaultOutput: undefined })
+  const [appliedSinkId, setAppliedSinkId] = useState("")
+  const [retry, setRetry] = useState(null)
   const [speaker, setSpeaker] = useState(() => {
     const deviceId = readPreference(speakerPreference)
     return deviceId === null ? null : { deviceId, label: "" }
@@ -30,6 +32,8 @@ export function useRadioDevices(audio, microphoneState, onSpeakerChange) {
     try {
       const selected = await routeSpeaker(element, media, device)
       if (audio.current !== element) return
+      setAppliedSinkId(selected.deviceId)
+      setRetry(null)
       if (manual) {
         writePreference(speakerPreference, selected.deviceId)
         choice.current = selected
@@ -39,8 +43,12 @@ export function useRadioDevices(audio, microphoneState, onSpeakerChange) {
         setSpeaker(choice.current)
       }
       onSpeakerChange()
-    } catch {
+    } catch (error) {
       if (audio.current === element) {
+        if (device?.deviceId && error?.name === "NotAllowedError") {
+          const explicit = manual || choice.current?.deviceId === device.deviceId
+          setRetry({ deviceId: device.deviceId, manual, explicit })
+        }
         if (manual) setFailed(true)
         else if (choice.current?.deviceId === device.deviceId) {
           // Let the operator select the preferred output again after a denied restore.
@@ -59,7 +67,7 @@ export function useRadioDevices(audio, microphoneState, onSpeakerChange) {
 
   useEffect(() => {
     const observation = watchAudioDevices(media, (visible, defaultOutput, prepare) => {
-      setDevices(visible)
+      setCatalog({ devices: visible, defaultOutput })
       const element = audio.current
       if (!element?.setSinkId || (!prepare && !element.srcObject)) return
       if (switching.current) {
@@ -94,6 +102,7 @@ export function useRadioDevices(audio, microphoneState, onSpeakerChange) {
   // Pass true directly from Connect or Play on browsers that require a media gesture.
   const refresh = useCallback((prepare = false) => watcher.current?.refresh(prepare), [])
   function changeSpeaker(device) {
+    setRetry(null)
     if (device !== null) return apply(device, true)
     if (switching.current) return
     writePreference(speakerPreference, null)
@@ -102,7 +111,13 @@ export function useRadioDevices(audio, microphoneState, onSpeakerChange) {
     setFailed(false)
     return refresh(true)
   }
-  return { devices, speaker, busy, failed, changeSpeaker, refresh }
+  const outputs = devices.filter(device => device.kind === "audiooutput")
+  const builtIn = handsetSpeaker(outputs)
+  const retryTarget = retry && (retry.explicit ? builtIn : speakerphone(outputs, defaultOutput))
+  const retryHandsetSpeaker = retry && retryTarget?.deviceId === retry.deviceId
+    ? () => apply(retryTarget, retry.manual) : null
+  return { devices, speaker, busy, failed, handsetSpeaker: builtIn?.deviceId === appliedSinkId,
+    retryHandsetSpeaker, changeSpeaker, refresh }
 }
 
 function DeviceSelect({ name, devices, selected, unavailable, unnamed, onChange, disabled, busy, auto, t }) {

@@ -38,13 +38,18 @@ export function watchAudioDevices(media, update) {
   } }
 }
 
-/** A distinct built-in earpiece and loudspeaker identify a handset whose output can be switched. */
+export function handsetSpeaker(outputs) {
+  const speaker = /^(?:(?:built-in|iphone) )?(?:speaker|speakerphone)$/iu
+  const speakers = outputs.filter(device => speaker.test(device.label.trim()))
+  if (speakers.length === 1) return speakers[0]
+}
+
+/** Automatic selection needs a distinct earpiece and loudspeaker. */
 export function speakerphone(outputs, defaultOutput) {
   const receiver = /^(?:(?:built-in|iphone) )?(?:receiver|earpiece)$/iu
-  const speaker = /^(?:(?:built-in|iphone) )?(?:speaker|speakerphone)$/iu
   const receivers = outputs.filter(device => receiver.test(device.label.trim()))
-  const speakers = outputs.filter(device => speaker.test(device.label.trim()))
-  if (receivers.length !== 1 || speakers.length !== 1) return
+  const speaker = handsetSpeaker(outputs)
+  if (receivers.length !== 1 || !speaker) return
   if (defaultOutput) {
     const label = defaultOutput.label.trim().toLowerCase()
     const named = outputs.filter(device => {
@@ -52,9 +57,9 @@ export function speakerphone(outputs, defaultOutput) {
       return deviceLabel && (label === deviceLabel || label.endsWith(" - " + deviceLabel))
     })
     const matches = named.length ? named : outputs.filter(device => defaultOutput.groupId && defaultOutput.groupId === device.groupId)
-    if (!matches.length || matches.some(device => device !== receivers[0] && device !== speakers[0])) return
+    if (!matches.length || matches.some(device => device !== receivers[0] && device !== speaker)) return
   } else if (outputs.length !== 2) return
-  return speakers[0]
+  return speaker
 }
 
 /** Invoke the native picker directly from the operator gesture when no device was supplied. */

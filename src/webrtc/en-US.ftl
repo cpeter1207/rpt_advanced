@@ -13,6 +13,7 @@ radio-phase-unavailable = The audio connection could not be established or maint
 radio-phase-denied = The controller denied this audio connection.
 radio-phase-unauthorized = Sign in again to restore access.
 radio-audio-play = Play audio
+radio-use-speaker = Use speaker
 radio-autoplay-blocked = Select Play audio to begin playback.
 radio-playback-failed = Audio playback could not start. Disconnect and reconnect to try again.
 radio-volume = Speaker volume
