@@ -440,5 +440,5 @@ test('saving an inherited schedule event posts only the changed root-level bound
     .toHaveValue(new URL(localEvent, page.url()).href);
   await expect(startTime).toHaveValue(changed);
   await expect(macro).toHaveValue('notice');
-  await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(port);
 });

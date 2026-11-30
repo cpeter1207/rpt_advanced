@@ -184,20 +184,20 @@ test('keyboard Save restores Settings focus unless the operator moved focus duri
   await expect(gain).toHaveValue('7');
   await expect(save).toBeDisabled();
 
-  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
+  const home = page.getByRole('link', { name: 'Home', exact: true });
   await gain.fill('8');
   await save.press('Enter');
   try {
     await expect(page.getByText(/Active revision.*settings-3/)).toBeVisible();
     await expect(gain).toBeDisabled();
-    await scope.focus();
-    await expect(scope).toBeFocused();
+    await home.focus();
+    await expect(home).toBeFocused();
   } finally {
     readback.resolve();
   }
   await expect(gain).toBeEnabled();
   await expect(gain).toHaveValue('8');
-  await expect(scope).toBeFocused();
+  await expect(home).toBeFocused();
   expect(calls).toEqual([
     { etag: tag(1), body: [{ op: 'replace', path: '/configuration/input_gain_db', value: 7 }] },
     { etag: tag(2), body: [{ op: 'replace', path: '/configuration/input_gain_db', value: 8 }] },
@@ -395,7 +395,6 @@ test('a successful port save keeps the new runtime owner when an older roster ch
 
   await openAudio(page);
   const gain = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
-  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
   const ptt = page.getByRole('table', { name: 'Transmit indicators', exact: true }).getByRole('row')
     .filter({ has: page.getByRole('rowheader', { name: 'PTT', exact: true }) }).getByRole('cell');
   await expect.poll(() => Boolean(stream)).toBe(true);
@@ -417,7 +416,7 @@ test('a successful port save keeps the new runtime owner when an older roster ch
     event('2', 'port.removed', 'remove', { type: 'port', id: port, generation: '1' }, {});
     await requested.promise;
     await expect(ptt).toHaveText('Unavailable');
-    await expect(scope).toHaveValue(port);
+    expect(new URL(page.url()).searchParams.get('port')).toBe(port);
     generation = '2';
     event('3', 'port.added', 'upsert', { type: 'port', id: port, generation: '2' },
       { id: port, key: 'radio-port', generation: '2', state: 'active' });
@@ -435,7 +434,7 @@ test('a successful port save keeps the new runtime owner when an older roster ch
 
   await expect(ptt).toHaveText('Off');
   expect(rosterReads).toBe(1);
-  await expect(scope).toHaveValue(port);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(port);
   await expect(page.getByRole('heading', { level: 1, name: 'Radio · RX audio', exact: true })).toBeVisible();
   await expect(gain).toHaveValue('3.75');
   await expect(page).toHaveURL('/?view=configuration&task=rx-audio&port=' + port);

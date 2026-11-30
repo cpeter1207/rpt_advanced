@@ -18,6 +18,8 @@ test("the selected port keeps radio audio and timed PTT across console views", a
   const radio = page.getByRole("region", { name: "Radio connection" })
   const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
   const read = () => page.evaluate(() => window.radioFixture.state())
+  await expect(talk).toBeVisible()
+  await expect(talk).toBeDisabled()
   await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
   await expect(radio.getByText("Audio connected", { exact: true })).toBeVisible()
   const play = radio.getByRole("button", { name: "Play audio" })
@@ -27,10 +29,11 @@ test("the selected port keeps radio audio and timed PTT across console views", a
   const stream = await radio.locator("audio").evaluateHandle(audio => audio.srcObject)
 
   for (const [name, ...path] of [
-    ["General · Port settings", "General", "Port settings"],
-    ["Overview", "Overview"], ["Connections", "Connections"], ["Diagnostics", "Diagnostics"],
+    ["General", "General"],
+    ["Overview", "Overview"], ["Connections", "Connections"], ["Diagnostics", "Overview"],
   ]) {
     await openNavigationPage(page, ...path)
+    if (name === "Diagnostics") await page.getByRole("button", { name: "Diagnostics", exact: true }).press("Enter")
     await expect(page.getByRole("heading", { name, level: 1 })).toBeFocused()
     await expect(radio).toHaveCount(1)
     await expect(radio.getByText("Audio connected", { exact: true })).toBeVisible()
@@ -56,7 +59,7 @@ test("the selected port keeps radio audio and timed PTT across console views", a
   expect((await read()).microphoneEnabled).toBe(false)
   await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeVisible()
 
-  await page.getByRole("combobox", { name: "Site or port", exact: true }).selectOption("site")
+  await openNavigationPage(page, "Home")
   await expect(radio).toHaveCount(1)
   await expect(talk).toBeEnabled()
   expect(await radio.locator("audio").evaluate((audio, previous) => audio.srcObject === previous, stream)).toBe(true)
@@ -80,13 +83,73 @@ test("the selected port keeps radio audio and timed PTT across console views", a
   }
   await page.evaluate(() => window.radioFixture.grants())
   await expect.poll(async () => (await read()).releases.map(row => row.grant)).toEqual(["1", "2"])
-  await expect(radio.getByRole("button", { name: "Disconnect" })).toBeHidden()
-  await page.getByRole("button", { name: "Expand radio" }).click()
   const closed = page.waitForResponse(response => new URL(response.url()).pathname === member
     && response.request().method() === "DELETE")
-  await radio.getByRole("button", { name: "Disconnect" }).click()
+  const homeConnect = page.getByRole("group", { name: "2 m repeater", exact: true })
+    .getByRole("button", { name: "Connect", exact: true })
+  await expect(homeConnect).toBeDisabled()
+  await radio.getByRole("button", { name: "Disconnect", exact: true }).click()
   await closed
+  await expect(homeConnect).toBeEnabled()
+  await expect(radio).toHaveCount(0)
   await expect.poll(() => ownership).toEqual(["POST", "DELETE"])
   await stream.dispose()
   await page.unrouteAll({ behavior: "wait" })
+})
+
+
+test("mobile compact radio places Disconnect left and PTT right while locking Home Connect", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 })
+  await installRadio(page)
+  const posted = Promise.withResolvers()
+  const proceed = Promise.withResolvers()
+  await page.route("**" + collection, async route => {
+    if (route.request().method() === "POST") {
+      posted.resolve()
+      await proceed.promise
+    }
+    return route.fallback()
+  })
+  await page.goto("/?port=" + port)
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+
+  const radio = page.getByRole("region", { name: "Radio connection" })
+  const connect = radio.getByRole("button", { name: "Connect to transmit", exact: true })
+  const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
+  const disconnect = radio.getByRole("button", { name: "Disconnect", exact: true })
+  const compact = page.locator(".workspace-radio[data-minimized=true]")
+  await expect(talk).toBeDisabled()
+  await page.getByRole("button", { name: "Minimize radio" }).press("Enter")
+  await expect(compact).toHaveCSS("position", "fixed")
+  await expect(disconnect).toBeVisible()
+  await expect(talk).toBeVisible()
+  await expect(disconnect).toBeDisabled()
+  await expect(talk).toBeDisabled()
+  const ends = await Promise.all([disconnect.boundingBox(), talk.boundingBox()])
+  expect(ends[0].x + ends[0].width).toBeLessThanOrEqual(160)
+  expect(ends[1].x).toBeGreaterThanOrEqual(160)
+  for (const box of ends) {
+    expect(box.y + box.height).toBeGreaterThanOrEqual(675)
+    expect(box.y + box.height).toBeLessThanOrEqual(700)
+  }
+  await page.getByRole("button", { name: "Expand radio" }).press("Enter")
+
+  try {
+    await connect.press("Enter")
+    await posted.promise
+    await page.getByRole("button", { name: "Minimize radio" }).press("Enter")
+    await openNavigationPage(page, "Home")
+    const homeConnect = page.getByRole("group", { name: "2 m repeater", exact: true })
+      .getByRole("button", { name: "Connect", exact: true })
+    await expect(homeConnect).toBeDisabled()
+    proceed.resolve()
+    await expect(disconnect).toBeEnabled()
+    await expect(talk).toBeEnabled()
+    await expect(homeConnect).toBeDisabled()
+    await disconnect.press("Enter")
+    await expect(homeConnect).toBeEnabled()
+    await expect(radio).toHaveCount(0)
+  } finally {
+    proceed.resolve()
+  }
 })

@@ -10,7 +10,7 @@ const phaseWarnings = new Set(["lost", "restarting", "unavailable", "denied", "u
 const microphoneFailures = new Set(["denied", "unavailable", "ended"])
 
 /** Interactive browser audio and PTT for the currently selected HAL port. */
-export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, onUnauthorized, getIceServers, preferencesHost, minimized, onOpen, onClose }) {
+export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, onUnauthorized, getIceServers, preferencesHost, minimized, onToggleMinimized, onOpen, onClose }) {
   const owner = useRef(null)
   const audio = useRef(null)
   const volumeControl = useRef(null)
@@ -87,14 +87,15 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     if (sink && audio.current?.setSinkId) audio.current.setSinkId(sink).catch(() => {})
   }, [])
 
+  function disconnect() {
+    hold.stop()
+    owner.current?.close()
+  }
+
   function connect() {
     const current = owner.current
     const view = current?.view()
-    if (view && !view.closed && live.has(view.phase)) {
-      hold.stop()
-      current.close()
-      return
-    }
+    if (view && !view.closed && live.has(view.phase)) return
     const session = new RadioSession({
       api, entry, scope, sessionsHref, getIceServers, onUnauthorized,
       onChange: value => {
@@ -129,6 +130,8 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     changeShortcut(value)
   }
 
+  const hasPort = Boolean(scope && scope !== "site")
+  const compact = minimized && hasPort
   const browserRtc = typeof globalThis.RTCPeerConnection === "function"
   const available = Boolean(sessionsHref && browserRtc)
   const connected = !state.closed && live.has(state.phase)
@@ -140,19 +143,18 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
   const talkWarning = state.talk === "expired"
   const talkText = t("radio-talk-" + state.talk)
   const stop = ["requested", "granted", "leased"].includes(state.talk)
-  const talkEnabled = stop || state.canTalk
+  const talkConnected = !state.closed && state.phase === "connected"
+  const talkEnabled = talkConnected && (stop || state.canTalk)
   const captureSupported = typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function"
   const microphoneRetry = captureSupported && state.phase === "connected" && microphoneFailed
 
   return (
     <section aria-labelledby={title}>
-      <h2 id={title}>{t("radio-connection")}</h2>
-      {available ? <div>
-        <button hidden={minimized && connected} ref={connectionControl} type="button" onClick={connect}>
-          {t(connected ? "radio-disconnect" : "radio-connect-transmit")}
-        </button>
-      </div> : <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}
-      <p>{!phaseWarning && phaseText}<span aria-live="assertive">{phaseWarning && phaseText}</span></p>
+      <h2 id={title} hidden={compact}>{t("radio-connection")}</h2>
+      {!available && !compact && <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}
+      <p className={compact ? "radio-footer-phase" : undefined}>
+        {!compact && !phaseWarning && phaseText}<span aria-live="assertive">{phaseWarning && phaseText}</span>
+      </p>
       <audio ref={audio} aria-hidden="true" />
       {preferencesHost && createPortal(<>
       <div>
@@ -202,9 +204,30 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
         </button>}
 
       {connected && <>
-        <p hidden={minimized} id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
-        <div role="application" aria-label={t("radio-ptt-keys")}><button ref={talkControl} type="button" className="radio-talk-control"
-          aria-disabled={!talkEnabled} aria-describedby={holdHelp} data-engaged={stop || undefined}
+        <dl className={compact ? "radio-footer-readback" : undefined}>
+          <dt hidden={compact && !microphoneWarning}>{t("radio-microphone")}</dt>
+          <dd>{!compact && !microphoneWarning && microphoneText}<span role="status">{microphoneWarning && microphoneText}</span></dd>
+          <dt hidden={compact && !talkWarning}>{t("radio-talk")}</dt>
+          <dd>{!compact && !talkWarning && talkText}<span role="status">{talkWarning && talkText}</span></dd>
+        </dl>
+        {microphoneRetry && <p><button type="button" onClick={() => {
+          talkControl.current?.focus()
+          owner.current?.openMicrophone()
+        }}>
+          {t("radio-enable-microphone")}
+        </button></p>}
+      </>}
+      <p hidden={compact || !connected} id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
+      <div className={compact ? "radio-footer-controls" : undefined}>
+        {(available || compact) && <button ref={connectionControl} type="button" className={compact ? "radio-footer-disconnect" : undefined}
+          disabled={compact && !connected} onClick={compact || connected ? disconnect : connect}>
+          {t(compact || connected ? "radio-disconnect" : "radio-connect-transmit")}
+        </button>}
+        {hasPort && <button type="button" className={compact ? "radio-footer-expand" : undefined} onClick={onToggleMinimized}>
+          {t(compact ? "console-expand-radio" : "console-minimize-radio")}
+        </button>}
+        <div role="application" className={compact ? "radio-footer-ptt" : undefined} aria-label={t("radio-ptt-keys")}><button ref={talkControl} type="button" className="radio-talk-control"
+          disabled={!talkConnected} aria-disabled={!talkEnabled} aria-describedby={holdHelp} data-engaged={stop || undefined}
           aria-pressed={toggleTalk ? stop && hold.owns("toggle") : undefined}
           aria-keyshortcuts={talkEnabled && !recordingShortcut && shortcut ? shortcut : undefined}
           onPointerDown={event => {
@@ -242,20 +265,7 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
           }}>
           {t("radio-push-to-talk")}
         </button></div>
-        {/* Readback text can wrap without moving the talk control. */}
-        <dl hidden={minimized}>
-          <dt>{t("radio-microphone")}</dt>
-          <dd>{!microphoneWarning && microphoneText}<span role="status">{microphoneWarning && microphoneText}</span></dd>
-          <dt>{t("radio-talk")}</dt>
-          <dd>{!talkWarning && talkText}<span role="status">{talkWarning && talkText}</span></dd>
-        </dl>
-        {microphoneRetry && <p><button type="button" onClick={() => {
-          talkControl.current?.focus()
-          owner.current?.openMicrophone()
-        }}>
-          {t("radio-enable-microphone")}
-        </button></p>}
-      </>}
+      </div>
     </section>
   )
 }

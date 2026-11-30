@@ -55,7 +55,7 @@ test("port audio and signaling editors use the selected port's existing live sta
     },
   });
   await page.goto("/?view=configuration&port=" + port);
-  const main = await openNavigationPage(page, "Radio", "RX audio");
+  const main = await openNavigationPage(page, "Radio", "Receive", "RX audio");
   const levels = main.getByRole("region", { name: "Levels", exact: true });
   const output = levels.getByRole("row").filter({ has: page.getByRole("rowheader", { name: "Output", exact: true }) });
   await expect(output).toContainText(/-18.*dBFS/);
@@ -77,7 +77,7 @@ test("port audio and signaling editors use the selected port's existing live sta
   }));
   await expect(input.getByRole("cell")).toHaveText([/-6.*dBFS/, /Last block.*0.*dBFS/, "Clipping"]);
   await expect(output).toContainText(/-12.*dBFS/);
-  await openNavigationPage(page, "Radio", "RX signaling");
+  await openNavigationPage(page, "Radio", "Receive", "RX signaling");
   const lamps = main.getByRole("region", { name: "Signals", exact: true });
   await expect(lamps.getByRole("row").filter({ has: page.getByRole("rowheader", { name: "COS", exact: true }) }))
     .toContainText("On");

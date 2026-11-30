@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { publicName } from '../display-names.js';
 import { PortTuningReadout } from '../front-panel/index.jsx';
 import { collections, configurationMenu, portOnlyTasks, protocols, relationName, taskOptions } from './navigation.js';
@@ -100,8 +100,9 @@ function SettingsEditor({ api, entry, resource, scope, task, title, t, label, on
   const result = useRead(signal => editorData(api, entry, resource, signal, create, context),
     [api, entry, resource, create, context]);
   const info = result.data;
-  return <section className="config-settings-editor">
-    <Heading>{title}</Heading>
+  const headingId = useId();
+  return <section className="config-settings-editor" aria-labelledby={headingId}>
+    <Heading id={headingId}>{title}</Heading>
     {info?.schema && (info.schema.properties || !info.schema.readOnly)
       ? <Editor api={api} entry={entry} initial={resource} info={info} t={t} label={label}
         create={create} onSaved={onSaved} onReadback={onReadback} onDiscard={onDiscard} defaults={defaults}
@@ -532,10 +533,11 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, activit
           <PortTuningReadout task={choice.key} status={activity} portId={scope} locale={statusLocale} t={t} />}
         {choice.key === 'accounts'
           ? <ProtocolAccounts active={active} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} />
-          : <TaskEditor task={choice} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label}
-              onSaved={onSaved} active={active} part={active ? part : undefined} onParts={onParts}
-              onReadback={choice.key === 'metadata' ? updateOwner : choice.key === 'ports' ? onMetadataReadback : undefined}
-              onMembersReadback={choice.key === 'ports' ? onPortsReadback : undefined} />}
+          : (choice.editors ?? [choice]).map(editor =>
+            <TaskEditor key={editor.key} task={editor} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label}
+              onSaved={onSaved} active={active} part={active && editor.key === selected ? part : undefined} onParts={onParts}
+              onReadback={editor.key === 'metadata' ? updateOwner : editor.key === 'ports' ? onMetadataReadback : undefined}
+              onMembersReadback={editor.key === 'ports' ? onPortsReadback : undefined} />)}
       </div>;
     }))}
   </>;

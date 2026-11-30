@@ -31,9 +31,9 @@ test("mobile pinch zoom magnifies and reduces the console while preserving scope
   await installFixture(page);
   await page.goto("/?view=diagnostics&port=" + port);
   const heading = page.getByRole("heading", { name: "Diagnostics", exact: true });
-  const scope = page.getByRole("combobox", { name: "Site or port", exact: true });
+
   await expect(heading).toBeVisible();
-  await expect(scope).toHaveValue(port);
+  await expect(page).toHaveURL("/?view=diagnostics&port=" + port);
 
   const scale = () => page.evaluate(() => visualViewport.scale);
   expect(await scale()).toBeCloseTo(1, 1);
@@ -45,14 +45,15 @@ test("mobile pinch zoom magnifies and reduces the console while preserving scope
     await expect.poll(scale).toBeGreaterThan(previous);
   }
   await expect.poll(scale).toBeGreaterThanOrEqual(2);
-  await expect(scope).toHaveValue(port);
+  await expect(page).toHaveURL("/?view=diagnostics&port=" + port);
   const enlarged = await scale();
 
   await pinch(page, cdp, 0.31, 0.06);
   await expect.poll(scale).toBeLessThan(enlarged - 0.2);
-  await expect(scope).toHaveValue(port);
-  await scope.focus();
-  await expect(scope).toBeFocused();
+  await expect(page).toHaveURL("/?view=diagnostics&port=" + port);
+  const menu = page.getByRole("button", { name: "Menu", exact: true });
+  await menu.focus();
+  await expect(menu).toBeFocused();
   await expect(heading).toBeVisible();
   await cdp.detach();
 });

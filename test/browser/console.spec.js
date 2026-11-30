@@ -1,24 +1,36 @@
 import { expect, test } from "./runner.js";
 import AxeBuilder from "@axe-core/playwright";
 
-import { installFixture, openNavigationPage, port } from "./fixture.js";
+import { installFixture, openNavigationPage, openPortOverview, port } from "./fixture.js";
 
 test.beforeEach(({ page }) => installFixture(page));
 
-test("mobile scope and navigation preserve context and put focus on the heading", async ({ page }) => {
+test("mobile Home selects a port through its Connect action and remains a site link", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   await expect(page.getByText("River County Radio")).toBeVisible();
-  await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
-  await openNavigationPage(page, "Diagnostics");
-  const heading = page.getByRole("heading", { name: "Diagnostics", level: 1 });
-  await expect(heading).toBeFocused();
-  await expect(page).toHaveURL(new RegExp("view=diagnostics&port=" + port));
-  await expect(page).toHaveTitle("Diagnostics | River County Radio");
+  const header = page.getByRole("banner");
+  await expect(header.getByRole("combobox", { name: "Site or port" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Add Port", exact: true })).toBeVisible();
+  const actions = page.getByRole("group", { name: "2 m repeater", exact: true });
+  await expect(actions.getByRole("button", { name: "Configure", exact: true })).toBeVisible();
+  await expect(actions.getByRole("button", { name: "Remove", exact: true })).toBeVisible();
+  await actions.getByRole("button", { name: "Connect", exact: true }).press("Enter");
+  const overview = page.getByRole("heading", { name: "Overview", level: 1 });
+  await expect(overview).toBeFocused();
+  await expect(page).toHaveURL(new RegExp("\\?port=" + port + "$"));
+  const menu = header.getByRole("button", { name: "Menu", exact: true });
+  await menu.press("Enter");
+  const menuItems = page.getByRole("menu", { name: "Menu", exact: true });
+  const home = menuItems.getByRole("menuitem", { name: "Home", exact: true });
+  await expect(menuItems.getByRole("menuitem", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(menuItems.getByRole("menuitem", { name: "Diagnostics", exact: true })).toHaveCount(0);
+  await home.press("Enter");
+  await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeFocused();
+  expect(new URL(page.url()).search).toBe("");
   await page.goBack();
-  await expect(page.getByRole("heading", { name: "Overview" })).toBeFocused();
-  await expect(page).toHaveTitle("Overview | River County Radio");
+  await expect(overview).toBeFocused();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
@@ -33,7 +45,6 @@ test("a saved Radio link opens Overview for the selected port and replaces the l
   await page.goto("/?view=radio&port=" + port + "#main-content");
   const overviewHeading = page.getByRole("heading", { name: "Overview", level: 1 });
   await expect(overviewHeading).toBeFocused();
-  await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue(port);
   await expect(page).toHaveURL(new RegExp("\\?port=" + port + "#main-content$"));
   await expect(page).toHaveTitle("Overview | River County Radio");
   const nav = page.getByRole("navigation", { name: "Menu", exact: true });
@@ -49,63 +60,80 @@ test("a saved Radio link without a port opens the site Overview", async ({ page 
   await page.goto("/?view=radio");
   const overview = page.getByRole("heading", { name: "Home", level: 1 });
   await expect(overview).toBeFocused();
-  await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
   expect(new URL(page.url()).search).toBe("");
 });
 
-test("site scope hides Connections and returns keyboard focus to Overview", async ({ page }) => {
+test("site scope hides Connections and Home restores site context", async ({ page }) => {
   await page.goto("/?view=connections&port=00000000-0000-4000-8000-000000000001");
   const nav = page.getByRole("navigation", { name: "Menu", exact: true });
-  const scope = page.getByRole("combobox", { name: "Site or port" });
-  const overview = page.getByRole("heading", { name: "Home", exact: true });
+  const home = page.getByRole("heading", { name: "Home", level: 1, exact: true });
   const connections = nav.getByRole("link", { name: "Connections", exact: true });
-  await expect(scope).toBeEnabled();
   await expect(page).not.toHaveURL(/port=/);
-  await expect(overview).toBeVisible();
+  await expect(home).toBeVisible();
   await expect(connections).toHaveCount(0);
   await expect(page.getByRole("contentinfo")).toHaveCount(0);
-  await expect(nav.getByRole("button", { name: "General", exact: true })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "General", exact: true })).toBeVisible();
   await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toHaveCount(0);
-  await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toHaveCount(0);
 
-  await scope.selectOption(port);
+  await openPortOverview(page);
   await connections.press("Enter");
   await expect(page.getByRole("heading", { name: "Connections", level: 1 })).toBeFocused();
-  await scope.selectOption("site");
-  await expect(overview).toBeFocused();
+  await openNavigationPage(page, "Home");
+  await expect(home).toBeFocused();
   await expect(nav.getByRole("link", { name: "Home", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(connections).toHaveCount(0);
   await expect(page.getByRole("contentinfo")).toHaveCount(0);
   expect(new URL(page.url()).search).toBe("");
 });
 
-test("the shared header keeps the site name and labeled scope on separate lines", async ({ page }) => {
+test("the shared header announces the site name without a scope selector", async ({ page }) => {
   await page.goto("/");
   const header = page.getByRole("banner");
-  await expect(header.getByText("Repeater controller", { exact: true })).toHaveCount(0);
   const name = header.getByText("River County Radio", { exact: true });
-  const scopeLabel = header.getByText("Site or port", { exact: true });
-  const scope = header.getByRole("combobox", { name: "Site or port", exact: true });
   await expect(name).toBeVisible();
-  await expect(scope).toBeEnabled();
+  await expect(header.getByText("Repeater controller", { exact: true })).toHaveCount(0);
+  await expect(header.getByRole("combobox")).toHaveCount(0);
   await expect(page).toHaveTitle("Home | River County Radio");
   const spoken = await header.evaluate(async element => {
     const { readStructure } = await import("/test/browser/reader.js");
     return readStructure(element);
   });
-  const sitePhrase = spoken.findIndex(phrase => phrase.includes("River County Radio"));
-  const scopePhrase = spoken.findIndex(phrase => /^combo *box, *Site or port(?:,|$)/i.test(phrase));
-  expect(sitePhrase).toBeGreaterThanOrEqual(0);
-  expect(scopePhrase).toBeGreaterThan(sitePhrase);
-  expect(spoken[sitePhrase]).not.toContain("Site or port");
-  expect(spoken[scopePhrase]).not.toContain("River County Radio");
+  expect(spoken.some(phrase => phrase.includes("River County Radio"))).toBe(true);
+  expect(spoken.some(phrase => phrase.includes("Site or port"))).toBe(false);
 
   for (const width of [1200, 320]) {
     await page.setViewportSize({ width, height: 800 });
-    const [nameBox, labelBox] = await Promise.all([name.boundingBox(), scopeLabel.boundingBox()]);
-    expect(nameBox.y + nameBox.height).toBeLessThanOrEqual(labelBox.y);
+    await expect(name).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
   }
+});
+
+test("Settings contains Application Settings and conditionally exposes Users and API Keys", async ({ page }) => {
+  let allowAccounts = false;
+  await page.route("**/api/v1/", route => allowAccounts ? route.fulfill({ json: { _links: {
+    "rpt:site": { href: "/api/v1/configuration/site/" },
+    "rpt:access-users": { href: "/api/v1/access/users/" },
+    "rpt:api-keys": { href: "/api/v1/access/api-keys/" },
+  } } }) : route.fallback());
+  await page.goto("/");
+  const setting = page.getByRole("button", { name: "Settings", exact: true });
+  const menu = page.getByRole("menu", { name: "Settings", exact: true });
+  const users = menu.getByRole("menuitem", { name: "Users and API Keys", exact: true });
+  await setting.press("Enter");
+  await expect(users).toHaveCount(0);
+  await menu.getByRole("menuitem", { name: "Application Settings", exact: true }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Application Settings", level: 1 })).toBeFocused();
+  await expect(page).toHaveURL(/view=preferences$/);
+
+  allowAccounts = true;
+  await page.goto("/");
+  await expect(page.getByText("River County Radio", { exact: true })).toBeVisible();
+  await setting.press("ArrowDown");
+  await expect(users).toBeFocused();
+  await users.press("Enter");
+  await expect(page.getByRole("heading", { name: "Users and API Keys", level: 1 })).toBeFocused();
+  await expect(page).toHaveURL(/view=accounts$/);
 });
 
 test("loaded shell has no automated accessibility violations", async ({ page }) => {
@@ -155,7 +183,7 @@ test("a port Overview opens scoped Diagnostics from its resources", async ({ pag
     const url = new URL(entry.url());
     return url.pathname.endsWith("/snapshot/") && url.searchParams.get("topics")?.includes("meters");
   });
-  await page.getByRole("link", { name: "Diagnostics" }).click();
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
   expect((await request).method()).toBe("GET");
 });
 
@@ -188,7 +216,7 @@ test("keyboard retry recovers an unavailable controller and keeps focus in the c
   }
 
   await expect(page.getByRole("heading", { name: "Diagnostics", exact: true })).toBeFocused();
-  await expect(page.getByRole("combobox", { name: "Site or port" })).toBeEnabled();
+  await expect(page.getByRole("link", { name: "Home", exact: true })).toBeVisible();
   await expect(page).toHaveTitle("Diagnostics | River County Radio");
   await expect(loading).toHaveCount(0);
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
@@ -199,19 +227,21 @@ test("a denied entry offers sign-in and clears the content area", async ({ page 
   await page.route("**/api/v1/", (route) => route.fulfill({ status: 401, json: {} }));
   await page.goto("/");
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
-  await expect(page.getByRole("combobox", { name: "Site or port" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Add Port", exact: true })).toHaveCount(0);
 });
 
 test("authorization expiry removes the visible controller identity", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?port=" + port);
   await expect(page.getByText("River County Radio")).toBeVisible();
-  await page.route("**/api/v1/status/snapshot/?*", (route) => route.fulfill({ status: 401, json: {} }));
-  await page.getByRole("link", { name: "Diagnostics" }).click();
+  await page.route("**/api/v1/status/snapshot/?*", route =>
+    new URL(page.url()).searchParams.get("view") === "diagnostics"
+      ? route.fulfill({ status: 401, json: {} }) : route.fallback());
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
   const signIn = await page.getByRole("link", { name: "Sign in", exact: true }).getAttribute("href");
-  expect(new URL(signIn).searchParams.get("rd")).toBe("/?view=diagnostics");
+  expect(new URL(signIn).searchParams.get("rd")).toBe("/?view=diagnostics&port=" + port);
   await expect(page.getByText("River County Radio")).toHaveCount(0);
-  await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "2 m repeater", exact: true })).toHaveCount(0);
 });
 
 test("sign out clears the console and follows the configured logout endpoint", async ({ page }) => {
@@ -232,19 +262,20 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
   await page.goto("/");
   await expect(page.getByText("River County Radio")).toBeVisible();
   await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
-  const scope = page.getByRole("combobox", { name: "Site or port" });
+  const signOut = page.getByRole("link", { name: "Sign out", exact: true });
   const skip = page.getByRole("link", { name: "Skip to main content" });
   // The default WebKit harness tab preference omits links. Focus the skip link
-  // before testing the ensuing keyboard move to the native select.
+  // before testing the menu and the next header control.
   if (browserName === "webkit") await skip.focus();
   else await page.keyboard.press("Tab");
   await expect(skip).toBeFocused();
   await page.keyboard.press("Tab");
   const menu = page.getByRole("button", { name: "Menu", exact: true });
   await expect(menu).toBeFocused();
-  await page.keyboard.press("Tab");
-  await expect(scope).toBeFocused();
-  const style = await scope.evaluate((element) => {
+  if (browserName === "webkit") await signOut.focus();
+  else await page.keyboard.press("Tab");
+  await expect(signOut).toBeFocused();
+  const style = await signOut.evaluate((element) => {
     const { outlineColor, outlineWidth } = getComputedStyle(element);
     return { outlineColor, outlineWidth, width: document.documentElement.scrollWidth };
   });
@@ -259,7 +290,7 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
   }
 });
 
-test("a retired port returns to site scope and leaves the selector", async ({ page }) => {
+test("a retired port returns to Home and leaves the roster", async ({ page }) => {
   let retired = false;
   await page.route("**/api/v1/configuration/ports/", route => retired
     ? route.fulfill({ json: { configuration: { members: [] }, _links: { item: [] } } })
@@ -270,8 +301,7 @@ test("a retired port returns to site scope and leaves the selector", async ({ pa
   });
   await page.goto("/?view=connections&port=" + port);
   await expect(page.getByRole("alert")).toHaveText("That port is unavailable. Showing the site.");
-  await expect(page.getByRole("combobox", { name: "Site or port" })).toHaveValue("site");
-  await expect(page.getByRole("option", { name: /2 m repeater/ })).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "2 m repeater", exact: true })).toHaveCount(0);
   await expect(page).not.toHaveURL(/port=/);
   await expect(page.getByRole("heading", { name: "Home", exact: true })).toBeFocused();
   await expect(page.getByRole("link", { name: "Radio", exact: true })).toHaveCount(0);
@@ -305,14 +335,12 @@ test("a configured port keeps its scope while its status descriptor recovers", a
     } } });
   });
 
-  const scope = page.getByRole("combobox", { name: "Site or port" });
   const connect = page.getByRole("button", { name: "Connect to transmit" });
   const url = new RegExp("view=diagnostics&port=" + port + "$");
   try {
     await page.goto("/?view=diagnostics&port=" + port);
     await expect.poll(() => attempts, { timeout: 10_000 }).toBe(3);
     expect(rosterRechecked).toBe(true);
-    await expect(scope).toHaveValue(port);
     await expect(page).toHaveURL(url);
     await expect(connect).toHaveCount(0);
     const snapshot = page.waitForResponse(response => {
@@ -323,7 +351,6 @@ test("a configured port keeps its scope while its status descriptor recovers", a
     ready.resolve();
     await snapshot;
     await expect(connect).toBeVisible();
-    await expect(scope).toHaveValue(port);
     await expect(page).toHaveURL(url);
     expect(writes).toEqual([]);
   } finally {
@@ -391,12 +418,11 @@ test.describe("mixed-script controller names", () => {
     const html = page.locator("html");
     const header = page.getByRole("banner");
     const site = header.getByText(siteName, { exact: true });
-    const scope = header.getByRole("combobox", { name: "Site or port", exact: true });
+    const menu = header.getByRole("button", { name: "Menu", exact: true });
     await expect(site).toHaveCSS("direction", "rtl");
     await expect(html).toHaveAttribute("lang", "en-US");
     await expect(html).toHaveAttribute("dir", "ltr");
-    const option = scope.getByRole("option").filter({ hasText: portName });
-    await expect(option).toContainText(callsign);
+    await expect(page.getByRole("group", { name: portName, exact: true })).toBeVisible();
 
     // Exercise logical layout while retaining the shipped English catalog.
     await page.evaluate(() => {
@@ -404,17 +430,16 @@ test.describe("mixed-script controller names", () => {
       document.documentElement.style.fontSize = "200%";
     });
     await page.setViewportSize({ width: 320, height: 640 });
-    await scope.selectOption(port);
+    await openPortOverview(page, portName);
     const overview = page.getByRole("heading", { name: "Overview", exact: true });
     await expect(overview).toBeFocused();
-    await expect(scope).toHaveValue(port);
     const radioHeading = page.getByRole("heading", { name: new RegExp("radio$") }).filter({ hasText: portName });
     await expect(radioHeading).toBeVisible();
 
     for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
       await page.setViewportSize(viewport);
-      await scope.focus();
-      await expect(scope).toBeInViewport({ ratio: 1 });
+      await menu.focus();
+      await expect(menu).toBeInViewport({ ratio: 1 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
       for (const name of [site, radioHeading]) {
         expect(await name.evaluate(element => {
@@ -430,17 +455,17 @@ test.describe("mixed-script controller names", () => {
   });
 });
 
-test("forced colors keep the active navigation and focused scope distinguishable", async ({ page }) => {
+test("forced colors keep the active navigation and focused menu distinguishable", async ({ page }) => {
   await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
   await page.setViewportSize({ width: 320, height: 600 });
   await page.goto("/");
   await expect(page.getByText("River County Radio")).toBeVisible();
   test.skip(!(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)),
     "This browser does not emulate forced colors");
-  const scope = page.getByRole("combobox", { name: "Site or port" });
-  await scope.focus();
-  await expect(scope).toBeInViewport({ ratio: 1 });
-  const outline = await scope.evaluate((element) => {
+  const menu = page.getByRole("button", { name: "Menu", exact: true });
+  await menu.focus();
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  const outline = await menu.evaluate((element) => {
     const { outlineColor, outlineStyle, outlineWidth } = getComputedStyle(element);
     const { backgroundColor } = getComputedStyle(element.closest("header"));
     return { outlineColor, outlineStyle, outlineWidth, backgroundColor };

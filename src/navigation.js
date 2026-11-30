@@ -12,7 +12,7 @@ export function viewsForScope(scope) {
 export function normalizeRoute({ view, scope, task = "metadata", part }) {
   const selected = resourceId.test(scope) ? scope : "site";
   const route = { view: viewsForScope(selected).includes(view) ? view : "overview", scope: selected };
-  if (route.view === "configuration" && configurationTaskKeys.has(task)) {
+  if (route.view === "configuration" && task !== "radio" && configurationTaskKeys.has(task)) {
     if (task !== "metadata") route.task = task;
     if (part === "credentials") route.part = part;
   }

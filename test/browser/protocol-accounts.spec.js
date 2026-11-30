@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, openConfigurationTask, openNavigationPage, port } from './fixture.js';
+import { installFixture, openConfigurationTask, openNavigationPage, openPortConfiguration, port } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const mount = '/api/v1';
@@ -140,7 +140,7 @@ test('service account setup is port-only and site permanent links remain availab
   const replacement = globalThis.crypto.randomUUID();
   const { writes, requested } = await optionalEchoLink(page, replacement);
   await page.goto('/?view=configuration');
-  await expect(page.getByRole('button', { name: 'General', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'General', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Links and Phone Patch', exact: true })).toHaveCount(0);
   const automation = await openConfigurationTask(page, 'Messages & Automation', 'Permanent Connections');
   await expect(automation.getByRole('button', { name: 'Add permanent connection' })).toBeEnabled();
@@ -149,7 +149,7 @@ test('service account setup is port-only and site permanent links remain availab
   }
   expect(requested.some(path => path.includes('/site/protocol-defaults/'))).toBe(false);
 
-  await page.getByRole('combobox', { name: 'Site or port' }).selectOption(port);
+  await openPortConfiguration(page);
   const accountsPanel = await openNavigationPage(page, 'Links and Phone Patch', 'Accounts');
   const table = accountsPanel.getByRole('table');
   await expect(table.getByRole('rowheader')).toHaveText(['AllStarLink', 'EchoLink', 'Phone patch']);

@@ -92,6 +92,8 @@ test("configuration links round-trip their settings page and credential section"
     { view: "configuration", scope: "site", task: "rx-audio" });
   assert.deepEqual(readLocation("?view=diagnostics&task=rx-audio"),
     { view: "diagnostics", scope: "site" });
+  assert.deepEqual(readLocation("?view=configuration&task=radio&port=" + uuid),
+    { view: "configuration", scope: uuid });
 });
 
 test("console discovery follows HAL rather than synthesizing URLs", async () => {

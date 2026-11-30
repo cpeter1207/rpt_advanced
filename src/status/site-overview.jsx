@@ -50,7 +50,7 @@ export function SiteResources({ resources, display, locale, stale }) {
   </section>;
 }
 
-export function SiteOverview({ status, portResources = [], onPortAction, ...localization }) {
+export function SiteOverview({ status, portResources = [], radioConnected, onPortAction, ...localization }) {
   const display = useDisplay(localization);
   const { locale, t } = localization;
   const { cut } = status;
@@ -67,6 +67,7 @@ export function SiteOverview({ status, portResources = [], onPortAction, ...loca
           now={now} stale={stale} locale={locale} t={t} />
           <div className="port-actions" role="group" aria-label={name ?? t('console-unnamed-port')}>
             {['connect', 'configure', 'remove'].map(action => <button key={action} type="button"
+              disabled={action === 'connect' && radioConnected}
               onClick={() => onPortAction(action, resource)}>{t('console-' + action + '-port')}</button>)}
           </div>
         </div>;

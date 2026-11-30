@@ -1,7 +1,7 @@
 const groups = [
   ['general', ['radio']],
-  ['radio', ['interface', 'tx-signaling', 'tx-audio', 'rx-signaling', 'rx-audio', 'rig-timing', 'control', 'limits', 'power']],
-  ['memories', ['memories', 'scan-lists']],
+  ['radio', ['interface', 'tx-signaling', 'tx-audio', 'rx-signaling', 'rx-audio',
+    'rig-timing', 'control', 'limits', 'power', 'memories', 'scan-lists']],
   ['accounts', ['peer-audio']],
   ['automation', ['command', 'macros', 'events', 'mailboxes', 'messages', 'identifiers',
     'announcements', 'tails', 'courtesies', 'telemetry-settings', 'permanent-groups']],
@@ -9,7 +9,7 @@ const groups = [
 ];
 const settingsGroups = {
   'tx-signaling': 'transmit', 'tx-audio': 'transmit', 'rx-signaling': 'receive', 'rx-audio': 'receive',
-  'rig-timing': 'rig', control: 'rig', limits: 'rig', power: 'rig',
+  'rig-timing': 'rig', control: 'rig', limits: 'rig', power: 'rig', memories: 'rig', 'scan-lists': 'rig',
   inputs: 'inputs', sensors: 'inputs', outputs: 'outputs', fans: 'outputs',
 };
 export const collections = {
@@ -25,7 +25,7 @@ const taskNames = {
   radio: 'config-task-radio-settings', 'rig-timing': 'config-task-rig-timing', 'permanent-groups': 'config-task-permanent-connections',
   control: 'config-task-rig-control', limits: 'config-task-frequency-limits', power: 'config-task-transmit-power',
   command: 'config-task-dtmf-settings', identifiers: 'config-task-identifiers', 'phone-patch': 'config-task-phone-patch',
-  'peer-audio': 'config-task-link-audio',
+  'peer-audio': 'config-task-link-audio', tails: 'config-task-tail-messages', courtesies: 'config-task-courtesy-tones',
 };
 
 export const relationName = key => key === 'rig-timing' ? 'radio' : key;
@@ -43,9 +43,10 @@ export function taskOptions(api, entry, owner, scope, family, names, t, label, p
   if (family !== 'general') return choices;
   const [ports] = scope === 'site' ? relations(api, entry, 'ports') : [];
   return [
-    { key: 'metadata', title: t(scope === 'site' ? 'config-task-site-settings' : 'config-task-port-settings'),
-      resource: owner },
-    ...choices,
+    { key: 'metadata', title: t('config-task-tab-general'), editors: [
+      { key: 'metadata', title: t(scope === 'site' ? 'config-task-site-settings' : 'config-task-port-settings'), resource: owner },
+      ...choices,
+    ] },
     ...(ports ? [{ key: 'ports', title: t('config-ports'), href: ports, member: 'port' }] : []),
   ];
 }

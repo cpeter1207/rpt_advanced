@@ -4,27 +4,62 @@ import { locationFor, viewsForScope } from "./navigation.js";
 const desktop = "(min-width: 48rem)";
 const rootMenuKey = "console-pages";
 
+function settingsSection({ family, title, choices }, { t, scope, activeTask, activePart, parts }) {
+  const current = choices.some(choice => choice.key === activeTask);
+  const section = { key: "config-" + family, title, current };
+  if (family === "general") return { ...section, current: activeTask === "metadata",
+    target: { view: "configuration", scope } };
+
+  const groups = new Map();
+  const items = [];
+  for (const choice of choices) {
+    const target = { view: "configuration", scope, task: choice.key };
+    const active = choice.key === activeTask;
+    const item = { key: choice.key, title: choice.title, current: active };
+    const related = parts[choice.key];
+    if (related?.length) {
+      item.items = [
+        { key: "settings", title: t("config-page-settings"), target, current: active && !activePart },
+        ...related.map(({ key, title }) => ({ key, title, target: { ...target, part: key }, current: active && key === activePart })),
+      ];
+    } else item.target = target;
+
+    if (!choice.group) {
+      items.push(item);
+      continue;
+    }
+    if (!groups.has(choice.group)) {
+      const group = { key: "group-" + choice.group, title: t("config-group-" + choice.group), items: [] };
+      groups.set(choice.group, group);
+      items.push(group);
+    }
+    const group = groups.get(choice.group);
+    group.items.push(item);
+    group.current ||= active;
+  }
+  return { ...section, items };
+}
+
 function navigationItems({ t, view, scope, activeTask, activePart, sections, parts, hasAccounts }) {
-  return viewsForScope(scope).flatMap(name => {
-    if (name === "configuration") return sections.map(section => ({
-      key: "config-" + section.family, title: section.title,
-      current: section.choices.some(item => item.key === activeTask),
-      items: section.choices.map(choice => {
-        const target = { view: "configuration", scope, task: choice.key };
-        const current = choice.key === activeTask;
-        const item = { key: choice.key, title: choice.title, current, group: choice.group && t("config-group-" + choice.group) };
-        const related = parts[choice.key];
-        if (!related?.length) return { ...item, target };
-        return { ...item, items: [
-          { key: "settings", title: t("config-page-settings"), target, current: current && !activePart },
-          ...related.map(({ key, title }) => ({ key, title, target: { ...target, part: key }, current: current && key === activePart })),
-        ] };
-      }),
-    }));
-    if (name === "accounts" && !hasAccounts) return [];
-    return [{ key: name, title: t(name === "overview" && scope === "site" ? "console-home" : "console-" + name),
-      current: name === view, target: { view: name, scope } }];
+  const page = name => ({
+    key: name, title: t("console-" + name), current: view === name, target: { view: name, scope },
   });
+  return [
+    { key: "home", title: t("console-home"), current: view === "overview" && scope === "site",
+      target: { view: "overview", scope: "site" } },
+    ...viewsForScope(scope).flatMap(name => {
+      switch (name) {
+        case "overview": return scope === "site" ? [] : [page(name)];
+        case "configuration": return sections.map(section => settingsSection(section, { t, scope, activeTask, activePart, parts }));
+        case "preferences": return [{ key: "settings", title: t("console-settings"),
+          current: view === "preferences" || view === "accounts",
+          items: [...(hasAccounts ? [page("accounts")] : []), page("preferences")] }];
+        case "accounts":
+        case "diagnostics": return [];
+        default: return [page(name)];
+      }
+    }),
+  ];
 }
 
 function pageClick(event, item, activate) {
@@ -90,22 +125,13 @@ function PopupMenu({ frame, id, depth, nested, back, children, onKeyDown }) {
     };
   }, [frame.anchor, nested]);
 
-  const buckets = new Map();
-  for (const item of frame.item.items) {
-    const group = buckets.get(item.group) ?? [];
-    group.push(item);
-    buckets.set(item.group, group);
-  }
   return <ul className="nav-popup" id={id} role="menu" aria-label={frame.item.title} data-menu-depth={depth} ref={panel}
     onKeyDown={event => {
       if (event.target.closest('[role="menu"]') === event.currentTarget) onKeyDown(event, depth);
     }}>
     {back && <li role="none"><button type="button" role="menuitem" tabIndex={-1} data-menu-key="back" className="nav-menu-back"
       onClick={back.activate}>{back.title}</button></li>}
-    {[...buckets].map(([group, items]) => group
-      ? <li role="none" key={group}><span className="nav-subheading" aria-hidden="true">{group}</span>
-        <ul role="group" aria-label={group}>{items.map(children)}</ul></li>
-      : items.map(children))}
+    {frame.item.items.map(children)}
   </ul>;
 }
 

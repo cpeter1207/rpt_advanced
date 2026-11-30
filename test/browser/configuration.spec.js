@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, openConfigurationTask, openNavigationPage } from './fixture.js';
+import { installFixture, openConfigurationTask, openNavigationPage, openPortConfiguration } from './fixture.js';
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';
@@ -191,7 +191,7 @@ test('saving the site name updates the header and title from controller readback
   const name = panel.getByRole('textbox', { name: 'Site display name', exact: true });
   const banner = page.getByRole('banner');
   await expect(name).toHaveValue('Fixture station');
-  await expect(page).toHaveTitle('General · Site settings | Fixture station');
+  await expect(page).toHaveTitle('General | Fixture station');
 
   const draftName = 'Fixture  station annex';
   const savedName = 'Fixture station annex';
@@ -207,7 +207,7 @@ test('saving the site name updates the header and title from controller readback
   await expect(name).toHaveValue(savedName);
   await expect(banner.getByText(savedName, { exact: true })).toBeVisible();
   await expect(page.getByText(/Editing .*Fixture station annex/)).toBeVisible();
-  await expect(page).toHaveTitle('General · Site settings | ' + savedName);
+  await expect(page).toHaveTitle('General | ' + savedName);
   await expect(page.getByText(/Desired revision.*fixture-2.*was saved/)).toHaveCount(1);
   expect(calls).toEqual([{
     method: 'PATCH', pathname: sitePath, etag: validator(1), csrf: undefined,
@@ -231,18 +231,15 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
       await route.fallback();
     });
 
-    const url = '/?view=configuration' + (scopeId === 'site' ? '' : '&port=' + portId);
-    await page.goto(url);
-    const workspace = await openConfigurationTask(page, 'General', settings);
     const fromCollection = scopeId === 'site';
+    const url = '/?view=configuration' + (fromCollection ? '&task=ports' : '&port=' + portId);
+    await page.goto(url);
+    const workspace = page.getByRole('main').locator('.workspace-page');
     if (fromCollection) await workspace.getByRole('button', { name: /^Edit.*Fixture port/ }).click();
     const panel = fromCollection ? page.getByRole('dialog') : workspace;
     const name = panel.getByRole('textbox', { name: 'Port display name', exact: true });
-    const scope = page.getByRole('combobox', { name: 'Site or port', exact: true, includeHidden: true });
-    const oldLabel = scope.getByRole('option', { name: /Fixture port/, includeHidden: true });
-    const newLabel = scope.getByRole('option', { name: /North ridge port/, includeHidden: true });
-    const operatorFocus = fromCollection ? panel.getByRole('button', { name: 'Close', exact: true }) : scope;
-    await expect(oldLabel).toHaveAttribute('value', portId);
+    const operatorFocus = fromCollection ? panel.getByRole('button', { name: 'Close', exact: true })
+      : page.getByRole('link', { name: 'Home', exact: true });
     await expect(name).toHaveValue('Fixture port');
     if (scopeId === portId) await expect.poll(() => requested.filter(path => path === portStatusPath).length).toBe(1);
 
@@ -254,18 +251,15 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
       await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
       await expect.poll(() => requested.slice(beforeSave).includes(portPath)).toBe(true);
       await operatorFocus.focus();
-      await expect(oldLabel).toHaveAttribute('value', portId);
+      await expect(name).toHaveValue(draft);
     } finally {
       readback.resolve();
     }
 
     await expect(name).toHaveValue('North ridge port');
-    await expect(newLabel).toHaveAttribute('value', portId);
-    await expect(oldLabel).toHaveCount(0);
-    await expect(scope).toHaveValue(scopeId);
     await expect(operatorFocus).toBeFocused();
-    await expect(page).toHaveURL(new URL(fromCollection ? '/?view=configuration&task=ports' : url, page.url()).href);
-    await expect(page).toHaveTitle('General · ' + settings + ' | Fixture station');
+    await expect(page).toHaveURL(new URL(url, page.url()).href);
+    await expect(page).toHaveTitle((fromCollection ? 'General · Controller ports' : 'General') + ' | Fixture station');
     if (fromCollection) await expect(panel).toHaveAccessibleName('North ridge port');
     else await expect(page.getByText(/Editing .*North ridge port/)).toBeVisible();
     expect(requested.slice(beforeSave).filter(path => [portsPath, portPath, portStatusPath].includes(path))).toEqual([portPath]);
@@ -273,6 +267,10 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
       method: 'PATCH', pathname: portPath, etag: validator(1), csrf: undefined,
       body: [{ op: 'replace', path: '/configuration/name', value: draft }],
     }]);
+    if (fromCollection) await panel.getByRole('button', { name: 'Close', exact: true }).click();
+    await openNavigationPage(page, 'Home');
+    await expect(page.getByRole('group', { name: 'North ridge port', exact: true })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Fixture port', exact: true })).toHaveCount(0);
   });
 }
 
@@ -293,9 +291,7 @@ test('a save accepts the HAL receipt when a proxy supplies an unusable Location'
   await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
 
   await expect(name).toHaveValue('North ridge port');
-  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
-  await expect(scope).toHaveValue(portId);
-  await expect(scope.getByRole('option', { name: /North ridge port/ })).toHaveCount(1);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(portId);
   await expect(page.getByText(/Desired revision.*fixture-2.*was saved/)).toHaveCount(1);
   expect(outside).toEqual([]);
   expect(calls).toEqual([{
@@ -323,10 +319,7 @@ test('returning after an accepted port rename refreshes the scope label without 
 
   await page.goto('/?view=configuration&port=' + portId);
   const panel = await openConfigurationTask(page, 'General', 'Port settings');
-  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
-  const oldLabel = scope.getByRole('option', { name: /Fixture port/ });
-  const newLabel = scope.getByRole('option', { name: /North ridge port/ });
-  await expect(oldLabel).toHaveAttribute('value', portId);
+
   const name = panel.getByRole('textbox', { name: 'Port display name', exact: true });
   const draft = 'North  ridge port';
   await name.fill(draft);
@@ -336,9 +329,9 @@ test('returning after an accepted port rename refreshes the scope label without 
     await requested.promise;
     await Promise.all([
       page.waitForEvent('requestfailed', request => request.method() === 'GET' && new URL(request.url()).pathname === portPath),
-      scope.selectOption('site'),
+      openNavigationPage(page, 'Home'),
     ]);
-    await expect(scope).toHaveValue('site');
+    await expect(page.getByRole('heading', { name: 'Home', level: 1 })).toBeVisible();
     await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
   } finally {
     holdReadback = false;
@@ -346,12 +339,9 @@ test('returning after an accepted port rename refreshes the scope label without 
   }
 
   const readsBeforeReturn = portReads;
-  await scope.selectOption(portId);
-  await openConfigurationTask(page, 'General', 'Port settings');
+  await openPortConfiguration(page, 'Fixture port');
   await expect(name).toHaveValue('North ridge port');
-  await expect(newLabel).toHaveAttribute('value', portId);
-  await expect(oldLabel).toHaveCount(0);
-  await expect(scope).toHaveValue(portId);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(portId);
   expect(portReads - readsBeforeReturn).toBe(1);
   expect(calls).toEqual([{
     method: 'PATCH', pathname: portPath, etag: validator(1), csrf: undefined,
@@ -468,14 +458,13 @@ test('changing scope while a save response is held preserves the controller comm
     committed.resolve();
     return releaseReceipt.promise;
   } });
-  const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
   const receipt = page.getByText(/Desired revision.*was saved/);
   try {
     await saveAudioChange(page);
     await committed.promise;
     await Promise.all([
       page.waitForEvent('requestfailed', request => request.method() === 'PATCH' && new URL(request.url()).pathname === audioPath),
-      scope.selectOption(portId),
+      openPortConfiguration(page, 'Fixture port'),
     ]);
     await expect(page.getByRole('heading', { name: 'Port settings', exact: true })).toBeVisible();
   } finally {
@@ -484,7 +473,7 @@ test('changing scope while a save response is held preserves the controller comm
   await expect(receipt).toHaveCount(0);
   await expect(page.getByRole('alert')).toHaveCount(0);
 
-  await scope.selectOption('site');
+  await openNavigationPage(page, 'Home');
   const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await expect(panel.getByRole('checkbox', { name: 'Enable receive audio', exact: true })).not.toBeChecked();
   await expect(panel.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
@@ -720,9 +709,8 @@ test('create and remove a port through the advertised collection and member', as
     refreshRequested = true;
     return rosterRefresh.promise;
   } });
-  await page.goto('/?view=configuration');
-  await openConfigurationTask(page, 'General', 'Controller ports');
-  await page.getByRole('button', { name: 'Add port', exact: true }).click();
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Add Port', exact: true }).click();
   await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
   const displayName = page.getByRole('textbox', { name: 'Port display name', exact: true });
   const reason = 'Provide a value for this field.';
@@ -750,48 +738,39 @@ test('create and remove a port through the advertised collection and member', as
   await expect(summary).toHaveCount(0);
   await expect(displayName).not.toHaveAttribute('aria-invalid', 'true');
   await page.getByRole('button', { name: 'Create member' }).click();
-  await expect(page.getByText(/Desired revision.*fixture-2/)).toHaveCount(1);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(calls).toEqual([{ method: 'POST', pathname: portsPath, etag: '"fixture-1"',
     body: { key: 'two meters', configuration: { name: 'Two meter repeater', inherit_from: 'site' } } }]);
-  const port = page.getByRole('button', { name: /^Edit.*Two meter repeater/ });
-  const scope = page.getByRole('combobox', { name: 'Site or port' });
-  const option = scope.getByRole('option', { name: /Two meter repeater/ });
+  const port = page.getByRole('group', { name: 'Two meter repeater', exact: true });
   await expect(port).toBeVisible();
-  await expect(option).toHaveAttribute('value', portId);
-  await expect(option).toContainText('two meters');
-  await expect(scope).toHaveValue('site');
-  await expect(page.getByRole('button', { name: 'Add port', exact: true })).toBeFocused();
-  await port.click();
+  await expect(page.getByRole('button', { name: 'Add Port', exact: true })).toBeFocused();
+  await port.getByRole('button', { name: 'Remove', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Remove resource', exact: true }).click();
   expect(calls).toHaveLength(1);
   await page.getByRole('button', { name: 'Confirm resource removal' }).click();
   try {
     await expect.poll(() => refreshRequested).toBe(true);
-    await expect(port).toHaveCount(0);
-    await expect(page.getByText(/Desired revision.*fixture-3/)).toHaveCount(1);
+    await expect(port).toHaveCount(1);
+    await expect(page.getByRole('dialog')).toBeVisible();
   } finally {
     rosterRefresh.resolve();
   }
   await expect(port).toHaveCount(0);
-  await expect(option).toHaveCount(0);
-  await expect(scope).toHaveValue('site');
-  await expect(page.getByRole('heading', { name: 'Controller ports', exact: true })).toBeFocused();
+  await expect(page.getByRole('heading', { name: 'Home', level: 1, exact: true })).toBeFocused();
   expect(calls[1]).toMatchObject({ method: 'DELETE', pathname: portPath, etag: '"fixture-2"' });
 });
 
 test('the saved port name wraps unbroken text at 320 pixels with enlarged text', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await installAuthoring(page);
-  await page.goto('/?view=configuration');
+  await page.goto('/');
   await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
-  await openConfigurationTask(page, 'General', 'Controller ports');
-  await page.getByRole('button', { name: 'Add port', exact: true }).click();
+  await page.getByRole('button', { name: 'Add Port', exact: true }).click();
   await page.getByRole('textbox', { name: 'Key', exact: true }).fill('two meters');
   const name = 'Repeater'.repeat(12);
   await page.getByRole('textbox', { name: 'Port display name', exact: true }).fill(name);
   await page.getByRole('button', { name: 'Create member', exact: true }).click();
-  await page.getByRole('button', { name: new RegExp('^Edit.*' + name) }).click();
-  const member = page.getByRole('dialog').getByRole('heading', { name, exact: true, level: 2 });
+  const member = page.getByRole('heading', { name: new RegExp(name + '.*front panel'), level: 2 });
   await expect(member).toBeVisible();
   expect(await member.evaluate(element => ({
     viewport: window.innerWidth,
@@ -1548,7 +1527,7 @@ test('Radio sends the first DTMF command using the newly loaded port descriptor'
   updateOwner({ revision: 2, generation: 4 });
   const descriptor = page.waitForResponse(response => new URL(response.url()).pathname === portStatusPath);
   const controls = page.waitForResponse(response => new URL(response.url()).pathname === schemaPath('operation'));
-  await page.getByRole('link', { name: 'Diagnostics', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Diagnostics', exact: true }).press('Enter');
   await descriptor;
   await controls;
   await expect(digits).toBeVisible();
@@ -1559,7 +1538,7 @@ test('Radio sends the first DTMF command using the newly loaded port descriptor'
     .toEqual(['fixture-1', 'fixture-2']);
   await expect(completed).toBeVisible();
   await expect(page.getByRole('alert').filter({ hasText: /active configuration changed/ })).toHaveCount(0);
-  await expect(page.getByRole('combobox', { name: 'Site or port', exact: true })).toHaveValue(portId);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(portId);
 });
 
 test('Radio omits DTMF when the operation profile does not advertise it', async ({ page }) => {

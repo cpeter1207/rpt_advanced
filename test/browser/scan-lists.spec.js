@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, openConfigurationTask, port } from './fixture.js';
+import { installFixture, openConfigurationTask, openPortConfiguration, port } from './fixture.js';
 
 const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
 const mount = '/api/v1';
@@ -62,7 +62,7 @@ async function scanLists(page, localPriority = 2) {
     } });
   });
   await page.goto('/?view=configuration');
-  await page.getByRole('combobox', { name: 'Site or port' }).selectOption(port);
+  await openPortConfiguration(page);
   await openConfigurationTask(page, 'Memories & Scans', 'Scan lists');
   return calls;
 }

@@ -250,7 +250,7 @@ test('saving an inherited sensor creates a sparse port override and removing it 
   await expect(roster.locator('option:checked')).toHaveText(name);
   await expect(precision).toHaveValue('3');
   await expect(remove).toHaveCount(0);
-  await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(port);
 });
 
 test('saving one inherited sensor preserves the other sensor draft and its reviewed validator', async ({ page }) => {
@@ -357,7 +357,7 @@ test('discarding a stale inherited draft rediscovers a concurrent override witho
   await expect(precision).toHaveValue('1');
   await expect(panel.getByRole('button', { name: 'Remove resource', exact: true })).toBeVisible();
   await expect(save).toBeDisabled();
-  await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(port);
   expect(writes).toHaveLength(1);
 });
 
@@ -406,7 +406,7 @@ test('a failed effective collection read after sibling Save keeps the selected i
   await expect(retry).toHaveCount(0);
   await expect(roster).toHaveValue(outsideUrl);
   await expect(precision).toHaveValue('1');
-  await expect(page.getByRole('combobox', { name: 'Site or port' })).toHaveValue(port);
+  expect(new URL(page.url()).searchParams.get('port')).toBe(port);
   expect(effectiveReads).toBe(2);
   expect(writes).toEqual([{ method: 'POST', pathname: portSensors, match: '"collection-1"',
     contentType: 'application/hal+json', body: { key, configuration: { precision: 2 } } }]);

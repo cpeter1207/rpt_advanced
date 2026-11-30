@@ -36,14 +36,23 @@ export async function installFixture(page, { statusSnapshot, resources: extraRes
 }
 
 
-const familyNames = {
-  'Radio & Audio': 'Radio',
-  'Link & Phone Accounts': 'Links and Phone Patch',
+const radioGroups = {
+  'RX audio': 'Receive',
+  'RX signaling': 'Receive',
+  'TX audio': 'Transmit',
+  'TX signaling': 'Transmit',
+  Memories: 'Rig Control',
+  'Scan lists': 'Rig Control',
+  'Rig control': 'Rig Control',
+  'Frequency and mode limits': 'Rig Control',
+  'Transmit power': 'Rig Control',
 };
-const taskNames = { 'Permanent groups': 'Permanent Connections' };
+const equipmentGroups = { Sensors: 'Inputs', Inputs: 'Inputs', Fans: 'Outputs', Outputs: 'Outputs' };
 
 /** Navigate a compact popup or a desktop category before activating the page. */
 export async function openNavigationPage(page, ...path) {
+  // Let HAL discovery settle before opening a menu whose contents depend on the selected port.
+  await page.getByRole('banner').getByRole('link', { name: 'Sign out', exact: true }).waitFor();
   const navigation = page.getByRole('navigation', { name: 'Menu', exact: true });
   const button = navigation.getByRole('button', { name: 'Menu', exact: true });
   const compact = await button.isVisible();
@@ -64,13 +73,36 @@ export async function openNavigationPage(page, ...path) {
   return page.getByRole('main').locator('.workspace-page');
 }
 
+/** Choose a named port from its Home controls. */
+async function openPort(page, name, action) {
+  await openNavigationPage(page, 'Home');
+  await page.getByRole('group', { name, exact: true }).getByRole('button', { name: action, exact: true }).press('Enter');
+  return page.getByRole('main').locator('.workspace-page');
+}
+
+export function openPortOverview(page, name = '2 m repeater') {
+  return openPort(page, name, 'Connect');
+}
+
+export function openPortConfiguration(page, name = '2 m repeater') {
+  return openPort(page, name, 'Configure');
+}
+
 /** Keep settings workflow fixtures focused on their authored HAL resources. */
 export async function openConfigurationTask(page, family, settings) {
-  const parent = familyNames[family] ?? family;
   if (family === 'Link & Phone Accounts') {
-    const panel = await openNavigationPage(page, parent, 'Accounts');
+    const panel = await openNavigationPage(page, 'Links and Phone Patch', 'Accounts');
     await panel.getByRole('button', { name: new RegExp('^Edit.*' + settings) }).click();
     return page.getByRole('dialog');
   }
-  return openNavigationPage(page, parent, taskNames[settings] ?? settings);
+  if (family === 'General') return openNavigationPage(page, 'General');
+  if (family === 'Radio & Audio' || family === 'Memories & Scans') {
+    const group = radioGroups[settings];
+    return openNavigationPage(page, 'Radio', ...[group, settings].filter(Boolean));
+  }
+  if (family === 'Equipment') {
+    const group = equipmentGroups[settings];
+    return openNavigationPage(page, 'Equipment', ...[group, settings].filter(Boolean));
+  }
+  return openNavigationPage(page, family, settings === 'Permanent groups' ? 'Permanent Connections' : settings);
 }

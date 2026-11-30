@@ -160,7 +160,7 @@ test('discard and settings navigation restore preview, retaining a hidden draft 
 
   await gain.fill('-6');
   await expect(active).toBeVisible();
-  await openNavigationPage(page, 'General', 'Port settings');
+  await openNavigationPage(page, 'General');
   await expect.poll(() => requests.length).toBe(4);
   expect(requests[3]).toMatchObject({ method: 'DELETE', member: requests[2].member, match: '"preview-2"' });
   await openConfigurationTask(page, 'Radio & Audio', 'RX audio');

@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "./runner.js";
-import { installFixture, openNavigationPage, port } from "./fixture.js";
+import { installFixture, openNavigationPage, openPortOverview, port } from "./fixture.js";
 
 function addFrontPanelStatus(selection, snapshot, selected = port) {
   if (!selection.ports.includes(selected)) return snapshot;
@@ -111,8 +111,7 @@ test("site Overview shows all named front panels and compact host readings", asy
   expect(query.get("topics").split(",")).toEqual(expect.arrayContaining(["radio", "meters", "resources"]));
   expect(query.get("meter_hz")).toBe("10");
 
-  const scope = page.getByRole("combobox", { name: "Site or port", exact: true });
-  await scope.selectOption(port);
+  await openPortOverview(page);
   await expect(page.getByRole("contentinfo")).toHaveCount(0);
   await expect(main.getByRole("region", { name: "Front panel", exact: true })).toBeVisible();
   await expect(secondPanel).toHaveCount(0);
@@ -216,7 +215,8 @@ test("the front panel presents grouped radio meters and LEDs while configuring",
     .options({ rules: { "color-contrast-enhanced": { enabled: true } } }).analyze();
   expect(accessibility.violations).toEqual([]);
   expect(accessibility.passes.some(rule => rule.id === "color-contrast-enhanced")).toBe(true);
-  await openNavigationPage(page, "Diagnostics");
+  await openNavigationPage(page, "Overview");
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).press("Enter");
   await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeFocused();
   await expect(panel.getByRole("table", { name: "Receive meters", exact: true })).toBeVisible();
 });
@@ -497,6 +497,7 @@ test("Configuration reports a lost front-panel feed once and keeps the operator'
     return cut;
   } });
   await page.route("**/api/v1/status/snapshot/**", route => {
+    if (!new URL(page.url()).searchParams.has("port")) return route.fallback();
     snapshots++;
     return denied ? route.fulfill({ status: 403, json: {} }) : route.fallback();
   });
@@ -504,7 +505,7 @@ test("Configuration reports a lost front-panel feed once and keeps the operator'
   const panel = page.getByRole("region", { name: "Front panel", exact: true });
   const ptt = panel.getByRole("table", { name: "Transmit indicators" }).getByRole("row")
     .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) }).getByRole("cell");
-  const general = page.getByRole("navigation", { name: "Menu", exact: true }).getByRole("button", { name: "General", exact: true });
+  const general = page.getByRole("navigation", { name: "Menu", exact: true }).getByRole("link", { name: "General", exact: true });
   const alert = text => page.getByRole("alert").filter({ hasText: text });
   const interruption = alert("Status feed interrupted.");
   const access = alert("Access to this status view was denied.");
@@ -527,13 +528,13 @@ test("Configuration reports a lost front-panel feed once and keeps the operator'
   await expect(general).toBeFocused();
 
   denied = true;
-  const nav = page.getByRole("navigation");
-  await nav.getByRole("link", { name: "Diagnostics", exact: true }).press("Enter");
+  await openNavigationPage(page, "Overview");
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).press("Enter");
   await expect(access).toHaveCount(1);
   await expect(page.getByRole("heading", { level: 1, name: "Diagnostics" })).toBeFocused();
-  await openNavigationPage(page, "General", "Port settings");
+  await openNavigationPage(page, "General");
   await expect(access).toHaveCount(1);
-  await expect(page.getByRole("heading", { level: 1, name: "General · Port settings" })).toBeFocused();
+  await expect(page.getByRole("heading", { level: 1, name: "General" })).toBeFocused();
   const spoken = await access.evaluate(async warning => {
     const { readStructure } = await import("/test/browser/reader.js");
     return readStructure(warning.parentElement);
@@ -541,7 +542,7 @@ test("Configuration reports a lost front-panel feed once and keeps the operator'
   expect(spoken.join(" ")).toContain("Access to this status view was denied.");
   await expect(ptt).toHaveText("Unavailable");
   const portReads = snapshots;
-  await page.getByRole("combobox", { name: "Site or port" }).selectOption("site");
+  await openNavigationPage(page, "Home");
   await expect(panel).toHaveCount(0);
   await expect(access).toHaveCount(0);
   expect(snapshots).toBe(portReads);

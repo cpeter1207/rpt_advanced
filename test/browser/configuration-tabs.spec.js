@@ -4,6 +4,7 @@ import { installFixture } from './fixture.js';
 async function installNavigationFixture(page) {
   const site = '/api/v1/configuration/site/';
   const rx = site + 'rx/audio/';
+  const radio = site + 'radio/';
   const rxProfile = '/api/v1/profiles/rx-audio/';
   const rxSchema = '/api/v1/schemas/rx-audio/';
   const maintenance = '/api/v1/maintenance/';
@@ -17,10 +18,11 @@ async function installNavigationFixture(page) {
   await installFixture(page, { resources: {
     '/api/v1/': { _links: { 'rpt:site': link(site), describedby: link('/api/v1/openapi.json') } },
     [site]: { configuration: { name: 'Hilltop repeater' }, _links: {
-      'rpt:rx-audio': link(rx), 'rpt:maintenance': link(maintenance),
+      'rpt:rx-audio': link(rx), 'rpt:radio': link(radio), 'rpt:maintenance': link(maintenance),
       'rpt:control': link(rig), 'rpt:interface': link(device), 'rpt:command': link(command),
-      'rpt:sections': [link(rx), link(maintenance), link(rig), link(device), link(command)],
+      'rpt:sections': [link(radio), link(rx), link(maintenance), link(rig), link(device), link(command)],
     } },
+    [radio]: { configuration: {}, _links: {} },
     [command]: { configuration: {}, _links: { self: link(command), 'rpt:credentials': link(credentials) } },
     [credentials]: { meta: { credentials: {}, secrets_state: 'ready' }, _links: { self: link(credentials) } },
     [rxProfile]: { profile: 'rx-audio', _links: { describedby: link(rxSchema) } },
@@ -46,8 +48,10 @@ test('mobile popup navigation leaves the page in place and preserves a lazy sett
   await page.goto('/?view=configuration');
 
   const main = page.getByRole('main');
-  await expect(main.getByRole('heading', { level: 1, name: 'General · Site settings' })).toBeVisible();
-  await expect(main.getByRole('alert')).toHaveText('This action or resource is unavailable.');
+  await expect(main.getByRole('heading', { level: 1, name: 'General' })).toBeVisible();
+  await expect(main.getByRole('heading', { name: 'Site settings', exact: true, level: 2 })).toBeVisible();
+  await expect(main.getByRole('heading', { name: 'Radio mode and timing', exact: true, level: 2 })).toBeVisible();
+  await expect(main.getByRole('alert').filter({ hasText: 'This action or resource is unavailable.' })).toHaveCount(2);
   const layout = async () => [await main.boundingBox(), await page.getByRole('banner').boundingBox()];
   const closedLayout = await layout();
   const menuButton = page.getByRole('button', { name: 'Menu', exact: true });
@@ -68,13 +72,20 @@ test('mobile popup navigation leaves the page in place and preserves a lazy sett
 
   await page.keyboard.press('ArrowDown');
   await expect(item('General')).toBeFocused();
+  await expect(item('General')).toHaveAttribute('href', '?view=configuration');
   await page.keyboard.press('ArrowDown');
   await expect(item('Radio')).toBeFocused();
   await expect(item('Radio')).toHaveAttribute('aria-haspopup', 'menu');
   await page.keyboard.press('ArrowRight');
+  await expect(item('Receive')).toBeFocused();
+  await expect(item('Receive')).toHaveAttribute('aria-haspopup', 'menu');
+  await expect(item('RX audio')).toHaveCount(0);
+  await page.keyboard.press('ArrowRight');
   await expect(item('RX audio')).toBeFocused();
   await expect(item('Back')).toBeVisible();
   expect(await layout()).toEqual(closedLayout);
+  await page.keyboard.press('Escape');
+  await expect(item('Receive')).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(item('Radio')).toBeFocused();
   await expect(item('RX audio')).toHaveCount(0);
@@ -85,14 +96,14 @@ test('mobile popup navigation leaves the page in place and preserves a lazy sett
   await expect(menuButton).toBeFocused();
   await expect(popup).toHaveCount(0);
   await menuButton.press('ArrowUp');
-  await expect(item('Preferences')).toBeFocused();
+  await expect(item('Settings')).toBeFocused();
   await page.keyboard.press('Home');
   await expect(item('Home')).toBeFocused();
   await page.keyboard.press('End');
-  await expect(item('Preferences')).toBeFocused();
+  await expect(item('Settings')).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(popup).toHaveCount(0);
-  await expect(page.getByRole('combobox', { name: 'Site or port' })).toBeFocused();
+  await expect(page.getByRole('link', { name: 'Sign out', exact: true })).toBeFocused();
 
   await menuButton.press('ArrowDown');
   await expect(item('Home')).toBeFocused();
@@ -104,6 +115,7 @@ test('mobile popup navigation leaves the page in place and preserves a lazy sett
   await item('Radio').press('Enter');
   await expect(item('Interface')).toHaveCount(0);
   await expect(item('Rig control')).toHaveCount(0);
+  await item('Receive').press('Enter');
   await expect(item('RX audio')).toHaveAttribute('href', '?view=configuration&task=rx-audio');
   await item('RX audio').press('Enter');
   await expect(page).toHaveURL(/view=configuration&task=rx-audio$/);
@@ -129,7 +141,7 @@ test('mobile popup navigation leaves the page in place and preserves a lazy sett
 
   await page.goto('/?view=configuration&task=interface&part=credentials');
   await expect(page).toHaveURL(/view=configuration$/);
-  await expect(page.getByRole('heading', { level: 1, name: 'General · Site settings' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: 'General' })).toBeVisible();
 });
 
 
@@ -138,34 +150,44 @@ test('desktop configuration categories open a separate menu without moving the p
   const { requested, rx } = await installNavigationFixture(page);
   await page.goto('/?view=configuration');
   const main = page.getByRole('main');
-  await expect(main.getByRole('heading', { name: 'General · Site settings', level: 1 })).toBeVisible();
-  await expect(main.getByRole('alert')).toHaveText('This action or resource is unavailable.');
+  await expect(main.getByRole('heading', { name: 'General', level: 1 })).toBeVisible();
+  await expect(main.getByRole('heading', { name: 'Site settings', exact: true, level: 2 })).toBeVisible();
+  await expect(main.getByRole('heading', { name: 'Radio mode and timing', exact: true, level: 2 })).toBeVisible();
+  await expect(main.getByRole('alert').filter({ hasText: 'This action or resource is unavailable.' })).toHaveCount(2);
   const layout = async () => [await main.boundingBox(), await page.getByRole('banner').boundingBox()];
   const closedLayout = await layout();
   const nav = page.getByRole('navigation', { name: 'Menu', exact: true });
   const radio = nav.getByRole('button', { name: 'Radio', exact: true });
   const popup = page.getByRole('menu');
-  const receiveAudio = popup.getByRole('menuitem', { name: 'RX audio', exact: true });
+  const receive = page.getByRole('menu', { name: 'Radio', exact: true }).getByRole('menuitem', { name: 'Receive', exact: true });
+  const receiveAudio = page.getByRole('menu', { name: 'Receive', exact: true }).getByRole('menuitem', { name: 'RX audio', exact: true });
   await expect(nav.getByRole('link', { name: 'Home', exact: true })).toBeVisible();
   await expect(radio).toHaveAttribute('aria-haspopup', 'menu');
   await expect(popup).toHaveCount(0);
   await radio.press('ArrowDown');
   await expect(radio).toHaveAttribute('aria-expanded', 'true');
+  await expect(receive).toBeFocused();
+  await receive.press('ArrowRight');
   await expect(receiveAudio).toBeFocused();
   expect(await layout()).toEqual(closedLayout);
   expect(requested).not.toContain(rx);
   await receiveAudio.press('Escape');
+  await expect(receive).toBeFocused();
+  await receive.press('Escape');
   await expect(popup).toHaveCount(0);
   await expect(radio).toBeFocused();
   await radio.press('Space');
+  await receive.press('Enter');
   await receiveAudio.press('Enter');
   await expect(popup).toHaveCount(0);
   await expect(page).toHaveURL(/view=configuration&task=rx-audio$/);
   await expect(main.getByRole('heading', { name: 'Radio · RX audio', level: 1 })).toBeFocused();
 
   await radio.press('Enter');
+  await receive.press('Enter');
   await expect(receiveAudio).toHaveAttribute('aria-current', 'page');
   await receiveAudio.press('Escape');
+  await receive.press('Escape');
 
   const automation = nav.getByRole('button', { name: 'Messages & Automation', exact: true });
   const automationPopup = page.getByRole('menu', { name: 'Messages & Automation', exact: true });

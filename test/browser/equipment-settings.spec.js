@@ -91,8 +91,10 @@ for (const fixture of fixtures) {
     });
 
     await page.goto('/?view=configuration');
-    const panel = await openConfigurationTask(page, 'Equipment', fixture.task);
-    await expect(panel.getByRole('heading', { name: fixture.key, exact: true })).toBeVisible();
+    const list = await openConfigurationTask(page, 'Equipment', fixture.task);
+    await list.getByRole('button', { name: new RegExp('^Edit.*' + fixture.key) }).press('Enter');
+    const panel = page.getByRole('dialog', { name: fixture.key, exact: true });
+    await expect(panel).toBeVisible();
     await fixture.verify(panel);
     const checkbox = typeof fixture.before === 'boolean';
     const control = panel.getByRole(checkbox ? 'checkbox' : 'spinbutton', { name: fixture.control, exact: true });
