@@ -278,7 +278,7 @@ def form_body(state, token, rejected):
 <h1>Repeater sign-in</h1>
 {warning}
 <form method="post" action="{CALLBACK}?{urlencode({"state": state})}">
-<p><label>Linux username <input name="username" autocomplete="username" required></label></p>
+<p><label>Username <input name="username" autocomplete="username" required></label></p>
 <p><label>Password <input type="password" name="password" autocomplete="current-password" required></label></p>
 <input type="hidden" name="csrf" value="{token}">
 <button type="submit">Sign in</button>

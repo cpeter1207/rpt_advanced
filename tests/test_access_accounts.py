@@ -73,6 +73,7 @@ class ManagedAccounts(unittest.TestCase):
             handler.show("sign-in-state")
         headers, _, form = handler.wfile.getvalue().decode().partition("\r\n\r\n")
         self.assertIn("Referrer-Policy: strict-origin", headers.splitlines())
+        self.assertIn('<label>Username <input name="username"', form)
         self.assertIn('name="password" autocomplete="current-password"', form)
         self.assertIn('name="csrf" value="csrf-test"', form)
         self.assertNotIn('Authorization', form)
