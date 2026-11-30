@@ -2,9 +2,9 @@
 """Render one English SLT utterance as mono 16 kHz signed little-endian PCM."""
 
 import argparse
-from array import array
 import ctypes as c
 import sys
+from array import array
 
 MODEL = "/opt/rpt-advanced-tts/voices/flite-slt"
 RATE = 16_000
@@ -48,14 +48,20 @@ def synthesize(text, stretch):
     if not voice:
         raise SystemExit("Flite SLT is unavailable")
     try:
-        flite.flite_feat_set_float(voice.contents.features, b"duration_stretch", stretch)
+        flite.flite_feat_set_float(
+            voice.contents.features, b"duration_stretch", stretch
+        )
         wave = flite.flite_text_to_wave(text, voice)
         if not wave:
             raise SystemExit("Flite synthesis failed")
         try:
             output = wave.contents
-            if (output.sample_rate != RATE or output.num_channels != 1
-                    or not 0 < output.num_samples <= MAX_SAMPLES or not output.samples):
+            if (
+                output.sample_rate != RATE
+                or output.num_channels != 1
+                or not 0 < output.num_samples <= MAX_SAMPLES
+                or not output.samples
+            ):
                 raise SystemExit("Unexpected Flite PCM format or duration")
             pcm = c.string_at(output.samples, output.num_samples * 2)
         finally:

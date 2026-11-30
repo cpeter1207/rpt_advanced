@@ -1,14 +1,17 @@
 """Isolated account-helper privilege and lifecycle checks."""
+
 import importlib.util
+import tempfile
+import unittest
 from io import BytesIO
 from pathlib import Path
-import tempfile
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
-SPEC = importlib.util.spec_from_file_location("accounts", ROOT / "debian/accounts/service.py")
+SPEC = importlib.util.spec_from_file_location(
+    "accounts", ROOT / "debian/accounts/service.py"
+)
 ACCOUNTS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ACCOUNTS)
 
@@ -21,7 +24,9 @@ class ManagedAccounts(unittest.TestCase):
         self.users = {"owner": SimpleNamespace(pw_uid=1000, pw_gid=1000)}
         fixtures = (
             patch.object(ACCOUNTS, "lookup", self.users.get),
-            patch.object(ACCOUNTS, "has_root_role", lambda name, _gid: name == "promoted"),
+            patch.object(
+                ACCOUNTS, "has_root_role", lambda name, _gid: name == "promoted"
+            ),
         )
         self.lookup = fixtures[0].start()
         fixtures[1].start()
@@ -39,15 +44,25 @@ class ManagedAccounts(unittest.TestCase):
 
     def test_create_reset_delete_without_touching_protected_accounts(self):
         with patch.object(ACCOUNTS, "command", self.command):
-            self.assertEqual(self.accounts.perform({"op": "get", "username": "owner"})["managed"], False)
+            self.assertEqual(
+                self.accounts.perform({"op": "get", "username": "owner"})["managed"],
+                False,
+            )
             with self.assertRaisesRegex(ACCOUNTS.AccountError, "protected"):
                 self.accounts.perform({"op": "delete", "username": "owner"})
-            created = self.accounts.perform({"op": "create", "username": "operator", "password": "test-only"})
+            created = self.accounts.perform(
+                {"op": "create", "username": "operator", "password": "test-only"}
+            )
             self.assertEqual(created, {"username": "operator", "managed": True})
-            self.accounts.perform({"op": "password", "username": "operator", "password": "test-reset"})
+            self.accounts.perform(
+                {"op": "password", "username": "operator", "password": "test-reset"}
+            )
             self.accounts.perform({"op": "delete", "username": "operator"})
             self.assertIsNone(self.users.get("operator"))
-            self.assertEqual(self.accounts.perform({"op": "list"}), [{"username": "owner", "managed": False}])
+            self.assertEqual(
+                self.accounts.perform({"op": "list"}),
+                [{"username": "owner", "managed": False}],
+            )
 
     def test_invalid_target_and_preexisting_user_never_run_command(self):
         self.users["ordinary"] = SimpleNamespace(pw_uid=1002, pw_gid=1002)
@@ -76,7 +91,7 @@ class ManagedAccounts(unittest.TestCase):
         self.assertIn('<label>Username <input name="username"', form)
         self.assertIn('name="password" autocomplete="current-password"', form)
         self.assertIn('name="csrf" value="csrf-test"', form)
-        self.assertNotIn('Authorization', form)
+        self.assertNotIn("Authorization", form)
 
 
 if __name__ == "__main__":

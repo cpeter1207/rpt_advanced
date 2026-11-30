@@ -1,10 +1,10 @@
 #!/usr/bin/python3 -I
 """Render a controller utterance using a separately supplied DECtalk engine."""
+
 import os
 import re
 import sys
 import unicodedata
-
 
 MODEL = "/opt/rpt-advanced-tts/voices/dectalk-en-US"
 ENGINE = "/opt/rpt-advanced-tts/dectalk"
@@ -13,7 +13,12 @@ SAY = ENGINE + "/bin/say"
 
 def main():
     args = sys.argv[1:]
-    if len(args) != 5 or args[:4] != ["--model", MODEL, "--output_raw", "--length_scale"]:
+    if len(args) != 5 or args[:4] != [
+        "--model",
+        MODEL,
+        "--output_raw",
+        "--length_scale",
+    ]:
         return 2
     if not re.fullmatch(r"[0-9]{3}\.[0-9]{6}", args[4]):
         return 2
@@ -28,7 +33,9 @@ def main():
     # Restrict to the engine's input repertoire before escaping DECtalk commands.
     text = text.encode("cp1252", "replace").decode("cp1252")
     text = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in text)
-    text = " ".join(text.replace("[", " left bracket ").replace("]", " right bracket ").split())
+    text = " ".join(
+        text.replace("[", " left bracket ").replace("]", " right bracket ").split()
+    )
     if not text:
         return 2
 
@@ -40,8 +47,11 @@ def main():
     with open(os.devnull, "wb") as quiet:
         os.dup2(quiet.fileno(), 2)
     os.chdir(ENGINE)
-    os.execve(SAY, [SAY, "-r", str(rate), "-e", "1", "-fo", "stdout:raw", "-"],
-              {"LC_ALL": "C.UTF-8", "LD_LIBRARY_PATH": ENGINE + "/lib"})
+    os.execve(
+        SAY,
+        [SAY, "-r", str(rate), "-e", "1", "-fo", "stdout:raw", "-"],
+        {"LC_ALL": "C.UTF-8", "LD_LIBRARY_PATH": ENGINE + "/lib"},
+    )
 
 
 if __name__ == "__main__":

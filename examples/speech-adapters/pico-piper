@@ -3,19 +3,37 @@
 
 import argparse
 import ctypes as C
-import os
 import re
 import sys
 import time
 
 MODEL = "/opt/rpt-advanced-tts/voices/picotts-en-US"
-LOCALE_FILES = (b"/usr/share/pico/lang/en-US_ta.bin", b"/usr/share/pico/lang/en-US_lh0_sg.bin")
+LOCALE_FILES = (
+    b"/usr/share/pico/lang/en-US_ta.bin",
+    b"/usr/share/pico/lang/en-US_lh0_sg.bin",
+)
 VOICE = b"en-US"
 MAX_TEXT = 65536
 MAX_PCM_BYTES = 16000 * 2 * 600  # Ten minutes for one utterance.
 IDLE, BUSY, PCM16 = 200, 201, 1
 
-DIGIT_WORDS = dict(zip("0123456789", "zero one two three four five six seven eight nine".split()))
+DIGIT_WORDS = dict(
+    zip(
+        "0123456789",
+        [
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+        ],
+    )
+)
 COMMA_SPELLING = re.compile(r"\b[a-z0-9](?:,[a-z0-9])+\b", re.IGNORECASE | re.ASCII)
 
 
@@ -35,7 +53,9 @@ def speech_input(scale, raw):
     # Controller messages use commas to spell node IDs and callsigns.
     text = re.sub(r"\b(node),(?=[0-9])", r"\1 ", text, flags=re.IGNORECASE)
     text = COMMA_SPELLING.sub(
-        lambda spelling: " ".join(DIGIT_WORDS.get(char, char) for char in spelling[0].split(",")),
+        lambda spelling: " ".join(
+            DIGIT_WORDS.get(char, char) for char in spelling[0].split(",")
+        ),
         text,
     )
     text = re.sub(r"[^\S\r\n]+", " ", text).strip()
@@ -44,7 +64,7 @@ def speech_input(scale, raw):
     # Recover the controller's integer speech percentage from its reciprocal,
     # rounded to the nearest percent. Pico absolute speed accepts 20..500.
     speed = min(500, max(20, (100_000_000 + millionths // 2) // millionths))
-    return f'<speed level="{speed}">{text}</speed>'.encode("utf-8") + b"\0"
+    return f'<speed level="{speed}">{text}</speed>'.encode() + b"\0"
 
 
 def load_pico():
@@ -82,7 +102,7 @@ def render(lib, engine, text):
     deadline = time.monotonic() + 30
     while offset < len(text):
         # The API takes a signed 16-bit length and may accept a partial input.
-        chunk = text[offset:offset + 4096]
+        chunk = text[offset : offset + 4096]
         accepted = C.c_int16()
         check(lib.pico_putTextUtf8, engine, chunk, len(chunk), C.byref(accepted))
         if not 0 <= accepted.value <= len(chunk):
@@ -93,11 +113,17 @@ def render(lib, engine, text):
             if time.monotonic() >= deadline:
                 raise RuntimeError("speech synthesis timed out")
             received, kind = C.c_int16(), C.c_int16()
-            state = lib.pico_getData(engine, output, len(output), C.byref(received), C.byref(kind))
+            state = lib.pico_getData(
+                engine, output, len(output), C.byref(received), C.byref(kind)
+            )
             if state not in (IDLE, BUSY):
                 raise RuntimeError(f"pico_getData failed ({state})")
             size = received.value
-            if not 0 <= size <= len(output) or size % 2 or (size and kind.value != PCM16):
+            if (
+                not 0 <= size <= len(output)
+                or size % 2
+                or (size and kind.value != PCM16)
+            ):
                 raise RuntimeError("unexpected Pico output")
             if size:
                 total += size
@@ -150,6 +176,9 @@ if __name__ == "__main__":
     except (OSError, ValueError, RuntimeError) as error:
         # No radio text is echoed on failures. UnicodeDecodeError includes the
         # byte position, so keep it distinct from generic operating errors.
-        print("pico-piper:", type(error).__name__ if isinstance(error, UnicodeError) else error,
-              file=sys.stderr)
+        print(
+            "pico-piper:",
+            type(error).__name__ if isinstance(error, UnicodeError) else error,
+            file=sys.stderr,
+        )
         sys.exit(1)
