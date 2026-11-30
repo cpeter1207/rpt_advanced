@@ -21,7 +21,6 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
   const shortcutControl = useRef(null)
   const title = useId()
   const shortcutHelp = useId()
-  const holdHelp = useId()
   const [hold] = useState(() => createTalkHold(() => owner.current))
   const [shortcut, setShortcut] = useState(loadShortcut)
   const [recordingShortcut, setRecordingShortcut] = useState(false)
@@ -241,7 +240,7 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
           {t("radio-enable-microphone")}
         </button></p>}
       </>}
-      <p hidden={compact || !connected} id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
+      <p hidden={compact || !connected}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
       <div className={compact ? "radio-footer-controls" : undefined}>
         {compact && talkConnected && portName && <p className="radio-footer-status">{t("radio-footer-connected", { name: portName })}</p>}
         {!compact && (available || canDisconnect) && <button ref={connectionControl} type="button"
@@ -252,7 +251,7 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
           {t(compact ? "console-expand-radio" : "console-minimize-radio")}
         </button>}
         <div role="application" className={compact ? "radio-footer-ptt" : undefined} aria-label={t("radio-ptt-keys")}><button ref={talkControl} type="button" className="radio-talk-control"
-          disabled={!talkConnected} aria-disabled={!talkEnabled} aria-describedby={talkEnabled && toggleTalk ? holdHelp : undefined} data-engaged={stop || undefined}
+          disabled={!talkConnected} aria-disabled={!talkEnabled} data-engaged={stop || undefined}
           aria-pressed={toggleTalk ? stop && hold.owns("toggle") : undefined}
           aria-keyshortcuts={talkEnabled && !recordingShortcut && shortcut ? shortcut : undefined}
           onPointerDown={event => {
