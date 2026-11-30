@@ -233,6 +233,9 @@ summary {
 .config-collection > :is(label, button) { margin-inline-end: .55rem; }
 .config-collection > label > select { max-inline-size: calc(100% - .4em - .55rem); }
 .config-settings-editor { min-inline-size: 0; overflow-wrap: anywhere; }
+.config-audio-chain th:first-child { inline-size: 30%; }
+.config-stage-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+.console-main .config-stage-actions button + button { margin-inline-start: 0; }
 .config-resource-parts { display: flex; flex-wrap: wrap; gap: .45rem; margin-block-end: .65rem; }
 .config-resource-parts button[aria-pressed="true"] {
   background: var(--primary-container);

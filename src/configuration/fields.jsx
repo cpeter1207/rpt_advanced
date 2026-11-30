@@ -2,6 +2,7 @@ import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState 
 import { ctcssTonePresets } from '../generated/mapping.js';
 import { activeObjectSchema, objectProperties, actionVariants, fieldDefault, fieldsAt, isObject, pendingSettingDefault, pointer, scalarVariants, schemaNode } from './authoring.js';
 
+import { AudioChain, processingStages } from './audio-chain.jsx';
 import { publicSettingPreview, publicSettingText } from './presentation.js';
 
 // Standard DCS presets. The active provider validates any exact code entered.
@@ -414,6 +415,7 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   const entries = context.direct && removableMap
     ? draftKeys : [...new Set([...draftKeys, ...Object.keys(effective ?? {})])];
   const fields = [...objectProperties(active, entries)];
+  const chain = processingStages(active, context, path);
   if (profile === 'event' && path.length === 0) {
     const start = fields.findIndex(([key]) => key === 'start');
     const end = fields.findIndex(([key]) => key === 'end');
@@ -439,6 +441,13 @@ function ObjectFields({ schema, value, effective, context, path, update, skipAct
   }
   return <>
     {fields.map(([key, node]) => {
+      if (chain) {
+        if (key === 'stage_order') return <AudioChain key={key} layout={chain} schema={active} path={path}
+          value={value} effective={effective} context={context} renderSettings={(stage, edit) =>
+            <ObjectFields schema={schemaNode(root, active.properties[stage])} path={[...path, stage]}
+              value={value?.[stage]} effective={effective?.[stage]} context={{ ...context, update: edit }} update={edit} />} />;
+        if (chain.movable.includes(key) || chain.before.includes(key) || chain.after.includes(key)) return null;
+      }
       if ((skipAction && key === 'action') || (hideEnd && key === 'end')) return null;
       const tokens = [...path, key];
       if (context.showSetting?.(tokens) === false) return null;
