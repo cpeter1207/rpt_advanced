@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "./runner.js";
-import { installFixture, port } from "./fixture.js";
+import { installFixture, openNavigationPage, port } from "./fixture.js";
 
 function addFrontPanelStatus(selection, snapshot, selected = port) {
   if (!selection.ports.includes(selected)) return snapshot;
@@ -505,7 +505,7 @@ test("Configuration reports a lost front-panel feed once and keeps the operator'
   const panel = page.getByRole("region", { name: "Front panel", exact: true });
   const ptt = panel.getByRole("table", { name: "Transmit indicators" }).getByRole("row")
     .filter({ has: page.getByRole("rowheader", { name: "PTT", exact: true }) }).getByRole("cell");
-  const general = page.getByRole("tab", { name: "General", exact: true });
+  const general = page.getByRole("navigation", { name: "Menu", exact: true }).getByRole("button", { name: "General", exact: true });
   const alert = text => page.getByRole("alert").filter({ hasText: text });
   const interruption = alert("Status feed interrupted.");
   const access = alert("Access to this status view was denied.");
@@ -532,9 +532,9 @@ test("Configuration reports a lost front-panel feed once and keeps the operator'
   await nav.getByRole("link", { name: "Diagnostics", exact: true }).press("Enter");
   await expect(access).toHaveCount(1);
   await expect(page.getByRole("heading", { level: 1, name: "Diagnostics" })).toBeFocused();
-  await nav.getByRole("link", { name: "Configuration", exact: true }).press("Enter");
+  await openNavigationPage(page, "General", "Port settings");
   await expect(access).toHaveCount(1);
-  await expect(page.getByRole("heading", { level: 1, name: "Configuration" })).toBeFocused();
+  await expect(page.getByRole("heading", { level: 1, name: "General · Port settings" })).toBeFocused();
   const spoken = await access.evaluate(async warning => {
     const { readStructure } = await import("/test/browser/reader.js");
     return readStructure(warning.parentElement);

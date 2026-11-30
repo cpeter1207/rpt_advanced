@@ -121,7 +121,7 @@ test('scan lists require explicit memory numbers and preserve inherited map and 
 
 test('clearing regional scan priority preserves the list after one port save', async ({ page }) => {
   const calls = await scanLists(page);
-  const panel = page.getByRole('tabpanel', { name: 'Memories & Scans', exact: true });
+  const panel = page.getByRole('main').locator('.workspace-page');
   const regional = panel.getByRole('group', { name: 'regional', exact: true });
   const priority = regional.getByRole('spinbutton', { name: 'Priority', exact: true });
   const save = panel.getByRole('button', { name: 'Save', exact: true });
@@ -170,7 +170,7 @@ test('clearing a scan priority override restores the site value on leaving the f
 
 test('removing a local named scan list preserves its sibling and saves only the selected list', async ({ page }) => {
   const calls = await scanLists(page);
-  const panel = page.getByRole('tabpanel', { name: 'Memories & Scans', exact: true });
+  const panel = page.getByRole('main').locator('.workspace-page');
   const regional = panel.getByRole('group', { name: 'regional', exact: true });
   const sibling = panel.getByRole('group', { name: inheritedName, exact: true });
   const writes = [];

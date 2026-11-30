@@ -1,5 +1,5 @@
 import { expect, test } from './runner.js';
-import { installFixture, openConfigurationTask, port } from './fixture.js';
+import { installFixture, openConfigurationTask, openNavigationPage, port } from './fixture.js';
 
 const mount = '/api/v1';
 const ports = mount + '/configuration/ports/';
@@ -147,7 +147,7 @@ test('preview applies sparse settings and Reset, while Save makes one durable wr
   expect(requests.map(request => request.method)).toEqual(['PUT', 'PUT', 'PUT']);
 });
 
-test('discard and tab navigation restore preview, retaining a hidden draft without reapplying it', async ({ page }) => {
+test('discard and settings navigation restore preview, retaining a hidden draft without reapplying it', async ({ page }) => {
   const { panel, requests, patches } = await installPreview(page);
   const gain = panel.getByRole('spinbutton', gainLabel);
   const active = panel.getByText('Preview active', { exact: true });
@@ -160,7 +160,7 @@ test('discard and tab navigation restore preview, retaining a hidden draft witho
 
   await gain.fill('-6');
   await expect(active).toBeVisible();
-  await page.getByRole('tab', { name: 'General', exact: true }).click();
+  await openNavigationPage(page, 'General', 'Port settings');
   await expect.poll(() => requests.length).toBe(4);
   expect(requests[3]).toMatchObject({ method: 'DELETE', member: requests[2].member, match: '"preview-2"' });
   await openConfigurationTask(page, 'Radio & Audio', 'RX audio');

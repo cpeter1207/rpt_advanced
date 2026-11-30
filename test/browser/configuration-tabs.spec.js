@@ -1,7 +1,7 @@
 import { expect, test } from './runner.js';
 import { installFixture } from './fixture.js';
 
-test('configuration tabs select on Enter, load on demand and keep an edited draft', async ({ page }) => {
+test('mobile navigation uses disclosures, loads only the selected settings and restores a draft', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   const site = '/api/v1/configuration/site/';
   const rx = site + 'rx/audio/';
@@ -36,66 +36,58 @@ test('configuration tabs select on Enter, load on demand and keep an edited draf
   }));
   await page.goto('/?view=configuration');
 
-  const tabs = page.getByRole('tablist', { name: 'Configuration tasks' });
-  const general = tabs.getByRole('tab', { name: 'General', exact: true });
-  const radio = tabs.getByRole('tab', { name: 'Radio', exact: true });
-  await expect(tabs.getByRole('tab')).toHaveCount(2);
-  await expect(general).toHaveAttribute('aria-selected', 'true');
-  await general.focus();
-  for (const [key, focused, other] of [
-    ['ArrowLeft', radio, general],
-    ['ArrowRight', general, radio],
-    ['ArrowRight', radio, general],
-    ['ArrowLeft', general, radio],
-  ]) {
-    await page.keyboard.press(key);
-    await expect(focused).toBeFocused();
-    await expect(focused).toHaveAttribute('tabindex', '0');
-    await expect(other).toHaveAttribute('tabindex', '-1');
-    await expect(general).toHaveAttribute('aria-selected', 'true');
-    await expect(radio).toHaveAttribute('aria-selected', 'false');
-  }
-  await expect(page.getByRole('tabpanel', { name: 'General' })).toBeVisible();
+  const nav = page.getByRole('navigation', { name: 'Menu', exact: true });
+  const menu = nav.getByRole('button', { name: 'Menu', exact: true });
+  await expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await menu.press('Enter');
+  await expect(menu).toHaveAttribute('aria-expanded', 'true');
+  const general = nav.getByRole('button', { name: 'General', exact: true });
+  const radio = nav.getByRole('button', { name: 'Radio', exact: true });
+  const receiveAudio = nav.getByRole('link', { name: 'RX audio', exact: true });
+  await expect(general).toBeVisible();
+  await expect(nav.getByRole('link', { name: 'Configuration', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('tablist')).toHaveCount(0);
+  await expect(radio).toHaveAttribute('aria-expanded', 'false');
+  await expect(receiveAudio).toHaveCount(0);
   expect(requested).not.toContain(rx);
-  await page.keyboard.press('End');
+
+  await radio.press('Enter');
+  await expect(radio).toHaveAttribute('aria-expanded', 'true');
   await expect(radio).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(radio).toHaveAttribute('aria-selected', 'true');
-  const radioPanel = page.getByRole('tabpanel', { name: 'Radio' });
-  await expect(radioPanel.getByRole('option', { name: /^(Interface|Rig control)$/ })).toHaveCount(0);
-  await radio.press('Tab');
-  await expect(radioPanel).toBeFocused();
-  const input = radioPanel.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
+  await expect(receiveAudio).toBeVisible();
+  await receiveAudio.press('Escape');
+  await expect(radio).toHaveAttribute('aria-expanded', 'false');
+  await expect(radio).toBeFocused();
+  await expect(receiveAudio).toHaveCount(0);
+  await radio.press('Space');
+  await expect(nav.getByRole('link', { name: /^(Interface|Rig control)$/ })).toHaveCount(0);
+  for (const target of [menu, general, radio, receiveAudio]) {
+    const box = await target.boundingBox();
+    expect(box?.width).toBeGreaterThanOrEqual(48);
+    expect(box?.height).toBeGreaterThanOrEqual(48);
+  }
+  await receiveAudio.press('Enter');
+  await expect(page).toHaveURL(/view=configuration&task=rx-audio$/);
+  await expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.getByRole('heading', { level: 1, name: 'Radio · RX audio', exact: true })).toBeFocused();
+  const input = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   await expect(input).toHaveValue('-4');
   await input.fill('-12');
 
-  await radio.focus();
-  await page.keyboard.press('Home');
-  await expect(general).toBeFocused();
-  await expect(radio).toHaveAttribute('aria-selected', 'true');
+  await page.goBack();
+  await expect(page).toHaveURL(/view=configuration$/);
+  await expect(input).toHaveCount(0);
+  await page.goForward();
+  await expect(page.getByRole('heading', { level: 1, name: 'Radio · RX audio', exact: true })).toBeFocused();
   await expect(input).toHaveValue('-12');
-  await page.keyboard.press('Space');
-  await expect(general).toHaveAttribute('aria-selected', 'true');
-  await expect(radioPanel).toHaveCount(0);
-  await expect(page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true })).toHaveCount(0);
-  await page.keyboard.press('End');
-  await expect(radio).toBeFocused();
-  await expect(general).toHaveAttribute('aria-selected', 'true');
-  await page.keyboard.press('Space');
-  await expect(radio).toHaveAttribute('aria-selected', 'true');
-  await expect(input).toHaveValue('-12');
-  await expect(page.getByRole('tabpanel')).toHaveCount(1);
   expect(requested.filter(path => path === rx)).toHaveLength(1);
   expect(requested).not.toContain(maintenance);
   expect(requested).not.toContain(rig);
   expect(requested).not.toContain(device);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
-  const menu = page.getByRole('navigation').getByRole('button', { name: 'Menu', exact: true });
-  const scope = page.getByRole('combobox', { name: 'Site or port' });
-  for (const target of [menu, scope, general, radio, input]) {
-    const box = await target.boundingBox();
-    expect(box.width).toBeGreaterThanOrEqual(48);
-    expect(box.height).toBeGreaterThanOrEqual(48);
-  }
   expect(await page.locator('meta[name="viewport"]').getAttribute('content')).toContain('viewport-fit=cover');
+
+  await page.goto('/?view=configuration&task=interface&part=credentials');
+  await expect(page).toHaveURL(/view=configuration$/);
+  await expect(page.getByRole('heading', { level: 1, name: 'General · Site settings' })).toBeVisible();
 });

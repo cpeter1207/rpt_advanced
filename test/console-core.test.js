@@ -83,6 +83,17 @@ test("deep links keep exact scope UUIDs and a recoverable view", () => {
   assert.deepEqual(readLocation(locationFor({ view: "configuration", scope: "site" })), { view: "configuration", scope: "site" });
 });
 
+test("configuration links round-trip their settings page and credential section", () => {
+  const route = { view: "configuration", scope: uuid, task: "command", part: "credentials" };
+  assert.equal(locationFor(route), "?view=configuration&task=command&part=credentials&port=" + uuid);
+  assert.deepEqual(readLocation(locationFor(route)), route);
+  assert.deepEqual(readLocation("?view=configuration&task=extra&part=credentials"), { view: "configuration", scope: "site" });
+  assert.deepEqual(readLocation("?view=configuration&task=rx-audio&part=extra"),
+    { view: "configuration", scope: "site", task: "rx-audio" });
+  assert.deepEqual(readLocation("?view=diagnostics&task=rx-audio"),
+    { view: "diagnostics", scope: "site" });
+});
+
 test("console discovery follows HAL rather than synthesizing URLs", async () => {
   const resources = new Map([
     ["/api/v1/", { _links: { "rpt:site": { href: "site" }, "rpt:ports": { href: "ports" }, "rpt:status": { href: "observe" } } }],

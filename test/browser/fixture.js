@@ -36,15 +36,37 @@ export async function installFixture(page, { statusSnapshot, resources: extraRes
 }
 
 
-// Open the named operator task, then select its settings only when it offers a choice.
-export async function openConfigurationTask(page, tab, settings) {
-  await page.getByRole('tab', { name: tab, exact: true }).click();
-  const panel = page.getByRole('tabpanel', { name: tab, exact: true });
-  if (settings) {
-    const picker = panel.getByRole('combobox', { name: 'Settings to edit', exact: true });
-    const heading = panel.getByRole('heading', { name: settings, exact: true });
-    await picker.or(heading).first().waitFor();
-    if (await picker.count()) await picker.selectOption({ label: settings });
+const familyNames = {
+  'Radio & Audio': 'Radio',
+  'Link & Phone Accounts': 'Links and Phone Patch',
+};
+const taskNames = { 'Permanent groups': 'Permanent Connections' };
+
+/** Navigate through the visible disclosures and activate one ordinary page link. */
+export async function openNavigationPage(page, ...path) {
+  const navigation = page.getByRole('navigation', { name: 'Menu', exact: true });
+  const menu = navigation.getByRole('button', { name: 'Menu', exact: true });
+  if (await menu.isVisible() && await menu.getAttribute('aria-expanded') === 'false') {
+    await menu.press('Enter');
   }
-  return panel;
+  let group = navigation;
+  for (const name of path.slice(0, -1)) {
+    const parent = group.getByRole('button', { name, exact: true });
+    if (await parent.getAttribute('aria-expanded') === 'false') await parent.press('Enter');
+    const controls = await parent.getAttribute('aria-controls');
+    if (controls) group = navigation.locator('[id=' + JSON.stringify(controls) + ']');
+  }
+  await group.getByRole('link', { name: path.at(-1), exact: true }).press('Enter');
+  return page.getByRole('main').locator('.workspace-page');
+}
+
+/** Keep settings workflow fixtures focused on their authored HAL resources. */
+export async function openConfigurationTask(page, family, settings) {
+  const parent = familyNames[family] ?? family;
+  if (family === 'Link & Phone Accounts') {
+    const panel = await openNavigationPage(page, parent, 'Accounts');
+    await panel.getByRole('button', { name: new RegExp('^Edit.*' + settings) }).click();
+    return page.getByRole('dialog');
+  }
+  return openNavigationPage(page, parent, taskNames[settings] ?? settings);
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { installFixture, openConfigurationTask } from './fixture.js';
+import { installFixture, openConfigurationTask, openNavigationPage } from './fixture.js';
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';
@@ -191,7 +191,7 @@ test('saving the site name updates the header and title from controller readback
   const name = panel.getByRole('textbox', { name: 'Site display name', exact: true });
   const banner = page.getByRole('banner');
   await expect(name).toHaveValue('Fixture station');
-  await expect(page).toHaveTitle('Configuration | Fixture station');
+  await expect(page).toHaveTitle('General · Site settings | Fixture station');
 
   const draftName = 'Fixture  station annex';
   const savedName = 'Fixture station annex';
@@ -207,14 +207,14 @@ test('saving the site name updates the header and title from controller readback
   await expect(name).toHaveValue(savedName);
   await expect(banner.getByText(savedName, { exact: true })).toBeVisible();
   await expect(page.getByText(/Editing .*Fixture station annex/)).toBeVisible();
-  await expect(page).toHaveTitle('Configuration | ' + savedName);
+  await expect(page).toHaveTitle('General · Site settings | ' + savedName);
   await expect(page.getByText(/Desired revision.*fixture-2.*was saved/)).toHaveCount(1);
   expect(calls).toEqual([{
     method: 'PATCH', pathname: sitePath, etag: validator(1), csrf: undefined,
     body: [{ op: 'replace', path: '/configuration/name', value: draftName }],
   }]);
-  await page.getByRole('link', { name: 'Overview', exact: true }).click();
-  await expect(page).toHaveTitle('Overview | ' + savedName);
+  await openNavigationPage(page, 'Home');
+  await expect(page).toHaveTitle('Home | ' + savedName);
 });
 
 for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controller ports']]) {
@@ -233,11 +233,15 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
 
     const url = '/?view=configuration' + (scopeId === 'site' ? '' : '&port=' + portId);
     await page.goto(url);
-    const panel = await openConfigurationTask(page, 'General', settings);
+    const workspace = await openConfigurationTask(page, 'General', settings);
+    const fromCollection = scopeId === 'site';
+    if (fromCollection) await workspace.getByRole('button', { name: /^Edit.*Fixture port/ }).click();
+    const panel = fromCollection ? page.getByRole('dialog') : workspace;
     const name = panel.getByRole('textbox', { name: 'Port display name', exact: true });
-    const scope = page.getByRole('combobox', { name: 'Site or port', exact: true });
-    const oldLabel = scope.getByRole('option', { name: /Fixture port/ });
-    const newLabel = scope.getByRole('option', { name: /North ridge port/ });
+    const scope = page.getByRole('combobox', { name: 'Site or port', exact: true, includeHidden: true });
+    const oldLabel = scope.getByRole('option', { name: /Fixture port/, includeHidden: true });
+    const newLabel = scope.getByRole('option', { name: /North ridge port/, includeHidden: true });
+    const operatorFocus = fromCollection ? panel.getByRole('button', { name: 'Close', exact: true }) : scope;
     await expect(oldLabel).toHaveAttribute('value', portId);
     await expect(name).toHaveValue('Fixture port');
     if (scopeId === portId) await expect.poll(() => requested.filter(path => path === portStatusPath).length).toBe(1);
@@ -249,7 +253,7 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
     try {
       await panel.getByRole('button', { name: 'Save', exact: true }).press('Enter');
       await expect.poll(() => requested.slice(beforeSave).includes(portPath)).toBe(true);
-      await scope.focus();
+      await operatorFocus.focus();
       await expect(oldLabel).toHaveAttribute('value', portId);
     } finally {
       readback.resolve();
@@ -259,10 +263,10 @@ for (const [scopeId, settings] of [[portId, 'Port settings'], ['site', 'Controll
     await expect(newLabel).toHaveAttribute('value', portId);
     await expect(oldLabel).toHaveCount(0);
     await expect(scope).toHaveValue(scopeId);
-    await expect(scope).toBeFocused();
-    await expect(page).toHaveURL(new URL(url, page.url()).href);
-    await expect(page).toHaveTitle('Configuration | Fixture station');
-    if (scopeId === 'site') await expect(panel.getByRole('heading', { name: 'North ridge port', exact: true })).toBeVisible();
+    await expect(operatorFocus).toBeFocused();
+    await expect(page).toHaveURL(new URL(fromCollection ? '/?view=configuration&task=ports' : url, page.url()).href);
+    await expect(page).toHaveTitle('General · ' + settings + ' | Fixture station');
+    if (fromCollection) await expect(panel).toHaveAccessibleName('North ridge port');
     else await expect(page.getByText(/Editing .*North ridge port/)).toBeVisible();
     expect(requested.slice(beforeSave).filter(path => [portsPath, portPath, portStatusPath].includes(path))).toEqual([portPath]);
     expect(calls).toEqual([{
@@ -499,9 +503,8 @@ test('a save with uncertain durability can be checked against current settings w
     { exact: true });
   await expect(warning).toBeFocused();
   await expect(page.getByText(/Desired revision.*was saved/)).toHaveCount(0);
-  await page.getByRole('link', { name: 'Overview', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
-  await page.getByRole('link', { name: 'Configuration', exact: true }).click();
+  await openNavigationPage(page, 'Home');
+  await expect(page.getByRole('heading', { name: 'Home', exact: true })).toBeVisible();
   const panel = await openConfigurationTask(page, 'Radio & Audio', 'RX audio');
   await expect(panel.getByRole('checkbox', { name: 'Enable receive audio', exact: true })).not.toBeChecked();
   await expect(panel.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
@@ -750,7 +753,7 @@ test('create and remove a port through the advertised collection and member', as
   await expect(page.getByText(/Desired revision.*fixture-2/)).toHaveCount(1);
   expect(calls).toEqual([{ method: 'POST', pathname: portsPath, etag: '"fixture-1"',
     body: { key: 'two meters', configuration: { name: 'Two meter repeater', inherit_from: 'site' } } }]);
-  const port = page.getByRole('heading', { name: 'Two meter repeater' });
+  const port = page.getByRole('button', { name: /^Edit.*Two meter repeater/ });
   const scope = page.getByRole('combobox', { name: 'Site or port' });
   const option = scope.getByRole('option', { name: /Two meter repeater/ });
   await expect(port).toBeVisible();
@@ -758,7 +761,8 @@ test('create and remove a port through the advertised collection and member', as
   await expect(option).toContainText('two meters');
   await expect(scope).toHaveValue('site');
   await expect(page.getByRole('button', { name: 'Add port', exact: true })).toBeFocused();
-  await page.getByRole('button', { name: 'Remove resource' }).click();
+  await port.click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove resource', exact: true }).click();
   expect(calls).toHaveLength(1);
   await page.getByRole('button', { name: 'Confirm resource removal' }).click();
   try {
@@ -786,7 +790,8 @@ test('the saved port name wraps unbroken text at 320 pixels with enlarged text',
   const name = 'Repeater'.repeat(12);
   await page.getByRole('textbox', { name: 'Port display name', exact: true }).fill(name);
   await page.getByRole('button', { name: 'Create member', exact: true }).click();
-  const member = page.getByRole('heading', { name, exact: true });
+  await page.getByRole('button', { name: new RegExp('^Edit.*' + name) }).click();
+  const member = page.getByRole('dialog').getByRole('heading', { name, exact: true, level: 2 });
   await expect(member).toBeVisible();
   expect(await member.evaluate(element => ({
     viewport: window.innerWidth,
@@ -1023,7 +1028,7 @@ test('credential edits omit, mask, replace and clear while refreshing the valida
   const { credentials, credentialReads } = await installPortManagement(page, synthetic);
   await page.goto('/?view=configuration&port=' + portId);
   await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
-  await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
+  await page.getByRole('dialog').getByRole('button', { name: 'Credentials', exact: true }).click();
   await expect(page.getByText('Credential configured', { exact: true })).toBeVisible();
   const save = page.getByRole('button', { name: 'Save' });
   await save.click();
@@ -1034,7 +1039,7 @@ test('credential edits omit, mask, replace and clear while refreshing the valida
   await expect(password).toHaveAttribute('type', 'password');
   await expect(password).toHaveAttribute('autocomplete', 'new-password');
   await password.fill(synthetic);
-  expect((await page.locator('main').textContent()).includes(synthetic)).toBe(false);
+  expect((await page.getByRole('dialog').textContent()).includes(synthetic)).toBe(false);
   await page.getByRole('button', { name: 'Discard draft' }).click();
   await expect(password).toHaveCount(0);
   expect(credentials).toHaveLength(0);
@@ -1058,7 +1063,7 @@ test('a stale credential save requires a fresh deliberate password replacement',
   const { credentials, credentialReads } = await installPortManagement(page, replacement, { staleCredential: true });
   await page.goto('/?view=configuration&port=' + portId);
   await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
-  await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
+  await page.getByRole('dialog').getByRole('button', { name: 'Credentials', exact: true }).click();
 
   const choice = page.getByRole('combobox', { name: /Change.*Password/ });
   const password = page.getByLabel('Password', { exact: true });
@@ -1137,7 +1142,11 @@ async function hashCredentials(page, replacement, kind = 'mailbox') {
   });
   await page.goto('/?view=configuration');
   await openConfigurationTask(page, 'Messages & Automation', command ? 'DTMF and commands' : 'Mailboxes');
-  await page.getByRole('combobox', { name: /Settings section for/ }).selectOption({ label: 'Credentials' });
+  if (command) await openNavigationPage(page, 'Messages & Automation', 'DTMF and commands', 'Credentials');
+  else {
+    await page.getByRole('button', { name: /^Edit.*N0CALL/ }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Credentials', exact: true }).click();
+  }
   return calls;
 }
 

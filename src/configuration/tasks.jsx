@@ -1,38 +1,17 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { publicName } from '../display-names.js';
 import { PortTuningReadout } from '../front-panel/index.jsx';
+import { collections, configurationMenu, portOnlyTasks, protocols, relationName, taskOptions } from './navigation.js';
 import { settingsRevisionMatches } from './authoring.js';
 import { Editor, Feedback, editorData, scopeResource, useRead } from './resource.jsx';
 import { SettingsModal } from './modal.jsx';
 
-const groups = [
-  ['general', ['radio']],
-  ['radio', ['interface', 'tx-signaling', 'tx-audio', 'rx-signaling', 'rx-audio', 'rig-timing', 'control', 'limits', 'power']],
-  ['memories', ['memories', 'scan-lists']],
-  ['accounts', ['allstarlink', 'echolink', 'phone-patch', 'peer-audio']],
-  ['automation', ['command', 'macros', 'events', 'mailboxes', 'messages', 'identifiers',
-    'announcements', 'tails', 'courtesies', 'telemetry-settings', 'permanent-groups']],
-  ['equipment', ['inputs', 'sensors', 'outputs', 'fans', 'alarms']],
-];
-const settingsGroups = {
-  'tx-signaling': 'transmit', 'tx-audio': 'transmit', 'rx-signaling': 'receive', 'rx-audio': 'receive',
-  'rig-timing': 'rig', control: 'rig', limits: 'rig', power: 'rig',
-  inputs: 'inputs', sensors: 'inputs', outputs: 'outputs', fans: 'outputs',
-};
 const generalRadioFields = new Set(['duplex_mode', 'parrot']);
 const rigTimingFields = new Set(['offset_magnitude_mhz', 'startup_memory', 'scan_fast_ms', 'scan_medium_ms',
   'scan_slow_ms', 'status_snapshot_interval_ms', 'tune_duration_ms']);
 const onlyRadioFields = allowed => path => path.length === 1 || allowed.has(path[1])
   || allowed === rigTimingFields && path[1] === 'timing' && (path.length === 2 || allowed.has(path[2]));
-const collections = {
-  ports: 'port', 'permanent-groups': 'permanent-group', macros: 'macro', events: 'event',
-  mailboxes: 'mailbox', messages: 'message', identifiers: 'identifier', announcements: 'announcement',
-  tails: 'tail', courtesies: 'courtesy', sensors: 'sensor', inputs: 'input', outputs: 'output',
-  alarms: 'alarm', fans: 'fan',
-};
-const protocols = new Set(['allstarlink', 'echolink', 'phone-patch']);
 const newMember = Symbol('new collection member');
-const portOnlyTasks = new Set([...protocols, 'control', 'interface']);
 const portOnlyPaths = {
   interface: ['/configuration'],
   control: ['/configuration/backend', '/configuration/hamlib', '/configuration/access', '/configuration/enabled'],
@@ -51,13 +30,6 @@ const portOnlyPaths = {
   ],
   'tx-audio': ['/configuration/output_a_assignment', '/configuration/output_b_assignment'],
 };
-const taskNames = {
-  radio: 'config-task-radio-settings', 'rig-timing': 'config-task-rig-timing', 'permanent-groups': 'config-task-permanent-connections', control: 'config-task-rig-control',
-  limits: 'config-task-frequency-limits', power: 'config-task-transmit-power',
-  command: 'config-task-dtmf-settings', identifiers: 'config-task-identifiers',
-  'phone-patch': 'config-task-phone-patch',
-};
-
 const relations = (api, resource, name) => api.links(resource, 'rpt:' + name);
 
 const internalUri = /^(?:[a-z][a-z\d+.-]*:\/\/|urn:|file:|\.{0,2}\/)/i;
@@ -74,56 +46,15 @@ export function Progress({ result, t }) {
   return Object.hasOwn(result, 'data') ? <p role="alert">{t('config-unavailable')}</p> : <p>{t('config-loading')}</p>;
 }
 
-function useChoices(first) {
-  const [selected, setSelected] = useState();
+// Loading a different route hides visited editors without losing their drafts or reviewed ETags.
+function useVisited(active) {
   const [visited, setVisited] = useState(() => new Set());
-  const active = selected ?? first;
-  function choose(next) {
-    if (active !== undefined) setVisited(current => new Set(current).add(active));
-    setSelected(next);
-  }
-  return { active, choose, visited: key => key === active || visited.has(key) };
-}
-
-function Choices({ choices, selection, caption, children, t }) {
-  const groups = new Map();
-  for (const option of choices) {
-    const list = groups.get(option.group) ?? [];
-    list.push(option);
-    groups.set(option.group, list);
-  }
-  const options = items => items.map(({ key, title }) => <option key={key} value={key}>{title}</option>);
-  return <>
-    {choices.length > 1 && <label>
-      {caption}
-      <select value={selection.active} onChange={event => selection.choose(event.target.value)}>
-        {[...groups].map(([group, items]) => group
-          ? <optgroup key={group} label={t('config-group-' + group)}>{options(items)}</optgroup> : options(items))}
-      </select>
-    </label>}
-    {choices.filter(({ key }) => selection.visited(key)).map(choice =>
-      <div key={choice.key} hidden={choice.key !== selection.active}>{children(choice)}</div>)}
-  </>;
-}
-
-const relationName = key => key === 'rig-timing' ? 'radio' : key;
-
-function taskOptions(api, entry, owner, scope, family, names, t, label, protocolRoot) {
-  const choices = names.flatMap(key => {
-    const relation = relationName(key);
-    const [href] = [...relations(api, owner, relation), ...relations(api, protocolRoot, relation)];
-    if (!href) return [];
-    const title = taskNames[key] ? t(taskNames[key]) : label({ key: 'rpt:' + key });
-    return [{ key, title, href, group: settingsGroups[key], member: collections[key] ?? (protocols.has(key) ? key : undefined) }];
-  });
-  if (family !== 'general') return choices;
-  const [ports] = scope === 'site' ? relations(api, entry, 'ports') : [];
-  return [
-    { key: 'metadata', title: t(scope === 'site' ? 'config-task-site-settings' : 'config-task-port-settings'),
-      resource: owner },
-    ...choices,
-    ...(ports ? [{ key: 'ports', title: t('config-ports'), href: ports, member: 'port' }] : []),
-  ];
+  useEffect(() => {
+    if (active !== undefined) {
+      setVisited(previous => previous.has(active) ? previous : new Set(previous).add(active));
+    }
+  }, [active]);
+  return key => key === active || visited.has(key);
 }
 
 async function members(api, collection, signal, ignoreMissing = false) {
@@ -181,21 +112,38 @@ function SettingsEditor({ api, entry, resource, scope, task, title, t, label, on
   </section>;
 }
 
-function SettingsResource({ resource, task, title, t, proxy = false, onReadback, previewActive, ...props }) {
+function SettingsResource({ resource, task, title, t, proxy = false, onReadback, previewActive,
+  direct = false, active = true, part, onParts, ...props }) {
   const [credentials] = relations(props.api, resource, 'credentials');
   const [proxyHref] = task === 'echolink' && !proxy ? relations(props.api, resource, 'proxy') : [];
+  const credentialTitle = t('config-task-credentials');
   const choices = [
     { key: 'settings', title },
-    ...(credentials ? [{ key: 'credentials', title: t('config-task-credentials'), href: credentials }] : []),
+    ...(credentials ? [{ key: 'credentials', title: credentialTitle, href: credentials }] : []),
     ...(proxyHref ? [{ key: 'proxy', title: t('config-task-echo-proxy'), href: proxyHref }] : []),
   ];
-  const selection = useChoices('settings');
-  return <Choices caption={t('config-task-settings-part', { name: title })} choices={choices} selection={selection} t={t}>
-    {choice => choice.key === 'settings'
-      ? <SettingsEditor task={task} resource={resource} title={title} t={t} onReadback={onReadback}
-          previewActive={previewActive && selection.active === choice.key} {...props} />
-      : <RelatedSettings choice={choice} task={task} t={t} {...props} />}
-  </Choices>;
+  const [localPart, setLocalPart] = useState('settings');
+  const requested = direct ? part : localPart;
+  const selected = choices.some(choice => choice.key === requested) ? requested : 'settings';
+  const visited = useVisited(active ? selected : undefined);
+  useEffect(() => {
+    if (direct) onParts?.(props.scope, task, credentials ? [{ key: 'credentials', title: credentialTitle }] : []);
+  }, [direct, onParts, props.scope, task, credentials, credentialTitle]);
+
+  return <>
+    {!direct && choices.length > 1 && <div className="config-resource-parts" role="group"
+      aria-label={t('config-task-settings-part', { name: title })}>
+      {choices.map(choice => <button type="button" key={choice.key}
+        aria-pressed={choice.key === selected} onClick={() => setLocalPart(choice.key)}>{choice.title}</button>)}
+    </div>}
+    {choices.filter(choice => visited(choice.key)).map(choice =>
+      <div key={choice.key} hidden={selected !== choice.key}>
+        {choice.key === 'settings'
+          ? <SettingsEditor task={task} resource={resource} title={title} t={t} onReadback={onReadback}
+              previewActive={previewActive && selected === choice.key} {...props} />
+          : <RelatedSettings choice={choice} task={task} t={t} {...props} />}
+      </div>)}
+  </>;
 }
 
 function RelatedSettings({ choice, task, api, t, ...props }) {
@@ -234,7 +182,7 @@ async function inheritedMembers(api, collection, authored, signal) {
   }
 }
 
-function CollectionSettings({ resource, task, member, title, api, entry, t, scope, onSaved, onMembersReadback,
+function CollectionSettings({ resource, task, member, title, api, entry, t, scope, visible, onSaved, onMembersReadback,
   onReadback, ...props }) {
   // Mailboxes shadow a complete identity, including its own PIN. They cannot be sparse overrides.
   const inheriting = scope !== 'site' && Object.hasOwn(collections, task) && task !== 'ports' && task !== 'mailboxes';
@@ -243,6 +191,7 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, scop
   const [current, setCurrent] = useState();
   const [selection, setSelection] = useState(null);
   const [opened, setOpened] = useState(null);
+  useEffect(() => { if (!visible) setOpened(null); }, [visible]);
   const add = useRef(null);
   const heading = useRef(null);
   const result = useRead(async signal => {
@@ -330,11 +279,11 @@ function CollectionSettings({ resource, task, member, title, api, entry, t, scop
       {active && <button type="button" onClick={() => setOpened(active.key)}>{t('config-edit-member', { name: active.title })}</button>}
     </>}
     {canCreate && <button ref={add} type="button" onClick={() => setOpened(newMember)}>{addTitle}</button>}
-    {opened === newMember && <SettingsModal title={addTitle} t={t} onClose={close}>
+    {visible && opened === newMember && <SettingsModal title={addTitle} t={t} onClose={close}>
       <SettingsEditor api={api} entry={entry} resource={collection} scope={scope} task={task}
         title={addTitle} t={t} onSaved={changed(newMember)} {...props} Heading="h3" create />
     </SettingsModal>}
-    {selected && <SettingsModal title={selected.title} t={t} onClose={close}>
+    {visible && selected && <SettingsModal title={selected.title} t={t} onClose={close}>
       {selected.inherited
         ? <InheritedMemberSettings api={api} entry={entry} collection={collection} resource={selected.resource}
           scope={scope} task={task} title={selected.title} t={t} onSaved={changed(selected.key)}
@@ -447,13 +396,13 @@ function useEventReferences(task, api, entry, owner, scope, t, label, onSaved) {
   };
 }
 
-function TaskEditor({ task, api, t, onMembersReadback, previewActive, owner, ...props }) {
+function TaskEditor({ task, api, t, onMembersReadback, active, part, onParts, owner, ...props }) {
   const eventReferences = useEventReferences(task.key, api, props.entry, owner, props.scope, t, props.label, props.onSaved);
   const result = useRead(signal => task.resource ?? api.get(task.href, { signal }), [api, task.resource, task.href]);
   if (!result.data) return <Progress result={result} t={t} />;
   const common = { resource: result.data, task: task.key, title: task.title, api, t, eventReferences, ...props };
-  return task.member ? <CollectionSettings {...common} member={task.member} onMembersReadback={onMembersReadback} />
-    : <SettingsResource previewActive={previewActive} {...common} />;
+  return task.member ? <CollectionSettings {...common} visible={active} member={task.member} onMembersReadback={onMembersReadback} />
+    : <SettingsResource direct active={active} part={part} onParts={onParts} previewActive={active} {...common} />;
 }
 
 /** Reuse port authoring in the home screen's create and remove dialogs. */
@@ -483,9 +432,10 @@ export function PortHomeAction({ action, port, api, entry, t, label, onPortsRead
   </SettingsModal>;
 }
 
-function Accounts({ tasks, api, entry, owner, scope, t, label, onSaved }) {
+function Accounts({ tasks, api, entry, owner, scope, t, label, active, onSaved }) {
   const [version, setVersion] = useState(0);
   const [opened, setOpened] = useState(null);
+  useEffect(() => { if (!active) setOpened(null); }, [active]);
   const [retained, setRetained] = useState();
   const table = useRef(null);
   const restoreFocus = useRef(false);
@@ -536,7 +486,7 @@ function Accounts({ tasks, api, entry, owner, scope, t, label, onSaved }) {
         </button>}</td>
       </tr>)}</tbody>
     </table>
-    {account && <SettingsModal title={resource ? t('config-edit-member', { name: account.task.title })
+    {active && account && <SettingsModal title={resource ? t('config-edit-member', { name: account.task.title })
       : t('config-task-add-' + account.task.key)} t={t} onClose={() => setOpened(null)}>
       {resource ? <SettingsResource api={api} entry={entry} resource={resource} scope={scope} task={account.task.key}
         title={account.task.title} t={t} label={label} onSaved={saved}
@@ -553,96 +503,40 @@ function Accounts({ tasks, api, entry, owner, scope, t, label, onSaved }) {
   </section>;
 }
 
-function LinksAndPhoneSettings({ name, taskProps, tasks, audio, onSaved }) {
-  const { t } = taskProps;
-  const choices = [
-    ...(tasks.length ? [{ key: 'accounts', title: t('config-task-accounts') }] : []),
-    ...(audio ? [{ key: 'audio', title: t('config-task-link-audio') }] : []),
-  ];
-  const selection = useChoices(choices[0]?.key);
-  return <Choices caption={name} choices={choices} selection={selection} t={t}>
-    {item => item.key === 'accounts' ? <Accounts {...taskProps} tasks={tasks} onSaved={onSaved} />
-      : <TaskEditor task={audio} {...taskProps} onSaved={onSaved} />}
-  </Choices>;
+function ProtocolAccounts({ api, entry, owner, scope, t, label, active, onSaved }) {
+  const pending = useRead(signal => api.follow(owner, 'rpt:protocols', { signal }), [api, owner]);
+  const tasks = useMemo(() => taskOptions(api, entry, owner, scope, 'accounts', [...protocols], t, label, pending.data),
+    [api, entry, owner, scope, t, label, pending.data]);
+  return tasks.length ? <Accounts api={api} entry={entry} owner={owner} scope={scope} t={t}
+    label={label} active={active} tasks={tasks} onSaved={onSaved} /> : <Progress result={pending} t={t} />;
 }
 
-function SettingsPanel({ family, names, api, entry, owner, scope, t, label, activity, statusLocale, active, onSaved, onOwnerReadback,
-  onMetadataReadback, onPortsReadback }) {
-  const pending = useRead(signal => family === 'accounts' && scope !== 'site'
-    ? api.follow(owner, 'rpt:protocols', { signal }) : undefined, [api, owner, family, scope]);
-  const tasks = useMemo(() => taskOptions(api, entry, owner, scope, family, names, t, label, pending.data),
-    [api, entry, owner, scope, family, names, t, label, pending.data]);
-  const protocolsTasks = useMemo(() => tasks.filter(({ key }) => protocols.has(key)), [tasks]);
-  const selection = useChoices(tasks[0]?.key);
-  if (!tasks.length) return <Progress result={pending} t={t} />;
-  if (family === 'accounts') return <LinksAndPhoneSettings name={t('config-task-choose-settings')}
-    taskProps={{ api, entry, owner, scope, t, label }} tasks={protocolsTasks}
-    audio={tasks.find(({ key }) => key === 'peer-audio')} onSaved={onSaved} />;
-  return <Choices caption={t('config-task-choose-settings')} choices={tasks} selection={selection} t={t}>
-    {task => <>
-      {activity && task.key === selection.active &&
-        <PortTuningReadout task={task.key} status={activity} portId={scope} locale={statusLocale} t={t} />}
-      <TaskEditor task={task} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label} onSaved={onSaved}
-        previewActive={active && task.key === selection.active}
-        onReadback={task.key === 'metadata' ? onOwnerReadback : task.key === 'ports' ? onMetadataReadback : undefined}
-        onMembersReadback={task.key === 'ports' ? onPortsReadback : undefined} />
-    </>}
-  </Choices>;
-}
-
-/** Manual-activation tabs preserve visited task panels without exposing inactive controls. */
 export function ConfigurationTasks({ api, entry, owner, scope, t, label, activity, statusLocale,
-  onSaved, onMetadataReadback, onPortsReadback }) {
-  const id = useId();
-  const tabs = useRef(new Map());
-  const selection = useChoices('general');
-  const [focus, setFocus] = useState('general');
+  task = 'metadata', part, onParts, onSaved, onMetadataReadback, onPortsReadback }) {
+  const menu = configurationMenu(api, entry, owner, scope, t, label);
+  const selected = menu.some(group => group.choices.some(choice => choice.key === task)) ? task : 'metadata';
+  const visited = useVisited(selected);
   const [savedOwnerName, setSavedOwnerName] = useState();
-  const visible = groups
-    .map(([family, names]) => {
-      if (scope !== 'site') return [family, names];
-      const settings = names.filter(name => !portOnlyTasks.has(name));
-      return [family, settings];
-    })
-    .filter(([family, names]) => family === 'general'
-      || (family === 'accounts' && scope !== 'site' && relations(api, owner, 'protocols').length)
-      || names.some(name => relations(api, owner, relationName(name)).length));
-  function moveFocus(event, index) {
-    const last = visible.length - 1;
-    let next;
-    if (event.key === 'Home') next = 0;
-    if (event.key === 'End') next = last;
-    if (event.key === 'ArrowRight') next = index === last ? 0 : index + 1;
-    if (event.key === 'ArrowLeft') next = index === 0 ? last : index - 1;
-    if (next === undefined) return;
-    event.preventDefault();
-    tabs.current.get(visible[next][0])?.focus();
-  }
   const fallback = t(scope === 'site' ? 'config-task-site-settings' : 'config-task-port-settings');
   const ownerTitle = savedOwnerName ?? memberName(owner, fallback);
-  const updateOwner = fresh => {
+  function updateOwner(fresh) {
     setSavedOwnerName(memberName(fresh, fallback));
     onMetadataReadback?.(fresh);
-  };
+  }
   return <>
     <p>{t('config-task-scope', { name: ownerTitle })}</p>
-    <div role="tablist" aria-label={t('config-task-tabs')} className="config-task-tabs"
-      onBlur={event => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setFocus(selection.active);
-      }}>
-      {visible.map(([family], index) => <button key={family} type="button" role="tab"
-        ref={node => { if (node) tabs.current.set(family, node); else tabs.current.delete(family); }}
-        id={id + '-tab-' + family} aria-controls={id + '-panel-' + family}
-        aria-selected={family === selection.active} tabIndex={family === focus ? 0 : -1}
-        onFocus={() => setFocus(family)} onClick={() => selection.choose(family)}
-        onKeyDown={event => moveFocus(event, index)}>{t('config-task-tab-' + family)}</button>)}
-    </div>
-    {visible.map(([family, names]) => <div key={family} id={id + '-panel-' + family} role="tabpanel"
-      aria-labelledby={id + '-tab-' + family} hidden={family !== selection.active} tabIndex={0}>
-      {selection.visited(family) && <SettingsPanel family={family} names={names} api={api} entry={entry}
-        owner={owner} scope={scope} t={t} label={label} active={family === selection.active} onSaved={onSaved} onOwnerReadback={updateOwner}
-        activity={family === 'radio' && family === selection.active ? activity : null} statusLocale={statusLocale}
-        onMetadataReadback={onMetadataReadback} onPortsReadback={onPortsReadback} />}
-    </div>)}
+    {menu.flatMap(({ family, choices }) => choices.filter(choice => visited(choice.key)).map(choice => {
+      const active = choice.key === selected;
+      return <div key={choice.key} hidden={!active}>
+        {active && family === 'radio' && !part && activity &&
+          <PortTuningReadout task={choice.key} status={activity} portId={scope} locale={statusLocale} t={t} />}
+        {choice.key === 'accounts'
+          ? <ProtocolAccounts active={active} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} />
+          : <TaskEditor task={choice} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label}
+              onSaved={onSaved} active={active} part={active ? part : undefined} onParts={onParts}
+              onReadback={choice.key === 'metadata' ? updateOwner : choice.key === 'ports' ? onMetadataReadback : undefined}
+              onMembersReadback={choice.key === 'ports' ? onPortsReadback : undefined} />}
+      </div>;
+    }))}
   </>;
 }

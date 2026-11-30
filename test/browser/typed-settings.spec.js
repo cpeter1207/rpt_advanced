@@ -436,9 +436,9 @@ test('a successful port save keeps the new runtime owner when an older roster ch
   await expect(ptt).toHaveText('Off');
   expect(rosterReads).toBe(1);
   await expect(scope).toHaveValue(port);
-  await expect(page.getByRole('tab', { name: 'Radio & Audio', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { level: 1, name: 'Radio · RX audio', exact: true })).toBeVisible();
   await expect(gain).toHaveValue('3.75');
-  await expect(page).toHaveURL('/?view=configuration&port=' + port);
+  await expect(page).toHaveURL('/?view=configuration&task=rx-audio&port=' + port);
   await expect(page.getByText('That port is unavailable. Showing the site.')).toHaveCount(0);
   expect(calls).toHaveLength(1);
 });

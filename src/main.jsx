@@ -9,7 +9,9 @@ import { createLocalization } from "./localization.js";
 import { browserIceServers } from "./ice-config.js";
 import { accountLink, browserCsrfToken } from "./browser-auth.js";
 import { isUuid, publicName } from "./display-names.js";
-import { describePort, discoverConsole, discoverPorts, locationFor, normalizeRoute, readLocation, viewsForScope } from "./navigation.js";
+import { describePort, discoverConsole, discoverPorts, locationFor, normalizeRoute, readLocation } from "./navigation.js";
+import { configurationMenu } from "./configuration/navigation.js";
+import { SectionNavigation } from "./section-navigation.jsx";
 import mapping from "./generated/mapping.js";
 import "./styles.css";
 
@@ -55,6 +57,7 @@ function Console() {
   const [focusRevision, setFocusRevision] = useState(0);
   const [connectedPort, setConnectedPort] = useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [settingsParts, setSettingsParts] = useState({});
   const [minimized, setMinimized] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [radioSize, setRadioSize] = useState(50);
@@ -122,6 +125,21 @@ function Console() {
     setFocusRevision((revision) => revision + 1);
   }, []);
 
+  const choosePage = (target, current) => {
+    if (current) {
+      setMenuOpen(false);
+      heading.current?.focus();
+    } else move(target);
+  };
+  const onSettingsParts = useCallback((owner, key, available) => {
+    setSettingsParts(current => {
+      const previous = current[owner]?.[key];
+      if (previous?.length === available.length && previous.every((item, index) =>
+        item.key === available[index].key && item.title === available[index].title)) return current;
+      return { ...current, [owner]: { ...current[owner], [key]: available } };
+    });
+  }, []);
+
   const forgetPort = useCallback((id) => {
     setConnectedPort(current => current?.id === id ? null : current);
     setResources((current) => current && {
@@ -170,7 +188,25 @@ function Console() {
   const { scope } = route;
   const port = resources?.ports.find(({ body }) => body.id === scope);
   const visibleScope = port ? scope : "site";
-  const { view } = normalizeRoute({ view: route.view, scope: visibleScope });
+  const { view } = normalizeRoute({ ...route, scope: visibleScope });
+  const sections = configurationMenu(api, entry, port ?? resources?.site, visibleScope, t, label);
+  const requestedTask = route.task ?? "metadata";
+  const configSection = sections.find(section => section.choices.some(item => item.key === requestedTask)) ?? sections[0];
+  const configTask = configSection?.choices.find(item => item.key === requestedTask) ?? configSection?.choices[0];
+  const parts = settingsParts[visibleScope] ?? {};
+  const resolvedTask = configTask?.key;
+  const knownParts = parts[resolvedTask];
+  const directTask = configTask && !configTask.member && resolvedTask !== "accounts";
+  const activePart = directTask && resolvedTask === requestedTask
+    && (!knownParts || knownParts.some(item => item.key === route.part)) ? route.part : undefined;
+  useEffect(() => {
+    if (view !== "configuration" || scope !== visibleScope || !resolvedTask) return;
+    if (resolvedTask !== requestedTask || route.part !== activePart) {
+      const corrected = normalizeRoute({ view, scope, task: resolvedTask, part: activePart });
+      history.replaceState(history.state, "", locationFor(corrected) + location.hash);
+      setRoute(corrected);
+    }
+  }, [view, scope, visibleScope, requestedTask, resolvedTask, route.part, activePart]);
   const summaryPorts = useMemo(() => resources?.ports.map(({ body }) => body.id).sort(), [resources]);
   useEffect(() => {
     if (resources && scope !== "site" && !port) {
@@ -180,9 +216,12 @@ function Console() {
   }, [resources, scope, port, view, move]);
 
   const siteName = publicName(resources?.site?.body.configuration?.name);
+  const pageTitle = view === "configuration" && configTask
+    ? [configSection.title, configTask.title, activePart && t("config-task-credentials")].filter(Boolean).join(" · ")
+    : t(view === "overview" && !port ? "console-home" : "console-" + view);
   useEffect(() => {
-    document.title = [t(view === "overview" && !port ? "console-home" : "console-" + view), siteName].filter(Boolean).join(" | ");
-  }, [t, view, siteName, port]);
+    document.title = [pageTitle, siteName].filter(Boolean).join(" | ");
+  }, [pageTitle, siteName]);
 
   useEffect(() => {
     if (focusRevision > 0) heading.current?.focus();
@@ -289,26 +328,15 @@ function Console() {
   return <>
     <a className="skip-link" href="#main-content">{t("console-skip")}</a>
     <header className="console-header">
-      <nav className="console-frame section-nav" aria-label={t("console-menu")}>
-        <button type="button" className="menu-toggle" aria-expanded={menuOpen} aria-controls="console-pages"
-          onClick={() => setMenuOpen(!menuOpen)}>{t("console-menu")}</button>
-        <div className="page-list" id="console-pages" data-open={menuOpen}>
-        {viewsForScope(visibleScope).filter(section => section !== "accounts" || hasAccounts).map((section) => <a key={section} href={locationFor({ view: section, scope: visibleScope })}
-          aria-current={view === section ? "page" : undefined}
-          onClick={(event) => {
-            if (event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-            event.preventDefault();
-            if (section !== view) move({ view: section, scope: visibleScope });
-            else { setMenuOpen(false); heading.current?.focus(); }
-          }}>{t(section === "overview" && !port ? "console-home" : "console-" + section)}</a>)}
-        </div>
-      </nav>
+      <SectionNavigation t={t} view={view} scope={visibleScope} sections={sections} parts={parts} activePart={activePart}
+        activeTask={view === "configuration" ? configTask?.key : undefined} hasAccounts={hasAccounts}
+        menuOpen={menuOpen} setMenuOpen={setMenuOpen} move={choosePage} />
       <div className="console-frame console-heading">
         {siteName && <p className="site-name"><bdi>{siteName}</bdi></p>}
         <div className="scope-select">
           <label htmlFor="console-scope">{t("console-scope")}</label>
           <select id="console-scope" ref={scopeControl} value={port ? scope : "site"} disabled={!resources || signedOut}
-            onChange={(event) => move({ view, scope: event.target.value })}>
+            onChange={(event) => move({ ...route, view, scope: event.target.value })}>
             <option value="site">{t("console-site")}</option>
             {resources?.ports.map(describePort).map(({ id, name, identity }) => {
               const title = name ?? identity ?? t("console-unnamed-port");
@@ -331,7 +359,7 @@ function Console() {
 
     </header>
     <main className="console-frame console-main" id="main-content" tabIndex={-1}>
-      <h1 tabIndex={-1} ref={heading}>{t(view === "overview" && !port ? "console-home" : "console-" + view)}</h1>
+      <h1 tabIndex={-1} ref={heading}>{pageTitle}</h1>
       {signedOut ? <p role={signedOut === "unauthorized" && discovery === "ready" ? "alert" : undefined}>
         {t("console-signed-out")}
       </p> : portUnavailable ? <p role="alert">{t("console-port-removed")}</p>
@@ -371,7 +399,8 @@ function Console() {
           </Suspense>}
           {view === "preferences" && <div ref={setPreferencesHost} />}
           {view === "configuration" && <Suspense fallback={<p>{t("console-loading")}</p>}>
-            <Configuration key={scope} {...props} activity={port ? activity : null} statusLocale={statusLocale}
+            <Configuration key={scope} {...props} task={configTask?.key} part={activePart} onParts={onSettingsParts}
+              activity={port ? activity : null} statusLocale={statusLocale}
               onMetadataReadback={updateMetadata} onPortsReadback={updatePorts} />
           </Suspense>}
           {view === "diagnostics" && <Diagnostics {...statusProps} api={api} portResource={port}

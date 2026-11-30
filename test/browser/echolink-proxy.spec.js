@@ -106,19 +106,19 @@ test('EchoLink proxy settings and write-only credentials follow the advertised p
   const { reads, writes } = await installProxy(page, replacement);
   await page.goto('/?view=configuration&port=' + port);
   const panel = await openConfigurationTask(page, 'Link & Phone Accounts', 'EchoLink');
-  const accountSections = panel.getByRole('combobox', { name: /Settings section for.*N0CALL/ });
-  await expect(accountSections.getByRole('option', { name: 'EchoLink proxy', exact: true })).toHaveCount(1);
+  const proxyButton = panel.getByRole('button', { name: 'EchoLink proxy', exact: true });
+  await expect(proxyButton).toBeVisible();
   expect(reads).not.toContain(proxy);
 
-  await accountSections.selectOption({ label: 'EchoLink proxy' });
+  await proxyButton.click();
   await expect(panel.getByRole('textbox', { name: 'Host', exact: true })).toHaveValue('proxy.example.invalid');
   await expect(panel.getByRole('spinbutton', { name: 'Port', exact: true })).toHaveValue('8100');
   await expect(panel.locator('input[type=password]')).toHaveCount(0);
   expect(reads).toContain(proxy);
   expect(reads).not.toContain(proxyCredentials);
 
-  const proxySections = panel.getByRole('combobox', { name: /Settings section for.*EchoLink proxy/ });
-  await proxySections.selectOption({ label: 'Credentials' });
+  await panel.getByRole('group', { name: /Settings section for.*EchoLink proxy/ })
+    .getByRole('button', { name: 'Credentials', exact: true }).click();
   await expect(panel.getByText('Credential configured', { exact: true })).toBeVisible();
   await panel.getByRole('combobox', { name: /Change.*Password/ }).selectOption('replace');
   const password = panel.getByLabel('Password', { exact: true });

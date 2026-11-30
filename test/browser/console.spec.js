@@ -65,7 +65,8 @@ test("site scope hides Connections and returns keyboard focus to Overview", asyn
   await expect(overview).toBeVisible();
   await expect(connections).toHaveCount(0);
   await expect(page.getByRole("contentinfo")).toHaveCount(0);
-  await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toBeVisible();
+  await expect(nav.getByRole("button", { name: "General", exact: true })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toHaveCount(0);
   await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toBeVisible();
 
   await scope.selectOption(port);

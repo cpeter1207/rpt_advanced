@@ -1,4 +1,5 @@
 import { expect, test } from "./runner.js"
+import { openNavigationPage } from "./fixture.js"
 import { collection, installRadio, member, port } from "./radio-fixture.js"
 
 test("the selected port keeps radio audio and timed PTT across console views", async ({ page }) => {
@@ -25,9 +26,11 @@ test("the selected port keeps radio audio and timed PTT across console views", a
   await expect(talk).toBeEnabled()
   const stream = await radio.locator("audio").evaluateHandle(audio => audio.srcObject)
 
-  const navigation = page.getByRole("navigation")
-  for (const name of ["Configuration", "Overview", "Connections", "Diagnostics"]) {
-    await navigation.getByRole("link", { name, exact: true }).press("Enter")
+  for (const [name, ...path] of [
+    ["General · Port settings", "General", "Port settings"],
+    ["Overview", "Overview"], ["Connections", "Connections"], ["Diagnostics", "Diagnostics"],
+  ]) {
+    await openNavigationPage(page, ...path)
     await expect(page.getByRole("heading", { name, level: 1 })).toBeFocused()
     await expect(radio).toHaveCount(1)
     await expect(radio.getByText("Audio connected", { exact: true })).toBeVisible()

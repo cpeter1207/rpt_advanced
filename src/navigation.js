@@ -1,3 +1,4 @@
+import { configurationTaskKeys } from "./configuration/navigation.js";
 import { publicName } from "./display-names.js";
 
 const VIEWS = ["overview", "connections", "configuration", "diagnostics", "preferences", "accounts"];
@@ -8,22 +9,30 @@ export function viewsForScope(scope) {
   return scope === "site" ? SITE_VIEWS : VIEWS;
 }
 
-export function normalizeRoute({ view, scope }) {
+export function normalizeRoute({ view, scope, task = "metadata", part }) {
   const selected = resourceId.test(scope) ? scope : "site";
-  return { view: viewsForScope(selected).includes(view) ? view : "overview", scope: selected };
+  const route = { view: viewsForScope(selected).includes(view) ? view : "overview", scope: selected };
+  if (route.view === "configuration" && configurationTaskKeys.has(task)) {
+    if (task !== "metadata") route.task = task;
+    if (part === "credentials") route.part = part;
+  }
+  return route;
 }
 
 export function readLocation(search) {
   const params = new URLSearchParams(search);
   const view = params.get("view");
   const scope = params.get("port");
-  return normalizeRoute({ view: view === "radio" ? "overview" : view, scope });
+  return normalizeRoute({ view: view === "radio" ? "overview" : view, scope,
+    task: params.get("task") ?? "metadata", part: params.get("part") });
 }
 
 export function locationFor(route) {
-  const { view, scope } = normalizeRoute(route);
+  const { view, scope, task, part } = normalizeRoute(route);
   const params = new URLSearchParams();
   if (view !== "overview") params.set("view", view);
+  if (task) params.set("task", task);
+  if (part) params.set("part", part);
   if (scope !== "site") params.set("port", scope);
   return "?" + params.toString();
 }

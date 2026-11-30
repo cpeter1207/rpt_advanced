@@ -17,7 +17,8 @@ function readNext(container, command) {
 }
 
 export function readConsole() {
-  return readNext(document.body, virtual.commands.moveToNextHeadingLevel1);
+  // Guidepup's level-only shortcut also matches list items at the same level.
+  return readNext(document.body, virtual.commands.moveToNextHeading);
 }
 
 export function readErrorLink(summary) {
