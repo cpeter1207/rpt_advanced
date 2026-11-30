@@ -2,6 +2,7 @@
 use super::ConfigError;
 
 pub(super) const DEFAULT_ASL_REGISTRATION_URL: &str = "https://register.allstarlink.org/";
+pub(super) const DEFAULT_ASL_STATUS_POST_URL: &str = "https://stats.allstarlink.org/uhandler";
 pub(super) const DEFAULT_ASL_INTERVAL_S: u16 = 60;
 pub(super) const DEFAULT_IAX_LOCAL_PORT: u16 = 4569;
 

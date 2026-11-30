@@ -2686,6 +2686,12 @@
         },
         "directory_servers": {
           "type": "array",
+          "default": [
+            "nasouth.echolink.org",
+            "naeast.echolink.org",
+            "servers.echolink.org",
+            "backup.echolink.org"
+          ],
           "items": {
             "type": "string",
             "maxLength": 253
@@ -12177,7 +12183,7 @@
           "properties": {
             "url": {
               "type": "string",
-              "default": "",
+              "default": "https://stats.allstarlink.org/uhandler",
               "description": "Empty disables; otherwise HTTP/HTTPS without embedded credentials."
             },
             "timing": {
@@ -12294,6 +12300,12 @@
         },
         "directory_servers": {
           "type": "array",
+          "default": [
+            "nasouth.echolink.org",
+            "naeast.echolink.org",
+            "servers.echolink.org",
+            "backup.echolink.org"
+          ],
           "items": {
             "type": "string",
             "maxLength": 253
@@ -12535,7 +12547,7 @@
           "properties": {
             "url": {
               "type": "string",
-              "default": "",
+              "default": "https://stats.allstarlink.org/uhandler",
               "description": "Empty disables; otherwise HTTP/HTTPS without embedded credentials."
             },
             "timing": {

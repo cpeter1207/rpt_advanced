@@ -143,7 +143,6 @@ impl Credentials {
 
     fn selected_entry(&self, resource: ResourceId, slot: CredentialSlot) -> Option<&Entry> {
         let owner = self.owners.get(&(resource, slot))?;
-        let affinity = owner.affinity.as_ref()?;
         let entry = self.entries.get(&(resource, slot)).or_else(|| {
             if !matches!(owner.binding.scope, ResourceScope::Port(_)) || slot == CredentialSlot::Pin
             {
@@ -154,7 +153,9 @@ impl Credentials {
             })?;
             self.entries.get(site.0)
         })?;
-        (&entry.affinity == affinity).then_some(entry)
+        owner
+            .matches_affinity(slot, &entry.affinity)
+            .then_some(entry)
     }
 
     /// Distinguish absent owners from verified configured/unconfigured state.
@@ -536,8 +537,7 @@ impl PrivateStore<'_, '_> {
             }
             let reference = match (edit, prior) {
                 (None, Some(entry))
-                    if entry.value.is_none()
-                        || owner.affinity.as_ref() == Some(&entry.affinity) =>
+                    if entry.value.is_none() || owner.matches_affinity(slot, &entry.affinity) =>
                 {
                     remaining = remaining.checked_sub(entry.encoded_len).ok_or(invalid)?;
                     entry.reference
@@ -674,7 +674,7 @@ fn decode_entry(
         }
         None
     } else {
-        if owner.affinity.as_ref() != Some(&affinity) {
+        if !owner.matches_affinity(slot, &affinity) {
             return Err(invalid);
         }
         Some(Arc::new(decode_value(raw, slot)?.ok_or(invalid)?))

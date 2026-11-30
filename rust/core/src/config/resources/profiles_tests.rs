@@ -629,6 +629,41 @@ fn phone_configuration_preserves_exact_mailbox_lists() {
 }
 
 #[test]
+fn allstarlink_status_defaults_and_explicit_opt_out() {
+    let settings = |configuration| {
+        let profiles = resolve(&[section(
+            1,
+            port(FIRST),
+            ResourceKind::Allstarlink,
+            configuration,
+        )])
+        .unwrap();
+        profiles
+            .port(id(FIRST))
+            .unwrap()
+            .allstarlink
+            .as_ref()
+            .unwrap()
+            .settings
+            .clone()
+    };
+
+    let defaults = settings(json!({}));
+    assert_eq!(
+        defaults.status_post_url.as_deref(),
+        Some("https://stats.allstarlink.org/uhandler")
+    );
+    assert_eq!(defaults.status_post_interval_s, 60);
+    assert!(defaults.account_identity().is_none());
+    assert!(defaults.callsign.is_empty());
+    assert!(
+        settings(json!({"status_post":{"url":""}}))
+            .status_post_url
+            .is_none()
+    );
+}
+
+#[test]
 fn account_identity_uses_public_endpoints_and_ignores_processing_and_display() {
     let profiles = |registration: &str, proxy_server: &str, callsign: &str, jitter: u32| {
         resolve(&[

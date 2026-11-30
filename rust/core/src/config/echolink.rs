@@ -151,6 +151,9 @@ pub struct EchoLinkSettings {
     pub secrets_file: Option<PathBuf>,
 }
 
+pub(super) const OFFICIAL_DIRECTORY_POOL: &str =
+    "nasouth.echolink.org,naeast.echolink.org,servers.echolink.org,backup.echolink.org";
+
 pub(super) fn default_value(key: &str) -> Option<&'static str> {
     Some(match key {
         "enabled" => "no",
@@ -164,7 +167,7 @@ pub(super) fn default_value(key: &str) -> Option<&'static str> {
         | "antenna_height_m"
         | "antenna_gain_db"
         | "antenna_direction_deg" => "0",
-        "directory_servers" => "servers.echolink.org,backup.echolink.org",
+        "directory_servers" => OFFICIAL_DIRECTORY_POOL,
         "aprs_server" => "aprs.echolink.org:5199",
         "max_stations" | "max_pending_handshakes" => "20",
         "heartbeat_interval_ms" | "directory_timeout_ms" => "10000",

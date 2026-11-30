@@ -368,6 +368,98 @@ fn activate(tx: &Transaction<'_, '_>) {
         .unwrap();
 }
 
+fn check_echolink_official_directory_update(tx: &Transaction<'_, '_>, key: &KeyId) {
+    use crate::configuration_private::{Credentials, PrivateStore};
+    use rpt_advanced_core::config::resources::profiles::credentials::CredentialOwner;
+
+    let id = INSTANCE.parse().unwrap();
+    let binding = ResourceBinding {
+        id,
+        scope: ResourceScope::Site(SITE.parse().unwrap()),
+        kind: ResourceKind::Echolink,
+    };
+    let slot = CredentialSlot::Directory;
+    let old_hosts = json!(["servers.echolink.org", "backup.echolink.org"]);
+    let default_hosts = json!([
+        "nasouth.echolink.org",
+        "naeast.echolink.org",
+        "servers.echolink.org",
+        "backup.echolink.org"
+    ]);
+    let owners = |callsign, node_number, hosts: &Value| {
+        [(
+            (id, slot),
+            CredentialOwner {
+                binding,
+                parent: None,
+                affinity: Some(json!([callsign, node_number, hosts])),
+            },
+        )]
+        .into()
+    };
+    let store = PrivateStore {
+        guard: tx.guard,
+        store: STORE.parse().unwrap(),
+        limits: LIMITS,
+        write_key: Some(key),
+    };
+
+    for (stored, current) in [(&old_hosts, &default_hosts), (&default_hosts, &old_hosts)] {
+        let (reference, _) = store
+            .prepare(
+                &Credentials::default(),
+                &owners("N0TEST-R", 42, stored),
+                &[write(Some(json!(ACCOUNT_SECRET)), id, slot)],
+            )
+            .unwrap();
+        let original = store
+            .select(reference, Ok(owners("N0TEST-R", 42, stored)))
+            .into_credentials()
+            .unwrap();
+        let accepted = owners("N0TEST-R", 42, current);
+        let upgraded = store
+            .select(reference, Ok(owners("N0TEST-R", 42, current)))
+            .into_credentials()
+            .unwrap();
+        assert_eq!(upgraded.configured(id, slot), Some(true));
+        assert_eq!(
+            store.prepare(&original, &accepted, &[]).unwrap().0,
+            reference
+        );
+
+        let private_host = json!(["servers.echolink.org", "custom.example"]);
+        let reordered = json!([
+            "naeast.echolink.org",
+            "nasouth.echolink.org",
+            "servers.echolink.org",
+            "backup.echolink.org"
+        ]);
+        for (callsign, node, hosts) in [
+            ("N0TEST-R", 42, &private_host),
+            ("N0TEST-R", 42, &reordered),
+            ("N0TST-R", 42, current),
+            ("N0TEST-R", 43, current),
+        ] {
+            assert_eq!(
+                store
+                    .select(reference, Ok(owners(callsign, node, hosts)))
+                    .state(),
+                SecretsState::Error
+            );
+            let (masked, _) = store
+                .prepare(&original, &owners(callsign, node, hosts), &[])
+                .unwrap();
+            assert_ne!(masked, reference);
+            assert_eq!(
+                store
+                    .select(masked, Ok(owners(callsign, node, hosts)))
+                    .configured(id, slot),
+                Some(false)
+            );
+        }
+    }
+}
+
 #[test]
 fn account_state_is_atomic_and_missing_key_leaves_public_management_readable() {
     // Scope the systemd environment to this fresh test process, without mutating other tests.
@@ -407,6 +499,7 @@ fn account_state_is_atomic_and_missing_key_leaves_public_management_readable() {
     let slot = CredentialSlot::AllStarLink;
     let account = Some((INSTANCE, 123));
     check_inheritance_and_hashes(&tx, &key);
+    check_echolink_official_directory_update(&tx, &key);
     check_private_fields();
     let token = rptadv_json::decode_borrowed(br#""synthetic\"account\n\t\uD83D\uDE00""#).unwrap();
     let first_edit = CredentialEdit {

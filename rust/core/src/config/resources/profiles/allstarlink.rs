@@ -6,7 +6,10 @@ use super::{
 };
 use crate::config::{
     LinkLookupMethod,
-    settings::{DEFAULT_ASL_INTERVAL_S, DEFAULT_ASL_REGISTRATION_URL, DEFAULT_IAX_LOCAL_PORT},
+    settings::{
+        DEFAULT_ASL_INTERVAL_S, DEFAULT_ASL_REGISTRATION_URL, DEFAULT_ASL_STATUS_POST_URL,
+        DEFAULT_IAX_LOCAL_PORT,
+    },
 };
 use crate::link::{PeerIdentity, ProtocolId};
 use serde_json::{Map, Value, json};
@@ -215,6 +218,9 @@ impl AllStarLinkProfileSettings {
         let registration_url = layers
             .text(&["iax", "registration_url"])
             .unwrap_or(DEFAULT_ASL_REGISTRATION_URL);
+        let status_post_url = layers
+            .text(&["status_post", "url"])
+            .unwrap_or(DEFAULT_ASL_STATUS_POST_URL);
         Self {
             node_number: layers.number(&["node_number"]).and_then(NonZeroU64::new),
             callsign: layers.text(&["callsign"]).unwrap_or_default().to_owned(),
@@ -250,10 +256,7 @@ impl AllStarLinkProfileSettings {
             local_port: layers
                 .number(&["iax", "local_port"])
                 .map_or(DEFAULT_IAX_LOCAL_PORT, |value| value as u16),
-            status_post_url: layers
-                .text(&["status_post", "url"])
-                .filter(|url| !url.is_empty())
-                .map(str::to_owned),
+            status_post_url: (!status_post_url.is_empty()).then(|| status_post_url.to_owned()),
             status_post_interval_s: layers
                 .number(&["status_post", "timing", "interval_s"])
                 .map_or(DEFAULT_ASL_INTERVAL_S, |value| value as u16),

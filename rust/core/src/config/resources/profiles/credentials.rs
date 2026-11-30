@@ -8,10 +8,10 @@ use super::{
     AllStarLinkProfileSettings, EchoLinkProxyIdentity, PhonePatchProfileSettings, PhoneProtocol,
     ProtocolProfile,
 };
-use crate::config::EchoLinkSettings;
 use crate::config::resources::candidate::{
     ModularCandidate, ResourceBinding, ResourceId, ResourceKind, ResourceScope,
 };
+use crate::config::{EchoLinkSettings, echolink::OFFICIAL_DIRECTORY_POOL};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt};
 
@@ -57,6 +57,38 @@ pub struct CredentialOwner {
     /// Complete account identity; absent while an account is incomplete.
     pub affinity: Option<Value>,
 }
+impl CredentialOwner {
+    /// Match the same account across the official EchoLink directory pool update.
+    /// All other server lists, affinities and credential slots compare exactly.
+    pub fn matches_affinity(&self, slot: CredentialSlot, stored: &Value) -> bool {
+        self.affinity.as_ref().is_some_and(|current| {
+            current == stored
+                || (slot == CredentialSlot::Directory
+                    && official_echolink_account(current)
+                        .zip(official_echolink_account(stored))
+                        .is_some_and(|(current, stored)| current == stored))
+        })
+    }
+}
+
+fn official_echolink_account(affinity: &Value) -> Option<(&Value, &Value)> {
+    const PREVIOUS_DIRECTORY_POOL: &str = "servers.echolink.org,backup.echolink.org";
+
+    let [callsign, node_number, hosts] = affinity.as_array()?.as_slice() else {
+        return None;
+    };
+    let hosts = hosts.as_array()?;
+    [PREVIOUS_DIRECTORY_POOL, OFFICIAL_DIRECTORY_POOL]
+        .into_iter()
+        .any(|pool| {
+            hosts
+                .iter()
+                .map(Value::as_str)
+                .eq(pool.split(',').map(Some))
+        })
+        .then_some((callsign, node_number))
+}
+
 impl fmt::Debug for CredentialOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CredentialOwner(..)")

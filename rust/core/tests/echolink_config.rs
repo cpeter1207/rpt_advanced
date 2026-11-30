@@ -52,7 +52,12 @@ fn echolink_defaults_are_disabled_and_have_no_identity_or_secrets() {
     assert_eq!(value.node_number, 0);
     assert_eq!(
         value.directory_servers,
-        ["servers.echolink.org", "backup.echolink.org"]
+        [
+            "nasouth.echolink.org",
+            "naeast.echolink.org",
+            "servers.echolink.org",
+            "backup.echolink.org"
+        ]
     );
     assert_eq!((value.max_stations, value.max_pending_handshakes), (20, 20));
     assert_eq!((value.audio_port, value.proxy_port), (5198, 8100));
