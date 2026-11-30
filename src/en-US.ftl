@@ -20,6 +20,7 @@ console-accounts = Users and API Keys
 console-home = Home
 console-add-port = Add Port
 console-connect-port = Connect
+console-disconnect-port = Disconnect
 console-configure-port = Configure
 console-remove-port = Remove
 console-radio-title = { $name } radio

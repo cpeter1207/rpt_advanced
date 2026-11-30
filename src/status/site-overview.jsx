@@ -50,7 +50,7 @@ export function SiteResources({ resources, display, locale, stale }) {
   </section>;
 }
 
-export function SiteOverview({ status, portResources = [], radioConnected, onPortAction, ...localization }) {
+export function SiteOverview({ status, portResources = [], radioPortId, onPortAction, ...localization }) {
   const display = useDisplay(localization);
   const { locale, t } = localization;
   const { cut } = status;
@@ -62,12 +62,15 @@ export function SiteOverview({ status, portResources = [], radioConnected, onPor
     <div className="site-front-panels">
       {portResources.map(resource => {
         const { id, name } = describePort(resource);
+        const radioAction = id === radioPortId ? 'disconnect' : 'connect';
         return <div key={id} className="site-port-card">
         <PortFrontPanel key={id} portId={id} name={name ?? t('console-unnamed-port')} cut={cut}
           now={now} stale={stale} locale={locale} t={t} />
           <div className="port-actions" role="group" aria-label={name ?? t('console-unnamed-port')}>
-            {['connect', 'configure', 'remove'].map(action => <button key={action} type="button"
-              disabled={action === 'connect' && radioConnected}
+            <button type="button" disabled={Boolean(radioPortId) && radioAction === 'connect'}
+              onKeyDown={event => { if (event.key === 'Enter' && event.repeat) event.preventDefault(); }}
+              onClick={() => onPortAction(radioAction, resource)}>{t('console-' + radioAction + '-port')}</button>
+            {['configure', 'remove'].map(action => <button key={action} type="button"
               onClick={() => onPortAction(action, resource)}>{t('console-' + action + '-port')}</button>)}
           </div>
         </div>;

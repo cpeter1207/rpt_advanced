@@ -392,7 +392,6 @@ summary {
   overflow-y: auto;
   box-shadow: 0 -.25rem 1rem #0003;
 }
-.workspace-radio[data-minimized="true"] > h2 { margin-block: 0 .25rem; font-size: 1rem; text-align: center; }
 .radio-footer-phase, .radio-footer-readback, .radio-footer-readback dd { margin-block: 0; }
 .radio-footer-controls {
   position: sticky;
@@ -406,7 +405,7 @@ summary {
   background: var(--surface);
 }
 .console-main .radio-footer-controls > button { margin: 0; }
-.radio-footer-disconnect { grid-column: 1; justify-self: start; }
+.radio-footer-status { grid-column: 1; align-self: center; margin: 0; text-align: start; }
 .radio-footer-expand { grid-column: 2; justify-self: center; }
 .radio-footer-ptt { grid-column: 3; justify-self: end; min-inline-size: 0; }
 :is(.port-actions, .radio-footer-controls) button:disabled,

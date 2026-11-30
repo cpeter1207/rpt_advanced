@@ -18,8 +18,8 @@ test("mobile Home has an idle footer and Connect keeps the site route", async ({
   const disconnect = footer.getByRole("button", { name: "Disconnect", exact: true });
   await expect(talk).toBeVisible();
   await expect(talk).toBeDisabled();
-  await expect(disconnect).toBeVisible();
-  await expect(disconnect).toBeDisabled();
+  await expect(disconnect).toHaveCount(0);
+  await expect(footer.getByText(/^Connected to /)).toHaveCount(0);
 
   const actions = page.getByRole("group", { name: "2 m repeater", exact: true });
   await expect(actions.getByRole("button", { name: "Configure", exact: true })).toBeVisible();

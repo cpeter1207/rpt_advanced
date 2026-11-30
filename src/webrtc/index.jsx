@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { RadioDevices } from "./radio-devices.jsx"
 import { RadioSession } from "./session.js"
@@ -10,12 +10,13 @@ const phaseWarnings = new Set(["lost", "restarting", "unavailable", "denied", "u
 const microphoneFailures = new Set(["denied", "unavailable", "ended"])
 
 /** Interactive browser audio and PTT for the currently selected HAL port. */
-export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, onUnauthorized, getIceServers, preferencesHost, minimized, onToggleMinimized,
+export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref, t, onMedia, onUnauthorized, getIceServers, preferencesHost, minimized, onToggleMinimized,
   connectRequested, cancelConnectRequest, requestFailure, onOpen, onClose }) {
   const owner = useRef(null)
   const audio = useRef(null)
   const volumeControl = useRef(null)
   const connectionControl = useRef(null)
+  const radioSizeControl = useRef(null)
   const talkControl = useRef(null)
   const shortcutControl = useRef(null)
   const title = useId()
@@ -65,7 +66,9 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     } catch (error) {
       if (element.srcObject !== stream) return
       const blocked = error?.name === "NotAllowedError"
-      if (!blocked && button && button.ownerDocument.activeElement === button) connectionControl.current?.focus()
+      if (!blocked && button && button.ownerDocument.activeElement === button) {
+        (connectionControl.current ?? radioSizeControl.current)?.focus()
+      }
       setPlaybackIssue(blocked ? "blocked" : "failed")
     }
   }
@@ -94,6 +97,8 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
     if (session && !session.view().closed) session.close()
     else if (connectRequested) cancelConnectRequest?.()
   }
+
+  useImperativeHandle(ref, () => ({ disconnect }))
 
   function connect() {
     const current = owner.current
@@ -149,7 +154,6 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
 
   const connected = !state.closed && live.has(state.phase)
   const canDisconnect = connected || connectRequested
-  const showDisconnect = compact || canDisconnect
   const phaseText = available ? t("radio-phase-" + state.phase) : ""
   const warningText = requestFailure ? t(requestFailure) : phaseWarnings.has(state.phase) ? phaseText : ""
   const microphoneFailed = microphoneFailures.has(state.microphone)
@@ -234,11 +238,12 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       </>}
       <p hidden={compact || !connected} id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
       <div className={compact ? "radio-footer-controls" : undefined}>
-        {(available || showDisconnect) && <button ref={connectionControl} type="button" className={compact ? "radio-footer-disconnect" : undefined}
-          disabled={showDisconnect && !canDisconnect} onClick={showDisconnect ? disconnect : connect}>
-          {t(showDisconnect ? "radio-disconnect" : "radio-connect")}
+        {compact && talkConnected && portName && <p className="radio-footer-status">{t("radio-footer-connected", { name: portName })}</p>}
+        {!compact && (available || canDisconnect) && <button ref={connectionControl} type="button"
+          onClick={canDisconnect ? disconnect : connect}>
+          {t(canDisconnect ? "radio-disconnect" : "radio-connect")}
         </button>}
-        {hasPort && <button type="button" className={compact ? "radio-footer-expand" : undefined} onClick={onToggleMinimized}>
+        {hasPort && <button ref={radioSizeControl} type="button" className={compact ? "radio-footer-expand" : undefined} onClick={onToggleMinimized}>
           {t(compact ? "console-expand-radio" : "console-minimize-radio")}
         </button>}
         <div role="application" className={compact ? "radio-footer-ptt" : undefined} aria-label={t("radio-ptt-keys")}><button ref={talkControl} type="button" className="radio-talk-control"

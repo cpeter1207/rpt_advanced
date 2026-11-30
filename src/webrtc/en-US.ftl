@@ -6,6 +6,7 @@ radio-disconnect = Disconnect
 radio-phase-idle = Disconnected
 radio-phase-connecting = Connecting audio…
 radio-phase-connected = Audio connected
+radio-footer-connected = Connected to { $name }
 radio-phase-restarting = Audio interrupted. Reconnecting.
 radio-phase-lost = Audio connection lost.
 radio-phase-unavailable = The audio connection could not be established or maintained.

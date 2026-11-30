@@ -66,6 +66,7 @@ function Console() {
   const [preferencesHost, setPreferencesHost] = useState(null);
   const heading = useRef(null);
   const radioPane = useRef(null);
+  const radioConnection = useRef(null);
   const signInLink = useRef(null);
 
   const endSession = useCallback((reason) => {
@@ -285,8 +286,8 @@ function Console() {
   }, [activity.phase, port, scope, view, retirePort]);
 
   const portDocument = scopedStatus?.value;
-  const pinned = connectedPort && resources?.ports.some(({ body }) => body.id === connectedPort.id)
-    ? connectedPort : null;
+  const pinnedResource = connectedPort && resources?.ports.find(({ body }) => body.id === connectedPort.id);
+  const pinned = pinnedResource ? connectedPort : null;
   useEffect(() => {
     if (!pinned?.requested || pinned.descriptor) return;
     const request = new AbortController();
@@ -307,6 +308,7 @@ function Console() {
   }, [api, pinned]);
   const radioPort = pinned?.id ?? port?.body.id;
   const radioResource = pinned?.resource ?? port;
+  const radioName = radioResource && (describePort(pinnedResource ?? radioResource).name ?? t("console-unnamed-port"));
   const radioDocument = pinned && pinned.id !== scope ? pinned.descriptor : portDocument ?? pinned?.descriptor;
   const sessionsHref = radioDocument && api.links(radioDocument, "rpt:webrtc-sessions")[0];
   const samePort = radioPort === port?.body.id;
@@ -350,6 +352,8 @@ function Console() {
       setMinimized(true);
       setDiagnosticsOpen(false);
       setConnectedPort(current => current ?? { id: resource.body.id, resource, requested: true });
+    } else if (action === "disconnect") {
+      if (pinned?.id === resource.body.id) radioConnection.current?.disconnect();
     } else if (action === "configure") {
       if (!pinned) setMinimized(false);
       setDiagnosticsOpen(false);
@@ -403,7 +407,7 @@ function Console() {
           style={{ "--radio-size": radioSize + "%", "--diagnostics-size": diagnosticsSize + "%" }}>
         <div className="view-content workspace-page">
           {view === "overview" && <>
-            <Overview {...statusProps} portResources={resources.ports} radioConnected={Boolean(pinned)} onPortAction={homeAction} />
+            <Overview {...statusProps} portResources={resources.ports} radioPortId={pinned?.id} onPortAction={homeAction} />
             {port && !samePort && <>
               <h2>{describePort(port).name ?? t("console-unnamed-port")}</h2>
               <FrontPanel status={activity} portId={scope} locale={statusLocale} t={t} />
@@ -429,11 +433,12 @@ function Console() {
             media={media?.scope === scope ? media.value : null} />}
         </div>
         <div className="workspace-radio console-panel" ref={radioPane} data-minimized={compactRadio || undefined} hidden={!radioShown}>
-          {radioPort && <h2>{t("console-radio-title", { name: describePort(radioResource).name ?? t("console-unnamed-port") })}</h2>}
+          {radioPort && !compactRadio && <h2>{t("console-radio-title", { name: radioName })}</h2>}
           <div className={embeddedDiagnostics ? "radio-split" : undefined}>
             <div className="radio-controls">
               {radioPort && !minimized && <FrontPanel status={radioActivity} portId={radioPort} locale={statusLocale} t={t} />}
-              <RadioConnection {...props} scope={radioPort} sessionsHref={sessionsHref} getIceServers={getIceServers}
+              <RadioConnection {...props} ref={radioConnection} scope={radioPort} portName={radioName}
+                sessionsHref={sessionsHref} getIceServers={getIceServers}
                 onMedia={reportMedia} onUnauthorized={onUnauthorized} minimized={compactRadio} preferencesHost={preferencesHost}
                 onToggleMinimized={radioPort ? () => setMinimized(value => !value) : undefined}
                 connectRequested={Boolean(pinned?.requested)}

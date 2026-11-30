@@ -104,7 +104,7 @@ test("site Overview shows all named front panels and compact host readings", asy
   await expect(main).not.toContainText(second);
   const footer = main.getByRole("region", { name: "Radio connection", exact: true });
   await expect(footer.getByRole("button", { name: "Push to Talk", exact: true })).toBeDisabled();
-  await expect(footer.getByRole("button", { name: "Disconnect", exact: true })).toBeDisabled();
+  await expect(footer.getByRole("button", { name: "Disconnect", exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 
   await expect.poll(() => streams.length).toBe(1);
