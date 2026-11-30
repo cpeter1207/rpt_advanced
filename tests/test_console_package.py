@@ -48,14 +48,14 @@ def check_package(artifact: Path | None, staging: Path) -> Path:
     return share
 
 
-def get(endpoint: Path, target: str) -> tuple[int, dict[str, str], bytes]:
+def get(endpoint: Path, target: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
     """Make an HTTP request on the fixture-only nginx Unix socket."""
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(endpoint))
         connection = HTTPConnection("console.example.invalid")
         connection.sock = client
-        connection.request("GET", target)
+        connection.request("GET", target, headers=headers or {})
         with connection.getresponse() as response:
             return response.status, dict(response.getheaders()), response.read()
 
@@ -100,6 +100,11 @@ http {{
             status, headers, html = get(endpoint, "/?view=diagnostics")
             assert status == 200 and headers["Content-Type"] == "text/html"
             assert headers["Cache-Control"] == "no-cache"
+            # Two reproducible builds can produce equally long HTML with the same file timestamp.
+            assert "ETag" not in headers, "console HTML cannot use an mtime-and-length cache validator"
+            conditional = {"If-Modified-Since": headers["Last-Modified"]}
+            status, _, revalidated = get(endpoint, "/?view=diagnostics", conditional)
+            assert status == 200 and revalidated == html
             assert b'<meta name="rpt-api-root" content="/api/v1/">' in html
 
             assets = re.findall(rb'(?:src|href)="\./(assets/[^"/]+)"', html)
