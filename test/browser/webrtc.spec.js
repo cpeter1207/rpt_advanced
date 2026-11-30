@@ -3,6 +3,8 @@ import { expect, test } from "./runner.js"
 import { collection, installRadio, member, port } from "./radio-fixture.js"
 
 const captureAudio = { autoGainControl: false, echoCancellation: false }
+const radioButton = (page, name) => page.getByRole("region", { name: "Radio connection", exact: true })
+  .getByRole("button", { name, exact: true })
 
 async function playWhenBlocked(page) {
   const play = page.getByRole("button", { name: "Play audio", exact: true })
@@ -18,6 +20,37 @@ async function holdKey(page, talk, key = "Enter") {
   await page.keyboard.down(key)
 }
 
+test("Home Connect starts and stops WebRTC while the site route stays selected", async ({ page }) => {
+  await installRadio(page)
+  await page.goto("/")
+  test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
+  const homeUrl = page.url()
+  const home = page.getByRole("heading", { name: "Home", level: 1, exact: true })
+  const connect = page.getByRole("group", { name: "2 m repeater", exact: true })
+    .getByRole("button", { name: "Connect", exact: true })
+  const disconnect = radioButton(page, "Disconnect")
+  const talk = radioButton(page, "Push to Talk")
+
+  const opened = page.waitForRequest(request =>
+    request.method() === "POST" && new URL(request.url()).pathname === collection)
+  await connect.press("Enter")
+  expect((await opened).postDataJSON().direction).toBe("transceive")
+  await expect(talk).toBeEnabled()
+  await expect(disconnect).toBeEnabled()
+  await expect(connect).toBeDisabled()
+  await expect(home).toBeVisible()
+  await expect(page).toHaveURL(homeUrl)
+
+  const closed = page.waitForResponse(response =>
+    response.request().method() === "DELETE" && new URL(response.url()).pathname === member)
+  await disconnect.press("Enter")
+  await closed
+  await expect(disconnect).toBeDisabled()
+  await expect(talk).toBeDisabled()
+  await expect(connect).toBeEnabled()
+  await expect(page).toHaveURL(homeUrl)
+})
+
 test("radio uses timed PTT without a status socket where browser WebRTC is available", async ({ page }) => {
   const sockets = []
   page.on("websocket", socket => {
@@ -26,17 +59,17 @@ test("radio uses timed PTT without a status socket where browser WebRTC is avail
   await installRadio(page)
   await page.goto("/?port=" + port)
 
-  const button = name => page.getByRole("button", { name, exact: true })
+  const button = name => radioButton(page, name)
   if (!(await page.evaluate(() => typeof RTCPeerConnection === "function"))) {
     await expect(page.getByText("WebRTC audio is unavailable in this browser.")).toBeVisible()
-    await expect(button("Connect to transmit")).toHaveCount(0)
+    await expect(button("Connect")).toHaveCount(0)
     test.info().annotations.push({ type: "capability", description: "Browser does not expose RTCPeerConnection" })
     return
   }
   const radioState = () => page.evaluate(() => window.radioFixture.state())
   await expect(button("Listen")).toHaveCount(0)
   await expect(button("Play audio")).toHaveCount(0)
-  await button("Connect to transmit").click()
+  await button("Connect").click()
   await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
   await playWhenBlocked(page)
   await expect(button("Pause audio")).toHaveCount(0)
@@ -94,7 +127,7 @@ test("keyboard playback volume changes the receiving audio independently of cont
   await page.goto("/?view=preferences&port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const connection = page.getByRole("region", { name: "Radio connection" })
-  await connection.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
+  await connection.getByRole("button", { name: "Connect", exact: true }).press("Enter")
   await playWhenBlocked(page)
 
   const volume = page.getByRole("slider", { name: "Speaker volume", exact: true })
@@ -123,7 +156,7 @@ test("a failed playback retry moves focus to Disconnect", async ({ page }) => {
   const play = radio.getByRole("button", { name: "Play audio", exact: true })
   const disconnect = radio.getByRole("button", { name: "Disconnect", exact: true })
 
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
+  await radio.getByRole("button", { name: "Connect", exact: true }).press("Enter")
   await expect(play).toBeVisible()
   await radio.locator("audio").evaluate(audio => {
     audio.play = () => Promise.reject(new DOMException("Fixture playback failure", "NotSupportedError"))
@@ -156,9 +189,9 @@ test("a lost status stream leaves active WebRTC audio and talk leases intact", a
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await expect.poll(() => streams.length).toBe(1)
 
-  const button = name => page.getByRole("button", { name, exact: true })
+  const button = name => radioButton(page, name)
   const radioState = () => page.evaluate(() => window.radioFixture.state())
-  await button("Connect to transmit").click()
+  await button("Connect").click()
   await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
   await playWhenBlocked(page)
   await holdKey(page, button("Push to Talk"))
@@ -197,11 +230,11 @@ for (const mode of ["hold", "toggle"]) test(`ICE failure automatically retires P
   await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
 
-  const button = name => page.getByRole("button", { name, exact: true })
+  const button = name => radioButton(page, name)
   const radioState = () => page.evaluate(() => window.radioFixture.state())
   if (toggle) await page.getByRole("checkbox", { name: "Toggle Push to Talk", exact: true }).check()
   const initial = page.waitForRequest(request => new URL(request.url()).pathname === collection && request.method() === "POST")
-  await button("Connect to transmit").click()
+  await button("Connect").click()
   const initialOffer = (await initial).postDataJSON().offer
   const talk = button("Push to Talk")
   if (toggle) {
@@ -263,7 +296,7 @@ test("keyboard Push to Talk starts once on keydown and releases on keyup or focu
   const radioState = () => page.evaluate(() => window.radioFixture.state())
   const talk = page.getByRole("button", { name: "Push to Talk", exact: true })
   const disconnect = page.getByRole("button", { name: "Disconnect", exact: true })
-  await page.getByRole("button", { name: "Connect to transmit", exact: true }).press("Space")
+  await radioButton(page, "Connect").press("Space")
 
   await holdKey(page, talk)
   await expect.poll(async () => (await radioState()).requests.length).toBe(1)
@@ -299,7 +332,7 @@ test("failed pointer capture cancels talk before the mouse button is released", 
   const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
   const state = () => page.evaluate(() => window.radioFixture.state())
 
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
+  await radio.getByRole("button", { name: "Connect", exact: true }).press("Enter")
   await expect(talk).toBeEnabled()
   await talk.focus()
   await talk.evaluate(button => {
@@ -327,7 +360,7 @@ test("an ungranted keyboard hold keeps its recovery warning and safely returns a
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   const radio = page.getByRole("region", { name: "Radio connection" })
   const state = () => page.evaluate(() => window.radioFixture.state())
-  await radio.getByRole("button", { name: "Connect to transmit" }).press("Enter")
+  await radio.getByRole("button", { name: "Connect", exact: true }).press("Enter")
   const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
   const warning = radio.getByRole("status").filter({ hasText: /expired/i })
   await holdKey(page, talk)
@@ -361,10 +394,10 @@ test("microphone permission denial leaves audio playable and allows a keyboard r
   await installRadio(page, { denyMicrophone: true })
   await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
-  const button = name => page.getByRole("button", { name, exact: true })
+  const button = name => radioButton(page, name)
   const radioState = () => page.evaluate(() => window.radioFixture.state())
 
-  await button("Connect to transmit").press("Enter")
+  await button("Connect").press("Enter")
   await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
   const connection = page.getByRole("region", { name: "Radio connection", exact: true })
   const announcements = connection.getByRole("status")
@@ -418,9 +451,9 @@ test("signing out releases the active talk lease when HAL cleanup cannot complet
   await page.route("**/oauth2/**", route => route.fulfill({ status: 204 }))
   await page.goto("/?port=" + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
-  const button = name => page.getByRole("button", { name, exact: true })
+  const button = name => radioButton(page, name)
   const radioState = () => page.evaluate(() => window.radioFixture.state())
-  await button("Connect to transmit").click()
+  await button("Connect").click()
   await holdKey(page, button("Push to Talk"))
   await expect.poll(async () => (await radioState()).requests.length).toBe(1)
   await page.evaluate(() => window.radioFixture.grants())
@@ -459,9 +492,9 @@ test("status authorization expiry releases active WebRTC talk and focuses sign-i
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await expect.poll(() => Boolean(stream)).toBe(true)
 
-  const button = name => page.getByRole("button", { name, exact: true })
+  const button = name => radioButton(page, name)
   const radioState = () => page.evaluate(() => window.radioFixture.state())
-  await button("Connect to transmit").click()
+  await button("Connect").click()
   await holdKey(page, button("Push to Talk"))
   await expect.poll(async () => (await radioState()).requests.length).toBe(1)
   await page.evaluate(() => window.radioFixture.grants())
@@ -506,7 +539,7 @@ test.describe("radio touch", () => {
     const requests = async () => (await radioState()).requests.length
     const releases = async () => (await radioState()).releases.map(row => row.grant)
 
-    await radio.getByRole("button", { name: "Connect to transmit", exact: true }).tap()
+    await radio.getByRole("button", { name: "Connect", exact: true }).tap()
     await expect(talk).toBeEnabled()
     await talk.scrollIntoViewIfNeeded()
     const target = await talk.boundingBox()
@@ -599,7 +632,7 @@ test.describe("radio touch", () => {
       "Browser does not expose RTCPeerConnection")
     const radioState = () => page.evaluate(() => window.radioFixture.state())
 
-    await page.getByRole("button", { name: "Connect to transmit", exact: true }).tap()
+    await radioButton(page, "Connect").tap()
     const talk = page.getByRole("button", { name: "Push to Talk", exact: true })
     await expect(talk).toBeEnabled()
     await talk.scrollIntoViewIfNeeded()
@@ -623,7 +656,7 @@ test.describe("radio touch", () => {
       await closeAttempt
       await expect.poll(async () => (await radioState()).releases.map(({ grant }) => grant)).toEqual(["1"])
       expect((await radioState()).microphoneEnabled).toBe(false)
-      await expect(talk).toHaveCount(0)
+      await expect(talk).toBeDisabled()
     } finally {
       await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
       await touch.detach()
@@ -655,7 +688,7 @@ async function verifyReceiverMeter(page, navigate) {
   }) })
   await page.goto((navigate ? "/?port=" : "/?view=diagnostics&port=") + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
-  await page.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await radioButton(page, "Connect").click()
   await expect(page.getByText("Audio connected", { exact: true })).toBeVisible()
   await playWhenBlocked(page)
   await expect.poll(() => Boolean(stream)).toBe(true)
@@ -744,7 +777,7 @@ test("Radio holds PTT on Ctrl+Space and releases when either key is lifted", asy
   const radio = page.getByRole("region", { name: "Radio connection" })
   const start = radio.getByRole("button", { name: "Push to Talk", exact: true })
   const radioState = () => page.evaluate(() => window.radioFixture.state())
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(start).toBeEnabled()
 
   await page.getByRole("button", { name: "Show diagnostics pane", exact: true }).press("Enter")
@@ -798,7 +831,7 @@ test("Radio uses the recorded PTT shortcut and cancels a held request when the w
   await change.press("Enter")
   await page.keyboard.press("Alt+K")
   await expect(change).toHaveAccessibleDescription(/^Push-to-talk shortcut is \u2068?Alt\+K\u2069?\.$/u)
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(talk).toHaveAttribute("aria-keyshortcuts", "Alt+K")
   await talk.focus()
   await page.keyboard.press("Control+Space")
@@ -825,7 +858,7 @@ test("disabling a held shortcut releases talk and keeps the native button availa
   const disable = page.getByRole("button", { name: "Disable shortcut", exact: true })
   const change = page.getByRole("button", { name: "Change push-to-talk shortcut", exact: true })
   const state = () => page.evaluate(() => window.radioFixture.state())
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(talk).toHaveAttribute("aria-keyshortcuts", "Control+Space")
 
   await talk.focus()
@@ -895,7 +928,7 @@ test("Radio selects audio devices without opening a microphone until connected",
   await expect(output).toHaveValue("test-output")
   await expect(output).toHaveAccessibleDescription(/Choose another speaker or use the system default/)
 
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(radio.getByRole("button", { name: "Push to Talk", exact: true })).toBeEnabled()
   expect((await state()).captureOptions).toEqual([{ audio: { ...captureAudio, deviceId: { exact: "test-input" } } }])
   await input.selectOption({ label: "System default" })
@@ -970,7 +1003,7 @@ test("recorded Space does not replace the focused shortcut button's ordinary act
   const change = page.getByRole("button", { name: "Change push-to-talk shortcut" })
   await change.press("Enter")
   await page.keyboard.press("Space")
-  await radio.getByRole("button", { name: "Connect to transmit" }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(radio.getByRole("button", { name: "Push to Talk" })).toBeEnabled()
   await change.press("Space")
   await expect(change).toHaveAccessibleDescription(/Press a key or key combination/, { timeout: 4000 })
@@ -983,7 +1016,7 @@ test("optional toggle permits click-only activation and releases when Push to Ta
   await page.goto("/?view=preferences&port=" + port)
   const radio = page.getByRole("region", { name: "Radio connection" })
   const state = () => page.evaluate(() => window.radioFixture.state())
-  await radio.getByRole("button", { name: "Connect to transmit" }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
   await expect(talk).toBeEnabled()
   await talk.evaluate(button => button.click())
@@ -1014,7 +1047,7 @@ test("Radio uses system audio when the browser cannot enumerate or route devices
   await expect(page.getByRole("combobox", { name: "Speaker output" })).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Choose a speaker" })).toHaveCount(0)
   await expect(page.getByRole("combobox", { name: "Microphone input" })).toBeDisabled()
-  await radio.getByRole("button", { name: "Connect to transmit" }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(radio.getByRole("button", { name: "Push to Talk" })).toBeEnabled()
   expect(await page.evaluate(() => window.radioFixture.state().captureOptions)).toEqual([{ audio: captureAudio }])
   const closed = page.waitForResponse(response =>
@@ -1049,7 +1082,7 @@ test("microphone permission reveals selectable audio devices", async ({ page }) 
   await expect(output).toHaveCount(0)
   expect((await state()).microphoneRequests).toBe(0)
 
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).press("Enter")
+  await radio.getByRole("button", { name: "Connect", exact: true }).press("Enter")
   await expect(input.getByRole("option", { name: "USB microphone", exact: true })).toHaveCount(1)
   await expect(output.getByRole("option", { name: "Desk speaker", exact: true })).toHaveCount(1)
   expect((await state()).captureOptions).toEqual([{ audio: captureAudio }])
@@ -1079,7 +1112,7 @@ test("a port still has Diagnostics when this browser has no WebRTC audio", async
   const radio = page.getByRole("region", { name: "Radio connection", exact: true })
   const unavailable = radio.getByText("WebRTC audio is unavailable in this browser.", { exact: true })
   await expect(unavailable).toBeVisible()
-  await expect(radio.getByRole("button", { name: "Connect to transmit", exact: true })).toHaveCount(0)
+  await expect(radio.getByRole("button", { name: "Connect", exact: true })).toHaveCount(0)
   await expect(radio.getByRole("button", { name: "Push to Talk", exact: true })).toBeDisabled()
   await page.getByRole("button", { name: "Diagnostics", exact: true }).press("Enter")
   await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeFocused()

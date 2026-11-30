@@ -56,6 +56,7 @@ function Console() {
   const [portStatus, setPortStatus] = useState(null);
   const [focusRevision, setFocusRevision] = useState(0);
   const [connectedPort, setConnectedPort] = useState(null);
+  const [homeRadioFailure, setHomeRadioFailure] = useState(null);
   const [settingsParts, setSettingsParts] = useState({});
   const [minimized, setMinimized] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
@@ -103,6 +104,7 @@ function Console() {
       const legacyRadio = query.get("view") === "radio";
       if (!popstate && !legacyRadio) return;
       const next = readLocation(query);
+      if (next.view === "overview" && next.scope === "site") setMinimized(true);
       if (legacyRadio) history.replaceState(history.state, "", locationFor(next) + location.hash);
       setRoute(next);
       setPortUnavailable(false);
@@ -116,6 +118,7 @@ function Console() {
 
   const move = useCallback((target, replace = false) => {
     const next = normalizeRoute(target);
+    if (next.view === "overview" && next.scope === "site") setMinimized(true);
     if (replace) history.replaceState(null, "", locationFor(next));
     else history.pushState(null, "", locationFor(next));
     setRoute(next);
@@ -284,6 +287,24 @@ function Console() {
   const portDocument = scopedStatus?.value;
   const pinned = connectedPort && resources?.ports.some(({ body }) => body.id === connectedPort.id)
     ? connectedPort : null;
+  useEffect(() => {
+    if (!pinned?.requested || pinned.descriptor) return;
+    const request = new AbortController();
+    const { signal } = request;
+    const fail = key => {
+      if (!signal.aborted) {
+        setHomeRadioFailure(key);
+        setConnectedPort(current => current === pinned ? null : current);
+      }
+    };
+    api.follow(pinned.resource, "rpt:status", { signal }).then(descriptor => {
+      if (signal.aborted) return;
+      if (api.links(descriptor, "rpt:webrtc-sessions").length) {
+        setConnectedPort(current => current === pinned ? { ...current, descriptor } : current);
+      } else fail("radio-no-session");
+    }).catch(error => fail(error?.status === 403 ? "radio-phase-denied" : "radio-phase-unavailable"));
+    return () => request.abort();
+  }, [api, pinned]);
   const radioPort = pinned?.id ?? port?.body.id;
   const radioResource = pinned?.resource ?? port;
   const radioDocument = pinned && pinned.id !== scope ? pinned.descriptor : portDocument ?? pinned?.descriptor;
@@ -300,8 +321,9 @@ function Console() {
   const statusProps = { status: activity, t, label, locale: statusLocale, portId: port?.body.id };
   const props = { api, entry: resources?.entry, scope, t, label };
   const hasAccounts = api.links(entry, "rpt:access-users").length > 0 && api.links(entry, "rpt:api-keys").length > 0;
-  const radioShown = Boolean(radioPort);
-  const compactRadio = radioShown && minimized;
+  const home = scope === "site" && view === "overview";
+  const radioShown = Boolean(radioPort || (home && resources));
+  const compactRadio = radioShown && (minimized || !radioPort);
   const embeddedDiagnostics = radioPort && diagnosticsOpen && !minimized && (view !== "diagnostics" || !samePort);
   const split = radioShown && !compactRadio && (view !== "overview" || !samePort);
   useLayoutEffect(() => {
@@ -318,11 +340,20 @@ function Console() {
     };
   }, [compactRadio]);
   function homeAction(action, resource) {
-    if (action === "connect" && pinned) return;
-    if (action === "connect" || action === "configure") {
+    if (action === "connect") {
+      if (pinned) return;
+      if (typeof globalThis.RTCPeerConnection !== "function") {
+        setHomeRadioFailure("radio-no-browser-rtc");
+        return;
+      }
+      setHomeRadioFailure(null);
+      setMinimized(true);
+      setDiagnosticsOpen(false);
+      setConnectedPort(current => current ?? { id: resource.body.id, resource, requested: true });
+    } else if (action === "configure") {
       if (!pinned) setMinimized(false);
       setDiagnosticsOpen(false);
-      move({ view: action === "connect" ? "overview" : "configuration", scope: resource.body.id });
+      move({ view: "configuration", scope: resource.body.id });
     } else setPortAction({ action, resource });
   }
   const signIn = accountLink(meta("rpt-sign-in"), location.href, true) ?? location.href;
@@ -404,11 +435,22 @@ function Console() {
               {radioPort && !minimized && <FrontPanel status={radioActivity} portId={radioPort} locale={statusLocale} t={t} />}
               <RadioConnection {...props} scope={radioPort} sessionsHref={sessionsHref} getIceServers={getIceServers}
                 onMedia={reportMedia} onUnauthorized={onUnauthorized} minimized={compactRadio} preferencesHost={preferencesHost}
-                onToggleMinimized={radioShown ? () => setMinimized(value => !value) : undefined}
-                onOpen={() => setConnectedPort({ id: radioPort, resource: radioResource, descriptor: radioDocument })}
-                onClose={() => {
-                  if (readLocation(location.search).scope === "site" && radioPane.current?.contains(document.activeElement)) {
-                    setFocusRevision(value => value + 1);
+                onToggleMinimized={radioPort ? () => setMinimized(value => !value) : undefined}
+                connectRequested={Boolean(pinned?.requested)}
+                cancelConnectRequest={() => {
+                  if (home && radioPane.current?.contains(document.activeElement)) setFocusRevision(value => value + 1);
+                  setConnectedPort(current => current?.requested ? null : current);
+                }}
+                requestFailure={home ? homeRadioFailure : undefined}
+                onOpen={() => {
+                  setHomeRadioFailure(null);
+                  setConnectedPort({ id: radioPort, resource: radioResource, descriptor: radioDocument });
+                }}
+                onClose={phase => {
+                  const current = readLocation(location.search);
+                  if (current.scope === "site" && current.view === "overview") {
+                    if (phase !== "idle") setHomeRadioFailure("radio-phase-" + phase);
+                    if (radioPane.current?.contains(document.activeElement)) setFocusRevision(value => value + 1);
                   }
                   setConnectedPort(null);
                 }} />

@@ -1,7 +1,7 @@
 import { expect, test } from "./runner.js"
 import { installRadio, member, port } from "./radio-fixture.js"
 
-test("Radio Connect to transmit paints a high-contrast focus indicator with enlarged text", async ({ page }) => {
+test("Radio Connect paints a high-contrast focus indicator with enlarged text", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   await installRadio(page)
   await page.goto("/?port=" + port)
@@ -9,7 +9,7 @@ test("Radio Connect to transmit paints a high-contrast focus indicator with enla
   await page.evaluate(() => { document.documentElement.style.fontSize = "200%" })
 
   const connect = page.getByRole("region", { name: "Radio connection" })
-    .getByRole("button", { name: "Connect to transmit", exact: true })
+    .getByRole("button", { name: "Connect", exact: true })
   await expect(connect).toBeEnabled()
   await page.keyboard.press("Tab")
   await connect.evaluate(button => button.scrollIntoView({ block: "center" }))
@@ -83,16 +83,16 @@ test("keyboard reaches a fully visible Push to Talk with enlarged text and relea
 
   const radio = page.getByRole("region", { name: "Radio connection", exact: true })
   const button = name => radio.getByRole("button", { name, exact: true })
-  const disconnect = radio.getByRole("button", { name: "Disconnect", exact: true })
+  const minimize = button("Minimize radio")
   const talk = button("Push to Talk")
   const state = () => page.evaluate(() => window.radioFixture.state())
-  await button("Connect to transmit").press("Enter")
+  await button("Connect").press("Enter")
   await button("Play audio").press("Enter")
   await expect(talk).toBeFocused()
   await expect(talk).toBeEnabled()
   await expect(talk).not.toHaveAttribute("data-engaged", "true")
 
-  await disconnect.focus()
+  await minimize.focus()
   await page.keyboard.press("Tab")
   await expect(talk).toBeFocused()
   await expect(talk).toBeInViewport({ ratio: 1 })
@@ -122,7 +122,7 @@ test("keyboard reaches a fully visible Push to Talk with enlarged text and relea
     await expect(talk).toBeInViewport({ ratio: 1 })
 
     await page.keyboard.press("Shift+Tab")
-    await expect(disconnect).toBeFocused()
+    await expect(minimize).toBeFocused()
     await expect(talk).not.toHaveAttribute("data-engaged", "true")
     await expect.poll(async () => (await state()).releases.map(({ grant }) => grant)).toEqual(["1"])
     expect((await state()).microphoneEnabled).toBe(false)
@@ -139,7 +139,7 @@ test("leaving Push to Talk releases a granted shortcut while both keys remain he
   const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
   const disconnect = radio.getByRole("button", { name: "Disconnect", exact: true })
   const state = () => page.evaluate(() => window.radioFixture.state())
-  await radio.getByRole("button", { name: "Connect to transmit", exact: true }).click()
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(talk).toBeEnabled()
   await talk.focus()
   await page.keyboard.down("Control")

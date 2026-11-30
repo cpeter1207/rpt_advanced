@@ -44,17 +44,29 @@ function navigationItems({ t, view, scope, activeTask, activePart, sections, par
   const page = name => ({
     key: name, title: t("console-" + name), current: view === name, target: { view: name, scope },
   });
+  const settings = sections.map(section => settingsSection(section, { t, scope, activeTask, activePart, parts }));
+  if (scope !== "site") {
+    let links = settings.find(item => item.key === "config-accounts");
+    if (!links) {
+      links = { key: "config-accounts", title: t("config-task-tab-accounts"), items: [] };
+      const afterRadio = settings.findIndex(item => item.key === "config-radio");
+      settings.splice(afterRadio < 0 ? Math.min(1, settings.length) : afterRadio + 1, 0, links);
+    }
+    links.items.unshift(page("connections"));
+    links.current ||= view === "connections";
+  }
   return [
     { key: "home", title: t("console-home"), current: view === "overview" && scope === "site",
       target: { view: "overview", scope: "site" } },
     ...viewsForScope(scope).flatMap(name => {
       switch (name) {
         case "overview": return scope === "site" ? [] : [page(name)];
-        case "configuration": return sections.map(section => settingsSection(section, { t, scope, activeTask, activePart, parts }));
+        case "configuration": return settings;
         case "preferences": return [{ key: "settings", title: t("console-settings"),
           current: view === "preferences" || view === "accounts",
           items: [...(hasAccounts ? [page("accounts")] : []), page("preferences")] }];
         case "accounts":
+        case "connections":
         case "diagnostics": return [];
         default: return [page(name)];
       }

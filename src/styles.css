@@ -406,9 +406,9 @@ summary {
   background: var(--surface);
 }
 .console-main .radio-footer-controls > button { margin: 0; }
-.radio-footer-disconnect { justify-self: start; }
-.radio-footer-expand { justify-self: center; }
-.radio-footer-ptt { justify-self: end; min-inline-size: 0; }
+.radio-footer-disconnect { grid-column: 1; justify-self: start; }
+.radio-footer-expand { grid-column: 2; justify-self: center; }
+.radio-footer-ptt { grid-column: 3; justify-self: end; min-inline-size: 0; }
 :is(.port-actions, .radio-footer-controls) button:disabled,
 .radio-talk-control:is(:disabled, [aria-disabled="true"]) {
   background: var(--surface-container);

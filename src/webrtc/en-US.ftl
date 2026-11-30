@@ -1,7 +1,7 @@
 radio-connection = Radio connection
 radio-no-session = WebRTC is unavailable for this port.
 radio-no-browser-rtc = WebRTC audio is unavailable in this browser.
-radio-connect-transmit = Connect to transmit
+radio-connect = Connect
 radio-disconnect = Disconnect
 radio-phase-idle = Disconnected
 radio-phase-connecting = Connecting audio…

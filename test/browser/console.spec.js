@@ -5,7 +5,7 @@ import { installFixture, openNavigationPage, openPortOverview, port } from "./fi
 
 test.beforeEach(({ page }) => installFixture(page));
 
-test("mobile Home selects a port through its Connect action and remains a site link", async ({ page }) => {
+test("mobile Home has an idle footer and Connect keeps the site route", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
@@ -13,24 +13,38 @@ test("mobile Home selects a port through its Connect action and remains a site l
   const header = page.getByRole("banner");
   await expect(header.getByRole("combobox", { name: "Site or port" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Add Port", exact: true })).toBeVisible();
+  const footer = page.getByRole("region", { name: "Radio connection", exact: true });
+  const talk = footer.getByRole("button", { name: "Push to Talk", exact: true });
+  const disconnect = footer.getByRole("button", { name: "Disconnect", exact: true });
+  await expect(talk).toBeVisible();
+  await expect(talk).toBeDisabled();
+  await expect(disconnect).toBeVisible();
+  await expect(disconnect).toBeDisabled();
+
   const actions = page.getByRole("group", { name: "2 m repeater", exact: true });
   await expect(actions.getByRole("button", { name: "Configure", exact: true })).toBeVisible();
   await expect(actions.getByRole("button", { name: "Remove", exact: true })).toBeVisible();
+  const statusRequest = page.waitForRequest(request =>
+    new URL(request.url()).pathname === "/api/v1/status/ports/" + port + "/");
   await actions.getByRole("button", { name: "Connect", exact: true }).press("Enter");
-  const overview = page.getByRole("heading", { name: "Overview", level: 1 });
-  await expect(overview).toBeFocused();
-  await expect(page).toHaveURL(new RegExp("\\?port=" + port + "$"));
+  await statusRequest;
+  const home = page.getByRole("heading", { name: "Home", level: 1, exact: true });
+  await expect(home).toBeVisible();
+  expect(new URL(page.url()).search).toBe("");
+
   const menu = header.getByRole("button", { name: "Menu", exact: true });
   await menu.press("Enter");
-  const menuItems = page.getByRole("menu", { name: "Menu", exact: true });
-  const home = menuItems.getByRole("menuitem", { name: "Home", exact: true });
-  await expect(menuItems.getByRole("menuitem", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
-  await expect(menuItems.getByRole("menuitem", { name: "Diagnostics", exact: true })).toHaveCount(0);
-  await home.press("Enter");
-  await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeFocused();
-  expect(new URL(page.url()).search).toBe("");
+  const items = page.getByRole("menu", { name: "Menu", exact: true });
+  await expect(items.getByRole("menuitem", { name: "Home", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(items.getByRole("menuitem", { name: "Overview", exact: true })).toHaveCount(0);
+  await expect(items.getByRole("menuitem", { name: "Diagnostics", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await actions.getByRole("button", { name: "Configure", exact: true }).press("Enter");
+  await expect(page.getByRole("heading", { name: "General", level: 1, exact: true })).toBeFocused();
+  expect(new URL(page.url()).searchParams.get("port")).toBe(port);
   await page.goBack();
-  await expect(overview).toBeFocused();
+  await expect(home).toBeFocused();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
@@ -67,7 +81,9 @@ test("site scope hides Connections and Home restores site context", async ({ pag
   await page.goto("/?view=connections&port=00000000-0000-4000-8000-000000000001");
   const nav = page.getByRole("navigation", { name: "Menu", exact: true });
   const home = page.getByRole("heading", { name: "Home", level: 1, exact: true });
+  const connectionLeaf = page.getByRole("menuitem", { name: "Connections", exact: true });
   const connections = nav.getByRole("link", { name: "Connections", exact: true });
+  const links = nav.getByRole("button", { name: "Links and Phone Patch", exact: true });
   await expect(page).not.toHaveURL(/port=/);
   await expect(home).toBeVisible();
   await expect(connections).toHaveCount(0);
@@ -76,8 +92,13 @@ test("site scope hides Connections and Home restores site context", async ({ pag
   await expect(nav.getByRole("link", { name: "Configuration", exact: true })).toHaveCount(0);
   await expect(nav.getByRole("link", { name: "Diagnostics", exact: true })).toHaveCount(0);
 
+  await expect(links).toHaveCount(0);
   await openPortOverview(page);
-  await connections.press("Enter");
+  await expect(connections).toHaveCount(0);
+  await expect(links).toBeVisible();
+  await links.press("Enter");
+  await expect(connectionLeaf).toBeFocused();
+  await connectionLeaf.press("Enter");
   await expect(page.getByRole("heading", { name: "Connections", level: 1 })).toBeFocused();
   await openNavigationPage(page, "Home");
   await expect(home).toBeFocused();
@@ -335,7 +356,8 @@ test("a configured port keeps its scope while its status descriptor recovers", a
     } } });
   });
 
-  const connect = page.getByRole("button", { name: "Connect to transmit" });
+  const connect = page.getByRole("region", { name: "Radio connection", exact: true })
+    .getByRole("button", { name: "Connect", exact: true });
   const url = new RegExp("view=diagnostics&port=" + port + "$");
   try {
     await page.goto("/?view=diagnostics&port=" + port);

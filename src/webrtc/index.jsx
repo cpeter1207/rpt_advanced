@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { RadioDevices } from "./radio-devices.jsx"
 import { RadioSession } from "./session.js"
@@ -10,7 +10,8 @@ const phaseWarnings = new Set(["lost", "restarting", "unavailable", "denied", "u
 const microphoneFailures = new Set(["denied", "unavailable", "ended"])
 
 /** Interactive browser audio and PTT for the currently selected HAL port. */
-export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, onUnauthorized, getIceServers, preferencesHost, minimized, onToggleMinimized, onOpen, onClose }) {
+export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, onUnauthorized, getIceServers, preferencesHost, minimized, onToggleMinimized,
+  connectRequested, cancelConnectRequest, requestFailure, onOpen, onClose }) {
   const owner = useRef(null)
   const audio = useRef(null)
   const volumeControl = useRef(null)
@@ -89,7 +90,9 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
 
   function disconnect() {
     hold.stop()
-    owner.current?.close()
+    const session = owner.current
+    if (session && !session.view().closed) session.close()
+    else if (connectRequested) cancelConnectRequest?.()
   }
 
   function connect() {
@@ -102,7 +105,12 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
         if (owner.current !== session) return
         if (value.closed || phaseWarnings.has(value.phase)) hold.forget("toggle")
         setState(value)
-        if (value.closed) onClose?.()
+        if (value.closed) queueMicrotask(() => {
+          // Retiring active talk can emit during close, before its final phase is set.
+          if (owner.current !== session) return
+          owner.current = null
+          onClose?.(session.view().phase)
+        })
       },
     })
     onOpen?.()
@@ -131,12 +139,19 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
   }
 
   const hasPort = Boolean(scope && scope !== "site")
-  const compact = minimized && hasPort
+  const compact = minimized
   const browserRtc = typeof globalThis.RTCPeerConnection === "function"
   const available = Boolean(sessionsHref && browserRtc)
+  const startRequestedSession = useEffectEvent(connect)
+  useEffect(() => {
+    if (connectRequested && hasPort && available) startRequestedSession()
+  }, [connectRequested, hasPort, available, scope, sessionsHref])
+
   const connected = !state.closed && live.has(state.phase)
+  const canDisconnect = connected || connectRequested
+  const showDisconnect = compact || canDisconnect
   const phaseText = available ? t("radio-phase-" + state.phase) : ""
-  const phaseWarning = phaseWarnings.has(state.phase)
+  const warningText = requestFailure ? t(requestFailure) : phaseWarnings.has(state.phase) ? phaseText : ""
   const microphoneFailed = microphoneFailures.has(state.microphone)
   const microphoneWarning = microphoneFailed || state.microphone === "muted"
   const microphoneText = t("radio-microphone-" + state.microphone)
@@ -151,9 +166,9 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
   return (
     <section aria-labelledby={title}>
       <h2 id={title} hidden={compact}>{t("radio-connection")}</h2>
-      {!available && !compact && <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}
+      {!available && !compact && !connectRequested && !requestFailure && <p>{t(browserRtc ? "radio-no-session" : "radio-no-browser-rtc")}</p>}
       <p className={compact ? "radio-footer-phase" : undefined}>
-        {!compact && !phaseWarning && phaseText}<span aria-live="assertive">{phaseWarning && phaseText}</span>
+        {!compact && !warningText && phaseText}<span aria-live="assertive">{warningText}</span>
       </p>
       <audio ref={audio} aria-hidden="true" />
       {preferencesHost && createPortal(<>
@@ -219,9 +234,9 @@ export function RadioConnection({ api, entry, scope, sessionsHref, t, onMedia, o
       </>}
       <p hidden={compact || !connected} id={holdHelp}>{t(toggleTalk ? "radio-toggle-help" : "radio-hold-help")}</p>
       <div className={compact ? "radio-footer-controls" : undefined}>
-        {(available || compact) && <button ref={connectionControl} type="button" className={compact ? "radio-footer-disconnect" : undefined}
-          disabled={compact && !connected} onClick={compact || connected ? disconnect : connect}>
-          {t(compact || connected ? "radio-disconnect" : "radio-connect-transmit")}
+        {(available || showDisconnect) && <button ref={connectionControl} type="button" className={compact ? "radio-footer-disconnect" : undefined}
+          disabled={showDisconnect && !canDisconnect} onClick={showDisconnect ? disconnect : connect}>
+          {t(showDisconnect ? "radio-disconnect" : "radio-connect")}
         </button>}
         {hasPort && <button type="button" className={compact ? "radio-footer-expand" : undefined} onClick={onToggleMinimized}>
           {t(compact ? "console-expand-radio" : "console-minimize-radio")}

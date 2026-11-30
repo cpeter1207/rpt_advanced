@@ -407,7 +407,8 @@ async function aggregateStatus(page) {
   let failCollection = false;
   let failedReads = 0;
   await page.routeWebSocket("**" + streamHref + "**", (socket) => {
-    streams.push(socket);
+    // Choosing a port in Configure may briefly open its configuration-only feed.
+    if (new URL(socket.url()).searchParams.get("site") === "true") streams.push(socket);
     socket.send(JSON.stringify({ boot_id: "test-boot", type: "snapshot", seq: "1", data: snapshot }));
   });
   await installFixture(page, {
@@ -632,7 +633,7 @@ test("a scoped status denial leaves authorized console navigation available", as
     route.fulfill({ status: 403, json: { error: "forbidden" } }));
   await page.goto("/");
   await expect(page.getByRole("alert")).toContainText("Access to this status view was denied");
-  await expect(portCard(page).getByRole("button", { name: "Connect", exact: true })).toBeEnabled();
+  await expect(portCard(page).getByRole("button", { name: "Configure", exact: true })).toBeEnabled();
   await expect(page.getByRole("link", { name: "Sign in", exact: true })).toHaveCount(0);
 });
 
@@ -801,7 +802,8 @@ test("connections names registrations from port accounts and recovers account la
       : route.fallback());
   }
 
-  await page.goto("/?view=connections&port=" + port);
+  await page.goto("/?port=" + port);
+  await openNavigationPage(page, "Links and Phone Patch", "Connections");
   await expect(page.getByRole("heading", { name: "Connections status", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Account registrations" })).toBeVisible();
   await expect(page.getByRole("table", { name: "Link service registration", exact: true })).toHaveCount(0);

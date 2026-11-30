@@ -80,8 +80,9 @@ async function openPort(page, name, action) {
   return page.getByRole('main').locator('.workspace-page');
 }
 
-export function openPortOverview(page, name = '2 m repeater') {
-  return openPort(page, name, 'Connect');
+export async function openPortOverview(page, name = '2 m repeater') {
+  await openPortConfiguration(page, name);
+  return openNavigationPage(page, 'Overview');
 }
 
 export function openPortConfiguration(page, name = '2 m repeater') {
