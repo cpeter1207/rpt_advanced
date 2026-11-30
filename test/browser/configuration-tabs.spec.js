@@ -1,13 +1,14 @@
 import { expect, test } from './runner.js';
 import { installFixture } from './fixture.js';
 
-test('mobile navigation uses disclosures, loads only the selected settings and restores a draft', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 800 });
+async function installNavigationFixture(page) {
   const site = '/api/v1/configuration/site/';
   const rx = site + 'rx/audio/';
   const rxProfile = '/api/v1/profiles/rx-audio/';
   const rxSchema = '/api/v1/schemas/rx-audio/';
   const maintenance = '/api/v1/maintenance/';
+  const command = site + 'command/settings/';
+  const credentials = command + 'credentials/';
   const rig = site + 'control/';
   const device = site + 'interface/';
   const link = href => ({ href });
@@ -17,9 +18,11 @@ test('mobile navigation uses disclosures, loads only the selected settings and r
     '/api/v1/': { _links: { 'rpt:site': link(site), describedby: link('/api/v1/openapi.json') } },
     [site]: { configuration: { name: 'Hilltop repeater' }, _links: {
       'rpt:rx-audio': link(rx), 'rpt:maintenance': link(maintenance),
-      'rpt:control': link(rig), 'rpt:interface': link(device),
-      'rpt:sections': [link(rx), link(maintenance), link(rig), link(device)],
+      'rpt:control': link(rig), 'rpt:interface': link(device), 'rpt:command': link(command),
+      'rpt:sections': [link(rx), link(maintenance), link(rig), link(device), link(command)],
     } },
+    [command]: { configuration: {}, _links: { self: link(command), 'rpt:credentials': link(credentials) } },
+    [credentials]: { meta: { credentials: {}, secrets_state: 'ready' }, _links: { self: link(credentials) } },
     [rxProfile]: { profile: 'rx-audio', _links: { describedby: link(rxSchema) } },
     [rxSchema]: { type: 'object', properties: { configuration: {
       type: 'object', properties: { input_gain_db: { type: 'number' } },
@@ -34,41 +37,78 @@ test('mobile navigation uses disclosures, loads only the selected settings and r
     headers: { ETag: '"tabs-rx-1"' },
     json: { configuration: { input_gain_db: -4 }, _links: { profile: link(rxProfile) } },
   }));
+  return { requested, rx, maintenance, rig, device };
+}
+
+test('mobile popup navigation leaves the page in place and preserves a lazy settings draft', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const { requested, rx, maintenance, rig, device } = await installNavigationFixture(page);
   await page.goto('/?view=configuration');
 
-  const nav = page.getByRole('navigation', { name: 'Menu', exact: true });
-  const menu = nav.getByRole('button', { name: 'Menu', exact: true });
-  await expect(menu).toHaveAttribute('aria-expanded', 'false');
-  await menu.press('Enter');
-  await expect(menu).toHaveAttribute('aria-expanded', 'true');
-  const general = nav.getByRole('button', { name: 'General', exact: true });
-  const radio = nav.getByRole('button', { name: 'Radio', exact: true });
-  const receiveAudio = nav.getByRole('link', { name: 'RX audio', exact: true });
-  await expect(general).toBeVisible();
-  await expect(nav.getByRole('link', { name: 'Configuration', exact: true })).toHaveCount(0);
+  const main = page.getByRole('main');
+  await expect(main.getByRole('heading', { level: 1, name: 'General · Site settings' })).toBeVisible();
+  await expect(main.getByRole('alert')).toHaveText('This action or resource is unavailable.');
+  const layout = async () => [await main.boundingBox(), await page.getByRole('banner').boundingBox()];
+  const closedLayout = await layout();
+  const menuButton = page.getByRole('button', { name: 'Menu', exact: true });
+  const popup = page.getByRole('menu');
+  const item = name => popup.getByRole('menuitem', { name, exact: true });
+  await expect(menuButton).toHaveAttribute('aria-haspopup', 'menu');
+  await expect(menuButton).toHaveAttribute('aria-expanded', 'false');
+  await expect(popup).toHaveCount(0);
+  await menuButton.press('Enter');
+  await expect(menuButton).toHaveAttribute('aria-expanded', 'true');
+  await expect(popup).toBeVisible();
+  await expect(item('Home')).toBeFocused();
+  expect(await layout()).toEqual(closedLayout);
+  await expect(item('Configuration')).toHaveCount(0);
   await expect(page.getByRole('tablist')).toHaveCount(0);
-  await expect(radio).toHaveAttribute('aria-expanded', 'false');
-  await expect(receiveAudio).toHaveCount(0);
+  await expect(item('RX audio')).toHaveCount(0);
   expect(requested).not.toContain(rx);
 
-  await radio.press('Enter');
-  await expect(radio).toHaveAttribute('aria-expanded', 'true');
-  await expect(radio).toBeFocused();
-  await expect(receiveAudio).toBeVisible();
-  await receiveAudio.press('Escape');
-  await expect(radio).toHaveAttribute('aria-expanded', 'false');
-  await expect(radio).toBeFocused();
-  await expect(receiveAudio).toHaveCount(0);
-  await radio.press('Space');
-  await expect(nav.getByRole('link', { name: /^(Interface|Rig control)$/ })).toHaveCount(0);
-  for (const target of [menu, general, radio, receiveAudio]) {
+  await page.keyboard.press('ArrowDown');
+  await expect(item('General')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(item('Radio')).toBeFocused();
+  await expect(item('Radio')).toHaveAttribute('aria-haspopup', 'menu');
+  await page.keyboard.press('ArrowRight');
+  await expect(item('RX audio')).toBeFocused();
+  await expect(item('Back')).toBeVisible();
+  expect(await layout()).toEqual(closedLayout);
+  await page.keyboard.press('Escape');
+  await expect(item('Radio')).toBeFocused();
+  await expect(item('RX audio')).toHaveCount(0);
+  await item('Radio').press('Space');
+  await item('Back').press('Enter');
+  await expect(item('Radio')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menuButton).toBeFocused();
+  await expect(popup).toHaveCount(0);
+  await menuButton.press('ArrowUp');
+  await expect(item('Preferences')).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(item('Home')).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(item('Preferences')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(popup).toHaveCount(0);
+  await expect(page.getByRole('combobox', { name: 'Site or port' })).toBeFocused();
+
+  await menuButton.press('ArrowDown');
+  await expect(item('Home')).toBeFocused();
+  for (const target of [menuButton, item('General'), item('Radio')]) {
     const box = await target.boundingBox();
     expect(box?.width).toBeGreaterThanOrEqual(48);
     expect(box?.height).toBeGreaterThanOrEqual(48);
   }
-  await receiveAudio.press('Enter');
+  await item('Radio').press('Enter');
+  await expect(item('Interface')).toHaveCount(0);
+  await expect(item('Rig control')).toHaveCount(0);
+  await expect(item('RX audio')).toHaveAttribute('href', '?view=configuration&task=rx-audio');
+  await item('RX audio').press('Enter');
   await expect(page).toHaveURL(/view=configuration&task=rx-audio$/);
-  await expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await expect(popup).toHaveCount(0);
+  await expect(menuButton).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByRole('heading', { level: 1, name: 'Radio · RX audio', exact: true })).toBeFocused();
   const input = page.getByRole('spinbutton', { name: 'Receive input gain (dB)', exact: true });
   await expect(input).toHaveValue('-4');
@@ -90,4 +130,80 @@ test('mobile navigation uses disclosures, loads only the selected settings and r
   await page.goto('/?view=configuration&task=interface&part=credentials');
   await expect(page).toHaveURL(/view=configuration$/);
   await expect(page.getByRole('heading', { level: 1, name: 'General · Site settings' })).toBeVisible();
+});
+
+
+test('desktop configuration categories open a separate menu without moving the page', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const { requested, rx } = await installNavigationFixture(page);
+  await page.goto('/?view=configuration');
+  const main = page.getByRole('main');
+  await expect(main.getByRole('heading', { name: 'General · Site settings', level: 1 })).toBeVisible();
+  await expect(main.getByRole('alert')).toHaveText('This action or resource is unavailable.');
+  const layout = async () => [await main.boundingBox(), await page.getByRole('banner').boundingBox()];
+  const closedLayout = await layout();
+  const nav = page.getByRole('navigation', { name: 'Menu', exact: true });
+  const radio = nav.getByRole('button', { name: 'Radio', exact: true });
+  const popup = page.getByRole('menu');
+  const receiveAudio = popup.getByRole('menuitem', { name: 'RX audio', exact: true });
+  await expect(nav.getByRole('link', { name: 'Home', exact: true })).toBeVisible();
+  await expect(radio).toHaveAttribute('aria-haspopup', 'menu');
+  await expect(popup).toHaveCount(0);
+  await radio.press('ArrowDown');
+  await expect(radio).toHaveAttribute('aria-expanded', 'true');
+  await expect(receiveAudio).toBeFocused();
+  expect(await layout()).toEqual(closedLayout);
+  expect(requested).not.toContain(rx);
+  await receiveAudio.press('Escape');
+  await expect(popup).toHaveCount(0);
+  await expect(radio).toBeFocused();
+  await radio.press('Space');
+  await receiveAudio.press('Enter');
+  await expect(popup).toHaveCount(0);
+  await expect(page).toHaveURL(/view=configuration&task=rx-audio$/);
+  await expect(main.getByRole('heading', { name: 'Radio · RX audio', level: 1 })).toBeFocused();
+
+  await radio.press('Enter');
+  await expect(receiveAudio).toHaveAttribute('aria-current', 'page');
+  await receiveAudio.press('Escape');
+
+  const automation = nav.getByRole('button', { name: 'Messages & Automation', exact: true });
+  const automationPopup = page.getByRole('menu', { name: 'Messages & Automation', exact: true });
+  const command = automationPopup.getByRole('menuitem', { name: 'DTMF and commands', exact: true });
+  await automation.press('Enter');
+  await command.press('Enter');
+  await expect(main.getByRole('heading', { name: 'Messages & Automation · DTMF and commands', level: 1 })).toBeFocused();
+
+  await expect(main.getByRole('alert')).toHaveText('This action or resource is unavailable.');
+  const automationLayout = await layout();
+  await automation.press('ArrowDown');
+  await expect(command).toBeFocused();
+  await expect(command).toHaveAttribute('aria-haspopup', 'menu');
+  await command.press('ArrowRight');
+  const commandPopup = page.getByRole('menu', { name: 'DTMF and commands', exact: true });
+  const settings = commandPopup.getByRole('menuitem', { name: 'Settings', exact: true });
+  const credentials = commandPopup.getByRole('menuitem', { name: 'Credentials', exact: true });
+  await expect(settings).toBeFocused();
+  await expect(automationPopup).toBeVisible();
+  expect(await layout()).toEqual(automationLayout);
+  await settings.press('Escape');
+  await expect(command).toBeFocused();
+  await expect(commandPopup).toHaveCount(0);
+  await command.press('Escape');
+  await expect(automation).toBeFocused();
+  await expect(automationPopup).toHaveCount(0);
+
+  await automation.click();
+  await command.click();
+  await credentials.click();
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  const location = '?view=configuration&task=command&part=credentials';
+  expect(new URL(page.url()).search).toBe(location);
+  const credentialsHeading = main.getByRole('heading', {
+    name: 'Messages & Automation · DTMF and commands · Credentials', level: 1,
+  });
+  await expect(credentialsHeading).toBeFocused();
+  await page.goto('/' + location);
+  await expect(credentialsHeading).toBeVisible();
+  expect(new URL(page.url()).search).toBe(location);
 });

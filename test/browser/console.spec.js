@@ -1,7 +1,7 @@
 import { expect, test } from "./runner.js";
 import AxeBuilder from "@axe-core/playwright";
 
-import { installFixture, port } from "./fixture.js";
+import { installFixture, openNavigationPage, port } from "./fixture.js";
 
 test.beforeEach(({ page }) => installFixture(page));
 
@@ -11,8 +11,7 @@ test("mobile scope and navigation preserve context and put focus on the heading"
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   await expect(page.getByText("River County Radio")).toBeVisible();
   await page.getByRole("combobox", { name: "Site or port" }).selectOption(port);
-  await page.getByRole("button", { name: "Menu", exact: true }).click();
-  await page.getByRole("link", { name: "Diagnostics", exact: true }).click();
+  await openNavigationPage(page, "Diagnostics");
   const heading = page.getByRole("heading", { name: "Diagnostics", level: 1 });
   await expect(heading).toBeFocused();
   await expect(page).toHaveURL(new RegExp("view=diagnostics&port=" + port));
@@ -251,8 +250,10 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
   });
   expect(style).toEqual({ outlineColor: "rgb(255, 255, 255)", outlineWidth: "3px", width: 320 });
   await menu.click();
-  for (const link of await page.getByRole("navigation").getByRole("link").all()) {
-    const rect = await link.boundingBox();
+  const items = page.getByRole("menu", { name: "Menu", exact: true }).getByRole("menuitem");
+  await expect(items).not.toHaveCount(0);
+  for (const item of await items.all()) {
+    const rect = await item.boundingBox();
     expect(rect.width).toBeGreaterThanOrEqual(44);
     expect(rect.height).toBeGreaterThanOrEqual(44);
   }
@@ -345,17 +346,21 @@ test("right-to-left reflow keeps a long skip link fully visible with enlarged, s
   ` });
   const skip = page.locator(".skip-link");
   await skip.evaluate((link) => { link.textContent = "انتقالإلىالمحتوىالرئيسي".repeat(3); });
-  const navigation = page.getByRole("navigation").locator("a");
-  const order = await navigation.allTextContents();
+  const menu = page.getByRole("button", { name: "Menu", exact: true });
+  const menuItems = page.getByRole("menu", { name: "Menu", exact: true }).getByRole("menuitem");
+  let order;
 
   for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
     await page.setViewportSize(viewport);
-    const menu = page.getByRole("button", { name: "Menu", exact: true });
-    if (await menu.isVisible() && await menu.getAttribute("aria-expanded") !== "true") await menu.click();
+    await menu.press("Enter");
+    await expect(page.getByRole("menuitem", { name: "Home", exact: true })).toBeVisible();
+    const visibleOrder = await menuItems.allTextContents();
+    order ??= visibleOrder;
+    expect(visibleOrder).toEqual(order);
     await skip.focus();
+    await expect(menuItems).toHaveCount(0);
     await expect(skip).toBeInViewport({ ratio: 1 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
-    expect(await navigation.allTextContents()).toEqual(order);
   }
   await page.keyboard.press("Enter");
   await expect(page.getByRole("main")).toBeFocused();
@@ -444,5 +449,5 @@ test("forced colors keep the active navigation and focused scope distinguishable
   expect(Number.parseFloat(outline.outlineWidth)).toBeGreaterThanOrEqual(2);
   expect(outline.outlineColor).not.toBe(outline.backgroundColor);
   await page.getByRole("button", { name: "Menu", exact: true }).press("Enter");
-  await expect(page.getByRole("link", { name: "Home", exact: true })).toHaveCSS("border-block-start-style", "solid");
+  await expect(page.getByRole("menuitem", { name: "Home", exact: true })).toHaveCSS("border-block-start-style", "solid");
 });

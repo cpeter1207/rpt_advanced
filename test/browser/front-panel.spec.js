@@ -216,8 +216,7 @@ test("the front panel presents grouped radio meters and LEDs while configuring",
     .options({ rules: { "color-contrast-enhanced": { enabled: true } } }).analyze();
   expect(accessibility.violations).toEqual([]);
   expect(accessibility.passes.some(rule => rule.id === "color-contrast-enhanced")).toBe(true);
-  await page.getByRole("button", { name: "Menu", exact: true }).press("Enter");
-  await page.getByRole("link", { name: "Diagnostics", exact: true }).press("Enter");
+  await openNavigationPage(page, "Diagnostics");
   await expect(page.getByRole("heading", { name: "Diagnostics", level: 1 })).toBeFocused();
   await expect(panel.getByRole("table", { name: "Receive meters", exact: true })).toBeVisible();
 });

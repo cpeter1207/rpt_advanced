@@ -42,21 +42,25 @@ const familyNames = {
 };
 const taskNames = { 'Permanent groups': 'Permanent Connections' };
 
-/** Navigate through the visible disclosures and activate one ordinary page link. */
+/** Navigate a compact popup or a desktop category before activating the page. */
 export async function openNavigationPage(page, ...path) {
   const navigation = page.getByRole('navigation', { name: 'Menu', exact: true });
-  const menu = navigation.getByRole('button', { name: 'Menu', exact: true });
-  if (await menu.isVisible() && await menu.getAttribute('aria-expanded') === 'false') {
-    await menu.press('Enter');
-  }
+  const button = navigation.getByRole('button', { name: 'Menu', exact: true });
+  const compact = await button.isVisible();
+  const popup = name => page.getByRole('menu', { name, exact: true });
   let group = navigation;
-  for (const name of path.slice(0, -1)) {
-    const parent = group.getByRole('button', { name, exact: true });
-    if (await parent.getAttribute('aria-expanded') === 'false') await parent.press('Enter');
-    const controls = await parent.getAttribute('aria-controls');
-    if (controls) group = navigation.locator('[id=' + JSON.stringify(controls) + ']');
+  let insidePopup = compact;
+  if (compact) {
+    if (await button.getAttribute('aria-expanded') !== 'true') await button.press('Enter');
+    group = popup('Menu');
   }
-  await group.getByRole('link', { name: path.at(-1), exact: true }).press('Enter');
+  for (const name of path.slice(0, -1)) {
+    const parent = group.getByRole(insidePopup ? 'menuitem' : 'button', { name, exact: true });
+    if (await parent.getAttribute('aria-expanded') !== 'true') await parent.press('Enter');
+    group = popup(name);
+    insidePopup = true;
+  }
+  await group.getByRole(insidePopup ? 'menuitem' : 'link', { name: path.at(-1), exact: true }).press('Enter');
   return page.getByRole('main').locator('.workspace-page');
 }
 

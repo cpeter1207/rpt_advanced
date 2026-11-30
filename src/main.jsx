@@ -56,7 +56,6 @@ function Console() {
   const [portStatus, setPortStatus] = useState(null);
   const [focusRevision, setFocusRevision] = useState(0);
   const [connectedPort, setConnectedPort] = useState(null);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [settingsParts, setSettingsParts] = useState({});
   const [minimized, setMinimized] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
@@ -116,7 +115,6 @@ function Console() {
   }, []);
 
   const move = useCallback((target, replace = false) => {
-    setMenuOpen(false);
     const next = normalizeRoute(target);
     if (replace) history.replaceState(null, "", locationFor(next));
     else history.pushState(null, "", locationFor(next));
@@ -127,7 +125,6 @@ function Console() {
 
   const choosePage = (target, current) => {
     if (current) {
-      setMenuOpen(false);
       heading.current?.focus();
     } else move(target);
   };
@@ -328,9 +325,9 @@ function Console() {
   return <>
     <a className="skip-link" href="#main-content">{t("console-skip")}</a>
     <header className="console-header">
-      <SectionNavigation t={t} view={view} scope={visibleScope} sections={sections} parts={parts} activePart={activePart}
-        activeTask={view === "configuration" ? configTask?.key : undefined} hasAccounts={hasAccounts}
-        menuOpen={menuOpen} setMenuOpen={setMenuOpen} move={choosePage} />
+      <SectionNavigation key={visibleScope} t={t} view={view} scope={visibleScope}
+        sections={sections} parts={parts} activePart={activePart}
+        activeTask={view === "configuration" ? configTask?.key : undefined} hasAccounts={hasAccounts} move={choosePage} />
       <div className="console-frame console-heading">
         {siteName && <p className="site-name"><bdi>{siteName}</bdi></p>}
         <div className="scope-select">

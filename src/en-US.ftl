@@ -16,6 +16,7 @@ console-load-failed = The controller resources could not be loaded.
 console-retry = Try again
 console-port-removed = That port is unavailable. Showing the site.
 console-menu = Menu
+console-menu-back = Back
 console-preferences = Preferences
 console-accounts = Users and API keys
 console-home = Home
