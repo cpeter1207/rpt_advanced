@@ -4,6 +4,7 @@ import { PortTuningReadout } from '../front-panel/index.jsx';
 import { collections, configurationMenu, portOnlyTasks, protocols, relationName, taskOptions } from './navigation.js';
 import { settingsRevisionMatches } from './authoring.js';
 import { Editor, Feedback, editorData, scopeResource, useRead } from './resource.jsx';
+import { GeneralEditors } from './general-actions.jsx';
 import { SettingsModal } from './modal.jsx';
 
 const generalRadioFields = new Set(['duplex_mode', 'parrot']);
@@ -528,16 +529,17 @@ export function ConfigurationTasks({ api, entry, owner, scope, t, label, activit
     <p>{t('config-task-scope', { name: ownerTitle })}</p>
     {menu.flatMap(({ family, choices }) => choices.filter(choice => visited(choice.key)).map(choice => {
       const active = choice.key === selected;
+      const editors = (choice.editors ?? [choice]).map(editor =>
+        <TaskEditor key={editor.key} task={editor} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label}
+          onSaved={onSaved} active={active} part={active && editor.key === selected ? part : undefined} onParts={onParts}
+          onReadback={editor.key === 'metadata' ? updateOwner : editor.key === 'ports' ? onMetadataReadback : undefined}
+          onMembersReadback={editor.key === 'ports' ? onPortsReadback : undefined} />);
       return <div key={choice.key} hidden={!active}>
         {active && family === 'radio' && !part && activity &&
           <PortTuningReadout task={choice.key} status={activity} portId={scope} locale={statusLocale} t={t} />}
         {choice.key === 'accounts'
           ? <ProtocolAccounts active={active} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label} onSaved={onSaved} />
-          : (choice.editors ?? [choice]).map(editor =>
-            <TaskEditor key={editor.key} task={editor} api={api} entry={entry} owner={owner} scope={scope} t={t} label={label}
-              onSaved={onSaved} active={active} part={active && editor.key === selected ? part : undefined} onParts={onParts}
-              onReadback={editor.key === 'metadata' ? updateOwner : editor.key === 'ports' ? onMetadataReadback : undefined}
-              onMembersReadback={editor.key === 'ports' ? onPortsReadback : undefined} />)}
+          : choice.editors?.length > 1 ? <GeneralEditors t={t}>{editors}</GeneralEditors> : editors}
       </div>;
     }))}
   </>;

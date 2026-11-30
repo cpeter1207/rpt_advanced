@@ -1,10 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   applySettingEdits, credentialFields, credentialPatch, draftPatch, fieldDefault, fieldsAt, pointer, portOnlySetting,
   rebaseDraft, recordSettingEdit, resetSettingPaths, setField, settingsRevisionMatches, validCredentialValue,
 } from './authoring.js';
 import { isUuid } from '../display-names.js';
 import { FieldError, fieldErrorAttributes, ProfileFields } from './fields.jsx';
+import { GeneralActions } from './general-actions.jsx';
 import { publicSettingPreview, publicSettingText } from './presentation.js';
 import { createSettingsPreview, previewCollection } from './preview.js';
 
@@ -299,6 +300,7 @@ function useSettingsPreview({ api, entry, collection, form, payload, edit }) {
 
 export function Editor({ api, entry, initial, info, t, label, create, onSaved, onReadback, onDiscard,
   DetailHeading, previewActive, visiblePath, defaults, removalOnly, eventReferences }) {
+  const general = useContext(GeneralActions);
   const profile = create ? info.schema?.title?.replace(/-create$/, '').replace(/-collection$/, '') : info.profile;
   const inherited = info.context?.inherited;
   const secretFields = credentialFields(info.schema);
@@ -449,7 +451,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       setBusy(false);
     }
   };
-  const submit = async (method, form) => {
+  const submit = async (method, form, siblingRevision) => {
     const focusSettings = form?.contains(form.ownerDocument.activeElement);
     const data = form ? new FormData(form) : undefined;
     const controller = new AbortController();
@@ -475,9 +477,19 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
         if (method === 'PATCH' && body.length === 0) return;
       }
       if (showSecrets) setSecretVersion(version => version + 1);
-      const write = () => {
+      const write = async () => {
+        let target = resource;
+        if (siblingRevision && resource.body.meta?.configuration_revision !== siblingRevision) {
+          // A successful sibling write can advance the shared ETag. Only use its exact
+          // revision when the authored resource and its displayed defaults still match.
+          const current = await readBack(resource.url, signal);
+          if (current.fresh.body.meta?.configuration_revision === siblingRevision &&
+              !draftPatch(baseline, current.local).length &&
+              !draftPatch(effectiveFields, effectiveDocument(current.readings.effective)).length &&
+              !draftPatch(siteFields, effectiveDocument(current.readings.siteEffective)).length) target = current.fresh;
+        }
         signal.throwIfAborted();
-        return api.write(entry, resource, method, { etag: resource.etag, body, signal });
+        return api.write(entry, target, method, { etag: target.etag, body, signal });
       };
       const session = preview.session.current;
       const accepted = await (session ? session.save(write) : write());
@@ -491,6 +503,8 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       } else {
         await syncAccepted(signal, focusSettings);
       }
+      signal.throwIfAborted();
+      return accepted.body?.desired_revision;
     } catch (failure) {
       if (signal.aborted) return;
       setError(failure);
@@ -503,10 +517,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       if (!signal.aborted) setBusy(false);
     }
   };
-  const validateForm = event => {
-    event.preventDefault();
-    if (!writable || busy || writeBlocked || !hasChanges) return;
-    const form = event.currentTarget;
+  const valid = form => {
     if (showSecrets) {
       for (const field of secretFields) validateCredentialInput(form.elements.namedItem(field.path), field, t);
     }
@@ -526,11 +537,46 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
     if (invalid.length) {
       setError({ code: 'invalid_fields' });
       setFieldErrors(invalid);
-      return;
+      return false;
     }
-    const method = create ? 'POST' : canPatch ? 'PATCH' : 'PUT';
-    void submit(method, form);
+    return true;
   };
+  const method = create ? 'POST' : canPatch ? 'PATCH' : 'PUT';
+  const validateForm = event => {
+    event.preventDefault();
+    if (general) void general.save();
+    else if (writable && !busy && !writeBlocked && hasChanges && valid(event.currentTarget)) {
+      void submit(method, event.currentTarget);
+    }
+  };
+  const reset = () => {
+    previewChanged();
+    setEdits(resetPaths.map(path => ({ path, reset: true })));
+    setDraftVersion(version => version + 1);
+    setError(null);
+    setFieldErrors([]);
+  };
+  const discard = () => {
+    void preview.session.current?.clear();
+    setDraft(baseline);
+    setEdits([]);
+    setDraftVersion(version => version + 1);
+    setSecretVersion(version => version + 1);
+    setError(null);
+    setFieldErrors([]);
+    if (inherited && writeBlocked) onDiscard?.();
+  };
+  const canReset = direct && !writeBlocked && (resetPaths.length > 0 || edits.length > 0);
+  const actions = useRef();
+  const register = general?.register;
+  useLayoutEffect(() => {
+    actions.current = { dirty: hasChanges, blocked: busy || writeBlocked, canReset, reset, discard,
+      radio: profile === 'radio', url: resource.url, validate: () => valid(editorForm.current),
+      save: revision => submit(method, editorForm.current, revision) };
+  });
+  useLayoutEffect(() => {
+    if (register && writable) return register(profile, actions);
+  }, [register, writable, profile, hasChanges, busy, writeBlocked, canReset]);
   const updateFieldError = (id, input) => {
     if (input?.dataset.configLabel !== undefined || !fieldMessages.has(id)) return;
     const remaining = fieldErrors.flatMap(field => {
@@ -577,7 +623,7 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
       settings.current?.focus();
     }}>{t(latest ? 'config-review-current' : 'config-stale-refresh')}</button>}
     {!removalOnly && <form ref={editorForm} noValidate onSubmit={validateForm} onChange={updateFieldErrors}>
-      <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired}>
+      <fieldset ref={settings} tabIndex={-1} disabled={busy || readbackRequired || general?.saving}>
         <legend>{t(create && !inherited ? 'config-create-fields' : 'config-settings')}</legend>
         {inherited && <p>{t('config-inherited-resource')}</p>}
         {!showSecrets || create ? <ProfileFields key={`${resource.etag}:${draftVersion}`}
@@ -591,27 +637,13 @@ export function Editor({ api, entry, initial, info, t, label, create, onSaved, o
           clearFieldError={updateFieldError}
           name={label({ profile, pointer: pointer(field.tokens), key: field.key }) ?? t('config-credential')} />)}</div>}
         {edits.some(edit => edit.reset) && <p>{t('config-reset-defaults-staged')}</p>}
-        {writable && <div>
+        {general && writable && <button type="submit" hidden>{t('config-saved-submit')}</button>}
+        {writable && !general && <div>
           <button type="submit" disabled={writeBlocked || !hasChanges}>
             {t(create && !inherited ? 'config-create' : 'config-saved-submit')}
           </button>{' '}
-          {direct && <button type="button" disabled={writeBlocked || (!resetPaths.length && !edits.length)} onClick={() => {
-            previewChanged();
-            setEdits(resetPaths.map(path => ({ path, reset: true })));
-            setDraftVersion(version => version + 1);
-            setError(null);
-            setFieldErrors([]);
-          }}>{t('config-reset-defaults')}</button>}{' '}
-          <button type="button" onClick={() => {
-            void preview.session.current?.clear();
-            setDraft(baseline);
-            setEdits([]);
-            setDraftVersion(version => version + 1);
-            setSecretVersion(version => version + 1);
-            setError(null);
-            setFieldErrors([]);
-            if (inherited && writeBlocked) onDiscard?.();
-          }}>{t('config-discard')}</button>
+          {direct && <button type="button" disabled={!canReset} onClick={reset}>{t('config-reset-defaults')}</button>}{' '}
+          <button type="button" onClick={discard}>{t('config-discard')}</button>
         </div>}
         {preview.message === 'config-preview-active' && <p>{t(preview.message)}</p>}
         {collection && <div role="status">{preview.message && preview.message !== 'config-preview-active'

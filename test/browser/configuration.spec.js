@@ -4,6 +4,7 @@ import { installFixture, openConfigurationTask, openNavigationPage, openPortConf
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';
+const radioPath = sitePath + 'radio/';
 const audioPath = sitePath + 'rx/audio/';
 const portsPath = mount + '/configuration/ports/';
 const portId = '23c18c72-3313-453c-a51b-c1ff0591cdb7';
@@ -26,13 +27,14 @@ const write = (type, schema) => ({
 });
 
 async function installAuthoring(page, { stale = false, changes, audioReadStatus, effectiveAudioStatus, patchAudio = true,
-  normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false,
+  normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false, generalRadio = false, changeRadioAfterSiteWrite = false,
   uncertainAudioWrite = false, beforeAudioReceipt, receiptRevision, portReceiptLocation,
   removePortOnInterfaceSave = false } = {}) {
   const calls = [];
   let revision = 1;
   let siteName = 'Fixture station';
   let audio = { enabled: true, input_gain_db: 1 };
+  let duplex = 'half';
   let gpio = { clip_led_pin: null };
   let port = configuredPort ? { key: 'fixture-port', configuration: { name: 'Fixture port', inherit_from: 'site' } } : null;
   const portBody = configuration({
@@ -53,6 +55,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   const media = 'application/hal+json';
   const paths = {
     '/configuration/site/': { get: {}, patch: write('application/json-patch+json') },
+    '/configuration/site/radio/': { get: {}, patch: write('application/json-patch+json') },
     '/configuration/site/rx/audio/': { get: {}, put: write(media, 'rx-audio'),
       ...(patchAudio && { patch: write('application/json-patch+json') }),
     },
@@ -70,8 +73,13 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     [mount + '/openapi.json']: () => ({ servers: [{ url: mount }], paths }),
     [sitePath]: () => ({ configuration: { name: siteName }, meta: metadata(), _links: {
       self: link(sitePath), profile: link(profilePath('site')), 'rpt:sections': [link('rx/audio/'), link('interface/')],
+      ...(generalRadio && { 'rpt:radio': link(radioPath) }),
       'rpt:rx-audio': link('rx/audio/'), 'rpt:interface': link('interface/'), 'rpt:effective': link(effectiveSite),
     } }),
+    [radioPath]: () => ({ configuration: { duplex_mode: duplex }, meta: metadata(), _links: {
+      self: link(radioPath), profile: link(profilePath('radio')), 'rpt:effective': link('/api/v1/effective/site/radio/'),
+    } }),
+    [mount + '/effective/site/radio/']: () => ({ effective: { duplex_mode: duplex }, meta: metadata() }),
     [effectiveSite]: () => ({ effective: { name: siteName }, meta: metadata() }),
     [audioPath]: () => ({ configuration: audio, _links: {
       self: link(audioPath), profile: link(profilePath('rx-audio')),
@@ -97,6 +105,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       desired_revision: 'fixture-' + revision, storage: 'ready', historical_activation: 'confirmed' } }),
   };
   const schema = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
+  schemas.radio = configuration(object({ duplex_mode: schema.$defs.radio.properties.duplex_mode }));
   schemas.interface = configuration(object({ gpio: schema.$defs.interface.properties.gpio }));
   for (const [profile, schema] of Object.entries(schemas)) {
     resources[schemaPath(profile)] = () => ({ ...schema, title: profile });
@@ -133,8 +142,14 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
       } });
     }
     if (etag !== validator(revision)) return route.fulfill({ status: 412, json: { error: 'precondition_failed' } });
+    if (method === 'PATCH' && pathname === radioPath) {
+      duplex = body[0].value;
+      revision++;
+      return route.fulfill({ status: 202, json: receipt(radioPath, sitePath) });
+    }
     if (method === 'PATCH' && pathname === sitePath) {
       siteName = body.find(change => change.path === '/configuration/name').value.replace(/\s+/g, ' ');
+      if (changeRadioAfterSiteWrite) duplex = 'full';
       revision++;
       return route.fulfill({ status: 202, json: receipt(sitePath, mount + '/') });
     }
@@ -183,6 +198,62 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   });
   return calls;
 }
+
+test('General shares its actions across the station and radio drafts', async ({ page }) => {
+  const calls = await installAuthoring(page, { generalRadio: true });
+  await page.goto('/?view=configuration');
+  const name = page.getByRole('textbox', { name: 'Site display name' });
+  const duplex = page.getByRole('combobox', { name: 'Duplex mode', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  const discard = page.getByRole('button', { name: 'Discard draft', exact: true });
+  const reset = page.getByRole('button', { name: 'Reset to Defaults', exact: true });
+  await expect(duplex.locator('option:checked')).toHaveText('Half duplex');
+  for (const control of [save, discard, reset]) await expect(control).toHaveCount(1);
+  await name.fill('Repeater annex');
+  await duplex.selectOption({ label: 'Full duplex' });
+  await discard.click();
+  await expect(name).toHaveValue('Fixture station');
+  await expect(duplex.locator('option:checked')).toHaveText('Half duplex');
+  await name.fill('Unsaved station');
+  await reset.click();
+  await expect(name).toHaveValue('Fixture station');
+  await discard.click();
+  expect(calls).toHaveLength(0);
+  await name.fill('Repeater annex');
+  await duplex.selectOption({ label: 'Full duplex' });
+  await save.click();
+  await expect(save).toBeDisabled();
+  await expect(page.getByRole('banner').getByText('Repeater annex', { exact: true })).toBeVisible();
+  await expect.poll(() => calls.map(({ pathname, etag }) => [pathname, etag])).toEqual([
+    [sitePath, validator(1)], [radioPath, validator(2)],
+  ]);
+  await expect(duplex.locator('option:checked')).toHaveText('Full duplex');
+  await expect(save).toBeFocused();
+  await reset.click();
+  await save.click();
+  await expect.poll(() => calls.at(-1).body).toEqual([{ op: 'remove', path: '/configuration/duplex_mode' }]);
+});
+
+test('General validates both drafts and preserves the radio conflict after a successful site write', async ({ page }) => {
+  const calls = await installAuthoring(page, { generalRadio: true, changeRadioAfterSiteWrite: true });
+  await page.goto('/?view=configuration');
+  const name = page.getByRole('textbox', { name: 'Site display name' });
+  const duplex = page.getByRole('combobox', { name: 'Duplex mode', exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  await duplex.selectOption({ label: 'Full duplex' });
+  await name.fill('');
+  await save.click();
+  await expect(name).toHaveAttribute('aria-invalid', 'true');
+  expect(calls).toHaveLength(0);
+  await name.fill('Annex');
+  await name.press('Enter');
+  await expect(page.getByRole('button', { name: 'Review draft against current values' })).toBeVisible();
+  await expect(page.getByRole('banner').getByText('Annex', { exact: true })).toBeVisible();
+  await expect(duplex.locator('option:checked')).toHaveText('Full duplex');
+  expect(calls.map(({ pathname, etag }) => [pathname, etag])).toEqual([
+    [sitePath, validator(1)], [radioPath, validator(1)],
+  ]);
+});
 
 test('saving the site name updates the header and title from controller readback', async ({ page }) => {
   const calls = await installAuthoring(page);
