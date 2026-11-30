@@ -348,6 +348,7 @@ function Console() {
         setHomeRadioFailure("radio-no-browser-rtc");
         return;
       }
+      radioConnection.current?.prepareSpeaker();
       setHomeRadioFailure(null);
       setMinimized(true);
       setDiagnosticsOpen(false);

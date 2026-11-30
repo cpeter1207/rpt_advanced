@@ -49,6 +49,7 @@ radio-dtmf-send = Send DTMF
 radio-dtmf-help = Use digits 0–9, letters A–D, * and #. Separate commands with the port’s configured terminator.
 
 radio-devices = Audio devices
+radio-device-automatic = Automatic
 radio-device-default = System default
 radio-device-input = Microphone input
 radio-device-output = Speaker output

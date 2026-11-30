@@ -238,7 +238,7 @@ test("a lost status stream leaves active WebRTC audio and talk leases intact", a
 for (const mode of ["hold", "toggle"]) test(`ICE failure automatically retires PTT and requires fresh Ready in ${mode} mode`, async ({ page }) => {
   const toggle = mode === "toggle"
   await installRadio(page)
-  await page.goto("/?port=" + port)
+  await page.goto((toggle ? "/?view=preferences&port=" : "/?port=") + port)
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
 
   const button = name => radioButton(page, name)
@@ -449,6 +449,8 @@ test("microphone permission denial leaves audio playable and allows a keyboard r
   await expect(warning).toHaveCount(0)
   await expect(button("Push to Talk")).toBeFocused()
   await expect(page.getByRole("main").getByRole("button", { name: "Pause status updates", exact: true })).toBeVisible()
+  await page.keyboard.press("Shift+Tab")
+  await expect(button("Minimize radio")).toBeFocused()
   await page.keyboard.press("Shift+Tab")
   await expect(button("Disconnect")).toBeFocused()
   expect((await radioState()).requests).toHaveLength(0)
@@ -839,9 +841,14 @@ test("Radio uses the recorded PTT shortcut and cancels a held request when the w
   const change = page.getByRole("button", { name: "Change push-to-talk shortcut" })
   const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
   const state = () => page.evaluate(() => window.radioFixture.state())
+  await expect(change).toHaveAccessibleDescription("")
   await change.press("Enter")
+  await expect(change).toHaveAccessibleDescription(
+    "Press a key or key combination to set the shortcut. Press Escape to cancel.",
+  )
   await page.keyboard.press("Alt+K")
-  await expect(change).toHaveAccessibleDescription(/^Push-to-talk shortcut is \u2068?Alt\+K\u2069?\.$/u)
+  await expect(change).toHaveAccessibleDescription("")
+  await expect(page.getByText(/^Push-to-talk shortcut is \u2068?Alt\+K\u2069?\.$/u)).toBeVisible()
   await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(talk).toHaveAttribute("aria-keyshortcuts", "Alt+K")
   await talk.focus()
@@ -881,7 +888,8 @@ test("disabling a held shortcut releases talk and keeps the native button availa
     await expect.poll(async () => (await state()).microphoneEnabled).toBe(true)
     await disable.click()
     await expect(change).toBeFocused()
-    await expect(change).toHaveAccessibleDescription("Push-to-talk shortcut is disabled.")
+    await expect(change).toHaveAccessibleDescription("")
+    await expect(page.getByText("Push-to-talk shortcut is disabled.", { exact: true })).toBeVisible()
     await expect(disable).toHaveCount(0)
     await expect(talk).not.toHaveAttribute("aria-keyshortcuts", /./)
     await expect.poll(async () => (await state()).releases.map(row => row.grant)).toEqual(["1"])
@@ -935,9 +943,10 @@ test("Radio selects audio devices without opening a microphone until connected",
   await output.selectOption({ label: "Desk speaker" })
   await expect.poll(() => page.evaluate(() => window.selectedSpeakers)).toEqual(["test-output"])
   await output.selectOption({ label: "Unavailable speaker" })
-  await expect(page.getByRole("alert").filter({ hasText: "The speaker could not be selected." })).toBeVisible()
+  await expect(page.getByRole("alert").filter({ hasText: "The speaker could not be selected." }))
+    .toContainText("Choose another speaker or use the system default.")
   await expect(output).toHaveValue("test-output")
-  await expect(output).toHaveAccessibleDescription(/Choose another speaker or use the system default/)
+  await expect(output).toHaveAccessibleDescription("")
 
   await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(radio.getByRole("button", { name: "Push to Talk", exact: true })).toBeEnabled()
@@ -993,10 +1002,13 @@ test("Radio applies an unlisted speaker from the operating system picker and ret
   await choose.press("Enter")
   await expect(choose).toBeDisabled()
   await page.evaluate(() => window.speakerPicker.cancel())
-  await expect(page.getByRole("alert")).toHaveText(/The speaker could not be selected/)
+  await expect(page.getByRole("alert")).toHaveText(
+    "The speaker could not be selected. Choose another speaker or use the system default.",
+  )
   await expect(choose).toBeEnabled()
   await expect(choose).toBeFocused()
-  await expect(choose).toHaveAccessibleDescription(/Choose another speaker or use the system default/)
+  await expect(choose).toHaveAccessibleDescription("")
+  await expect(output).toHaveAccessibleDescription("")
   await expect(output).toHaveValue("picked-output")
   await expect(output.locator("option:checked")).toHaveText("USB speaker")
   await expect(audio).toHaveJSProperty("sinkId", "picked-output")
@@ -1017,9 +1029,14 @@ test("recorded Space does not replace the focused shortcut button's ordinary act
   await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(radio.getByRole("button", { name: "Push to Talk" })).toBeEnabled()
   await change.press("Space")
-  await expect(change).toHaveAccessibleDescription(/Press a key or key combination/, { timeout: 4000 })
+  await expect(change).toHaveAccessibleDescription(
+    "Press a key or key combination to set the shortcut. Press Escape to cancel.",
+  )
   expect(await page.evaluate(() => window.radioFixture.state().requests)).toEqual([])
   await page.keyboard.press("Escape")
+  await expect(change).toBeFocused()
+  await expect(change).toHaveAccessibleDescription("")
+  await expect(page.getByText(/^Push-to-talk shortcut is \u2068?Space\u2069?\.$/u)).toBeVisible()
 })
 
 test("optional toggle permits click-only activation and releases when Push to Talk loses focus", async ({ page }) => {
@@ -1027,14 +1044,19 @@ test("optional toggle permits click-only activation and releases when Push to Ta
   await page.goto("/?view=preferences&port=" + port)
   const radio = page.getByRole("region", { name: "Radio connection" })
   const state = () => page.evaluate(() => window.radioFixture.state())
-  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   const talk = radio.getByRole("button", { name: "Push to Talk", exact: true })
+  await expect(talk).toBeDisabled()
+  await expect(talk).toHaveAccessibleDescription("")
+  await radio.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(talk).toBeEnabled()
+  await expect(talk).toHaveAccessibleDescription("")
+  await expect(radio.getByText(/^Hold to transmit\. Release to stop\./)).toBeVisible()
   await talk.evaluate(button => button.click())
   expect((await state()).requests).toEqual([])
   const toggle = page.getByRole("checkbox", { name: "Toggle Push to Talk" })
   await expect(toggle).not.toBeChecked({ timeout: 4000 })
   await toggle.check()
+  await expect(talk).toHaveAccessibleDescription(/Press again to stop\./)
   await talk.evaluate(button => button.click())
   await expect(talk).toBeFocused()
   await expect(talk).toHaveAttribute("aria-pressed", "true")
@@ -1044,6 +1066,13 @@ test("optional toggle permits click-only activation and releases when Push to Ta
   await expect.poll(async () => (await state()).releases.map(row => row.grant)).toEqual(["1"])
   await expect(talk).toHaveAttribute("aria-pressed", "false")
   expect((await state()).microphoneEnabled).toBe(false)
+  await radio.getByRole("button", { name: "Minimize radio", exact: true }).press("Enter")
+  await expect(talk).toHaveAccessibleDescription(/Press again to stop\./)
+  await radio.getByRole("button", { name: "Expand radio", exact: true }).press("Enter")
+  await radio.getByRole("button", { name: "Disconnect", exact: true }).press("Enter")
+  await expect(toggle).toBeChecked()
+  await expect(talk).toBeDisabled()
+  await expect(talk).toHaveAccessibleDescription("")
 })
 
 test("Radio uses system audio when the browser cannot enumerate or route devices", async ({ page }) => {
@@ -1079,7 +1108,10 @@ test("microphone permission reveals selectable audio devices", async ({ page }) 
     })
     window.selectedSpeakers = []
     Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", {
-      value: async id => { window.selectedSpeakers.push(id) },
+      value: async function (id) {
+        window.selectedSpeakers.push(id)
+        Object.defineProperty(this, "sinkId", { configurable: true, value: id })
+      },
     })
   })
   await page.goto("/?view=preferences&port=" + port)
@@ -1100,6 +1132,7 @@ test("microphone permission reveals selectable audio devices", async ({ page }) 
 
   await output.selectOption({ label: "Desk speaker" })
   await expect(output.locator("option:checked")).toHaveText("Desk speaker")
+  await expect(radio.locator("audio")).toHaveJSProperty("sinkId", "test-output")
   expect(await page.evaluate(() => window.selectedSpeakers)).toEqual(["test-output"])
   expect((await state()).microphoneRequests).toBe(1)
   await input.selectOption({ label: "USB microphone" })

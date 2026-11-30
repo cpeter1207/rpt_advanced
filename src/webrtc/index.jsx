@@ -1,6 +1,6 @@
-import { useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { RadioDevices } from "./radio-devices.jsx"
+import { RadioDevices, useRadioDevices } from "./radio-devices.jsx"
 import { RadioSession } from "./session.js"
 import { readPreference, writePreference, createTalkHold, loadShortcut, loadToggleTalk, shortcutFromKey, storeShortcut, storeToggleTalk, watchShortcut } from "./shortcut.js"
 
@@ -33,6 +33,11 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
     return saved != null && /^(?:100|[1-9]?[0-9])$/.test(saved) ? Number(saved) : 100
   })
   const [microphoneId, setMicrophoneId] = useState(() => readPreference("rpt-console-microphone") || "")
+
+  const resetPlayout = useCallback(() => owner.current?.timeline.resetSamples(), [])
+  const routing = useRadioDevices(audio, state.microphone, resetPlayout)
+  const refreshSpeaker = routing.refresh
+  const prepareSpeaker = () => refreshSpeaker(true)
 
   useEffect(() => { if (!preferencesHost) setRecordingShortcut(false) }, [preferencesHost])
 
@@ -77,19 +82,17 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
     const element = audio.current
     setPlaybackIssue(null)
     element.srcObject = state.stream ?? null
-    if (state.stream) play()
+    if (state.stream) {
+      refreshSpeaker()
+      play()
+    }
     return () => {
       element.pause()
       element.srcObject = null
     }
-  }, [state.stream])
+  }, [refreshSpeaker, state.stream])
 
   useEffect(() => { audio.current.volume = volume / 100 }, [volume])
-
-  useEffect(() => {
-    const sink = readPreference("rpt-console-speaker")
-    if (sink && audio.current?.setSinkId) audio.current.setSinkId(sink).catch(() => {})
-  }, [])
 
   function disconnect() {
     hold.stop()
@@ -98,9 +101,9 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
     else if (connectRequested) cancelConnectRequest?.()
   }
 
-  useImperativeHandle(ref, () => ({ disconnect }))
+  useImperativeHandle(ref, () => ({ disconnect, prepareSpeaker }))
 
-  function connect() {
+  function connect(event) {
     const current = owner.current
     const view = current?.view()
     if (view && !view.closed && live.has(view.phase)) return
@@ -118,6 +121,7 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
         })
       },
     })
+    if (event) prepareSpeaker()
     onOpen?.()
     owner.current = session
     void session.selectMicrophone(microphoneId)
@@ -180,7 +184,7 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
         <p id={shortcutHelp}>{recordingShortcut ? t("radio-shortcut-record") : shortcut
           ? t("radio-shortcut-current", { shortcut: shortcut.replace(/^Control\+/u, "Ctrl+") })
           : t("radio-shortcut-disabled")}</p>
-        <button ref={shortcutControl} type="button" aria-describedby={shortcutHelp}
+        <button ref={shortcutControl} type="button" aria-describedby={recordingShortcut ? shortcutHelp : undefined}
           onClick={() => setRecordingShortcut(true)} onKeyDown={recordShortcut}
           onBlur={() => setRecordingShortcut(false)}>
           {t("radio-change-shortcut")}
@@ -199,14 +203,12 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
         }} /> {t("radio-toggle-ptt")}</label></p>
       </div>
 
-
-      {browserRtc && <RadioDevices audio={audio} microphoneId={microphoneId} microphoneState={state.microphone} t={t}
+      {browserRtc && <RadioDevices routing={routing} microphoneId={microphoneId} t={t}
         onMicrophoneChange={id => {
           setMicrophoneId(id)
           writePreference("rpt-console-microphone", id)
           void owner.current?.selectMicrophone(id)
-        }}
-        onSpeakerChange={() => owner.current?.timeline.resetSamples()} />}
+        }} />}
         <p><label>{t("radio-volume")}
           <input className="audio-level-control" ref={volumeControl} type="range" min="0" max="100" step="1" value={volume}
             aria-valuetext={t("radio-volume-value", { volume })}
@@ -218,7 +220,10 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
       </>, preferencesHost)}
       <div role="status">{state.stream && playbackIssue && <p>{t(playbackIssue === "blocked"
         ? "radio-autoplay-blocked" : "radio-playback-failed")}</p>}</div>
-      {state.stream && playbackIssue === "blocked" && <button type="button" onClick={event => { void play(event.currentTarget) }}>
+      {state.stream && playbackIssue === "blocked" && <button type="button" onClick={event => {
+        prepareSpeaker()
+        void play(event.currentTarget)
+      }}>
           {t("radio-audio-play")}
         </button>}
 
@@ -247,7 +252,7 @@ export function RadioConnection({ ref, api, entry, scope, portName, sessionsHref
           {t(compact ? "console-expand-radio" : "console-minimize-radio")}
         </button>}
         <div role="application" className={compact ? "radio-footer-ptt" : undefined} aria-label={t("radio-ptt-keys")}><button ref={talkControl} type="button" className="radio-talk-control"
-          disabled={!talkConnected} aria-disabled={!talkEnabled} aria-describedby={holdHelp} data-engaged={stop || undefined}
+          disabled={!talkConnected} aria-disabled={!talkEnabled} aria-describedby={talkEnabled && toggleTalk ? holdHelp : undefined} data-engaged={stop || undefined}
           aria-pressed={toggleTalk ? stop && hold.owns("toggle") : undefined}
           aria-keyshortcuts={talkEnabled && !recordingShortcut && shortcut ? shortcut : undefined}
           onPointerDown={event => {

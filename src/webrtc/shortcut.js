@@ -37,7 +37,8 @@ export function readPreference(name) {
 
 export function writePreference(name, value) {
   try {
-    window.localStorage.setItem(name, value)
+    if (value === null) window.localStorage.removeItem(name)
+    else window.localStorage.setItem(name, value)
   } catch {
     // The current choice still works when storage is unavailable.
   }
