@@ -1,0 +1,51 @@
+#!/usr/bin/python3 -I
+"""Render a controller utterance using a separately supplied DECtalk engine."""
+import os
+import re
+import sys
+import unicodedata
+
+
+MODEL = "/opt/rpt-advanced-tts/voices/dectalk-en-US"
+ENGINE = "/opt/rpt-advanced-tts/dectalk"
+SAY = ENGINE + "/bin/say"
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) != 5 or args[:4] != ["--model", MODEL, "--output_raw", "--length_scale"]:
+        return 2
+    if not re.fullmatch(r"[0-9]{3}\.[0-9]{6}", args[4]):
+        return 2
+    scale = int(args[4].replace(".", ""))
+    if not 100_000 <= scale <= 100_000_000:
+        return 2
+
+    raw = sys.stdin.buffer.read(65_537)
+    if len(raw) > 65_536 or b"\0" in raw:
+        return 2
+    text = unicodedata.normalize("NFKC", raw.decode("utf-8"))
+    # Restrict to the engine's input repertoire before escaping DECtalk commands.
+    text = text.encode("cp1252", "replace").decode("cp1252")
+    text = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in text)
+    text = " ".join(text.replace("[", " left bracket ").replace("]", " right bracket ").split())
+    if not text:
+        return 2
+
+    rate = min(600, max(75, (180_000_000 + scale // 2) // scale))
+    with os.fdopen(os.memfd_create("dectalk-input", os.MFD_CLOEXEC), "w+b") as stream:
+        stream.write(text.encode("utf-8") + b"\n")
+        stream.seek(0)
+        os.dup2(stream.fileno(), 0)
+    with open(os.devnull, "wb") as quiet:
+        os.dup2(quiet.fileno(), 2)
+    os.chdir(ENGINE)
+    os.execve(SAY, [SAY, "-r", str(rate), "-e", "1", "-fo", "stdout:raw", "-"],
+              {"LC_ALL": "C.UTF-8", "LD_LIBRARY_PATH": ENGINE + "/lib"})
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError):
+        sys.exit(1)

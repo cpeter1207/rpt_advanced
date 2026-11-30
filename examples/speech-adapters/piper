@@ -1,0 +1,15 @@
+#!/bin/sh
+root=/opt/rpt-advanced-tts
+if [ "$1" = "--model" ]; then
+    case "$2" in
+        "$root/voices/picotts-en-US") exec "$root/pico-piper" "$@" ;;
+        "$root/voices/espeak-ng-en-US") exec "$root/espeak-ng-speech" "$@" ;;
+        "$root/voices/flite-slt") exec "$root/flite-slt-helper" "$@" ;;
+        "$root/voices/rhvoice-en-US") exec "$root/rhvoice-en-US-helper" "$@" ;;
+        "$root/voices/dectalk-en-US")
+            [ -x "$root/dectalk/bin/say" ] || exit 1
+            exec "$root/dectalk-piper" "$@"
+            ;;
+    esac
+fi
+exec "$root/piper" --espeak_data "$root/espeak-ng-data" "$@"
