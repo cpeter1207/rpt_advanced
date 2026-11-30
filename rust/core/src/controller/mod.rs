@@ -397,6 +397,20 @@ impl NodeController {
         self.courtesy.set_phone(media);
     }
 
+    /// Install an optional WebRTC courtesy before publishing the station to audio.
+    pub(crate) fn set_webrtc_courtesy(&mut self, media: PreparedMedia) {
+        self.courtesy.set_webrtc(media);
+    }
+
+    /// Schedule this session's admitted release or cancel its pending cue.
+    pub(crate) fn update_webrtc_courtesy(&mut self, session: uuid::Uuid, released: bool) {
+        let due = self
+            .now
+            .saturating_add(samples(self.settings.courtesy_delay_ms));
+        self.courtesy
+            .webrtc_edge(session, released, self.now, due, &mut self.telemetry.trace);
+    }
+
     /// Schedule an admitted caller's release or cancel its own pending cue on rekey.
     pub(crate) fn phone_voice_edge(&mut self, ingress: u64, keyed: bool) {
         let due = self

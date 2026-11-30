@@ -19,6 +19,7 @@ pub struct CourtesySettings {
 enum Source {
     RadioOrLink([u8; 64]),
     Phone(u64),
+    WebRtc(uuid::Uuid),
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +36,7 @@ pub(super) struct CourtesyPlanner {
     receiver: Option<usize>,
     link: Option<usize>,
     phone: Option<usize>,
+    webrtc: Option<usize>,
     pending: Option<Pending>,
 }
 
@@ -64,6 +66,7 @@ impl CourtesyPlanner {
             receiver,
             link,
             phone: None,
+            webrtc: None,
             pending: None,
         }
     }
@@ -123,12 +126,39 @@ impl CourtesyPlanner {
             self.media.push(media);
         }
     }
+    pub fn set_webrtc(&mut self, media: PreparedMedia) {
+        if media.1 {
+            self.webrtc = Some(self.media.len());
+            self.media.push(media);
+        }
+    }
     pub fn phone_edge(&mut self, ingress: u64, keyed: bool, now: u64, due: u64, trace: &mut Trace) {
-        let Some(media) = self.phone else {
-            return;
-        };
-        let source = Source::Phone(ingress);
-        if !keyed {
+        if let Some(media) = self.phone {
+            self.peer_edge(Source::Phone(ingress), media, !keyed, now, due, trace);
+        }
+    }
+    pub fn webrtc_edge(
+        &mut self,
+        session: uuid::Uuid,
+        released: bool,
+        now: u64,
+        due: u64,
+        trace: &mut Trace,
+    ) {
+        if let Some(media) = self.webrtc {
+            self.peer_edge(Source::WebRtc(session), media, released, now, due, trace);
+        }
+    }
+    fn peer_edge(
+        &mut self,
+        source: Source,
+        media: usize,
+        released: bool,
+        now: u64,
+        due: u64,
+        trace: &mut Trace,
+    ) {
+        if released {
             self.cancel_waiting(now, trace, "superseded");
             let ticket = trace.queue(now, "courtesy", "local", Some(due));
             self.pending = Some(Pending {

@@ -201,6 +201,7 @@ enum AudioOrigin {
         reply: super::PeerReply,
         transceive: bool,
         admitted: Arc<AtomicBool>,
+        courtesy_keyed: bool,
     },
     Phone {
         call: super::PeerReply,
@@ -319,6 +320,7 @@ impl<P: PeerInput> AudioPeer<P> {
                 reply: reply.clone(),
                 transceive,
                 admitted,
+                courtesy_keyed: false,
             },
             if transceive {
                 Mode::TRANSCEIVE
@@ -841,27 +843,52 @@ impl<P: PeerInput> LinkAudio<P> {
             if !render_attempted {
                 peer.input.silence(&mut peer.audio[..count]);
             }
-            let muted = (outgoing_isolation && peer.origin.public_peer())
-                || mute_epoch & 1 != 0
-                || peer.input.signals().receive_epoch() != mute_epoch;
-            if !audio_active || muted {
+            let receive_epoch = peer.input.signals().receive_epoch();
+            let epoch_changed = receive_epoch != mute_epoch;
+            let blocked = (outgoing_isolation && peer.origin.public_peer())
+                || (mute_epoch | receive_epoch) & 1 != 0;
+            if !audio_active || blocked || epoch_changed {
                 peer.audio[..count].fill(0.0);
             }
             let active = !ended && (audio_active || peer.input.signals().radio_keyed());
             let qualified = peer.input.signals().output_radio_keyed(mute_epoch);
-            let eligible = match peer.origin {
-                AudioOrigin::Application { .. } => {
-                    qualified
-                        && audio_active
-                        && peer.input.receive_audio_current()
-                        && peer.input.signals().webrtc_deadline_allows(block_end_ns)
+            let current = peer.origin.current() && !ended;
+            let eligible = match &mut peer.origin {
+                AudioOrigin::Application {
+                    reply,
+                    transceive,
+                    courtesy_keyed,
+                    ..
+                } => {
+                    let keyed =
+                        qualified && peer.input.signals().webrtc_deadline_allows(block_end_ns);
+                    let eligible = keyed && audio_active && peer.input.receive_audio_current();
+                    if *transceive && let Some(session) = reply.webrtc_binding() {
+                        if !current || blocked {
+                            *courtesy_keyed = false;
+                            controller.update_webrtc_courtesy(session, false);
+                        } else if !epoch_changed {
+                            // An even epoch change may be an unkey during render. Decide next block.
+                            if keyed {
+                                if !*courtesy_keyed {
+                                    controller.update_webrtc_courtesy(session, false);
+                                }
+                                *courtesy_keyed |= eligible;
+                            } else if *courtesy_keyed && (!qualified || block_end_ns.is_some()) {
+                                // A missing audio block or timestamp alone does not release a key.
+                                *courtesy_keyed = false;
+                                controller.update_webrtc_courtesy(session, true);
+                            }
+                        }
+                    }
+                    eligible
                 }
                 AudioOrigin::Direct(_) => {
                     qualified || (audio_active && peer.input.receive_audio_current())
                 }
                 AudioOrigin::Phone { .. } => qualified,
             };
-            peer.active = peer.origin.current() && !ended && !muted && eligible;
+            peer.active = current && !blocked && !epoch_changed && eligible;
             peer.input.signals().set_active(
                 if matches!(peer.origin, AudioOrigin::Application { .. }) {
                     peer.active

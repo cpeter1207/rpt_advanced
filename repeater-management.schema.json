@@ -2419,7 +2419,8 @@
           "enum": [
             "receiver",
             "link",
-            "phone"
+            "phone",
+            "webrtc"
           ]
         },
         "remote_node": {

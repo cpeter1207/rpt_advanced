@@ -163,12 +163,15 @@ impl RuntimeConfiguration {
         }
         let mut courtesy = CourtesySettings::default();
         let mut phone_courtesy = None;
+        let mut webrtc_courtesy = None;
         for (name, entry) in &scope.media.courtesies {
             if let Some(media) = media_for(ResourceKind::Courtesy, "courtesies", name)? {
                 if entry.input == "receiver" {
                     courtesy.receiver = Some(media);
                 } else if entry.input == "phone" {
                     phone_courtesy = Some(media);
+                } else if entry.input == "webrtc" {
+                    webrtc_courtesy = Some(media);
                 } else if entry.remote_node.is_empty() {
                     courtesy.link = Some(media);
                 } else {
@@ -191,6 +194,9 @@ impl RuntimeConfiguration {
                 .map_err(|_| RuntimeError::Preparation)?;
         if let Some(media) = phone_courtesy {
             controller.set_phone_courtesy(media);
+        }
+        if let Some(media) = webrtc_courtesy {
+            controller.set_webrtc_courtesy(media);
         }
         controller
             .set_tails(tails)

@@ -79,7 +79,10 @@ const TAIL: Fields = &[
     ),
 ];
 const COURTESY: Fields = &[
-    ("input", Rule::Choice(&["receiver", "link", "phone"])),
+    (
+        "input",
+        Rule::Choice(&["receiver", "link", "phone", "webrtc"]),
+    ),
     ("level_db", Rule::Value(level)),
     (
         "remote_node",
@@ -1045,7 +1048,8 @@ mod tests {
         };
         assert!(accepts(vec![
             route(false, "link", "link", ""),
-            route(true, "peer", "link", "3000001")
+            route(true, "peer", "link", "3000001"),
+            route(true, "webrtc-release", "webrtc", "")
         ]));
         assert!(!accepts(vec![
             route(false, "first", "receiver", ""),
@@ -1056,6 +1060,7 @@ mod tests {
             route(true, "second", "link", "30000001")
         ]));
         assert!(!accepts(vec![route(false, "first", "receiver", "4")]));
+        assert!(!accepts(vec![route(false, "first", "webrtc", "4")]));
         assert!(!accepts(vec![
             route(false, "first", "link", ""),
             route(true, "second", "link", "")

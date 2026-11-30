@@ -1669,3 +1669,113 @@ fn application_audio_requires_qualified_key_and_preserves_listen_only_mix_minus(
     assert!(!block(&mut graph, &mut node, Some(0)));
     assert!(!talker_reply.active());
 }
+
+#[test]
+fn webrtc_courtesy_follows_a_released_admitted_key() {
+    struct ReleasingInput {
+        inner: FiniteInput,
+        release_on_render: bool,
+    }
+    impl PeerInput for ReleasingInput {
+        fn source_rate(&self) -> u32 {
+            self.inner.source_rate()
+        }
+        fn signals(&self) -> &PeerSignals {
+            self.inner.signals()
+        }
+        fn available(&self) -> u64 {
+            self.inner.available()
+        }
+        fn render(&mut self, output: &mut [f32]) -> Option<usize> {
+            let count = self.inner.render(output);
+            if std::mem::take(&mut self.release_on_render) {
+                self.signals().revoke_webrtc_receive();
+            }
+            count
+        }
+    }
+
+    let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(1));
+    let reply = signals.reply_target();
+    signals.publish_pcm();
+    signals.set_webrtc_deadline(1_000_000_000);
+    let (writer, _reader) = LinkAudioQueue::new(960, 4).unwrap().into_endpoints();
+    let peer = AudioPeer::for_application(
+        &reply,
+        true,
+        Arc::new(AtomicBool::new(true)),
+        ReleasingInput {
+            inner: FiniteInput {
+                signals,
+                samples: vec![0.125; 12_800].into(),
+            },
+            release_on_render: false,
+        },
+        writer,
+        48,
+    )
+    .unwrap();
+    let (mut graph, mut dispatcher) = LinkAudio::new(vec![peer], 48).unwrap();
+    let (mut node, _) = NodeController::new(
+        ControllerSettings {
+            courtesy_delay_ms: 1,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let marker =
+        crate::controller::PreparedMedia::new(Some(vec![0.5; 48]), "", Default::default()).unwrap();
+    node.set_webrtc_courtesy(marker);
+
+    let mut tick = |graph: &mut LinkAudio<ReleasingInput>, node: &mut NodeController, born_ns| {
+        let mut rf = [0.0; 48];
+        graph
+            .process(
+                node,
+                false,
+                &mut rf,
+                SourcePosition {
+                    born_ns,
+                    ..SourcePosition::default()
+                },
+            )
+            .unwrap();
+        dispatcher.dispatch(1);
+        rf
+    };
+
+    graph.peers[0].input.signals().set_radio_keyed(true);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.125; 48]);
+    assert_eq!(tick(&mut graph, &mut node, None), [0.0; 48]);
+    assert_eq!(tick(&mut graph, &mut node, None), [0.0; 48]);
+    graph.peers[0].input.signals().set_radio_keyed(false);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+    graph.peers[0].input.signals().set_radio_keyed(true);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.125; 48]);
+
+    graph.peers[0].input.release_on_render = true;
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.5; 48]);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+
+    graph.peers[0]
+        .input
+        .signals()
+        .set_webrtc_deadline(1_000_000_000);
+    graph.peers[0].input.signals().set_radio_keyed(true);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.125; 48]);
+    reply.set_rx_muted(true);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+
+    reply.set_rx_muted(false);
+    graph.peers[0].input.signals().set_radio_keyed(true);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.125; 48]);
+    reply.close_webrtc_session();
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+    assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
+}
