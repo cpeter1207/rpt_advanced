@@ -1,7 +1,7 @@
 [
   {
     "repository": "librptadvradio",
-    "sha": "83c715249516b176fca0297bffb2b145e98c8d27",
+    "sha": "e1fd2d68c9764bf31c9074e03822bf9623f6aca4",
     "packages": ["librptadvradio5", "librptadvradio-dev"]
   },
   {
@@ -55,7 +55,7 @@
   },
   {
     "repository": "librptadvschedule",
-    "sha": "238811360fc34908a8ea9d4174bfe49d874d2a0e",
+    "sha": "1bbc8f8dba2ce19d94ef74e6e216abed92ea254a",
     "packages": ["librptadvschedule1", "librptadvschedule-dev"]
   },
   {

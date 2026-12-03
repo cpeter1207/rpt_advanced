@@ -44,6 +44,7 @@ struct UrpAstSiteSnapshot;
 #define RPTADV_PEER_EVENT_GAP 6U
 /** A peer_ready or peer_read result reporting a confirmed remote hangup. */
 #define RPTADV_PEER_REMOTE_HANGUP (-2)
+/** EchoLink observation cause for a confirmed RTCP BYE from the remote peer. */
 #define RPTADV_PEER_OBSERVATION_ECHO_REMOTE_BYE 2U
 /** Compatible copied peer-observation record revision. */
 #define RPTADV_PEER_OBSERVATION_ABI_VERSION 1U
@@ -999,9 +1000,9 @@ struct rptadv_store_maintenance_v1 {
 const struct rptadv_store_maintenance_v1 *rptadv_product_store_maintenance_descriptor_v1(void);
 
 /** Optional native supervisor handoff. The first poll opts this process into
- * service actions. Returns 0 while idle, 1 for a requested service restart,
- * or 2 for a requested host reboot. Each process delivers at most one request.
+ * service actions. Each process delivers at most one request.
  * The caller drains Product and its providers before signaling its supervisor.
+ * @return 0 while idle, 1 for a requested service restart, or 2 for a requested host reboot.
  */
 uint32_t rptadv_product_take_service_request_v1(void);
 
