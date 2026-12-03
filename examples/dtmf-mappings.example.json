@@ -12,7 +12,7 @@
           "mode": "transceive"
         },
         "restore_permanent": {
-          "command": "*903",
+          "command": "*501",
           "protected": true,
           "action": "call_macro",
           "macro": "permanent_links"

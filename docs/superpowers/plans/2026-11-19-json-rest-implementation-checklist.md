@@ -240,7 +240,7 @@ Use test-driven development.
 
 [] - Remove controller VOX and public raw audio.graph controls; warn and fall back for unsupported qualifier values, rejecting only when no safe deterministic combination remains.
 
-[] - Implement sound-chip GPIO, parallel and serial signal bindings and key_down RX carrier. Preserve GPIO microphone input on speaker endpoints and render selected audio without a physical PTT actuator.
+[] - Implement radio interface GPIO, parallel and serial signal bindings and key_down RX carrier. Preserve GPIO microphone input on speaker endpoints and render selected audio without a physical PTT actuator.
 
 [] - Enforce single GPIO pin for squelch/PTT, supported serial pins, flow-control exclusions, shared-device ownership and safe control-line release.
 

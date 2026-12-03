@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """! @brief Load, reload, and unload the built module in an isolated Asterisk process."""
 
 import os

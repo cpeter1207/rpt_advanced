@@ -2,10 +2,12 @@
 use super::Fault;
 use rpt_advanced_core::{
     config::resources::{
-        PortKey, candidate::ResourceKind as Kind, profiles::credentials::CredentialSlot as Slot,
+        PortKey,
+        candidate::ResourceKind as Kind,
+        profiles::{AllStarLinkProfileSettings, credentials::CredentialSlot as Slot},
     },
     management::{
-        patch::{self, PatchErrorKind, PatchLimits, PatchPolicy, PrivateChange},
+        patch::{self, PatchErrorKind, PatchLimits, PatchPolicy, PrivateChange, PrivateValue},
         routes::Target,
     },
 };
@@ -21,6 +23,7 @@ pub(super) const LIMITS: PatchLimits = PatchLimits {
     stage_bytes: 1024 * 1024,
     stage_depth: 96,
 };
+const MAILBOX_PIN: &str = "/configuration/pin";
 const READ_ONLY: &[&str] = &[
     "/_links",
     "/_embedded",
@@ -33,6 +36,7 @@ const READ_ONLY: &[&str] = &[
     "/configuration/configured",
 ];
 const EVENT: &[&str] = &[
+    "/name",
     "/start",
     "/end",
     "/sequence_number",
@@ -41,6 +45,7 @@ const EVENT: &[&str] = &[
 ];
 const EVENT_CREATE: &[&str] = &[
     "/key",
+    "/name",
     "/start",
     "/end",
     "/sequence_number",
@@ -57,7 +62,10 @@ pub(super) fn secrets(kind: Kind) -> &'static [(&'static str, Slot)] {
             ("/configuration/admin/unlock_hash", Slot::Unlock),
             ("/configuration/admin/lock_hash", Slot::Lock),
         ],
-        Kind::Mailbox => &[("/configuration/pin_hash", Slot::Pin)],
+        Kind::Mailbox => &[
+            (MAILBOX_PIN, Slot::Pin),
+            ("/configuration/pin_hash", Slot::Pin),
+        ],
         _ => &[],
     }
 }
@@ -145,6 +153,17 @@ pub(super) fn stage(
             _ => return Err(Fault::Invalid),
         }
     };
+    if kind == Kind::Allstarlink
+        && let Some(contents) = fields.get("directory_file_contents")
+    {
+        let text = contents
+            .as_str()
+            .filter(|text| !text.contains('\0'))
+            .ok_or(Fault::Invalid)?;
+        if text.len() > AllStarLinkProfileSettings::DIRECTORY_FILE_BYTES {
+            return Err(Fault::TooLarge);
+        }
+    }
     if !slots.is_empty()
         && matches!(
             kind,
@@ -155,14 +174,65 @@ pub(super) fn stage(
     {
         return Err(Fault::Invalid);
     }
+    if kind == Kind::Mailbox && staged.private_edits.len() > 1 {
+        // Plain PIN and PHC import are alternative ways to replace the same credential.
+        return Err(Fault::Invalid);
+    }
     let private = staged
         .private_edits
         .into_iter()
-        .map(|e| (slots[e.slot].1, e.change))
-        .collect();
+        .map(|edit| {
+            let (path, slot) = slots[edit.slot];
+            let change = if path == MAILBOX_PIN {
+                mailbox_pin(edit.change)?
+            } else {
+                edit.change
+            };
+            Ok((slot, change))
+        })
+        .collect::<Result<_, Fault>>()?;
     Ok(Edit {
         fields,
         key,
         private,
     })
+}
+
+pub(super) fn mailbox_pin(change: PrivateChange) -> Result<PrivateChange, Fault> {
+    let PrivateChange::Set(token) = change else {
+        return Ok(change);
+    };
+    let digits = crate::configuration_private::decode_secret_json_string(token.as_json())
+        .map_err(|_| Fault::Invalid)?;
+    let pin = std::str::from_utf8(digits.expose_bytes()).map_err(|_| Fault::Invalid)?;
+    // Reuse the store's OS-backed random source. UUIDv4 carries 122 random bits.
+    let salt = rptadv_peer_support::working_files::transaction::new_identity()
+        .map_err(|_| Fault::Unavailable)?;
+    let digest =
+        rpt_advanced_core::config::hash_mailbox_pin(pin, salt.as_bytes()).ok_or(Fault::Invalid)?;
+    let token = PrivateValue::from_string(&digest).map_err(|_| Fault::Unavailable)?;
+    Ok(PrivateChange::Set(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allstarlink_directory_upload_bounds_decoded_utf8_without_rewriting() {
+        let kind = Kind::Allstarlink;
+        let submit = |text: &str| {
+            let input =
+                serde_json::to_vec(&json!({"configuration":{"directory_file_contents":text}}))
+                    .unwrap();
+            stage(&Method::PUT, Target::Section(kind), kind, json!({}), &input)
+        };
+        assert!(matches!(submit("[extnodes]\n\0"), Err(Fault::Invalid)));
+        let exact = "é".repeat(262_144);
+        assert_eq!(
+            submit(&exact).unwrap().fields["directory_file_contents"],
+            exact
+        );
+        assert!(matches!(submit(&(exact + "x")), Err(Fault::TooLarge)));
+    }
 }

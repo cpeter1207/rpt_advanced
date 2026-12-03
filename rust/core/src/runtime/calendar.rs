@@ -3,6 +3,7 @@ use super::{EventScheduler, SchedulerError};
 use crate::{
     command_language::MacroOutcome,
     config::resources::{
+        PortKey,
         candidate::{ResourceId, ResourceScope},
         events::{Boundary, Event, MacroRef, ScopedEvents, Warning},
     },
@@ -194,7 +195,7 @@ struct Work {
     grace_ms: i128,
     last_opportunity: Option<i128>,
     eligible: bool,
-    carries_group_hold: bool,
+    carries_group_hold: BTreeSet<PortKey>,
     phase: Phase,
 }
 impl Work {
@@ -593,7 +594,7 @@ impl Entry {
             grace_ms: i128::from(minutes) * 60000,
             last_opportunity: None,
             eligible: false,
-            carries_group_hold: false,
+            carries_group_hold: BTreeSet::new(),
             phase: Phase::Waiting,
         });
         self.work.last_mut()
@@ -670,7 +671,7 @@ impl Entry {
     }
 }
 pub(super) struct Calendar {
-    port_key: Option<crate::config::resources::PortKey>,
+    port_key: Option<PortKey>,
     run: Arc<()>,
     owner: ResourceScope,
     started: Option<u64>,
@@ -814,16 +815,22 @@ impl Calendar {
         // Bridge adjacent paired windows only while their exact start is eligible.
         // A warning may run between them. Removing a rejected start drops its bridge.
         for entry in &mut self.events {
-            if entry.spec.replace_permanent == group
-                && entry
-                    .window
-                    .is_some_and(|w| !w.begun && w.start == work.nominal)
+            if entry
+                .window
+                .is_some_and(|w| !w.begun && w.start == work.nominal)
                 && let Some(start) = entry
                     .work
                     .iter_mut()
                     .find(|w| w.kind == EventWork::Start && w.nominal == work.nominal && w.eligible)
             {
-                start.carries_group_hold = true;
+                start.carries_group_hold.extend(
+                    entry
+                        .spec
+                        .replace_permanent
+                        .iter()
+                        .filter(|candidate| group.contains(candidate))
+                        .map(|(_, key)| key.clone()),
+                );
             }
         }
     }
@@ -845,6 +852,33 @@ impl Calendar {
     }
 }
 impl EventScheduler {
+    /// Project the same occurrence decisions as observation, with no live reservation.
+    pub(crate) fn forecast_events(&self, clock: RuntimeClock) -> Vec<EventTicket> {
+        let Some(calendar) = &self.calendar else {
+            return Vec::new();
+        };
+        let generation = self.generation();
+        let mut forecasts = Vec::new();
+        for entry in &calendar.events {
+            let capture = entry.capture(clock.wall_seconds, false);
+            if capture.opening.is_none() && !capture.end_due && capture.warnings.is_empty() {
+                continue;
+            }
+            let mut projected = entry.clone();
+            projected.record(clock, capture);
+            // Clone the small occurrence state only when due. The projected work's
+            // fresh identity cannot be accepted by any live admission or begin path.
+            forecasts.extend(
+                projected
+                    .work
+                    .iter()
+                    .filter(|work| !entry.work.iter().any(|old| Arc::ptr_eq(&old.id, &work.id)))
+                    .map(|work| calendar.ticket(generation, &projected, work)),
+            );
+        }
+        forecasts
+    }
+
     pub(crate) fn bind_warning_routes(
         &mut self,
         mut route: impl FnMut(&MacroRef) -> Option<WarningRoute>,
@@ -972,7 +1006,9 @@ impl EventScheduler {
             }
             for w in &mut e.work {
                 w.check(clock, rx, idle_origin);
-                w.carries_group_hold &= w.eligible;
+                if !w.eligible {
+                    w.carries_group_hold.clear();
+                }
             }
         }
         c.observe_wall(clock.wall_seconds);
@@ -1033,11 +1069,14 @@ impl EventScheduler {
         let groups = c
             .events
             .iter()
-            .filter(|e| !e.held.is_empty() || e.work.iter().any(|w| w.carries_group_hold))
-            .filter_map(|e| {
+            .flat_map(|e| {
                 e.spec
                     .replace_permanent
-                    .as_ref()
+                    .iter()
+                    .filter(|(_, key)| {
+                        !e.held.is_empty()
+                            || e.work.iter().any(|w| w.carries_group_hold.contains(key))
+                    })
                     .map(|(_, key)| key.as_str())
             })
             .collect();
@@ -1117,8 +1156,8 @@ impl EventScheduler {
             && let Some(open) = e.window.as_mut().filter(|open| open.start == w.nominal)
         {
             open.begun = true;
-            w.carries_group_hold = false;
-            if e.spec.replace_permanent.is_some() {
+            w.carries_group_hold.clear();
+            if !e.spec.replace_permanent.is_empty() {
                 e.held.insert(open.end);
             }
         }

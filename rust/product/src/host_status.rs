@@ -304,6 +304,9 @@ impl Host {
                 );
             }
             let links = node.links();
+            port.allstarlink_permanent_paused =
+                links.permanent_links_paused(ProtocolId::AllStarLink);
+            port.echolink_permanent_paused = links.permanent_links_paused(ProtocolId::EchoLink);
             let logical = links.manager().snapshot();
             port.peers = links
                 .ingress_receive_status()

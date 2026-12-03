@@ -1,6 +1,9 @@
 //! Optional synchronous dynamic boundary; the executable carries no store algorithms.
 use super::*;
-use crate::abi;
+use crate::{abi, management::factory_defaults};
+use rpt_advanced_core::config::resources::candidate::{
+    ResourceBinding, ResourceKind, ResourceScope,
+};
 use rptadv_peer_support::working_files::WorkingFiles;
 use serde_json::{Value, json};
 use std::{
@@ -139,30 +142,43 @@ fn destination(
         ))
     }
 }
+struct Seed {
+    manifest: PublicManifest,
+    objects: Vec<(ResourceId, Vec<u8>)>,
+}
+
+/// Build the exact public startup graph. A retry supplies the IDs of its selected graph.
 fn seed_manifest(
     site: ResourceId,
     revision: &str,
-) -> Result<(PublicManifest, Vec<u8>), MaintenanceError> {
-    use rpt_advanced_core::config::resources::{
-        candidate::{ResourceBinding, ResourceKind, ResourceScope},
-        manifest::ObjectReference,
-    };
+    sections: impl IntoIterator<Item = (ResourceBinding, Value)>,
+) -> Result<Seed, MaintenanceError> {
+    use rpt_advanced_core::config::resources::manifest::{ObjectReference, ObjectVersion};
 
-    let envelope = json!({"id": site.to_string(), "kind": "metadata",
-        "configuration": {"name": "Repeater", "inherit_from": null}})
-    .to_string()
-    .into_bytes();
-    let binding = ResourceBinding {
+    let site_binding = ResourceBinding {
         id: site,
         scope: ResourceScope::Site(site),
         kind: ResourceKind::Metadata,
     };
-    let object = ObjectReference::new(
-        revision
-            .parse()
-            .map_err(|_| MaintenanceError::InvalidGraph)?,
-        hash(&envelope),
-    );
+    let site_fields = json!({"name":"Repeater","inherit_from":null});
+    let version: ObjectVersion = revision
+        .parse()
+        .map_err(|_| MaintenanceError::InvalidGraph)?;
+    let mut objects = Vec::new();
+    let mut bindings = Vec::new();
+    for (binding, fields) in std::iter::once((site_binding, site_fields)).chain(sections) {
+        let envelope = json!({
+            "id":binding.id.to_string(), "kind":binding.kind.as_str(),
+            "configuration":fields,
+        })
+        .to_string()
+        .into_bytes();
+        bindings.push((
+            binding,
+            Some(ObjectReference::new(version.clone(), hash(&envelope))),
+        ));
+        objects.push((binding.id, envelope));
+    }
     let manifest = PublicManifest::new(
         revision
             .parse()
@@ -172,10 +188,10 @@ fn seed_manifest(
             .map_err(|_| MaintenanceError::InvalidGraph)?,
         site,
         &[],
-        [(binding, Some(object))],
+        bindings,
     )
     .map_err(|_| MaintenanceError::InvalidGraph)?;
-    Ok((manifest, envelope))
+    Ok(Seed { manifest, objects })
 }
 
 /// Recognize an interrupted first publication before replaying its working changes.
@@ -185,14 +201,13 @@ fn initial_publication(selected: &Selected) -> Result<&ManifestRef, MaintenanceE
         .journal
         .as_ref()
         .ok_or(MaintenanceError::Conflict)?;
-    let [change] = journal.changes.as_slice() else {
-        return Err(MaintenanceError::Conflict);
-    };
     if journal.prior.is_some()
         || journal.source_working != fingerprint(&BTreeMap::new())
         || !journal.prune_directories.is_empty()
-        || change.source.is_some()
-        || change.target.is_none()
+        || journal
+            .changes
+            .iter()
+            .any(|change| change.source.is_some() || change.target.is_none())
         || state.activation != Activation::Pending
         || state.last_known_good.is_some()
         || !state.retained_recovery.is_empty()
@@ -207,8 +222,25 @@ fn initial_publication(selected: &Selected) -> Result<&ManifestRef, MaintenanceE
         .as_str()
         .parse()
         .map_err(|_| MaintenanceError::Conflict)?;
-    let (seed, _) = seed_manifest(graph.manifest().registry().site_id(), &revision.to_string())?;
-    if seed.encode().as_slice() != graph.manifest_bytes() {
+    let registry = graph.manifest().registry();
+    let site = registry.site_id();
+    let scope = ResourceScope::Site(site);
+    let sections = if registry.bindings().len() == 1 {
+        Vec::new()
+    } else {
+        factory_defaults::site_sections()
+            .map(|(kind, fields)| {
+                let binding = registry
+                    .binding(scope, kind)
+                    .ok_or(MaintenanceError::Conflict)?;
+                Ok((binding, fields.clone()))
+            })
+            .collect::<Result<Vec<_>, MaintenanceError>>()?
+    };
+    let seed = seed_manifest(site, &revision.to_string(), sections)?;
+    if seed.manifest.encode().as_slice() != graph.manifest_bytes()
+        || seed.objects.len() != journal.changes.len()
+    {
         return Err(MaintenanceError::Conflict);
     }
     Ok(&state.desired)
@@ -254,12 +286,30 @@ fn initialize(
                 .map_err(|_| MaintenanceError::InvalidGraph)
         };
         let site = id()?;
-        let (manifest, object) = seed_manifest(site, &id()?.to_string())?;
+        let scope = ResourceScope::Site(site);
+        let sections = factory_defaults::site_sections()
+            .map(|(kind, fields)| {
+                Ok((
+                    ResourceBinding {
+                        id: id()?,
+                        scope,
+                        kind,
+                    },
+                    fields.clone(),
+                ))
+            })
+            .collect::<Result<Vec<_>, MaintenanceError>>()?;
+        let seed = seed_manifest(site, &id()?.to_string(), sections)?;
+        let objects = seed
+            .objects
+            .iter()
+            .map(|(id, bytes)| (*id, bytes.as_slice()))
+            .collect::<Vec<_>>();
         tx.commit(
             Admission::Provision { store },
             &tx.inventory()?,
-            &manifest,
-            &[(site, &object)],
+            &seed.manifest,
+            &objects,
             id()?,
         )?
         .desired
@@ -503,5 +553,67 @@ pub(crate) fn execute(
             }
         }
         _ => Err(MaintenanceError::InvalidGraph),
+    }
+}
+
+#[cfg(test)]
+mod factory_seed_tests {
+    use super::*;
+    use rpt_advanced_core::config::resources::candidate::{CapturedResource, ModularCandidate};
+
+    #[test]
+    fn seed_is_single_port_and_has_only_portable_site_configuration() {
+        let id = |last| {
+            format!("00000000-0000-4000-8000-{last:012}")
+                .parse()
+                .unwrap()
+        };
+        let site = id(1);
+        let revision = id(2);
+        let sections =
+            factory_defaults::site_sections()
+                .enumerate()
+                .map(|(index, (kind, fields))| {
+                    let scope = ResourceScope::Site(site);
+                    let binding = ResourceBinding {
+                        id: id(index + 3),
+                        scope,
+                        kind,
+                    };
+                    (binding, fields.clone())
+                });
+        let seed = seed_manifest(site, &revision.to_string(), sections).unwrap();
+        let registry = seed.manifest.registry();
+        let captures = seed
+            .objects
+            .iter()
+            .map(|(id, json)| CapturedResource {
+                binding: registry.by_id(*id).unwrap(),
+                json,
+            })
+            .collect::<Vec<_>>();
+        let candidate = ModularCandidate::assemble(registry, &captures).unwrap();
+        assert!(!candidate.multiport());
+        assert!(candidate.warnings().is_empty());
+        assert!(registry.port_keys().next().is_none());
+        assert!(registry.members().is_empty());
+        assert!(!registry.bindings().any(|b| matches!(
+            b.kind,
+            ResourceKind::Allstarlink | ResourceKind::Echolink | ResourceKind::PhonePatch
+        )));
+        let radio = candidate.resolve_radio_profiles().unwrap();
+        assert!(radio.site_warnings().is_empty());
+        let link = radio
+            .site()
+            .processing
+            .link
+            .as_ref()
+            .unwrap()
+            .public_fields();
+        assert_eq!(link["agc"]["enabled"], true);
+        assert_eq!(link["peak_limiter"]["enabled"], true);
+        assert_eq!(link["peak_limiter"]["ceiling_dbfs"].as_f64(), Some(-2.0));
+        assert_eq!(radio.site().signals.tx.hang_ms, 0);
+        assert_eq!(radio.site().signals.tx.settle_ms, 0);
     }
 }

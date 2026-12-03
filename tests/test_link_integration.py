@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """! @brief Exchange real IAX audio between two isolated rpt_advanced processes."""
 
 import contextlib

@@ -1,4 +1,4 @@
-//! Project lifecycle edges without retaining producer inputs or private media.
+//! Project public playback lifecycle and opt-in display labels.
 use super::Host;
 use crate::management::status::edges::{Edge, Payload};
 use rpt_advanced_core::config::resources::candidate::ResourceId as Id;
@@ -30,7 +30,7 @@ impl Host {
                 TelemetryPhase::Cancelled => ("telemetry.cancelled", "cancelled", true),
                 TelemetryPhase::Failed => ("telemetry.failed", "failed", true),
             };
-            let public = json!({
+            let mut public = json!({
                 "id":event.id.to_string(),
                 "quality":if event.phase == TelemetryPhase::Failed {"fault"} else {"valid"},
                 "category":event.category,
@@ -40,6 +40,9 @@ impl Host {
                 "deadline_sample":event.deadline_sample.map(|value| value.to_string()),
                 "reason":event.reason,
             });
+            if let Some(text) = event.display_text() {
+                public["display_text"] = json!(text);
+            }
             let (value, terminal) = if terminal {
                 (None, Some(public))
             } else {

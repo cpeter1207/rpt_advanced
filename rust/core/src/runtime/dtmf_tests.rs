@@ -54,7 +54,7 @@ fn dtmf_macro_runner_rechecks_source_grants_without_renewal() {
     assert_eq!(commands.admin_until_ms.load(Ordering::Acquire), 1000);
     assert!(commands.macro_operation_current(&first, 999));
     assert!(!commands.macro_operation_current(&first, 1000));
-    let mut other = commands.for_source();
+    let mut other = commands.for_source(None);
     feed_symbols(&mut other, "*95");
     assert!(other.advance_macro(1).is_none());
     assert!(commands.advance_macro(2001).is_none());
@@ -181,7 +181,7 @@ fn remote_dtmf_enforces_source_authorization_and_keeps_typed_payloads() {
     };
     assert!(changed.admin_authorized);
     assert_eq!(changed.remote, Some(RemoteCommand::Mode(1)));
-    let mut peer = commands.for_source();
+    let mut peer = commands.for_source(None);
     assert!(feed_symbols(&mut peer, "*661#").is_empty());
     assert!(feed_symbols(&mut peer, "*651#").len() == 1);
     commands
@@ -329,7 +329,7 @@ fn pad_capture_waits_for_real_unkey() {
     feed_symbols(&mut commands, "*82ABC");
     commands.feed(DigitEvent::Lost);
     assert!(commands.feed(DigitEvent::Unkey { now_ms: 1 }).is_none());
-    let mut peer = commands.for_source();
+    let mut peer = commands.for_source(None);
     assert!(peer.feed(DigitEvent::Unkey { now_ms: 1 }).is_none());
     assert!(feed_symbols(&mut peer, "X").is_empty());
     assert!(feed_symbols(&mut peer, "*82").is_empty());

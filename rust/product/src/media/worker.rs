@@ -555,6 +555,7 @@ fn schedule(
                             lifecycle.clone(),
                         );
                         Slot::Running(Box::pin(async move {
+                            let _foreground = life.activity.begin();
                             produce(
                                 &mut job,
                                 generation,
@@ -617,12 +618,12 @@ enum WorkerStream {
 impl WorkerStream {
     fn rate(&self) -> u32 {
         match self {
-            Self::Provider(ticket, _) => ticket
-                .stream
-                .as_ref()
-                .unwrap()
-                .rate
-                .expect("real samples follow format"),
+            Self::Provider(ticket, _) => match ticket.stream.as_ref().unwrap() {
+                lifecycle::Opened::Provider(stream) => {
+                    stream.rate.expect("real samples follow format")
+                }
+                lifecycle::Opened::Speech(speech) => speech.sample_rate_hz(),
+            },
             Self::Prepared(clip, _) => clip.sample_rate_hz(),
             _ => 48000,
         }
@@ -644,11 +645,12 @@ impl WorkerStream {
                     yield_visit().await;
                     continue;
                 }
-                let event = ticket
-                    .stream
-                    .as_mut()
-                    .unwrap()
-                    .step(out, &raw_cancellation(cancel))?;
+                let event = match ticket.stream.as_mut().unwrap() {
+                    lifecycle::Opened::Provider(stream) => {
+                        stream.step(out, &raw_cancellation(cancel))?
+                    }
+                    lifecycle::Opened::Speech(speech) => speech.step(out),
+                };
                 match event {
                     StreamStep::Format | StreamStep::Pending => yield_visit().await,
                     StreamStep::Eof => return Ok(0),
@@ -674,7 +676,7 @@ impl WorkerStream {
 
 /// Check every alternative on control, before audio can request the program.
 fn validate_source(source: &MediaSource) -> Result<(), MediaError> {
-    if source.file.is_none()
+    if !source.has_file()
         && source.speech.is_none()
         && source.tone.is_none()
         && source.morse.is_none()
@@ -732,12 +734,13 @@ async fn open_source(
             return None;
         }
         let (context, input) = match provider {
-            0 => match &source.file {
-                Some(p) => (file, lifecycle::Input::File(p.clone())),
-                None => continue,
+            0 => match (&source.upload, &source.file) {
+                (Some(upload), _) => (file, lifecycle::Input::Upload(upload.clone())),
+                (None, Some(path)) => (file, lifecycle::Input::File(path.clone())),
+                (None, None) => continue,
             },
             _ => match &source.speech {
-                Some(s) => (speech, lifecycle::Input::Speech(s.clone())),
+                Some(s) => (speech, lifecycle::Input::Speech(s.clone(), None)),
                 None => continue,
             },
         };
@@ -840,6 +843,38 @@ async fn produce(
             }
         }
     };
+    // Resolve every speech-bearing part before releasing the first audio of a
+    // composed message. File-only sources still use the normal streaming path.
+    let mut prepared = std::collections::VecDeque::new();
+    if let WorkerSource::Program(program) = &job.source
+        && !fallback
+        && program.primary.len() > 1
+    {
+        for (index, source) in program.primary.iter().enumerate() {
+            if source.speech.is_none() {
+                continue;
+            }
+            let mut first = [0.0; STREAM_CHUNK];
+            let Some((stream, count)) = open_source(
+                source,
+                (file, speech),
+                control,
+                stopping,
+                generation,
+                lifecycle,
+                &mut first,
+            )
+            .await
+            else {
+                if !control.is_cancelled(stopping, generation) {
+                    fail(control, generation);
+                }
+                return;
+            };
+            prepared.push_back((index, stream, first[..count].to_vec()));
+        }
+    }
+
     'segments: for index in 0..segments {
         // One playing ring plus one prepared successor. Reclaim before preparing
         // another; bounded lookahead avoids a forced worker wakeup between segments.
@@ -875,6 +910,11 @@ async fn produce(
                     .ok()
                     .filter(|count| *count != 0)
                     .map(|count| (stream, count))
+            }
+            WorkerSource::Program(_) if prepared.front().is_some_and(|part| part.0 == index) => {
+                let (_, stream, prefix) = prepared.pop_front().expect("next prepared part");
+                first[..prefix.len()].copy_from_slice(&prefix);
+                Some((stream, prefix.len()))
             }
             WorkerSource::Program(program) => {
                 open_source(

@@ -39,6 +39,8 @@ struct Program {
     receipt: Option<Arc<AtomicU8>>,
     ticket: Option<EventTicket>,
     begun: bool,
+    rf_response: bool,
+    operator_wait: Option<crate::controller::CommandWait>,
 }
 enum Progress {
     Wait,
@@ -63,9 +65,33 @@ impl Program {
             deadline: now.saturating_add(profile.language.limits.max_duration_ms),
             receipt: None,
             begun: false,
+            rf_response: false,
+            operator_wait: None,
             ticket,
         }
     }
+    fn set_rf_wait(&mut self, control: &crate::controller::ControllerControl, expected: bool) {
+        if expected {
+            self.operator_wait
+                .get_or_insert_with(|| control.begin_operator_work());
+        } else {
+            self.operator_wait = None;
+        }
+    }
+    fn remaining_rf_reply<A: Send, C: Send>(&self, node: &RuntimeNode<A, C>) -> bool {
+        let language = self.budget.language();
+        let source = &self.budget.context().source;
+        self.frames.iter().rev().any(|frame| match frame {
+            Frame::Actions { key, next } => {
+                node.macro_expects_rf_reply(language, key, *next, source)
+            }
+            Frame::Single(Some(invocation)) => {
+                node.action_expects_rf_reply(&invocation.action, source)
+            }
+            _ => false,
+        })
+    }
+
     fn advance(
         &mut self,
         profile: &Arc<CommandProfile>,
@@ -337,23 +363,62 @@ impl CommandPrograms {
     }
 }
 impl<A: Send, C: Send> RuntimeNode<A, C> {
+    fn macro_expects_rf_reply(
+        &self,
+        language: &crate::command_language::CommandLanguage,
+        key: &str,
+        next: usize,
+        source: &CommandSource,
+    ) -> bool {
+        let Some(actions) = language.macros.get(key) else {
+            return false;
+        };
+        let mut stack = vec![actions.get(next..).unwrap_or_default().iter()];
+        let mut budget = language.limits.max_actions;
+        while let Some(actions) = stack.last_mut() {
+            let Some(action) = actions.next() else {
+                stack.pop();
+                continue;
+            };
+            let Some(remaining) = budget.checked_sub(1) else {
+                break;
+            };
+            budget = remaining;
+            if let Action::CallMacro(key) = &action.action {
+                if stack.len() < language.limits.max_depth
+                    && let Some(nested) = language.macros.get(key)
+                {
+                    stack.push(nested.iter());
+                }
+            } else if self.action_expects_rf_reply(&action.action, source) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn enqueue_program(
         &mut self,
         key: String,
         ctx: InvocationContext,
         now: u64,
         deadline: Option<u64>,
+        rf_response: bool,
     ) -> Result<CommandResponse, RuntimeError> {
         let pin = self
             .links
             .command_source(&ctx.source)
             .and_then(|c| c.collector_pin());
         let p = self.links.command_profile().ok_or(RuntimeError::Rejected)?;
+        let expected =
+            rf_response && self.macro_expects_rf_reply(&p.language, &key, 0, &ctx.source);
         let receipt =
             self.programs
                 .push(p, Frame::Actions { key, next: 0 }, ctx, now, None, pin)?;
+        let child = self.programs.queue.back_mut().expect("just enqueued");
+        child.rf_response = rf_response;
+        child.set_rf_wait(&self.control.telemetry, expected);
         if let Some(deadline) = deadline {
-            let child = self.programs.queue.back_mut().expect("just enqueued");
             child.deadline = child.deadline.min(deadline);
         }
         Ok(receipt)
@@ -369,14 +434,25 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
             .command_source(&context.source)
             .and_then(|c| c.collector_pin());
         let profile = self.links.command_profile().ok_or(RuntimeError::Rejected)?;
-        self.programs.push(
+        let rf_response = matches!(action.action, Action::ExecuteDtmf(_))
+            && matches!(
+                context.source,
+                CommandSource::Receiver | CommandSource::Management(_)
+            );
+        let response = self.programs.push(
             profile,
             Frame::Single(Some(action)),
             context,
             now,
             None,
             pin,
-        )
+        )?;
+        self.programs
+            .queue
+            .back_mut()
+            .expect("just enqueued")
+            .rf_response = rf_response;
+        Ok(response)
     }
     fn offer_program(&mut self, clock: RuntimeClock) -> Result<(), RuntimeError> {
         let activity = self.event_activity();
@@ -404,6 +480,7 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
             source: CommandSource::Scheduler,
             generation: self.command_work().ok_or(RuntimeError::Rejected)?,
             requires_grant: false,
+            authorization: None,
         };
         let result = self.programs.push(
             &profile,
@@ -486,23 +563,38 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 }
             }
         }
+        let prior_due = p.due;
+        let was_admitting = p.receipt.is_some();
         let progress = profile
             .as_ref()
             .ok_or(MacroOutcome::Cancelled)
             .and_then(|profile| p.advance(profile, grant, radio, clock.now_ms));
         match progress {
             Ok(Progress::Effect(invocation)) => {
+                let expected = p.rf_response
+                    && (node
+                        .action_expects_rf_reply(&invocation.action, &invocation.context.source)
+                        || p.remaining_rf_reply(node));
+                p.set_rf_wait(&node.control.telemetry, expected);
                 match self.dispatch_action(
                     local,
                     invocation,
                     clock,
-                    Some((p.deadline, p.ticket.as_ref())),
+                    Some(super::command_dispatch::ProgramStep {
+                        deadline: Some(p.deadline),
+                        ticket: p.ticket.as_ref(),
+                        rf_response: p.rf_response,
+                    }),
                 ) {
                     Ok(effect) => {
+                        let response = match &effect {
+                            LinkEffect::OperatorResponse(response) => response.as_ref(),
+                            effect => effect,
+                        };
                         if p.terminal.0.mapped.load(Ordering::Acquire)
                             && matches!(&p.budget.context().source, CommandSource::Management(_))
                             && matches!(
-                                effect,
+                                response,
                                 LinkEffect::Telemetry(
                                     crate::command::LinkAction::Status
                                         | crate::command::LinkAction::FullStatus,
@@ -536,6 +628,10 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 }
             }
             Ok(Progress::Wait) => {
+                if p.rf_response && p.receipt.is_none() && (p.due != prior_due || was_admitting) {
+                    let expected = p.remaining_rf_reply(node);
+                    p.set_rf_wait(&node.control.telemetry, expected);
+                }
                 node.programs.queue.push_front(p);
                 Ok(None)
             }

@@ -96,6 +96,7 @@ impl RuntimeConfiguration {
             transmit_timeout_ms: radio.signals.tx.timeout_ms.into(),
             kerchunk_max_ms: radio.signals.rx.kerchunk_max_ms.into(),
             courtesy_delay_ms: telemetry.courtesy_delay_ms,
+            activity_indicator: telemetry.activity_indicator,
             telemetry_duck_db: telemetry
                 .duck_db
                 .try_into()
@@ -115,30 +116,48 @@ impl RuntimeConfiguration {
             },
         };
         let mut messages = MessagePreparation::new(generation);
+        let mut automatic = Vec::new();
         let mut media_for = |kind,
                              family: &'static str,
-                             name: &String|
+                             name: &String,
+                             automatic_index: Option<usize>|
          -> Result<Option<PreparedMedia>, RuntimeError> {
-            let Some(recipe) = scope.media.recipes.get(&(family, name.clone())) else {
-                return Ok(None);
-            };
+            let recipe = scope.media.recipes.get(&(family, name.clone()));
             let (binding, _) = scope
                 .media
                 .members
                 .get(&(kind, name.clone()))
                 .ok_or(RuntimeError::Preparation)?;
+            if let Some(index) = automatic_index {
+                automatic.push((
+                    *binding,
+                    name.clone(),
+                    recipe.map(|_| index),
+                    scope.media.enabled(kind, name),
+                ));
+            }
+            let Some(recipe) = recipe else {
+                return Ok(None);
+            };
             let index = register(*binding, name, recipe)?;
             let media = messages
                 .register(index)
                 .map_err(|_| RuntimeError::Preparation)?;
             Ok(Some(
-                media.with_playback_policy(recipe.settings_for(None).playback),
+                media
+                    .with_playback_policy(recipe.settings_for(None).playback)
+                    .with_display_text(name),
             ))
         };
 
         let mut identifiers = Vec::new();
         for (name, id) in &scope.media.identifiers {
-            if let Some(media) = media_for(ResourceKind::Identifier, "identifiers", name)? {
+            if let Some(media) = media_for(
+                ResourceKind::Identifier,
+                "identifiers",
+                name,
+                Some(identifiers.len()),
+            )? {
                 identifiers.push(Identifier {
                     media,
                     interval_ms: id.interval_ms,
@@ -154,7 +173,12 @@ impl RuntimeConfiguration {
         }
         let mut announcements = Vec::new();
         for (name, announcement) in &scope.media.announcements {
-            if let Some(media) = media_for(ResourceKind::Announcement, "announcements", name)? {
+            if let Some(media) = media_for(
+                ResourceKind::Announcement,
+                "announcements",
+                name,
+                Some(announcements.len()),
+            )? {
                 announcements.push(Announcement {
                     media,
                     interval_ms: announcement.interval_ms,
@@ -165,7 +189,7 @@ impl RuntimeConfiguration {
         let mut phone_courtesy = None;
         let mut webrtc_courtesy = None;
         for (name, entry) in &scope.media.courtesies {
-            if let Some(media) = media_for(ResourceKind::Courtesy, "courtesies", name)? {
+            if let Some(media) = media_for(ResourceKind::Courtesy, "courtesies", name, None)? {
                 if entry.input == "receiver" {
                     courtesy.receiver = Some(media);
                 } else if entry.input == "phone" {
@@ -181,7 +205,7 @@ impl RuntimeConfiguration {
         }
         let mut tails = Vec::new();
         for (name, tail) in &scope.media.tails {
-            if let Some(media) = media_for(ResourceKind::Tail, "tails", name)? {
+            if let Some(media) = media_for(ResourceKind::Tail, "tails", name, Some(tails.len()))? {
                 tails.push(Tail {
                     media,
                     interval_ms: tail.interval_ms,
@@ -201,6 +225,9 @@ impl RuntimeConfiguration {
         controller
             .set_tails(tails)
             .map_err(|_| RuntimeError::Preparation)?;
+        for (binding, name, index, enabled) in automatic {
+            controller.bind_automatic_telemetry(&mut control, binding, &name, index, enabled);
+        }
         control.set_message_preparation(messages);
         Ok((controller, control))
     }

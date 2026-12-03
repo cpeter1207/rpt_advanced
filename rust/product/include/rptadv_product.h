@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file rptadv_product.h
  * @brief Portable product runtime and host-services ABI.
  */
@@ -42,6 +42,9 @@ struct UrpAstSiteSnapshot;
 /** Peer event for counted missing input-rate PCM samples; data is null and
  * count is positive. Only a standalone peer host emits this event. */
 #define RPTADV_PEER_EVENT_GAP 6U
+/** A peer_ready or peer_read result reporting a confirmed remote hangup. */
+#define RPTADV_PEER_REMOTE_HANGUP (-2)
+#define RPTADV_PEER_OBSERVATION_ECHO_REMOTE_BYE 2U
 /** Compatible copied peer-observation record revision. */
 #define RPTADV_PEER_OBSERVATION_ABI_VERSION 1U
 
@@ -258,10 +261,11 @@ typedef UrpNativeReceive rptadv_radio_receive_v3;
 typedef int (*rptadv_radio_transmit_v3)(void *context, float *samples, uint32_t sample_count,
                                         uint32_t *keyed, uint32_t *ctcss_enabled);
 /** Serial TX owner: apply remote enabled/RX/TX/non-FM flags in bits 0..3.
- * Return zero/one pre-mute linked activity, including buffered tails and text.
+ * Report pre-mute linked activity (including tails) in bit 0 and a
+ * timing-sensitive TX PCM span in bit 1.
  * No allocation, wait, or I/O; use the existing transmit context. */
 typedef int (*rptadv_radio_metadata_v1)(void *transmit_context, uint32_t controls,
-                                        uint32_t *linked_active);
+                                        uint32_t *media_flags);
 /** Direct RadioPlusAdvanced option identifier, validated before ast_call. */
 #define URP_AST_OPTION_DIRECT_CALLBACKS 0x52504144
 /** Synchronous RadioPlusAdvanced link-graph attachment; use block=0. */
@@ -690,9 +694,11 @@ struct rptadv_host_services_v11 {
     int (*peer_bind_radio)(void *context, void *peer, void *radio);
     /** Return the peer's negotiated linear PCM rate. */
     uint32_t (*peer_rate)(void *context, const void *peer);
-    /** Wait briefly for peer input. */
+    /** Wait briefly for peer input. Return nonnegative readiness,
+     * RPTADV_PEER_REMOTE_HANGUP for an explicit peer hangup, or -1 on failure. */
     int (*peer_ready)(void *context, void *peer);
-    /** Read and synchronously dispatch one peer event. */
+    /** Read and synchronously dispatch one peer event. Return 0 on success,
+     * RPTADV_PEER_REMOTE_HANGUP for an explicit peer hangup, or -1 on failure. */
     int (*peer_read)(void *context, void *peer, rptadv_peer_event_v1 event, void *event_context);
     /** Send one text payload. */
     int (*peer_send_text)(void *context, void *peer, const char *text, size_t length);
@@ -991,6 +997,13 @@ struct rptadv_store_maintenance_v1 {
  * @return Immutable descriptor valid while the product library is loaded.
  */
 const struct rptadv_store_maintenance_v1 *rptadv_product_store_maintenance_descriptor_v1(void);
+
+/** Optional native supervisor handoff. The first poll opts this process into
+ * service actions. Returns 0 while idle, 1 for a requested service restart,
+ * or 2 for a requested host reboot. Each process delivers at most one request.
+ * The caller drains Product and its providers before signaling its supervisor.
+ */
+uint32_t rptadv_product_take_service_request_v1(void);
 
 #ifdef __cplusplus
 }

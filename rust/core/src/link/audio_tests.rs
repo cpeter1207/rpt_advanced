@@ -1779,3 +1779,35 @@ fn webrtc_courtesy_follows_a_released_admitted_key() {
     assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
     assert_eq!(tick(&mut graph, &mut node, Some(0)), [0.0; 48]);
 }
+
+#[test]
+fn a_private_reverse_phone_transition_invalidates_prior_audio_and_requires_another_unmute() {
+    use crate::link::{PhoneAccountId, PhoneCallId, PhoneSource};
+    let source = PhoneSource::new(
+        PhoneAccountId::new("account").unwrap(),
+        1,
+        PhoneCallId::new([3; 16]).unwrap(),
+        1,
+        3,
+    )
+    .unwrap();
+    let caller = PeerSignals::for_reverse_phone(source);
+    let reply = caller.reply_target();
+    assert!(caller.authenticate_phone());
+    reply.toggle_caller_rx_mute();
+    let before = reply.regeneration_origin().expect("unmuted ingress");
+    caller.set_reverse_phone_attachment(false);
+    assert!(reply.phone_authenticated());
+    assert!(!reply.phone_media_allowed());
+    assert!(!before.current());
+    reply.toggle_caller_rx_mute();
+    assert!(reply.rx_muted());
+
+    caller.set_reverse_phone_attachment(true);
+    assert!(reply.phone_media_allowed());
+    reply.set_rx_muted(false);
+    assert!(reply.rx_muted());
+    reply.toggle_caller_rx_mute();
+    assert!(!reply.rx_muted());
+    assert!(!before.current());
+}

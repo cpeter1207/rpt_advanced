@@ -58,12 +58,37 @@ fn text(v: &Value) -> Option<Value> {
 fn options(v: &Value) -> Option<Value> {
     v.is_object().then(|| v.clone())
 }
+pub(in crate::config::resources) fn parallel_device_path(path: &str) -> bool {
+    path.strip_prefix("/dev/parport")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn parallel_device(v: &Value) -> Option<Value> {
+    v.as_str()
+        .filter(|path| parallel_device_path(path))
+        .map(Value::from)
+}
+
 pub(in super::super) fn control(
     b: ResourceBinding,
     raw: &Map<String, Value>,
     w: &mut Vec<CandidateWarning>,
 ) -> Map<String, Value> {
     let mut out = normalize(b, raw, CONTROL, w);
+    let legacy = match out.get("backend").and_then(Value::as_str) {
+        Some("parallel_channel") => Some("16-channel"),
+        Some("parallel_rtx") => Some("rtx"),
+        _ => None,
+    };
+    if let Some(model) = legacy {
+        out.insert("backend".into(), Value::from("parallel"));
+        out.entry("parallel")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .expect("normalized parallel settings")
+            .entry("model")
+            .or_insert_with(|| Value::from(model));
+    }
     if let Some(options) = out
         .get_mut("hamlib")
         .and_then(|v| v.get_mut("options"))
@@ -89,7 +114,14 @@ const CONTROL: Fields = &[
     ("enabled", Rule::Bool),
     (
         "backend",
-        Rule::Choice(&["hamlib", "parallel_channel", "parallel_rtx"]),
+        Rule::Choice(&["hamlib", "parallel", "parallel_channel", "parallel_rtx"]),
+    ),
+    (
+        "parallel",
+        Rule::Object(&[
+            ("model", Rule::Choice(&["rbi-1", "rtx", "16-channel"])),
+            ("device", Rule::Value(parallel_device)),
+        ]),
     ),
     ("access", Rule::Choice(&["open", "locked", "disabled"])),
     ("retries", Rule::Unsigned(0, 10)),

@@ -13,6 +13,16 @@ use serde_json::{Map, Value, json};
 const FIELDS: Fields = &[
     ("muting", Rule::Bool),
     (
+        "voice_menu",
+        Rule::Object(&[(
+            "timing",
+            Rule::Object(&[
+                ("inactivity_ms", Rule::Unsigned(1, u64::MAX)),
+                ("unread_interval_ms", Rule::Unsigned(0, u64::MAX)),
+            ]),
+        )]),
+    ),
+    (
         "admin",
         Rule::Object(&[(
             "timing",
@@ -46,6 +56,10 @@ const FIELDS: Fields = &[
 pub struct ScopedCommandPolicy {
     /// Mute detected local keypad frames at the PCM owner.
     pub muting: bool,
+    /// Maximum idle time in a local RF voice session.
+    pub voice_inactivity_ms: u64,
+    /// Interval between checks for unread notices, zero to disable.
+    pub unread_interval_ms: u64,
     /// Idle lifetime of a live administration grant.
     pub admin_timeout_ms: u64,
     /// Settings for regeneration on the local transmitter.
@@ -83,6 +97,13 @@ impl ScopedCommandPolicy {
     pub fn effective_fields(&self) -> Map<String, Value> {
         Map::from_iter([
             ("muting".into(), json!(self.muting)),
+            (
+                "voice_menu".into(),
+                json!({"timing":{
+                    "inactivity_ms":self.voice_inactivity_ms,
+                    "unread_interval_ms":self.unread_interval_ms,
+                }}),
+            ),
             (
                 "admin".into(),
                 json!({"timing":{"timeout_ms":self.admin_timeout_ms}}),
@@ -127,6 +148,8 @@ impl ModularCandidate<'_> {
             .collect();
         let mut policy = ScopedCommandPolicy {
             muting: true,
+            voice_inactivity_ms: 120_000,
+            unread_interval_ms: 300_000,
             admin_timeout_ms: 300_000,
             regeneration: ResolvedDtmfRegenerationSettings::default(),
             layers,
@@ -140,6 +163,12 @@ impl ModularCandidate<'_> {
         let timeout = value(&["admin", "timing", "timeout_ms"])
             .and_then(Value::as_u64)
             .unwrap_or(policy.admin_timeout_ms);
+        let voice_inactivity_ms = value(&["voice_menu", "timing", "inactivity_ms"])
+            .and_then(Value::as_u64)
+            .unwrap_or(policy.voice_inactivity_ms);
+        let unread_interval_ms = value(&["voice_menu", "timing", "unread_interval_ms"])
+            .and_then(Value::as_u64)
+            .unwrap_or(policy.unread_interval_ms);
         policy.regeneration = ResolvedDtmfRegenerationSettings {
             enabled: value(&["regeneration", "enabled"])
                 .and_then(Value::as_bool)
@@ -157,6 +186,8 @@ impl ModularCandidate<'_> {
                 .map(|v| v as i8)
                 .unwrap_or(regeneration.level_dbfs),
         };
+        policy.voice_inactivity_ms = voice_inactivity_ms;
+        policy.unread_interval_ms = unread_interval_ms;
         policy.muting = muting;
         policy.admin_timeout_ms = timeout;
         Some(policy)

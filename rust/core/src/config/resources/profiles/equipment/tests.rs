@@ -753,3 +753,49 @@ fn round_two_equipment_incomplete_endpoints_do_not_own_any_acquisition() {
             .all(|group| group.sensors.is_empty() && group.inputs.is_empty())
     );
 }
+
+#[test]
+fn input_access_preserves_the_site_owner_and_filters_each_port_policy() {
+    use ResourceKind::Input;
+    let mut input = gpio("2");
+    input["allow_ports"] = json!(["a", "b"]);
+    input["deny_ports"] = json!(["b"]);
+    let all = projected(&[(10, 1, Input, "switch", input)]).unwrap();
+    let input_names = |view: &ScopedEquipment| {
+        view.policy()
+            .inputs
+            .into_iter()
+            .map(|input| input.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(input_names(&all[0]), ["switch"]);
+    assert_eq!(input_names(&all[1]), ["switch"]);
+    assert!(input_names(&all[2]).is_empty());
+    assert_eq!(
+        ScopedEquipment::acquisition_plan(&all).unwrap()[&owner(1)]
+            .inputs
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn equipment_rejects_malformed_and_unregistered_access_port_lists() {
+    use ResourceKind::{Input, Output};
+    for (kind, field, value) in [
+        (Input, "allow_ports", json!("a")),
+        (Input, "allow_ports", json!(["a", "a"])),
+        (Output, "deny_ports", json!(["A"])),
+        (Output, "allow_ports", json!(["missing"])),
+    ] {
+        let mut equipment = gpio("2");
+        equipment[field] = value;
+        assert!(
+            matches!(
+                projected(&[(10, 1, kind, "equipment", equipment)]),
+                Err(EquipmentError::Relationship(binding)) if binding.id == identity(10)
+            ),
+            "{kind:?} {field}"
+        );
+    }
+}

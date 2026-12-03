@@ -89,11 +89,18 @@ pub enum EquipmentError {
     Relationship(ResourceBinding),
 }
 
+/// Validated port permissions for one logical pin, resolved at configuration admission.
+struct PortAccess {
+    allow: BTreeSet<ResourceId>,
+    deny: BTreeSet<ResourceId>,
+}
+
 /// Resolved hardware, site policy and sparse public declarations for an invoking scope.
 pub struct ScopedEquipment {
     /// Site or real invoking port whose logical views these are.
     pub scope: ResourceScope,
     command_outputs: BTreeSet<PortKey>,
+    port_access: BTreeMap<ResourceKind, BTreeMap<PortKey, PortAccess>>,
     acquisition_owners: BTreeMap<(ResourceKind, PortKey), ResourceBinding>,
     /// Effective site policies consumed by the station service.
     pub settings: ResolvedSiteSettings,
@@ -126,7 +133,8 @@ fn source_fields(typ: &str, key: &str) -> bool {
     key == "type"
         || match typ {
             "interface" => matches!(key, "node" | "property"),
-            "gpiod" => matches!(key, "device" | "line"),
+            "gpiod" => matches!(key, "device" | "pin" | "line"),
+            "radio_interface_gpio" | "parallel" | "serial" => matches!(key, "device" | "pin"),
             "hwmon" | "iio" => matches!(key, "device" | "channel"),
             _ => false,
         }
@@ -248,17 +256,17 @@ impl Definition<'_> {
             }
             return Ok((None, Some(interface)));
         }
-        let (Some(device), Some(channel)) = (
-            leaf("device"),
-            leaf(if typ == "gpiod" { "line" } else { "channel" }),
-        ) else {
-            return Ok((None, None));
-        };
-        let backend = match typ {
-            "gpiod" => SiteBackend::Gpiod,
-            "hwmon" => SiteBackend::Hwmon,
-            "iio" => SiteBackend::Iio,
+        let (backend, channel) = match typ {
+            "gpiod" => (SiteBackend::Gpiod, leaf("pin").or_else(|| leaf("line"))),
+            "radio_interface_gpio" => (SiteBackend::Cm119, leaf("pin")),
+            "parallel" => (SiteBackend::Parallel, leaf("pin")),
+            "serial" => (SiteBackend::Serial, leaf("pin")),
+            "hwmon" => (SiteBackend::Hwmon, leaf("channel")),
+            "iio" => (SiteBackend::Iio, leaf("channel")),
             _ => return Err(self.fail()),
+        };
+        let (Some(device), Some(channel)) = (leaf("device"), channel) else {
+            return Ok((None, None));
         };
         Ok((
             Some(SiteEndpoint {
@@ -293,16 +301,25 @@ fn add_layer(
                 effective.remove("source");
             }
             if typ == "gpiod"
-                && let Some(line) = source.get("line")
+                && let Some(previous) = effective.get_mut("source").and_then(Value::as_object_mut)
             {
-                match line.as_str().and_then(|s| s.parse::<u32>().ok()) {
-                    Some(line) => {
-                        source.insert("line".into(), line.to_string().into());
-                    }
-                    None => {
-                        normalize::warn(warnings, binding, "line");
-                        source.remove("line");
-                    }
+                if source.contains_key("pin") {
+                    previous.remove("line");
+                } else if source.contains_key("line") {
+                    previous.remove("pin");
+                }
+            }
+            let pin_field = if typ == "gpiod" && !source.contains_key("pin") {
+                "line"
+            } else {
+                "pin"
+            };
+            if let Some(pin) = source.get(pin_field).and_then(Value::as_str) {
+                if let Some(pin) = super::devices::canonical_pin(&typ, binding.kind, pin) {
+                    source.insert(pin_field.into(), pin.into());
+                } else {
+                    normalize::warn(warnings, binding, pin_field);
+                    source.remove(pin_field);
                 }
             }
             source.retain(|k, _| {
@@ -342,6 +359,7 @@ impl ModularCandidate<'_> {
         let mut result = ScopedEquipment {
             scope,
             acquisition_owners: BTreeMap::new(),
+            port_access: BTreeMap::new(),
             command_outputs: commands
                 .language
                 .static_actions()
@@ -393,6 +411,14 @@ impl ModularCandidate<'_> {
                     .ok_or(EquipmentError::Relationship(*binding))?;
                 let mut sparse =
                     normalize::normalize(*binding, fields, schema, &mut result.warnings);
+                if matches!(binding.kind, ResourceKind::Input | ResourceKind::Output)
+                    && ["allow_ports", "deny_ports"]
+                        .iter()
+                        .any(|key| fields.contains_key(*key) && !sparse.contains_key(*key))
+                {
+                    // Losing a malformed restriction could authorize additional ports.
+                    return Err(EquipmentError::Relationship(*binding));
+                }
                 let target = (binding.kind, key.clone());
                 let (origin, base) = result
                     .effective
@@ -524,6 +550,30 @@ impl ModularCandidate<'_> {
                 name: key.as_str(),
                 fields,
             };
+            if matches!(kind, ResourceKind::Input | ResourceKind::Output) {
+                let resolve_ports = |field| -> Result<BTreeSet<_>, EquipmentError> {
+                    fields
+                        .get(field)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|key| {
+                            self.registry()
+                                .port_id(&PortKey::new(key.as_str().expect("normalized port")))
+                                .ok_or_else(|| def.fail())
+                        })
+                        .collect()
+                };
+                let access = PortAccess {
+                    allow: resolve_ports("allow_ports")?,
+                    deny: resolve_ports("deny_ports")?,
+                };
+                result
+                    .port_access
+                    .entry(*kind)
+                    .or_default()
+                    .insert(key.clone(), access);
+            }
             let history = &authors[&(*kind, key.clone())];
             let site_field = |field: &str| {
                 history

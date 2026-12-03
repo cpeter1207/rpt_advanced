@@ -64,6 +64,47 @@ fn prepared_login(host: &mut Host, phone: PeerIo) -> Result<(), RuntimeError> {
 }
 
 #[test]
+fn account_hangup_retires_the_exact_live_call_on_the_selected_port() {
+    use rpt_advanced_core::command_language::PhoneHangupTarget;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut host = Host::management_only(media(), services(), Instant::now()).unwrap();
+    let (phone, _) = crate::link::session::tests::phone_peer_on(LOCAL);
+    let call = phone.identity().call_id().unwrap();
+    let source = host.phone_calls.admit(phone, clock().now_ms).unwrap();
+    let wrong_port = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    assert!(
+        host.hangup_selected_phone(wrong_port, PhoneHangupTarget::Call(call))
+            .is_err()
+    );
+    assert!(
+        host.hangup_selected_phone(wrong_port, PhoneHangupTarget::All)
+            .is_err()
+    );
+    assert_eq!(host.phone_source(call), Some(&source));
+    assert!(
+        host.hangup_selected_phone(LOCAL, PhoneHangupTarget::Call(call))
+            .is_ok()
+    );
+    assert!(host.phone_source(call).is_none());
+    assert!(
+        host.hangup_selected_phone(LOCAL, PhoneHangupTarget::Call(call))
+            .is_err()
+    );
+
+    let (phone, _) = crate::link::session::tests::phone_peer_on(LOCAL);
+    host.phone_calls.admit(phone, clock().now_ms).unwrap();
+    assert!(
+        host.hangup_selected_phone(LOCAL, PhoneHangupTarget::All)
+            .is_ok()
+    );
+    assert!(host.phone_source(call).is_none());
+    assert!(host.fixture_stop(10));
+}
+
+#[test]
 fn accountless_phone_metadata_cannot_allocate_a_call_or_login_prompt() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -591,6 +632,71 @@ fn phone_commands_confirm_mute_and_report_failures_privately() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn reverse_patch_zero_detaches_before_returning_a_private_authenticated_menu() {
+    use crate::{phone::PhoneLogin, voice_storage::VoiceStore};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mailbox_host();
+    let directory = std::env::temp_dir().join(format!(
+        "rpt-phone-menu-{}",
+        rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+    ));
+    let store = VoiceStore::open(directory.clone(), Default::default()).unwrap();
+    host.install_voice_services(Arc::new(store), None);
+
+    let (phone, state) = crate::link::session::tests::private_phone_peer_on(LOCAL);
+    state.lock().unwrap().no_async_thread = true;
+    let mut now = clock();
+    let source = host.phone_calls.admit(phone, now.now_ms).unwrap();
+    let reply = host.phone_reply(&source).unwrap();
+    host.phone_calls
+        .start_transport(&source, &reply, &mut host.peer_io)
+        .unwrap();
+    let port = ResourceScope::Port(LOCAL.parse().unwrap());
+    let mailboxes = &host.runtime.modular_configuration().unwrap().scopes[&port].mailboxes;
+    let credentials = host.radio_preparation.credentials.as_ref().unwrap();
+    assert_eq!(
+        host.phone_calls
+            .authenticate_scoped(
+                &source,
+                &reply,
+                mailboxes,
+                |mailbox| credentials.get(mailbox.binding.id, CredentialSlot::Pin),
+                ("100", "1234"),
+                now.now_ms,
+            )
+            .unwrap(),
+        PhoneLogin::Authenticated
+    );
+    host.phone_calls.attach_radio(&source, &reply).unwrap();
+    assert!(reply.phone_media_allowed());
+    for digit in "*0#".chars() {
+        now.now_ms += 1;
+        if let Some(outcome) = host.runtime.node(LOCAL).unwrap().links().phone_digit(
+            &source,
+            digit,
+            now.now_ms,
+            reply.clone(),
+        ) {
+            host.immediate(LOCAL, LinkEffect::Digit(outcome), now)
+                .unwrap();
+        }
+        assert_eq!(reply.phone_media_allowed(), digit != '#');
+    }
+
+    assert!(reply.phone_authenticated());
+    assert_eq!(host.phone_source(source.call_id()), Some(&source));
+    // Voice mode keeps the private input session only after queueing its caller prompt.
+    assert!(host.private_voice_phone_digit(&source, '#', now.now_ms, now));
+    assert!(host.fixture_stop(now.now_ms));
+    drop(host);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn phone_status_keeps_private_authentication_and_both_mute_edges() {
     use crate::management::status::edges::Payload;
@@ -940,11 +1046,28 @@ fn local_rf_uses_the_same_generic_results_as_the_phone_for_silent_commands() {
             }
         }
     }
-    let mut phone = Vec::new();
-    collect_private_link_speech(&mut host, &source, &reply, &speech, &mut phone);
+    let mut replies = 0;
+    while let Some(mut media) = host.take_phone_reply(&source, &reply).unwrap() {
+        let start = Instant::now();
+        let mut audio = [0.0; 960];
+        loop {
+            let count = media.render(false, &mut audio);
+            if audio[..count].iter().any(|sample| *sample != 0.0) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "silent private response"
+            );
+            std::thread::yield_now();
+        }
+        replies += 1;
+    }
+    assert_eq!(replies, 3);
     assert_eq!(
-        phone,
-        ["Command completed", "Command completed", "Command failed"]
+        *speech.opened.lock().unwrap(),
+        ["Command completed", "Command failed"],
+        "the duplicate result reuses the first synthesized response"
     );
     assert!(host.retire_phone(&source));
     speech.opened.lock().unwrap().clear();
@@ -973,7 +1096,10 @@ fn local_rf_uses_the_same_generic_results_as_the_phone_for_silent_commands() {
             );
         }
     }
-    assert_eq!(*speech.opened.lock().unwrap(), phone);
+    assert!(
+        speech.opened.lock().unwrap().is_empty(),
+        "the RF replies should reuse the same prepared speech"
+    );
     lease.lock().unwrap().owners = Some(owners);
     assert!(host.fixture_stop(40));
 }

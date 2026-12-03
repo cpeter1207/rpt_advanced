@@ -70,6 +70,12 @@ fn probe_unpublished_call(socket: &UdpSocket, source: SocketAddr) {
 }
 
 pub(super) fn check(scenario: &Scenario<'_>, client: &Client<'_>, process: &mut Foreground) {
+    edit(
+        client,
+        "PATCH",
+        SITE_PATH,
+        json!([{"op":"replace","path":"/configuration/multiport","value":true}]),
+    );
     let sockets = ["call", "held"].map(|key| {
         let registrar = UdpSocket::bind("127.0.0.1:0").unwrap();
         let path = edit(client,"POST",PORTS,json!({"key":key,"configuration":{

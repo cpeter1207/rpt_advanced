@@ -130,6 +130,11 @@ impl PrivateValue {
         Self::from_raw(token.raw())
     }
 
+    /// Encode a string produced by a private handler without entering the public stage.
+    pub fn from_string(value: &str) -> Result<Self, serde_json::Error> {
+        Ok(Self(Zeroizing::new(serde_json::to_vec(value)?)))
+    }
+
     fn from_raw(raw: &str) -> Self {
         Self(Zeroizing::new(raw.as_bytes().to_vec()))
     }

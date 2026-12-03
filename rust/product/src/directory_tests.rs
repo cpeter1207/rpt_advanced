@@ -95,6 +95,7 @@ fn managed_directory_proof_rechecks_source_account_and_retired_selection() {
         generation: 1_u64.try_into().unwrap(),
         method: 0,
         external: "external".into(),
+        external_contents: None,
         registered: Arc::new(BTreeMap::from([("123".to_owned(), row)])),
     });
     let proof = selected
@@ -150,13 +151,17 @@ fn managed_directory_uses_json_rows_before_the_external_feed() {
     };
     let registry =
         ResourceRegistry::new(site, &[(station, PortKey::new("1000"))], &[binding]).unwrap();
-    let selected = |static_nodes: Value| {
+    let selected = |static_nodes: Value, feed: Option<&str>| {
         let encoded = registry
             .bindings()
             .map(|owner| {
                 let mut body = json!({"id":owner.id.to_string(),"kind":owner.kind.as_str()});
                 body["configuration"] = if owner == binding {
-                    json!({"node_number":1000,"directory_file":"external","static_nodes":static_nodes})
+                    let mut cfg = json!({"node_number":1000,"directory_file":"external","static_nodes":static_nodes});
+                    if let Some(text) = feed {
+                        cfg["directory_file_contents"] = json!(text);
+                    }
+                    cfg
                 } else if owner.id == station {
                     json!({"name":"Station","inherit_from":"site"})
                 } else {
@@ -194,9 +199,13 @@ fn managed_directory_uses_json_rows_before_the_external_feed() {
         };
         Arc::new(ManagedDirectory::for_account(&plan, NonZeroU64::MIN))
     };
-    let current = selected(json!({
-        "123": {"host":"2001:db8::2","port":4570,"source":"::ffff:192.0.2.2"}
-    }));
+    let uploaded = "\u{feff}[extnodes]\r\n; fixture\r\n123 = radio@uploaded:4569/123,192.0.2.1\r\n";
+    let current = selected(
+        json!({
+            "123": {"host":"2001:db8::2","port":4570,"source":"::ffff:192.0.2.2"}
+        }),
+        Some(uploaded),
+    );
     let source: IpAddr = "192.0.2.2".parse().unwrap();
     let fallback_source: IpAddr = "192.0.2.1".parse().unwrap();
     let proof = current
@@ -220,7 +229,33 @@ fn managed_directory_uses_json_rows_before_the_external_feed() {
         "[2001:db8::2]:4570".parse().unwrap()
     );
 
-    let cleared = selected(json!({}));
+    let authored = selected(json!({}), Some(uploaded));
+    let route = authored
+        .resolve(resolver(0).backend, "123", Some(fallback_source))
+        .unwrap();
+    assert_eq!(
+        route.destination(&authored, "123", Some(fallback_source)),
+        Some("radio@uploaded:4569/123")
+    );
+    assert!(matches!(
+        authored.resolve(resolver(0).backend, "123", Some(source)),
+        Err(DirectoryError::SourceMismatch)
+    ));
+    let mut dns = resolver(0).backend;
+    dns.addresses = Ok(vec![source]);
+    assert_eq!(
+        authored
+            .resolve(dns, "123", Some(source))
+            .unwrap()
+            .destination(&authored, "123", Some(source)),
+        Some("radio@192.0.2.2:4569/123")
+    );
+    let empty = selected(json!({}), Some(""));
+    assert!(matches!(
+        empty.resolve(resolver(0).backend, "123", Some(fallback_source)),
+        Err(DirectoryError::NotFound)
+    ));
+    let cleared = selected(json!({}), None);
     assert!(proof.destination(&cleared, "123", Some(source)).is_none());
     let fallback = cleared
         .resolve(resolver(0).backend, "123", Some(fallback_source))

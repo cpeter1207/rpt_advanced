@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Reject legacy production C and static-library installation after the Rust cutover."""
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ MORSE_MINIMUM_VERSION = "0.1.0~alpha1-1"
 DTMF_MINIMUM_VERSION = "0.1.0~alpha3-1"
 TEMPLATE_MINIMUM_VERSION = "0.1.0~alpha1-1"
 SCHEDULE_MINIMUM_VERSION = "0.1.0~alpha3-1"
-USBRADIO_MINIMUM_VERSION = "0.1.0~alpha38-1"
-RADIO_MINIMUM_VERSION = "0.1.0~alpha13"
+USBRADIO_MINIMUM_VERSION = "0.1.0~alpha39-1"
+RADIO_MINIMUM_VERSION = "0.1.0~alpha15"
 LIBRARIES = {PRODUCT, ASTERISK, ASTERISK_CONTROL, FILE, SPEECH}
 ELF_DEPENDENCIES = {
     "app_rpt_advanced.so": LIBRARIES,

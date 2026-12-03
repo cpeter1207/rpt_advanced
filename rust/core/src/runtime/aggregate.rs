@@ -35,32 +35,58 @@ pub use command_program::{CommandCompletion, CommandReceipt, CommandResponse};
 
 #[path = "reload.rs"]
 mod reload;
-use crate::config::resources::generation::RuntimeConfiguration;
+use crate::config::resources::{candidate::ResourceScope, generation::RuntimeConfiguration};
 use reload::ReloadTransaction;
 
 #[path = "aggregate_modular.rs"]
 mod modular;
 pub use modular::PreparedConfigurationTransition;
 
+enum StatusAudience {
+    LocalCommand,
+    TerminalLink(u64),
+    Normal(Option<crate::link::PeerReply>),
+}
+
+impl StatusAudience {
+    fn response(reply: Option<crate::link::PeerReply>, operator: bool) -> Self {
+        if operator && reply.is_none() {
+            Self::LocalCommand
+        } else {
+            Self::Normal(reply)
+        }
+    }
+
+    fn apply(self, media: crate::controller::PreparedMedia) -> crate::controller::PreparedMedia {
+        match self {
+            Self::LocalCommand => media.with_command_response(),
+            Self::TerminalLink(sample) => media.with_terminal_link_response(sample),
+            Self::Normal(reply) => media.reply_to(reply),
+        }
+    }
+}
+
 fn queue_status_media(
     telemetry: &mut ControllerControl,
     station: &mut Option<Box<dyn StationMediaSession>>,
     settings: &ResolvedIdentifierSettings,
-    morse: &str,
-    speech: &str,
-    reply: Option<crate::link::PeerReply>,
+    forms: &MessageForms,
+    audience: StatusAudience,
     cancellation: Option<Arc<AtomicBool>>,
 ) -> Result<(), RuntimeError> {
-    if reply
-        .as_ref()
-        .is_some_and(|reply| reply.phone_source().is_some())
-    {
+    if matches!(&audience, StatusAudience::Normal(Some(reply)) if reply.phone_source().is_some()) {
         // Phone calls have no RF peer slot; only their explicit private outbox can deliver.
         return Err(RuntimeError::Rejected);
     }
     let station = station.as_mut().ok_or(RuntimeError::Preparation)?;
-    let mut prepared =
-        prepare::streamed_status(station.as_mut(), settings, morse, speech)?.reply_to(reply);
+    let mut prepared = audience
+        .apply(prepare::streamed_status(
+            station.as_mut(),
+            settings,
+            &forms.morse,
+            &forms.tts,
+        )?)
+        .with_display_text(&forms.text);
     if let Some(cancellation) = cancellation {
         prepared = prepared.cancel_when(cancellation);
     }
@@ -224,12 +250,13 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
         clock: RuntimeClock,
         catalog: &MessageCatalog,
     ) -> Result<super::MessageValueSnapshot, RuntimeError> {
-        let (civil, _) = clock.civil.ok_or(RuntimeError::Clock)?;
+        let (civil, civil_second) = clock.civil.ok_or(RuntimeError::Clock)?;
         let site = self.site.snapshot(clock.now_ms);
         let (mut links, identity) = render::direct_status(self.links.manager(), catalog)?;
         links.tts = render::telemetry_speech(&links.tts, &[&identity]);
         Ok::<_, RuntimeError>(super::MessageValueSnapshot {
             civil,
+            civil_second,
             time_format: TimeFormat::try_from(self.time_format)
                 .map_err(|_| RuntimeError::Preparation)?,
             node: self
@@ -341,6 +368,13 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
             ),
         }
     }
+    /// Whether capture, linked media or queued/active station telemetry needs priority.
+    pub fn live_media_active(&self) -> bool {
+        self.control.activity.is_active()
+            || self.control.activity.media_busy()
+            || self.control.telemetry.media_pending()
+    }
+
     /// Station-owned site policy; callers deliver observations/effects off audio.
     pub fn site(&mut self) -> &mut crate::site::SiteController {
         &mut self.site
@@ -807,6 +841,10 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     old.control.telemetry.rx_mute().load(Ordering::Acquire),
                     Ordering::Release,
                 );
+                candidate
+                    .control
+                    .telemetry
+                    .retain_automatic_telemetry(&old.control.telemetry);
                 candidate.control.telemetry.set_site_inhibit(
                     old.failed_station_replacement || old.site.transmit_inhibited(),
                 );
@@ -967,15 +1005,35 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 let queued = forms
                     .map_err(|_| RuntimeError::Preparation)
                     .and_then(|forms| {
-                        queue_status_media(
-                            &mut node.control.telemetry,
-                            &mut node.control.media_session,
+                        let station = node
+                            .control
+                            .media_session
+                            .as_deref_mut()
+                            .ok_or(RuntimeError::Preparation)?;
+                        let remaining = warning.deadline_ms.saturating_sub(clock.now_ms);
+                        let deadline = node
+                            .control
+                            .activity
+                            .current_sample()
+                            .saturating_add(remaining.saturating_mul(48));
+                        let media = prepare::streamed_status(
+                            station,
                             &node.status,
                             &forms.morse,
                             &forms.tts,
-                            None,
-                            None,
-                        )
+                        )?
+                        .with_delivery(
+                            deadline,
+                            crate::controller::PoliteDelivery {
+                                maximum_wait_ms: remaining,
+                                ..crate::controller::PoliteDelivery::default()
+                            },
+                        );
+                        node.control
+                            .telemetry
+                            .queue_prepared_status(media)
+                            .then_some(())
+                            .ok_or(RuntimeError::Rejected)
                     });
                 let _ = queued;
             }
@@ -1001,18 +1059,55 @@ impl<A: Send, C: Send> Runtime<A, C> {
         }
         selected
     }
+    /// Forecast clock-bearing speech against a captured wall minute without admitting an event.
+    pub fn forecast_clock_speech(&self, clock: RuntimeClock) -> Vec<crate::media::SpeechSource> {
+        let mut speech = Vec::new();
+        for node in &self.nodes {
+            speech.extend(node.forecast_event_speech(clock));
+            if let Ok(forms) = self.status_forms(&node.name, LinkAction::Time, None, clock)
+                && let Some(source) =
+                    prepare::status_source(&node.status, &forms.morse, &forms.tts).speech
+            {
+                speech.push(source);
+            }
+            let Ok(values) = node.message_values(clock, &node.control.catalog) else {
+                continue;
+            };
+            for recipe in &node.control.messages.items {
+                let super::composition::MessageRecipe::Composition(recipe) = recipe else {
+                    continue;
+                };
+                if !recipe.uses_clock() {
+                    continue;
+                }
+                if let Ok(program) = recipe.prepare(&node.control.catalog, &values) {
+                    speech.extend(
+                        program
+                            .primary
+                            .into_iter()
+                            .filter_map(|source| source.speech),
+                    );
+                }
+            }
+        }
+        speech
+    }
+
     /// Prepare pending status, ID, and tail media using the current control snapshot.
     pub fn prepare_messages(&mut self, clock: RuntimeClock) {
         for node in &mut self.nodes {
+            node.control
+                .telemetry
+                .update_message_clock(clock.wall_seconds);
             node.control.telemetry.reclaim().for_each(drop);
             let Some(first) = node.control.telemetry.take_message_request() else {
                 continue;
             };
             let mut values = node.message_values(clock, &node.control.catalog);
             let mut first = Some(first);
-            // At most one visit per configured recipe per pump. Fast failed retries
-            // cannot monopolize the host's other control work.
-            for _ in 0..node.control.messages.items.len() {
+            // Allow one additional built-in clock reply per pump. Fast failed
+            // retries cannot monopolize the host's other control work.
+            for _ in 0..=node.control.messages.items.len() {
                 let Some(current) = first
                     .take()
                     .or_else(|| node.control.telemetry.take_message_request())
@@ -1020,6 +1115,27 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     break;
                 };
                 let prepared = (|| {
+                    let Some(index) = current.content_index else {
+                        if let Some((warning, initial)) = node
+                            .control
+                            .telemetry
+                            .take_message_warning(current.attempt, clock.wall_seconds)
+                        {
+                            let stream = node
+                                .refresh_warning(&warning, initial, clock)
+                                .map_err(|_| crate::controller::ControllerError)?;
+                            return crate::controller::PreparedMedia::new_stream(stream);
+                        }
+                        let announcement = Self::time_status(node, clock)
+                            .map_err(|_| crate::controller::ControllerError)?;
+                        let stream = Self::private_status_stream(
+                            node,
+                            announcement.morse(),
+                            announcement.speech(),
+                        )
+                        .map_err(|_| crate::controller::ControllerError)?;
+                        return crate::controller::PreparedMedia::new_stream(stream);
+                    };
                     let values = values
                         .as_mut()
                         .map_err(|_| crate::controller::ControllerError)?;
@@ -1032,7 +1148,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                         .control
                         .messages
                         .items
-                        .get(current.content_index)
+                        .get(index)
                         .ok_or(crate::controller::ControllerError)?;
                     let program = recipe
                         .prepare(&node.control.catalog, values)
@@ -1054,6 +1170,13 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     .complete_message(current.attempt, prepared);
             }
         }
+    }
+
+    /// Retain one local command's RF wait while its asynchronous work remains active.
+    pub fn begin_operator_work(&mut self, local: &str) -> Option<crate::controller::CommandWait> {
+        let node = self.node(local)?;
+        node.command_work()?;
+        Some(node.control.telemetry.begin_operator_work())
     }
 
     /// Queue a compiled named local notification; false means retry admission, not an action retry.
@@ -1102,6 +1225,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             index,
             None,
             Some(crate::controller::PlaybackDestination::Local),
+            false,
         )?;
         Ok(true)
     }
@@ -1112,6 +1236,17 @@ impl<A: Send, C: Send> Runtime<A, C> {
         local: &str,
         selector: &str,
         reply: Option<crate::link::PeerReply>,
+    ) -> Result<(), RuntimeError> {
+        self.queue_site_report_response(local, selector, reply, false)
+    }
+
+    /// Queue a site report with its original local operator provenance.
+    pub fn queue_site_report_response(
+        &mut self,
+        local: &str,
+        selector: &str,
+        reply: Option<crate::link::PeerReply>,
+        operator: bool,
     ) -> Result<(), RuntimeError> {
         if selector.is_empty() || !crate::config::message_selector_valid(selector) {
             return Err(RuntimeError::Rejected);
@@ -1128,7 +1263,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .get(selector)
             .copied()
             .unwrap_or(node.control.messages.site_unavailable);
-        Self::queue_message_index(node, index, reply)
+        Self::queue_routed_message(node, index, reply, None, operator)
     }
 
     /// Admit a read-only macro to the existing reply queue; resolve values after source unkey.
@@ -1138,6 +1273,17 @@ impl<A: Send, C: Send> Runtime<A, C> {
         local: &str,
         selector: &str,
         reply: Option<crate::link::PeerReply>,
+    ) -> Result<(), RuntimeError> {
+        self.queue_message_response(local, selector, reply, false)
+    }
+
+    /// Queue a configured reply with its original local operator provenance.
+    pub fn queue_message_response(
+        &mut self,
+        local: &str,
+        selector: &str,
+        reply: Option<crate::link::PeerReply>,
+        operator: bool,
     ) -> Result<(), RuntimeError> {
         let node = self
             .nodes
@@ -1150,27 +1296,27 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .selectors
             .get(selector)
             .ok_or(RuntimeError::Rejected)?;
-        Self::queue_message_index(node, index, reply)
-    }
-    fn queue_message_index(
-        node: &mut RuntimeNode<A, C>,
-        index: usize,
-        reply: Option<crate::link::PeerReply>,
-    ) -> Result<(), RuntimeError> {
-        Self::queue_routed_message(node, index, reply, None)
+        Self::queue_routed_message(node, index, reply, None, operator)
     }
     fn queue_routed_message(
         node: &mut RuntimeNode<A, C>,
         index: usize,
         reply: Option<crate::link::PeerReply>,
         destination: Option<crate::controller::PlaybackDestination>,
+        operator: bool,
     ) -> Result<(), RuntimeError> {
+        let playback = node.control.messages.items[index].playback();
+        let audience = destination.or(playback.map(|(policy, _)| policy.destination));
+        let operator = operator
+            && reply.is_none()
+            && audience != Some(crate::controller::PlaybackDestination::Peers);
         node.control.telemetry.reclaim().for_each(drop);
         if reply.as_ref().is_some_and(crate::link::PeerReply::ended)
             || !node.control.telemetry.can_queue_status()
         {
             return Err(RuntimeError::Rejected);
         }
+        let _wait = operator.then(|| node.control.telemetry.begin_operator_work());
         let event = reply
             .as_ref()
             .and_then(|reply| node.command_message_event(reply));
@@ -1179,7 +1325,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .telemetry
             .prepare_message(index, event)
             .map_err(|_| RuntimeError::Preparation)?;
-        if let Some((mut policy, delivery)) = node.control.messages.items[index].playback() {
+        if let Some((mut policy, delivery)) = playback {
             if let Some(destination) = destination {
                 policy.destination = destination;
             }
@@ -1201,6 +1347,9 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 .wait_for_unkey(reply);
         } else {
             prepared = prepared.reply_to(reply);
+        }
+        if operator {
+            prepared = prepared.with_command_response();
         }
         // Only this serialized producer can consume the capacity admitted above.
         assert!(node.control.telemetry.queue_prepared_status(prepared));
@@ -1228,19 +1377,54 @@ impl<A: Send, C: Send> Runtime<A, C> {
         clock: RuntimeClock,
         reply: Option<crate::link::PeerReply>,
     ) -> Result<(), RuntimeError> {
-        let (text, spoken) = self.status_forms(local, action, last_keyed, clock)?;
-        let node = self
-            .nodes
-            .iter_mut()
-            .find(|node| node.name == local)
-            .ok_or(RuntimeError::MissingNode)?;
+        self.queue_status_response(local, action, last_keyed, clock, reply, false)
+    }
+
+    /// Queue live status with its original local operator provenance.
+    pub fn queue_status_response(
+        &mut self,
+        local: &str,
+        action: LinkAction,
+        last_keyed: Option<&str>,
+        clock: RuntimeClock,
+        reply: Option<crate::link::PeerReply>,
+        operator: bool,
+    ) -> Result<(), RuntimeError> {
+        if action == LinkAction::Time {
+            let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+            if clock.civil.is_none() {
+                return Err(RuntimeError::Clock);
+            }
+            if reply
+                .as_ref()
+                .is_some_and(|reply| reply.phone_source().is_some())
+            {
+                return Err(RuntimeError::Rejected);
+            }
+            node.control.telemetry.reclaim().for_each(drop);
+            if !node.control.telemetry.can_queue_status() {
+                return Err(RuntimeError::Rejected);
+            }
+            let stream = Self::deferred_clock(node, clock)?;
+            let media = StatusAudience::response(reply, operator).apply(
+                crate::controller::PreparedMedia::new_stream(stream)
+                    .map_err(|_| RuntimeError::Preparation)?,
+            );
+            return node
+                .control
+                .telemetry
+                .queue_prepared_status(media)
+                .then_some(())
+                .ok_or(RuntimeError::Rejected);
+        }
+        let forms = self.status_forms(local, action, last_keyed, clock)?;
+        let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
         queue_status_media(
             &mut node.control.telemetry,
             &mut node.control.media_session,
             &node.status,
-            &text,
-            &spoken,
-            reply,
+            &forms,
+            StatusAudience::response(reply, operator),
             None,
         )
     }
@@ -1257,13 +1441,29 @@ impl<A: Send, C: Send> Runtime<A, C> {
         if reply.phone_source().is_none() || !reply.phone_authenticated() {
             return Err(RuntimeError::Rejected);
         }
-        let (text, spoken) = self.status_forms(local, action, last_keyed, clock)?;
-        let node = self
-            .nodes
-            .iter_mut()
-            .find(|node| node.name == local)
-            .ok_or(RuntimeError::MissingNode)?;
-        Self::private_status_stream(node, &text, &spoken)
+        if action == LinkAction::Time {
+            let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+            return Self::deferred_clock(node, clock);
+        }
+        let forms = self.status_forms(local, action, last_keyed, clock)?;
+        let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+        Self::private_status_stream(node, &forms.morse, &forms.tts)
+    }
+
+    fn deferred_clock(
+        node: &mut RuntimeNode<A, C>,
+        clock: RuntimeClock,
+    ) -> Result<Box<dyn crate::audio::PcmStreamReader>, RuntimeError> {
+        if clock.civil.is_none() {
+            return Err(RuntimeError::Clock);
+        }
+        if node.control.media_session.is_none() {
+            return Err(RuntimeError::Preparation);
+        }
+        node.control
+            .telemetry
+            .prepare_clock()
+            .map_err(|_| RuntimeError::Preparation)
     }
     /// Prepare the originating station's own link announcement for one authenticated call.
     pub fn prepare_phone_link_event(
@@ -1295,7 +1495,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         let forms =
             Self::link_event_forms(node, &message, echo, &[if wire { &label } else { "" }])?;
         forms
-            .map(|(morse, spoken)| Self::private_status_stream(node, &morse, &spoken))
+            .map(|forms| Self::private_status_stream(node, &forms.morse, &forms.tts))
             .transpose()
     }
 
@@ -1321,6 +1521,17 @@ impl<A: Send, C: Send> Runtime<A, C> {
         &mut self,
         local: &str,
         status: u32,
+        current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), RuntimeError> {
+        self.queue_phone_dial_failure_response(local, status, false, current)
+    }
+
+    /// Queue the terminal response to an RF operator's outgoing telephone dial.
+    pub fn queue_phone_dial_failure_response(
+        &mut self,
+        local: &str,
+        status: u32,
+        operator: bool,
         current: impl Fn() -> bool + Send + 'static,
     ) -> Result<(), RuntimeError> {
         use crate::{
@@ -1385,9 +1596,12 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .ok_or(RuntimeError::Unavailable)?
             .register_once(source)
             .map_err(|_| RuntimeError::Preparation)?;
-        let media = PreparedMedia::new_stream(Box::new(Spoken { stream, current }))
-            .map_err(|_| RuntimeError::Preparation)?
-            .with_playback_policy(PlaybackPolicy::default());
+        let media = StatusAudience::response(None, operator).apply(
+            PreparedMedia::new_stream(Box::new(Spoken { stream, current }))
+                .map_err(|_| RuntimeError::Preparation)?
+                .with_playback_policy(PlaybackPolicy::default())
+                .with_display_text(&forms.text),
+        );
         node.control
             .telemetry
             .queue_prepared_status(media)
@@ -1427,6 +1641,197 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .map_err(|_| RuntimeError::Preparation)?;
         Self::private_status_stream(node, &forms.morse, &forms.tts)
     }
+    fn voice_menu_terminator(&self, local: &str) -> char {
+        self.modular_configuration()
+            .and_then(|configuration| {
+                let port = local.parse().ok()?;
+                configuration
+                    .scopes
+                    .get(&ResourceScope::Port(port))
+                    .map(|scope| scope.commands.language.voice_terminator())
+            })
+            .unwrap_or('#')
+    }
+
+    /// Prepare voice-menu wording for the product-owned exact RF or phone source.
+    pub fn prepare_voice_menu(
+        &mut self,
+        local: &str,
+        prompt: crate::messages::VoicePrompt,
+    ) -> Result<Box<dyn crate::audio::PcmStreamReader>, RuntimeError> {
+        let symbol = self.voice_menu_terminator(local);
+        let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+        let (terminator, back) = node
+            .control
+            .catalog
+            .voice_menu_keys(symbol)
+            .map_err(|_| RuntimeError::Preparation)?;
+        let spoken = node
+            .control
+            .catalog
+            .format(&Message::VoiceMenu {
+                prompt,
+                terminator: &terminator.tts,
+                back: &back.tts,
+            })
+            .map_err(|_| RuntimeError::Preparation)?;
+        let morse = node
+            .control
+            .catalog
+            .format(&Message::VoiceMenu {
+                prompt,
+                terminator: &terminator.morse,
+                back: &back.morse,
+            })
+            .map_err(|_| RuntimeError::Preparation)?;
+        if prompt == crate::messages::VoicePrompt::RecordPhone {
+            // Keep the beep in the same completion receipt as the instructions.
+            // Phone capture starts only after the final generated packet has drained.
+            let source = prepare::status_source(&node.status, &morse.morse, &spoken.tts);
+            let mut program = crate::media::MediaProgram::single(source);
+            program.primary.push(crate::media::MediaSource {
+                tone: Some(crate::media::ToneSource {
+                    sequence: "1000/140".into(),
+                    level_db: -14,
+                }),
+                ..Default::default()
+            });
+            return node
+                .control
+                .media_session
+                .as_mut()
+                .ok_or(RuntimeError::Preparation)?
+                .register_program(program, true)
+                .map_err(|_| RuntimeError::Preparation);
+        }
+        Self::private_status_stream(node, &morse.morse, &spoken.tts)
+    }
+
+    /// Preview an exact caller's captured PCM through the existing sample-rate converter.
+    pub fn prepare_voice_recording(
+        &mut self,
+        local: &str,
+        recording: PreparedAudio,
+    ) -> Result<Box<dyn crate::audio::PcmStreamReader>, RuntimeError> {
+        self.node(local)
+            .ok_or(RuntimeError::MissingNode)?
+            .control
+            .media_session
+            .as_mut()
+            .ok_or(RuntimeError::Preparation)?
+            .register_prepared(recording)
+            .map_err(|_| RuntimeError::Preparation)
+    }
+
+    /// Speak the exact announcement selected in the private recording menu.
+    pub fn prepare_announcement_choice(
+        &mut self,
+        local: &str,
+        name: &str,
+    ) -> Result<Box<dyn crate::audio::PcmStreamReader>, RuntimeError> {
+        let symbol = self.voice_menu_terminator(local);
+        let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+        let (terminator, back) = node
+            .control
+            .catalog
+            .voice_menu_keys(symbol)
+            .map_err(|_| RuntimeError::Preparation)?;
+        let spoken = node
+            .control
+            .catalog
+            .format(&Message::VoiceAnnouncementChoice {
+                name,
+                terminator: &terminator.tts,
+                back: &back.tts,
+            })
+            .map_err(|_| RuntimeError::Preparation)?;
+        let morse = node
+            .control
+            .catalog
+            .format(&Message::VoiceAnnouncementChoice {
+                name,
+                terminator: &terminator.morse,
+                back: &back.morse,
+            })
+            .map_err(|_| RuntimeError::Preparation)?;
+        Self::private_status_stream(node, &morse.morse, &spoken.tts)
+    }
+
+    /// Prepare a localized unread-mail notice using the port's active speech settings.
+    pub fn prepare_voice_unread(
+        &mut self,
+        local: &str,
+        callsign: &str,
+        count: usize,
+    ) -> Result<(Box<dyn crate::audio::PcmStreamReader>, String), RuntimeError> {
+        let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+        let spoken_callsign = super::composition::spelled(callsign);
+        let forms = node
+            .control
+            .catalog
+            .format_voice_unread(callsign, &spoken_callsign, count)
+            .map_err(|_| RuntimeError::Preparation)?;
+        let stream = Self::private_status_stream(node, &forms.morse, &forms.tts)?;
+        Ok((stream, forms.text))
+    }
+
+    /// Queue RF-only voice using ordinary hangtime. Private menus supply no public label.
+    pub fn queue_rf_voice(
+        &mut self,
+        local: &str,
+        stream: Box<dyn crate::audio::PcmStreamReader>,
+        display: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+        node.control.telemetry.reclaim().for_each(drop);
+        let media = crate::controller::PreparedMedia::new_stream(stream)
+            .map_err(|_| RuntimeError::Preparation)?
+            .with_playback_policy(crate::controller::PlaybackPolicy::default());
+        let media = match display {
+            Some(label) => media.with_display_text(label),
+            None => media.private_telemetry(),
+        };
+        node.control
+            .telemetry
+            .queue_prepared_status(media)
+            .then_some(())
+            .ok_or(RuntimeError::Busy)
+    }
+
+    /// Gate a port's received RF audio before it can contribute to the public mix.
+    pub fn isolate_rf_voice(&mut self, local: &str, active: bool) {
+        if let Some(node) = self.node(local) {
+            node.control.telemetry.set_voice_isolation(active);
+        }
+    }
+
+    /// Arm one local receiver recording.
+    pub fn start_rf_voice(&mut self, local: &str) {
+        if let Some(node) = self.node(local) {
+            node.control.telemetry.start_voice_capture();
+        }
+    }
+
+    /// Cancel an unfinished local receiver recording.
+    pub fn stop_rf_voice(&mut self, local: &str) {
+        if let Some(node) = self.node(local) {
+            node.control.telemetry.stop_voice_capture();
+        }
+    }
+
+    /// Drain ready local samples on serialized control. Disk and Opus processing remain elsewhere.
+    pub fn drain_rf_voice(
+        &mut self,
+        local: &str,
+        samples: &mut Vec<f32>,
+        maximum: usize,
+    ) -> crate::controller::VoiceCaptureProgress {
+        self.node(local)
+            .map_or(crate::controller::VoiceCaptureProgress::Failed, |node| {
+                node.control.telemetry.read_voice_capture(samples, maximum)
+            })
+    }
+
     /// Prepare a fixed outcome for the authenticated private recipient only.
     pub fn prepare_phone_operation_result(
         &mut self,
@@ -1440,56 +1845,66 @@ impl<A: Send, C: Send> Runtime<A, C> {
         self.prepare_private_phone_message(local, Message::OperationResult { result })
     }
 
+    fn time_status(
+        node: &RuntimeNode<A, C>,
+        clock: RuntimeClock,
+    ) -> Result<TimeAnnouncement, RuntimeError> {
+        let (civil, _) = clock.civil.ok_or(RuntimeError::Clock)?;
+        let (_, _, _, _, hour, minute) = civil.components();
+        TimeAnnouncement::format_with_fragments(
+            hour.into(),
+            minute.into(),
+            TimeFormat::try_from(node.time_format).map_err(|_| RuntimeError::Preparation)?,
+            &node.control.catalog,
+        )
+        .map_err(|_| RuntimeError::Preparation)
+    }
+
     fn status_forms(
         &self,
         local: &str,
         action: LinkAction,
         last_keyed: Option<&str>,
         clock: RuntimeClock,
-    ) -> Result<(String, String), RuntimeError> {
+    ) -> Result<MessageForms, RuntimeError> {
         let node = self
             .nodes
             .iter()
             .find(|node| node.name == local)
             .ok_or(RuntimeError::MissingNode)?;
-        let (text, spoken) = match action {
+        let forms = match action {
             LinkAction::Time => {
-                let (civil, _) = clock.civil.ok_or(RuntimeError::Clock)?;
-                let (_, _, _, _, hour, minute) = civil.components();
-                let time = TimeAnnouncement::format(
-                    hour.into(),
-                    minute.into(),
-                    TimeFormat::try_from(node.time_format)
-                        .map_err(|_| RuntimeError::Preparation)?,
-                    &node.control.catalog,
-                )
-                .map_err(|_| RuntimeError::Preparation)?;
-                (time.morse().to_owned(), time.speech().to_owned())
+                let time = Self::time_status(node, clock)?;
+                MessageForms {
+                    text: time.text().to_owned(),
+                    morse: time.morse().to_owned(),
+                    tts: time.speech().to_owned(),
+                }
             }
             LinkAction::LastKeyed => {
                 let message = match last_keyed {
                     Some(peer) => Message::LastKeyed { peer },
                     None => Message::LastKeyedNone,
                 };
-                let forms = node
+                let mut forms = node
                     .control
                     .catalog
                     .format(&message)
                     .map_err(|_| RuntimeError::Preparation)?;
-                let spoken = render::telemetry_speech(
+                forms.tts = render::telemetry_speech(
                     &forms.tts,
                     &last_keyed.into_iter().collect::<Vec<_>>(),
                 );
-                (forms.morse, spoken)
+                forms
             }
             _ => {
-                let (forms, identity) =
+                let (mut forms, identity) =
                     render::direct_status(node.links.manager(), &node.control.catalog)?;
-                let spoken = render::telemetry_speech(&forms.tts, &[&identity]);
-                (forms.morse, spoken)
+                forms.tts = render::telemetry_speech(&forms.tts, &[&identity]);
+                forms
             }
         };
-        Ok((text, spoken))
+        Ok(forms)
     }
     /// Queue one bounded pad report on the local transmitter after receiver unkey.
     pub fn queue_pad_test(
@@ -1502,18 +1917,19 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .iter_mut()
             .find(|node| node.name == local)
             .ok_or(RuntimeError::MissingNode)?;
-        let forms = node
+        let mut forms = node
             .control
             .catalog
             .format_pad_test(&report.digits, report.overflowed)
             .map_err(|_| RuntimeError::Preparation)?;
+        // The audio pad test may contain arbitrary keyed digits.
+        forms.text.clear();
         queue_status_media(
             &mut node.control.telemetry,
             &mut node.control.media_session,
             &node.status,
-            &forms.morse,
-            &forms.tts,
-            None,
+            &forms,
+            StatusAudience::LocalCommand,
             None,
         )
     }
@@ -1533,6 +1949,17 @@ impl<A: Send, C: Send> Runtime<A, C> {
         result: crate::messages::OperationResult,
     ) -> Result<(), RuntimeError> {
         self.queue_link_rejection(local, "", None, Message::OperationResult { result })
+    }
+
+    /// Queue the exact outcome of an acknowledged RF link attempt.
+    pub fn queue_link_dial_result(
+        &mut self,
+        local: &str,
+        result: crate::messages::OperationResult,
+    ) -> Result<(), RuntimeError> {
+        let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
+        let audience = StatusAudience::TerminalLink(node.control.activity.current_sample());
+        Self::queue_link_response(node, "", Message::OperationResult { result }, audience)
     }
 
     /// Explain a stopped macro only to the issuing RF or exact peer endpoint.
@@ -1564,19 +1991,43 @@ impl<A: Send, C: Send> Runtime<A, C> {
         reply: Option<crate::link::PeerReply>,
         message: Message<'_>,
     ) -> Result<(), RuntimeError> {
+        self.queue_link_rejection_response(local, peer, reply, message, true)
+    }
+
+    fn queue_link_rejection_response(
+        &mut self,
+        local: &str,
+        peer: &str,
+        reply: Option<crate::link::PeerReply>,
+        message: Message<'_>,
+        operator: bool,
+    ) -> Result<(), RuntimeError> {
         let node = self
             .nodes
             .iter_mut()
             .find(|node| node.name == local)
             .ok_or(RuntimeError::MissingNode)?;
-        let (morse, spoken) = Self::link_rejection_forms(&node.control.catalog, &message, peer)?;
+        Self::queue_link_response(
+            node,
+            peer,
+            message,
+            StatusAudience::response(reply, operator),
+        )
+    }
+
+    fn queue_link_response(
+        node: &mut RuntimeNode<A, C>,
+        peer: &str,
+        message: Message<'_>,
+        audience: StatusAudience,
+    ) -> Result<(), RuntimeError> {
+        let forms = Self::link_rejection_forms(&node.control.catalog, &message, peer)?;
         queue_status_media(
             &mut node.control.telemetry,
             &mut node.control.media_session,
             &node.status,
-            &morse,
-            &spoken,
-            reply,
+            &forms,
+            audience,
             None,
         )
     }
@@ -1592,8 +2043,8 @@ impl<A: Send, C: Send> Runtime<A, C> {
             return Err(RuntimeError::Rejected);
         }
         let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
-        let (morse, spoken) = Self::link_rejection_forms(&node.control.catalog, &message, peer)?;
-        let stream = Self::private_status_stream(node, &morse, &spoken)?;
+        let forms = Self::link_rejection_forms(&node.control.catalog, &message, peer)?;
+        let stream = Self::private_status_stream(node, &forms.morse, &forms.tts)?;
         Ok(LinkEffect::PrivatePhoneMedia(reply, stream))
     }
 
@@ -1601,12 +2052,12 @@ impl<A: Send, C: Send> Runtime<A, C> {
         catalog: &MessageCatalog,
         message: &Message<'_>,
         peer: &str,
-    ) -> Result<(String, String), RuntimeError> {
-        let forms = catalog
+    ) -> Result<MessageForms, RuntimeError> {
+        let mut forms = catalog
             .format(message)
             .map_err(|_| RuntimeError::Preparation)?;
-        let spoken = render::telemetry_speech(&forms.tts, &[peer]);
-        Ok((forms.morse, spoken))
+        forms.tts = render::telemetry_speech(&forms.tts, &[peer]);
+        Ok(forms)
     }
 
     /// Queue one direct-link lifecycle event from every configured node's perspective.
@@ -1621,7 +2072,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         second: &str,
         connected: bool,
     ) -> Result<(), RuntimeError> {
-        self.queue_command_link_event(first, second, connected, None)
+        self.queue_link_event_with_echo(first, second, connected, None, false)
             .map(|_| ())
     }
     /// Use the owning QSO's validated callsign and full real ID, while retaining
@@ -1633,7 +2084,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         callsign: &str,
         connected: bool,
     ) -> Result<(), RuntimeError> {
-        self.queue_command_link_event(first, second, connected, Some(callsign))
+        self.queue_link_notice(first, second, connected, Some(callsign), false)
             .map(|_| ())
     }
 
@@ -1645,6 +2096,18 @@ impl<A: Send, C: Send> Runtime<A, C> {
         connected: bool,
         echo_callsign: Option<&str>,
     ) -> Result<bool, RuntimeError> {
+        self.queue_link_notice(first, second, connected, echo_callsign, true)
+    }
+
+    /// Queue a link notice and distinguish an operator acknowledgement from a network event.
+    pub fn queue_link_notice(
+        &mut self,
+        first: &str,
+        second: &str,
+        connected: bool,
+        echo_callsign: Option<&str>,
+        operator: bool,
+    ) -> Result<bool, RuntimeError> {
         let echo_node = echo_callsign
             .map(|_| crate::link::EchoAlias::parse(second).map(|node| node.to_string()))
             .transpose()
@@ -1654,6 +2117,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             second,
             connected,
             echo_node.as_deref().zip(echo_callsign),
+            operator,
         )
     }
     /// Invalidate a superseded disconnect notice for a caller's privately confirmed connect.
@@ -1742,7 +2206,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         message: &Message<'_>,
         echo: Option<(&str, &str)>,
         wire_nodes: &[&str],
-    ) -> Result<Option<(String, String)>, RuntimeError> {
+    ) -> Result<Option<MessageForms>, RuntimeError> {
         let forms = if let Some((number, callsign)) = echo {
             node.control
                 .catalog
@@ -1751,11 +2215,9 @@ impl<A: Send, C: Send> Runtime<A, C> {
             node.control.catalog.format(message).map(Some)
         };
         let forms = forms.map_err(|_| RuntimeError::Preparation)?;
-        Ok(forms.map(|forms| {
-            (
-                forms.morse,
-                render::telemetry_speech(&forms.tts, wire_nodes),
-            )
+        Ok(forms.map(|mut forms| {
+            forms.tts = render::telemetry_speech(&forms.tts, wire_nodes);
+            forms
         }))
     }
 
@@ -1765,6 +2227,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         second: &str,
         connected: bool,
         echo: Option<(&str, &str)>,
+        operator: bool,
     ) -> Result<bool, RuntimeError> {
         let protocol = Self::link_notice_protocol(echo);
         let (first_id, first_label, first_wire) = self.link_notice_endpoint(first, protocol);
@@ -1824,7 +2287,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 ],
             )
             .and_then(|forms| {
-                let Some((morse, spoken)) = forms else {
+                let Some(forms) = forms else {
                     return Ok(());
                 };
                 local_notice |= node.name == first_id;
@@ -1832,9 +2295,12 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     &mut node.control.telemetry,
                     &mut node.control.media_session,
                     &node.status,
-                    &morse,
-                    &spoken,
-                    None,
+                    &forms,
+                    if operator && node.name == first_id {
+                        StatusAudience::TerminalLink(node.control.activity.current_sample())
+                    } else {
+                        StatusAudience::Normal(None)
+                    },
                     cancellation.clone(),
                 )
             });
@@ -1892,18 +2358,16 @@ impl<A: Send, C: Send> Runtime<A, C> {
                         .catalog
                         .format(&message)
                         .map_err(|_| RuntimeError::Preparation)
-                        .and_then(|forms| {
-                            let spoken =
-                                group.selected.as_deref().map_or(forms.tts.clone(), |peer| {
-                                    render::telemetry_speech(&forms.tts, &[peer])
-                                });
+                        .and_then(|mut forms| {
+                            if let Some(peer) = group.selected.as_deref() {
+                                forms.tts = render::telemetry_speech(&forms.tts, &[peer]);
+                            }
                             queue_status_media(
                                 &mut node.control.telemetry,
                                 &mut node.control.media_session,
                                 &node.status,
-                                &forms.morse,
-                                &spoken,
-                                None,
+                                &forms,
+                                StatusAudience::Normal(None),
                                 outage_notice.clone(),
                             )
                         });
@@ -1982,21 +2446,38 @@ impl<A: Send, C: Send> Runtime<A, C> {
         reply: Option<crate::link::PeerReply>,
         now_ms: u64,
     ) -> Result<(), RuntimeError> {
+        self.queue_remote_reply_response(local, parts, reply, now_ms, false)
+    }
+
+    /// Queue a completed remote-radio result with explicit local receiver provenance.
+    pub fn queue_remote_reply_response(
+        &mut self,
+        local: &str,
+        parts: &[crate::remote_base_command::RemoteReplyPart],
+        reply: Option<crate::link::PeerReply>,
+        now_ms: u64,
+        operator: bool,
+    ) -> Result<(), RuntimeError> {
         let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
-        let mut speech = String::new();
-        let mut morse = String::new();
+        let mut response = MessageForms {
+            text: String::new(),
+            morse: String::new(),
+            tts: String::new(),
+        };
         for part in parts {
             let forms = node
                 .control
                 .catalog
                 .format_named(part.id, &part.arguments)
                 .map_err(|_| RuntimeError::Preparation)?;
-            if !speech.is_empty() {
-                speech.push(' ');
-                morse.push(' ');
+            if !response.tts.is_empty() {
+                response.text.push(' ');
+                response.tts.push(' ');
+                response.morse.push(' ');
             }
-            speech.push_str(&forms.tts);
-            morse.push_str(&forms.morse);
+            response.text.push_str(&forms.text);
+            response.tts.push_str(&forms.tts);
+            response.morse.push_str(&forms.morse);
         }
         if let Some(reply) = &reply {
             node.echo_telemetry.requested(reply, now_ms);
@@ -2005,9 +2486,8 @@ impl<A: Send, C: Send> Runtime<A, C> {
             &mut node.control.telemetry,
             &mut node.control.media_session,
             &node.status,
-            &morse,
-            &speech,
-            reply,
+            &response,
+            StatusAudience::response(reply, operator),
             None,
         )
     }

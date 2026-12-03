@@ -1070,7 +1070,8 @@ unsafe extern "C" fn peer_read(
                 event(event_context, 5, ptr::null(), 0);
                 0
             },
-            Ok(IaxEvent::Hangup | IaxEvent::NeedCapacity(_)) | Err(_) => -1,
+            Ok(IaxEvent::Hangup) => abi::RPTADV_PEER_REMOTE_HANGUP,
+            Ok(IaxEvent::NeedCapacity(_)) | Err(_) => -1,
         }
     })
 }

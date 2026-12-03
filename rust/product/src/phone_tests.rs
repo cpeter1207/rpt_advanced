@@ -209,6 +209,8 @@ fn authenticated_call_retains_only_the_public_identity_selected_for_its_scope() 
             number: rpt_advanced_core::link::MailboxId::new("0100").unwrap(),
             first_name: "Chris".into(),
             callsign: "KG0BP".into(),
+            owner_account: None,
+            announcement_ports: None,
         },
     );
     let selected = Arc::new(SecretBytes::new(FIXTURE_PIN_PHC.as_bytes().to_vec()));
@@ -437,6 +439,8 @@ fn private_call_reservation_can_grow_while_preserving_per_call_reply_limits() {
     assert_eq!(calls.reply(&first), Some(first_reply.clone()));
     assert_eq!(calls.reply(&second), Some(second_reply.clone()));
     assert!(first_reply.phone_authenticated());
+    assert!(!first_reply.phone_media_allowed());
+    assert!(first_reply.rx_muted());
     assert!(!second_reply.phone_authenticated());
     assert!(calls.take_reply(&first, &second_reply).is_err());
 
@@ -768,4 +772,70 @@ fn half_entered_private_pin_expires_without_a_later_digit_and_cannot_complete_th
     assert_eq!(number, "8");
     assert_eq!(pin.as_str(), "12");
     assert!(calls.expired_login_fields(400, |_| Some(100)).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_voice_playback_stays_with_each_authenticated_call_and_revokes_only_its_owner() {
+    use crate::host::voice_menu::Receipt;
+
+    struct Sample(f32);
+    impl PcmStreamReader for Sample {
+        fn render(&mut self, output: &mut [f32]) -> PcmRead {
+            output.fill(self.0);
+            PcmRead::Samples(output.len())
+        }
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut calls = PhoneCalls::new(2, 2).unwrap();
+    let first = calls.admit(peer(false), 0).unwrap();
+    let second = calls.admit(peer(true), 0).unwrap();
+    let a = calls.reply(&first).unwrap();
+    let b = calls.reply(&second).unwrap();
+    let mailboxes = records();
+    for (source, reply) in [(&first, &a), (&second, &b)] {
+        assert_eq!(
+            authenticate(&mut calls, source, reply, &mailboxes, "100", "1234", 1),
+            Ok(PhoneLogin::Authenticated)
+        );
+        assert!(!reply.phone_media_allowed());
+    }
+    assert_eq!(calls.audio_routes(station::LOCAL).count(), 0);
+
+    let first_receipt = Receipt::default();
+    let second_receipt = Receipt::default();
+    calls
+        .queue_voice_reply(&first, &a, Box::new(Sample(0.25)), first_receipt.clone())
+        .unwrap();
+    calls
+        .queue_voice_reply(&second, &b, Box::new(Sample(-0.5)), second_receipt.clone())
+        .unwrap();
+    assert!(calls.take_reply(&first, &b).is_err());
+    assert!(calls.take_reply(&second, &a).is_err());
+    let mut first_playback = calls.take_reply(&first, &a).unwrap().unwrap();
+    let mut second_playback = calls.take_reply(&second, &b).unwrap().unwrap();
+
+    let mut first_pcm = [0.0; 4];
+    let mut second_pcm = [0.0; 4];
+    assert_eq!(first_playback.render(false, &mut first_pcm), 4);
+    assert_eq!(second_playback.render(false, &mut second_pcm), 4);
+    assert_eq!(first_pcm, [0.25; 4]);
+    assert_eq!(second_pcm, [-0.5; 4]);
+    assert!(first_receipt.pending() && second_receipt.pending());
+
+    // The same owner retirement used by account/grant reconciliation invalidates
+    // even an item the native transport already took out of its private queue.
+    let retired = calls.retain_current(|_, source, _| source != &first);
+    assert_eq!(retired, [a.clone()]);
+    assert!(a.ended() && !b.ended());
+    assert_eq!(first_playback.render(false, &mut first_pcm), 0);
+    assert_eq!(first_playback.outcome(), PlaybackOutcome::Cancelled);
+    drop(first_playback);
+    assert!(!first_receipt.pending() && !first_receipt.played());
+    assert_eq!(second_playback.render(false, &mut second_pcm), 4);
+    assert_eq!(second_pcm, [-0.5; 4]);
+    assert!(second_receipt.pending());
 }

@@ -26,13 +26,13 @@ pub use dtmf_macros::ResolvedDtmfMacroSettings;
 pub use echolink::{EchoLinkAnnouncement, EchoLinkSettings, EchoLinkTelemetry, EchoLinkTransport};
 pub(crate) use messages::selector_valid as message_selector_valid;
 pub use messages::{BindingSource, IdentitySource, ResolvedMessageSettings};
-pub use phone_mailboxes::{valid_mailbox_pin_hash, verify_mailbox_pin};
+pub use phone_mailboxes::{hash_mailbox_pin, valid_mailbox_pin_hash, verify_mailbox_pin};
 pub use settings::valid_admin_hash;
 pub use settings::{
-    LinkLookupMethod, NodeId, ResolvedAnnouncementSettings, ResolvedCourtesySettings,
-    ResolvedDtmfRegenerationSettings, ResolvedIdentifierSettings, ResolvedMorseSettings,
-    ResolvedNodeSettings, ResolvedPermanentLinkSettings, ResolvedSpeechSettings,
-    ResolvedTimeSettings,
+    ActivityIndicatorMode, ActivityIndicatorSettings, LinkLookupMethod, NodeId,
+    ResolvedAnnouncementSettings, ResolvedCourtesySettings, ResolvedDtmfRegenerationSettings,
+    ResolvedIdentifierSettings, ResolvedMorseSettings, ResolvedNodeSettings,
+    ResolvedPermanentLinkSettings, ResolvedSpeechSettings, ResolvedTimeSettings,
 };
 
 /// A recoverable unknown option or invalid value.

@@ -197,3 +197,104 @@ fn site_command_descriptor_validates_arguments_and_applies_current_policy() {
     drop(call);
     assert_eq!(unsafe { api.stop.unwrap()() }, 0);
 }
+
+#[test]
+fn denied_port_cannot_change_site_output_owned_by_shared_controller() {
+    use crate::fixture::station::{SECOND_LOCAL, SITE};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = station::prepare(
+        &[(LOCAL, "a", json!({})), (SECOND_LOCAL, "b", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb-a"}}),
+            ),
+            (
+                SECOND_LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb-b"}}),
+            ),
+            (
+                SITE,
+                ResourceKind::Output,
+                "relay",
+                json!({
+                    "enabled": true,
+                    "source": {"type": "gpiod", "device": "fixture", "line": "7"},
+                    "allow_ports": ["a", "b"],
+                    "deny_ports": ["b"]
+                }),
+            ),
+        ],
+    );
+    let _hardware = crate::site::backends::endpoint::tests::physical_fixture();
+    // SAFETY: static descriptors point to the serialized provider fixture.
+    let engine = unsafe {
+        crate::lifecycle::tests::fixture_engine_with_site(
+            configuration,
+            crate::fixture::host_descriptor(),
+            crate::fixture::control_descriptor(),
+            Some(crate::site::backends::endpoint::tests::backends()),
+            None,
+        )
+    }
+    .unwrap();
+    let api = unsafe { &*rptadv_product_descriptor_v1() };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !engine
+        .run(|host| {
+            let observations = host.poll_sites(0);
+            let Some(values) = observations.get(SITE) else {
+                return Ok(false);
+            };
+            let ready = values.outputs.get("relay").is_some_and(|out| out.available);
+            if ready {
+                host.runtime
+                    .advance_equipment(SITE, 0, values, &Default::default());
+            }
+            Ok(ready)
+        })
+        .unwrap()
+    {
+        assert!(std::time::Instant::now() < deadline, "site output acquired");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let operate = |scope: &str, operation| unsafe {
+        api.site_command.unwrap()(
+            scope.as_ptr().cast(),
+            scope.len(),
+            &request(operation, "relay", 0.0),
+        )
+    };
+    let requested = || {
+        engine
+            .run(|host| {
+                Ok(host
+                    .runtime
+                    .site_controller(SITE)
+                    .unwrap()
+                    .snapshot(0)
+                    .outputs["relay"]
+                    .requested_on)
+            })
+            .unwrap()
+    };
+    assert_eq!(operate(SECOND_LOCAL, abi::RPTADV_SITE_OUTPUT_ON), -1);
+    assert!(!requested());
+    assert_eq!(operate(LOCAL, abi::RPTADV_SITE_OUTPUT_ON), 0);
+    assert!(requested());
+    assert_eq!(operate(SECOND_LOCAL, abi::RPTADV_SITE_OUTPUT_OFF), -1);
+    assert!(requested());
+    assert_eq!(operate(SITE, abi::RPTADV_SITE_OUTPUT_OFF), 0);
+    assert!(!requested());
+    assert_eq!(unsafe { api.stop.unwrap()() }, 0);
+}

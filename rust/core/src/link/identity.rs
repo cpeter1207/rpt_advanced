@@ -84,6 +84,15 @@ impl PeerIdentity {
             },
         })
     }
+    /// Limit an existing operator alias to one canonical network protocol when requested.
+    pub(crate) fn matches_protocol(alias: &str, protocol: Option<ProtocolId>) -> bool {
+        match protocol {
+            None => true,
+            Some(ProtocolId::AllStarLink) => matches!(Self::operator_target(alias), Ok(None)),
+            Some(ProtocolId::EchoLink) => matches!(Self::operator_target(alias), Ok(Some(_))),
+            Some(_) => false,
+        }
+    }
     /// Validate a borrowed operator operand without allocating a copy of its spelling.
     pub(crate) fn operator_target(alias: &str) -> Result<Option<u32>, IdentityError> {
         if alias.starts_with('3') && alias.len() >= 7 {

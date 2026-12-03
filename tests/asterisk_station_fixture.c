@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file Test-only typed station binding for the real Asterisk channel fixture. */
 #include <stdlib.h>
 #include <string.h>

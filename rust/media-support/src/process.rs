@@ -37,9 +37,13 @@ struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         // The child remains owned until reaped; kill never targets a reused PID.
-        let _ = self.0.kill();
-        wait_until_reaped(&mut || self.0.wait().map(|_| ()))
+        reap_process(&mut self.0);
     }
+}
+
+pub(crate) fn reap_process(child: &mut Child) {
+    let _ = child.kill();
+    wait_until_reaped(&mut || child.wait().map(|_| ()))
 }
 
 fn wait_until_reaped(wait: &mut dyn FnMut() -> io::Result<()>) {
@@ -59,7 +63,16 @@ fn poll_child(
     }
 }
 
-struct ReaperGuard(Option<crate::ChildReaper>);
+pub(crate) struct ReaperGuard(Option<crate::ChildReaper>);
+
+impl ReaperGuard {
+    pub(crate) fn acquire(reaper: Option<crate::ChildReaper>) -> Self {
+        if let Some(reaper) = reaper {
+            (reaper.acquire)();
+        }
+        Self(reaper)
+    }
+}
 impl Drop for ReaperGuard {
     fn drop(&mut self) {
         if let Some(reaper) = self.0 {
@@ -100,19 +113,9 @@ impl ChildStream {
             .try_reserve_exact(input_bytes.len())
             .map_err(|_| MediaError::Io)?;
         pending_input.extend_from_slice(input_bytes);
-        if let Some(reaper) = config.child_reaper {
-            (reaper.acquire)();
-        }
-        let guard = ReaperGuard(config.child_reaper);
+        let guard = ReaperGuard::acquire(config.child_reaper);
         #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-
-            // Real-time host threads must not pass their policy to media children.
-            unsafe {
-                command.pre_exec(normal_scheduler);
-            }
-        }
+        prepare_child_scheduler(command);
         if input.is_some() {
             command.stdin(Stdio::piped());
         }
@@ -235,7 +238,7 @@ impl Drop for ChildStream {
 }
 
 #[cfg(unix)]
-fn set_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     set_nonblocking_fd(pipe.as_raw_fd())
 }
 
@@ -575,8 +578,27 @@ fn set_normal_scheduler(
     }
 }
 
+#[cfg(all(speech_adapter, target_os = "linux"))]
+pub(crate) fn is_background() -> bool {
+    // SAFETY: PID 0 requests the invoking thread's scheduling policy.
+    (unsafe { libc::sched_getscheduler(0) }) == libc::SCHED_IDLE
+}
+
 #[cfg(target_os = "linux")]
-/// Normalize the calling execution context before it becomes a media subprocess.
+pub(crate) fn prepare_child_scheduler(command: &mut Command) {
+    #[cfg(speech_adapter)]
+    if is_background() {
+        // Keep SCHED_IDLE in subprocesses of the dedicated warmup thread.
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the pre-exec operation only resets the child's scheduling policy.
+    unsafe {
+        command.pre_exec(normal_scheduler);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn normal_scheduler() -> io::Result<()> {
     set_normal_scheduler(|policy, parameters| unsafe {
         libc::sched_setscheduler(0, policy, parameters)

@@ -1,12 +1,73 @@
 //! Project physical connector selections onto the provider's one-owner pin map.
 use super::{
-    Interface, ParallelInput, ParallelOutput, RadioProfileError, RadioSignals, ResourceBinding,
-    SignalSource,
+    Interface, Parallel, ParallelInput, ParallelOutput, RadioProfileError, RadioSignals,
+    RemoteParallelModel, RemotePolicy, ResourceBinding, SignalSource,
 };
+
+const RTX_PTT_PIN: u8 = 5;
+
+pub(super) fn rig_pin(model: RemoteParallelModel, pin: u8) -> Option<ParallelOutput> {
+    match (model, pin) {
+        (RemoteParallelModel::Rbi1, 2 | 3) => Some(ParallelOutput::Low),
+        (RemoteParallelModel::Rtx, RTX_PTT_PIN) => Some(ParallelOutput::PushToTalk),
+        (RemoteParallelModel::Rtx, 2..=6) => Some(ParallelOutput::Low),
+        (RemoteParallelModel::Channel16, 6..=9) => Some(ParallelOutput::High),
+        _ => None,
+    }
+}
+
+/// Both rig control and connector pins share one physical transport.
+pub(super) fn select_parallel_device(
+    parallel: &mut Parallel,
+    model: RemoteParallelModel,
+    device: &str,
+    has_distinct_interface_device: bool,
+    owner: ResourceBinding,
+) -> Result<(), RadioProfileError> {
+    let other_assigned_outputs = (2..=9).zip(parallel.outputs).any(|(pin, assignment)| {
+        assignment != ParallelOutput::Unassigned && rig_pin(model, pin) != Some(assignment)
+    });
+    if has_distinct_interface_device
+        && (other_assigned_outputs || parallel.inputs != [ParallelInput::Unassigned; 4])
+    {
+        return Err(RadioProfileError {
+            resource: owner,
+            conflicting: None,
+            field: "parallel_device",
+        });
+    }
+    parallel.device = device.to_owned();
+    // A selected ppdev node must not fall back to a different x86 parallel port.
+    parallel.base_address = u32::from(u16::MAX);
+    Ok(())
+}
+
+/// Claim each protocol data line at its idle level before admitting signal bindings.
+pub(super) fn prepare_parallel_rig(
+    parallel: &mut Parallel,
+    model: RemoteParallelModel,
+    owner: ResourceBinding,
+) -> Result<(), RadioProfileError> {
+    for (pin, assignment) in (2..=9).zip(&mut parallel.outputs) {
+        if let Some(expected) = rig_pin(model, pin) {
+            if !matches!(*assignment, ParallelOutput::Unassigned) && *assignment != expected {
+                return Err(RadioProfileError {
+                    resource: owner,
+                    conflicting: None,
+                    field: "pin",
+                });
+            }
+            *assignment = expected;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn apply(
     interface: &mut Interface,
     s: &RadioSignals,
+    remote: Option<RemoteParallelModel>,
+    distinct_parallel_device: bool,
     owner: ResourceBinding,
 ) -> Result<(), RadioProfileError> {
     let conflict = || RadioProfileError {
@@ -23,6 +84,18 @@ pub(super) fn apply(
         ),
         (rx.ctcss.enabled, &rx.ctcss.binding, ParallelInput::Ctcss),
     ];
+    if distinct_parallel_device
+        && (selections
+            .iter()
+            .any(|(enabled, binding, _)| *enabled && binding.source == SignalSource::Parallel)
+            || (remote != Some(RemoteParallelModel::Rtx)
+                && s.tx.ptt.source == SignalSource::Parallel))
+    {
+        return Err(RadioProfileError {
+            field: "parallel_device",
+            ..conflict()
+        });
+    }
     // A selected role owns exactly its resolved pins. Resolve both roles before reassigning
     // so a connector can move from carrier to tone (or vice versa) in one candidate.
     for (enabled, b, role) in selections {
@@ -53,6 +126,13 @@ pub(super) fn apply(
                 *slot = assignment;
             }
         }
+    }
+    if remote == Some(RemoteParallelModel::Rtx)
+        && (s.tx.ptt.source != SignalSource::Parallel
+            || s.tx.ptt.pins != [RTX_PTT_PIN]
+            || s.tx.ptt.inverted)
+    {
+        return Err(conflict());
     }
     if s.tx.ptt.source == SignalSource::Parallel {
         for (pin, slot) in (2..=9).zip(&mut interface.parallel.outputs) {
@@ -96,6 +176,15 @@ pub(super) fn apply(
         };
         match binding.source {
             SignalSource::Parallel => {
+                if distinct_parallel_device {
+                    return Err(RadioProfileError {
+                        field: "parallel_device",
+                        ..conflict()
+                    });
+                }
+                if remote.is_some_and(|model| rig_pin(model, pin).is_some()) {
+                    return Err(conflict());
+                }
                 let slot = &mut interface.parallel.outputs[usize::from(pin - 2)];
                 let idle = if binding.inverted {
                     ParallelOutput::High
@@ -133,7 +222,7 @@ pub(super) fn reserve(
     claims: &mut std::collections::BTreeMap<(&'static str, String), ResourceBinding>,
     interface: &Interface,
     signals: &RadioSignals,
-    remote: &super::RemotePolicy,
+    remote: &RemotePolicy,
     owner: ResourceBinding,
 ) -> Result<(), RadioProfileError> {
     let mut claim = |field, selector: &str| {
@@ -158,11 +247,7 @@ pub(super) fn reserve(
         claim("usb_serial", &interface.audio.usb_serial)?;
     }
     let port = &interface.parallel;
-    let parallel_rf = remote.enabled
-        && matches!(
-            remote.backend,
-            Some(super::RemoteBackend::ParallelChannel | super::RemoteBackend::ParallelRtx)
-        );
+    let parallel_rf = remote.active_parallel_model().is_some();
     let active_output = port.outputs.iter().any(|output| match output {
         ParallelOutput::Unassigned => false,
         ParallelOutput::PushToTalk => signals.tx.ptt.source == SignalSource::Parallel,

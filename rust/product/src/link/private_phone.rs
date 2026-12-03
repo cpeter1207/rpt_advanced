@@ -71,9 +71,17 @@ impl RedirectSlot {
     }
 }
 
+struct Recording {
+    frames: Vec<f32>,
+    maximum: usize,
+    failed: bool,
+}
+type RecordingSlot = Arc<Mutex<Option<Recording>>>;
+
 pub(crate) struct Control {
     pub(crate) rate: u32,
     pub(super) redirect: Arc<Mutex<RedirectSlot>>,
+    recording: RecordingSlot,
     replies: Producer<PrivatePhoneReply>,
     digits: Consumer<Digit>,
     last_processed: u64,
@@ -114,6 +122,28 @@ impl Control {
         self.receive_status.discard();
     }
 
+    pub(crate) fn start_recording(&self, native_frames: usize) {
+        let rate = u64::from(self.rate);
+        let maximum = usize::try_from(native_frames as u64 * rate / 48_000).unwrap_or(0);
+        *self
+            .recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Recording {
+            frames: Vec::new(),
+            maximum,
+            failed: false,
+        });
+    }
+
+    pub(crate) fn finish_recording(&self) -> Option<(u32, Vec<f32>)> {
+        let recording = self
+            .recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()?;
+        (!recording.failed && !recording.frames.is_empty()).then_some((self.rate, recording.frames))
+    }
+
     pub(crate) fn send(&mut self, reply: PrivatePhoneReply) -> Result<(), Error> {
         self.replies.push(reply).map_err(|_| Error::Allocation)?;
         self.wake.notify();
@@ -152,6 +182,8 @@ pub(super) struct Session {
     pub(super) epoch: Instant,
     redirect: Arc<Mutex<RedirectSlot>>,
     radio: Option<Radio>,
+    recording: RecordingSlot,
+    public_media: bool,
     incoming: Consumer<PrivatePhoneReply>,
     current: Option<PrivatePhoneReply>,
     playing_revision: Option<u64>,
@@ -197,7 +229,9 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = PeerWake::default();
         let redirect = Arc::new(Mutex::new(RedirectSlot::default()));
+        let recording = Arc::new(Mutex::new(None));
         let control = Control {
+            recording: recording.clone(),
             rate: io.rate(),
             redirect: Arc::clone(&redirect),
             replies,
@@ -220,6 +254,8 @@ impl Session {
                 incoming,
                 redirect,
                 radio: None,
+                recording,
+                public_media: false,
                 current: None,
                 playing_revision: None,
                 prompt_losses: None,
@@ -296,6 +332,13 @@ impl Session {
             self.decoded_meter.discontinuity();
             self.radio = None;
         }
+        let public_media = self.reply.phone_media_allowed();
+        if self.public_media && !public_media {
+            // Retire any pending station packet before starting caller-private PCM.
+            self.outbound.private_stream(None)?;
+            self.outbound.cancel_private_prompt(&mut self.io)?;
+        }
+        self.public_media = public_media;
         self.receive.settle(self.radio.as_mut());
         let now = self.io.private_now()?;
         let radio = &mut self.radio;
@@ -330,6 +373,21 @@ impl Session {
             let meter_credit = radio.as_mut().and_then(Radio::take_meter_credit);
             match accepted {
                 Ok(credit) => {
+                    if !self.reply.phone_media_allowed()
+                        && self.reply.phone_authenticated()
+                        && let Some((_, pcm)) = offered
+                        && let Some(pcm) = pcm.get(..credit)
+                        && let Ok(mut slot) = self.recording.try_lock()
+                        && let Some(recording) = slot.as_mut().filter(|recording| !recording.failed)
+                    {
+                        if pcm.len() > recording.maximum.saturating_sub(recording.frames.len())
+                            || recording.frames.try_reserve(pcm.len()).is_err()
+                        {
+                            recording.failed = true;
+                        } else {
+                            recording.frames.extend_from_slice(pcm);
+                        }
+                    }
                     if let Some(((start, pcm), (metered_start, graph, source))) =
                         offered.zip(meter_credit)
                         && start == metered_start
@@ -353,10 +411,13 @@ impl Session {
             return Err(Error::Hangup);
         }
         let revision = self.receive.revision();
-        if self
-            .playing_revision
-            .is_some_and(|started| Some(started) != revision)
-        {
+        if self.current.as_ref().is_some_and(|current| {
+            current.voice_cancelled()
+                || !current.voice_prompt()
+                    && self
+                        .playing_revision
+                        .is_some_and(|started| Some(started) != revision)
+        }) {
             self.outbound.cancel_private_prompt(&mut self.io)?;
             self.current = None;
             self.playing_revision = None;
@@ -368,7 +429,7 @@ impl Session {
         if self
             .current
             .as_ref()
-            .is_some_and(|item| item.obsolete_before_output(revision))
+            .is_some_and(|item| item.voice_cancelled() || item.obsolete_before_output(revision))
         {
             self.current = None;
             self.prompt_losses = None;

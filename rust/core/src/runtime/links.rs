@@ -60,8 +60,7 @@ impl ConnectAttempt {
     pub fn local_receiver(&self) -> bool {
         self.pending_source
             .as_ref()
-            .and_then(|source| source.action_permit.as_ref())
-            .is_some_and(|permit| permit.receiver && permit.deadline.is_none())
+            .is_some_and(DigitOperation::rf_operator)
     }
 
     /// The private caller entitled to the completed dial result.
@@ -130,13 +129,23 @@ pub enum LinkEffect {
         crate::command_language::HostAction,
         super::dtmf::ActionPermit,
     ),
+    /// Open or close the voice menu on the admitted RF or telephone source.
+    VoiceMenu(bool, super::dtmf::ActionPermit),
     /// Start a retained private outgoing call outside the control owner.
     PhoneDial(
         crate::command_language::ProtectedOperand<String>,
         super::dtmf::ActionPermit,
     ),
     /// End the unique outgoing call on the initiating station under this permit.
-    PhoneHangup(super::dtmf::ActionPermit),
+    PhoneHangup(
+        crate::command_language::PhoneHangupTarget,
+        super::dtmf::ActionPermit,
+    ),
+    /// Submit one service operation after rechecking the exact source grant.
+    Service(
+        crate::command_language::ServiceAction,
+        super::dtmf::ActionPermit,
+    ),
     /// Complete source-owned command mode selection using the host's actual directory.
     VerifyCommandTarget(DigitOperation),
     /// Apply through the existing station site controller and its physical submission owner.
@@ -164,6 +173,8 @@ pub enum LinkEffect {
     SelectedRemote,
     /// Prepare existing status/topology/time telemetry outside audio.
     Telemetry(LinkAction, Option<PeerReply>),
+    /// A local receiver command owns this acknowledgement, rather than an event notification.
+    OperatorResponse(Box<Self>),
     /// Play a configured read-only macro, retaining the exact command source.
     Message {
         /// Canonical decimal selector, not a link destination.
@@ -192,10 +203,37 @@ pub enum LinkEffect {
     None,
 }
 
+impl LinkEffect {
+    /// Mark outputs whose response is audible to the issuing local receiver.
+    pub fn for_rf_operator(self) -> Self {
+        if matches!(
+            self,
+            Self::Telemetry(_, None)
+                | Self::SiteStatus { reply: None, .. }
+                | Self::Message { reply: None, .. }
+                | Self::Detach(_)
+        ) {
+            Self::OperatorResponse(Box::new(self))
+        } else {
+            self
+        }
+    }
+
+    /// Recover the response and its separate RF command provenance.
+    pub fn into_response(self) -> (Self, bool) {
+        match self {
+            Self::OperatorResponse(effect) => (*effect, true),
+            effect => (effect, false),
+        }
+    }
+}
+
 /// Long-lived node link/control policy. Retain this owner, its peers and retry intent on reload.
 pub struct NodeLinkControl {
     local: String,
     manager: LinkManager,
+    allstarlink_paused: bool,
+    echolink_paused: bool,
     policy: AccessPolicy,
     commands: DtmfCommands,
     peer_commands: Vec<(String, PeerReply, DtmfCommands)>,
@@ -274,6 +312,8 @@ impl NodeLinkControl {
         Ok(Self {
             local: local.into(),
             manager: LinkManager::new(local)?,
+            allstarlink_paused: false,
+            echolink_paused: false,
             policy,
             commands: DtmfCommands::new(commands),
             peer_commands: Vec::new(),
@@ -286,6 +326,24 @@ impl NodeLinkControl {
             admitting: true,
         })
     }
+    /// Whether the port has an operator hold on this protocol's permanent-link intent.
+    pub fn permanent_links_paused(&self, protocol: ProtocolId) -> bool {
+        match protocol {
+            ProtocolId::AllStarLink => self.allstarlink_paused,
+            ProtocolId::EchoLink => self.echolink_paused,
+            _ => false,
+        }
+    }
+
+    fn record_permanent_hold(&mut self, protocol: Option<ProtocolId>, paused: bool) {
+        if protocol.is_none_or(|p| p == ProtocolId::AllStarLink) {
+            self.allstarlink_paused = paused;
+        }
+        if protocol.is_none_or(|p| p == ProtocolId::EchoLink) {
+            self.echolink_paused = paused;
+        }
+    }
+
     /// Adopt candidate policy while preserving the long-lived hub and invalidating old dials.
     /// Withdraw `LinkScheduler::removed_routes` before passing the candidate schedule here.
     pub fn reconfigure(
@@ -803,7 +861,11 @@ impl NodeLinkControl {
             Protocol::NewKey | Protocol::NewKey1 | Protocol::IaxKey => false,
         };
         if detach {
-            self.ended(remote);
+            if matches!(message, Protocol::Disconnect) {
+                self.remote_hangup(remote);
+            } else {
+                self.ended(remote);
+            }
             Ok(LinkEffect::Detach(vec![remote.into()]))
         } else {
             Ok(LinkEffect::None)
@@ -859,6 +921,54 @@ impl NodeLinkControl {
     }
     pub(super) fn schedule(&self) -> Option<&LinkScheduler> {
         self.schedule.as_ref()
+    }
+
+    /// Copy manual permanent intent, preserving mode and paused recovery.
+    /// An unfinished dial can still lose its source grant and remains transient.
+    pub fn manual_permanent_links(&self) -> Vec<(String, Mode)> {
+        self.manager
+            .manual_permanent_links()
+            .filter(|(remote, _)| {
+                !self
+                    .schedule
+                    .as_ref()
+                    .is_some_and(|s| s.owns_target(remote))
+                    && !self
+                        .pending_source_retries
+                        .iter()
+                        .any(|(peer, _)| peer == remote)
+            })
+            .map(|(remote, mode)| (remote.to_owned(), mode))
+            .collect()
+    }
+
+    /// Seed prior manual intent through the normal outgoing policy and retry owner.
+    pub fn restore_manual_permanent_link(
+        &mut self,
+        remote: &str,
+        mode: Mode,
+        now_ms: u64,
+    ) -> Result<(), AdmissionError> {
+        let canonical =
+            PeerIdentity::canonical_operator(remote).map_err(|_| AdmissionError::Identity)?;
+        if canonical != remote || mode == Mode::LISTEN {
+            return Err(AdmissionError::Invalid);
+        }
+        if !self.admitting || !self.policy.allows(remote, true) {
+            return Err(AdmissionError::Denied);
+        }
+        if self.manager.is_wire_self(remote)
+            || self
+                .schedule
+                .as_ref()
+                .is_some_and(|s| s.owns_target(remote))
+        {
+            return Err(AdmissionError::Loop);
+        }
+        if self.manager.owns_permanent(remote) {
+            return Ok(());
+        }
+        self.manager.retain_retry(remote, mode, now_ms)
     }
     pub(super) fn withdraw_removed(&mut self, candidate: &LinkScheduler) -> Vec<String> {
         let removed = self
@@ -1005,8 +1115,12 @@ impl NodeLinkControl {
             {
                 return None;
             }
-            self.peer_commands
-                .push((origin.into(), reply.clone(), self.commands.for_source()));
+            let phone = reply.phone_source().is_some().then(|| reply.clone());
+            self.peer_commands.push((
+                origin.into(),
+                reply.clone(),
+                self.commands.for_source(phone),
+            ));
             self.peer_commands.len() - 1
         };
         let commands = &mut self.peer_commands[index].2;
@@ -1348,21 +1462,16 @@ impl NodeLinkControl {
                 }
                 LinkEffect::Detach(if removed { vec![remote] } else { Vec::new() })
             }
-            LinkAction::DisconnectAll => {
+            LinkAction::DisconnectAll | LinkAction::DisconnectPermanentAll => {
+                let protocol = operation.link_type;
+                self.record_permanent_hold(protocol, true);
                 if let Some(schedule) = &mut self.schedule {
-                    schedule.pause(&self.local);
+                    schedule.pause_filtered(&self.local, protocol);
                 }
-                let removed = self.manager.disconnect_all();
-                for remote in &removed {
-                    self.commands.disconnect(remote);
-                }
-                LinkEffect::Detach(removed)
-            }
-            LinkAction::DisconnectPermanentAll => {
-                if let Some(schedule) = &mut self.schedule {
-                    schedule.pause(&self.local);
-                }
-                let removed = self.manager.disconnect_permanent_all();
+                let removed = self.manager.disconnect_filtered(
+                    operation.command.action == LinkAction::DisconnectPermanentAll,
+                    protocol,
+                );
                 for remote in &removed {
                     self.commands.disconnect(remote);
                 }
@@ -1375,34 +1484,23 @@ impl NodeLinkControl {
                 }
                 LinkEffect::Detach(removed)
             }
-            LinkAction::ReconnectAll => {
+            LinkAction::ReconnectAll | LinkAction::ReconnectPermanentAll => {
+                let protocol = operation.link_type;
+                self.record_permanent_hold(protocol, false);
                 let mut removed = Vec::new();
                 if let Some(schedule) = &mut self.schedule {
-                    schedule.resume(&self.local);
-                    removed = schedule.withdraw_undesired();
+                    schedule.resume_filtered(&self.local, protocol);
+                    removed = schedule.withdraw_undesired(protocol);
                     for remote in &removed {
                         self.manager.disconnect_permanent(remote);
                         self.commands.disconnect(remote);
                     }
                 }
-                self.manager.resume_retries(now_ms);
-                if removed.is_empty() {
-                    LinkEffect::None
+                if operation.command.action == LinkAction::ReconnectPermanentAll {
+                    self.manager.resume_permanent_filtered(now_ms, protocol);
                 } else {
-                    LinkEffect::Detach(removed)
+                    self.manager.resume_retries(now_ms);
                 }
-            }
-            LinkAction::ReconnectPermanentAll => {
-                let mut removed = Vec::new();
-                if let Some(schedule) = &mut self.schedule {
-                    schedule.resume(&self.local);
-                    removed = schedule.withdraw_undesired();
-                    for remote in &removed {
-                        self.manager.disconnect_permanent(remote);
-                        self.commands.disconnect(remote);
-                    }
-                }
-                self.manager.resume_permanent_retries(now_ms);
                 if removed.is_empty() {
                     LinkEffect::None
                 } else {
@@ -1553,7 +1651,7 @@ impl NodeLinkControl {
         } else if !self.policy.allows(&attempt.remote, true) {
             Err(AdmissionError::Denied)
         } else if answered {
-            match self.manager.attach_member(
+            match self.manager.attach_outgoing_member(
                 &attempt.remote,
                 attempt.mode,
                 attempt.permanent,
@@ -1730,12 +1828,20 @@ impl NodeLinkControl {
     }
     /// Suppress a failed reader immediately; its identity remains reserved until quiescence.
     pub fn ended(&mut self, remote: &str) {
+        self.release_peer_commands(remote);
+        self.manager.end(remote);
+    }
+    /// A peer that explicitly ends its call suppresses automatic recovery.
+    pub fn remote_hangup(&mut self, remote: &str) {
+        self.release_peer_commands(remote);
+        self.manager.remote_hangup(remote);
+    }
+    fn release_peer_commands(&mut self, remote: &str) {
         self.peer_commands.retain(|(name, _, _)| name != remote);
         for (_, _, commands) in &mut self.peer_commands {
             commands.disconnect(remote);
         }
         self.commands.disconnect(remote);
-        self.manager.end(remote);
     }
     /// Release logical peer ownership only after its external callbacks/channel are quiescent.
     pub fn reclaimed(&mut self, remote: &str, now_ms: u64) {

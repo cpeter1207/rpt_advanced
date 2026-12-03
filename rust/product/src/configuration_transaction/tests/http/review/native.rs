@@ -126,6 +126,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
             &control,
             rptadv_file_adapter::rptadv_file_adapter_descriptor().cast(),
             rptadv_speech_adapter::rptadv_speech_adapter_descriptor().cast(),
+            None,
         )
     }
     .unwrap();
@@ -188,7 +189,11 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
             put(
                 client,
                 SITE_PATH,
-                json!({"name":"Second real owner","inherit_from":null}),
+                json!({
+                    "name":"Second real owner",
+                    "inherit_from":null,
+                    "multiport":two_live || matches!(case, "native-local" | "native-remove"),
+                }),
             );
             assert_eq!(site_name(), "Second real owner");
             assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
@@ -560,7 +565,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 }
                 if shared_views {
                     let surviving_radio = Arc::clone(&output_b);
-                    let (sensor, override_path) = shared_radio_views(
+                    let (sensor, port_view) = shared_radio_views(
                         client,
                         &engine,
                         &resource,
@@ -585,12 +590,12 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     });
                     assert_eq!(runtime.observed().active_revision, original.active_revision);
                     assert_eq!(runtime.observed().owners, original.owners);
-                    let source = client.get(&effective(&override_path)).body;
+                    let source = client.get(&effective(&port_view)).body;
                     assert_eq!(
                         source["meta"]["sources"]["/source/property"]["href"],
                         sensor
                     );
-                    assert_eq!(source["meta"]["sources"]["/label"]["href"], override_path);
+                    assert_eq!(source["meta"]["sources"]["/label"]["href"], sensor);
                     let confirmed = Arc::clone(&domain);
                     engine
                         .run(move |host| {
@@ -601,7 +606,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                             for (owner, expected) in [
                                 (SITE.to_owned(), 5.0),
                                 (id.to_string(), 5.0),
-                                (port_id.to_string(), 10.0),
+                                (port_id.to_string(), 5.0),
                             ] {
                                 let status = host.status_text(&owner)?;
                                 assert!(
@@ -653,9 +658,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     wait_until(|| surviving_radio.dekeyed.load(Ordering::Acquire) >= quiet + 4);
                     assert_eq!(surviving_radio.keyed.load(Ordering::Acquire), keyed);
                     assert_eq!(surviving_radio.audible.load(Ordering::Acquire), audible);
-                    let view = client.get(&effective(&override_path)).body;
+                    let view = client.get(&effective(&port_view)).body;
                     assert_eq!(view["meta"]["sources"]["/source/property"]["href"], sensor);
-                    assert_eq!(view["meta"]["sources"]["/label"]["href"], override_path);
+                    assert_eq!(view["meta"]["sources"]["/label"]["href"], sensor);
                     engine
                         .run(move |host| {
                             assert!(Arc::ptr_eq(
@@ -665,7 +670,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                             for (owner, expected) in [
                                 (SITE.to_owned(), 5.0),
                                 (id.to_string(), 5.0),
-                                (port_id.to_string(), 10.0),
+                                (port_id.to_string(), 5.0),
                             ] {
                                 let status = host.status_text(&owner)?;
                                 assert!(
@@ -941,7 +946,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 edit(
                     client,
                     "POST",
-                    &format!("{resource}outputs/"),
+                    &format!("{SITE_PATH}outputs/"),
                     json!({"key":"relay","configuration":{"enabled":true,"source":{"type":"interface","node":"radio","property":"/gpio/pins/7"},"startup_state":"on","safe_state":"off"}}),
                 );
                 wait_until(|| crate::lifecycle::site_bank_delay(0) == 0x40);
@@ -1061,6 +1066,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 &control,
                 rptadv_file_adapter::rptadv_file_adapter_descriptor().cast(),
                 rptadv_speech_adapter::rptadv_speech_adapter_descriptor().cast(),
+                None,
             )
         }
         .unwrap();
@@ -1132,6 +1138,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 fixture::control_descriptor(),
                 rptadv_file_adapter::rptadv_file_adapter_descriptor().cast(),
                 rptadv_speech_adapter::rptadv_speech_adapter_descriptor().cast(),
+                None,
             )
         }
         .unwrap();
@@ -1583,11 +1590,10 @@ fn reviewed_fan_claim(client: &Client<'_>, port: &str, port_id: &str, case: &str
     );
     wait_until(|| site_bank_electrical() == (0x40, 0, false));
     let release = case == "native-site-claim-release";
-    let fan_scope = if release { port } else { SITE_PATH };
     let fan_target = if release { port_id } else { SITE };
     let fan = add_equipment(
         client,
-        fan_scope,
+        SITE_PATH,
         "fans",
         "cooling",
         json!({"enabled":true,"mode":"ptt",
@@ -1619,15 +1625,27 @@ fn reviewed_fan_claim(client: &Client<'_>, port: &str, port_id: &str, case: &str
             site_bank_electrical()
         );
     } else {
+        let port_outputs = format!("{port}outputs/");
+        let rejected = client.edit(
+            "POST",
+            &port_outputs,
+            Some(&json!({
+                "key":"blower","configuration":{"enabled":false}
+            })),
+        );
+        assert_eq!(
+            rejected.code, 405,
+            "ports cannot override physical output ownership"
+        );
         let board = client.pki.join("independent-output");
         fs::create_dir(&board).unwrap();
         fs::write(board.join("pwm1_enable"), b"1\n").unwrap();
         fs::write(board.join("pwm1"), b"0\n").unwrap();
         add_equipment(
             client,
-            port,
+            SITE_PATH,
             "outputs",
-            "blower",
+            "accessory",
             json!({"enabled":true,
             "source":{"type":"hwmon","device":board,"channel":"pwm1"}}),
         );
@@ -1636,18 +1654,18 @@ fn reviewed_fan_claim(client: &Client<'_>, port: &str, port_id: &str, case: &str
         let receipt = operation_outcome(
             client,
             port_id,
-            json!({"action":"set_output","name":"blower","state":"on"}),
+            json!({"action":"set_output","name":"accessory","state":"on"}),
         );
         assert_eq!(
             receipt, "admitted",
-            "inherited fan reserved independent port output"
+            "fan must not reserve a different shared output"
         );
         wait_until(|| fs::read(board.join("pwm1")).unwrap().starts_with(b"255\n"));
         assert_eq!(
             operation_outcome(
                 client,
                 port_id,
-                json!({"action":"set_output","name":"blower","state":"off"})
+                json!({"action":"set_output","name":"accessory","state":"off"})
             ),
             "admitted"
         );
@@ -1948,7 +1966,8 @@ fn shared_radio_views(
         "sensors",
         "sense",
         json!({"enabled":true,"source":source,
-        "label":"Site gauge","calibration":calibration(5,20)}),
+        "label":"Site gauge","calibration":calibration(5,20),
+        "timing":{"poll_interval_ms":10,"stale_after_ms":100}}),
     );
     equipment(
         SITE_PATH,
@@ -1956,14 +1975,11 @@ fn shared_radio_views(
         "door",
         json!({"enabled":true,"source":source,"active_level":"low"}),
     );
-    let override_path = equipment(
-        other,
-        "sensors",
-        "sense",
-        json!({"label":"Port gauge { $node-key }",
-        "calibration":calibration(10,30),"timing":{"poll_interval_ms":10,"stale_after_ms":100}}),
-    );
-    equipment(other, "inputs", "door", json!({"active_level":"high"}));
+    let inherited_sensors = client.get(&effective(&format!("{other}sensors/")));
+    let port_view = inherited_sensors.body["_links"]["item"][0]["href"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     equipment(
         SITE_PATH,
         "outputs",
@@ -1978,25 +1994,18 @@ fn shared_radio_views(
         json!({"enabled":true,"mode":"ptt","output":"blower",
         "ptt_nodes":["selected radio"],"timing":{"run_on_ms":0}}),
     );
-    let view = client.get(&effective(&override_path));
-    assert_eq!(view.body["effective"]["label"], "Port gauge { $node-key }");
+    let view = client.get(&effective(&port_view));
+    assert_eq!(view.body["effective"]["label"], "Site gauge");
     assert_eq!(
         view.body["meta"]["sources"]["/source/property"]["href"],
         sensor
     );
-    assert_eq!(
-        view.body["meta"]["sources"]["/label"]["href"],
-        override_path
-    );
+    assert_eq!(view.body["meta"]["sources"]["/label"]["href"], sensor);
     let first_view = client.get(&effective(&sensor));
     assert_eq!(first_view.body["effective"]["label"], "Site gauge");
     let site_id = sensor.trim_end_matches('/').rsplit('/').next().unwrap();
-    let port_id = override_path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap();
-    assert_ne!(site_id, port_id);
+    let port_id = port_view.trim_end_matches('/').rsplit('/').next().unwrap();
+    assert_eq!(site_id, port_id);
     let target = format!("/api/v1/status/snapshot/?site=true&port={a}&port={b}&topics=equipment");
     wait_until(|| {
         client.get(&target).body["status"]["ports"][b.to_string()]["equipment"][port_id].is_object()
@@ -2034,7 +2043,7 @@ fn shared_radio_views(
     );
     assert_eq!(
         streamed_ports[&b.to_string()]["equipment"][port_id]["name"],
-        "Port gauge radio"
+        "Site gauge"
     );
     assert_eq!(
         all.body["status"]["site"]["equipment"][site_id]["key"],
@@ -2048,11 +2057,11 @@ fn shared_radio_views(
     );
     assert_eq!(
         ports[&b.to_string()]["equipment"][port_id]["name"],
-        "Port gauge radio",
+        "Site gauge",
     );
     let site = &cut.body["status"]["site"]["equipment"];
     let inherited = &cut.body["status"]["ports"][a.to_string()]["equipment"];
-    let overridden = &cut.body["status"]["ports"][b.to_string()]["equipment"];
+    let second_port = &cut.body["status"]["ports"][b.to_string()]["equipment"];
     assert_eq!(
         site[site_id]["name"], "Site gauge",
         "site sensor must carry its configured display name"
@@ -2060,13 +2069,11 @@ fn shared_radio_views(
     for (row, label) in [
         (&site[site_id], "Site gauge"),
         (&inherited[site_id], "Site gauge"),
-        (&overridden[port_id], "Port gauge radio"),
+        (&second_port[port_id], "Site gauge"),
     ] {
         assert_eq!(row["key"], "sense");
         assert_eq!(row["name"], label);
     }
-    assert!(site.get(port_id).is_none());
-    assert!(overridden.get(site_id).is_none());
     assert!(
         inherited
             .as_object()
@@ -2106,8 +2113,8 @@ fn shared_radio_views(
             .unwrap()
     };
     let [(sensor_a, door_a), (sensor_b, door_b)] = inspect(0, 20_000, 1);
-    assert_eq!((sensor_a.value, sensor_b.value), (Some(5.0), Some(10.0)));
-    assert_eq!((door_a.value, door_b.value), (Some(true), Some(false)));
+    assert_eq!((sensor_a.value, sensor_b.value), (Some(5.0), Some(5.0)));
+    assert_eq!((door_a.value, door_b.value), (Some(true), Some(true)));
     assert_eq!(sensor_a.quality, ReadingQuality::Valid);
     assert_eq!(sensor_b.quality, ReadingQuality::Valid);
     let original = sensor_a.observed_at_ms.expect("acquired radio sample");
@@ -2119,7 +2126,7 @@ fn shared_radio_views(
     );
     assert_eq!(
         (old_a.quality, old_b.quality),
-        (ReadingQuality::Valid, ReadingQuality::Stale)
+        (ReadingQuality::Stale, ReadingQuality::Stale)
     );
     let [(fault_a, fault_door_a), (fault_b, fault_door_b)] = inspect(115, 20_010, 2);
     for quality in [
@@ -2162,7 +2169,7 @@ fn shared_radio_views(
         assert!(!status(SITE.into()).contains("site-action cooling fault="));
     }
     if focus == "fractional" {
-        return (sensor, override_path);
+        return (sensor, port_view);
     }
     let inhibit_a = |enabled| {
         let revision = client.get("/api/v1/health/").body["status"]["active_revision"].clone();
@@ -2212,7 +2219,7 @@ fn shared_radio_views(
     output_a.missing_tx_frame.store(false, Ordering::Release);
     wait_until(|| status(SITE.into()).contains("fan cooling requested-duty=1 fault=false"));
     assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens + 2);
-    (sensor, override_path)
+    (sensor, port_view)
 }
 
 #[track_caller]

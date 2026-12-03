@@ -601,7 +601,7 @@
             "enabled": true,
             "source": "dsp",
             "output": {
-              "source": "sound_chip_gpio",
+              "source": "radio_interface_gpio",
               "pin": [
                 7
               ],
@@ -620,7 +620,7 @@
             "enabled": false,
             "source": "dsp",
             "output": {
-              "source": "sound_chip_gpio",
+              "source": "radio_interface_gpio",
               "pin": [
                 6
               ],
@@ -644,7 +644,7 @@
           "output_a_gain_db": 0,
           "output_b_gain_db": 0,
           "eeprom_enabled": false,
-          "backend": "sound_chip"
+          "backend": "radio_interface"
         },
         "tx": {},
         "rx": {},
@@ -1588,6 +1588,13 @@
     },
     "telemetry": {
       "duck_db": -20,
+      "activity_indicator": {
+        "mode": "tone",
+        "frequency_hz": 880,
+        "timing": {
+          "interval_ms": 1000
+        }
+      },
       "timing": {
         "courtesy_delay_ms": 250,
         "clock_format": 12
@@ -1621,9 +1628,9 @@
           "file": "/var/lib/rpt_advanced/example.wav",
           "speech": {
             "text": "Welcome to the example repeater.",
-            "model": "en_US-lessac-medium.onnx",
+            "model": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx",
             "timing": {
-              "speed_percent": 100
+              "speed": "medium"
             },
             "level_db": 0
           },
@@ -1691,9 +1698,9 @@
         "composed_speech": {
           "speech": {
             "text": "Example message.",
-            "model": "en_US-lessac-medium.onnx",
+            "model": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx",
             "timing": {
-              "speed_percent": 100
+              "speed": "medium"
             },
             "level_db": 0
           },
@@ -1736,9 +1743,9 @@
         "station_id_speech": {
           "speech": {
             "text": "This is N zero C A L L.",
-            "model": "en_US-lessac-medium.onnx",
+            "model": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx",
             "timing": {
-              "speed_percent": 100
+              "speed": "medium"
             },
             "level_db": 0
           },
@@ -1775,9 +1782,9 @@
         "release_tail_speech": {
           "speech": {
             "text": "Example message.",
-            "model": "en_US-lessac-medium.onnx",
+            "model": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx",
             "timing": {
-              "speed_percent": 100
+              "speed": "medium"
             },
             "level_db": 0
           },
@@ -1820,9 +1827,9 @@
         "status_message_speech": {
           "speech": {
             "text": "Example message.",
-            "model": "en_US-lessac-medium.onnx",
+            "model": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx",
             "timing": {
-              "speed_percent": 100
+              "speed": "medium"
             },
             "level_db": 0
           },
@@ -1949,9 +1956,9 @@
           "file": "/var/lib/rpt_advanced/example.wav",
           "speech": {
             "text": "Example message.",
-            "model": "en_US-lessac-medium.onnx",
+            "model": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx",
             "timing": {
-              "speed_percent": 100
+              "speed": "medium"
             }
           },
           "morse": {
@@ -1977,9 +1984,9 @@
         "level_db": -6
       },
       "speech": {
-        "voice": "en_US-lessac-medium.onnx",
+        "voice": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx",
         "timing": {
-          "speed_percent": 100
+          "speed": "medium"
         },
         "level_db": 0
       }
@@ -2603,7 +2610,7 @@
           },
           "signaling": {
             "squelch": {
-              "source": "sound_chip_gpio",
+              "source": "radio_interface_gpio",
               "pin": [
                 1
               ],
@@ -2611,7 +2618,7 @@
               "enabled": true
             },
             "ctcss": {
-              "source": "sound_chip_gpio",
+              "source": "radio_interface_gpio",
               "pin": [
                 3
               ],
@@ -2625,7 +2632,7 @@
           },
           "signaling": {
             "ptt": {
-              "source": "sound_chip_gpio",
+              "source": "radio_interface_gpio",
               "pin": [
                 4
               ],

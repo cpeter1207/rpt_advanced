@@ -32,6 +32,11 @@
           "protected": false,
           "action": "link_status"
         },
+        "disconnect_links": {
+          "command": "*71",
+          "protected": true,
+          "action": "disconnect_all"
+        },
         "disconnect_all": {
           "command": "*806",
           "protected": false,
@@ -70,6 +75,11 @@
           "protected": false,
           "action": "network_status"
         },
+        "reconnect_links": {
+          "command": "*74",
+          "protected": true,
+          "action": "reconnect_all"
+        },
         "reconnect_all": {
           "command": "*816",
           "protected": false,
@@ -101,6 +111,16 @@
           "protected": false,
           "action": "lock_administration"
         },
+        "restart_controller": {
+          "command": "*802",
+          "protected": true,
+          "action": "restart_controller"
+        },
+        "reboot_system": {
+          "command": "*803",
+          "protected": true,
+          "action": "reboot_system"
+        },
         "parrot_enable": {
           "command": "*804",
           "protected": true,
@@ -112,6 +132,16 @@
           "protected": true,
           "action": "set_parrot",
           "enabled": false
+        },
+        "voice_menu": {
+          "command": "*87",
+          "protected": false,
+          "action": "enter_voice_menu"
+        },
+        "exit_voice_menu": {
+          "command": "*88",
+          "protected": false,
+          "action": "exit_voice_menu"
         },
         "pad_test": {
           "command": "*82",
@@ -134,7 +164,7 @@
           "action": "cancel_message"
         },
         "echo_telemetry": {
-          "command": "",
+          "command": "*79",
           "protected": true,
           "action": "set_echo_telemetry"
         },
@@ -142,6 +172,16 @@
           "command": "*6",
           "protected": false,
           "action": "radio"
+        },
+        "phone_dial": {
+          "command": "*680",
+          "protected": true,
+          "action": "phone_dial"
+        },
+        "phone_hangup": {
+          "command": "*681",
+          "protected": true,
+          "action": "phone_hangup"
         },
         "radio_recall_memory_0": {
           "command": "*60",
@@ -269,7 +309,7 @@
           "protected": false,
           "action": "radio",
           "operation": "step",
-          "step_mhz": -0.00002
+          "step_mhz": -2e-05
         },
         "radio_step_714": {
           "command": "*6714",
@@ -290,7 +330,7 @@
           "protected": false,
           "action": "radio",
           "operation": "step",
-          "step_mhz": 0.00002
+          "step_mhz": 2e-05
         },
         "radio_step_716": {
           "command": "*6716",
@@ -498,6 +538,57 @@
           "protected": false,
           "action": "rx_mute_toggle",
           "target": "phone_patch"
+        },
+        "rx_mute_port": {
+          "command": "*900",
+          "protected": true,
+          "action": "rx_mute_toggle",
+          "target": "port"
+        },
+        "rx_mute_peer": {
+          "command": "*901",
+          "protected": true,
+          "action": "rx_mute_toggle",
+          "target": "peer"
+        },
+        "rx_mute_peers": {
+          "command": "*902",
+          "protected": true,
+          "action": "rx_mute_toggle",
+          "target": "peers"
+        },
+        "rx_mute_allstarlink": {
+          "command": "*904",
+          "protected": true,
+          "action": "rx_mute_toggle",
+          "target": "peers",
+          "link_type": "allstarlink"
+        },
+        "rx_mute_echolink": {
+          "command": "*905",
+          "protected": true,
+          "action": "rx_mute_toggle",
+          "target": "peers",
+          "link_type": "echolink"
+        },
+        "rx_mute_webrtc": {
+          "command": "*906",
+          "protected": true,
+          "action": "rx_mute_toggle",
+          "target": "peers",
+          "link_type": "webrtc"
+        },
+        "inhibit_transmit": {
+          "command": "*910",
+          "protected": true,
+          "action": "set_transmit_inhibit",
+          "enabled": true
+        },
+        "allow_transmit": {
+          "command": "*911",
+          "protected": true,
+          "action": "set_transmit_inhibit",
+          "enabled": false
         }
       }
     }

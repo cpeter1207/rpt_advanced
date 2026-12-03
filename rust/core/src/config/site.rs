@@ -11,6 +11,8 @@ pub enum SiteBackend {
     Cm119,
     /// The radio's existing parallel-port owner.
     Parallel,
+    /// Linux serial modem-control signals.
+    Serial,
     /// A Linux GPIO character device, through libgpiod.
     Gpiod,
     /// A Linux hwmon device, through libsensors.

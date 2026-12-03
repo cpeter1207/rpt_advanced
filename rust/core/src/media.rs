@@ -1,6 +1,7 @@
 //! Offline media preparation port. Selection and fallback belong to the controller.
 
 use crate::audio::PcmStreamReader;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -49,6 +50,8 @@ pub struct SpeechRequest<'a> {
 pub struct MediaSource {
     /// Optional file attempted before speech.
     pub file: Option<PathBuf>,
+    /// Configured uploaded sound selected in place of a local path.
+    pub upload: Option<UploadedSound>,
     /// Optional speech fallback after file-open or pre-output failure.
     pub speech: Option<SpeechSource>,
     /// Gain applied only to decoded file/speech output before generated fallbacks.
@@ -57,6 +60,50 @@ pub struct MediaSource {
     pub tone: Option<ToneSource>,
     /// Optional Morse source after all higher-priority sources fail.
     pub morse: Option<MorseSource>,
+}
+
+impl MediaSource {
+    /// Whether the source has either form of configured audio file.
+    pub fn has_file(&self) -> bool {
+        self.file.is_some() || self.upload.is_some()
+    }
+}
+
+/// A bounded uploaded sound, held in memory until decoded by the existing file adapter.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct UploadedSound(Arc<[u8]>);
+
+impl UploadedSound {
+    /// Encoded uploads fit inside the existing 1 MiB JSON request envelope.
+    pub const MAX_BYTES: usize = 704 * 1024;
+
+    /// Check the encoded length, base64 and self-contained audio format signature.
+    /// The native file adapter must still validate the complete decoded stream.
+    pub fn from_base64(text: &str) -> Option<Self> {
+        if text.len() > Self::MAX_BYTES.div_ceil(3) * 4 {
+            return None;
+        }
+        let data = STANDARD.decode(text).ok()?;
+        if data.len() > Self::MAX_BYTES {
+            return None;
+        }
+        let wave = data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE");
+        let mp3 = data.starts_with(b"ID3")
+            || matches!(data.as_slice(), [0xff, header, ..] if header & 0xe0 == 0xe0);
+        (wave || mp3 || data.starts_with(b"fLaC") || data.starts_with(b"OggS"))
+            .then(|| Self(data.into()))
+    }
+
+    /// Exact uploaded bytes for the local native file adapter.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for UploadedSound {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("UploadedSound").finish_non_exhaustive()
+    }
 }
 
 /// Ordered segments sharing one playback lifetime, route and completion outcome.
@@ -100,7 +147,7 @@ pub struct MorseSource {
     pub level_db: i8,
 }
 
-/// Owned Piper-compatible speech request kept off audio callbacks.
+/// Owned speech request kept off audio callbacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechSource {
     /// Literal text.

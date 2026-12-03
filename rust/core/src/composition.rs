@@ -252,7 +252,7 @@ fn validate_sources(
                 let tone_ok = chain.tone.as_ref().is_none_or(|tone| {
                     crate::audio::ToneSequence::new(&tone.sequence, tone.level_db).is_ok()
                 });
-                let ordinary = chain.file.is_some() || speech.is_some();
+                let ordinary = chain.has_file() || speech.is_some();
                 let has_morse = replacement.is_some();
                 tone_ok
                     && (ordinary || chain.tone.is_some() || has_morse)

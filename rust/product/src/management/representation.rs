@@ -53,6 +53,16 @@ impl Api {
         preview: bool,
         access: bool,
     ) -> Result<Self, Fault> {
+        Self::with_service_owners(mount, webrtc, preview, access, false)
+    }
+
+    pub(super) fn with_service_owners(
+        mount: &str,
+        webrtc: bool,
+        preview: bool,
+        access: bool,
+        voice: bool,
+    ) -> Result<Self, Fault> {
         if !mount.starts_with('/')
             || mount.split('/').skip(1).any(|s| {
                 s.is_empty()
@@ -63,7 +73,7 @@ impl Api {
         {
             return Err(Fault::Invalid);
         }
-        let routes = routes::inventory_with_access(webrtc, preview, access);
+        let routes = routes::inventory_with_voice(webrtc, preview, access, voice);
         let openapi = super::openapi::document(mount, &routes);
         Ok(Self {
             mount: mount.to_owned(),
@@ -247,6 +257,11 @@ impl Api {
                         "source",
                         "desired",
                         "request",
+                        "speech-voices",
+                        "access-users",
+                        "access-roles",
+                        "access-role-groups",
+                        "api-keys",
                     ]
                     .contains(&name)
                 {
@@ -262,6 +277,8 @@ impl Api {
                     ("rpt:effective", "/effective/"),
                     ("rpt:status", "/status/"),
                     ("rpt:operations", "/operations/"),
+                    ("rpt:speech-voices", "/speech/voices/"),
+                    ("rpt:rig-control-options", "/rig-control/options/"),
                     ("rpt:changes", "/changes/"),
                     ("rpt:health", "/health/"),
                     ("describedby", "/openapi.json"),
@@ -270,7 +287,14 @@ impl Api {
                     links[rel] = self.href(path);
                 }
                 for (rel, path) in [
+                    (
+                        "rpt:recorded-announcements",
+                        "/voice-messaging/announcements/",
+                    ),
+                    ("rpt:voice-messaging", "/voice-messaging/sessions/"),
                     ("rpt:access-users", "/access/users/"),
+                    ("rpt:access-roles", "/access/roles/"),
+                    ("rpt:access-role-groups", "/access/role-groups/"),
                     ("rpt:api-keys", "/access/api-keys/"),
                 ] {
                     if self.routes.contains_key(path) {
@@ -315,6 +339,11 @@ impl Api {
             Target::Health | Target::Changes => {
                 body["status"] = state(s, live);
                 links["up"] = self.href("/");
+            }
+            Target::RigControlOptions => {
+                body = super::rig_control_options::inventory();
+                links["up"] = self.href("/");
+                links["describedby"] = self.href("/schemas/rig-control-options-response/");
             }
             Target::Operations => {
                 links["up"] = self.href("/");
@@ -413,6 +442,12 @@ impl Api {
                         ));
                     }
                 } else if let Target::Collection(kind) = r.target {
+                    if kind == Kind::Device && r.view == Some(View::Configuration) {
+                        let settings = snapshot.views.result.as_ref().ok();
+                        body["discovered"] = super::devices::inventory(
+                            settings.map(|configuration| &configuration.runtime().devices),
+                        );
+                    }
                     let ids = routes::members(&snapshot.registry, scope, kind, r.view);
                     let items: Vec<_> = ids
                         .iter()

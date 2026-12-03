@@ -2527,12 +2527,13 @@
     "Unkey/inactivity are retained completion causes. Replace hardcoded3000ms and synthetic# completion with configured per-source deadlines and explicit completion reasons."
   ],
   "dtmf_mapping_contract": {
-    "shape": "Canonical action fields plus command and protected; named keys are arbitrary.",
+    "shape": "Canonical action fields plus command, protected, binding_enabled and optional binding_name. The display name inherits independently of the stable mapping key.",
     "schema": "../repeater-management.schema.json#/$defs/effectiveDtmfMapping",
     "raw_tail": "Handler-owned; no interpolation or implicit termination.",
     "macro_alias": {
       "command": "*903",
       "protected": true,
+      "binding_enabled": true,
       "action": "call_macro",
       "macro": "permanent_links"
     },

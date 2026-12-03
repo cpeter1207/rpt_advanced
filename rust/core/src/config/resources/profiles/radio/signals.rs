@@ -8,7 +8,7 @@ use binding::Use;
 use serde_json::Value;
 
 choices!(/// Source of a carrier, tone, code, or push-to-talk signal.
-SignalSource{Dsp=>"dsp",SoundChipGpio=>"sound_chip_gpio",Parallel=>"parallel",Serial=>"serial",KeyDown=>"key_down",External=>"external",Hamlib=>"hamlib",Auto=>"auto",NoActuator=>"none"});
+SignalSource{Dsp=>"dsp",SoundChipGpio=>"radio_interface_gpio",Parallel=>"parallel",Serial=>"serial",KeyDown=>"key_down",External=>"external",Hamlib=>"hamlib",Auto=>"auto",NoActuator=>"none"});
 choices!(/// Carrier noise-filter response.
 NoiseFilter{Standard=>"standard",Alternate=>"alternate"});
 choices!(/// Speech qualification policy.
@@ -466,7 +466,7 @@ pub(super) fn normalize(
         };
         let serial = body.get("source").and_then(Value::as_str) == Some("serial");
         if let Some(source) = body.get("source").and_then(Value::as_str) {
-            let use_pin = matches!(source, "sound_chip_gpio" | "parallel" | "serial");
+            let use_pin = matches!(source, "radio_interface_gpio" | "parallel" | "serial");
             let use_key = source == "key_down";
             if !use_pin {
                 body.remove("pin");

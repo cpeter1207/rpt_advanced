@@ -59,7 +59,12 @@ pub(crate) unsafe fn fixture_engine_with_site(
     let revision = format!("fixture-{}", host.runtime.revision());
     let observed = host.observed_configuration(&revision, &inputs)?;
     let gate = host.runtime.configuration_gate();
-    let engine = Arc::new(Engine::new(services, executor, origin));
+    let engine = Arc::new(Engine::new(
+        services,
+        executor,
+        origin,
+        Arc::clone(&host.media.activity),
+    ));
     engine.management_state.install_gate(gate);
     engine.management_state.fixture_observed(observed);
     *engine.host.lock().unwrap() = Some(host);

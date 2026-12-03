@@ -1,7 +1,7 @@
 //! Provider DTO assembled from effective policy and the command owner's chosen prefix.
 use super::super::{
     AudioBackend, Memory, MemoryMode, MemoryTone, RadioPortProfile, RemoteAccess, RemoteBackend,
-    ScanList, SignalSource,
+    RemoteParallelModel, ScanList, SignalSource,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -126,7 +126,7 @@ struct MemoryRecord {
     state: State,
 }
 impl MemoryRecord {
-    fn from(m: &Memory, p: &RadioPortProfile) -> Self {
+    fn from(m: &Memory, p: &RadioPortProfile, channel: Option<u8>) -> Self {
         let mode = match m.mode {
             MemoryMode::Fm => 1,
             MemoryMode::Am => 2,
@@ -151,7 +151,7 @@ impl MemoryRecord {
                 xit_hz: 0,
                 xit_enabled: false,
                 power_mw: None,
-                channel: None,
+                channel,
                 encode: Signal::from(m.tx_ctcss, p.signals.tx.ctcss.source),
                 decode: Signal::from(m.rx_ctcss, p.signals.rx.ctcss.binding.source),
             },
@@ -167,8 +167,11 @@ impl RadioPortProfile {
         }
         let backend = match r.backend? {
             RemoteBackend::Hamlib => "hamlib",
-            RemoteBackend::ParallelChannel => "parallel_channel",
-            RemoteBackend::ParallelRtx => "parallel_rtx",
+            RemoteBackend::Parallel => match r.parallel_model? {
+                RemoteParallelModel::Rbi1 => "parallel_rbi",
+                RemoteParallelModel::Rtx => "parallel_rtx",
+                RemoteParallelModel::Channel16 => "parallel_channel",
+            },
         };
         let ptt_source = match self.signals.tx.ptt.source {
             SignalSource::Hamlib => "hamlib",
@@ -232,7 +235,15 @@ impl RadioPortProfile {
             memories: self
                 .memories
                 .iter()
-                .map(|m| MemoryRecord::from(m, self))
+                .map(|m| {
+                    let channel =
+                        if r.active_parallel_model() == Some(RemoteParallelModel::Channel16) {
+                            u8::try_from(m.selector - 1).ok()
+                        } else {
+                            None
+                        };
+                    MemoryRecord::from(m, self, channel)
+                })
                 .collect(),
             scan_lists: self
                 .scan_lists

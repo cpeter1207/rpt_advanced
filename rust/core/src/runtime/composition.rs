@@ -7,6 +7,7 @@ use crate::{
     media::{MediaProgram, MediaSource, MorseSource, SpeechSource},
     messages::{
         Daypart, MAX_MESSAGE_BYTES, Message, MessageArgument, MessageCatalog, MessageForms,
+        speech_text_bytes,
     },
     schedule::CivilTime,
     site::{Observation, ReadingQuality},
@@ -66,7 +67,13 @@ impl MessageRecipes {
         section: &str,
         catalog: &MessageCatalog,
     ) {
+        use crate::config::resources::candidate::ResourceKind;
+
         let site = &equipment.settings;
+        let inputs = site
+            .inputs
+            .iter()
+            .filter(|input| equipment.allows(ResourceKind::Input, &input.name));
         for (name, source, selector, unit, precision) in site
             .sensors
             .iter()
@@ -79,7 +86,7 @@ impl MessageRecipes {
                     sensor.precision,
                 )
             })
-            .chain(site.inputs.iter().map(|input| {
+            .chain(inputs.map(|input| {
                 (
                     input.name.as_str(),
                     BindingSource::Input(input.name.clone()),
@@ -225,13 +232,19 @@ impl MessageRecipe {
                             BindingSource::Input(_) if value == 0.0 => "site-input-inactive",
                             BindingSource::Input(_) => "site-input-active",
                             _ => {
+                                let number = format!("{:.*}", usize::from(report.precision), value);
+                                let tts = if catalog.speech_is_english() {
+                                    format!("\u{2062}{number}\u{2069}")
+                                } else {
+                                    format!("\u{2066}{number}\u{2069}")
+                                };
                                 arguments.insert(
                                     "value".into(),
-                                    uniform(&format!(
-                                        "{:.*}",
-                                        usize::from(report.precision),
-                                        value
-                                    )),
+                                    MessageArgument::Forms(MessageForms {
+                                        text: number.clone(),
+                                        tts,
+                                        morse: number,
+                                    }),
                                 );
                                 arguments.insert(
                                     "unit".into(),
@@ -314,6 +327,8 @@ pub struct MessageEventIdentity {
 pub struct MessageValueSnapshot {
     /// Current local civil minute captured by the host.
     pub civil: CivilTime,
+    /// Seconds within that same captured civil minute.
+    pub civil_second: u8,
     /// Node-selected twelve- or twenty-four-hour clock.
     pub time_format: TimeFormat,
     /// Local node identity.
@@ -355,12 +370,17 @@ impl MessageValueSnapshot {
         source: &'a BindingSource,
         catalog: &MessageCatalog,
     ) -> Result<BoundValue<'a>, CompositionError> {
-        TextValues::Playback(self).binding(source, catalog)
+        TextValues::Playback(self, false).binding(source, catalog)
     }
 }
 
 enum TextValues<'a> {
-    Playback(&'a MessageValueSnapshot),
+    Playback(&'a MessageValueSnapshot, bool),
+    Configured {
+        node_key: &'a str,
+        callsign: &'a str,
+        port: &'a MessagePortIdentity,
+    },
     Status {
         site: &'a crate::site::SiteSnapshot,
         clock: super::RuntimeClock,
@@ -386,7 +406,7 @@ impl TextValues<'_> {
         if let BindingSource::Sensor(name) | BindingSource::Input(name) = source {
             let sensor = matches!(source, BindingSource::Sensor(_));
             let value = match self {
-                Self::Playback(values) => (if sensor {
+                Self::Playback(values, _) => (if sensor {
                     &values.sensors
                 } else {
                     &values.inputs
@@ -405,21 +425,27 @@ impl TextValues<'_> {
                     .get(name)
                     .and_then(observed)
                     .map(|&v| MessageArgument::Number(f64::from(v))),
+                Self::Configured { .. } => None,
             }
             .filter(|value| !matches!(value, MessageArgument::Number(n) if !n.is_finite()));
             return match (self, value) {
                 (_, Some(value)) => Ok(BoundValue::Available(value)),
-                (Self::Playback(_), None) => Ok(BoundValue::Unavailable(name)),
-                (Self::Status { .. }, None) => Err(CompositionError::Preparation),
+                (Self::Playback(_, _), None) => Ok(BoundValue::Unavailable(name)),
+                (_, None) => Err(CompositionError::Preparation),
             };
         }
         let (node, callsign, port, event) = match self {
-            Self::Playback(v) => (
+            Self::Playback(v, _) => (
                 Some(v.node.as_str()),
                 v.callsign.as_str(),
                 Some(&v.port),
                 v.event.as_ref(),
             ),
+            Self::Configured {
+                node_key,
+                callsign,
+                port,
+            } => (Some(*node_key), *callsign, Some(*port), None),
             Self::Status {
                 scope,
                 node_key,
@@ -429,7 +455,8 @@ impl TextValues<'_> {
         };
         let calendar = || -> Result<_, CompositionError> {
             match self {
-                Self::Playback(v) => Ok((v.civil.components(), v.time_format)),
+                Self::Playback(v, _) => Ok((v.civil.components(), v.time_format)),
+                Self::Configured { .. } => Err(CompositionError::Preparation),
                 Self::Status { clock, scope, .. } => Ok((
                     clock
                         .civil
@@ -441,10 +468,10 @@ impl TextValues<'_> {
                 )),
             }
         };
-        let forms = match source {
+        let mut forms = match source {
             BindingSource::Sensor(_) | BindingSource::Input(_) => unreachable!(),
             BindingSource::TimeRemaining => {
-                let Self::Playback(values) = self else {
+                let Self::Playback(values, _) = self else {
                     return Err(CompositionError::Preparation);
                 };
                 return values
@@ -454,7 +481,7 @@ impl TextValues<'_> {
                     .ok_or(CompositionError::Preparation);
             }
             BindingSource::Callsign
-                if matches!(self, Self::Status { .. }) && callsign.is_empty() =>
+                if !matches!(self, Self::Playback(_, _)) && callsign.is_empty() =>
             {
                 return Err(CompositionError::Preparation);
             }
@@ -517,20 +544,30 @@ impl TextValues<'_> {
                     )
                     .map_err(|_| CompositionError::Preparation)?
             }
-            BindingSource::Time => {
+            BindingSource::Time | BindingSource::TimeWithSeconds => {
                 let ((_, _, _, _, hour, minute), format) = calendar()?;
+                let second = match (source, self) {
+                    (BindingSource::TimeWithSeconds, Self::Playback(values, _)) => {
+                        Some(values.civil_second)
+                    }
+                    (BindingSource::TimeWithSeconds, Self::Status { clock, .. }) => {
+                        clock.civil.map(|(_, second)| second)
+                    }
+                    _ => None,
+                };
                 let clock = format
-                    .clock(hour.into(), minute.into())
+                    .fragment_forms(hour.into(), minute.into(), second.map(i32::from), catalog)
                     .map_err(|_| CompositionError::Preparation)?;
+                let mut args = BTreeMap::from([
+                    ("clock".into(), MessageArgument::Forms(clock)),
+                    ("hour".into(), MessageArgument::Number(hour.into())),
+                    ("minute".into(), MessageArgument::Number(minute.into())),
+                ]);
+                if let Some(second) = second {
+                    args.insert("second".into(), MessageArgument::Number(second.into()));
+                }
                 catalog
-                    .format_named(
-                        "binding-time",
-                        &BTreeMap::from([
-                            ("clock".into(), uniform(&clock)),
-                            ("hour".into(), MessageArgument::Number(hour.into())),
-                            ("minute".into(), MessageArgument::Number(minute.into())),
-                        ]),
-                    )
+                    .format_named("binding-time", &args)
                     .map_err(|_| CompositionError::Preparation)?
             }
             BindingSource::DayOfWeek => {
@@ -552,10 +589,17 @@ impl TextValues<'_> {
                     .map_err(|_| CompositionError::Preparation)?
             }
             BindingSource::LinkStatus => match self {
-                Self::Playback(v) => v.links.clone(),
+                Self::Playback(v, _) => v.links.clone(),
                 Self::Status { links, .. } => links()?,
+                Self::Configured { .. } => return Err(CompositionError::Preparation),
             },
         };
+        if matches!(self, Self::Playback(_, true) | Self::Configured { .. })
+            && !forms.tts.is_empty()
+            && !forms.tts.starts_with(['\u{2066}', '\u{2067}', '\u{2068}'])
+        {
+            forms.tts = format!("\u{2066}{}\u{2069}", forms.tts);
+        }
         Ok(BoundValue::Available(MessageArgument::Forms(forms)))
     }
 }
@@ -568,7 +612,7 @@ fn uniform(text: &str) -> MessageArgument {
     })
 }
 
-fn spelled(identity: &str) -> String {
+pub(super) fn spelled(identity: &str) -> String {
     identity
         .chars()
         .map(|ch| ch.to_string())
@@ -586,8 +630,8 @@ fn message_forms(
         .as_deref()
         .ok_or(CompositionError::MissingDefinition)?;
     let captured = match values {
-        TextValues::Playback(v) => v.builtin.get(id),
-        TextValues::Status { .. } => None,
+        TextValues::Playback(v, _) => v.builtin.get(id),
+        TextValues::Status { .. } | TextValues::Configured { .. } => None,
     };
     bound_forms(
         &settings.bindings,
@@ -703,9 +747,12 @@ fn spoken_source(
     forms: MessageForms,
     settings: &ResolvedMessageSettings,
 ) -> Result<MediaSource, CompositionError> {
-    if [&forms.text, &forms.tts, &forms.morse]
-        .iter()
-        .any(|text| text.len() > MAX_MESSAGE_BYTES || text.contains('\0'))
+    if forms.text.len() > MAX_MESSAGE_BYTES
+        || forms.morse.len() > MAX_MESSAGE_BYTES
+        || speech_text_bytes(&forms.tts) > MAX_MESSAGE_BYTES
+        || [&forms.text, &forms.tts, &forms.morse]
+            .iter()
+            .any(|text| text.contains('\0'))
     {
         return Err(CompositionError::TooLarge);
     }
@@ -730,6 +777,118 @@ fn spoken_source(
 }
 
 impl Composition {
+    pub(crate) fn uses_clock(&self) -> bool {
+        fn clock(bindings: &BTreeMap<String, BindingSource>) -> bool {
+            bindings
+                .values()
+                .any(|binding| matches!(binding, BindingSource::Time))
+        }
+
+        for segment in self.segments() {
+            match segment {
+                Segment::Message(owner) if clock(&self.settings_for(owner.as_deref()).bindings) => {
+                    return true;
+                }
+                Segment::Fluent { text, .. }
+                | Segment::FluentMedia {
+                    speech: Some(text), ..
+                } if clock(&text.bindings) || clock(&text.inherited_bindings) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Resolve static text and configured bindings with the same renderer as playout.
+    pub(crate) fn static_speech(
+        &self,
+        catalog: &MessageCatalog,
+        port: &crate::config::resources::profiles::ResolvedProtocolPort,
+        identity: &MessagePortIdentity,
+        candidates: &mut Vec<SpeechSource>,
+    ) {
+        let values = TextValues::Configured {
+            node_key: port.key.as_str(),
+            callsign: &port.metadata.callsign,
+            port: identity,
+        };
+        for segment in self.segments() {
+            let owner = match segment {
+                Segment::Message(owner)
+                | Segment::Fluent { owner, .. }
+                | Segment::FluentMedia { owner, .. } => owner,
+            };
+            let settings = self.settings_for(owner.as_deref());
+            let defaults = &settings.speech_defaults;
+            if defaults.voice.is_empty() {
+                continue;
+            }
+            let (mut texts, resolved, bindings) = match segment {
+                Segment::Message(_) => {
+                    let Some(id) = settings.message_id.as_deref() else {
+                        continue;
+                    };
+                    (
+                        catalog.experimental_static_tts(id),
+                        message_forms(settings, &values, catalog),
+                        [
+                            Some(&settings.bindings),
+                            catalog.fallback_bindings.get(id),
+                            catalog.inherited_bindings.get(id),
+                        ],
+                    )
+                }
+                Segment::Fluent { text, .. }
+                | Segment::FluentMedia {
+                    speech: Some(text), ..
+                } => (
+                    catalog.experimental_static_fragment(text),
+                    fragment_forms(
+                        text,
+                        &values,
+                        catalog,
+                        matches!(segment, Segment::Fluent { .. }),
+                    ),
+                    [
+                        Some(&text.bindings),
+                        Some(&text.fallback_bindings),
+                        Some(&text.inherited_bindings),
+                    ],
+                ),
+                Segment::FluentMedia { speech: None, .. } => continue,
+            };
+            if bindings.iter().flatten().any(|binding| !binding.is_empty()) {
+                if let Ok(forms) = resolved {
+                    texts.insert(0, forms.tts);
+                } else {
+                    // A live value can keep the full recipe unresolved while its
+                    // configured identity fragments already have exact cache keys.
+                    texts.extend(bindings.into_iter().flatten().flat_map(|map| {
+                        map.values()
+                            .filter_map(|source| match values.binding(source, catalog) {
+                                Ok(BoundValue::Available(MessageArgument::Forms(forms))) => {
+                                    Some(forms.tts)
+                                }
+                                _ => None,
+                            })
+                    }));
+                }
+            }
+            candidates.extend(
+                texts
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| SpeechSource {
+                        text,
+                        model: defaults.voice.clone().into(),
+                        speed_percent: defaults.speed_percent as u32,
+                        level_db: defaults.level_db as i32,
+                    }),
+            );
+        }
+    }
     /// Check catalog names, required bindings, and fallback forms without capturing live values.
     #[cfg(test)]
     pub(crate) fn validate_catalog(
@@ -873,7 +1032,7 @@ impl Composition {
         self.segments()
             .iter()
             .map(|s| {
-                self.text_part(s, catalog, &TextValues::Playback(values), false)
+                self.text_part(s, catalog, &TextValues::Playback(values, false), false)
                     .map(|(_, forms)| forms)
             })
             .collect()
@@ -894,8 +1053,12 @@ impl Composition {
         for segment in self.segments() {
             let source = match segment {
                 Segment::Message(_) | Segment::Fluent { .. } => {
-                    let (settings, forms) =
-                        self.text_part(segment, catalog, &TextValues::Playback(values), true)?;
+                    let (settings, forms) = self.text_part(
+                        segment,
+                        catalog,
+                        &TextValues::Playback(values, true),
+                        true,
+                    )?;
                     spoken_source(forms, settings)?
                 }
                 Segment::FluentMedia {
@@ -905,13 +1068,21 @@ impl Composition {
                 } => {
                     let mut media = self.settings_for(owner.as_deref()).media.clone();
                     if let (Some(source), Some(text)) = (&mut media.speech, speech) {
-                        source.text =
-                            fragment_forms(text, &TextValues::Playback(values), catalog, false)?
-                                .tts;
+                        source.text = fragment_forms(
+                            text,
+                            &TextValues::Playback(values, true),
+                            catalog,
+                            false,
+                        )?
+                        .tts;
                     }
                     if let (Some(source), Some(text)) = (&mut media.morse, morse) {
-                        let forms =
-                            fragment_forms(text, &TextValues::Playback(values), catalog, true)?;
+                        let forms = fragment_forms(
+                            text,
+                            &TextValues::Playback(values, true),
+                            catalog,
+                            true,
+                        )?;
                         source.text =
                             render::morse(&forms.morse).ok_or(CompositionError::Preparation)?;
                         crate::audio::MorseRenderer::new(
@@ -927,7 +1098,7 @@ impl Composition {
             };
             if let Some(morse) = &source.morse {
                 program.morse.push(morse.clone());
-            } else if source.file.is_some() || source.speech.is_some() {
+            } else if source.has_file() || source.speech.is_some() {
                 complete_morse = false;
             }
             program.primary.push(source);

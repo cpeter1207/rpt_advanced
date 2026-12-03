@@ -1,5 +1,5 @@
 //! HTTP gzip and encoding-specific strong validators for the HAL API.
-use std::io::Write;
+use std::{borrow::Cow, io::Write};
 
 use flate2::{Compression, write::GzEncoder};
 use hyper::{
@@ -44,24 +44,28 @@ pub(super) fn canonical_validators(value: &HeaderValue) -> HeaderValue {
     if !value_text.contains(GZIP_TAG) {
         return value.clone();
     }
-    let canonical = value_text.split(',').map(|part| {
-        let part = part.trim();
-        let digest = part
-            .strip_prefix('"')?
-            .strip_suffix('"')?
-            .strip_suffix(GZIP_TAG)?;
-        (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .then_some(digest)
-    });
     let normalized = value_text
         .split(',')
-        .zip(canonical)
-        .map(|(part, digest)| {
-            digest.map_or_else(|| part.trim().to_owned(), |digest| format!("\"{digest}\""))
-        })
+        .map(|part| canonical_validator(part.trim()))
         .collect::<Vec<_>>()
         .join(", ");
     HeaderValue::from_str(&normalized).unwrap_or_else(|_| value.clone())
+}
+
+/// Translate this server's gzip-specific strong validator to its logical identity.
+pub fn canonical_validator(tag: &str) -> Cow<'_, str> {
+    let digest = tag
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .and_then(|value| value.strip_suffix(GZIP_TAG));
+    match digest {
+        Some(digest)
+            if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Cow::Owned(format!("\"{digest}\""))
+        }
+        _ => Cow::Borrowed(tag),
+    }
 }
 
 pub(super) fn no_transform(headers: &HeaderMap) -> bool {

@@ -888,6 +888,19 @@ pub struct CompiledText {
     pub bindings: BTreeMap<String, BindingSource>,
 }
 
+impl CompiledText {
+    /// Return the checked inline pattern in an eligible catalog language.
+    pub(super) fn pattern_for(&self, language: &LanguageIdentifier) -> Option<&ast::Pattern<&str>> {
+        if !self.languages.contains(language) {
+            return None;
+        }
+        let ast::Entry::Message(message) = self.resource.get_entry(0)? else {
+            return None;
+        };
+        message.value.as_ref()
+    }
+}
+
 impl std::fmt::Debug for CompiledText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CompiledText")

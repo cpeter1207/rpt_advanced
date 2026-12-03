@@ -133,7 +133,11 @@ pub(super) fn resolve(
 ) -> Option<SignalBinding> {
     let mut selected = default.map(|source| SignalBinding {
         source,
-        pins: Vec::new(),
+        pins: if source == SignalSource::Parallel && usage == Use::Ptt {
+            parallel_ptt(interface)
+        } else {
+            Vec::new()
+        },
         scancode: None,
         inverted: false,
     });
@@ -201,15 +205,9 @@ pub(super) fn resolve(
             same.map_or_else(Vec::new, |b| b.pins.clone())
         };
         if source == SignalSource::Parallel && pins.is_empty() {
-            use super::super::{ParallelInput, ParallelOutput};
+            use super::super::ParallelInput;
             pins = match usage {
-                Use::Ptt => interface
-                    .parallel
-                    .outputs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| (*m == ParallelOutput::PushToTalk).then_some(i as u8 + 2))
-                    .collect(),
+                Use::Ptt => parallel_ptt(interface),
                 Use::Squelch | Use::Decode => [10, 12, 13, 15]
                     .into_iter()
                     .zip(interface.parallel.inputs)
@@ -252,4 +250,16 @@ pub(super) fn resolve(
         });
     }
     selected
+}
+
+fn parallel_ptt(interface: &super::super::Interface) -> Vec<u8> {
+    interface
+        .parallel
+        .outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, mode)| {
+            (*mode == super::super::ParallelOutput::PushToTalk).then_some(i as u8 + 2)
+        })
+        .collect()
 }

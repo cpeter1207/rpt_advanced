@@ -41,11 +41,82 @@ fn every_example_has_an_exact_typed_shape_and_persisted_source_policy() {
     }
 }
 #[test]
+fn account_operation_selectors_require_authenticated_management() {
+    let source = CommandSource::Management("operator".into());
+    let invalid = [
+        json!({"action":"pause_permanent_links","link_type":"webrtc"}),
+        json!({"action":"pause_permanent_links","link_type":"echolink","parameter":"2"}),
+        json!({"action":"phone_hangup","parameter":"00000000000000000000000000000000"}),
+    ];
+    for body in invalid {
+        assert!(prepare_runtime_action(&body).is_err());
+    }
+    for body in [
+        json!({"action":"pause_permanent_links","link_type":"echolink"}),
+        json!({"action":"phone_hangup","parameter":"all"}),
+        json!({"action":"phone_hangup","parameter":"aabbccddeeff00112233445566778899"}),
+    ] {
+        let action = prepare_runtime_action(&body).unwrap();
+        assert!(action.check_source(&source).is_ok());
+        assert!(action.check_source(&CommandSource::Receiver).is_err());
+        assert!(prepare_macro_action(&body).is_err());
+    }
+    let legacy = prepare_runtime_action(&json!({"action":"phone_hangup"})).unwrap();
+    assert!(legacy.check_source(&CommandSource::Receiver).is_ok());
+}
+
+#[test]
+fn service_control_has_exact_protected_defaults_and_no_typed_authority() {
+    let language = CommandLanguage::standard();
+    for (name, digits, expected) in [
+        (
+            "restart_controller",
+            "*802",
+            ServiceAction::RestartController,
+        ),
+        ("reboot_system", "*803", ServiceAction::RebootSystem),
+    ] {
+        let matched = language.match_completed(digits).unwrap();
+        assert!(matched.mapping.protected);
+        assert!(matches!(matched.decode(), Ok(Action::Service(action)) if action == expected));
+        assert!(
+            language
+                .match_completed(&format!("{digits}0"))
+                .unwrap()
+                .decode()
+                .is_err()
+        );
+        let action = json!({"action":name});
+        let prepared = prepare_runtime_action(&action).unwrap();
+        for source in [
+            CommandSource::Receiver,
+            CommandSource::Management("operator".into()),
+            CommandSource::Scheduler,
+            CommandSource::Provider,
+            CommandSource::Host,
+        ] {
+            assert!(prepared.check_source(&source).is_err());
+        }
+        assert!(prepare_macro_action(&action).is_err());
+        for value in ["", "1"] {
+            assert!(prepare_runtime_action(&json!({"action":name,"parameter":value})).is_err());
+        }
+        assert!(prepare_runtime_action(&json!({"action":name,"enabled":true})).is_err());
+    }
+}
+
+#[test]
 fn defaults_match_actual_radio_decoder_and_keep_raw_tails() {
     let catalog = CommandLanguage::standard();
     let inventory: Value =
         serde_json::from_str(include_str!("../../../../docs/dtmf-mapping-inventory.json")).unwrap();
-    assert_eq!(catalog.mappings.len(), 78);
+    assert_eq!(
+        catalog.mappings.len(),
+        inventory["canonical_default_mappings"]
+            .as_object()
+            .unwrap()
+            .len()
+    );
     for (key, body) in inventory["canonical_default_mappings"].as_object().unwrap() {
         assert_eq!(
             catalog.mappings[key].command,
@@ -105,6 +176,133 @@ fn final_mapping_and_macro_graph_validate_after_both_layers() {
     for command in ["*70", "A#"] {
         assert!(CommandLanguage::resolve(&json!({}),&json!({"mappings":{"new":{"action":"announce_time","command":command,"protected":false}}})).is_err());
     }
+}
+
+#[test]
+fn disabled_bindings_preserve_digits_and_do_not_compete_for_active_codes() {
+    let site = json!({"mappings":{
+        "status":{"binding_enabled":false},
+        "alternative":{"action":"announce_time","command":"*70","protected":false},
+        "contains_terminator":{"action":"announce_time","command":"B#","protected":false,"binding_enabled":false}
+    }});
+    let empty = json!({});
+    let mut effective = std::collections::BTreeMap::new();
+    let language = CommandLanguage::resolve_with_mappings(&site, &empty, |key, binding| {
+        effective.insert(key.to_owned(), binding.clone());
+    })
+    .unwrap();
+    assert_eq!(effective["status"]["command"], "*70");
+    assert_eq!(effective["status"]["binding_enabled"], false);
+    assert_eq!(effective["alternative"]["binding_enabled"], true);
+    assert_eq!(
+        language.local[0]["mappings"]["status"],
+        json!({"binding_enabled":false})
+    );
+    assert!(matches!(language.match_completed("*70").unwrap().decode(),
+        Ok(Action::Link(command)) if command.action == LinkAction::Time));
+    assert!(language.match_completed("B#").is_none());
+
+    let port = json!({"mappings":{
+        "status":{"action":"last_keyed","command":"A","binding_enabled":"invalid"},
+        "alternative":{"command":"","binding_enabled":true}
+    }});
+    let language = CommandLanguage::resolve_with_mappings(&site, &port, |key, binding| {
+        effective.insert(key.to_owned(), binding.clone());
+    })
+    .unwrap();
+    assert_eq!(effective["status"]["command"], "A");
+    assert_eq!(effective["status"]["action"], "last_keyed");
+    assert_eq!(effective["status"]["binding_enabled"], false);
+    assert!(
+        language
+            .warnings
+            .contains(&LanguageWarning::Invalid("binding_enabled"))
+    );
+    assert!(language.match_completed("A").is_none());
+    assert!(language.match_completed("*70").is_none());
+
+    let mut enabled = port;
+    enabled["mappings"]["status"]["binding_enabled"] = json!(true);
+    let language = CommandLanguage::resolve(&site, &enabled).unwrap();
+    assert!(matches!(language.match_completed("A").unwrap().decode(),
+        Ok(Action::Link(command)) if command.action == LinkAction::LastKeyed));
+    let collision = json!({"mappings":{"status":{"binding_enabled":true}}});
+    assert!(matches!(
+        CommandLanguage::resolve(&site, &collision),
+        Err(LanguageError::CodeCollision)
+    ));
+}
+
+#[test]
+fn dtmf_display_names_keep_the_binding_key_and_inherit_across_action_changes() {
+    let unicode = "📻".repeat(63);
+    let site = json!({"mappings":{
+        "status":{"binding_name":"  Net status  "},
+        "radio_set_tone_2":{"binding_name":"Signal control"},
+        "time":{"binding_name":unicode}
+    }});
+    let mut port = json!({"mappings":{
+        "status":{"action":"last_keyed"},
+        "radio_set_tone_2":{"operation":"status", "detail":"short"}
+    }});
+    let mut effective = std::collections::BTreeMap::new();
+    fn resolve(
+        site: &Value,
+        port: &Value,
+        names: &mut std::collections::BTreeMap<String, Value>,
+    ) -> CommandLanguage {
+        CommandLanguage::resolve_with_mappings(site, port, |key, binding| {
+            names.insert(key.to_owned(), binding.clone());
+        })
+        .unwrap()
+    }
+    let language = resolve(&site, &port, &mut effective);
+    assert_eq!(
+        language.local[0]["mappings"]["status"]["binding_name"],
+        "Net status"
+    );
+    assert_eq!(effective["status"]["binding_name"], "Net status");
+    assert_eq!(effective["status"]["command"], "*70");
+    assert_eq!(effective["status"]["action"], "last_keyed");
+    assert_eq!(
+        effective["radio_set_tone_2"]["binding_name"],
+        "Signal control"
+    );
+    assert_eq!(effective["radio_set_tone_2"]["operation"], "status");
+    assert!(effective["radio_set_tone_2"].get("direction").is_none());
+    assert_eq!(effective["time"]["binding_name"], unicode);
+    assert!(!effective.contains_key("Net status"));
+    assert!(effective["disconnect"].get("binding_name").is_none());
+
+    for invalid in [
+        json!("  "),
+        json!(7),
+        json!("\u{0000}hidden"),
+        json!("📻".repeat(64)),
+    ] {
+        port["mappings"]["status"]["binding_name"] = invalid;
+        let language = resolve(&site, &port, &mut effective);
+        assert_eq!(effective["status"]["binding_name"], "Net status");
+        assert!(
+            language.local[1]["mappings"]["status"]
+                .get("binding_name")
+                .is_none()
+        );
+        assert!(
+            language
+                .warnings
+                .contains(&LanguageWarning::Invalid("binding_name"))
+        );
+    }
+    port["mappings"]["status"]["binding_name"] = json!("Local status");
+    let language = resolve(&site, &port, &mut effective);
+    assert_eq!(effective["status"]["binding_name"], "Local status");
+    assert_eq!(
+        language.local[1]["mappings"]["status"]["binding_name"],
+        "Local status"
+    );
+    assert!(matches!(language.match_completed("*70").unwrap().decode(),
+        Ok(Action::Link(command)) if command.action == LinkAction::LastKeyed));
 }
 
 #[test]
@@ -199,7 +397,31 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
         generation: Arc::new(host.control().work().unwrap()),
         source: CommandSource::Receiver,
         requires_grant: false,
+        authorization: None,
     };
+    {
+        let revision = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let mut user = ctx.clone();
+        user.source = CommandSource::Management("operator".into());
+        user.authorization = Some(Arc::new(CommandAuthorization::new(
+            Arc::clone(&revision),
+            1,
+            |action| matches!(action, Action::Link(command) if command.action == LinkAction::Status),
+        )));
+        let read = lang.match_completed("*70").unwrap();
+        let mutation = lang.match_completed("*350001").unwrap();
+        assert!(read.admit(&user, false, true, true).is_ok());
+        assert!(matches!(
+            mutation.admit(&user, true, true, true),
+            Err(ActionError::SourceOnly)
+        ));
+        assert!(mutation.admit(&ctx, false, true, false).is_ok());
+        revision.store(2, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            read.admit(&user, false, true, true),
+            Err(ActionError::SourceOnly)
+        ));
+    }
     {
         let secret_test = "*5806492#";
         let prepared = prepare_runtime_action(
@@ -754,4 +976,123 @@ fn prepared_and_admitted_arguments_keep_their_redacted_owners() {
     let copy = digits.clone();
     assert!(std::ptr::eq(digits.as_ptr(), copy.as_ptr()));
     assert_eq!(format!("{copy:?}"), "ProtectedOperand([redacted])");
+}
+
+#[test]
+fn telemetry_enable_action_preserves_exact_members_and_requires_an_explicit_state() {
+    let action = |kind, enabled| json!({"action":"set_telemetry_enabled","kind":kind,"name":"net-id","enabled":enabled});
+    for kind in ["identifier", "announcement", "tail"] {
+        for enabled in [false, true] {
+            let body = action(kind, enabled);
+            assert!(prepare_macro_action(&body).is_ok());
+            let mut missing = body.clone();
+            missing.as_object_mut().unwrap().remove("enabled");
+            assert!(prepare_macro_action(&missing).is_err());
+            let mut extra = body;
+            extra["parameter"] = json!("other-key");
+            assert!(prepare_macro_action(&extra).is_err());
+        }
+    }
+    assert!(prepare_macro_action(&action("courtesy", true)).is_err());
+}
+
+#[test]
+fn factory_commands_use_unoccupied_link_phone_and_control_codes() {
+    let language = CommandLanguage::standard();
+    for (digits, expected) in [
+        ("*71", LinkAction::DisconnectAll),
+        ("*74", LinkAction::ReconnectAll),
+        ("*792", LinkAction::EchoTelemetry),
+    ] {
+        let matched = language.match_completed(digits).unwrap();
+        assert!(matched.mapping.protected);
+        assert!(matches!(matched.decode(), Ok(Action::Link(c)) if c.action == expected));
+    }
+    assert!(language.match_completed("*794").unwrap().decode().is_err());
+    let dial = language.match_completed("*68000123").unwrap();
+    assert!(dial.mapping.protected);
+    assert_eq!(dial.parameter, "00123");
+    assert!(matches!(dial.decode(), Ok(Action::PhoneDial(n)) if n.as_str() == "00123"));
+    let hangup = language.match_completed("*681").unwrap();
+    assert!(hangup.mapping.protected);
+    assert!(matches!(
+        hangup.decode(),
+        Ok(Action::PhoneHangup(PhoneHangupTarget::UniqueOutgoing))
+    ));
+
+    for (digits, expected) in [
+        ("*902", None),
+        ("*904", Some(crate::link::ProtocolId::AllStarLink)),
+        ("*905", Some(crate::link::ProtocolId::EchoLink)),
+        ("*906", Some(crate::link::ProtocolId::WebRtc)),
+    ] {
+        let matched = language.match_completed(digits).unwrap();
+        assert!(matched.mapping.protected);
+        assert!(matches!(
+            matched.decode(),
+            Ok(Action::Mute(MuteTarget::Peers(protocol))) if protocol == expected
+        ));
+    }
+    for digits in ["*900", "*90133009999", "*910", "*911"] {
+        let matched = language.match_completed(digits).unwrap();
+        assert!(matched.mapping.protected);
+        assert!(matched.decode().is_ok(), "{digits}");
+    }
+}
+
+#[test]
+fn additional_factory_commands_yield_to_authored_prefixes_in_both_layers() {
+    let site = json!({"mappings":{
+        "existing_phone":{"command":"*6801","action":"phone_dial","protected":false},
+        "existing_status":{"command":"*74","action":"link_status","protected":false},
+        "phone_dial":{"binding_name":"Call by phone"}
+    }});
+    let port = json!({"mappings":{
+        "existing_control":{"command":"*90","action":"message","protected":false}
+    }});
+    let language = CommandLanguage::resolve(&site, &port).unwrap();
+    for (key, digits) in [
+        ("phone_dial", "*680"),
+        ("reconnect_links", "*74"),
+        ("rx_mute_port", "*900"),
+    ] {
+        assert_eq!(language.mappings[key].command, digits);
+        assert!(!language.mappings[key].binding_enabled, "{key}");
+    }
+    let dial = language.match_completed("*68011234").unwrap();
+    assert_eq!(dial.parameter, "1234");
+    assert!(!dial.mapping.protected);
+    assert!(matches!(
+        language.match_completed("*74").unwrap().decode(),
+        Ok(Action::Link(c)) if c.action == LinkAction::Status
+    ));
+    assert!(matches!(
+        language.match_completed("*905").unwrap().decode(),
+        Ok(Action::Link(c)) if c.action == LinkAction::Message
+    ));
+    assert!(language.mappings["phone_hangup"].binding_enabled);
+}
+
+#[test]
+fn additional_factory_commands_respect_the_authored_terminator() {
+    let language = CommandLanguage::standard();
+    let additional = ["disconnect_links", "reconnect_links", "echo_telemetry"];
+    let disabled: serde_json::Map<String, Value> = language
+        .mappings
+        .iter()
+        .filter(|(key, m)| m.command.contains('7') && !additional.contains(&key.as_str()))
+        .map(|(key, _)| (key.clone(), json!({"binding_enabled":false})))
+        .collect();
+    let mut site = json!({"terminator":"7","mappings":disabled});
+    let port = json!({});
+    let language = CommandLanguage::resolve(&site, &port).unwrap();
+    assert_eq!(language.terminator, '7');
+    for key in additional {
+        assert!(!language.mappings[key].binding_enabled);
+    }
+    site["mappings"]["disconnect_links"] = json!({"binding_enabled":true});
+    assert!(matches!(
+        CommandLanguage::resolve(&site, &port),
+        Err(LanguageError::CodeCollision)
+    ));
 }

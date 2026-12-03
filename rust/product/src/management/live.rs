@@ -34,6 +34,8 @@ pub(crate) struct Port {
         [Option<crate::status_meter::Measurement>; crate::status_meter::LOCAL_TAP_COUNT],
     pub(crate) peers: Vec<Peer>,
     pub(crate) link_retries: Vec<Peer>,
+    pub(crate) allstarlink_permanent_paused: bool,
+    pub(crate) echolink_permanent_paused: bool,
     pub(crate) webrtc: BTreeMap<Id, WebRtcObservation>,
     pub(crate) calls: Vec<Call>,
     pub(crate) phone_progress: BTreeMap<String, (u64, Value)>,
@@ -155,6 +157,29 @@ pub(crate) struct Registration {
 }
 
 impl Domain {
+    /// Publish protocol-level holds independently of registration availability.
+    pub(super) fn registration_status(
+        &self,
+        port: Id,
+        account: Id,
+        kind: Kind,
+    ) -> Option<(Option<u64>, Value)> {
+        let registration = self.registrations.get(&(port, account));
+        let pause = self.ports.get(&port).and_then(|port| match kind {
+            Kind::Allstarlink => Some(port.allstarlink_permanent_paused),
+            Kind::Echolink => Some(port.echolink_permanent_paused),
+            _ => None,
+        });
+        if registration.is_none() && pause.is_none() {
+            return None;
+        }
+        let mut value = registration.map_or_else(|| json!({"state":"unavailable"}), |r| json!(r));
+        if let Some(paused) = pause {
+            value["permanent_links_paused"] = json!(paused);
+        }
+        Some((registration.map(|r| r.generation), value))
+    }
+
     pub(super) fn page(
         &self,
         id: Id,
@@ -195,8 +220,10 @@ impl Domain {
             target,
             Target::Member(Kind::Allstarlink | Kind::Echolink | Kind::PhonePatch)
         ) {
-            let registration = id.and_then(|id| self.registrations.get(&(port_id, id)));
-            return json!({"registration": registration.map(|r| json!(r)).unwrap_or_else(|| json!({"state":"unavailable"}))});
+            let registration = id
+                .and_then(|id| self.registration_status(port_id, id, kind))
+                .map_or_else(|| json!({"state":"unavailable"}), |(_, value)| value);
+            return json!({"registration": registration});
         }
         let port = self.ports.get(&port_id);
         match kind {

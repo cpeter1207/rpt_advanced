@@ -434,6 +434,114 @@ fn hamlib_controls_keep_data_lossless_and_limits_use_integral_hz_and_milliwatts(
 }
 
 #[test]
+fn parallel_control_preserves_saved_backends_and_projects_the_selected_device_and_model() {
+    use rpt_advanced_core::config::resources::profiles::radio::{
+        ParallelOutput::{High, Low, PushToTalk, Unassigned},
+        SignalSource,
+    };
+    let memory = json!({"frequency":146.94,"mode":"FM",
+        "offset":{"enabled":false,"direction":"plus","frequency":0},
+        "tx_ctcss":{"enabled":false,"frequency":100},
+        "rx_ctcss":{"enabled":false,"frequency":100}});
+    for (control, model, device, private_backend, channel) in [
+        (
+            json!({"backend":"parallel","parallel":{"model":"16-channel","device":"/dev/parport2"}}),
+            "16-channel",
+            "/dev/parport2",
+            "parallel_channel",
+            json!(0),
+        ),
+        (
+            json!({"backend":"parallel","parallel":{"model":"rtx","device":"/dev/parport3"}}),
+            "rtx",
+            "/dev/parport3",
+            "parallel_rtx",
+            Value::Null,
+        ),
+        (
+            json!({"backend":"parallel","parallel":{"model":"rbi-1","device":"/dev/parport4"}}),
+            "rbi-1",
+            "/dev/parport4",
+            "parallel_rbi",
+            Value::Null,
+        ),
+        (
+            json!({"backend":"parallel_channel"}),
+            "16-channel",
+            "/dev/parport7",
+            "parallel_channel",
+            json!(0),
+        ),
+        (
+            json!({"backend":"parallel_rtx"}),
+            "rtx",
+            "/dev/parport7",
+            "parallel_rtx",
+            Value::Null,
+        ),
+    ] {
+        let mut control = control;
+        control["enabled"] = json!(true);
+        with_port(
+            &[
+                (true, Kind::Control, Some(control)),
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({"parallel":{"device":"/dev/parport7"}})),
+                ),
+                (true, Kind::Radio, Some(json!({"startup_memory":1}))),
+                (
+                    true,
+                    Kind::Limits,
+                    Some(json!({"modes":["FM"],"rx_ranges_mhz":[[144,148]]})),
+                ),
+                (
+                    true,
+                    Kind::Memories,
+                    Some(json!({"entries":[memory.clone(),memory.clone()]})),
+                ),
+            ],
+            |c| {
+                let profiles = c.resolve_radio_profiles().unwrap();
+                let local = &profiles.local(id(3)).unwrap().configuration;
+                assert_eq!(local["backend"], "parallel");
+                assert_eq!(local["parallel"]["model"], model);
+                let port = profiles.port(id(2)).unwrap();
+                assert_eq!(port.interface.parallel.device, device);
+                if device != "/dev/parport7" {
+                    assert_eq!(port.interface.parallel.base_address, u32::from(u16::MAX));
+                }
+                let expected = match model {
+                    "16-channel" => [
+                        Unassigned, Unassigned, Unassigned, Unassigned, High, High, High, High,
+                    ],
+                    "rtx" => [
+                        Low, Low, Low, PushToTalk, Low, Unassigned, Unassigned, Unassigned,
+                    ],
+                    _ => [
+                        Low, Low, Unassigned, Unassigned, Unassigned, Unassigned, Unassigned,
+                        Unassigned,
+                    ],
+                };
+                assert_eq!(port.interface.parallel.outputs, expected);
+                if model == "rtx" {
+                    assert_eq!(port.signals.tx.ptt.source, SignalSource::Parallel);
+                    assert_eq!(port.signals.tx.ptt.pins, [5]);
+                    assert!(!port.signals.tx.ptt.inverted);
+                }
+                let dto = serde_json::to_value(port.remote_settings("376").unwrap()).unwrap();
+                assert_eq!(dto["backend"], private_backend);
+                assert_eq!(dto["memories"][0]["state"]["channel"], channel);
+                if model == "16-channel" {
+                    assert_eq!(dto["memories"][1]["state"]["channel"], 1);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn remote_projection_applies_offset_once_and_carries_safe_unestablished_power() {
     with_port(
         &[
@@ -1250,6 +1358,73 @@ fn dedicated_serial_bindings_preserve_dte_names_and_fall_back_on_wrong_pin_direc
                 w.warning,
                 rpt_advanced_core::config::resources::ResourceWarning::InvalidValue("pin")
             )));
+        },
+    );
+}
+
+#[test]
+fn site_equipment_reuses_the_active_parallel_bank_and_cannot_write_its_ptt() {
+    use rpt_advanced_core::config::{
+        OutputSettings, ResolvedSiteSettings, SiteBackend, SiteEndpoint,
+        resources::profiles::radio::ParallelOutput,
+    };
+    use std::collections::BTreeMap;
+
+    with_port(
+        &[
+            (
+                true,
+                Kind::Interface,
+                Some(json!({"parallel":{"device":"/dev/parport7"}})),
+            ),
+            (
+                true,
+                Kind::TxSignaling,
+                Some(json!({"ptt":{"source":"parallel","pin":[3]}})),
+            ),
+        ],
+        |candidate| {
+            for (pin, allowed) in [("3", false), ("4", true)] {
+                let mut radio = candidate.resolve_radio_profiles().unwrap();
+                let site = ResourceScope::Site(id(1));
+                let mut acquisition = BTreeMap::from([(
+                    site,
+                    ResolvedSiteSettings {
+                        outputs: vec![OutputSettings {
+                            name: "relay".into(),
+                            enabled: true,
+                            endpoint: Some(SiteEndpoint {
+                                backend: SiteBackend::Parallel,
+                                device: "/dev/parallel-alias".into(),
+                                channel: pin.into(),
+                            }),
+                            interface: None,
+                            active_high: true,
+                            startup_on: false,
+                            safe_on: false,
+                            pulse_ms: 100,
+                        }],
+                        ..ResolvedSiteSettings::default()
+                    },
+                )]);
+                let converted =
+                    radio.borrow_equipment_pins(&mut acquisition, &Default::default(), |a, b| {
+                        a == "/dev/parport7" && b == "/dev/parallel-alias"
+                    });
+                assert_eq!(converted.is_ok(), allowed, "pin {pin}");
+                let settings = &radio.port(id(2)).unwrap().interface.parallel.outputs;
+                assert_eq!(settings[1], ParallelOutput::PushToTalk);
+                if allowed {
+                    let output = &acquisition[&site].outputs[0];
+                    assert!(output.endpoint.is_none());
+                    assert_eq!(output.interface.as_ref().unwrap().port, id(2));
+                    assert_eq!(
+                        output.interface.as_ref().unwrap().property,
+                        "/parallel/pins/4"
+                    );
+                    assert_eq!(settings[2], ParallelOutput::Low);
+                }
+            }
         },
     );
 }

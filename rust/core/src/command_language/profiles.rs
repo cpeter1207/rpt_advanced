@@ -254,6 +254,24 @@ fn normalize_radio(
     });
     true
 }
+const MAPPING_METADATA: [&str; 4] = ["command", "protected", "binding_enabled", "binding_name"];
+// Additional factory codes yield to existing site or port mappings.
+const ADDITIONAL_DEFAULTS: &[&str] = &[
+    "echo_telemetry",
+    "disconnect_links",
+    "reconnect_links",
+    "phone_dial",
+    "phone_hangup",
+    "rx_mute_port",
+    "rx_mute_peer",
+    "rx_mute_peers",
+    "rx_mute_allstarlink",
+    "rx_mute_echolink",
+    "rx_mute_webrtc",
+    "inhibit_transmit",
+    "allow_transmit",
+];
+
 fn mapping_layer(
     key: &str,
     parent: &Obj,
@@ -267,7 +285,19 @@ fn mapping_layer(
         return Err(LanguageError::SourcePolicy);
     }
     let mut sparse = incoming.clone();
-    for key in ["command", "protected"] {
+    if let Some(value) = sparse.get_mut("binding_name") {
+        if let Some(name) = value
+            .as_str()
+            .map(str::trim)
+            .filter(|name| named(name) && !name.chars().any(char::is_control))
+        {
+            *value = Value::String(name.to_owned());
+        } else {
+            sparse.remove("binding_name");
+            w.push(LanguageWarning::Invalid("binding_name"));
+        }
+    }
+    for key in ["command", "protected", "binding_enabled"] {
         let valid = |v: &Value| {
             if key == "command" {
                 v.as_str()
@@ -309,14 +339,14 @@ fn mapping_layer(
         || selector.is_some_and(|k| sparse.get(k).is_some_and(|v| Some(v) != parent.get(k)));
     if changed {
         inherited.retain(|k, _| {
-            matches!(k.as_str(), "command" | "protected") || !changed_action && k == "action"
+            MAPPING_METADATA.contains(&k.as_str()) || !changed_action && k == "action"
         });
     }
     let mut candidate = inherited.clone();
     merge(&mut candidate, &sparse);
     if selected(&candidate).is_none() && changed && selected(parent).is_some() {
         // A bad discriminator cannot reinterpret dependent fields under the old variant.
-        sparse.retain(|k, _| matches!(k.as_str(), "command" | "protected"));
+        sparse.retain(|k, _| MAPPING_METADATA.contains(&k.as_str()));
         inherited = parent.clone();
         candidate = inherited.clone();
         merge(&mut candidate, &sparse);
@@ -334,7 +364,8 @@ fn mapping_layer(
             w,
         );
         sparse.retain(|k, _| {
-            let ok = matches!(k.as_str(), "action" | "command" | "protected")
+            let ok = k == "action"
+                || MAPPING_METADATA.contains(&k.as_str())
                 || fields.contains(&k.as_str());
             if !ok {
                 w.push(LanguageWarning::Unknown);
@@ -418,6 +449,15 @@ impl CommandLanguage {
         Self::resolve(&serde_json::json!({}), &serde_json::json!({}))
             .expect("valid canonical command defaults")
     }
+    /// The private menu keeps decimal mailbox numbers, PINs and choices enterable.
+    /// Mapped enter and exit commands always use the normal command boundary.
+    pub fn voice_terminator(&self) -> char {
+        if self.terminator.is_ascii_digit() {
+            '#'
+        } else {
+            self.terminator
+        }
+    }
     /// Resolve two command projections after all JSON Patch operations. Named resources
     /// are supplied under macros by the in-memory registry adapter only.
     pub(crate) fn resolve(site: &Value, port: &Value) -> Result<Self, LanguageError> {
@@ -440,6 +480,7 @@ impl CommandLanguage {
             local: Default::default(),
         };
         let mut mappings = DEFAULTS.clone();
+        let mut authored_mappings = BTreeSet::new();
         let mut keys = BTreeSet::new();
         for (i, layer) in [site, port].into_iter().enumerate() {
             let o = layer.as_object().ok_or(LanguageError::Incomplete)?;
@@ -462,6 +503,15 @@ impl CommandLanguage {
                         .and_then(Value::as_object)
                         .unwrap_or(&empty);
                     let (merged, sparse) = mapping_layer(key, base, o, w)?;
+                    let authored_code = sparse.contains_key("command")
+                        || sparse.get("binding_enabled").and_then(Value::as_bool) == Some(true);
+                    let authored_action = !ADDITIONAL_DEFAULTS.contains(&key.as_str())
+                        && sparse
+                            .keys()
+                            .any(|field| !MAPPING_METADATA.contains(&field.as_str()));
+                    if authored_code || authored_action {
+                        authored_mappings.insert(key.as_str());
+                    }
                     mappings.insert(key.clone(), Value::Object(merged));
                     clean.insert(key.clone(), Value::Object(sparse));
                 }
@@ -502,8 +552,31 @@ impl CommandLanguage {
         if keys.iter().any(|key| !result.macros.contains_key(key)) {
             return Err(LanguageError::Incomplete);
         }
+        let authored_codes: Vec<_> = authored_mappings
+            .iter()
+            .map(|key| &mappings[*key])
+            .filter(|mapping| mapping["binding_enabled"].as_bool() != Some(false))
+            .filter_map(|mapping| mapping["command"].as_str())
+            .filter(|code| !code.is_empty())
+            .map(str::to_owned)
+            .collect();
+        // Preserve an authored command and the arguments it already accepts.
+        for &key in ADDITIONAL_DEFAULTS {
+            if authored_mappings.contains(key) {
+                continue;
+            }
+            let default = mappings.get_mut(key).expect("factory binding");
+            let code = default["command"].as_str().expect("factory command");
+            if code.contains(result.terminator)
+                || authored_codes
+                    .iter()
+                    .any(|authored| authored.starts_with(code) || code.starts_with(authored))
+            {
+                default["binding_enabled"] = Value::Bool(false);
+            }
+        }
         let mut codes = BTreeSet::new();
-        for (key, obj) in mappings {
+        for (key, mut obj) in mappings {
             let m = Mapping::prepare(&key, &obj).map_err(|e| {
                 if e == ActionError::SourceOnly {
                     LanguageError::SourcePolicy
@@ -511,7 +584,7 @@ impl CommandLanguage {
                     LanguageError::Incomplete
                 }
             })?;
-            if !m.command.is_empty()
+            if m.active()
                 && (m.command.contains(result.terminator) || !codes.insert(m.command.clone()))
             {
                 return Err(LanguageError::CodeCollision);
@@ -521,6 +594,7 @@ impl CommandLanguage {
             {
                 return Err(LanguageError::MissingMacro);
             }
+            obj["binding_enabled"] = Value::Bool(m.binding_enabled);
             mapping(&key, &obj);
             result.mappings.insert(key, m);
         }
@@ -531,7 +605,7 @@ impl CommandLanguage {
     pub fn match_completed<'a>(&'a self, digits: &'a str) -> Option<Completed<'a>> {
         self.mappings
             .values()
-            .filter(|m| !m.command.is_empty() && digits.starts_with(&m.command))
+            .filter(|m| m.active() && digits.starts_with(&m.command))
             .max_by_key(|m| m.command.len())
             .map(|m| Completed {
                 mapping: m,
@@ -608,7 +682,8 @@ impl CommandLanguage {
                     continue;
                 };
                 match &m.mapping.decoder {
-                    Decoder::Administration(true) | Decoder::Fixed(Action::PadTest) => {
+                    Decoder::Administration(true)
+                    | Decoder::Fixed(Action::PadTest | Action::VoiceMenu { .. }) => {
                         return Err(LanguageError::SourcePolicy);
                     }
                     Decoder::Administration(false) if !m.parameter.is_empty() => {
@@ -750,6 +825,7 @@ impl CommandLanguage {
                             | "muting"
                             | "admin"
                             | "regeneration"
+                            | "voice_menu"
                     )
                 })
                 .map(|_| LanguageWarning::Unknown),

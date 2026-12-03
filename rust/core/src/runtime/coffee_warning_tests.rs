@@ -3,8 +3,15 @@ use super::*;
 const START_WARNING: &str = "warn_start_handiham_radio_club_net";
 const END_WARNING: &str = "warn_end_handiham_radio_club_net";
 
-fn warning_configuration() -> Arc<crate::config::resources::generation::RuntimeConfiguration> {
+fn warning_configuration(
+    restart_recovery: bool,
+) -> Arc<crate::config::resources::generation::RuntimeConfiguration> {
     let mut rows = replacement_resources().to_vec();
+    for (_, kind, _, fields) in &mut rows {
+        if *kind == ResourceKind::Event {
+            fields["restart_recovery"] = restart_recovery.into();
+        }
+    }
     let (_, _, _, handi) = rows
         .iter_mut()
         .find(|row| row.2 == "handiham_radio_club_net")
@@ -123,7 +130,7 @@ fn warning_admission_and_delayed_dial_do_not_keep_coffee_connected() {
                 reject_end_warning: reject_warning,
             };
             let mut rt = station_fixture::start(
-                warning_configuration(),
+                warning_configuration(true),
                 &media,
                 adapter,
                 |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
@@ -269,5 +276,90 @@ fn warning_admission_and_delayed_dial_do_not_keep_coffee_connected() {
     assert_eq!(
         middle_offers, [0; 4],
         "the Blind Hams route must stay held across the intervening warning and Handi start"
+    );
+}
+
+#[test]
+fn forecasts_the_exact_localized_countdown_for_a_scheduled_warning() {
+    let media = WarningMedia {
+        messages: Default::default(),
+        reject_end_warning: false,
+    };
+    let runtime = station_fixture::start(
+        warning_configuration(true),
+        &media,
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        at(10, 58, 0, 0),
+    )
+    .unwrap();
+    let upcoming = at(10, 59, 0, 0);
+    let countdown = runtime.forecast_clock_speech(upcoming);
+    assert!(media.messages.lock().unwrap().is_empty());
+    let actual = countdown
+        .iter()
+        .find(|source| {
+            source
+                .text
+                .contains("Connecting to Handiham Radio Club Net in ")
+        })
+        .unwrap();
+    assert!(actual.text.contains("\u{2068}"));
+    assert!(actual.text.contains("minute\u{2069}"));
+    let one_second_before_start = at(10, 59, 59, 0);
+    let later = runtime.forecast_clock_speech(one_second_before_start);
+    assert!(
+        later
+            .iter()
+            .any(|source| source.text.contains("second\u{2069}"))
+    );
+    assert_eq!(
+        actual.model,
+        std::path::Path::new("/usr/lib/piper-tts/voices/en_US-lessac-high.onnx")
+    );
+}
+
+#[test]
+fn scheduled_warning_repeats_the_countdown_capture_only_when_held_before_audio() {
+    let media = WarningMedia {
+        messages: Default::default(),
+        reject_end_warning: false,
+    };
+    let mut runtime = station_fixture::start(
+        warning_configuration(false),
+        &media,
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        at(10, 58, 59, 0),
+    )
+    .unwrap();
+    let warning_time = at(10, 59, 0, 0);
+    runtime.tick_links(warning_time);
+    let (effect, receipt) = runtime
+        .advance_commands(PORT, warning_time)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(effect, LinkEffect::None));
+    receipt.settle(true);
+    assert!(media.messages.lock().unwrap()[0].contains("minute\u{2069}"));
+    let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+    let mut owner = tx.acquire().unwrap();
+    let actual = at(10, 59, 30, 0);
+    let mut played = false;
+    for _ in 0..35 {
+        let mut output = [0.0; 960];
+        owner
+            .state()
+            .controller
+            .process_audio(false, false, &[], &mut output);
+        played |= output.iter().any(|sample| *sample > 0.0);
+        runtime.prepare_messages(actual);
+    }
+    assert!(played);
+    let messages = media.messages.lock().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(
+        messages[1].contains("30 seconds"),
+        "late playback kept the earlier countdown: {messages:?}"
     );
 }

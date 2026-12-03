@@ -4,7 +4,7 @@ mod http;
 mod review_tests;
 mod status;
 mod trust;
-pub use self::http::OriginPolicy;
+pub use self::http::{OriginPolicy, canonical_validator};
 pub use status::{
     STATUS_MAX_HZ, STATUS_METER_RATES, StatusMeter, StatusPublisher, StatusResyncReason,
     StatusStream, same_status_observation,

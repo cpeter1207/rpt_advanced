@@ -342,15 +342,33 @@ impl Host {
             return Err(RuntimeError::Rejected);
         }
         if reply.phone_authenticated() {
-            let node = self.runtime.node(local).ok_or(RuntimeError::MissingNode)?;
-            let links = node.links();
-            let mut ready = links.expire_connection_digits(reply, digit.received);
-            if let Some(outcome) =
-                links.phone_digit(source, digit.symbol, digit.received, reply.clone())
-            {
-                ready.push(outcome);
+            #[cfg(target_os = "linux")]
+            if self.private_voice_phone_digit(source, digit.symbol, digit.received, clock) {
+                return Ok(());
             }
-            for outcome in ready {
+            let ready = self
+                .runtime
+                .node(local)
+                .ok_or(RuntimeError::MissingNode)?
+                .links()
+                .expire_connection_digits(reply, digit.received);
+            if !ready.is_empty() {
+                for outcome in ready {
+                    self.immediate(local, LinkEffect::Digit(outcome), clock)?;
+                }
+                // Inactivity can enter the private menu before this new symbol.
+                #[cfg(target_os = "linux")]
+                if self.private_voice_phone_digit(source, digit.symbol, digit.received, clock) {
+                    return Ok(());
+                }
+            }
+            if let Some(outcome) = self
+                .runtime
+                .node(local)
+                .ok_or(RuntimeError::MissingNode)?
+                .links()
+                .phone_digit(source, digit.symbol, digit.received, reply.clone())
+            {
                 self.immediate(local, LinkEffect::Digit(outcome), clock)?;
             }
             return Ok(());
@@ -405,6 +423,8 @@ impl Host {
             .runtime
             .modular_configuration()
             .ok_or(RuntimeError::Rejected)?;
+        #[cfg(target_os = "linux")]
+        let voice_access = self.voice_authentication_access();
         let result = {
             let local = self
                 .phone_calls
@@ -438,6 +458,10 @@ impl Host {
                     {
                         return None;
                     }
+                    #[cfg(target_os = "linux")]
+                    if !super::voice::account_current(voice_access.as_deref(), record) {
+                        return None;
+                    }
                     credentials.get(id, CredentialSlot::Pin)
                 },
                 (mailbox, pin),
@@ -456,6 +480,22 @@ impl Host {
         }
         #[cfg(target_os = "linux")]
         self.collect_phone_status_edges(clock.now_ms);
+        #[cfg(target_os = "linux")]
+        if result == PhoneLogin::Authenticated {
+            let local = self
+                .phone_calls
+                .local(source, reply)
+                .ok_or(RuntimeError::Rejected)?
+                .to_owned();
+            let port: ResourceId = local.parse().map_err(|_| RuntimeError::Rejected)?;
+            if !self.voice_phone_mailbox_current(port, source, reply) {
+                self.retire_phone(source);
+                return Ok(PhoneLogin::Closed);
+            }
+            if self.voice_after_phone_login(&local, reply, clock)? {
+                return Ok(result);
+            }
+        }
         let prompt = match result {
             PhoneLogin::Authenticated => PhoneAuthenticationPrompt::Authenticated,
             PhoneLogin::Retry => PhoneAuthenticationPrompt::Retry,
@@ -467,12 +507,6 @@ impl Host {
         if let Err(error) = self.prepare_login_prompt(source, reply, prompt) {
             self.retire_phone(source);
             return Err(error);
-        }
-        if result == PhoneLogin::Authenticated
-            && self.phone_calls.attach_radio(source, reply).is_err()
-        {
-            self.retire_phone(source);
-            return Err(RuntimeError::Rejected);
         }
         Ok(result)
     }

@@ -80,6 +80,29 @@ impl Host {
             )
     }
 
+    /// Authorize against the actual output declaration while retaining the invoking port.
+    fn may_write_equipment_output(&self, caller: &str, owner: &str, name: &str) -> bool {
+        let Some(domain) = self.runtime.modular_configuration() else {
+            return true;
+        };
+        let (Ok(caller), Ok(owner)) = (caller.parse(), owner.parse()) else {
+            return false;
+        };
+        if caller == domain.registry.site_id() {
+            return true;
+        }
+        domain.scopes.contains_key(&ResourceScope::Port(caller))
+            && domain
+                .registry
+                .by_id(owner)
+                .and_then(|binding| domain.scopes.get(&binding.scope))
+                .is_some_and(|scope| {
+                    scope
+                        .equipment
+                        .allows_port(caller, ResourceKind::Output, name)
+                })
+    }
+
     fn apply_equipment_command(
         &mut self,
         local: &str,
@@ -97,6 +120,27 @@ impl Host {
             // Extrema and per-port protection are logical view state.
             _ => local.to_owned(),
         };
+        let requesting_scope = caller.map_or(local, |(name, _)| name);
+        let allowed = match &command {
+            SiteCommand::Output { name, .. } => {
+                self.may_write_equipment_output(requesting_scope, &target, name)
+            }
+            SiteCommand::Fan { name, .. } => {
+                let output = self
+                    .runtime
+                    .site_controller(&target)
+                    .and_then(|site| site.fan_output(name))
+                    .map(str::to_owned);
+                output.is_none_or(|output| {
+                    let owner = self.declaration(&target, ResourceKind::Output, &output);
+                    self.may_write_equipment_output(requesting_scope, &owner, &output)
+                })
+            }
+            _ => true,
+        };
+        if !allowed {
+            return Err(SiteError::Unavailable);
+        }
         let actuator = match &command {
             SiteCommand::Fan { name, .. } => Some((name.clone(), ResourceKind::Fan)),
             SiteCommand::Output { name, .. } => Some((name.clone(), ResourceKind::Output)),
@@ -156,6 +200,9 @@ impl Host {
             }
             let node = self.runtime.node(&scope_name(*scope));
             for ((kind, key), (binding, _)) in &view.equipment.effective {
+                if *kind == ResourceKind::Input && !view.equipment.allows(*kind, key.as_str()) {
+                    continue;
+                }
                 let owner = match kind {
                     ResourceKind::Alarm | ResourceKind::Output | ResourceKind::Fan => binding.scope,
                     _ => *scope,
@@ -417,7 +464,16 @@ impl Host {
         lease.status.transmit_observation(now_ms)
     }
 
-    fn site_output(&mut self, local: &str, name: &str, demand: f64) -> Result<(), SiteError> {
+    fn site_output(
+        &mut self,
+        caller: &str,
+        local: &str,
+        name: &str,
+        demand: f64,
+    ) -> Result<(), SiteError> {
+        if !self.may_write_equipment_output(caller, local, name) {
+            return Err(SiteError::Unavailable);
+        }
         let result = if self.site_radio.output_status(local, name).is_some() {
             self.site_radio.output(local, name, demand)
         } else {
@@ -451,7 +507,7 @@ impl Host {
                     continue;
                 }
                 SiteEffect::Output { name, on } => {
-                    let result = self.site_output(local, &name, f64::from(on));
+                    let result = self.site_output(radio, local, &name, f64::from(on));
                     (name, result)
                 }
                 SiteEffect::Fan { name, duty } => {
@@ -462,7 +518,7 @@ impl Host {
                         .map(str::to_owned);
                     let result = output.ok_or(SiteError::UnknownName).and_then(|output| {
                         let owner = self.declaration(local, ResourceKind::Output, &output);
-                        self.site_output(&owner, &output, duty)
+                        self.site_output(radio, &owner, &output, duty)
                     });
                     (name, result)
                 }
@@ -724,7 +780,12 @@ fn scope_observations(
             result.sensors.insert(sensor.name.clone(), value.clone());
         }
     }
-    for input in view.settings.inputs.iter().filter(|i| i.enabled) {
+    for input in view
+        .settings
+        .inputs
+        .iter()
+        .filter(|i| i.enabled && view.allows(ResourceKind::Input, &i.name))
+    {
         if let Some(binding) =
             view.acquisition_owner(ResourceKind::Input, &PortKey::new(&input.name))
             && let Some(value) = physical

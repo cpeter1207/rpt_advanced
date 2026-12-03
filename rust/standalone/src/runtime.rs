@@ -39,6 +39,7 @@ pub struct ProductRuntime {
     host: Option<HostServicesOwner>,
     providers: Option<Box<crate::providers::ProviderSet>>,
     product_stopped: bool,
+    service_request: Option<unsafe extern "C" fn() -> u32>,
 }
 
 impl ProductRuntime {
@@ -94,8 +95,17 @@ impl ProductRuntime {
         if status == 0 {
             host.open_asl();
         }
+        let service_request = if status == 0
+            && std::env::var_os("RPT_ADVANCED_SERVICE_ACTIONS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            providers.service_request_reader()
+        } else {
+            None
+        };
         Ok((
             Self {
+                service_request,
                 stop,
                 reload,
                 reload_poll,
@@ -105,6 +115,17 @@ impl ProductRuntime {
             },
             status == 0,
         ))
+    }
+
+    /// Poll the opt-in Product extension while its DSO and host are retained.
+    pub(crate) fn service_exit(&self) -> Option<std::process::ExitCode> {
+        let read = self.service_request?;
+        // SAFETY: the Product3 library owns the callback until stop releases the provider set.
+        match unsafe { read() } {
+            1 => Some(75.into()),
+            2 => Some(76.into()),
+            _ => None,
+        }
     }
 
     /// Begin or poll the bounded trusted-host submission without blocking signal handling.
@@ -146,6 +167,7 @@ impl ProductRuntime {
         if self.host.as_mut().is_some_and(|host| !host.join_asl()) {
             return Err(RuntimeError::Stop);
         }
+        self.service_request = None;
         self.host.take();
         self.providers.take();
         Ok(())
@@ -186,6 +208,7 @@ mod tests {
     #[test]
     fn managed_reload_keeps_pending_receipt_and_stop_retries_keep_host() {
         let mut runtime = ProductRuntime {
+            service_request: None,
             reload: pending,
             reload_poll: complete,
             stop: reject,
@@ -193,6 +216,25 @@ mod tests {
             providers: None,
             product_stopped: false,
         };
+        assert_eq!(runtime.service_exit(), None);
+        extern "C" fn restart() -> u32 {
+            1
+        }
+        extern "C" fn reboot() -> u32 {
+            2
+        }
+        extern "C" fn unknown() -> u32 {
+            90
+        }
+        for (read, expected) in [
+            (restart as unsafe extern "C" fn() -> u32, Some(75.into())),
+            (reboot, Some(76.into())),
+            (unknown, None),
+        ] {
+            runtime.service_request = Some(read);
+            assert_eq!(runtime.service_exit(), expected);
+        }
+        runtime.service_request = Some(reboot);
         assert_eq!(runtime.working_reload(false), Ok(true));
         assert_eq!(runtime.working_reload(true), Ok(false));
         runtime.reload_poll = reject;
@@ -203,6 +245,7 @@ mod tests {
         runtime.stop = complete;
         assert_eq!(runtime.stop(), Ok(()));
         assert!(runtime.host.is_none());
+        assert_eq!(runtime.service_exit(), None);
         runtime.stop = reject;
         assert_eq!(runtime.stop(), Ok(()));
     }

@@ -52,8 +52,10 @@ pub enum Error {
     Offer,
     /// No translator path is available.
     Translation,
-    /// Channel read returned no frame.
+    /// Channel terminated without a confirmed remote hangup.
     Hangup,
+    /// The linked peer explicitly ended its call.
+    RemoteHangup,
     /// Voice payload, format or bounded sample count is invalid.
     InvalidFrame,
     /// Asterisk rejected a PTT change.

@@ -238,6 +238,17 @@ fn settings(p: &RadioPortProfile, prefix: &str) -> Result<Vec<u8>> {
     let code =
         |c: DigitalCode| json!({"value":c.code,"polarity":if c.inverted{"inverted"}else{"normal"}});
     let mut root = serde_json::to_value(&p.processing).map_err(|_| PreparationError::Limit)?;
+    if p.tx_audio.preemphasis.enabled && p.processing.voice_telemetry.is_none() {
+        // The fixed TX preemphasis stage runs in the typed voice graph. Keep
+        // the rest of that graph neutral when no processing role was authored.
+        root["voice_telemetry"] = json!({
+            "enabled": false,
+            "input_gain_db": 0.0,
+            "output_gain_db": 0.0,
+            "peak_limiter": {"enabled": false},
+            "transmit_tail": {"bandpass_enabled": false}
+        });
+    }
     root["station"] = json!({
         "channel_enabled":p.metadata.enabled,"eeprom_enabled":p.interface.audio.eeprom_enabled,
         "parallel_port":{"device":par.device,"base_address":par.base_address,"output_assignments":output,"input_assignments":input},
@@ -361,5 +372,76 @@ fn settings(p: &RadioPortProfile, prefix: &str) -> Result<Vec<u8>> {
         Err(PreparationError::Limit)
     } else {
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::station;
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+
+    #[test]
+    fn typed_station_preparation_retains_preemphasis_without_optional_voice_processing() {
+        for (enabled, authored) in [
+            (false, None),
+            (true, None),
+            (
+                true,
+                Some(json!({
+                    "enabled":false,
+                    "input_gain_db":2.0,
+                    "bandpass":{"enabled":true,"highpass_hz":200.0,"lowpass_hz":5000.0}
+                })),
+            ),
+        ] {
+            let mut fields = json!({"preemphasis":{"enabled":enabled,"corner_hz":1.0}});
+            if let Some(processing) = authored {
+                fields["processing"] = processing;
+            }
+            let prepared = station::prepare(
+                &[(station::LOCAL, "selected", json!({}))],
+                &[(station::LOCAL, ResourceKind::TxAudio, "", fields)],
+            );
+            let profile = prepared
+                .runtime()
+                .radio
+                .port(station::LOCAL.parse().unwrap())
+                .unwrap();
+            let expected = profile
+                .processing
+                .voice_telemetry
+                .as_ref()
+                .map(|role| serde_json::to_value(role).unwrap())
+                .or_else(|| {
+                    enabled.then(|| {
+                        json!({
+                            "enabled":false,
+                            "input_gain_db":0.0,
+                            "output_gain_db":0.0,
+                            "peak_limiter":{"enabled":false},
+                            "transmit_tail":{"bandpass_enabled":false}
+                        })
+                    })
+                });
+            with_request(profile, "6", |request| {
+                // SAFETY: with_request keeps the complete template and settings span live through this call.
+                let (native, settings) = unsafe {
+                    (
+                        &*request.station,
+                        std::slice::from_raw_parts(
+                            request.settings,
+                            request.settings_length as usize,
+                        ),
+                    )
+                };
+                let payload: serde_json::Value = serde_json::from_slice(settings).unwrap();
+                assert_eq!(native.transmit_preemphasis, u32::from(enabled));
+                assert_eq!(native.transmit_preemphasis_corner_hz, 1.0);
+                assert_eq!(payload.get("voice_telemetry"), expected.as_ref());
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }

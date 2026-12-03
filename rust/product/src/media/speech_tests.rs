@@ -1,0 +1,156 @@
+use super::*;
+
+#[test]
+fn fragment_plan_restores_contextual_pauses_and_keeps_units_reusable() {
+    let parts = fragments(
+        "Ready. Node \u{2066}5,0,6,3,1,5\u{2069} at \u{2066}oh one\u{2063}oh five\u{2069}.",
+    );
+    let heard: Vec<_> = parts
+        .iter()
+        .map(|part| (part.text.as_str(), part.pause_ms))
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            ("Ready.", 0),
+            ("Node", 200),
+            ("5", 50),
+            ("0", 100),
+            ("6", 100),
+            ("3", 100),
+            ("1", 100),
+            ("5", 100),
+            ("at", 50),
+            ("oh one", 50),
+            ("oh five", 100),
+        ]
+    );
+    assert_eq!(pause_samples(16_000, 200, 100), 3_200);
+    assert!(pause_samples(16_000, 200, 75) > 3_200);
+    assert!(pause_samples(16_000, 200, 125) < 3_200);
+}
+
+#[test]
+fn clock_audio_expires_at_the_wall_clock_boundary() {
+    let valid_from = 120;
+    let valid_until = 180;
+    assert!(!valid_at(Some((valid_from, valid_until)), 119));
+    assert!(valid_at(Some((valid_from, valid_until)), 120));
+    assert!(valid_at(Some((valid_from, valid_until)), 179));
+    assert!(!valid_at(Some((valid_from, valid_until)), 180));
+    assert!(valid_at(None, i64::MAX));
+}
+
+#[test]
+fn trims_cached_speech_without_modifying_internal_silence() {
+    let trimmed = trim(vec![0.0, 0.001, 0.15, 0.0, -0.18, 0.0]);
+    assert_eq!(trimmed, [0.15, 0.0, -0.18]);
+}
+
+#[test]
+fn numeric_meter_uses_static_cardinals_and_decimal_digits() {
+    let parts = fragments("Battery. \u{2062}-123.09\u{2069} volts.");
+    let names: Vec<_> = parts.iter().map(|part| part.text.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Battery.", "minus", "one", "hundred", "23", "point", "zero", "nine", "volts."
+        ]
+    );
+}
+
+#[test]
+fn warmed_clock_entry_is_reused_through_validity_then_physically_retired() {
+    let cache = SpeechCache::default();
+    let model = Path::new("voice.onnx");
+    let clip = Clip {
+        rate: 16000,
+        samples: Arc::from([0.2, 0.3]),
+    };
+    let voice = DiskCache::voice_key(model);
+    let timed = Key::new(voice, 100, "next minute", Some((120, 180)));
+    let permanent = Key::new(voice, 100, "one", None);
+    cache.insert(timed, clip.clone());
+    cache.insert(permanent, clip);
+    assert!(cache.lookup(timed, 120).is_some());
+    assert!(cache.lookup(timed, 180).is_none());
+    cache.expire(180);
+    assert!(
+        cache
+            .entries
+            .lock()
+            .unwrap()
+            .pcm
+            .keys()
+            .all(|key| key.1.is_none())
+    );
+    assert!(cache.lookup(permanent, i64::MAX).is_some());
+}
+
+#[test]
+fn configured_station_identifiers_share_the_static_letter_and_digit_clips() {
+    let parts = |value: &str| {
+        fragments(value)
+            .into_iter()
+            .map(|part| part.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(parts("K G zero B P"), ["K", "G", "0", "B", "P"]);
+    assert_eq!(parts("KG0BP"), ["K", "G", "0", "B", "P"]);
+    assert_eq!(
+        parts("K,G,0,B,P,/,R"),
+        ["K", "G", "0", "B", "P", "slash", "R"]
+    );
+}
+
+#[test]
+fn countdown_uses_the_same_cardinal_clips_as_warm_static_speech() {
+    let parts = fragments("Warning in \u{2068}1 minute, and 50 seconds\u{2069}.");
+    let heard: Vec<_> = parts
+        .iter()
+        .map(|part| (part.text.as_str(), part.period))
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            ("Warning in", None),
+            ("1", Some(1)),
+            ("minute", Some(1)),
+            ("and", Some(1)),
+            ("50", Some(1)),
+            ("seconds", Some(1))
+        ]
+    );
+}
+
+#[test]
+fn restart_reuses_configured_pcm_and_leaves_transient_audio_in_memory() {
+    let root = std::env::temp_dir().join(format!("rptadv-layered-speech-{}", std::process::id()));
+    let cache = SpeechCache::default();
+    cache.use_disk(root.clone());
+    let model = Path::new("test-configured-model.onnx");
+    let voice = DiskCache::voice_key(model);
+    let configured = Key::new(voice, 100, "configured station name", None);
+    let clock = Key::new(voice, 100, "this minute only", Some((120, 180)));
+    let live = Key::new(voice, 100, "transient operator response", None);
+    let clip = Clip {
+        rate: 16_000,
+        samples: Arc::from([0.25, -0.3]),
+    };
+    for key in [configured, clock, live] {
+        cache.insert(key, clip.clone());
+    }
+    cache.persist(configured, model, voice, &clip);
+    cache.persist(clock, model, voice, &clip);
+    assert!(cache.lookup(clock, 120).is_some());
+    assert!(cache.lookup(live, 120).is_some());
+
+    let reopened = SpeechCache::default();
+    reopened.use_disk(root.clone());
+    let retained = reopened.lookup(configured, 121).unwrap();
+    assert_eq!(retained.rate, clip.rate);
+    assert_eq!(retained.samples, clip.samples);
+    assert!(reopened.lookup(clock, 121).is_none());
+    assert!(reopened.lookup(live, 121).is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}

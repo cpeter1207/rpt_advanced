@@ -628,6 +628,7 @@ fn management_only_executor_has_no_radio_generation_or_revision_before_adoption(
                 crate::fixture::control_descriptor(),
                 rptadv_file_adapter::rptadv_file_adapter_descriptor().cast(),
                 rptadv_speech_adapter::rptadv_speech_adapter_descriptor().cast(),
+                None,
             )
         }
     };

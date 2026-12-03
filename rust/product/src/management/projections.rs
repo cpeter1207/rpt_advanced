@@ -90,8 +90,16 @@ impl PreparedConfiguration {
             out.local
                 .insert(local.binding.id, local.configuration.clone());
         }
-        let radio = candidate
-            .resolve_radio_profiles()
+        let devices = candidate.equipment_devices().map_err(|_| Fault::Conflict)?;
+        for (binding, fields) in devices.declarations {
+            out.effective
+                .insert((binding.scope, binding.id), Value::Object(fields.clone()));
+            out.local.insert(binding.id, fields);
+        }
+        out.warnings
+            .extend(devices.warnings.into_iter().map(Diagnostic::Resource));
+        let mut radio = candidate
+            .resolve_radio_profiles_with_devices(&devices.devices, super::devices::same_device)
             .map_err(|_| Fault::Conflict)?;
         out.warnings.extend(
             radio
@@ -135,9 +143,18 @@ impl PreparedConfiguration {
             if let Some(v) = &m.language {
                 fields["language"] = json!(v)
             }
+            let mut effective = json!({
+                "name": e.name, "inherit_from": parent(e.inherit_from),
+                "enabled": e.enabled, "callsign": e.callsign, "language": e.language,
+            });
+            if scope == site {
+                let multiport = json!(candidate.multiport());
+                fields["multiport"] = multiport.clone();
+                effective["multiport"] = multiport;
+            }
             out.local
                 .insert(id, fields.as_object().expect("metadata object").clone());
-            out.effective.insert((scope,id),json!({"name":e.name,"inherit_from":parent(e.inherit_from),"enabled":e.enabled,"callsign":e.callsign,"language":e.language}));
+            out.effective.insert((scope, id), effective);
             radio::scope(&mut out, scope, &radio)?;
             let (asl, echo, phone, proxy) = match scope {
                 Scope::Site(_) => {
@@ -192,6 +209,9 @@ impl PreparedConfiguration {
                     "directory_file":s.directory_file,"lookup_method":match s.lookup_method{LinkLookupMethod::Both=>"both",LinkLookupMethod::Dns=>"dns",LinkLookupMethod::File=>"file"},
                     "iax":{"local_port":s.local_port,"timing":{"registration_interval_s":s.registration_interval_s}},
                     "status_post":{"timing":{"interval_s":s.status_post_interval_s}}});
+                if let Some(contents) = &s.directory_file_contents {
+                    public["directory_file_contents"] = Value::from(contents.as_ref());
+                }
                 public["static_nodes"] = Value::Object(
                     s.static_nodes
                         .iter()
@@ -474,8 +494,17 @@ impl PreparedConfiguration {
                 if let Some(v) = event.sequence_number {
                     body["sequence_number"] = json!(v);
                 }
-                if let Some((_, key)) = &event.replace_permanent {
-                    body["replace_permanent"] = json!(key.as_str());
+                if let Some(name) = events.names.get(&event.binding.id) {
+                    body["name"] = json!(name);
+                }
+                if !event.replace_permanent.is_empty() {
+                    body["replace_permanent"] = json!(
+                        event
+                            .replace_permanent
+                            .iter()
+                            .map(|(_, key)| key.as_str())
+                            .collect::<Vec<_>>()
+                    );
                 }
                 out.effective.insert((scope, event.binding.id), body);
             }
@@ -505,13 +534,72 @@ impl PreparedConfiguration {
             equipment::ScopedEquipment::validate_owners(scopes.values().map(|s| &s.equipment))
                 .map_err(|_| Fault::Conflict)?;
         }
-        let acquisition = equipment::ScopedEquipment::acquisition_plan(
+        let mut acquisition = equipment::ScopedEquipment::acquisition_plan(
             scopes
                 .iter()
                 .filter(|entry| active(*entry))
                 .map(|(_, s)| &s.equipment),
         )
         .map_err(|_| Fault::Conflict)?;
+        super::devices::coalesce_aliases(
+            &mut acquisition,
+            &devices.devices,
+            super::devices::device_number,
+        )?;
+        let direct_serial = acquisition.values().any(|settings| {
+            settings
+                .inputs
+                .iter()
+                .filter(|pin| pin.enabled)
+                .filter_map(|pin| pin.endpoint.as_ref())
+                .chain(
+                    settings
+                        .outputs
+                        .iter()
+                        .filter(|pin| pin.enabled)
+                        .filter_map(|pin| pin.endpoint.as_ref()),
+                )
+                .any(|pin| pin.backend == rpt_advanced_core::config::SiteBackend::Serial)
+        });
+        if direct_serial
+            && registry
+                .port_keys()
+                .filter_map(|(_, id)| radio.port(id))
+                .any(|port| {
+                    use rpt_advanced_core::config::resources::profiles::radio::{
+                        RemoteBackend, SignalSource,
+                    };
+                    let rig = &port.remote;
+                    let cat = rig.enabled && rig.backend == Some(RemoteBackend::Hamlib)
+                        || port.signals.tx.ptt.source == SignalSource::Hamlib;
+                    port.metadata.enabled
+                        && cat
+                        && (rig.hamlib_model.as_deref() != Some("RIG_MODEL_DUMMY")
+                            && rig.hamlib_device().is_none()
+                            || ["rig_pathname", "ptt_pathname", "dcd_pathname"]
+                                .into_iter()
+                                .filter_map(|name| rig.hamlib_options.get(name))
+                                .any(|path| {
+                                    std::fs::metadata(path).is_err()
+                                        && !path.rsplit_once(':').is_some_and(|(host, port)| {
+                                            !host.is_empty()
+                                                && !host.contains('/')
+                                                && port
+                                                    .parse::<u16>()
+                                                    .is_ok_and(|number| number != 0)
+                                        })
+                                }))
+                })
+        {
+            return Err(Fault::Conflict);
+        }
+        radio
+            .borrow_equipment_pins(
+                &mut acquisition,
+                &devices.devices,
+                super::devices::same_device,
+            )
+            .map_err(|_| Fault::Conflict)?;
         out.add_sources(registry);
         let runtime = Arc::new(RuntimeConfiguration {
             registry: registry.clone(),
@@ -519,6 +607,7 @@ impl PreparedConfiguration {
             protocols: profiles,
             scopes,
             acquisition,
+            devices: devices.devices,
         });
         Ok(Self {
             public: out,

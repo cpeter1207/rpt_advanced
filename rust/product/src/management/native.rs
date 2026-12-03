@@ -199,6 +199,10 @@ impl NativeRuntime {
 
 impl Runtime for NativeRuntime {
     type Prepared = Prepared;
+
+    fn user_activity(&self) -> Option<crate::media::ActivityGuard> {
+        Some(self.engine.media_activity.begin())
+    }
     #[cfg(test)]
     fn before_final_inspection(&self) {
         if let Some(checkpoint) = self.final_inspection_fixture.lock().unwrap().take() {
@@ -290,6 +294,21 @@ impl Runtime for NativeRuntime {
     fn maintenance(&self, grant: Arc<super::maintenance::Grant>, intent: Invocation) -> Effect {
         self.engine.dispatch_maintenance(grant, intent)
     }
+    fn supports_speech_model_uploads(&self) -> bool {
+        super::speech_voices::installed_upload_support()
+    }
+    fn verify_speech_model(
+        &self,
+        model: &std::path::Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), Fault> {
+        let media = self
+            .engine
+            .run(|host| Ok(host.media.clone()))
+            .map_err(|_| Fault::Unavailable)?;
+        super::speech_voices::probe(&media, model, cancelled)
+    }
+
     fn supports_radio_preview(&self) -> bool {
         self.engine.supports_radio_preview()
     }

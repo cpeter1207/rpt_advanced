@@ -26,8 +26,10 @@ use std::{
 
 #[derive(Default)]
 struct RuntimeFixture {
+    validate_message_uploads: AtomicBool,
     preview_enabled: AtomicBool,
     preview_updates: Mutex<Vec<bool>>,
+    preview_transmit: Mutex<Option<(bool, bool)>>,
     hold: AtomicBool,
     contend: Mutex<Option<std::path::PathBuf>>,
     release_competitor: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -61,6 +63,23 @@ struct RuntimeFixture {
     dispatched: std::sync::atomic::AtomicUsize,
 }
 impl Runtime for RuntimeFixture {
+    fn supports_speech_model_uploads(&self) -> bool {
+        true
+    }
+    fn verify_speech_model(&self, model: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), Fault> {
+        // The HTTP review exercises transactional upload and sees the actual staged bytes.
+        // Native model admission and fallback are covered at the Sherpa adapter boundary.
+        if cancelled() {
+            return Err(Fault::Unavailable);
+        }
+        let staged = fs::read(model).map_err(|_| Fault::Invalid)?;
+        if staged == b"abcdef" {
+            Ok(())
+        } else {
+            Err(Fault::Invalid)
+        }
+    }
+
     fn supports_radio_preview(&self) -> bool {
         self.preview_enabled.load(Ordering::Acquire)
     }
@@ -77,9 +96,13 @@ impl Runtime for RuntimeFixture {
         {
             return Err(Fault::Conflict);
         }
-        if let Some(configuration) = configuration {
-            assert!(configuration.runtime().radio.port(port).is_some());
-        }
+        *self.preview_transmit.lock().unwrap() = configuration.map(|configuration| {
+            let profile = configuration.runtime().radio.port(port).unwrap();
+            (
+                profile.tx_audio.preemphasis.enabled,
+                profile.processing.voice_telemetry.is_some(),
+            )
+        });
         self.preview_updates
             .lock()
             .unwrap()
@@ -91,6 +114,20 @@ impl Runtime for RuntimeFixture {
     }
     type Prepared = String;
     fn prepare(&self, configuration: &PreparedConfiguration, rev: &str) -> Result<String, Fault> {
+        if self.validate_message_uploads.load(Ordering::Acquire) {
+            let media = crate::media::NativeMediaPreparer::new(
+                Path::new("ffmpeg"),
+                Path::new("unused"),
+                30_000,
+            )
+            .map_err(|_| Fault::Unavailable)?;
+            media
+                .validate_message_uploads(configuration.runtime(), None)
+                .map_err(|err| match err {
+                    rpt_advanced_core::runtime::RuntimeError::Config(_) => Fault::Invalid,
+                    _ => Fault::Unavailable,
+                })?;
+        }
         for (_, id) in configuration.runtime().registry.port_keys() {
             configuration
                 .runtime()
@@ -264,6 +301,18 @@ impl Client<'_> {
         body: Option<&Value>,
         browser: Option<&str>,
     ) -> Reply {
+        self.send_as_account(method, path, cond, body, browser, None)
+    }
+
+    fn send_as_account(
+        &self,
+        method: &str,
+        path: &str,
+        cond: Option<(&str, &str)>,
+        body: Option<&Value>,
+        browser: Option<&str>,
+        username: Option<&str>,
+    ) -> Reply {
         let mut c = Command::new("curl");
         let certificate = if browser.is_some() { "nginx" } else { "cli" };
         c.args([
@@ -297,6 +346,12 @@ impl Client<'_> {
                 &format!("X-Rpt-Advanced-Oidc-Subject: {subject}"),
             ]);
         }
+        if let Some(username) = username {
+            c.args([
+                "--header",
+                &format!("X-Rpt-Advanced-Linux-Username: {username}"),
+            ]);
+        }
         if let Some(proxy) = self.proxy {
             c.args([
                 "--user",
@@ -308,6 +363,9 @@ impl Client<'_> {
             .arg(format!("X-CSRF-Token: {}", proxy.csrf));
         }
         if let Some((k, v)) = cond {
+            if k == "Accept-Encoding" {
+                c.arg("--compressed");
+            }
             c.arg("--header").arg(format!("{k}: {v}"));
         }
         if let Some(v) = body {
@@ -376,7 +434,11 @@ impl Client<'_> {
             {
                 return;
             }
-            assert!(Instant::now() < until, "activation did not finish");
+            assert!(
+                Instant::now() < until,
+                "activation did not finish: {:?}",
+                r.body["status"]
+            );
             thread::sleep(Duration::from_millis(4));
         }
     }
@@ -460,6 +522,75 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
         [true, true, false]
     );
     assert_eq!(client.get(&section).body, saved.body);
+
+    // Removing a port override in preview must inherit the site's disabled
+    // preemphasis while retaining the rest of the port's authored TX graph.
+    let tx = format!("{port}tx/audio/");
+    let processing = json!({"enabled":true,"input_gain_db":0,"output_gain_db":0});
+    let saved_config = json!({
+        "preemphasis":{"enabled":true,"corner_hz":300},
+        "processing":processing
+    });
+    assert_eq!(
+        client
+            .edit("PUT", &tx, Some(&json!({"configuration": saved_config})))
+            .code,
+        202
+    );
+    client.ready();
+    let saved = client.send("GET", &tx, Some(("Accept-Encoding", "gzip")), None);
+    assert_eq!(saved.code, 200);
+    assert_eq!(saved.headers["content-encoding"], "gzip");
+    assert!(saved.headers["etag"].ends_with("-gzip\""));
+    assert_eq!(saved.body["configuration"], saved_config);
+    let target = format!("{tx}preview/1136ca71-4894-46cb-8280-6e3c4e71a45d/");
+    let preview_config = json!({"preemphasis":{"corner_hz":300},"processing":processing});
+    let draft = json!({"base_etag":saved.headers["etag"],"configuration":preview_config});
+    let stale = json!({"base_etag":format!("\"{}-gzip\"", "0".repeat(64)),
+        "configuration":preview_config});
+    assert_eq!(edit("PUT", &target, fresh, Some(&stale)).code, 412);
+    let applied = edit("PUT", &target, fresh, Some(&draft));
+    assert_eq!(applied.code, 201, "{}", applied.body);
+    assert_eq!(applied.body["phase"], "applied");
+    assert_eq!(applied.body["configuration"], preview_config);
+    assert_eq!(
+        *runtime.preview_transmit.lock().unwrap(),
+        Some((false, true))
+    );
+    let identity = client.etag(&tx);
+    let identity_draft = json!({"base_etag":identity,"configuration":preview_config});
+    let renewed = edit(
+        "PUT",
+        &target,
+        Some(("If-Match", &applied.headers["etag"])),
+        Some(&identity_draft),
+    );
+    assert_eq!(renewed.code, 200, "{}", renewed.body);
+    assert_eq!(renewed.headers["etag"], applied.headers["etag"]);
+    let patch = json!([{"op":"add","path":"/configuration/preemphasis/enabled","value":true}]);
+    let enabled = edit(
+        "PATCH",
+        &target,
+        Some(("If-Match", &applied.headers["etag"])),
+        Some(&patch),
+    );
+    assert_eq!(enabled.code, 200, "{}", enabled.body);
+    assert_eq!(
+        *runtime.preview_transmit.lock().unwrap(),
+        Some((true, true))
+    );
+    assert_eq!(
+        edit(
+            "DELETE",
+            &target,
+            Some(("If-Match", &enabled.headers["etag"])),
+            None
+        )
+        .code,
+        204
+    );
+    assert_eq!(*runtime.preview_transmit.lock().unwrap(), None);
+    assert_eq!(client.get(&tx).body["configuration"], saved_config);
     runtime.observed.lock().unwrap().owners.remove(&resource_id);
 }
 
@@ -531,7 +662,7 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
     );
     let tx = format!("{port}tx/signaling/");
     for (source, pin, pointer) in [
-        ("sound_chip_gpio", 1, "/gpio/pins/1"),
+        ("radio_interface_gpio", 1, "/gpio/pins/1"),
         ("parallel", 2, "/parallel/outputs/2"),
     ] {
         write(
@@ -659,22 +790,36 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
         "board",
         json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"temp1"}}),
     );
-    let alarms = format!("{port}alarms/");
-    let alarm = create(
-        &alarms,
+    let station_alarm = create(
+        &format!("{site}alarms/"),
         "hot",
         json!({"enabled":true,"source":"board","condition":"above","trip_value":37,"clear_value":34}),
     );
+    let alarm = create(&format!("{port}alarms/"), "hot", json!({"trip_value":41}));
+    let view = client.get(&effective(&alarm));
+    assert_eq!(view.body["effective"]["source"], "board");
+    assert_eq!(view.body["effective"]["trip_value"], 41);
     assert_eq!(
-        client.get(&effective(&alarm)).body["effective"]["source"],
-        "board"
+        view.body["meta"]["sources"]["/source"]["href"],
+        station_alarm
     );
     assert_eq!(client.edit("DELETE", &sensor, None).code, 409);
     remove(&alarm);
+    remove(&station_alarm);
     remove(&sensor);
     let endpoint = |line: &str| json!({"enabled":true,"source":{"type":"gpiod","device":"gpiochip0","line":line}});
-    let output = create(&format!("{port}outputs/"), "drive", endpoint("1"));
+    let port_outputs = format!("{port}outputs/");
+    let rejected = client.edit(
+        "POST",
+        &port_outputs,
+        Some(&json!({"key":"drive","configuration":endpoint("1")})),
+    );
+    assert_eq!(
+        rejected.code, 405,
+        "ports cannot declare shared hardware outputs"
+    );
     let site_outputs = format!("{site}outputs/");
+    let output = create(&site_outputs, "drive", endpoint("1"));
     let tag = client.etag(&site_outputs);
     let claim = client.edit(
         "POST",
@@ -1333,6 +1478,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             );
         }
         client.ready();
+        review::mailbox_plaintext_pin(&client, &fixture);
         let site_echo = format!("{site}protocol-defaults/echolink/");
         let site_proxy = format!("{site_echo}proxy/");
         assert_eq!(client.get(&site_proxy).code, 404);
@@ -1734,6 +1880,9 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
                 .code,
             410
         );
+        let multiport = json!([{"op":"replace","path":"/configuration/multiport","value":true}]);
+        assert_eq!(client.edit("PATCH", site, Some(&multiport)).code, 202);
+        client.ready();
         let single = client.edit("DELETE", port, None);
         assert_eq!(single.code, 202);
         assert_eq!(single.body["_links"]["self"]["href"], ports);

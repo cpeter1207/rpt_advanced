@@ -1,16 +1,19 @@
 //! Exact browser authorization, boot-local session state and private HAL dispatch.
 use super::{Access, Approval, Book, Direction, OfferWork, Receipt, Transport, WorkKey, hal};
+use crate::management::access::{Access as AccountAccess, Permission};
 use crate::management::{
     AdmittedRequest, Api, Fault, Id, Method, Observed, Parameters, Response, Route, StatusCode,
     Target, json_response,
 };
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 const RECEIPTS_PER_POLL: usize = 32;
 const HAL: &str = "application/hal+json";
 
 pub(in crate::management) struct Signaling {
     boot: Id,
+    accounts: Option<Arc<AccountAccess>>,
+    account_revision: u64,
     book: Book,
     transport: Box<dyn Transport>,
 }
@@ -19,8 +22,35 @@ impl Signaling {
     pub(in crate::management) fn new(boot: Id, transport: Box<dyn Transport>) -> Self {
         Self {
             boot,
+            accounts: None,
+            account_revision: 0,
             book: Book::default(),
             transport,
+        }
+    }
+
+    pub(in crate::management) fn with_accounts(
+        mut self,
+        accounts: Option<Arc<AccountAccess>>,
+    ) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    fn authorize(
+        accounts: &AccountAccess,
+        principal: &rptadv_peer_support::https::BrowserPrincipal,
+        port: Id,
+        direction: Direction,
+    ) -> Result<(), Fault> {
+        let authority = accounts.browser_authority(principal)?;
+        if authority.permits(Permission::RadioListen, Some(port))
+            && (direction == Direction::ReceiveOnly
+                || authority.permits(Permission::RadioPtt, Some(port)))
+        {
+            Ok(())
+        } else {
+            Err(Fault::Forbidden)
         }
     }
 
@@ -62,6 +92,21 @@ impl Signaling {
     }
 
     fn sweep(&mut self, live: &Observed, now: Instant) {
+        if let Some(accounts) = &self.accounts
+            && self.account_revision != accounts.authority_revision()
+        {
+            self.account_revision = accounts.authority_revision();
+            for row in self
+                .book
+                .0
+                .values_mut()
+                .filter(|row| !matches!(row.state, super::State::Closed))
+            {
+                if Self::authorize(accounts, &row.principal, row.key.port, row.direction).is_err() {
+                    row.close();
+                }
+            }
+        }
         self.book.sweep(live, now, |key| self.transport.close(key));
     }
 
@@ -186,6 +231,9 @@ impl Signaling {
         revision: &str,
         station: u64,
     ) -> Result<Approval, Fault> {
+        if let Some(accounts) = &self.accounts {
+            Self::authorize(accounts, access.principal, port, direction)?;
+        }
         self.transport.approve(
             access.principal,
             port,

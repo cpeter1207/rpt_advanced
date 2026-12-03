@@ -615,7 +615,11 @@ unsafe extern "C" fn peer_ready(_context: *mut c_void, peer: *mut c_void) -> i32
         let Some(peer) = (unsafe { iax_peer_mut(peer).map(|peer| &mut peer.io) }) else {
             return -1;
         };
-        peer.ready().map_or(-1, i32::from)
+        match peer.ready() {
+            Ok(ready) => i32::from(ready),
+            Err(crate::Error::RemoteHangup) => ffi::RPTADV_PEER_REMOTE_HANGUP,
+            Err(_) => -1,
+        }
     })
 }
 unsafe extern "C" fn peer_read(
@@ -631,7 +635,7 @@ unsafe extern "C" fn peer_read(
         ) else {
             return -1;
         };
-        peer.read(|input| unsafe {
+        let result = peer.read(|input| unsafe {
             match input {
                 Input::Text(bytes) => event(event_context, 1, bytes.as_ptr().cast(), bytes.len()),
                 Input::Digit(digit) => {
@@ -642,8 +646,12 @@ unsafe extern "C" fn peer_read(
                     event(event_context, 3, samples.as_ptr().cast(), samples.len());
                 }
             }
-        })
-        .map_or(-1, |()| 0)
+        });
+        match result {
+            Ok(()) => 0,
+            Err(crate::Error::RemoteHangup) => ffi::RPTADV_PEER_REMOTE_HANGUP,
+            Err(_) => -1,
+        }
     })
 }
 unsafe extern "C" fn peer_send_text(

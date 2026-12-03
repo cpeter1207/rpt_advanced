@@ -202,6 +202,7 @@ pub struct DigitOperation {
     /// Claimed source label for relayed commands; never an authorization identity.
     pub origin: Option<String>,
     pub(crate) admin_authorized: bool,
+    pub(super) link_type: Option<crate::link::ProtocolId>,
     pub(super) macro_permit: Option<MacroPermit>,
     pub(super) action_permit: Option<ActionPermit>,
 }
@@ -211,12 +212,25 @@ pub struct DigitOperation {
 pub struct ActionPermit {
     pub(super) source: crate::command_language::CommandSource,
     pub(super) receiver: bool,
+    pub(super) rf_response: bool,
     pub(super) generation: Arc<super::GenerationWork>,
     pub(super) grant: Option<Arc<AtomicU64>>,
     pub(super) reply: Option<crate::link::PeerReply>,
     pub(super) deadline: Option<u64>,
 }
 impl ActionPermit {
+    /// This action was authorized by a local RF command, not a private or management caller.
+    pub fn rf_operator(&self) -> bool {
+        self.rf_response && self.reply.is_none()
+    }
+
+    /// Exact telephone command source, or absent for a local receiver command.
+    pub fn phone_reply(&self) -> Option<&crate::link::PeerReply> {
+        self.reply
+            .as_ref()
+            .filter(|reply| reply.phone_source().is_some())
+    }
+
     /// Recheck the generation, caller, deadline and any actual-source grant prior to submission.
     pub fn current(&self, now: Option<u64>) -> bool {
         self.reply.as_ref().is_none_or(|r| !r.ended())
@@ -299,6 +313,15 @@ pub enum DigitOutcome {
 }
 
 impl DigitOperation {
+    /// Explicit RF operator authority carried from command admission.
+    pub fn rf_operator(&self) -> bool {
+        self.reply.is_none()
+            && self
+                .action_permit
+                .as_ref()
+                .is_some_and(ActionPermit::rf_operator)
+    }
+
     /// A missing peer return path represents RF only for actual receiver-origin controls.
     pub fn receiver_source(&self) -> bool {
         self.reply.is_none() && self.action_permit.as_ref().is_none_or(|p| p.receiver)
@@ -317,6 +340,7 @@ impl DigitOperation {
             reply: None,
             origin: None,
             admin_authorized: false,
+            link_type: None,
             macro_permit: None,
             action_permit: None,
         }
@@ -434,13 +458,13 @@ impl DtmfCommands {
         true
     }
     /// Create independent collection and authorization state with the same resolved policy.
-    pub(super) fn for_source(&self) -> Self {
+    pub(super) fn for_source(&self, phone: Option<crate::link::PeerReply>) -> Self {
         let mut commands = Self::new(self.map.clone());
         commands.peer_source = true;
         commands.mapped = self
             .mapped
             .as_ref()
-            .map(|m| MappedCollector::new(m.profile.clone(), m.generation));
+            .map(|m| MappedCollector::new(m.profile.clone(), m.generation).with_phone(phone));
         commands.remote_access = self.remote_access;
         commands.radio_present = self.radio_present;
         commands.admin_codes.clone_from(&self.admin_codes);
@@ -770,6 +794,7 @@ impl DtmfCommands {
                     reply: None,
                     origin: None,
                     admin_authorized: false,
+                    link_type: None,
                     macro_permit: None,
                     action_permit: None,
                 })
@@ -912,6 +937,7 @@ impl DtmfCommands {
             reply: None,
             origin: None,
             admin_authorized,
+            link_type: None,
             macro_permit: None,
             action_permit: None,
         })

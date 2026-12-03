@@ -2595,7 +2595,7 @@ fn modular_radio_preparation_survives_serial_executor_migration_and_expires_with
         .take_message_request()
         .expect("scheduled station ID reached the control owner");
     assert_eq!(attempt.attempt.generation, 7);
-    assert_eq!(attempt.content_index, 27);
+    assert_eq!(attempt.content_index, Some(27));
     assert!(
         domain
             .prepare_station_controller(site, 7, |_, _, _| unreachable!())

@@ -72,6 +72,12 @@ mod phone_dial;
 #[cfg(target_os = "linux")]
 #[path = "host_phone_progress.rs"]
 mod phone_progress;
+#[cfg(target_os = "linux")]
+#[path = "host_voice.rs"]
+mod voice;
+#[cfg(target_os = "linux")]
+#[path = "voice_menu.rs"]
+pub(crate) mod voice_menu;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use phone_progress::fixture_cut_progress;
 #[path = "host_remote.rs"]
@@ -350,6 +356,7 @@ pub(crate) struct PendingLinkDial {
     pub(crate) asl: Option<status::PendingAslDial>,
     pub(crate) phone: Option<PhoneLinkReply>,
     pub(crate) receiver: Option<Arc<GenerationWork>>,
+    pub(crate) operator_wait: Option<rpt_advanced_core::controller::CommandWait>,
 }
 
 pub(crate) struct PhoneLinkReply {
@@ -374,6 +381,10 @@ pub struct Host {
     pub runtime: Runtime<Audio, GenerationControl>,
     /// Selected descriptor-backed native media preparation owner.
     pub media: NativeMediaPreparer,
+    #[cfg(target_os = "linux")]
+    speech_prewarm: Option<crate::media::prewarm::Prewarm>,
+    #[cfg(target_os = "linux")]
+    speech_forecast_minute: Option<i64>,
     services: HostServices,
     leases: Vec<(String, Arc<Mutex<Lease>>)>,
     media_workers: Vec<(String, MediaWorker)>,
@@ -382,6 +393,8 @@ pub struct Host {
     #[cfg(target_os = "linux")]
     applications: Vec<webrtc::Application>,
     phone_calls: PhoneCalls,
+    #[cfg(target_os = "linux")]
+    voice: voice::Voice,
     phone_accounts: crate::phone::accounts::Participant,
     #[cfg(target_os = "linux")]
     phone_dials: std::collections::VecDeque<phone_dial::Pending>,
@@ -781,6 +794,10 @@ impl Host {
             text_notice_after_ms: 0,
             runtime: Runtime::idle(),
             media,
+            #[cfg(target_os = "linux")]
+            speech_prewarm: None,
+            #[cfg(target_os = "linux")]
+            speech_forecast_minute: None,
             services,
             leases: Vec::new(),
             media_workers: Vec::new(),
@@ -789,6 +806,8 @@ impl Host {
             #[cfg(target_os = "linux")]
             applications: Vec::new(),
             phone_calls,
+            #[cfg(target_os = "linux")]
+            voice: Default::default(),
             phone_accounts: Default::default(),
             #[cfg(target_os = "linux")]
             phone_dials: std::collections::VecDeque::new(),
@@ -815,6 +834,62 @@ impl Host {
             epoch,
         })
     }
+    /// Queue only a successfully adopted configuration. Speech remains speculative.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prewarm_speech(
+        &mut self,
+        configuration: Arc<rpt_advanced_core::config::resources::generation::RuntimeConfiguration>,
+    ) {
+        use crate::media::prewarm::Prewarm;
+        if self.speech_prewarm.is_none() {
+            self.speech_prewarm = Prewarm::start(self.media.clone()).ok();
+        }
+        if let Some(worker) = &self.speech_prewarm {
+            worker.select(configuration);
+            self.speech_forecast_minute = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn maintain_speech_cache(&mut self, clock: RuntimeClock) {
+        self.media.expire_speech(clock.wall_seconds);
+        let Some(worker) = &self.speech_prewarm else {
+            return;
+        };
+        let minute = clock.wall_seconds - clock.wall_seconds.rem_euclid(60);
+        if self.speech_forecast_minute == Some(minute) {
+            return;
+        }
+        self.speech_forecast_minute = Some(minute);
+        let mut requests = Vec::new();
+        // Prewarm the next minute during the prior minute. Also fill the active
+        // minute if the controller or its configuration was just activated.
+        for start in [minute + 60, minute] {
+            if let Some(civil) = self.services.local_time(start) {
+                let observed = RuntimeClock {
+                    wall_seconds: start,
+                    wall_subsecond_ms: 0,
+                    civil: Some(civil),
+                    ..clock
+                };
+                requests.extend(
+                    self.runtime
+                        .forecast_clock_speech(observed)
+                        .into_iter()
+                        .map(|source| {
+                            let end = if source.text.contains('\u{2068}') {
+                                start + 1
+                            } else {
+                                start + 60
+                            };
+                            (source, (start, end))
+                        }),
+                );
+            }
+        }
+        worker.schedule(requests);
+    }
+
     fn activate_dispatchers(&mut self, now_ms: u64) {
         for (local, status) in self.runtime.status(now_ms) {
             if let Some(generation) = status.active {
@@ -1326,7 +1401,8 @@ impl Host {
         connection: Option<u64>,
         now_ms: u64,
     ) -> bool {
-        self.detach_peer(local, remote, connection, now_ms, None).0
+        self.detach_peer(local, remote, connection, now_ms, None, false)
+            .0
     }
 
     fn detach_peer(
@@ -1336,6 +1412,7 @@ impl Host {
         connection: Option<u64>,
         now_ms: u64,
         reply: Option<&PeerReply>,
+        operator: bool,
     ) -> (bool, bool) {
         #[cfg(target_os = "linux")]
         self.collect_peer_status_edges();
@@ -1346,7 +1423,7 @@ impl Host {
                     id == peer.control.connection_generation()
                 })
         });
-        let announced = if let Some(index) = match_at {
+        let (announced, remote_hung_up) = if let Some(index) = match_at {
             let peer = self.peers.remove(index);
             #[cfg(target_os = "linux")]
             if peer.control.status_connected {
@@ -1365,24 +1442,29 @@ impl Host {
                     peer.control.callsign().to_owned(),
                 )
             });
+            let remote_hung_up = peer.control.remote_hung_up();
             peer.control.stop();
             self.peer_io.reap();
             if peer.superseded {
                 return (true, false);
             }
-            announced
+            (announced, remote_hung_up)
         } else if connection.is_some() {
             return (false, false);
         } else {
-            None
+            (None, false)
         };
         if let Some(node) = self.runtime.node(local) {
-            node.links().ended(remote);
+            if remote_hung_up {
+                node.links().remote_hangup(remote);
+            } else {
+                node.links().ended(remote);
+            }
         }
         self.runtime.peer_detached(local, remote, now_ms);
         let specific = announced.is_some_and(|(protocol, callsign)| {
             let echo = (protocol == ProtocolId::EchoLink as u32).then_some(callsign.as_str());
-            self.command_link_event(local, remote, false, echo, reply)
+            self.command_link_event(local, remote, false, echo, reply, operator)
                 .unwrap_or(true)
         });
         (match_at.is_some(), specific)
@@ -1393,6 +1475,8 @@ impl Host {
         };
         let mut phone = None;
         let mut receiver = false;
+        // Preserve demand until the terminal reply has a queue slot of its own.
+        let _operator_wait = dial.operator_wait.take();
         if attached {
             phone = dial
                 .phone
@@ -1413,8 +1497,10 @@ impl Host {
             let echo = (peer.control.text_origin().protocol == ProtocolId::EchoLink as u32)
                 .then(|| peer.control.callsign().to_owned());
             let reply = phone.as_ref().map(|phone| &phone.reply);
-            if self.command_link_event(local, remote, true, echo.as_deref(), reply) == Ok(false) {
-                self.command_outcome(local, reply, receiver, OperationResult::Completed);
+            if self.command_link_event(local, remote, true, echo.as_deref(), reply, receiver)
+                == Ok(false)
+            {
+                self.link_dial_outcome(local, reply, receiver, OperationResult::Completed);
             }
         }
     }
@@ -1440,7 +1526,21 @@ impl Host {
             let receiver = dial
                 .receiver
                 .is_some_and(|generation| generation.is_current());
-            self.command_outcome(local, reply, receiver, OperationResult::Unavailable);
+            self.link_dial_outcome(local, reply, receiver, OperationResult::Unavailable);
+        }
+    }
+
+    fn link_dial_outcome(
+        &mut self,
+        local: &str,
+        phone: Option<&PeerReply>,
+        receiver: bool,
+        outcome: OperationResult,
+    ) {
+        if let Some(reply) = phone {
+            let _ = self.phone_operation_result(local, reply, outcome);
+        } else if receiver {
+            let _ = self.runtime.queue_link_dial_result(local, outcome);
         }
     }
 
@@ -1451,12 +1551,13 @@ impl Host {
         connected: bool,
         echo: Option<&str>,
         reply: Option<&PeerReply>,
+        operator: bool,
     ) -> Result<bool, RuntimeError> {
         match reply {
             Some(reply) => self.phone_link_event(local, remote, connected, echo, reply),
             None => self
                 .runtime
-                .queue_command_link_event(local, remote, connected, echo),
+                .queue_link_notice(local, remote, connected, echo, operator),
         }
     }
 
@@ -1702,6 +1803,11 @@ impl Host {
         clock: RuntimeClock,
         receipt: Option<rpt_advanced_core::runtime::CommandReceipt>,
     ) -> Result<LinkEffect, RuntimeError> {
+        let _foreground = self.media.activity.begin();
+        let selecting = operation.command.action == rpt_advanced_core::command::LinkAction::Command
+            && operation.digit.is_none();
+        let _operator_wait =
+            (selecting && operation.rf_operator()).then(|| self.runtime.begin_operator_work(local));
         let remote = &operation.command.node;
         let verified = operation.command.action == rpt_advanced_core::command::LinkAction::Command
             && operation.digit.is_none()
@@ -1764,8 +1870,16 @@ impl Host {
         input: rpt_advanced_core::runtime::dtmf::MappedInput,
         clock: RuntimeClock,
     ) -> Result<LinkEffect, RuntimeError> {
+        let _foreground = self.media.activity.begin();
         let receiver = input.local_receiver();
         let phone = input.phone_reply().cloned();
+        if phone
+            .as_ref()
+            .is_some_and(|reply| !reply.phone_media_allowed())
+            && !input.private_phone_control()
+        {
+            return Ok(LinkEffect::None);
+        }
         let admitted = self.runtime.dispatch_mapping_feedback(local, input, clock);
         let (result, specific) = match admitted {
             Ok(admitted) => admitted,
@@ -1775,15 +1889,20 @@ impl Host {
             }
         };
         let result = result.and_then(|effect| {
+            let (effect, operator) = effect.into_response();
+            let _wait = (operator && matches!(effect, LinkEffect::Detach(_)))
+                .then(|| self.runtime.begin_operator_work(local));
             let silent = match effect {
-                LinkEffect::Connect(_) | LinkEffect::PhoneDial(..) | LinkEffect::PhoneHangup(_) => {
+                LinkEffect::Connect(_)
+                | LinkEffect::PhoneDial(..)
+                | LinkEffect::PhoneHangup(..) => {
                     return Ok(effect);
                 }
                 LinkEffect::Detach(remotes) => {
-                    !self.detach_command_links(local, remotes, clock.now_ms, None)
+                    !self.detach_command_links(local, remotes, clock.now_ms, None, operator)
                 }
                 LinkEffect::PrivateDetach { remotes, reply } => {
-                    !self.detach_command_links(local, remotes, clock.now_ms, Some(&reply))
+                    !self.detach_command_links(local, remotes, clock.now_ms, Some(&reply), false)
                 }
                 effect => {
                     let silent = matches!(
@@ -1794,6 +1913,11 @@ impl Host {
                             | LinkEffect::CancelMessage
                             | LinkEffect::SiteCommand(..)
                     );
+                    let effect = if operator {
+                        effect.for_rf_operator()
+                    } else {
+                        effect
+                    };
                     self.immediate(local, effect, clock)?;
                     silent
                 }
@@ -1816,6 +1940,10 @@ impl Host {
         effect: LinkEffect,
         clock: RuntimeClock,
     ) -> Result<(), RuntimeError> {
+        let (effect, operator) = effect.into_response();
+        let _wait = (operator
+            && matches!(effect, LinkEffect::Telemetry(..) | LinkEffect::Detach(_)))
+        .then(|| self.runtime.begin_operator_work(local));
         if let LinkEffect::Telemetry(action, Some(reply)) = &effect {
             if let Some(source) = reply.phone_source() {
                 if self.phone_calls.reply(source).as_ref() != Some(reply) {
@@ -1867,6 +1995,24 @@ impl Host {
                 }
                 self.private_action(local, reply, action, clock)
             }
+            LinkEffect::VoiceMenu(exit, permit) => {
+                if !permit.current(Some(clock.now_ms)) {
+                    return Err(RuntimeError::Rejected);
+                }
+                #[cfg(target_os = "linux")]
+                return self.voice_mode(local, permit.phone_reply(), exit, clock.now_ms);
+                #[cfg(not(target_os = "linux"))]
+                return Err(RuntimeError::Unavailable);
+            }
+            LinkEffect::Service(action, permit) => {
+                if !permit.current(Some(clock.now_ms)) {
+                    return Err(RuntimeError::Rejected);
+                }
+                if !crate::service_request::request(action) {
+                    return Err(RuntimeError::Unavailable);
+                }
+                Ok(())
+            }
             LinkEffect::SiteCommand(command, permit) => {
                 if !permit.current(Some(clock.now_ms)) {
                     return Err(RuntimeError::Rejected);
@@ -1874,16 +2020,16 @@ impl Host {
                 self.authorized_site_command(local, command, clock, Some(&permit))
                     .map_err(|_| RuntimeError::Rejected)
             }
-            LinkEffect::Connect(_) | LinkEffect::PhoneDial(..) | LinkEffect::PhoneHangup(_) => {
+            LinkEffect::Connect(_) | LinkEffect::PhoneDial(..) | LinkEffect::PhoneHangup(..) => {
                 Err(RuntimeError::Rejected)
             }
             LinkEffect::Detach(remotes) => {
-                self.detach_command_links(local, remotes, clock.now_ms, None);
+                self.detach_command_links(local, remotes, clock.now_ms, None, operator);
                 Ok(())
             }
             LinkEffect::PrivateDetach { remotes, reply } => {
                 // Runtime already committed the removal. Only the reply is revocable.
-                self.detach_command_links(local, remotes, clock.now_ms, Some(&reply));
+                self.detach_command_links(local, remotes, clock.now_ms, Some(&reply), false);
                 Ok(())
             }
             LinkEffect::PrivatePhoneResult(reply, result) => {
@@ -1925,17 +2071,24 @@ impl Host {
                     .and_then(|node| node.status(clock.now_ms).active)
                     .and_then(|generation| self.runtime.adapter_control_mut(local, generation))
                     .and_then(|control| control.status.last_keyed().map(str::to_owned));
-                self.runtime
-                    .queue_status(local, action, last.as_deref(), clock, reply)
+                self.runtime.queue_status_response(
+                    local,
+                    action,
+                    last.as_deref(),
+                    clock,
+                    reply,
+                    operator,
+                )
             }
-            LinkEffect::Message { selector, reply } => {
-                self.runtime.queue_message(local, &selector, reply)
-            }
+            LinkEffect::Message { selector, reply } => self
+                .runtime
+                .queue_message_response(local, &selector, reply, operator),
             LinkEffect::CancelMessage => self.runtime.cancel_message(local),
-            LinkEffect::SiteStatus { selector, reply } => {
-                self.runtime.queue_site_report(local, &selector, reply)
-            }
+            LinkEffect::SiteStatus { selector, reply } => self
+                .runtime
+                .queue_site_report_response(local, &selector, reply, operator),
             LinkEffect::RemoteBase(operation) => self.submit_remote(local, operation, clock),
+            LinkEffect::OperatorResponse(_) => Err(RuntimeError::Rejected),
             LinkEffect::SelectedRemote
             | LinkEffect::ParrotEnabled(_)
             | LinkEffect::EchoTelemetry(_)
@@ -1950,6 +2103,7 @@ impl Host {
         remotes: Vec<String>,
         now_ms: u64,
         reply: Option<&PeerReply>,
+        operator: bool,
     ) -> bool {
         let mut specific = false;
         #[cfg(target_os = "linux")]
@@ -1959,7 +2113,8 @@ impl Host {
             peer_nodes: Vec::new(),
         };
         for remote in remotes {
-            let (removed, announced) = self.detach_peer(local, &remote, None, now_ms, reply);
+            let (removed, announced) =
+                self.detach_peer(local, &remote, None, now_ms, reply, operator);
             specific |= announced;
             #[cfg(target_os = "linux")]
             {
@@ -2164,6 +2319,8 @@ impl Host {
         self.pump_remote(clock);
         self.report_text_failures(clock.now_ms);
         self.advance_sites(clock);
+        #[cfg(target_os = "linux")]
+        self.maintain_speech_cache(clock);
         self.runtime.prepare_messages(clock);
         for (local, lease) in &self.leases {
             let mut lease = lease.lock().unwrap_or_else(|e| e.into_inner());
@@ -2333,6 +2490,7 @@ impl Host {
                 }
             }
         }
+        let mut realtime = self.runtime.reload_pending();
         for (local, status) in self.runtime.status(clock.now_ms) {
             let events = self
                 .runtime
@@ -2341,6 +2499,10 @@ impl Host {
                 .unwrap_or_default();
             for event in events {
                 use rpt_advanced_core::runtime::dtmf::DigitEvent;
+                #[cfg(target_os = "linux")]
+                if self.private_voice_rf_digit(&local, event, clock) {
+                    continue;
+                }
                 if let DigitEvent::Digit { now_ms, .. } | DigitEvent::Unkey { now_ms } = event
                     && let Some(ready) = self
                         .runtime
@@ -2369,6 +2531,7 @@ impl Host {
                             .transmit_observation(clock.now_ms)
                             == Some(true)
                     });
+                realtime |= keyed || node.live_media_active();
                 self.status_post.observe(
                     &local,
                     clock.now_ms,
@@ -2526,6 +2689,9 @@ impl Host {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        self.pump_voice(clock);
+        self.media.activity.observe(realtime);
         let _ = self.runtime.queue_priority_group_events();
         self.runtime.reclaim();
         self.prune_leases();
@@ -2541,7 +2707,12 @@ impl Host {
     /// Return the first barrier still preventing safe Host retirement.
     pub(crate) fn poll_stop(&mut self, now_ms: u64) -> Result<(), &'static str> {
         #[cfg(target_os = "linux")]
-        self.cancel_target_selections();
+        {
+            self.cancel_target_selections();
+            if let Some(warm) = &self.speech_prewarm {
+                warm.request_stop();
+            }
+        }
         let mut cleared = true;
         for (_, lease) in &self.leases {
             let mut lease = lease.lock().unwrap_or_else(|e| e.into_inner());
@@ -2604,6 +2775,16 @@ impl Host {
         if !self.echo.stop(self.services) {
             return Err("EchoLink owner has not shut down");
         }
+        #[cfg(target_os = "linux")]
+        if self
+            .speech_prewarm
+            .as_ref()
+            .is_some_and(|warm| !warm.is_finished())
+        {
+            return Err("speech prewarm has not stopped");
+        }
+        #[cfg(target_os = "linux")]
+        self.speech_prewarm.take();
         radio_stopped
             .then_some(())
             .ok_or("radio generations have not retired")
@@ -2651,6 +2832,10 @@ impl Host {
         true
     }
     fn retire_phone_source(&mut self, reply: &PeerReply) {
+        #[cfg(target_os = "linux")]
+        if let Some(source) = reply.phone_source() {
+            self.voice_forget_call(source);
+        }
         for (local, _) in self.runtime.status(0) {
             if let Some(node) = self.runtime.node(&local) {
                 node.links().retire_source(reply);

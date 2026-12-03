@@ -42,14 +42,14 @@ DIST_FILES += repeater-management.schema.json
 .PHONY: build/app_rpt_advanced.so
 .PHONY: install-jitter-development jitter-ring-check radio-interlock-check
 .PHONY: install-site-development
-.PHONY: site-gpio-check site-hwmon-check
+.PHONY: site-gpio-check site-hwmon-check sherpa-build sherpa-check install-sherpa
 all: build/app_rpt_advanced.so
 
 build:
 	mkdir -p $@
 
 # Cargo owns incremental dependency tracking; Make never enumerates Rust source files.
-rust-build: | build
+rust-build: sherpa-build | build
 	$(CARGO) build --locked --release --workspace
 	@set -e; for name in $(ADAPTERS) $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS); do \
 		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" "build/librptadv_$${name}_adapter.so.1"; \
@@ -62,7 +62,29 @@ rust-build: | build
 	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced" "build/rpt-advanced"
 	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced-store" "build/rpt-advanced-store"
 
-standalone-build: | build
+sherpa-build: | build
+	sh debian/prepare-sherpa-assets.sh "$(CURDIR)/build"
+	SHERPA_ONNX_LIB_DIR="$(CURDIR)/build/sherpa-runtime" \
+		PIPER_PHONEMIZE_LIB_DIR="$(CURDIR)/build/sherpa-runtime" \
+		$(CARGO) build --locked --release --manifest-path rust/sherpa-speech/Cargo.toml \
+			--target-dir "$(CARGO_TARGET_DIR)"
+	install -m 0755 "$(RUST_OUTPUT)/sherpa-speech" build/sherpa-speech
+
+sherpa-check: sherpa-build
+	LD_LIBRARY_PATH="$(CURDIR)/build/sherpa-runtime:$$LD_LIBRARY_PATH" \
+		SHERPA_ONNX_LIB_DIR="$(CURDIR)/build/sherpa-runtime" \
+		PIPER_PHONEMIZE_LIB_DIR="$(CURDIR)/build/sherpa-runtime" \
+		$(CARGO) test --locked --release --manifest-path rust/sherpa-speech/Cargo.toml \
+			--target-dir "$(CARGO_TARGET_DIR)"
+
+install-sherpa: sherpa-build
+	install -D -m 0755 build/sherpa-speech "$(DESTDIR)$(libdir)/sherpa/sherpa-speech"
+	install -d "$(DESTDIR)$(libdir)/sherpa/sherpa-runtime" "$(DESTDIR)$(prefix)/share/rpt-advanced/voices/amy-low"
+	install -m 0755 build/sherpa-runtime/*.so "$(DESTDIR)$(libdir)/sherpa/sherpa-runtime/"
+	cp -a build/espeak-ng-data "$(DESTDIR)$(libdir)/sherpa/"
+	install -m 0644 build/amy-low/* "$(DESTDIR)$(prefix)/share/rpt-advanced/voices/amy-low/"
+
+standalone-build: sherpa-build | build
 	$(CARGO) build --locked --release -p rpt-advanced-standalone -p rptadv-product -p rptadv-store-maintenance -p rpt-advanced-cli \
 		-p rptadv-file-adapter -p rptadv-speech-adapter -p rptadv-control-standalone-adapter -p rptadv-resolver-adapter -p rptadv-jitter-adapter -p rptadv-sip-adapter -p rptadv-gpiod-adapter -p rptadv-hwmon-adapter
 	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_sip_adapter.so" "build/librptadv_sip_adapter.so.2"
@@ -78,7 +100,7 @@ standalone-build: | build
 			"build/librptadv_$${name}_adapter.so.2"; \
 		done
 
-standalone-check: standalone-build
+standalone-check: standalone-build sherpa-check
 	$(TEST_ENV) $(CARGO) test --locked -p rpt-advanced-standalone
 	$(MAKE) -o rust-build jitter-ring-check
 	python3 tests/test_standalone_service.py
@@ -105,6 +127,7 @@ dependency-boundary:
 
 lint:
 	$(CARGO) fmt --all -- --check
+	$(CARGO) fmt --manifest-path rust/sherpa-speech/Cargo.toml -- --check
 	clang-format --dry-run --Werror $(LOADER) $(HEADERS) tests/radio_fixture.c tests/asterisk_station_fixture.c tests/test_loader.c tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c
 	clang-format --dry-run --Werror tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
 	ruff check tests/*.py
@@ -129,7 +152,7 @@ docs: | build
 
 quality: lint static-analysis docs
 
-check: rust-build loader-check jitter-ring-check radio-interlock-check site-gpio-check site-hwmon-check
+check: rust-build sherpa-check loader-check jitter-ring-check radio-interlock-check site-gpio-check site-hwmon-check
 	$(TEST_ENV) $(CARGO) test --locked --workspace
 
 rust-check: rust-quality check
@@ -221,7 +244,7 @@ install-site-development:
 			"$(DESTDIR)$(prefix)/include/rpt_advanced/$$name/rptadv_$${name}_adapter.h"; \
 	done
 
-install: all install-jitter-development install-site-development
+install: all install-jitter-development install-site-development install-sherpa
 	install -d $(DESTDIR)$(asteriskmoddir) $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/include
 	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
 	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced-store $(DESTDIR)$(prefix)/bin/rpt-advanced-store
@@ -253,7 +276,7 @@ install-sip-development:
 	install -d -m 0755 "$(DESTDIR)$(prefix)/include/rpt_advanced/sip"
 	install -m 0644 rust/sip-adapter/include/rptadv_sip_adapter.h "$(DESTDIR)$(prefix)/include/rpt_advanced/sip/"
 
-standalone-install: standalone-build install-jitter-development install-site-development install-sip-development
+standalone-install: standalone-build install-jitter-development install-site-development install-sip-development install-sherpa
 	install -d $(DESTDIR)$(prefix)/bin $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/include
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced-store $(DESTDIR)$(prefix)/bin/rpt-advanced-store

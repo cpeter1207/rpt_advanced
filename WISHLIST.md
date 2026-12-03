@@ -170,10 +170,10 @@ controller verification or publication.
 
 **Material decisions needed before implementation**
 
-None for the deferral decision. The provider design for the active 16 formats
-must retain the project's GPL-2.0-only policy; relicensing and commercial codec
-purchases are not authorized. The trivial-implementation allowance does not
-resume the three explicitly deferred formats.
+The project licenses its own code under GPL version 2 or later. Preserve the
+licenses and source obligations of externally released backends. A combined
+build must use a GPL version compatible with its linked code. Commercial
+codec purchases and the three deferred formats remain outside this design.
 
 ### Incoming text-message speech codec
 
@@ -343,9 +343,9 @@ still need live acceptance checks.
   configuration example. It is configurable per node.
 - Heartbeats run every 10 seconds; the default timeout is 100 seconds,
   corresponding to ASL3's ten missed heartbeat cycles, configurable per node.
-- EchoLink calls use the existing link reconnect policy: explicitly
-  disconnected or ordinary on-demand calls do not reconnect automatically;
-  permanent and scheduled links use their established reconnect policy.
+- Established outgoing EchoLink calls recover from unexpected transport loss.
+  The controller cancels recovery after an explicit disconnect. Incoming calls
+  stay passive, and startup restoration is reserved for permanent links.
 - EchoLink uses a per-node UDP audio/control port pair, defaulting to
   `5198`/`5199`. It binds all local interfaces unless an explicit bind address
   is configured. Nodes sharing a host use unique adjacent pairs, subject to
@@ -646,9 +646,10 @@ validation commands, historical rollback, and audit workflows remain planned.
 **Status: Partially implemented.** Multiple configured nodes, local-file
 telemetry decoding/playback, clock-scheduled file/speech/Morse messages,
 announcements, and temporary parrot replay exist.
-Network audio sources, voter interoperability/native voting and simulcast,
-persistent over-air message storage/playback management, and REST uploads
-remain planned. Local-file decoding does not imply network stream support.
+Message Parts accept sound uploads through REST and play them through the
+existing local-file decoder. Network audio sources, voter interoperability,
+native voting and simulcast, and persistent over-air recording remain planned.
+Local-file decoding does not imply network stream support.
 
 **Requirements**
 
@@ -729,9 +730,11 @@ real-provider and physical-radio acceptance remain separate.
   is optional when supported. Provider destination/cost policies, incoming-call
   account limits and emergency-service setup remain with the provider.
 - Every incoming caller authenticates with a configured mailbox number and PIN,
-  associated with first name and callsign. Successful authentication attaches
+  associated with a managed account, first name, and callsign. Successful
+  authentication opens the private voice menu. Selecting reverse patch attaches
   the call to the account's local port. The caller hears its eligible mix-minus
-  and uses `*99#` to unmute its own audio and keying.
+  and uses `*99#` to unmute its own audio and keying. Entering a private voice
+  menu suspends patch media for the caller.
 - Authenticated callers issue commands to the called account's owning port.
   Protected commands retain that call's unlock requirement on the port.
 - Default outgoing autopatch isolates initiating-port peer audio in both

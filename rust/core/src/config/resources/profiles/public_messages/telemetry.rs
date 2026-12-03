@@ -2,9 +2,13 @@
 
 use super::*;
 use crate::config::{
-    ResolvedAnnouncementSettings, ResolvedCourtesySettings, ResolvedIdentifierSettings,
-    ResolvedTailSettings, ResolvedTimeSettings,
+    ActivityIndicatorMode, ActivityIndicatorSettings, ResolvedAnnouncementSettings,
+    ResolvedCourtesySettings, ResolvedIdentifierSettings, ResolvedTailSettings,
+    ResolvedTimeSettings,
 };
+
+/// Packaged Amy Low voice and recovery default for unavailable legacy voices.
+pub const DEFAULT_SPEECH_VOICE: &str = "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx";
 
 const FAMILIES: [(ResourceKind, &str); 4] = [
     (ResourceKind::Identifier, "identifiers"),
@@ -16,6 +20,23 @@ type MemberKey = (ResourceKind, String);
 type Members = BTreeMap<MemberKey, (ResourceBinding, Object)>;
 const SCALARS: Fields = &[
     ("duck_db", Rule::Value(level)),
+    (
+        "activity_indicator",
+        Rule::Object(&[
+            ("mode", Rule::Choice(&["tone", "silent", "disabled"])),
+            (
+                "frequency_hz",
+                Rule::Unsigned(1, ActivityIndicatorSettings::MAX_FREQUENCY_HZ as u64),
+            ),
+            (
+                "timing",
+                Rule::Object(&[(
+                    "interval_ms",
+                    Rule::Unsigned(ActivityIndicatorSettings::TONE_MS + 1, u64::MAX / 48),
+                )]),
+            ),
+        ]),
+    ),
     (
         "timing",
         Rule::Object(&[
@@ -42,10 +63,7 @@ const SCALARS: Fields = &[
         Rule::Object(&[
             ("voice", Rule::Value(text)),
             ("level_db", Rule::Value(level)),
-            (
-                "timing",
-                Rule::Object(&[("speed_percent", Rule::Unsigned(1, 1000))]),
-            ),
+            ("timing", SPEECH_TIMING),
         ]),
     ),
 ];
@@ -55,6 +73,7 @@ const TELEMETRY_PLAYBACK: Rule = Rule::Object(&[
     ("repeat", Rule::Bool),
 ]);
 const ID: Fields = &[
+    ("enabled", Rule::Bool),
     ("playback", TELEMETRY_PLAYBACK),
     (
         "timing",
@@ -64,11 +83,15 @@ const ID: Fields = &[
     ("first_key_only", Rule::Bool),
     ("regardless_of_activity", Rule::Bool),
 ];
-const ANNOUNCEMENT: Fields = &[(
-    "timing",
-    Rule::Object(&[("interval_ms", Rule::Unsigned(0, u64::MAX / 48))]),
-)];
+const ANNOUNCEMENT: Fields = &[
+    ("enabled", Rule::Bool),
+    (
+        "timing",
+        Rule::Object(&[("interval_ms", Rule::Unsigned(0, u64::MAX / 48))]),
+    ),
+];
 const TAIL: Fields = &[
+    ("enabled", Rule::Bool),
     ("playback", TELEMETRY_PLAYBACK),
     (
         "timing",
@@ -95,9 +118,11 @@ const COURTESY: Fields = &[
 ];
 
 fn common(family: &str, key: &str) -> bool {
-    matches!(key, "file" | "speech" | "morse" | "bindings")
-        || (matches!(family, "identifiers" | "tails")
-            && matches!(key, "content" | "dtmf_id" | "polite"))
+    matches!(
+        key,
+        "name" | "file" | "file_contents" | "speech" | "morse" | "bindings"
+    ) || (matches!(family, "identifiers" | "tails")
+        && matches!(key, "content" | "dtmf_id" | "polite"))
         || (matches!(family, "courtesies" | "tails") && key == "tone")
 }
 fn normalize_entry(
@@ -181,6 +206,8 @@ pub struct ScopedTelemetry {
     pub duck_db: i64,
     /// Delay before the selected courtesy begins.
     pub courtesy_delay_ms: u64,
+    /// RF activity indication during operator command response preparation.
+    pub activity_indicator: ActivityIndicatorSettings,
     /// Clock presentation consumed by existing time bindings.
     pub time: ResolvedTimeSettings,
     /// Effective speech defaults passed to message_profiles.
@@ -211,6 +238,27 @@ pub struct PreparedTelemetry {
     pub courtesies: BTreeMap<String, ResolvedCourtesySettings>,
     /// Compiled per-family named recipe for the existing controller's playback owner.
     pub recipes: BTreeMap<(&'static str, String), Composition>,
+}
+
+impl PreparedTelemetry {
+    /// The configured automatic-playback state of a registered telemetry member.
+    pub fn enabled(&self, kind: ResourceKind, name: &str) -> bool {
+        self.members
+            .get(&(kind, name.into()))
+            .is_some_and(|(_, fields)| {
+                fields
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            })
+    }
+
+    /// Effective uploaded telemetry files for native admission.
+    pub fn uploaded_sounds(&self) -> impl Iterator<Item = &UploadedSound> {
+        self.recipes
+            .values()
+            .filter_map(|recipe| recipe.settings_for(None).media.upload.as_ref())
+    }
 }
 
 fn requires_deadline(recipe: &Composition) -> bool {
@@ -266,8 +314,9 @@ impl ModularCandidate<'_> {
         for owner in [Some(site), port].into_iter().flatten() {
             if let Some(section) = self.staged(owner, ResourceKind::TelemetrySettings) {
                 let binding = section.binding();
-                let sparse =
+                let mut sparse =
                     normalize::normalize(binding, section.fields(), SCALARS, &mut warnings);
+                migrate_speech_speed(&mut sparse);
                 merge(&mut fields, &sparse);
                 local.insert(binding.id, sparse);
                 layers.push(binding);
@@ -300,23 +349,33 @@ impl ModularCandidate<'_> {
                 let (origin, inherited) = members
                     .entry(key.clone())
                     .or_insert((*binding, Object::new()));
-                if let Some(choice) = payload(&checked, *binding)?
-                    && payload(inherited, *origin)?.is_some_and(|prior| choice != prior)
-                {
-                    replace_payload(inherited);
-                }
-                merge(inherited, &checked);
+                merge_message_fields(inherited, *origin, &checked, *binding)?;
                 *origin = *binding;
                 authors.entry(key).or_default().push(*binding);
                 local.insert(binding.id, checked);
             }
         }
-        let mut canonical=json!({"duck_db":-20,"timing":{"courtesy_delay_ms":250,"clock_format":12},"speech":{"voice":"en_US-lessac-medium.onnx","timing":{"speed_percent":100},"level_db":0},"morse":{"frequency_hz":800,"timing":{"speed_wpm":20},"level_db":-6}}).as_object().unwrap().clone();
+        let cue = ActivityIndicatorSettings::default();
+        let mut canonical = json!({
+            "duck_db": -20,
+            "activity_indicator": {
+                "mode": "tone",
+                "frequency_hz": cue.frequency_hz,
+                "timing": { "interval_ms": cue.interval_ms },
+            },
+            "timing": { "courtesy_delay_ms": 250, "clock_format": 12 },
+            "speech": { "voice": DEFAULT_SPEECH_VOICE, "timing": { "speed": "medium" }, "level_db": 0 },
+            "morse": { "frequency_hz": 800, "timing": { "speed_wpm": 20 }, "level_db": -6 },
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         merge(&mut canonical, &fields);
         let value = |k: &str| &canonical[k];
         let speech = ResolvedSpeechSettings {
             voice: value("speech")["voice"].as_str().unwrap().into(),
-            speed_percent: value("speech")["timing"]["speed_percent"].as_u64().unwrap(),
+            speed_percent: speech_speed_percent(&value("speech")["timing"]["speed"])
+                .expect("normalized speed"),
             level_db: value("speech")["level_db"].as_i64().unwrap(),
         };
         let morse = ResolvedMorseSettings {
@@ -324,8 +383,19 @@ impl ModularCandidate<'_> {
             speed_wpm: value("morse")["timing"]["speed_wpm"].as_u64().unwrap(),
             level_db: value("morse")["level_db"].as_i64().unwrap(),
         };
+        let cue = value("activity_indicator");
+        let activity_indicator = ActivityIndicatorSettings {
+            mode: match cue["mode"].as_str().unwrap() {
+                "silent" => ActivityIndicatorMode::Silent,
+                "disabled" => ActivityIndicatorMode::Disabled,
+                _ => ActivityIndicatorMode::Tone,
+            },
+            frequency_hz: cue["frequency_hz"].as_u64().unwrap() as u32,
+            interval_ms: cue["timing"]["interval_ms"].as_u64().unwrap(),
+        };
         Ok(ScopedTelemetry {
             scope,
+            activity_indicator,
             local,
             layers,
             members,
@@ -387,7 +457,7 @@ impl ScopedTelemetry {
         }
         match path {
             ["speech", "model"] => self.source(&["speech", "voice"]),
-            ["speech", "timing", "speed_percent"]
+            ["speech", "timing", "speed"]
             | ["morse", "timing", "speed_wpm"]
             | ["morse", "frequency_hz"] => self.source(path),
             ["speech" | "morse", "level_db"] if kind != ResourceKind::Courtesy => self.source(path),
@@ -445,9 +515,17 @@ impl ScopedTelemetry {
                     .to_owned()
             };
             let mut canon = Object::new();
-            let canonical_renderers = json!({"speech":{"model":config.speech_defaults.voice,"timing":{"speed_percent":config.speech_defaults.speed_percent}},"morse":{"frequency_hz":config.morse_defaults.frequency_hz,"timing":{"speed_wpm":config.morse_defaults.speed_wpm}}});
+            let canonical_renderers = json!({"speech":{"model":config.speech_defaults.voice,"timing":{"speed":speech_speed_name(config.speech_defaults.speed_percent)}},"morse":{"frequency_hz":config.morse_defaults.frequency_hz,"timing":{"speed_wpm":config.morse_defaults.speed_wpm}}});
             merge(&mut canon, canonical_renderers.as_object().unwrap());
             if family != "courtesies" {
+                canon.insert(
+                    "enabled".into(),
+                    fields
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                        .into(),
+                );
                 canon["speech"]["level_db"] = config.speech_defaults.level_db.into();
                 canon["morse"]["level_db"] = config.morse_defaults.level_db.into();
             }
@@ -615,7 +693,7 @@ impl ScopedTelemetry {
                     ))
                 }
                 Some(Payload::Media)
-                    if config.media.file.is_some()
+                    if config.media.has_file()
                         || config.media.speech.is_some()
                         || config.media.morse.is_some()
                         || config.media.tone.is_some() =>
@@ -697,6 +775,10 @@ mod tests {
         assert!(telemetry.local.is_empty());
         assert_eq!(telemetry.time.format, 12);
         assert_eq!(telemetry.courtesy_delay_ms, 250);
+        assert_eq!(
+            telemetry.activity_indicator,
+            ActivityIndicatorSettings::default()
+        );
         assert!(telemetry.members.is_empty());
         assert!(telemetry.source(&["duck_db"]).is_none());
         assert!(
@@ -733,12 +815,21 @@ mod tests {
             (
                 b(3, site, ResourceKind::TelemetrySettings),
                 None,
-                json!({"duck_db":-17,"speech":{"voice":"station.onnx"},"timing":{"clock_format":24}}),
+                json!({
+                    "duck_db": -17,
+                    "speech": { "voice": "station.onnx", "timing": { "speed": "slow" } },
+                    "timing": { "clock_format": 24 },
+                    "activity_indicator": { "mode": "silent", "frequency_hz": 740, "timing": { "interval_ms": 1500 } },
+                }),
             ),
             (
                 b(4, port, ResourceKind::TelemetrySettings),
                 None,
-                json!({"duck_db":"invalid","speech":{"timing":{"speed_percent":150}}}),
+                json!({
+                    "duck_db": "invalid",
+                    "speech": { "timing": { "speed_percent": 150 } },
+                    "activity_indicator": { "mode": "disabled", "frequency_hz": 24000, "timing": { "interval_ms": 1 } },
+                }),
             ),
             (
                 b(5, site, ResourceKind::Message),
@@ -834,6 +925,23 @@ mod tests {
             assert_eq!(settings.duck_db, -17);
             assert_eq!(settings.source(&["duck_db"]), Some(rows[2].0));
             assert_eq!(settings.time.format, 24);
+            let indicator = settings.activity_indicator;
+            assert_eq!(indicator.frequency_hz, 740);
+            assert_eq!(indicator.interval_ms, 1_500);
+            let (mode, declared) = if scope == port {
+                (ActivityIndicatorMode::Disabled, rows[3].0)
+            } else {
+                (ActivityIndicatorMode::Silent, rows[2].0)
+            };
+            assert_eq!(indicator.mode, mode);
+            assert_eq!(
+                settings.source(&["activity_indicator", "mode"]),
+                Some(declared)
+            );
+            assert_eq!(
+                settings.source(&["activity_indicator", "frequency_hz"]),
+                Some(rows[2].0),
+            );
             assert_eq!(profile.recipes.len(), 4);
             assert!(profile.effective.get("identifiers").is_none());
             assert_eq!(profile.members.len(), 4);
@@ -855,10 +963,32 @@ mod tests {
             assert_eq!(profile.announcements["main"].speech_model, "station.onnx");
             assert_eq!(profile.tails["night"].delay_ms, 510);
             assert_eq!(profile.courtesies["incoming"].input, "link");
+            if scope == site {
+                assert_eq!(profile.announcements["main"].speech_speed_percent, 75);
+            }
             if scope == port {
                 assert_eq!(profile.identifiers["main"].content, "{ own-message }");
                 assert!(profile.identifiers["main"].polite);
-                assert_eq!(profile.announcements["main"].speech_speed_percent, 150);
+                assert_eq!(profile.announcements["main"].speech_speed_percent, 125);
+                assert_eq!(
+                    settings.local[&id(4)]["speech"]["timing"],
+                    json!({"speed":"fast"})
+                );
+                assert_eq!(
+                    profile.effective["speech"]["timing"],
+                    json!({"speed":"fast"})
+                );
+                assert_eq!(
+                    settings
+                        .member_source(
+                            ResourceKind::Announcement,
+                            "main",
+                            &["speech", "timing", "speed"]
+                        )
+                        .unwrap()
+                        .id,
+                    id(4)
+                );
                 assert!(
                     settings
                         .member_source(ResourceKind::Identifier, "main", &["morse", "text"])
@@ -1257,6 +1387,7 @@ mod tests {
         };
         crate::runtime::MessageValueSnapshot {
             civil: CivilTime::new(2026, 10, 18, Weekday::Sunday, 13, 25).unwrap(),
+            civil_second: 9,
             time_format: TimeFormat::TwelveHour,
             node: "123".into(),
             callsign: "N0CALL".into(),
@@ -1309,6 +1440,131 @@ mod tests {
                 .prepare_text(&messages.catalog, &attempt_without_deadline())
                 .unwrap();
             assert_eq!(forms[0].text, expected);
+        }
+    }
+
+    #[test]
+    fn uploaded_message_file_and_local_path_override_each_other() {
+        use ResourceKind::Message;
+        let upload = json!({"morse":{"text":"CLIP"},"file_contents":"UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA="});
+        let path = json!({"morse":{"text":"CLIP"},"file":"/configured/audio.wav"});
+        for (parent, child, selected, removed) in [
+            (path.clone(), upload.clone(), "file_contents", "file"),
+            (upload.clone(), path.clone(), "file", "file_contents"),
+        ] {
+            let expected = child[selected].clone();
+            let (_, messages, _) = candidate_fixture(
+                vec![
+                    (false, Message, "clip", parent),
+                    (true, Message, "clip", child),
+                ],
+                prepare_fixture,
+            )
+            .unwrap();
+            let (_, fields) = &messages.effective["clip"];
+            assert_eq!(fields[selected], expected);
+            assert!(fields.get(removed).is_none());
+        }
+        for invalid in [
+            json!({"morse":{"text":"CLIP"},"file_contents":"https://example.invalid/audio.wav"}),
+            json!({"morse":{"text":"CLIP"},"file_contents":"dGV4dCBvbmx5"}),
+            json!({"morse":{"text":"CLIP"},"file":"/configured/audio.wav","file_contents":"UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA="}),
+        ] {
+            assert!(!accepts(vec![(true, Message, "clip", invalid)]));
+        }
+    }
+
+    #[test]
+    fn uploaded_telemetry_uses_stable_keys_and_nearest_file_source() {
+        let clip = "UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=";
+        for (kind, family) in FAMILIES {
+            for (site_file, port_file, site_value, port_value) in [
+                ("file", "file_contents", "/configured/audio.wav", clip),
+                ("file_contents", "file", clip, "/configured/audio.wav"),
+            ] {
+                let mut site = json!({"name":"Original", "morse":{"text":"CLIP"}});
+                site[site_file] = site_value.into();
+                if kind == ResourceKind::Courtesy {
+                    site["input"] = "receiver".into();
+                }
+                let mut port = json!({"name":"Friendly name"});
+                port[port_file] = port_value.into();
+                candidate_fixture(
+                    vec![(false, kind, "clip", site), (true, kind, "clip", port)],
+                    |candidate, scope| {
+                        let (settings, messages, result) =
+                            prepare_fixture(candidate, scope).unwrap();
+                        let (binding, fields) = &result.members[&(kind, "clip".into())];
+                        assert_eq!(settings.local[&binding.id]["name"], "Friendly name");
+                        assert_eq!(fields["name"], "Friendly name");
+                        assert_eq!(fields[port_file], port_value);
+                        assert!(fields.get(site_file).is_none());
+                        assert_eq!(
+                            settings.member_source(kind, "clip", &[port_file]),
+                            Some(*binding)
+                        );
+                        assert!(settings.member_source(kind, "clip", &[site_file]).is_none());
+                        let recipe = &result.recipes[&(family, "clip".into())];
+                        let program = recipe
+                            .prepare(&messages.catalog, &attempt_without_deadline())
+                            .unwrap();
+                        let source = &program.primary[0];
+                        assert!(source.has_file());
+                        assert_eq!(source.upload.is_some(), port_file == "file_contents");
+                        assert_eq!(source.file.is_some(), port_file == "file");
+                        assert_eq!(program.morse[0].text, "CLIP");
+                    },
+                );
+            }
+        }
+        assert!(!accepts(vec![(
+            true,
+            ResourceKind::Identifier,
+            "clip",
+            json!({"file_contents":clip}),
+        )]));
+    }
+
+    #[test]
+    fn timed_telemetry_enablement_tracks_the_invoking_scope() {
+        use ResourceKind::{Announcement, Identifier, Tail};
+        for kind in [Announcement, Identifier, Tail] {
+            for (site_enabled, port_enabled, expected) in [
+                (Value::Null, Value::Null, true),
+                (Value::Bool(false), Value::Null, false),
+                (Value::Bool(false), Value::Bool(true), true),
+            ] {
+                let mut site = json!({"morse":{"text":"TEST"}});
+                let mut port = json!({"name":"Port label"});
+                if !site_enabled.is_null() {
+                    site["enabled"] = site_enabled;
+                }
+                if !port_enabled.is_null() {
+                    port["enabled"] = port_enabled;
+                }
+                candidate_fixture(
+                    vec![
+                        (false, kind, "fixture", site),
+                        (true, kind, "fixture", port),
+                    ],
+                    |candidate, scope| {
+                        let (settings, _, media) = prepare_fixture(candidate, scope).unwrap();
+                        let (binding, fields) = &media.members[&(kind, "fixture".into())];
+                        assert_eq!(fields.get("enabled"), Some(&json!(expected)));
+                        assert_eq!(media.enabled(kind, "fixture"), expected);
+                        assert!(!media.enabled(kind, "unknown"));
+                        if let Some(source) = settings.member_source(kind, "fixture", &["enabled"])
+                        {
+                            assert_eq!(
+                                source.scope == scope,
+                                settings.local[&binding.id].contains_key("enabled")
+                            );
+                        } else {
+                            assert!(expected);
+                        }
+                    },
+                );
+            }
         }
     }
 

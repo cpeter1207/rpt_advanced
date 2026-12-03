@@ -15,6 +15,10 @@ ExecReload=/usr/bin/rpt-advanced-cli --url ${RPT_ADVANCED_API_URL} --ca %d/rpt-a
 ImportCredential=rpt-advanced.cli.*
 ImportCredential=rpt-advanced.tls.*
 ImportCredential=rpt-advanced.aead.*
+Environment=RPT_ADVANCED_SERVICE_ACTIONS=1
+RestartForceExitStatus=75
+SuccessExitStatus=76
+ExecStopPost=!/usr/libexec/rpt-advanced/service-stop
 Restart=on-failure
 RestartSec=3s
 UMask=0077

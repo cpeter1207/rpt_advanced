@@ -48,7 +48,7 @@ fn spec(n: u8, number: Option<i128>, start: &str, end: Option<&str>, p: u64) -> 
         start: boundary(start),
         end: end.map(boundary),
         restart_recovery: false,
-        replace_permanent: None,
+        replace_permanent: vec![],
     }
 }
 fn scheduler(events: Vec<Event>) -> EventScheduler {
@@ -476,14 +476,14 @@ fn review_r1_warning_edit_preserves_completed_start() {
 #[test]
 fn review_r1_warning_edit_preserves_live_pair_hold_and_end() {
     let mut event = spec(2, None, MID, Some("every day at 01:00"), 0);
-    event.replace_permanent = Some((
+    event.replace_permanent = vec![(
         ResourceBinding {
             id: id(90),
             scope: scope(),
             kind: ResourceKind::PermanentGroup,
         },
         crate::config::resources::PortKey::new("net"),
-    ));
+    )];
     let mut prev = scheduler(vec![event.clone()]);
     prev.activate(clock(-120, 0), idle()).unwrap();
     prev.observe(clock(5, 125000), idle()).unwrap();
@@ -685,12 +685,13 @@ fn adjacent_group_hold_follows_start_admission_and_politeness() {
             },
             PortKey::new("net"),
         );
-        closing.replace_permanent = Some(group.clone());
-        next.replace_permanent = Some(group);
+        closing.replace_permanent = vec![group.clone()];
+        next.replace_permanent = vec![group];
         let profile = ScopedEvents {
             owner: scope(),
             port_key: Some(PortKey::new("station")),
             events: vec![closing, next],
+            names: Default::default(),
             warnings: vec![],
             local: Default::default(),
         };
@@ -794,6 +795,75 @@ fn adjacent_group_hold_follows_start_admission_and_politeness() {
 }
 
 #[test]
+fn adjacent_events_keep_only_shared_replacement_groups_held() {
+    use crate::config::resources::PortKey;
+    use crate::runtime::link_schedule::{LinkScheduler, RouteSpec};
+
+    let group = |n, key| {
+        (
+            ResourceBinding {
+                id: id(n),
+                scope: scope(),
+                kind: ResourceKind::PermanentGroup,
+            },
+            PortKey::new(key),
+        )
+    };
+    const CHANGE: &str = "every day at 0:05";
+    let mut first = spec(2, Some(10), MID, Some(CHANGE), 0);
+    let mut second = spec(3, Some(20), CHANGE, Some("every day at 0:10"), 0);
+    first.replace_permanent = vec![group(90, "first"), group(91, "shared")];
+    second.replace_permanent = vec![group(91, "shared"), group(92, "second")];
+    let profile = ScopedEvents {
+        owner: scope(),
+        port_key: Some(PortKey::new("station")),
+        events: vec![first, second],
+        names: Default::default(),
+        warnings: vec![],
+        local: Default::default(),
+    };
+    let mut schedule = EventScheduler::from_profiles(1, &profile, None).unwrap();
+    let routes = [("first", "3000"), ("shared", "3001"), ("second", "3002")]
+        .into_iter()
+        .map(|(group, peer)| RouteSpec {
+            local: "station".into(),
+            remote: peer.into(),
+            permanent: true,
+            group_label: Some(group.into()),
+            group_name: None,
+            group_priority: Some(0),
+        })
+        .collect();
+    let mut links = LinkScheduler::new(1, routes, vec![], None).unwrap();
+    let available = |links: &LinkScheduler| {
+        links
+            .desired_routes()
+            .map(|route| route.remote.clone())
+            .collect::<Vec<_>>()
+    };
+
+    schedule.activate(clock(-180, 0), idle()).unwrap();
+    schedule.observe(clock(0, 180_000), idle()).unwrap();
+    assert_eq!(finish(&mut schedule).event, id(2));
+    assert!(schedule.apply_group_holds("station", &mut links));
+    assert_eq!(available(&links), ["3002"]);
+
+    schedule.observe(clock(300, 480_000), idle()).unwrap();
+    assert_eq!(finish(&mut schedule).kind, EventWork::End);
+    assert!(schedule.apply_group_holds("station", &mut links));
+    assert_eq!(available(&links), ["3000", "3002"]);
+
+    assert_eq!(finish(&mut schedule).event, id(3));
+    assert!(schedule.apply_group_holds("station", &mut links));
+    assert_eq!(available(&links), ["3000"]);
+
+    schedule.observe(clock(600, 780_000), idle()).unwrap();
+    assert_eq!(finish(&mut schedule).kind, EventWork::End);
+    assert!(schedule.apply_group_holds("station", &mut links));
+    assert_eq!(available(&links), ["3000", "3001", "3002"]);
+}
+
+#[test]
 fn calendar_observation_keeps_last_unobserved_minute_gap() {
     let mut s = scheduler(Vec::new());
     s.activate(clock(59, 0), idle()).unwrap();
@@ -823,4 +893,22 @@ fn calendar_observation_keeps_last_unobserved_minute_gap() {
         serde_json::to_value(next.calendar_observation()).unwrap(),
         serde_json::json!({"current_wall_seconds":359})
     );
+}
+
+#[test]
+fn forecasts_the_occurrence_without_reserving_or_consuming_it() {
+    let mut calendar = scheduler(vec![spec(2, None, MID, None, 0)]);
+    calendar.activate(clock(-60, 0), idle()).unwrap();
+    let upcoming = clock(0, 60_000);
+    let forecasts = calendar.forecast_events(upcoming);
+    assert_eq!(forecasts.len(), 1);
+    assert_eq!(forecasts[0].kind, EventWork::Start);
+    assert_eq!(forecasts[0].nominal, 0);
+    assert!(calendar.offer().is_none());
+    assert!(!calendar.begin(&forecasts[0]));
+    calendar.observe(upcoming, idle()).unwrap();
+    let actual = calendar.offer().unwrap();
+    assert_eq!(actual.command, forecasts[0].command);
+    assert_eq!(actual.kind, forecasts[0].kind);
+    assert_ne!(actual, forecasts[0]);
 }

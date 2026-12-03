@@ -8,7 +8,8 @@ use super::{
 };
 use crate::{
     command::{Command, LinkAction},
-    link::{PeerIdentity, ProtocolId},
+    config::resources::candidate::ResourceKind,
+    link::{PeerIdentity, PhoneCallId, ProtocolId},
     phone_dtmf::PhoneDtmfAction,
     site::{OutputRequest, SiteCommand},
 };
@@ -37,17 +38,39 @@ pub enum MuteTarget {
     /// Calling phone or explicit call identifier, otherwise unique attached caller.
     PhonePatch(Option<ProtectedOperand<String>>),
 }
+/// Fixed service operation requested by a directly unlocked keypad source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceAction {
+    /// Restart the controller service.
+    RestartController,
+    /// Reboot the operating system.
+    RebootSystem,
+}
+/// Calls selected by a single port's phone-patch action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhoneHangupTarget {
+    /// Existing receiver behavior selects the unique pending or active outgoing call.
+    UniqueOutgoing,
+    /// Exact live call owned by the selected port, using its opaque incarnation token.
+    Call(PhoneCallId),
+    /// All established calls on the selected port's phone-patch account.
+    All,
+}
 /// Prepared intent at the owners' control boundary. No serialization or unrestricted Debug.
 #[derive(Clone)]
 pub enum Action {
     /// Existing link handler; its source/grant/loop/peer checks still apply.
     Link(Command<ProtectedOperand<String>>),
+    /// Management-only link actions restricted to one account protocol on the port.
+    ScopedLinks(LinkAction, ProtocolId),
     /// Existing radio operating owner.
     Radio(RadioAction),
     /// Dial the complete parameter on the registered account of this station.
     PhoneDial(ProtectedOperand<String>),
-    /// End the invoking station's sole pending or established outgoing call.
-    PhoneHangup,
+    /// End the selected calls on the invoking station.
+    PhoneHangup(PhoneHangupTarget),
+    /// Host operation gated by the actual port command source.
+    Service(ServiceAction),
     /// Existing site controller.
     Site(SiteCommand),
     /// Existing physical maintenance owner and bounded lease.
@@ -62,6 +85,15 @@ pub enum Action {
     ExecuteDtmf(ProtectedOperand<String>),
     /// Queue a composition with the explicit output selection.
     Message(String, Destination),
+    /// Change automatic playback for one named member on the invoking port.
+    SetTelemetryEnabled {
+        /// Station identifier, periodic announcement, or tail message.
+        kind: ResourceKind,
+        /// Exact immutable resource key.
+        name: String,
+        /// Requested runtime state.
+        enabled: bool,
+    },
     /// Cooperative wait; None uses the prepared per-invocation pause setting.
     Pause(Option<u64>),
     /// Toggle the selected current ingress group.
@@ -72,6 +104,11 @@ pub enum Action {
     SendCommandDigit(ProtectedOperand<String>, ProtectedOperand<char>),
     /// Source-owned grant action. True unlocks; credentials never enter configuration or logs.
     Administration(bool, Option<ProtectedOperand<String>>),
+    /// Enter or leave the voice service on the actual keypad source.
+    VoiceMenu {
+        /// Leave immediately when true.
+        exit: bool,
+    },
     /// Actual local receiver keypad test.
     PadTest,
 }
@@ -284,7 +321,24 @@ fn prepare(v: &Value, persisted: bool) -> Result<PreparedAction> {
         return Err(ActionError::SourceOnly);
     }
     let action = if let Some(a) = link_action(a, &mut f)? {
-        link(a, p)?
+        let scoped = matches!(
+            a,
+            LinkAction::DisconnectAll
+                | LinkAction::DisconnectPermanentAll
+                | LinkAction::ReconnectPermanentAll
+        ) && f.take("link_type").is_some();
+        if scoped {
+            if p.is_some() {
+                return Err(ActionError::Parameter);
+            }
+            Action::ScopedLinks(
+                a,
+                [ProtocolId::AllStarLink, ProtocolId::EchoLink]
+                    [f.choice("link_type", &["allstarlink", "echolink"])?],
+            )
+        } else {
+            link(a, p)?
+        }
     } else {
         match a {
             "site_status" => {
@@ -298,6 +352,24 @@ fn prepare(v: &Value, persisted: bool) -> Result<PreparedAction> {
                 LinkAction::EchoTelemetry,
                 Some(["0", "1", "2", "3"][f.choice("mode", &["off", "on", "follow", "demand"])?]),
             )?,
+            "restart_controller" | "reboot_system" => {
+                if p.is_some() {
+                    return Err(ActionError::Parameter);
+                }
+                Action::Service(if a == "restart_controller" {
+                    ServiceAction::RestartController
+                } else {
+                    ServiceAction::RebootSystem
+                })
+            }
+            "enter_voice_menu" | "exit_voice_menu" => {
+                if p.is_some_and(|parameter| !parameter.is_empty()) {
+                    return Err(ActionError::Parameter);
+                }
+                Action::VoiceMenu {
+                    exit: a == "exit_voice_menu",
+                }
+            }
             "exit_command_mode" => Action::ExitCommandMode,
             "send_command_digit" => Action::SendCommandDigit(node(p)?, f.digit("digit")?.into()),
             "radio" => Action::Radio(radio::typed(&mut f)?),
@@ -338,12 +410,13 @@ fn prepare(v: &Value, persisted: bool) -> Result<PreparedAction> {
             }
             "execute_dtmf" => Action::ExecuteDtmf(symbols(&mut f)?),
             "phone_dial" => phone_dial(p)?,
-            "phone_hangup" => {
-                if p.is_some() {
-                    return Err(ActionError::Parameter);
+            "phone_hangup" => Action::PhoneHangup(match p {
+                None => PhoneHangupTarget::UniqueOutgoing,
+                Some("all") => PhoneHangupTarget::All,
+                Some(id) => {
+                    PhoneHangupTarget::Call(id.parse().map_err(|_| ActionError::Parameter)?)
                 }
-                Action::PhoneHangup
-            }
+            }),
             "message" => {
                 let m = f.text("message")?;
                 if m.chars().count() > 65536 {
@@ -357,6 +430,28 @@ fn prepare(v: &Value, persisted: bool) -> Result<PreparedAction> {
                         Destination::LocalAndLinks,
                     ][f.choice("destination", &["local", "peers", "local_and_links"])?],
                 )
+            }
+            "set_telemetry_enabled" => {
+                if p.is_some() {
+                    return Err(ActionError::Parameter);
+                }
+                let kind = [
+                    ResourceKind::Identifier,
+                    ResourceKind::Announcement,
+                    ResourceKind::Tail,
+                ][f.choice("kind", &["identifier", "announcement", "tail"])?];
+                let name = f.text("name")?;
+                if !(1..=63).contains(&name.chars().count())
+                    || name.contains(['[', ']', ':'])
+                    || name.chars().any(char::is_whitespace)
+                {
+                    return Err(ActionError::Field("name"));
+                }
+                Action::SetTelemetryEnabled {
+                    kind,
+                    name: name.into(),
+                    enabled: f.flag("enabled")?,
+                }
             }
             "pause" => {
                 let duration = if let Some(t) = f.take("timing") {
@@ -417,7 +512,14 @@ fn prepare(v: &Value, persisted: bool) -> Result<PreparedAction> {
     };
     if persisted
         && (matches!(&action,Action::Host(h) if h.source_only())
-            || matches!(action, Action::PadTest))
+            || matches!(
+                action,
+                Action::PadTest
+                    | Action::VoiceMenu { .. }
+                    | Action::Service(_)
+                    | Action::ScopedLinks(..)
+                    | Action::PhoneHangup(PhoneHangupTarget::Call(_) | PhoneHangupTarget::All)
+            ))
     {
         return Err(ActionError::SourceOnly);
     }

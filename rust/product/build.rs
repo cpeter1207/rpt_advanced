@@ -44,6 +44,7 @@ fn main() {
         .allowlist_var("RPTADV_MEDIA_.*")
         .allowlist_var("RPTADV_PEER_EVENT_.*")
         .allowlist_var("RPTADV_PEER_PHONE_.*")
+        .allowlist_var("RPTADV_PEER_REMOTE_HANGUP")
         .allowlist_var("RPTADV_SITE_.*")
         .allowlist_var("RPTADV_RADIO_CONTROL_.*")
         .allowlist_var("RPTADV_PEER_OBSERVATION_.*")

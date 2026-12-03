@@ -798,3 +798,53 @@ fn station_dial_failure_uses_bounded_localized_reason_without_dialed_digits() {
         assert_eq!(forms.text, expected);
     }
 }
+
+#[test]
+fn voice_submenus_announce_hierarchical_back() {
+    use super::messages::VoicePrompt;
+    let catalog = MessageCatalog::from_sources("en-US", ENGLISH, None).unwrap();
+    for (symbol, terminator, back) in [('#', "pound", "star"), ('*', "star", "pound")] {
+        let format = |prompt| {
+            catalog
+                .format(&Message::VoiceMenu {
+                    prompt,
+                    terminator,
+                    back,
+                })
+                .unwrap()
+                .tts
+        };
+        for menu in [
+            VoicePrompt::Pin,
+            VoicePrompt::Folders,
+            VoicePrompt::Inbox,
+            VoicePrompt::Empty,
+            VoicePrompt::Destination,
+            VoicePrompt::RecordRf,
+            VoicePrompt::RecordPhone,
+            VoicePrompt::Review { send: true },
+            VoicePrompt::Review { send: false },
+            VoicePrompt::Interval,
+            VoicePrompt::Announcement,
+        ] {
+            assert!(format(menu).contains(&format!(
+                "go back, enter {back} zero followed by {terminator}"
+            )));
+        }
+        assert!(format(VoicePrompt::RecordPhone).contains("after the beep"));
+        assert!(format(VoicePrompt::Review { send: true }).contains("3 to send"));
+        assert!(format(VoicePrompt::Review { send: false }).contains("3 to save"));
+        assert!(
+            !format(VoicePrompt::Menu {
+                voice: true,
+                announcement: true,
+                phone: true
+            })
+            .contains("go back")
+        );
+        assert_eq!(
+            VoicePrompt::back_command(symbol),
+            if symbol == '*' { "#0" } else { "*0" }
+        );
+    }
+}

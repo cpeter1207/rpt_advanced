@@ -37,7 +37,8 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
             unsafe { CStr::from_ptr(request.text) },
             c"literal ${time}; $(not a command)"
         );
-        assert_eq!((request.speed_percent, request.level_db), (100, -6));
+        assert_eq!(request.speed_percent, 100);
+        assert!(matches!(request.level_db, -6 | 0));
         let rate = if unsafe { CStr::from_ptr(request.model) } == c"invalid.onnx" {
             0u32
         } else {
@@ -90,6 +91,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     let mut preparer =
         NativeMediaPreparer::new(Path::new("unused"), Path::new("unused"), 30000).unwrap();
     preparer.speech = Arc::new(Context {
+        pcm: Default::default(),
         handle: NonNull::new(std::ptr::dangling_mut::<c_void>()).unwrap(),
         destroy,
         step_stream: read,
@@ -97,6 +99,31 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         open_file: None,
         open_speech: Some(open),
     });
+    let warm = rpt_advanced_core::media::SpeechSource {
+        text: "literal ${time}; $(not a command)".into(),
+        model: "voice.onnx".into(),
+        speed_percent: 100,
+        level_db: -6,
+    };
+    let checks = AtomicUsize::new(0);
+    assert_eq!(
+        preparer.warm_speech(&warm, &|| checks.fetch_add(1, Ordering::Relaxed) >= 2),
+        Err(MediaError::Cancelled)
+    );
+    assert_eq!(preparer.warm_speech(&warm, &|| false), Ok(()));
+    assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+    let mut quieter = warm.clone();
+    quieter.level_db = -12;
+    let cached = preparer
+        .speech
+        .render_speech(&quieter, None, 0, &|| false)
+        .unwrap();
+    assert!((cached.samples()[0] - 0.25 * 10_f32.powf(-0.6)).abs() < 1e-6);
+    assert_eq!(
+        CLOSED.load(Ordering::Relaxed),
+        2,
+        "playback reuses unscaled prewarmed PCM"
+    );
     let token = Cancellation::default();
     assert!(matches!(
         preparer.open_speech_stream(&SpeechRequest {
@@ -133,12 +160,12 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         Err(MediaError::Cancelled)
     );
     drop(stream);
-    assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+    assert_eq!(CLOSED.load(Ordering::Relaxed), 4);
     assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
 }
 
 impl NativeMediaPreparer {
-    pub(super) fn new(ffmpeg: &Path, piper: &Path, timeout_ms: u32) -> Result<Self, MediaError> {
+    pub(crate) fn new(ffmpeg: &Path, piper: &Path, timeout_ms: u32) -> Result<Self, MediaError> {
         // SAFETY: the linked descriptor has a process-lifetime readable ABI prefix.
         unsafe {
             Self::from_descriptors(
@@ -570,6 +597,7 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
     }
     unsafe extern "C" fn destroy(_: *mut c_void) {}
     let mut context = Arc::new(Context {
+        pcm: Default::default(),
         handle: NonNull::new(std::ptr::dangling_mut::<c_void>()).unwrap(),
         destroy,
         step_stream: eof,
@@ -708,7 +736,57 @@ fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
     fs::remove_dir(directory).unwrap();
 }
 
-// Exercises actual provider pipes using the repository's deterministic Piper executable.
+#[test]
+#[cfg(target_os = "linux")]
+fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
+    use rpt_advanced_core::{
+        audio::PcmRead,
+        media::{MediaSource, UploadedSound},
+        runtime::NativeMediaPreparer as _,
+    };
+    unsafe extern "C" fn no_reaper() {}
+    // Use isolated callbacks so this case does not change the legacy reaper counters.
+    let adapter = unsafe {
+        NativeMediaPreparer::from_descriptors(
+            rptadv_file_adapter_descriptor().cast(),
+            rptadv_speech_adapter_descriptor().cast(),
+            Path::new("ffmpeg"),
+            Path::new("missing-piper"),
+            30_000,
+            (no_reaper, no_reaper),
+        )
+    }
+    .unwrap();
+    let upload = UploadedSound::from_base64("UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=").unwrap();
+    adapter.validate_uploaded_sound(&upload).unwrap();
+    let corrupt = UploadedSound::from_base64("ZkxhQ2ludmFsaWQgYXVkaW8=").unwrap();
+    assert!(adapter.validate_uploaded_sound(&corrupt).is_err());
+    let mut station = adapter.station("upload-fixture", 1).unwrap();
+    let mut audio = station
+        .register(MediaSource {
+            upload: Some(upload),
+            ..Default::default()
+        })
+        .unwrap();
+    station.start().unwrap();
+    audio.start();
+    let mut output = [0.0; 48];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match audio.render(&mut output) {
+            PcmRead::Samples(count) | PcmRead::FinalSamples(count) => {
+                assert!(output[..count].iter().any(|sample| sample.abs() > 0.01));
+                break;
+            }
+            PcmRead::Pending if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => panic!("uploaded sound did not render: {result:?}"),
+        }
+    }
+}
+
+// Exercises actual provider pipes using the repository's deterministic speech dispatcher executable.
 mod pending_provider {
     use super::*;
     use rpt_advanced_core::{
@@ -739,7 +817,7 @@ mod pending_provider {
         let directory = std::env::temp_dir().join(format!("rptadv-{name}-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let scratch = Scratch(directory);
-        let program = scratch.0.join("piper-fixture");
+        let program = scratch.0.join("speech-helper-fixture");
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../media-support/tests/fixtures/piper.rs");
         assert!(
@@ -752,10 +830,10 @@ mod pending_provider {
                 .unwrap()
                 .success()
         );
-        let model = scratch.0.join("001.000000.onnx");
+        let model = scratch.0.join("001.000000.helper");
         fs::write(&model, b"fixture model").unwrap();
         fs::write(
-            model.with_extension("onnx.json"),
+            model.with_file_name("001.000000.helper.json"),
             br#"{"audio":{"sample_rate":22050}}"#,
         )
         .unwrap();
@@ -811,7 +889,7 @@ mod pending_provider {
         let read_pid = || fs::read_to_string(path).ok()?.parse::<u32>().ok();
         assert!(
             await_condition(Duration::from_secs(3), || read_pid().is_some()),
-            "Piper fixture never confirmed consuming the request"
+            "Speech fixture never confirmed consuming the request"
         );
         let pid = read_pid().unwrap();
         assert!(Path::new("/proc").join(pid.to_string()).is_dir());
@@ -844,7 +922,7 @@ mod pending_provider {
     }
 
     #[test]
-    fn waiting_piper_stream_allows_an_independent_speech_stream_to_play() {
+    fn waiting_speech_helper_allows_an_independent_speech_stream_to_play() {
         static ACQUIRES: AtomicUsize = AtomicUsize::new(0);
         static RELEASES: AtomicUsize = AtomicUsize::new(0);
         extern "C" fn acquire() {
@@ -879,12 +957,12 @@ mod pending_provider {
         );
         assert!(
             concurrent,
-            "waiting Piper output must not delay an independent speech stream"
+            "waiting helper output must not delay an independent speech stream"
         );
     }
 
     #[test]
-    fn cancelled_piper_cleanup_allows_an_independent_station_prompt_to_play() {
+    fn cancelled_speech_helper_cleanup_allows_an_independent_station_prompt_to_play() {
         static ENTERED: AtomicBool = AtomicBool::new(false);
         static RESUME: AtomicBool = AtomicBool::new(false);
         static BALANCED: AtomicBool = AtomicBool::new(false);
@@ -932,4 +1010,50 @@ mod pending_provider {
             "releasing a cancelled child must not delay an independent ready prompt"
         );
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn recorded_announcement_decodes_through_the_native_file_provider() {
+    let directory = std::env::temp_dir().join(format!(
+        "rptadv-announcement-media-{}",
+        rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("announcement.opus");
+    let source: Vec<_> = (0..4_001)
+        .map(|sample| (sample as f32 * 0.13).sin() * 0.5)
+        .collect();
+    let encoded = crate::voice_storage::encode_clip(8_000, &source).unwrap();
+    crate::voice_storage::publish_recording(&directory, &path, &encoded).unwrap();
+    extern "C" fn no_reaper() {}
+    // SAFETY: the linked file and speech descriptors live for the process lifetime.
+    let adapter = unsafe {
+        NativeMediaPreparer::from_descriptors(
+            rptadv_file_adapter_descriptor().cast(),
+            rptadv_speech_adapter_descriptor().cast(),
+            Path::new("ffmpeg"),
+            Path::new("missing-piper"),
+            30_000,
+            (no_reaper, no_reaper),
+        )
+    }
+    .unwrap();
+    let result = adapter.file(&FileRequest {
+        path: &path,
+        cancellation: &Cancellation::default(),
+    });
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(directory).unwrap();
+
+    let audio = result.unwrap();
+    assert_eq!(audio.sample_rate_hz(), 48_000);
+    assert_eq!(audio.samples().len(), source.len() * 6);
+    assert!(
+        audio
+            .samples()
+            .iter()
+            .all(|value| value.is_finite() && value.abs() <= 1.0)
+    );
+    assert!(audio.samples().iter().any(|value| value.abs() > 0.25));
 }

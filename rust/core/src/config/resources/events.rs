@@ -9,7 +9,10 @@ use super::{
 };
 use crate::schedule::recurrence::{Error as CalendarError, Recurrence};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Calendar or once-per-process controller activation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,8 +69,8 @@ pub struct Event {
     pub sequence_number: Option<i128>,
     /// Recover an open window on safe controller startup.
     pub restart_recovery: bool,
-    /// Existing permanent-group binding and exact group key.
-    pub replace_permanent: Option<(ResourceBinding, PortKey)>,
+    /// Existing permanent-group bindings and exact group keys, ordered by key.
+    pub replace_permanent: Vec<(ResourceBinding, PortKey)>,
 }
 
 /// Fatal, value-free errors when no valid event generation can be prepared.
@@ -87,6 +90,8 @@ pub struct ScopedEvents {
     pub(crate) port_key: Option<PortKey>,
     /// Prepared events in this invoking scope.
     pub events: Vec<Event>,
+    /// Optional effective display names by declaring member.
+    pub names: BTreeMap<ResourceId, String>,
     /// Value-free diagnostics with their actual authoring resource.
     pub warnings: Vec<CandidateWarning>,
     /// Sparse recognized fields by authoring member.
@@ -108,7 +113,8 @@ struct Inherited {
     end: Option<SparseBoundary>,
     sequence: Option<i128>,
     recovery: bool,
-    group: Option<PortKey>,
+    display_name: Option<String>,
+    groups: BTreeSet<PortKey>,
 }
 struct Layer<'a> {
     binding: ResourceBinding,
@@ -268,13 +274,28 @@ impl Layer<'_> {
                         continue;
                     }
                 }
+                "name" => {
+                    let Some(display_name) = name(v) else {
+                        self.invalid("name");
+                        continue;
+                    };
+                    out.display_name = Some(display_name.to_owned());
+                }
                 "replace_permanent" => {
-                    if let Some(s) = name(v) {
-                        out.group = Some(PortKey::new(s))
+                    let keys = if let Some(items) = v.as_array() {
+                        items
+                            .iter()
+                            .map(|item| name(item).map(PortKey::new))
+                            .collect::<Option<BTreeSet<_>>>()
+                            .filter(|keys| keys.len() == items.len())
                     } else {
+                        name(v).map(|key| BTreeSet::from([PortKey::new(key)]))
+                    };
+                    let Some(keys) = keys else {
                         self.invalid("replace_permanent");
                         continue;
-                    }
+                    };
+                    out.groups = keys;
                 }
                 _ => {
                     self.warn(super::ResourceWarning::UnknownField);
@@ -351,6 +372,7 @@ impl ModularCandidate<'_> {
             owner: scope,
             port_key,
             events: Vec::new(),
+            names: BTreeMap::new(),
             warnings: Vec::new(),
             local: BTreeMap::new(),
         };
@@ -389,17 +411,21 @@ impl ModularCandidate<'_> {
             let start = e.start.resolve(commands, &macros)?;
             let end = e.end.map(|b| b.resolve(commands, &macros)).transpose()?;
             if matches!(start.at, Trigger::ControllerStart) && end.is_some()
-                || end.is_none() && (e.recovery || e.group.is_some())
+                || end.is_none() && (e.recovery || !e.groups.is_empty())
             {
                 return Err(EventError::Relationship);
             }
             let replace_permanent = e
-                .group
+                .groups
+                .into_iter()
                 .map(|key| {
                     let b = groups.get(&key).copied().ok_or(EventError::Relationship)?;
                     Ok((b, key))
                 })
-                .transpose()?;
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(display_name) = e.display_name {
+                result.names.insert(binding.id, display_name);
+            }
             result.events.push(Event {
                 binding,
                 owner: scope,
@@ -450,6 +476,20 @@ mod tests {
             ),
             (4, site, ResourceKind::Event, Some("a/b"), site_event),
             (5, port, ResourceKind::Event, Some("a/b"), port_event),
+            (
+                6,
+                site,
+                ResourceKind::PermanentGroup,
+                Some("first"),
+                json!({"remote_node":["4000"]}),
+            ),
+            (
+                7,
+                port,
+                ResourceKind::PermanentGroup,
+                Some("second"),
+                json!({"remote_node":["4001"]}),
+            ),
         ] {
             let binding = ResourceBinding {
                 id: id(n),
@@ -538,6 +578,29 @@ mod tests {
             Err(EventError::Incomplete)
         ));
     }
+    #[test]
+    fn scheduled_event_name_and_replacement_list_are_sparse_and_scope_checked() {
+        let site = json!({
+            "name":"Site display title",
+            "start":{"at":"every day at 00:00 in UTC","macro":"notice"},
+            "end":{"at":"every day at 01:00 in UTC","macro":"notice"},
+            "replace_permanent":"first"
+        });
+        let fields = json!({"name":"Port display title","replace_permanent":["first","second"]});
+        let scoped = resolve(site.clone(), fields.clone()).unwrap();
+        assert_eq!(scoped.local[&id(5)], *fields.as_object().unwrap());
+        assert!(scoped.warnings.is_empty());
+        assert!(matches!(
+            resolve(
+                site.clone(),
+                json!({"replace_permanent":["first","absent"]})
+            ),
+            Err(EventError::Relationship)
+        ));
+        let cleared = resolve(site, json!({"replace_permanent":[]})).unwrap();
+        assert_eq!(cleared.local[&id(5)]["replace_permanent"], json!([]));
+    }
+
     #[test]
     fn warnings_replace_as_an_array_without_inheriting_boundary_grace() {
         let site = json!({"start":{"at":"controller_start","macro":"notice","politeness_minutes":2,"warnings":[{"at":"every day at 00:05 in UTC","macro":"notice"}]}});

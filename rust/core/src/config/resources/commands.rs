@@ -68,8 +68,11 @@ impl ModularCandidate<'_> {
                 .map(|r| {
                     let mut body = Map::new();
                     for (k, v) in r.fields() {
-                        // The admin/regeneration/muting fields belong to their existing owners.
-                        if !matches!(k.as_str(), "admin" | "regeneration" | "muting" | "macros") {
+                        // Policy fields belong to their existing owner.
+                        if !matches!(
+                            k.as_str(),
+                            "admin" | "regeneration" | "muting" | "macros" | "voice_menu"
+                        ) {
                             body.insert(k.clone(), v.clone());
                         }
                     }
@@ -122,6 +125,7 @@ impl ModularCandidate<'_> {
                     SiteCommand::AlarmAcknowledge(name) | SiteCommand::AlarmReset(name),
                 ) => Some((ResourceKind::Alarm, name)),
                 Action::Site(SiteCommand::ResetExtrema(name)) => Some((ResourceKind::Sensor, name)),
+                Action::SetTelemetryEnabled { kind, name, .. } => Some((*kind, name)),
                 Action::Link(c)
                     if c.action == LinkAction::SiteStatus
                         && selectors

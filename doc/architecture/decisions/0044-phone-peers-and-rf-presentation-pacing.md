@@ -26,12 +26,16 @@ sink scoped to its exact call generation. Before mailbox/PIN verification,
 caller audio stays in that call's private transport for digit detection. The
 authentication prompts go only to that call's egress, including while other
 callers or network peers are connected. Successful mailbox/PIN verification
-queues automatic attachment to the called account’s local port. The existing
-generation publication owns the attachment. The caller hears its eligible
-mix-minus after attachment. Its audio and keying remain muted until its own
-`*99#` command. The initial mute survives media redirects and administrative or group
-mute changes. `*3#` for the owning port preserves attachment and mute state.
-A verified, permitted mailbox opens source-scoped commands.
+opens a call-private menu. Selecting reverse patch queues attachment to the
+called account’s local port using the existing generation publication. The
+default bare `*3#` command also selects reverse patch. The caller hears its
+eligible mix-minus after attachment. Caller audio and keying remain muted until
+the caller's own `*99#`. The initial mute survives media redirects and group
+mute changes. Entering a private menu suspends patch media. Selecting it again
+requires a new unmute. A verified, permitted mailbox opens source-scoped
+commands. The [voice messaging and access
+design](../../../docs/superpowers/specs/2026-12-03-voice-messaging-and-access-design.md)
+owns that menu, its role checks, and its private recording and reply routes.
 The effective phone profile's `allow_mailboxes` and `deny_mailboxes` use exact
 mailbox numbers, including leading zeroes. Deny takes precedence. An empty allow
 list permits any verified mailbox outside the deny list. A policy change

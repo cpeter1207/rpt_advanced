@@ -35,6 +35,45 @@ pub struct TelemetryObservation {
     pub deadline_sample: Option<u64>,
     /// Bounded cause for exceptional retirement.
     pub reason: Option<&'static str>,
+    display: Option<PlaybackLabel>,
+}
+
+impl TelemetryObservation {
+    /// Short controller-authored label supplied only when public PCM begins.
+    pub fn display_text(&self) -> Option<&str> {
+        self.display.as_ref().map(PlaybackLabel::text)
+    }
+}
+
+/// Keep the audio-to-control lane bounded without allocating or freeing during playout.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PlaybackLabel {
+    bytes: [u8; 160],
+    len: u8,
+}
+
+impl PlaybackLabel {
+    pub(super) fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let mut bytes = [0; 160];
+        let mut len = bytes.len().min(text.len());
+        while !text.is_char_boundary(len) {
+            len -= 1;
+        }
+        bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
+        Some(Self {
+            bytes,
+            len: len as u8,
+        })
+    }
+
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)])
+            .expect("validated telemetry label")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -103,10 +142,15 @@ impl Trace {
         ticket
     }
 
-    pub(super) fn started(&mut self, ticket: &mut PlaybackTicket, sample: u64) {
+    pub(super) fn started(
+        &mut self,
+        ticket: &mut PlaybackTicket,
+        sample: u64,
+        display: Option<PlaybackLabel>,
+    ) {
         if !ticket.started {
             ticket.started = true;
-            self.record(*ticket, sample, TelemetryPhase::Started, None);
+            self.emit(*ticket, sample, TelemetryPhase::Started, None, display);
         }
     }
 
@@ -116,6 +160,17 @@ impl Trace {
         sample: u64,
         phase: TelemetryPhase,
         reason: Option<&'static str>,
+    ) {
+        self.emit(ticket, sample, phase, reason, None);
+    }
+
+    fn emit(
+        &mut self,
+        ticket: PlaybackTicket,
+        sample: u64,
+        phase: TelemetryPhase,
+        reason: Option<&'static str>,
+        display: Option<PlaybackLabel>,
     ) {
         if self
             .events
@@ -127,6 +182,7 @@ impl Trace {
                 phase,
                 deadline_sample: ticket.deadline_sample,
                 reason,
+                display,
             })
             .is_err()
         {

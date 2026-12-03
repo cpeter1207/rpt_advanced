@@ -310,7 +310,7 @@ fn abi_opens_and_streams_source_rate_media() {
     #[cfg(speech_adapter)]
     let piper = std::ffi::CString::new(piper_path.as_os_str().as_bytes()).unwrap();
     #[cfg(speech_adapter)]
-    let model_path = directory.join("001.000000.onnx");
+    let model_path = directory.join("001.000000.voice");
     #[cfg(speech_adapter)]
     let model = std::ffi::CString::new(model_path.as_os_str().as_bytes()).unwrap();
     #[cfg(speech_adapter)]
@@ -459,7 +459,7 @@ fn cancellation_after_stream_open_leaves_retirement_with_the_caller() {
         release,
     }));
     flag.store(true, Ordering::Release);
-    unsafe { publish(&mut output, stream) };
+    unsafe { publish(&mut output, MediaStream::child(stream)) };
     assert!(!output.is_null());
 
     let mut sample = 0.25;

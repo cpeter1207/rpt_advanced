@@ -67,10 +67,36 @@ pub enum Target {
     AccessUsers,
     /// One Linux account.
     AccessUser,
+    /// Role roster.
+    AccessRoles,
+    /// One role.
+    AccessRole,
+    /// Role group roster.
+    AccessRoleGroups,
+    /// One role group.
+    AccessRoleGroup,
     /// API key roster. Key material appears only when a key is first created.
     ApiKeys,
     /// Metadata and revocation for one API key.
     ApiKey,
+    /// Authenticated interactive mailbox entry point.
+    VoiceSessions,
+    /// The private inbox and playable messages for one authenticated session.
+    VoiceSession,
+    /// One message belonging to the authenticated inbox.
+    VoiceMessage,
+    /// Owned message audio.
+    VoiceAudio,
+    /// Authenticated message deposits.
+    VoiceDeposits,
+    /// Authenticated recording of a scheduled announcement.
+    VoiceAnnouncements,
+    /// Installed and uploaded speech voices.
+    SpeechVoices,
+    /// One installed voice or managed upload.
+    SpeechVoice,
+    /// Installed rig model names and local serial device paths.
+    RigControlOptions,
     /// Read-only change inventory.
     Changes,
     /// Durable desired selector used for explicit recovery preconditions.
@@ -106,7 +132,27 @@ impl Target {
     pub fn is_access(self) -> bool {
         matches!(
             self,
-            Self::AccessUsers | Self::AccessUser | Self::ApiKeys | Self::ApiKey
+            Self::AccessUsers
+                | Self::AccessUser
+                | Self::AccessRoles
+                | Self::AccessRole
+                | Self::AccessRoleGroups
+                | Self::AccessRoleGroup
+                | Self::ApiKeys
+                | Self::ApiKey
+        )
+    }
+
+    /// Whether the route belongs to the private mailbox service.
+    pub fn is_voice(self) -> bool {
+        matches!(
+            self,
+            Self::VoiceSessions
+                | Self::VoiceSession
+                | Self::VoiceMessage
+                | Self::VoiceAudio
+                | Self::VoiceDeposits
+                | Self::VoiceAnnouncements
         )
     }
 
@@ -150,14 +196,32 @@ impl Route {
             (
                 _,
                 Target::AccessUsers
+                | Target::AccessRoles
+                | Target::AccessRoleGroups
                 | Target::ApiKeys
+                | Target::SpeechVoices
+                | Target::VoiceSessions
+                | Target::VoiceDeposits
+                | Target::VoiceAnnouncements
                 | Target::WebRtcSessions
                 | Target::WebRtcCandidates,
             ) => &["GET", "POST"],
-            (_, Target::AccessUser) => &["GET", "PUT", "PATCH", "DELETE"],
-            (_, Target::ApiKey) => &["GET", "DELETE"],
+            (
+                _,
+                Target::AccessUser
+                | Target::AccessRole
+                | Target::AccessRoleGroup
+                | Target::SpeechVoice,
+            ) => MEMBER,
+            (_, Target::ApiKey | Target::VoiceSession) => &["GET", "DELETE"],
+            (_, Target::VoiceMessage) => MEMBER,
             (_, Target::WebRtcSession) => &["GET", "PUT", "DELETE"],
             (Some(View::Effective | View::Status), _) => READ,
+            (_, Target::Collection(kind))
+                if path.contains("{port}") && kind.is_shared_equipment() =>
+            {
+                MEMBER
+            }
             (_, Target::Collection(_)) => COLLECTION,
             (_, Target::Member(_) | Target::MaintenanceLease | Target::RadioPreview(_)) => MEMBER,
             (_, Target::Metadata) if path.contains("{port}") => MEMBER,
@@ -359,6 +423,16 @@ pub fn inventory_with_live_owners(webrtc: bool, preview: bool) -> BTreeMap<Strin
 
 /// Include the managed access resources only when a service owner is configured.
 pub fn inventory_with_access(webrtc: bool, preview: bool, access: bool) -> BTreeMap<String, Route> {
+    inventory_with_voice(webrtc, preview, access, false)
+}
+
+/// Inventory with an installed private browser mailbox owner.
+pub fn inventory_with_voice(
+    webrtc: bool,
+    preview: bool,
+    access: bool,
+    voice: bool,
+) -> BTreeMap<String, Route> {
     let mut routes = BTreeMap::new();
     let mut add = |path: &str, view, target, profile: &str| {
         routes.insert(path.to_owned(), Route::new(path, view, target, profile));
@@ -380,6 +454,17 @@ pub fn inventory_with_access(webrtc: bool, preview: bool, access: bool) -> BTree
             "/operations/{boot}/{request}/",
             Target::Operation,
             "operation",
+        ),
+        ("/speech/voices/", Target::SpeechVoices, "speech-voices"),
+        (
+            "/rig-control/options/",
+            Target::RigControlOptions,
+            "rig-control-options",
+        ),
+        (
+            "/speech/voices/{request}/",
+            Target::SpeechVoice,
+            "speech-voice",
         ),
         ("/changes/", Target::Changes, "changes"),
         ("/health/", Target::Health, "health"),
@@ -414,8 +499,60 @@ pub fn inventory_with_access(webrtc: bool, preview: bool, access: bool) -> BTree
                 Target::AccessUser,
                 "access-user",
             ),
+            ("/access/roles/", Target::AccessRoles, "access-roles"),
+            (
+                "/access/roles/{request}/",
+                Target::AccessRole,
+                "access-role",
+            ),
+            (
+                "/access/role-groups/",
+                Target::AccessRoleGroups,
+                "access-role-groups",
+            ),
+            (
+                "/access/role-groups/{request}/",
+                Target::AccessRoleGroup,
+                "access-role-group",
+            ),
             ("/access/api-keys/", Target::ApiKeys, "api-keys"),
             ("/access/api-keys/{request}/", Target::ApiKey, "api-key"),
+        ] {
+            add(path, None, target, profile);
+        }
+    }
+    if voice {
+        for (path, target, profile) in [
+            (
+                "/voice-messaging/announcements/",
+                Target::VoiceAnnouncements,
+                "voice-announcements",
+            ),
+            (
+                "/voice-messaging/sessions/",
+                Target::VoiceSessions,
+                "voice-sessions",
+            ),
+            (
+                "/voice-messaging/sessions/{session}/",
+                Target::VoiceSession,
+                "voice-session",
+            ),
+            (
+                "/voice-messaging/sessions/{session}/messages/{member}/",
+                Target::VoiceMessage,
+                "voice-message",
+            ),
+            (
+                "/voice-messaging/sessions/{session}/messages/{member}/audio/",
+                Target::VoiceAudio,
+                "voice-audio",
+            ),
+            (
+                "/voice-messaging/sessions/{session}/deposits/",
+                Target::VoiceDeposits,
+                "voice-deposits",
+            ),
         ] {
             add(path, None, target, profile);
         }
@@ -492,6 +629,9 @@ pub fn inventory_with_access(webrtc: bool, preview: bool, access: bool) -> BTree
             for kind in
                 Kind::catalog().filter(|k| !matches!(k, Kind::Metadata | Kind::EcholinkProxy))
             {
+                if kind == Kind::Device && !site {
+                    continue;
+                }
                 let name = kind.as_str();
                 let (path, collection) = match kind.profile().1 {
                     Layout::File(file) => {
@@ -563,6 +703,41 @@ mod tests {
     }
 
     #[test]
+    fn device_configuration_has_one_site_owner() {
+        let routes = inventory();
+        assert_eq!(
+            routes
+                .get("/configuration/site/devices/")
+                .map(|route| route.methods),
+            Some(COLLECTION)
+        );
+        assert_eq!(
+            routes
+                .get("/configuration/site/devices/{member}/")
+                .map(|route| route.methods),
+            Some(MEMBER)
+        );
+        assert!(!routes.contains_key("/configuration/ports/{port}/devices/"));
+        assert!(!routes.contains_key("/effective/ports/{port}/devices/{member}/"));
+        assert_eq!(
+            routes["/configuration/ports/{port}/outputs/"].methods,
+            MEMBER
+        );
+        assert_eq!(
+            routes["/configuration/ports/{port}/alarms/"].methods,
+            COLLECTION
+        );
+    }
+
+    #[test]
+    fn rig_control_options_route_is_read_only() {
+        let routes = inventory();
+        let route = &routes["/rig-control/options/"];
+        assert_eq!(route.relation(), "rig-control-options");
+        assert_eq!(route.methods, &["GET"]);
+    }
+
+    #[test]
     fn webrtc_route_inventory_requires_live_support_and_exact_session_paths() {
         let collection = "/webrtc/ports/{port}/sessions/";
         let member = "/webrtc/ports/{port}/sessions/{boot}/{session}/";
@@ -624,7 +799,10 @@ mod tests {
         let routes = inventory();
         for r in routes.values() {
             assert_eq!(r.methods.first(), Some(&"GET"));
-            if r.methods.contains(&"POST") {
+            if r.target == Target::SpeechVoices {
+                assert_eq!(r.methods, &["GET", "POST"]);
+                assert_eq!(routes["/speech/voices/{request}/"].methods, MEMBER);
+            } else if r.methods.contains(&"POST") {
                 assert!(r.methods.contains(&"DELETE"));
             }
             assert_eq!(r.methods.contains(&"PATCH"), r.methods.contains(&"PUT"));

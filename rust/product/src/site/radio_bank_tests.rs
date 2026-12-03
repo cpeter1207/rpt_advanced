@@ -223,3 +223,28 @@ fn site_radio_bank_cached_submission_does_not_keep_stopped_service_available() {
         assert!(recovered["2000"].outputs["relay"].available);
     }
 }
+
+#[test]
+fn station_device_name_is_not_interpreted_as_a_radio_lease() {
+    use rpt_advanced_core::config::{ResolvedSiteSettings, SiteBackend};
+    use std::collections::BTreeMap;
+
+    let direct = endpoint(SiteBackend::Parallel, "/dev/parport0", "2");
+    let settings = BTreeMap::from([(
+        "site".to_owned(),
+        ResolvedSiteSettings {
+            outputs: vec![output("relay", direct)],
+            ..Default::default()
+        },
+    )]);
+    let mut station = RadioSite::prepare_modular(&settings).unwrap();
+    let mut borrowed = false;
+    station.poll(0, |_, _, _| {
+        borrowed = true;
+        Ok(None)
+    });
+    assert!(
+        !borrowed,
+        "a direct device is acquired only by its device worker"
+    );
+}

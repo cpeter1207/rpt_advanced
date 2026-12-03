@@ -2,9 +2,12 @@
 use super::ProtectedOperand;
 use super::{
     Action, ActionError, CommandLanguage, CommandSource, InvocationContext, MacroOutcome,
-    PreparedAction, host::HostAction,
+    PhoneHangupTarget, PreparedAction, host::HostAction,
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Origin of the generic parameter; only a DTMF node operand can use the remembered-target shortcut.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,7 +28,41 @@ pub struct Invocation {
     /// Typed literals and DTMF input have distinct node-zero semantics.
     pub origin: ParameterOrigin,
 }
+/// Immutable command permissions tied to the epoch of their authenticated account.
+pub struct CommandAuthorization {
+    revision: Arc<AtomicU64>,
+    captured: u64,
+    allows: Box<dyn Fn(&Action) -> bool + Send + Sync>,
+}
+
+impl CommandAuthorization {
+    /// Capture an authorization check that does no I/O on the runtime owner.
+    pub fn new(
+        revision: Arc<AtomicU64>,
+        captured: u64,
+        allows: impl Fn(&Action) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            revision,
+            captured,
+            allows: Box::new(allows),
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.revision.load(Ordering::Acquire) == self.captured
+    }
+}
+
 impl InvocationContext {
+    pub(super) fn check_action(&self, action: &Action) -> Result<(), ActionError> {
+        self.authorization
+            .as_ref()
+            .is_none_or(|authority| (authority.allows)(action))
+            .then_some(())
+            .ok_or(ActionError::SourceOnly)
+    }
+
     /// Check the retained generation/connection and any mapping's actual-source grant.
     pub fn recheck(&self, live_grant: bool) -> Result<(), ActionError> {
         let actual = matches!(
@@ -33,6 +70,10 @@ impl InvocationContext {
             CommandSource::Receiver | CommandSource::Connection { .. }
         );
         if !self.generation.is_current()
+            || self
+                .authorization
+                .as_ref()
+                .is_some_and(|authority| !authority.current())
             || self.requires_grant && !(actual && live_grant)
             || matches!(&self.source,CommandSource::Connection{reply:r,..} if r.ended())
             || matches!(&self.source,CommandSource::Connection{reply,origin} if reply.phone_source().is_some_and(|p|p.call_id().to_string()!=*origin))
@@ -51,14 +92,18 @@ impl Action {
                 Self::Link(_)
                     | Self::Radio(_)
                     | Self::PhoneDial(_)
-                    | Self::PhoneHangup
+                    | Self::PhoneHangup(_)
+                    | Self::ScopedLinks(..)
                     | Self::Maintenance(_)
                     | Self::Interface(_)
                     | Self::Message(..)
+                    | Self::SetTelemetryEnabled { .. }
                     | Self::Mute(_)
                     | Self::ExitCommandMode
                     | Self::SendCommandDigit(..)
+                    | Self::Service(_)
                     | Self::Administration(..)
+                    | Self::VoiceMenu { .. }
                     | Self::PadTest
                     | Self::Host(
                         HostAction::LinkStatus
@@ -97,7 +142,12 @@ impl PreparedAction {
             CommandSource::Receiver | CommandSource::Connection { .. }
         );
         let allowed = match &self.action {
-            Action::PhoneDial(_) | Action::PhoneHangup => Action::permits_outgoing_phone(source),
+            Action::PhoneDial(_) | Action::PhoneHangup(PhoneHangupTarget::UniqueOutgoing) => {
+                Action::permits_outgoing_phone(source)
+            }
+            Action::ScopedLinks(..) | Action::PhoneHangup(_) => {
+                matches!(source, CommandSource::Management(_))
+            }
             Action::Host(HostAction::PhoneAuthenticate(..) | HostAction::PhoneRetire) => phone,
             _ if matches!(source,CommandSource::Connection{reply:r,..} if r.phone_source().is_some() && !r.phone_authenticated()) => {
                 false
@@ -116,6 +166,8 @@ impl PreparedAction {
             Action::Host(HostAction::ReceiverUnkey) | Action::PadTest => {
                 matches!(source, CommandSource::Receiver)
             }
+            // Service control is admitted only by the actual completed DTMF mapping.
+            Action::Service(_) | Action::VoiceMenu { .. } => false,
             Action::Administration(..) => input,
             Action::Maintenance(_) => {
                 matches!(source, CommandSource::Management(_) | CommandSource::Host)
@@ -137,6 +189,7 @@ impl PreparedAction {
         context.recheck(live_grant)?;
         self.action.check_scope(context)?;
         self.check_source(&context.source)?;
+        context.check_action(&self.action)?;
         Ok(Invocation {
             context: context.clone(),
             action: self.action.clone(),

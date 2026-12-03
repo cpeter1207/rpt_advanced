@@ -1376,6 +1376,7 @@ impl PeerIo {
         match unsafe {
             self.services.0.peer_ready.unwrap()(self.services.0.context, self.handle.as_ptr())
         } {
+            abi::RPTADV_PEER_REMOTE_HANGUP => Err(Error::RemoteHangup),
             value if value < 0 => Err(Error::Hangup),
             value => Ok(value != 0),
         }
@@ -1448,9 +1449,11 @@ impl PeerIo {
                 ptr::from_mut(&mut state).cast(),
             )
         };
-        (code == 0 && !state.failed)
-            .then_some(state.seen)
-            .ok_or(Error::Hangup)
+        match code {
+            0 if !state.failed => Ok(state.seen),
+            abi::RPTADV_PEER_REMOTE_HANGUP => Err(Error::RemoteHangup),
+            _ => Err(Error::Hangup),
+        }
     }
     /// Whether this peer retains unaccepted source prefixes and finite-boundary state.
     pub fn source_media(&self) -> bool {

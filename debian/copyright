@@ -1,11 +1,24 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: rpt_advanced
 Source: https://github.com/cpeter1207/rpt_advanced
+Comment: The speech package adds an independently running Sherpa worker.
+ The pinned native release archives are selected by prepare-sherpa-assets.sh.
+ Sherpa-ONNX v2.0.3 and its ONNX Runtime build are provided by
+ https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3
+ The Sherpa-ONNX Apache-2.0 license is in /usr/share/common-licenses/Apache-2.0.
+ The phonemizer's GPL-3.0 source and license accompany the 1.5.9 release at
+ https://github.com/csukuangfj/piper-phonemize/releases/tag/v1.5.9
+ The GNU GPL version 3 is in /usr/share/common-licenses/GPL-3.
+ Amy Low is distributed with its upstream MODEL_CARD and dataset attribution.
+ https://k2-fsa.github.io/sherpa/onnx/tts/all/English/vits-piper-en_US-amy-low.html
+ https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_US/amy/low
+ https://github.com/MycroftAI/mimic3-voices
 
 Files: *
 Copyright: 2026 Chris Peterson and rpt_advanced contributors
-License: GPL-2.0-only
+License: GPL-2.0-or-later
  This program is free software; you can redistribute it and/or modify it under
- the terms of the GNU General Public License version 2.
+ the terms of the GNU General Public License version 2, or (at your
+ option) any later version.
  .
  On Debian systems, the complete text is in /usr/share/common-licenses/GPL-2.

@@ -101,7 +101,11 @@ fn command_and_mailbox_public_profiles_follow_exact_scopes_and_warn_without_priv
             has_port.then_some(port_command)
         );
         let views = policy.effective_fields();
-        assert_eq!(views.len(), 3);
+        assert_eq!(views.len(), 4);
+        assert_eq!(
+            views["voice_menu"],
+            json!({"timing":{"inactivity_ms":120000,"unread_interval_ms":300000}})
+        );
         assert_eq!(views["admin"], json!({"timing":{"timeout_ms":222}}));
         if has_port {
             assert_eq!(policy.warnings.len(), 3);

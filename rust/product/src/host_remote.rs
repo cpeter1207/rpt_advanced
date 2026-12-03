@@ -10,6 +10,7 @@ pub(super) struct Pending {
     status: crate::worker::RadioStatus,
     ticket: crate::services::RemoteTicket,
     completion: Option<CommandReceipt>,
+    _operator_wait: Option<rpt_advanced_core::controller::CommandWait>,
 }
 
 impl Host {
@@ -36,6 +37,12 @@ impl Host {
             return Err(RuntimeError::Rejected);
         }
         let request = operation.remote.ok_or(RuntimeError::Rejected)?.wire();
+        let operator = operation.rf_operator() && operation.audible_source();
+        let operator_wait = if operator {
+            self.runtime.begin_operator_work(local)
+        } else {
+            None
+        };
         let prepared = (|| {
             let (_, lease) = self
                 .leases
@@ -65,15 +72,17 @@ impl Host {
                     status,
                     ticket,
                     completion,
+                    _operator_wait: operator_wait,
                 });
                 Ok(())
             }
             Err(_) if !operation.audible_source() => Err(RuntimeError::Unavailable),
-            Err(code) => self.runtime.queue_remote_reply(
+            Err(code) => self.runtime.queue_remote_reply_response(
                 local,
                 &crate::remote_reply::failure(code).parts,
                 operation.reply,
                 clock.now_ms,
+                operator,
             ),
         }
     }
@@ -127,11 +136,13 @@ impl Host {
             if !pending.operation.audible_source() {
                 continue;
             }
-            let _ = self.runtime.queue_remote_reply(
+            let operator = pending.operation.rf_operator();
+            let _ = self.runtime.queue_remote_reply_response(
                 &pending.local,
                 &completion.parts,
                 pending.operation.reply,
                 clock.now_ms,
+                operator,
             );
         }
     }

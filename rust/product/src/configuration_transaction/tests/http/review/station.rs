@@ -473,7 +473,7 @@ pub(super) fn source_fallback(client: &Client<'_>, rt: &RuntimeFixture) {
         "/effective/ports/{port}/tx/signaling/",
         &effective(&tx),
     );
-    assert_eq!(doc["effective"]["ptt"]["source"], "sound_chip_gpio");
+    assert_eq!(doc["effective"]["ptt"]["source"], "radio_interface_gpio");
     assert_eq!(doc["effective"]["ptt"]["pin"], json!([3]));
     source(&doc, "/ptt/pin", &tx);
     assert!(!rt.resource_warnings.lock().unwrap().iter().any(|warning| {

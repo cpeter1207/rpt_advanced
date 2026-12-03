@@ -10,7 +10,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 choices!(/// Remote control backend.
-RemoteBackend{Hamlib=>"hamlib",ParallelChannel=>"parallel_channel",ParallelRtx=>"parallel_rtx"});
+RemoteBackend{Hamlib=>"hamlib",Parallel=>"parallel"});
+choices!(/// Supported parallel-port rig control protocol.
+RemoteParallelModel{Rbi1=>"rbi-1",Rtx=>"rtx",Channel16=>"16-channel"});
+impl RemoteParallelModel {
+    /// Public choices in hardware catalog order.
+    pub const ALL: [Self; 3] = [Self::Rbi1, Self::Rtx, Self::Channel16];
+}
 choices!(/// Remote operating authorization.
 RemoteAccess{Open=>"open",Locked=>"locked",Disabled=>"disabled"});
 
@@ -25,6 +31,10 @@ pub struct RemotePolicy {
     pub hamlib_model: Option<String>,
     /// Effective native options, including the independent device as rig_pathname.
     pub hamlib_options: BTreeMap<String, String>,
+    /// Selected programmable parallel-port model.
+    pub parallel_model: Option<RemoteParallelModel>,
+    /// Explicit or effective path for the shared parallel device.
+    pub parallel_device: Option<String>,
     /// Hamlib transaction timeout.
     pub timeout_ms: u32,
     /// Finite transaction retries.
@@ -74,6 +84,12 @@ impl RemotePolicy {
             .iter()
             .filter(|(k, _)| k.as_str() != "rig_pathname")
     }
+    pub(super) fn active_parallel_model(&self) -> Option<RemoteParallelModel> {
+        (self.enabled && self.backend == Some(RemoteBackend::Parallel))
+            .then_some(self.parallel_model)
+            .flatten()
+    }
+
     pub(super) fn read(
         c: &Inputs<'_>,
         l: &Inputs<'_>,
@@ -88,6 +104,14 @@ impl RemotePolicy {
             .map(RemoteBackend::read);
         let hamlib_model = c
             .get(&["hamlib", "model"])
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let parallel_model = c
+            .get(&["parallel", "model"])
+            .and_then(Value::as_str)
+            .map(RemoteParallelModel::read);
+        let parallel_device = c
+            .get(&["parallel", "device"])
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut hamlib_options = BTreeMap::new();
@@ -144,8 +168,13 @@ impl RemotePolicy {
                 }
             })
         });
-        let complete = backend.is_some()
-            && (backend != Some(RemoteBackend::Hamlib) || hamlib_model.is_some())
+        let backend_complete = match backend {
+            Some(RemoteBackend::Hamlib) => hamlib_model.is_some(),
+            Some(RemoteBackend::Parallel) => parallel_model
+                .is_some_and(|model| model != RemoteParallelModel::Channel16 || memory_count <= 16),
+            None => false,
+        };
+        let complete = backend_complete
             && !modes.is_empty()
             && !receive_ranges.is_empty()
             && general
@@ -168,6 +197,8 @@ impl RemotePolicy {
             backend,
             hamlib_model,
             hamlib_options,
+            parallel_model,
+            parallel_device,
             receive_ranges,
             transmit_ranges: ranges("tx_ranges_mhz"),
             receive_only_ranges: ranges("rx_only_ranges_mhz"),

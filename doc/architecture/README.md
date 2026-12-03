@@ -289,18 +289,25 @@ Rust's private ABI.
 | `librptadv_asterisk_adapter.so.2` | Public Asterisk application/CLI, channel, codec, directory I/O, and frame services |
 | `librptadv_control_asterisk_adapter.so.1` | Replaceable serialized control executor backed by Asterisk's taskprocessor |
 | `librptadv_file_adapter.so.2` | Offline local-file decoding through FFmpeg |
-| `librptadv_speech_adapter.so.2` | Offline Piper synthesis and speech-only level adjustment |
+| `librptadv_speech_adapter.so.2` | Resident Sherpa synthesis and optional speech engines |
 | `librptadv_resolver_adapter.so.1` | Standalone system DNS/SRV resolution; no directory policy or Asterisk dependency |
 | `librptadv_gpiod_adapter.so.1` | Optional site digital lines through libgpiod; serialized non-audio ownership, no software PWM |
 
-The file and speech providers are independently replaceable and expose only
-their own operation. Speech does not invoke FFmpeg; file decoding does not
-invoke Piper. Their private process/WAV source is shared at build time, without
-a support DSO or a duplicate controller core. The product converts their
-source-rate PCM through the released ring3 before prepared playback. Asterisk
-child-reaper coordination arrives through host callbacks, not product imports.
-Adapter replacement requires quiescence and controlled reload/restart. The
-retired combined media descriptor is not retained for initial-alpha compatibility.
+The file and speech providers are independently replaceable. The speech
+adapter keeps one resident Sherpa session and applies the engine's pronunciation
+and speed settings. Compatible legacy Piper models migrate at load time. Amy
+Low is the fallback for incompatible models. Optional speech engines still use
+the speech descriptor.
+
+The controller caches source-rate PCM by voice, speed and rendered fragment.
+Startup and accepted saves queue static speech at idle priority. The scheduler
+prepares the next minute's clock and known event speech and expires timed PCM at
+the end of its validity. The station inserts pauses after trimming silence and
+uses ring3 for native-rate conversion. A station ID whose speech is still
+pending after two seconds of eligibility selects the complete Morse substitute.
+
+Host callbacks coordinate child reaping. Adapter replacement requires
+quiescence and controlled reload or restart.
 
 ## Layering
 

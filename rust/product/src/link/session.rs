@@ -157,6 +157,7 @@ pub struct PeerControl {
     commands: Producer<Command>,
     events: Consumer<Event>,
     stop: Arc<AtomicBool>,
+    remote_hung_up: Arc<AtomicBool>,
     wake: PeerWake,
     observer: InboundObserver,
     meters: PeerReaders,
@@ -222,6 +223,10 @@ impl PeerControl {
     /// Read terminal state without copying diagnostics; this is not quiescence.
     pub(crate) fn ended(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+    /// Read the remote hangup cause after observing that this connection ended.
+    pub(crate) fn remote_hung_up(&self) -> bool {
+        self.remote_hung_up.load(Ordering::Acquire)
     }
     /// Read one copied event for current-policy processing outside the IAX owner.
     pub fn event(&mut self) -> Option<Event> {
@@ -372,6 +377,7 @@ pub struct PeerSession {
     events: Producer<Event>,
     pending_remote_unkey: Option<SignalReceipt>,
     stop: Arc<AtomicBool>,
+    remote_hung_up: Arc<AtomicBool>,
     wake: PeerWake,
     outbound: Outbound,
     edge: u64,
@@ -736,6 +742,7 @@ impl PeerSession {
         let (commands, incoming) = RingBuffer::new(64);
         let (events, outgoing) = RingBuffer::new(64);
         let stop = Arc::new(AtomicBool::new(false));
+        let remote_hung_up = Arc::new(AtomicBool::new(false));
         let wake = PeerWake::default();
         let peer_observation = Arc::new(PeerObservationCache::new());
         #[cfg(target_os = "linux")]
@@ -758,6 +765,7 @@ impl PeerSession {
             commands,
             events: outgoing,
             stop: stop.clone(),
+            remote_hung_up: Arc::clone(&remote_hung_up),
             wake: wake.clone(),
             observer,
             meters: PeerReaders::new(rate, decoded_reader, egress_meters),
@@ -800,6 +808,7 @@ impl PeerSession {
                 events,
                 pending_remote_unkey: None,
                 stop,
+                remote_hung_up,
                 wake,
                 outbound,
                 edge: 0,
@@ -880,7 +889,7 @@ impl PeerSession {
             Protocol::IaxKey => {
                 self.io.send_text(c"!IAXKEY! 1 1 0 0")?;
             }
-            Protocol::Disconnect => return Err(Error::Hangup),
+            Protocol::Disconnect => return Err(Error::RemoteHangup),
             Protocol::Key {
                 ref destination,
                 ref source,
@@ -1159,10 +1168,18 @@ impl PeerSession {
             // protocol owner. Requested stops remain non-error terminations.
             self.peer_observation.store(observation);
         }
-        if let Err(error) = result {
+        result.map_err(|error| {
+            let error = if self.peer_observation.load().is_some_and(|peer| {
+                peer.echo_valid != 0
+                    && peer.echo_first_cause == crate::abi::RPTADV_PEER_OBSERVATION_ECHO_REMOTE_BYE
+            }) {
+                Error::RemoteHangup
+            } else {
+                error
+            };
             self.fail("peer I/O", error);
-        }
-        result
+            error
+        })
     }
     fn step_inner(&mut self, now_ms: u64) -> Result<(), Error> {
         if self.stop.load(Ordering::Acquire) {
@@ -1394,11 +1411,14 @@ impl PeerSession {
         self.inbound.signals().end();
     }
 
-    /// Record only the first unexpected termination; requested stops already own the flag.
+    /// Publish the remote cause before publishing termination to control.
     fn fail(&self, cause: &str, error: Error) {
+        if error == Error::RemoteHangup && !self.stop.load(Ordering::Acquire) {
+            self.remote_hung_up.store(true, Ordering::Release);
+        }
         let first = !self.stop.swap(true, Ordering::AcqRel);
         self.inbound.signals().end();
-        if first {
+        if first && error != Error::RemoteHangup {
             let detail = self
                 .peer_observation
                 .load()

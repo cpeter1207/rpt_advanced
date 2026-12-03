@@ -1,17 +1,18 @@
 //! Shared setup and retirement workers for exclusively owned, transferable provider streams.
-use super::{Cancellation, Context, JobControl, ProviderStream, raw_cancellation};
-use rpt_advanced_core::media::{MediaError, SpeechSource};
+use super::{Cancellation, Context, JobControl, ProviderStream, StreamStep, raw_cancellation};
+use rpt_advanced_core::media::{MediaError, PreparedAudio, SpeechSource, UploadedSound};
 use std::{
     collections::VecDeque,
-    ffi::CString,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 pub(super) enum Input {
     File(PathBuf),
-    Speech(SpeechSource),
+    Upload(UploadedSound),
+    Speech(SpeechSource, Option<Instant>),
 }
 
 pub(super) struct Request {
@@ -22,8 +23,35 @@ pub(super) struct Request {
     pub(super) generation: u64,
 }
 
+pub(super) enum Opened {
+    Provider(ProviderStream),
+    Speech(SpeechPlayback),
+}
+
+pub(super) struct SpeechPlayback {
+    audio: PreparedAudio,
+    offset: usize,
+}
+
+impl SpeechPlayback {
+    pub(super) fn sample_rate_hz(&self) -> u32 {
+        self.audio.sample_rate_hz()
+    }
+
+    pub(super) fn step(&mut self, output: &mut [f32]) -> StreamStep {
+        let data = &self.audio.samples()[self.offset..];
+        let count = data.len().min(output.len());
+        if count == 0 {
+            return StreamStep::Eof;
+        }
+        output[..count].copy_from_slice(&data[..count]);
+        self.offset += count;
+        StreamStep::Samples(count)
+    }
+}
+
 impl Request {
-    fn open(self) -> Result<ProviderStream, MediaError> {
+    fn open(self) -> Result<Opened, MediaError> {
         if self.control.is_cancelled(&self.station, self.generation) {
             return Err(MediaError::Cancelled);
         }
@@ -32,29 +60,21 @@ impl Request {
             stopping: &self.station,
             generation: self.generation,
         };
-        let cancel = raw_cancellation(&cancel);
+        let raw = raw_cancellation(&cancel);
         let context = self.context;
         match self.input {
-            Input::File(path) => {
-                let path = super::super::path_string(&path)?;
-                let open = context.open_file.ok_or(MediaError::IncompatibleAdapter)?;
-                // SAFETY: the context is pinned and strings and token are borrowed by this call.
-                context.open(|out| unsafe {
-                    open(context.handle.as_ptr(), path.as_ptr(), &cancel, out)
-                })
+            Input::File(path) => context.open_path(&path, &raw).map(Opened::Provider),
+            Input::Upload(upload) => {
+                super::super::upload::with_path(&upload, |path| context.open_path(path, &raw))
+                    .map(Opened::Provider)
             }
-            Input::Speech(input) => {
-                let text = CString::new(input.text).map_err(|_| MediaError::InvalidRequest)?;
-                let model = super::super::path_string(&input.model)?;
-                let input = crate::abi::rptadv_media_speech_request {
-                    text: text.as_ptr(),
-                    model: model.as_ptr(),
-                    speed_percent: input.speed_percent,
-                    level_db: input.level_db,
-                };
-                let open = context.open_speech.ok_or(MediaError::IncompatibleAdapter)?;
-                // SAFETY: the borrowed fields, cancellation and context remain valid through open.
-                context.open(|out| unsafe { open(context.handle.as_ptr(), &input, &cancel, out) })
+            Input::Speech(source, deadline) => {
+                // Make the whole reply available before releasing its first sample.
+                let audio = context.render_speech(&source, None, 0, &|| {
+                    self.control.is_cancelled(&self.station, self.generation)
+                        || deadline.is_some_and(|until| Instant::now() >= until)
+                })?;
+                Ok(Opened::Speech(SpeechPlayback { audio, offset: 0 }))
             }
         }
     }
@@ -63,9 +83,9 @@ impl Request {
 enum Phase {
     Queued(Request),
     Opening,
-    Ready(Result<ProviderStream, MediaError>),
+    Ready(Result<Opened, MediaError>),
     Active,
-    Retire(ProviderStream),
+    Retire(Opened),
     Closing,
 }
 
@@ -101,18 +121,27 @@ struct Registry {
 pub(in crate::media) struct Lifecycle {
     shared: Arc<Registry>,
     workers: Vec<JoinHandle<()>>,
+    pub(super) activity: Arc<super::super::prewarm::Activity>,
 }
 
 enum Work {
     Open(u64, Request),
-    Close(u64, ProviderStream),
+    Close(u64, Opened),
 }
 
 impl Lifecycle {
+    #[cfg(test)]
     pub(in crate::media) fn new() -> Result<Self, MediaError> {
+        Self::with_activity(Arc::default())
+    }
+
+    pub(in crate::media) fn with_activity(
+        activity: Arc<super::super::prewarm::Activity>,
+    ) -> Result<Self, MediaError> {
         let mut this = Self {
             shared: Arc::new(Registry::default()),
             workers: Vec::new(),
+            activity,
         };
         // One setup and one cleanup lane are independent. Additional workers scale with available CPUs.
         let lanes = thread::available_parallelism().map_or(1, usize::from);
@@ -240,7 +269,7 @@ fn run(shared: &Registry, retire: bool) {
 pub(super) struct Ticket {
     shared: Arc<Registry>,
     id: u64,
-    pub(super) stream: Option<ProviderStream>,
+    pub(super) stream: Option<Opened>,
 }
 
 impl Ticket {

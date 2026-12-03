@@ -24,6 +24,7 @@ pub(crate) struct State {
     pub(crate) writes: Vec<usize>,
     pub(crate) fail_text: bool,
     pub(crate) fail_read: bool,
+    remote_hangup: bool,
     pub(crate) fail_ready: bool,
     pub(crate) ready_without_input: bool,
     pub(crate) fail_write: bool,
@@ -677,6 +678,36 @@ fn closed_echo_source_ends_the_peer_without_acknowledging_unplayed_audio() {
 }
 
 #[test]
+fn echo_source_distinguishes_remote_bye_from_liveness_timeout() {
+    for cause in [abi::RPTADV_PEER_OBSERVATION_ECHO_REMOTE_BYE, 4] {
+        let (io, state) = source_peer();
+        let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(960, 64)
+            .unwrap()
+            .into_endpoints();
+        let (mut session, control) =
+            PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+        {
+            let mut state = state.lock().unwrap();
+            state.source_closed = true;
+            state.echo_observation = Some(abi::rptadv_peer_observation_v1 {
+                struct_size: std::mem::size_of::<abi::rptadv_peer_observation_v1>() as u32,
+                abi_version: abi::RPTADV_PEER_OBSERVATION_ABI_VERSION,
+                echo_valid: 1,
+                echo_first_cause: cause,
+                // SAFETY: This generated C struct contains only integer fields.
+                ..unsafe { std::mem::zeroed() }
+            });
+        }
+        assert!(session.step(0).is_err());
+        assert!(control.ended());
+        assert_eq!(
+            control.remote_hung_up(),
+            cause == abi::RPTADV_PEER_OBSERVATION_ECHO_REMOTE_BYE,
+        );
+    }
+}
+
+#[test]
 fn command_arriving_during_a_read_gets_an_immediate_next_turn() {
     let (mut session, mut control, state, _) = timed_session();
     let pause = Arc::new(std::sync::Barrier::new(2));
@@ -930,6 +961,9 @@ unsafe extern "C" fn read(
     context: *mut c_void,
 ) -> i32 {
     let mut state = unsafe { state(peer) }.lock().unwrap();
+    if state.remote_hangup {
+        return abi::RPTADV_PEER_REMOTE_HANGUP;
+    }
     if state.fail_read {
         return -1;
     }
@@ -1461,6 +1495,55 @@ pub(crate) fn phone_peer() -> (PeerIo, Shared) {
 pub(crate) fn phone_peer_on(local: &'static str) -> (PeerIo, Shared) {
     make_peer(8000, false, false, Some(local), false, true)
 }
+#[cfg(target_os = "linux")]
+mod private_phone_fixture {
+    use super::*;
+    use rptadv_private_phone_host::{
+        abi::rptadv_phone_provider_v2,
+        calls::PrivateCall,
+        frontend::{self, Frontend},
+        selection::PhoneHost,
+    };
+
+    struct Fixture;
+    // SAFETY: The fixture owns its fake peer separately and never adopts native call handles.
+    // The native operation table provides the real monotonic reader without opening a network call.
+    unsafe impl Frontend for Fixture {
+        unsafe fn host<'a>(_: *mut c_void) -> Option<&'a PhoneHost> {
+            None
+        }
+        unsafe fn call<'a>(_: *mut c_void) -> Option<&'a PrivateCall> {
+            None
+        }
+        fn wrap(_: PrivateCall) -> *mut c_void {
+            ptr::null_mut()
+        }
+        unsafe fn discard(_: *mut c_void) {}
+    }
+
+    unsafe extern "C" fn send_timed(
+        context: *mut c_void,
+        peer: *mut c_void,
+        input: *const u8,
+        count: usize,
+        frames: u32,
+        timestamp: u32,
+        _: u32,
+    ) -> i32 {
+        // SAFETY: The fixture peer and prepared packet are the same types used by its legacy sender.
+        unsafe { send_prepared(context, peer, input, count, frames, timestamp) }
+    }
+
+    pub(super) static PROVIDER: rptadv_phone_provider_v2 = rptadv_phone_provider_v2 {
+        send_prepared_timed: Some(send_timed),
+        ..frontend::operations::<Fixture>()
+    };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn private_phone_peer_on(local: &'static str) -> (PeerIo, Shared) {
+    make_peer(8000, true, true, Some(local), false, true)
+}
 pub(crate) fn peer_without_text(rate_hz: u32) -> (PeerIo, Shared) {
     make_peer(rate_hz, false, false, None, false, false)
 }
@@ -1473,11 +1556,12 @@ fn make_peer(
     phone: bool,
 ) -> (PeerIo, Shared) {
     let source = !phone && protocol_local.is_some();
+    let private_phone = phone && async_enabled && egress;
     let state = Arc::new(Mutex::new(State {
         protocol_local,
         rate: rate_hz,
         capabilities: if phone {
-            32
+            32 | if private_phone { 1 | 2 | 16 } else { 0 }
         } else if source {
             23
         } else {
@@ -1486,7 +1570,11 @@ fn make_peer(
         fail_ready: source,
         ..State::default()
     }));
-    let mut table = peer_table(async_enabled, egress, source);
+    let mut table = peer_table(async_enabled, egress, source || private_phone);
+    #[cfg(target_os = "linux")]
+    if private_phone {
+        table.phone_provider = ptr::from_ref(&private_phone_fixture::PROVIDER).cast();
+    }
     if source && protocol_local.is_some_and(|local| local.len() == 36) {
         table.managed_echo_provider = &crate::fixture::echo::PROVIDER;
     }
@@ -1560,7 +1648,7 @@ unsafe extern "C" fn peer_info(
                 length: local.len(),
             };
         }
-        if capabilities & 16 != 0 {
+        if capabilities & 16 != 0 && capabilities & 32 == 0 {
             (*output).protocol = 2;
             (*output).account_generation = 1;
             (*output).qso_generation = 2;
@@ -1585,6 +1673,7 @@ unsafe extern "C" fn read_source(
     let mut state = unsafe { state(peer) }.lock().unwrap();
     let sink = unsafe { &*sink };
     let result = unsafe { &mut *result };
+    let private_phone = sink.digit.is_some();
     if state.source_closed {
         result.state = 3;
         return 0;
@@ -1618,7 +1707,7 @@ unsafe extern "C" fn read_source(
         result.finish_pending = 1;
         result.progress = 2;
     } else if let Some(input) = state.input.pop_front() {
-        if !state.source_keyed {
+        if !private_phone && !state.source_keyed {
             result.activity = 1;
             state.source_keyed = true;
         }
@@ -1631,14 +1720,35 @@ unsafe extern "C" fn read_source(
                     gate.wait();
                     gate.wait();
                 }
-                let accepted = unsafe {
-                    sink.audio.unwrap()(
-                        sink.context,
-                        start,
-                        pcm.as_ptr(),
-                        offered,
-                        u32::from(concealed),
-                    )
+                let accepted = if let Some(audio) = sink.audio {
+                    unsafe {
+                        audio(
+                            sink.context,
+                            start,
+                            pcm.as_ptr(),
+                            offered,
+                            u32::from(concealed),
+                        )
+                    }
+                } else if let Some(audio) = sink.audio_timed {
+                    let birth = abi::rptadv_source_birth_v1 {
+                        struct_size: std::mem::size_of::<abi::rptadv_source_birth_v1>() as u32,
+                        abi_version: 1,
+                        host_clock_epoch: sink.host_clock_epoch,
+                        born_ns: sink.reference_now_ns,
+                    };
+                    unsafe {
+                        audio(
+                            sink.context,
+                            start,
+                            pcm.as_ptr(),
+                            offered,
+                            u32::from(concealed),
+                            &birth,
+                        )
+                    }
+                } else {
+                    return -1;
                 };
                 pcm.drain(..accepted);
                 (
@@ -1664,7 +1774,7 @@ unsafe extern "C" fn read_source(
             state.input.push_front(remaining);
         }
         result.progress = if accepted == offered { 1 } else { 2 };
-    } else if state.source_keyed {
+    } else if !private_phone && state.source_keyed {
         state.source_finish = true;
         result.finish_pending = 1;
         result.progress = 2;
@@ -3452,7 +3562,15 @@ fn keyed_source_accepts_only_current_active_query_and_retains_last_selection() {
 
 #[test]
 fn fatal_io_and_full_events_end_ingress_but_advisory_failure_does_not() {
-    for failure in ["ready", "read", "write", "text", "disconnect", "events"] {
+    for failure in [
+        "ready",
+        "read",
+        "write",
+        "text",
+        "disconnect",
+        "hangup",
+        "events",
+    ] {
         let (mut session, mut control, state, mut output) = make_session("1000");
         match failure {
             "ready" => state.lock().unwrap().fail_ready = true,
@@ -3491,6 +3609,11 @@ fn fatal_io_and_full_events_end_ingress_but_advisory_failure_does_not() {
                 .unwrap()
                 .input
                 .push_back(Input::Text(b"!!DISCONNECT!!")),
+            "hangup" => {
+                let mut state = state.lock().unwrap();
+                state.remote_hangup = true;
+                state.ready_without_input = true;
+            }
             "events" => {
                 for _ in 0..64 {
                     session.event(Event::Digit('1')).unwrap();
@@ -3501,6 +3624,11 @@ fn fatal_io_and_full_events_end_ingress_but_advisory_failure_does_not() {
         }
         assert!(session.step(20).is_err(), "{failure}");
         assert!(control.snapshot().unwrap().ended, "{failure}");
+        assert_eq!(
+            control.remote_hung_up(),
+            matches!(failure, "disconnect" | "hangup"),
+            "{failure}",
+        );
     }
     let (mut session, mut control, _, _) = make_session("1000");
     for _ in 0..64 {

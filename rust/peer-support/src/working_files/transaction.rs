@@ -8,6 +8,9 @@ use rustix::fs::{AtFlags, Dir, RenameFlags};
 use std::{io::Write, sync::atomic::Ordering};
 use uuid::{Builder, Uuid};
 
+mod voices;
+pub use voices::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, VoiceUpload};
+
 /// Allocate a fresh version-4 identity for a newly created resource.
 pub fn new_identity() -> Result<Uuid, CaptureError> {
     let mut bytes = [0; 16];
@@ -424,6 +427,32 @@ impl EditGuard<'_> {
             limit,
             || Ok(()),
             after_rename,
+        )
+    }
+
+    /// Read the manually selected permanent links under the protected store edit guard.
+    pub fn read_permanent_links(&self, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
+        self.check_lock()?;
+        let bytes = self.read_leaf(&self.store.root, Path::new("permanent-links.json"), limit)?;
+        self.check_lock()?;
+        Ok(bytes)
+    }
+
+    /// Replace exactly the observed link-state record under the active writer lifetime.
+    pub fn replace_permanent_links(
+        &self,
+        lease: &WriterLease,
+        expected: Option<&[u8; 32]>,
+        bytes: &[u8],
+        limit: u64,
+    ) -> Result<(), InstallError> {
+        self.replace_root_record(
+            Path::new("permanent-links.json"),
+            expected,
+            bytes,
+            limit,
+            || self.check_writer_lease(lease).map_err(InstallError::from),
+            || Ok(()),
         )
     }
 

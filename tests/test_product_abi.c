@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Public product/header compatibility probe; never starts workers or hardware. */
 #include <assert.h>
 #include <dlfcn.h>

@@ -8,22 +8,26 @@ mod parrot;
 mod tail;
 mod telemetry;
 mod timeout;
+mod voice_capture;
 pub use tail::Tail;
 use tail::TailPlanner;
+pub use voice_capture::VoiceCaptureProgress;
 
 #[cfg(test)]
 mod tail_tests;
 
+use crate::config::{ActivityIndicatorMode, ActivityIndicatorSettings};
 use crate::{
     audio::PlaybackOutcome,
+    config::resources::candidate::{ResourceBinding, ResourceKind},
     policy::{DuplexPolicy, IdentifierPolicy, IdentifierRule},
 };
 pub use announcement::Announcement;
 use announcement::AnnouncementState;
 use courtesy::CourtesyPlanner;
 pub use courtesy::CourtesySettings;
-pub(crate) use message::MessagePreparation;
 pub use message::{MessageAttemptId, MessageCompletion, MessageRequest};
+pub(crate) use message::{MessagePreparation, WarningRecipe};
 pub use observation::{TelemetryObservation, TelemetryPhase};
 pub use parrot::{CapturedParrot, ParrotLevels};
 use parrot::{ParrotAck, ParrotCapture, ParrotLifecycle, ParrotRequest};
@@ -33,13 +37,41 @@ use std::sync::{
 };
 pub(crate) use telemetry::MessageOccurrence;
 pub use telemetry::{
-    ActivitySnapshot, ControllerControl, ControllerError, MorseSettings, PlaybackDestination,
-    PlaybackPolicy, PoliteBusy, PoliteDelivery, PoliteExpiry, PreparedMedia, StatusRejected,
+    ActivitySnapshot, CommandWait, ControllerControl, ControllerError, MorseSettings,
+    PlaybackDestination, PlaybackPolicy, PoliteBusy, PoliteDelivery, PoliteExpiry, PreparedMedia,
+    StatusRejected,
 };
 use telemetry::{Source, TelemetryPlanner};
 use timeout::TimeoutPolicy;
 
-fn samples(ms: u64) -> u64 {
+const ID_SPEECH_WAIT_MS: u64 = 2_000;
+
+// The working cue is prepared on control and copied only into the RF programme.
+fn prepare_working_tone(settings: ActivityIndicatorSettings) -> Box<[f32]> {
+    if settings.mode != ActivityIndicatorMode::Tone {
+        return Box::default();
+    }
+    let sequence = format!(
+        "{}/{}",
+        settings.frequency_hz,
+        ActivityIndicatorSettings::TONE_MS
+    );
+    let Ok(mut tone) = crate::audio::ToneSequence::new(&sequence, -24) else {
+        return Box::default();
+    };
+    let mut pcm = vec![0.0; samples(ActivityIndicatorSettings::TONE_MS) as usize];
+    let count = tone.render(&mut pcm);
+    pcm.truncate(count);
+    // Prevent a sharp edge when this short non-integral cycle ends.
+    let edge = samples(2) as usize;
+    for (index, sample) in pcm.iter_mut().enumerate() {
+        let distance = index.min(count - index - 1);
+        *sample *= distance.min(edge) as f32 / edge as f32;
+    }
+    pcm.into_boxed_slice()
+}
+
+const fn samples(ms: u64) -> u64 {
     ms.saturating_mul(48)
 }
 
@@ -82,6 +114,8 @@ pub struct ControllerSettings {
     pub kerchunk_max_ms: u64,
     /// Per-source courtesy delay after unkey.
     pub courtesy_delay_ms: u64,
+    /// Operator command waiting indication, including whether to hold PTT.
+    pub activity_indicator: ActivityIndicatorSettings,
     /// Receive-active attenuation from -60 through 0 dB.
     pub telemetry_duck_db: i8,
     /// Status Morse fallback parameters.
@@ -103,6 +137,8 @@ pub struct LocalTransmitBranches<'a> {
     pub incoming_text: &'a mut [f32],
     /// Actual local signaling replacement after the transmit gate.
     pub regeneration: &'a mut [f32],
+    /// Mark the whole physical output span if it contains timing-sensitive media.
+    pub preserve_timing: &'a mut bool,
 }
 
 /// Callback-owned parrot fanout and per-sample addressed command replies.
@@ -179,6 +215,12 @@ enum TransmitClass {
     Regeneration,
 }
 
+struct TelemetrySwitch {
+    source: Source,
+    requested: Arc<AtomicBool>,
+    applied: bool,
+}
+
 /// Single audio-owner node aggregate; construction and media preparation belong to control.
 ///
 /// Processing consumes elapsed native samples, never callback count or wall-clock time.
@@ -197,7 +239,12 @@ pub struct NodeController {
     rules: Vec<IdentifierRule>,
     satisfied: Vec<u64>,
     first_due: Vec<u64>,
+    id_speech_deadline: u64,
+    working_tone: Box<[f32]>,
+    working_since: Option<u64>,
+    working_timed_out: bool,
     telemetry: TelemetryPlanner,
+    telemetry_switches: Vec<TelemetrySwitch>,
     courtesy: CourtesyPlanner,
     announcements: Vec<AnnouncementState>,
     tails: TailPlanner,
@@ -223,6 +270,8 @@ pub struct NodeController {
     ctcss_enabled: bool,
     release_pending: bool,
     suppress_release: bool,
+    voice_capture: voice_capture::Writer,
+    private_rf_receiving: bool,
     parrot_capture: Option<parrot::ParrotCapture>,
     parrot_lifecycle: ParrotLifecycle,
     parrot_enabled_flag: Arc<AtomicBool>,
@@ -278,10 +327,14 @@ impl NodeController {
             settings.transmit_timeout_ms,
             settings.kerchunk_max_ms,
             settings.courtesy_delay_ms,
+            settings.activity_indicator.interval_ms,
         ];
         if !(-60..=0).contains(&settings.telemetry_duck_db)
             || settings.ctcss_hang_ms > settings.hang_ms
             || durations.iter().any(|d| *d > u64::MAX / 48)
+            || settings.activity_indicator.interval_ms <= ActivityIndicatorSettings::TONE_MS
+            || !(1..=ActivityIndicatorSettings::MAX_FREQUENCY_HZ)
+                .contains(&settings.activity_indicator.frequency_hz)
             || ids.iter().any(|id| {
                 id.interval_ms > u64::MAX / 48
                     || id.polite_maximum_wait_ms.is_some_and(|d| d > u64::MAX / 48)
@@ -332,8 +385,11 @@ impl NodeController {
         } else {
             None
         };
+        let (voice_capture, voice_capture_control) = voice_capture::channel();
+        control.voice_capture = Some(voice_capture_control);
         let ctcss_enabled = !settings.ctcss_encode_on_input;
         control.parrot_enabled = settings.parrot_enabled;
+        let working_tone = prepare_working_tone(settings.activity_indicator);
         Ok((
             Self {
                 configuration_inhibit: None,
@@ -349,12 +405,18 @@ impl NodeController {
                 rules,
                 satisfied,
                 first_due,
+                id_speech_deadline: u64::MAX,
+                working_tone,
+                working_since: None,
+                working_timed_out: false,
                 telemetry,
+                telemetry_switches: Vec::new(),
                 courtesy: CourtesyPlanner::new(courtesy),
                 announcements: announcements
                     .into_iter()
                     .map(|announcement| AnnouncementState {
                         announcement,
+                        enabled: true,
                         satisfied: 0,
                         retry_after: 0,
                         release_pending: false,
@@ -383,6 +445,8 @@ impl NodeController {
                 ctcss_enabled,
                 release_pending: false,
                 suppress_release: false,
+                voice_capture,
+                private_rf_receiving: false,
                 parrot_capture,
                 parrot_lifecycle,
                 parrot_enabled_flag,
@@ -424,6 +488,74 @@ impl NodeController {
     pub(crate) fn set_tails(&mut self, tails: Vec<Tail>) -> Result<(), ControllerError> {
         self.tails = TailPlanner::new(tails)?;
         Ok(())
+    }
+
+    pub(crate) fn bind_automatic_telemetry(
+        &mut self,
+        control: &mut ControllerControl,
+        binding: ResourceBinding,
+        key: &str,
+        index: Option<usize>,
+        enabled: bool,
+    ) {
+        let requested = control.register_automatic_telemetry(binding, key, enabled);
+        if let Some(index) = index {
+            let source = match binding.kind {
+                ResourceKind::Identifier => Source::Identifier(index),
+                ResourceKind::Announcement => Source::Announcement(index),
+                ResourceKind::Tail => Source::Tail(index),
+                _ => unreachable!("only automatic telemetry members can be bound"),
+            };
+            self.telemetry_switches.push(TelemetrySwitch {
+                source,
+                requested,
+                applied: true,
+            });
+        }
+    }
+
+    fn sync_automatic_telemetry(&mut self) {
+        for position in 0..self.telemetry_switches.len() {
+            let switch = &mut self.telemetry_switches[position];
+            let enabled = switch.requested.load(Ordering::Acquire);
+            if switch.applied == enabled {
+                continue;
+            }
+            switch.applied = enabled;
+            let source = switch.source;
+            match source {
+                Source::Identifier(index) => self.identifiers.set_enabled(index, enabled),
+                Source::Announcement(index) => {
+                    let announcement = &mut self.announcements[index];
+                    announcement.enabled = enabled;
+                    announcement.release_pending = false;
+                }
+                Source::Tail(index) => {
+                    self.tails.items[index].enabled = enabled;
+                    if !enabled {
+                        self.tails.complete(index, self.now, false);
+                    }
+                }
+                _ => unreachable!("registered automatic telemetry source"),
+            }
+            if !enabled {
+                if self.telemetry.active == Some(source) {
+                    self.telemetry.active = None;
+                }
+                let ticket = self.media(Some(source)).and_then(|media| {
+                    media.0.cancel();
+                    media.9.take()
+                });
+                if let Some(ticket) = ticket {
+                    self.telemetry.trace.record(
+                        ticket,
+                        self.now,
+                        TelemetryPhase::Cancelled,
+                        Some("cancelled"),
+                    );
+                }
+            }
+        }
     }
 
     /// Clone the atomic receive-only activity handle outside audio processing.
@@ -509,6 +641,14 @@ impl NodeController {
             .store(qualified, Ordering::Release);
         qualified && self.receive_epoch() & 1 == 0
     }
+    /// An active keypad voice session consumes only qualified local PCM before all mix routing.
+    pub(crate) fn public_qualified_rx(&mut self, qualified: bool, pcm: &[f32]) -> bool {
+        let qualified = self.admits_local_receive(qualified);
+        let private = self.voice_capture.suppress_public_rx(qualified, pcm);
+        self.private_rf_receiving = private && qualified;
+        qualified && !private
+    }
+
     /// Epoch of the actual local operational receive gate.
     pub fn receive_epoch(&self) -> u64 {
         self.telemetry.rx_muted.load(Ordering::Acquire)
@@ -549,8 +689,10 @@ impl NodeController {
     ) -> bool {
         self.sync_parrot_lifecycle();
         self.apply_parrot_disable();
+        self.sync_automatic_telemetry();
         self.activity.set_active(source_activity);
         self.step(receiving, linked, source_activity, None, 0.0, None);
+        self.publish_media_activity(false);
         self.keyed
     }
 
@@ -608,6 +750,7 @@ impl NodeController {
     ) -> bool {
         self.sync_parrot_lifecycle();
         self.apply_parrot_disable();
+        self.sync_automatic_telemetry();
         if let Some(output) = &mut parrot_output {
             *output.active = false;
         }
@@ -636,6 +779,9 @@ impl NodeController {
                     && branch.incoming_text.len() == audio.len()
                     && branch.regeneration.len() == audio.len()
             });
+        if let Some(branches) = &mut branches {
+            *branches.preserve_timing = false;
+        }
         let mut segment_start = 0;
         for offset in 0..audio.len() {
             let observed = branches.as_mut().map(|branch| TransmitBranchSample {
@@ -663,7 +809,7 @@ impl NodeController {
                         .unwrap_or(0.0)
                 }),
             });
-            let (rf, class) = self.step(
+            let (rf, class, preserve_timing) = self.step(
                 receiving,
                 linked,
                 source_activity,
@@ -671,6 +817,9 @@ impl NodeController {
                 link_audio.get(offset).copied().unwrap_or(0.0),
                 parrot_sample,
             );
+            if let Some(branches) = &mut branches {
+                *branches.preserve_timing |= preserve_timing;
+            }
             if class != self.transmit_class {
                 self.transmit_peak.apply(&mut audio[segment_start..offset]);
                 // Priority notices and signaling have their own calibrated level.
@@ -682,8 +831,22 @@ impl NodeController {
             self.now = self.now.saturating_add(1);
         }
         self.transmit_peak.apply(&mut audio[segment_start..]);
+        self.publish_media_activity(parrot_output.is_some_and(|output| output.local_media.active));
         self.activity.advance_clock(self.now);
         self.keyed
+    }
+
+    fn publish_media_activity(&self, local_media: bool) {
+        self.activity.set_media_busy(
+            local_media
+                || self.keyed
+                || self.telemetry.active.is_some()
+                || self.telemetry.status_pending()
+                || self.telemetry.parrot_pending()
+                || self.courtesy.pending()
+                || self.tails.pending()
+                || self.release_pending,
+        );
     }
 
     fn sync_parrot_lifecycle(&mut self) {
@@ -821,7 +984,7 @@ impl NodeController {
         self.identifiers.complete(&self.rules, index, self.now);
         let priority = self.ids[index].priority;
         for (i, (id, satisfied)) in self.ids.iter_mut().zip(&mut self.satisfied).enumerate() {
-            if i == index || id.priority < priority {
+            if i == index || (self.identifiers.enabled(i) && id.priority < priority) {
                 *satisfied = self.now;
                 id.media.observe_completion(
                     &mut self.telemetry.trace,
@@ -897,6 +1060,22 @@ impl NodeController {
         }
     }
 
+    fn working_sample(&mut self, waiting: bool) -> Option<f32> {
+        if !waiting || self.settings.activity_indicator.mode != ActivityIndicatorMode::Tone {
+            self.working_since = None;
+            return None;
+        }
+        let since = *self.working_since.get_or_insert(self.now);
+        let elapsed = self.now.saturating_sub(since);
+        let interval = samples(self.settings.activity_indicator.interval_ms);
+        if elapsed < interval {
+            return None;
+        }
+        self.working_tone
+            .get((elapsed % interval) as usize)
+            .copied()
+    }
+
     fn step(
         &mut self,
         receiving: bool,
@@ -905,7 +1084,7 @@ impl NodeController {
         input: Option<f32>,
         link_sample: f32,
         parrot_output: Option<ProgramSample<'_>>,
-    ) -> (f32, TransmitClass) {
+    ) -> (f32, TransmitClass, bool) {
         let local_media = parrot_output.as_ref().and_then(|output| output.local_media);
         if self.telemetry.cancel_message.swap(false, Ordering::AcqRel) {
             let source = self
@@ -922,6 +1101,7 @@ impl NodeController {
         let receive = receiving || linked;
         let unqualified_local = self.remote_non_fm && self.remote_unqualified_open;
         let status_idle = !linked
+            && !self.private_rf_receiving
             && !self.nonlocal_source_activity
             && (unqualified_local || !receive && !source_activity)
             && local_media.is_none()
@@ -1021,9 +1201,10 @@ impl NodeController {
         self.transmit_inhibited = inhibited;
         self.traffic_holding = false;
         if self.timeout.blocked() {
+            self.working_since = None;
             let notice =
                 self.timeout_sample(receive || source_activity, inhibited, input, parrot_output);
-            return (notice, TransmitClass::Timeout);
+            return (notice, TransmitClass::Timeout, !inhibited);
         }
         let may_transmit = !inhibited && (self.transmits_during_receive() || !receiving);
         let courtesy_ready = !receive && self.courtesy.ready(self.now);
@@ -1032,6 +1213,11 @@ impl NodeController {
             may_transmit,
             courtesy_ready,
             status_idle && self.now.saturating_sub(self.receiver_unkey) >= 12_000,
+            receiving.then_some(self.receiver_key),
+            linked
+                || self.private_rf_receiving
+                || self.nonlocal_source_activity
+                || (source_activity && !receiving),
         );
         self.telemetry.poll_status(self.now);
         if may_transmit
@@ -1183,6 +1369,7 @@ impl NodeController {
             if let Some(index) = selected {
                 self.queue_identifier_observation(index);
                 self.ids[index].media.0.restart(receive);
+                self.id_speech_deadline = self.now.saturating_add(samples(ID_SPEECH_WAIT_MS));
                 self.telemetry.active = Some(Source::Identifier(index));
             } else if let Some(index) = self.tails.ready(self.now) {
                 let item = &mut self.tails.items[index];
@@ -1233,13 +1420,19 @@ impl NodeController {
             samples(self.settings.transmit_timeout_ms),
         );
         let local_playback_allowed = may_transmit && (exempt || ordinary_playback_allowed);
-        let force_morse = rendered_source == Some(Source::Status) && self.telemetry.status_morse();
+        let force_morse = rendered_source == Some(Source::Status)
+            && (self.telemetry.status_morse()
+                || (status_idle
+                    && local_playback_allowed
+                    && input.is_some()
+                    && self.telemetry.terminal_link_morse(self.now)))
+            || matches!(rendered_source, Some(Source::Identifier(index))
+                if self.now >= self.id_speech_deadline && !self.ids[index].media.0.has_output());
         let playback = self
             .media(rendered_source)
             .map(|media| (&mut media.0, media.6.as_deref()));
         let mut telemetry_sample = [0.0];
         let mut made = 0;
-        let mut waiting_for_media = false;
         let mut continuing_media = false;
         let mut first_pcm = false;
         let mut outcome = None;
@@ -1273,7 +1466,6 @@ impl NodeController {
                 telemetry_sample[0] = 0.0;
                 made = 0;
             }
-            waiting_for_media = playback.waiting_for_stream();
             // Preparation alone does not key. Once audible, a composition owns
             // PTT through pending segment boundaries until completion or failure.
             continuing_media = playback.has_output() && !playback.is_finished();
@@ -1281,9 +1473,11 @@ impl NodeController {
             outcome = playback.is_finished().then(|| playback.outcome());
         }
         if first_pcm
-            && let Some(mut ticket) = self.media(rendered_source).and_then(|media| media.9.take())
+            && let Some((mut ticket, label)) = self
+                .media(rendered_source)
+                .and_then(|media| media.9.take().map(|ticket| (ticket, media.display_label())))
         {
-            self.telemetry.trace.started(&mut ticket, self.now);
+            self.telemetry.trace.started(&mut ticket, self.now, label);
             if let Some(media) = self.media(rendered_source) {
                 media.9 = Some(ticket);
             }
@@ -1309,20 +1503,30 @@ impl NodeController {
             rendered_source,
             Some(Source::Identifier(_) | Source::Announcement(_) | Source::Tail(_))
         );
-        let other = linked
-            || (self.repeats_local() && receiving)
-            || self.courtesy.pending()
-            || (status_ready && !peer_status && !exempt);
+        let operator_work = self.telemetry.operator_work_pending();
+        let operator_reply = self.telemetry.status_keys_before_audio(self.now);
+        if !operator_work && !operator_reply {
+            self.working_timed_out = false;
+        }
+        let working = self.settings.activity_indicator.mode != ActivityIndicatorMode::Disabled
+            && may_transmit
+            && status_idle
+            && regeneration.is_none()
+            && made == 0
+            && !continuing_media
+            && !self.working_timed_out
+            && (operator_work || operator_reply);
+        if working {
+            // The local command cue uses the same tone signaling as its reply.
+            self.ctcss_enabled = true;
+        }
+        let other = linked || (self.repeats_local() && receiving) || self.courtesy.pending();
         let transmit = local_media.is_some()
             || regeneration.is_some()
             || other
+            || working
             || (telemetry_audio && !exempt)
-            || (continuing_media && !peer_status && !exempt)
-            || (self.telemetry.active.is_some()
-                && !peer_status
-                && !exempt
-                && !waiting_for_media
-                && !active_stream);
+            || (continuing_media && local_output && !exempt);
         let hang = if short_tail && !other {
             2400
         } else {
@@ -1355,10 +1559,14 @@ impl NodeController {
             samples(self.settings.transmit_timeout_ms),
         );
         if self.timeout.blocked() {
+            self.working_since = None;
+            // An unresolved command must not keep rekeying each time the normal
+            // idle timeout notice clears. Eventual playable audio can still run.
+            self.working_timed_out |= working;
             self.begin_timeout();
             let notice =
                 self.timeout_sample(receive || source_activity, inhibited, input, parrot_output);
-            return (notice, TransmitClass::Timeout);
+            return (notice, TransmitClass::Timeout, !inhibited);
         }
         self.traffic_holding = self.traffic_keyed && !transmit && (duplex_hang || tail_hang);
         if !self.traffic_keyed {
@@ -1394,11 +1602,12 @@ impl NodeController {
                     )))
         {
             for announcement in &mut self.announcements {
-                if announcement.announcement.interval_ms == 0 {
+                if announcement.enabled && announcement.announcement.interval_ms == 0 {
                     announcement.release_pending = true;
                 }
             }
         }
+        let working_sample = self.working_sample(working && self.keyed);
         let gain = if input.is_some() {
             self.telemetry.gain_step(receive)
         } else {
@@ -1476,9 +1685,13 @@ impl NodeController {
             }
         }
         if regeneration.is_some() {
-            (regeneration_output, TransmitClass::Regeneration)
+            (
+                regeneration_output,
+                TransmitClass::Regeneration,
+                may_transmit,
+            )
         } else if inhibited {
-            (0.0, TransmitClass::Programme)
+            (0.0, TransmitClass::Programme, false)
         } else {
             let incoming_text = if text_admitted {
                 local_media.unwrap_or(0.0)
@@ -1486,8 +1699,11 @@ impl NodeController {
                 0.0
             };
             (
-                local + link + telemetry + incoming_text,
+                local + link + telemetry + incoming_text + working_sample.unwrap_or(0.0),
                 TransmitClass::Programme,
+                (local_output && (telemetry_audio || continuing_media))
+                    || (text_admitted && local_media.is_some())
+                    || working_sample.is_some(),
             )
         }
     }

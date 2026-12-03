@@ -120,6 +120,11 @@ const PROFILES: &[(ResourceKind, &str, Layout)] = &[
         "sensor",
         Layout::Collection("sensors"),
     ),
+    (
+        ResourceKind::Device,
+        "device",
+        Layout::Collection("devices"),
+    ),
     (ResourceKind::Input, "input", Layout::Collection("inputs")),
     (
         ResourceKind::Output,
@@ -167,6 +172,14 @@ impl ResourceKind {
     pub fn is_named(self) -> bool {
         matches!(self.profile().1, Layout::Collection(_))
     }
+    /// New physical equipment belongs to the site. Ports own their alarm overrides.
+    pub fn is_shared_equipment(self) -> bool {
+        matches!(
+            self,
+            Self::Device | Self::Input | Self::Output | Self::Sensor | Self::Fan
+        )
+    }
+
     /// Port-local protocol and child presence does not create an ordinary slot.
     pub fn has_optional_presence(self) -> bool {
         self.is_protocol() || self == Self::EcholinkProxy || self.is_named()
@@ -238,6 +251,9 @@ pub fn classify(path: &str) -> Option<CatalogPath<'_>> {
         "protocol-defaults"
     };
     for &(kind, name, layout) in PROFILES {
+        if kind == ResourceKind::Device && port.is_some() {
+            continue;
+        }
         let body = match layout {
             Layout::File(file) => file.to_string(),
             Layout::Protocol => format!("{protocols}/{name}.json"),
@@ -247,6 +263,12 @@ pub fn classify(path: &str) -> Option<CatalogPath<'_>> {
                     .and_then(|rest| rest.strip_prefix('/'))
                 {
                     let member = member(leaf.strip_suffix(".json")?)?;
+                    if kind.is_shared_equipment()
+                        && port.is_some()
+                        && matches!(member, Member::New(_))
+                    {
+                        return None;
+                    }
                     return Some(CatalogPath::File(CatalogFile {
                         port,
                         kind,

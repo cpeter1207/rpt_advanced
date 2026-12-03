@@ -167,6 +167,18 @@ fn control(s: &RemotePolicy) -> Value {
         s.hamlib_model.as_deref().map(Value::from),
     );
     let mut j = json!({"enabled":s.enabled,"hamlib":hamlib,"access":s.access.as_str(),"retries":s.retries,"timeout_retries":s.timeout_retries,"timing":{"timeout_ms":s.timeout_ms,"poll_interval_ms":s.poll_interval_ms}});
+    let mut parallel = json!({});
+    insert(
+        &mut parallel,
+        "model",
+        s.parallel_model.map(|m| json!(m.as_str())),
+    );
+    insert(
+        &mut parallel,
+        "device",
+        s.parallel_device.as_deref().map(Value::from),
+    );
+    j["parallel"] = parallel;
     insert(&mut j, "backend", s.backend.map(|b| json!(b.as_str())));
     j
 }

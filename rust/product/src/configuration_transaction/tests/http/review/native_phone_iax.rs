@@ -133,12 +133,17 @@ pub(super) fn positive_iax(
     );
     caller.step("login");
     caller.step("beforeattach");
-    let authenticated = observe("login and muted playback");
+    let authenticated = observe("authenticated but still private");
     assert!(
         authenticated[4] > rejected[4],
         "the real mailbox did not authenticate"
     );
     assert_eq!((authenticated[9], authenticated[10]), before);
+    assert_eq!(
+        authenticated[5], rejected[5],
+        "authentication alone must not attach IAX"
+    );
+    caller.step("attach");
     let calls = format!(
         "{}calls/?limit=1",
         path.replacen("/configuration/", "/status/", 1)
@@ -152,7 +157,7 @@ pub(super) fn positive_iax(
                 && call["active"] == false
                 && fixture::PHONE_ROUTE_INSTALLS.load(Ordering::Acquire) > rejected[5]
         }),
-        "verified IAX login must install a muted radio route without an attach command"
+        "the explicit reverse-patch selection must install a muted IAX route"
     );
     caller.step("unmute");
     caller.step("joined");

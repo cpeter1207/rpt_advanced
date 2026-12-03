@@ -2,6 +2,7 @@
 
 pub mod acquisition;
 pub mod backends;
+mod digital_bank;
 pub mod iio;
 pub mod radio;
 pub mod worker;

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file
  * @brief Test-only hardware-paced Asterisk radio; never installed on a node.
  */

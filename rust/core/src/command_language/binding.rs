@@ -12,6 +12,8 @@ use serde_json::Value;
 pub struct Mapping {
     /// Empty disables this binding even when the parent had a code.
     pub command: String,
+    /// An authored switch for this binding, independent of action arguments.
+    pub binding_enabled: bool,
     /// This gate augments the domain's existing permissions.
     pub protected: bool,
     /// The built-in phone mute binding belongs to the actual phone source.
@@ -30,6 +32,10 @@ pub(super) enum Decoder {
     SendDigit(char),
 }
 impl Mapping {
+    pub(super) fn active(&self) -> bool {
+        self.binding_enabled && !self.command.is_empty()
+    }
+
     /// Only radio-family commands consume real peer unkey.
     pub(crate) fn radio(&self) -> bool {
         matches!(
@@ -52,6 +58,13 @@ impl Mapping {
             .remove("protected")
             .and_then(|v| v.as_bool())
             .ok_or(ActionError::Field("protected"))?;
+        let binding_enabled = match obj.remove("binding_enabled") {
+            Some(value) => value
+                .as_bool()
+                .ok_or(ActionError::Field("binding_enabled"))?,
+            None => true,
+        };
+        obj.remove("binding_name");
         if obj.contains_key("parameter")
             || obj.contains_key("code")
             || obj.get("pin").is_some_and(|p| !p.is_object())
@@ -97,6 +110,9 @@ impl Mapping {
                         Ok(p) if matches!(&p.action,Action::Host(h) if h.source_only()) => {
                             return Err(ActionError::SourceOnly);
                         }
+                        Ok(p) if matches!(p.action, Action::ScopedLinks(..)) => {
+                            return Err(ActionError::SourceOnly);
+                        }
                         Ok(p) => Decoder::Fixed(p.action),
                         Err(original) if a == "radio" => {
                             let d = radio::decoder(&mut f).map_err(|e| {
@@ -113,6 +129,7 @@ impl Mapping {
                     };
                     return Ok(Self {
                         command,
+                        binding_enabled,
                         protected,
                         phone_only: false,
                         decoder,
@@ -124,6 +141,7 @@ impl Mapping {
         let phone_only = key == "rx_mute_toggle" && matches!(decoder, Decoder::MutePhone);
         Ok(Self {
             command,
+            binding_enabled,
             protected,
             phone_only,
             decoder,
@@ -138,6 +156,29 @@ pub struct Completed<'a> {
     pub parameter: &'a str,
 }
 impl Completed<'_> {
+    /// Recognize the actual remapped voice exit without passing other private digits to commands.
+    pub(crate) fn voice_exit(&self) -> bool {
+        self.parameter.is_empty()
+            && matches!(
+                self.mapping.decoder,
+                Decoder::Fixed(Action::VoiceMenu { exit: true })
+            )
+    }
+
+    pub(crate) fn voice_entry(&self) -> bool {
+        self.parameter.is_empty()
+            && matches!(
+                self.mapping.decoder,
+                Decoder::Fixed(Action::VoiceMenu { exit: false })
+            )
+    }
+
+    /// Recognize a configured bare phone-attach binding as a private menu selection.
+    pub(crate) fn phone_attach(&self) -> bool {
+        self.parameter.is_empty()
+            && matches!(self.mapping.decoder, Decoder::Link(LinkAction::Transceive))
+    }
+
     /// Decode the selected transport input. This performs no admission or effects.
     pub fn decode(&self) -> Result<Action> {
         use Decoder as D;
@@ -223,6 +264,7 @@ impl Completed<'_> {
             _ => self.decode()?,
         };
         action.check_scope(&context)?;
+        context.check_action(&action)?;
         if matches!(action, Action::Maintenance(_))
             && !matches!(source, CommandSource::Management(_) | CommandSource::Host)
         {

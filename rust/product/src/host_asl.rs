@@ -150,6 +150,8 @@ impl Participant {
             let directory = old
                 .filter(|a| {
                     a.settings.directory_file == plan.settings.directory_file
+                        && a.settings.directory_file_contents
+                            == plan.settings.directory_file_contents
                         && a.settings.lookup_method == plan.settings.lookup_method
                         && a.settings.allow_nodes == plan.settings.allow_nodes
                         && a.settings.deny_nodes == plan.settings.deny_nodes

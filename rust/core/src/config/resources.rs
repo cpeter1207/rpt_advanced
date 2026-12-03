@@ -132,6 +132,8 @@ pub struct LocalMetadata {
     pub callsign: Option<String>,
     /// Local canonical Fluent locale override.
     pub language: Option<String>,
+    /// Site-only override of whether multiple ports can be configured.
+    pub multiport: Option<bool>,
 }
 
 impl LocalMetadata {
@@ -188,6 +190,16 @@ impl LocalMetadata {
                 },
                 &mut warnings,
             ),
+            multiport: if inherit_from == ScopeParent::BuiltIn {
+                optional(
+                    &mut fields,
+                    "multiport",
+                    |value| value.as_bool(),
+                    &mut warnings,
+                )
+            } else {
+                None
+            },
         };
         warnings.extend(fields.into_iter().map(|_| ResourceWarning::UnknownField));
         Ok(ResourceResolution { value, warnings })

@@ -5,7 +5,7 @@ mod fields;
 pub use fields::scaled;
 mod host;
 mod invocation;
-pub use invocation::{Invocation, MacroBudget, ParameterOrigin};
+pub use invocation::{CommandAuthorization, Invocation, MacroBudget, ParameterOrigin};
 mod profiles;
 mod radio;
 mod shape;
@@ -13,7 +13,8 @@ mod shape;
 mod tests;
 
 pub use action::{
-    Action, Destination, MuteTarget, PreparedAction, prepare_macro_action, prepare_runtime_action,
+    Action, Destination, MuteTarget, PhoneHangupTarget, PreparedAction, ServiceAction,
+    prepare_macro_action, prepare_runtime_action,
 };
 pub use binding::{Completed, Mapping};
 pub use host::{HostAction, InterfaceAction, MaintenanceAction, MixerTarget, Pin};
@@ -106,6 +107,8 @@ pub struct InvocationContext {
     pub source: CommandSource,
     /// A protected mapping anywhere in the caller chain requires a live source grant.
     pub requires_grant: bool,
+    /// Optional authenticated operator policy retained through DTMF and macro expansion.
+    pub authorization: Option<std::sync::Arc<CommandAuthorization>>,
 }
 
 /// Terminal outcome of one macro sequence, used to release scheduled ordering.

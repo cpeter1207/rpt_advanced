@@ -10,6 +10,37 @@ use std::{
     time::Duration,
 };
 
+enum Source {
+    #[cfg(all(speech_adapter, target_os = "linux"))]
+    Sherpa(crate::sherpa_transport::Stream),
+    Child(Box<PcmStream>),
+}
+
+pub(crate) struct MediaStream(Source);
+
+impl MediaStream {
+    #[cfg(all(speech_adapter, target_os = "linux"))]
+    pub(crate) fn sherpa(stream: crate::sherpa_transport::Stream) -> Self {
+        Self(Source::Sherpa(stream))
+    }
+
+    pub(crate) fn child(stream: PcmStream) -> Self {
+        Self(Source::Child(Box::new(stream)))
+    }
+
+    fn step(
+        &mut self,
+        output: &mut [MaybeUninit<f32>],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<RawStep, MediaError> {
+        match &mut self.0 {
+            #[cfg(all(speech_adapter, target_os = "linux"))]
+            Source::Sherpa(stream) => stream.step(output),
+            Source::Child(stream) => stream.step(output, cancelled),
+        }
+    }
+}
+
 fn cancelled(cancellation: &RawCancellation) -> bool {
     (cancellation.is_cancelled)(cancellation.context) != 0
 }
@@ -145,7 +176,7 @@ unsafe fn open_arguments<'a>(
     Ok((preparation, cancellation))
 }
 
-unsafe fn publish(output: *mut *mut c_void, stream: PcmStream) {
+unsafe fn publish(output: *mut *mut c_void, stream: MediaStream) {
     // SAFETY: output receives the sole ownership handle. After successful setup
     // the caller owns retirement, including when cancellation races publication.
     unsafe {
@@ -215,7 +246,7 @@ unsafe extern "C" fn step_stream(
             return Err(MediaError::Cancelled);
         }
         let stream = handle
-            .cast::<PcmStream>()
+            .cast::<MediaStream>()
             .as_mut()
             .ok_or(MediaError::InvalidRequest)?;
         // The C caller's output storage need not be initialized.
@@ -229,7 +260,7 @@ unsafe extern "C" fn close_stream(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: the caller closes its stream exactly once.
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-            drop(Box::from_raw(handle.cast::<PcmStream>()));
+            drop(Box::from_raw(handle.cast::<MediaStream>()));
         }));
     }
 }

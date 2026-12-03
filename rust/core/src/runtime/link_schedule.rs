@@ -1,7 +1,10 @@
 //! Generation/nonce-checked configuration-owned permanent and replacement links.
 
 use super::scheduler::SchedulerError;
-use crate::schedule::{CivilTime, ScheduledWindow};
+use crate::{
+    link::{PeerIdentity, ProtocolId},
+    schedule::{CivilTime, ScheduledWindow},
+};
 
 /// One exact directed route owned by configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,30 +628,38 @@ impl LinkScheduler {
     }
     /// Operator disconnect-all pauses configured work and invalidates in-flight reservations.
     pub fn pause(&mut self, local: &str) {
-        for route in self
-            .routes
-            .iter_mut()
-            .filter(|route| route.spec.local == local)
-        {
+        self.pause_filtered(local, None);
+    }
+    pub(super) fn pause_filtered(&mut self, local: &str, protocol: Option<ProtocolId>) {
+        for route in self.routes.iter_mut().filter(|route| {
+            route.spec.local == local
+                && PeerIdentity::matches_protocol(&route.spec.remote, protocol)
+        }) {
             route.paused = true;
             route.pending = None;
         }
     }
     /// Operator reconnect resumes intent; the next tick revalidates windows before dialing.
     pub fn resume(&mut self, local: &str) {
-        for route in self
-            .routes
-            .iter_mut()
-            .filter(|route| route.spec.local == local)
-        {
+        self.resume_filtered(local, None);
+    }
+    pub(super) fn resume_filtered(&mut self, local: &str, protocol: Option<ProtocolId>) {
+        for route in self.routes.iter_mut().filter(|route| {
+            route.spec.local == local
+                && PeerIdentity::matches_protocol(&route.spec.remote, protocol)
+        }) {
             route.paused = false;
         }
     }
     /// Withdraw obsolete retained intent before an operator resumes automatic recovery.
-    pub(super) fn withdraw_undesired(&mut self) -> Vec<String> {
+    pub(super) fn withdraw_undesired(&mut self, protocol: Option<ProtocolId>) -> Vec<String> {
         self.routes
             .iter_mut()
-            .filter(|route| !route.wanted() && route.issued)
+            .filter(|route| {
+                !route.wanted()
+                    && route.issued
+                    && PeerIdentity::matches_protocol(&route.spec.remote, protocol)
+            })
             .map(|route| {
                 route.issued = false;
                 route.pending = None;

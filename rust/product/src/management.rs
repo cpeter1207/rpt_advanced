@@ -1,9 +1,12 @@
 //! Authenticated HAL management of the durable desired state, outside the media plane.
 pub(crate) mod access;
 mod authoring;
-mod graph;
+mod devices;
+pub(crate) mod factory_defaults;
+pub(crate) mod graph;
 pub(crate) mod live;
 pub mod maintenance;
+pub(crate) mod manual_links;
 pub(crate) mod native;
 mod operations;
 mod recovery;
@@ -13,11 +16,22 @@ mod projections;
 #[cfg(test)]
 pub(crate) static FULL_PREPARATIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+mod recorded_announcements;
+/// Accept a private recorded announcement on the serialized configuration writer.
+pub(crate) type AnnouncementPublisher = Arc<
+    dyn Fn(Id, Scope, Option<Id>, u32, Vec<u8>) -> Result<(), crate::voice_storage::Error>
+        + Send
+        + Sync,
+>;
+
 mod representation;
 pub(crate) mod resources;
+mod rig_control_options;
 mod schema;
+pub(crate) mod speech_voices;
 pub(crate) mod status;
 mod tuning;
+mod voicemail;
 pub(crate) mod webrtc_session;
 
 use crate::{
@@ -32,7 +46,8 @@ use representation::{Api, binding_id};
 use rpt_advanced_core::{
     config::resources::{
         candidate::{
-            ResourceId as Id, ResourceKind as Kind, ResourceRegistry, ResourceScope as Scope,
+            ModularCandidate, ResourceId as Id, ResourceKind as Kind, ResourceRegistry,
+            ResourceScope as Scope,
         },
         profiles::credentials::CredentialSlot,
         state::{Activation, ManifestRef},
@@ -88,8 +103,14 @@ pub enum Fault {
     Invalid,
     /// Existing member, ownership, or pending transition conflicts.
     Conflict,
+    /// A Linux username already exists.
+    AccountExists,
+    /// Deleting the account would leave the site without an account.
+    LastAccount,
     /// The selected private key or runtime/domain owner is unavailable.
     Unavailable,
+    /// Durable voicemail capacity has been reached.
+    MailboxFull,
     /// The durable store could not be verified.
     Storage,
     /// The commit point's durability could not be verified.
@@ -112,6 +133,9 @@ impl Fault {
             TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_resource"),
             Conflict => (StatusCode::CONFLICT, "conflict"),
+            AccountExists => (StatusCode::CONFLICT, "account_exists"),
+            LastAccount => (StatusCode::CONFLICT, "last_account"),
+            MailboxFull => (StatusCode::INSUFFICIENT_STORAGE, "mailbox_full"),
             Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Storage => (StatusCode::SERVICE_UNAVAILABLE, "storage_fault"),
             DurabilityUnknown => (StatusCode::SERVICE_UNAVAILABLE, "durability_unknown"),
@@ -233,6 +257,10 @@ impl Adoption {
 pub trait Runtime: Send + Sync + 'static {
     /// An owned prepared transition, independent of borrowed store/private buffers.
     type Prepared: Send;
+    /// Reserve priority for interactive work while an optional idle media worker exists.
+    fn user_activity(&self) -> Option<crate::media::ActivityGuard> {
+        None
+    }
     /// Whether this host implements acknowledged volatile station updates.
     fn supports_radio_preview(&self) -> bool {
         false
@@ -244,6 +272,18 @@ pub trait Runtime: Send + Sync + 'static {
         _expected_revision: &str,
         _owner_generation: u64,
         _configuration: Option<&PreparedConfiguration>,
+    ) -> Result<(), Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Whether the installed speech provider can check uploaded models.
+    fn supports_speech_model_uploads(&self) -> bool {
+        false
+    }
+    /// Verify a draft speech model through the current native adapter without keying.
+    fn verify_speech_model(
+        &self,
+        _model: &std::path::Path,
+        _cancelled: &dyn Fn() -> bool,
     ) -> Result<(), Fault> {
         Err(Fault::Unavailable)
     }
@@ -439,12 +479,19 @@ struct HeldWriter {
 /// The protected store shared by the management worker and the native owner through drain.
 pub struct ManagedStore {
     files: WorkingFiles,
+    path: std::path::PathBuf,
     trusted: Id,
     limits: CaptureLimits,
     writer: RwLock<Option<HeldWriter>>,
 }
 
 impl ManagedStore {
+    pub(crate) fn voice_root(&self) -> std::path::PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".voice-messaging");
+        path.into()
+    }
+
     /// Open the externally identified store. A blocked, ownerless startup releases its
     /// attempted lease so the offline maintenance owner can finish its operation.
     pub fn open(
@@ -484,6 +531,7 @@ impl ManagedStore {
         };
         Ok(Self {
             files,
+            path: path.to_path_buf(),
             trusted,
             limits,
             writer: RwLock::new(writer),
@@ -567,6 +615,7 @@ impl Drop for SaveAttempt<'_> {
 }
 
 struct Backend<R> {
+    access: Option<Arc<access::Access>>,
     stopping: std::sync::atomic::AtomicBool,
     save_progress: SaveProgress,
     boot: Id,
@@ -674,27 +723,74 @@ impl<R: Runtime> Backend<R> {
             {
                 return Err(Fault::Unavailable);
             }
-            let snapshot = self.snapshot(&selected, None)?;
-            let configuration = snapshot.views.result.as_ref().map_err(|error| *error)?;
-            for warning in &configuration.public.warnings {
-                self.runtime.diagnostic(*warning);
+            let mut graph = Graph::selected(&selected.desired);
+            let mut credentials = Vec::new();
+            if let Some(expected) = std::env::var_os("RPT_ADVANCED_CUTOVER_524950_MAILBOX_2742") {
+                use rpt_advanced_core::management::patch::{PrivateChange, PrivateValue};
+                if expected.to_str() != Some(self.store.trusted.to_string().as_str()) {
+                    return Err(Fault::Invalid);
+                }
+                let access = self.access.as_ref().ok_or(Fault::Unavailable)?;
+                if let Some(id) =
+                    graph.migrate_asl3_mailbox(access.asl3_mailbox_cutover_owner()?)?
+                {
+                    let digest = selected
+                        .private
+                        .credentials()
+                        .map_err(|_| Fault::Unavailable)?
+                        .get(id, CredentialSlot::Pin)
+                        .ok_or(Fault::Unavailable)?;
+                    let digest =
+                        std::str::from_utf8(digest.expose_bytes()).map_err(|_| Fault::Storage)?;
+                    if !rpt_advanced_core::config::valid_mailbox_pin_hash(digest) {
+                        return Err(Fault::Invalid);
+                    }
+                    credentials.push(CredentialEdit {
+                        resource: id,
+                        slot: CredentialSlot::Pin,
+                        change: PrivateChange::Set(
+                            PrivateValue::from_string(digest).map_err(|_| Fault::Storage)?,
+                        ),
+                    });
+                }
             }
-            let mut prepared = self.runtime.prepare(configuration, &snapshot.revision)?;
-            self.runtime.prepare_credentials(
-                &mut prepared,
-                selected
-                    .private
-                    .credentials()
-                    .map_err(|_| Fault::Unavailable)?,
-            )?;
-            self.admit_selected(
-                &tx,
-                &selected.state.desired,
-                false,
-                None,
-                Some(selected.digest),
-            )?;
-            (snapshot.revision, prepared)
+            if graph.migrate_radio_interface()? || !credentials.is_empty() {
+                let revision = fresh()?;
+                let manifest = graph.manifest(revision)?;
+                let zone = crate::schedule_zone::capture();
+                let progress = self.save_progress.track();
+                let prepared = self.publish_graph(
+                    (&tx, &selected),
+                    (&graph, &manifest),
+                    &credentials,
+                    &progress,
+                    zone.as_deref(),
+                    || Ok(()),
+                )?;
+                (revision.to_string(), prepared)
+            } else {
+                let snapshot = self.snapshot(&selected, None)?;
+                let configuration = snapshot.views.result.as_ref().map_err(|error| *error)?;
+                for warning in &configuration.public.warnings {
+                    self.runtime.diagnostic(*warning);
+                }
+                let mut prepared = self.runtime.prepare(configuration, &snapshot.revision)?;
+                self.runtime.prepare_credentials(
+                    &mut prepared,
+                    selected
+                        .private
+                        .credentials()
+                        .map_err(|_| Fault::Unavailable)?,
+                )?;
+                self.admit_selected(
+                    &tx,
+                    &selected.state.desired,
+                    false,
+                    None,
+                    Some(selected.digest),
+                )?;
+                (snapshot.revision, prepared)
+            }
         };
         let outcome = self.adopt(&revision, prepared);
         self.finish_adoption(&revision, outcome)
@@ -863,7 +959,8 @@ impl<R: Runtime> Backend<R> {
             } else {
                 json!({"configuration":prior.get("configuration").cloned().unwrap_or(json!({}))})
             };
-            let edit = authoring::stage(&req.method, r.target, kind, base, req.body.as_bytes())?;
+            let mut edit =
+                authoring::stage(&req.method, r.target, kind, base, req.body.as_bytes())?;
             if req.method != Method::POST && matches!(r.target, Target::Collection(_)) {
                 let ids = edit
                     .fields
@@ -883,7 +980,31 @@ impl<R: Runtime> Backend<R> {
                 graph.set_members(scope, kind, &ids)?;
             } else {
                 let binding = if req.method == Method::POST {
+                    let inherited_member = matches!(scope, Scope::Port(_))
+                        && kind.is_named()
+                        && edit.key.as_ref().is_some_and(|key| {
+                            snapshot
+                                .registry
+                                .named_binding(Scope::Site(snapshot.registry.site_id()), kind, key)
+                                .is_some()
+                        });
                     let b = graph.create(scope, kind, edit.key)?;
+                    if kind == Kind::Metadata {
+                        let profile = edit.fields.remove("factory_profile").and_then(|value| {
+                            factory_defaults::PortProfile::read(&value).or_else(|| {
+                                self.runtime.diagnostic(Diagnostic::Resource(
+                                    rpt_advanced_core::config::resources::candidate::CandidateWarning {
+                                        resource: b,
+                                        warning: rpt_advanced_core::config::resources::ResourceWarning::InvalidValue("factory_profile"),
+                                    },
+                                ));
+                                None
+                            })
+                        });
+                        graph.seed_port(b.scope, profile.unwrap_or_default())?;
+                    } else if !inherited_member {
+                        factory_defaults::new_member(kind, &mut edit.fields);
+                    }
                     created = Some(b.id);
                     b
                 } else if let Some(id) = binding_id(&snapshot, r, p) {
@@ -906,6 +1027,7 @@ impl<R: Runtime> Backend<R> {
                     .collect();
             }
         }
+        graph.preserve_legacy_multiport(&selected.desired)?;
         let revision = fresh()?;
         let zone = crate::schedule_zone::capture();
         let mut manifest = graph.manifest(revision)?;
@@ -919,43 +1041,14 @@ impl<R: Runtime> Backend<R> {
             graph.replace(binding, projections.public.normalized(binding)?)?;
             manifest = graph.manifest(revision)?;
         }
-        let candidate = graph.assemble(&manifest)?;
-        let compiled = PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
-        self.clear_radio_previews(false)?;
-        progress.enter("prepare station and site owners");
-        let mut prepared = self
-            .runtime
-            .prepare(&compiled, manifest.revision().as_str())?;
-        progress.enter("inventory working files");
-        let source = transaction.inventory()?;
-        progress.enter("stage durable selection");
-        let (receipt, store_warnings) = transaction.commit_prepared(
-            Publication {
-                admission: Admission::Save {
-                    state: selected.digest,
-                },
-                source: &source,
-                manifest: &manifest,
-                objects: &graph.changed(),
-                journal_id: fresh()?,
-                edits: &private,
-            },
-            |credentials| {
-                progress.enter("prepare credential owners");
-                let result = self
-                    .runtime
-                    .prepare_credentials(&mut prepared, credentials)
-                    .map_err(|_| TransactionError::Conflict);
-                progress.enter("commit durable selection");
-                result
-            },
+        let prepared = self.publish_graph(
+            (&transaction, &selected),
+            (&graph, &manifest),
+            &private,
+            progress,
+            zone.as_deref(),
+            || Ok(()),
         )?;
-        if store_warnings > 0 {
-            self.runtime
-                .diagnostic(Diagnostic::PrivateSettings(store_warnings));
-        }
-        progress.enter("publish selected revision");
-        self.complete_publication(&transaction, &receipt.desired, compiled)?;
         drop(guard);
         #[cfg(test)]
         self.runtime.after_publication();
@@ -974,6 +1067,61 @@ impl<R: Runtime> Backend<R> {
             prepared,
             revision.to_string(),
         ))
+    }
+
+    fn publish_graph(
+        &self,
+        selection: (&Transaction<'_, '_>, &Selected),
+        graph: (
+            &Graph<'_>,
+            &rpt_advanced_core::config::resources::manifest::PublicManifest,
+        ),
+        private: &[CredentialEdit],
+        progress: &SaveAttempt<'_>,
+        zone: Option<&str>,
+        effect: impl FnOnce() -> Result<(), TransactionError>,
+    ) -> Result<R::Prepared, Fault> {
+        let (transaction, selected) = selection;
+        let (graph, manifest) = graph;
+        let candidate = graph.assemble(manifest)?;
+        validate_port_transition(selected, &candidate)?;
+        let compiled = PreparedConfiguration::prepare(&candidate, zone, &self.inputs)?;
+        self.clear_radio_previews(false)?;
+        progress.enter("prepare station and site owners");
+        let mut prepared = self
+            .runtime
+            .prepare(&compiled, manifest.revision().as_str())?;
+        progress.enter("inventory working files");
+        let source = transaction.inventory()?;
+        progress.enter("stage durable selection");
+        let (receipt, store_warnings) = transaction.commit_prepared(
+            Publication {
+                admission: Admission::Save {
+                    state: selected.digest,
+                },
+                source: &source,
+                manifest,
+                objects: &graph.changed(),
+                journal_id: fresh()?,
+                edits: private,
+            },
+            |credentials| {
+                progress.enter("prepare credential owners");
+                let result = self
+                    .runtime
+                    .prepare_credentials(&mut prepared, credentials)
+                    .map_err(|_| TransactionError::Conflict);
+                progress.enter("commit durable selection");
+                result.and_then(|()| effect())
+            },
+        )?;
+        if store_warnings > 0 {
+            self.runtime
+                .diagnostic(Diagnostic::PrivateSettings(store_warnings));
+        }
+        progress.enter("publish selected revision");
+        self.complete_publication(transaction, &receipt.desired, compiled)?;
+        Ok(prepared)
     }
 
     fn complete_publication(
@@ -1057,12 +1205,43 @@ impl<R: Runtime> Backend<R> {
     }
 
     fn process(&self, req: AdmittedRequest) {
+        let _foreground = self.runtime.user_activity();
         let path = req.target.path();
         let Ok((r, p)) = self.api.lookup(path) else {
             req.respond(error_response(&self.api, "/", "api", Fault::Missing, None));
             return;
         };
         let relative = &path[self.api.mount.len()..];
+        if let Some((access, principal)) = self.access.as_ref().zip(req.browser_principal())
+            && let Err(fault) = access
+                .browser_authority(principal)
+                .and_then(|authority| access::route_authority(&authority, r.target, p, &req.method))
+        {
+            let reply = error_response(&self.api, relative, &r.profile, fault, Some(r));
+            req.respond(reply);
+            return;
+        }
+        if r.target.is_access() {
+            let reply = self
+                .access
+                .as_ref()
+                .ok_or(Fault::Unavailable)
+                .and_then(|access| access.request(&self.api, self, &req, r, p))
+                .unwrap_or_else(|fault| {
+                    error_response(&self.api, relative, &r.profile, fault, Some(r))
+                });
+            req.respond(reply);
+            return;
+        }
+        if matches!(r.target, Target::SpeechVoices | Target::SpeechVoice) {
+            let reply = self
+                .speech_voice_request(&req, r, p)
+                .unwrap_or_else(|fault| {
+                    error_response(&self.api, relative, &r.profile, fault, Some(r))
+                });
+            req.respond(reply);
+            return;
+        }
         if r.target == Target::Operation {
             let result = self.operation(&req, p);
             let reply = match result {
@@ -1130,6 +1309,28 @@ impl<R: Runtime> Backend<R> {
     }
 }
 
+fn validate_port_transition(
+    selected: &Selected,
+    candidate: &ModularCandidate<'_>,
+) -> Result<(), Fault> {
+    if selected
+        .desired
+        .manifest()
+        .registry()
+        .port_keys()
+        .eq(candidate.registry().port_keys())
+    {
+        return Ok(());
+    }
+    let previous = selected
+        .desired
+        .assemble_candidate()
+        .map_err(|_| Fault::Storage)?;
+    candidate
+        .validate_port_transition_from(&previous)
+        .map_err(|_| Fault::Conflict)
+}
+
 fn lock_error(error: CaptureError) -> Fault {
     if error == CaptureError::Busy {
         Fault::Conflict
@@ -1141,6 +1342,7 @@ fn lock_error(error: CaptureError) -> Fault {
 enum WriteRequest {
     Http(Box<AdmittedRequest>),
     HostReload(SyncSender<Result<(), Fault>>),
+    RecordedAnnouncement(recorded_announcements::Edit, SyncSender<Result<Id, Fault>>),
 }
 
 /// Weak sender held by the native service frontend. The store worker drains on
@@ -1259,9 +1461,11 @@ impl Drop for StatusProjection {
 
 /// Bounded authenticated request consumer. Call from a management thread.
 pub struct Coordinator<R> {
-    access: Option<access::Access>,
+    access: Option<Arc<access::Access>>,
+    voicemail: Option<voicemail::Requests>,
     status: Arc<status::StatusApi>,
     status_projection: StatusProjection,
+    voice_requests: speech_voices::VoiceRequests,
     webrtc: Option<Mutex<webrtc_session::Signaling>>,
     backend: Arc<Backend<R>>,
     boot: Id,
@@ -1275,7 +1479,8 @@ pub struct Coordinator<R> {
 #[derive(Default)]
 struct ServiceOwners {
     webrtc: Option<Box<dyn webrtc_session::Transport>>,
-    access: Option<access::AccessProvisioning>,
+    access: Option<Arc<access::Access>>,
+    voicemail: Option<Arc<crate::voice_storage::VoiceStore>>,
 }
 
 impl<R: Runtime> Coordinator<R> {
@@ -1324,7 +1529,7 @@ impl<R: Runtime> Coordinator<R> {
         inputs: Arc<ProfileInputs>,
         owner: Option<Box<dyn webrtc_session::Transport>>,
     ) -> Result<Self, Fault> {
-        Self::for_service_with_access(store, key, runtime, inputs, owner, None)
+        Self::for_service_with_access(store, key, runtime, inputs, owner, None, None)
     }
 
     pub(crate) fn for_service_with_access(
@@ -1333,7 +1538,8 @@ impl<R: Runtime> Coordinator<R> {
         runtime: Arc<R>,
         inputs: Arc<ProfileInputs>,
         owner: Option<Box<dyn webrtc_session::Transport>>,
-        access: Option<access::AccessProvisioning>,
+        access: Option<Arc<access::Access>>,
+        voicemail: Option<Arc<crate::voice_storage::VoiceStore>>,
     ) -> Result<Self, Fault> {
         Self::start(
             store,
@@ -1345,6 +1551,7 @@ impl<R: Runtime> Coordinator<R> {
             ServiceOwners {
                 webrtc: owner,
                 access,
+                voicemail,
             },
         )
     }
@@ -1359,14 +1566,16 @@ impl<R: Runtime> Coordinator<R> {
         ServiceOwners {
             webrtc: owner,
             access,
+            voicemail,
         }: ServiceOwners,
     ) -> Result<Self, Fault> {
         let api = Arc::new(if access.is_some() {
-            Api::with_access_owner(
+            Api::with_service_owners(
                 mount,
                 owner.is_some(),
                 runtime.supports_radio_preview(),
                 true,
+                voicemail.is_some(),
             )?
         } else if owner.is_some() || runtime.supports_radio_preview() {
             Api::with_live_owners(mount, owner.is_some(), runtime.supports_radio_preview())?
@@ -1375,8 +1584,11 @@ impl<R: Runtime> Coordinator<R> {
         });
         let cached = Arc::new(RwLock::new(None));
         let boot = fresh()?;
-        let webrtc =
-            owner.map(|transport| Mutex::new(webrtc_session::Signaling::new(boot, transport)));
+        let webrtc = owner.map(|transport| {
+            Mutex::new(
+                webrtc_session::Signaling::new(boot, transport).with_accounts(access.clone()),
+            )
+        });
         let initial = store
             .files
             .try_edit()
@@ -1384,6 +1596,7 @@ impl<R: Runtime> Coordinator<R> {
             .and_then(|g| operations::Ledger::read(&g, boot).ok())
             .map(Arc::new);
         let backend = Arc::new(Backend {
+            access: access.clone(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             save_progress: SaveProgress::default(),
             boot,
@@ -1406,6 +1619,7 @@ impl<R: Runtime> Coordinator<R> {
                 .expect("store writer lifetime")
                 .take_if(|held| held.provisional);
         }
+        let voice_requests = speech_voices::VoiceRequests::start(Arc::clone(&backend))?;
         let status = Arc::new(status::StatusApi::new());
         let status_projection = StatusProjection::start(Arc::clone(&status), Arc::clone(&backend))?;
         let busy = Arc::new(std::sync::atomic::AtomicBool::new(cold_start));
@@ -1428,7 +1642,12 @@ impl<R: Runtime> Coordinator<R> {
                             writer.process(*req);
                         }
                         Ok(WriteRequest::HostReload(reply)) => {
+                            let _foreground = writer.runtime.user_activity();
                             let _ = reply.send(writer.service_reload());
+                        }
+                        Ok(WriteRequest::RecordedAnnouncement(edit, reply)) => {
+                            let _foreground = writer.runtime.user_activity();
+                            let _ = reply.send(writer.record_announcement(edit));
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let _ = writer.clear_radio_previews(true);
@@ -1441,10 +1660,29 @@ impl<R: Runtime> Coordinator<R> {
                 let _ = writer.clear_radio_previews(false);
             })
             .map_err(|_| Fault::Unavailable)?;
+        let send = Arc::new(send);
+        let announcements = recorded_announcements::Publisher {
+            writer: Arc::downgrade(&send),
+            busy: Arc::clone(&busy),
+        };
+        let voicemail = access
+            .as_ref()
+            .zip(voicemail)
+            .map(|(access, store)| {
+                voicemail::Requests::start(
+                    Arc::clone(&backend),
+                    Arc::clone(access),
+                    store,
+                    announcements,
+                )
+            })
+            .transpose()?;
         Ok(Self {
-            access: access.map(access::Access::new),
+            access,
+            voicemail,
             status,
             status_projection,
+            voice_requests,
             webrtc,
             backend,
             boot,
@@ -1452,8 +1690,34 @@ impl<R: Runtime> Coordinator<R> {
             api,
             runtime,
             cached,
-            send: Some(Arc::new(send)),
+            send: Some(send),
             worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn announcement_publisher(&self) -> AnnouncementPublisher {
+        let publisher = recorded_announcements::Publisher {
+            writer: Arc::downgrade(self.send.as_ref().expect("running writer")),
+            busy: Arc::clone(&self.busy),
+        };
+        Arc::new(move |owner, scope, member, minutes, data| {
+            publisher
+                .submit(recorded_announcements::Edit {
+                    owner,
+                    scope,
+                    member,
+                    minutes,
+                    data,
+                })
+                .map(|_| ())
+                .map_err(|fault| match fault {
+                    Fault::Invalid => crate::voice_storage::Error::Invalid,
+                    Fault::Missing => crate::voice_storage::Error::NotFound,
+                    Fault::Storage | Fault::DurabilityUnknown => {
+                        crate::voice_storage::Error::Storage
+                    }
+                    _ => crate::voice_storage::Error::Unavailable,
+                })
         })
     }
 
@@ -1515,20 +1779,34 @@ impl<R: Runtime> Coordinator<R> {
         let send_error = |fault| error_response(&self.api, rel, &route.profile, fault, Some(route));
         let machine = req.api_credential().is_some();
         let status_upgrade = req.is_status_upgrade();
+        let mut browser_permissions = None;
         let authorization = if let Some(token) = req.api_credential() {
             self.access
                 .as_ref()
                 .ok_or(Fault::Unauthorized)
                 .and_then(|access| access.machine(&self.backend.store, token))
                 .and_then(|identity| {
-                    if route.target.is_access() || route.target.is_webrtc() || status_upgrade {
+                    if route.target.is_access()
+                        || route.target.is_webrtc()
+                        || route.target.is_voice()
+                        || status_upgrade
+                    {
                         return Err(Fault::Forbidden);
                     }
                     Ok(Some(identity))
                 })
         } else if let Some((access, principal)) = self.access.as_ref().zip(req.browser_principal())
         {
-            access.browser_allowed(principal).map(|()| None)
+            access.browser_authority(principal).and_then(|authority| {
+                access::route_authority(&authority, route.target, params, &req.method)?;
+                if rel == "/" && req.method == Method::GET {
+                    browser_permissions = Some((
+                        authority.capabilities(),
+                        authority.permits(access::Permission::AccountAdministration, None),
+                    ));
+                }
+                access::browser_actor(&authority).map(Some)
+            })
         } else {
             Ok(None)
         };
@@ -1546,14 +1824,40 @@ impl<R: Runtime> Coordinator<R> {
                 return;
             }
         }
-        if route.target.is_access() {
+        let _foreground = (!matches!(route.target, Target::StatusSnapshot | Target::StatusStream))
+            .then(|| self.runtime.user_activity())
+            .flatten();
+        if route.target.is_voice() {
+            if status_upgrade || !accepts(&req.headers, media) {
+                let reply = send_error(Fault::Accept);
+                req.respond(reply);
+            } else if let Err(error) = self
+                .voicemail
+                .as_ref()
+                .expect("routed mailbox owner")
+                .submit(req)
+            {
+                let (TrySendError::Full(req) | TrySendError::Disconnected(req)) = *error;
+                let relative = &req.target.path()[self.api.mount.len()..];
+                let reply = error_response(
+                    &self.api,
+                    relative,
+                    &route.profile,
+                    Fault::Unavailable,
+                    Some(route),
+                );
+                req.respond(reply);
+            }
+            return;
+        }
+        if route.target.is_access() && req.method == Method::GET {
             let reply = if req.is_status_upgrade() || !accepts(&req.headers, media) {
                 send_error(Fault::Accept)
             } else {
                 self.access
                     .as_ref()
                     .expect("routed access owner")
-                    .request(&self.api, &self.backend.store, &req, route, params)
+                    .request(&self.api, &self.backend, &req, route, params)
                     .unwrap_or_else(send_error)
             };
             req.respond(reply);
@@ -1632,6 +1936,14 @@ impl<R: Runtime> Coordinator<R> {
             if !accepts(&req.headers, media) {
                 return Err(Fault::Accept);
             }
+            if matches!(route.target, Target::SpeechVoices | Target::SpeechVoice)
+                && req.method == Method::GET
+            {
+                return self
+                    .backend
+                    .speech_voice_request(&req, route, params)
+                    .map(Some);
+            }
             if matches!(route.target, Target::Maintenance | Target::MaintenanceLease) {
                 return self.backend.lease_request(&req, route, params).map(Some);
             }
@@ -1657,7 +1969,7 @@ impl<R: Runtime> Coordinator<R> {
             }
             let cache = self.cached.read().expect("management snapshot").clone();
             let operation = matches!(route.target, Target::Operations | Target::Operation);
-            let body = if operation {
+            let mut body = if operation {
                 let ledger = self.backend.operation_snapshot()?;
                 if route.target == Target::Operations {
                     ledger.index(&self.api, self.boot)
@@ -1678,6 +1990,19 @@ impl<R: Runtime> Coordinator<R> {
                     page,
                 )?
             };
+            if let Some((permissions, administers_accounts)) = browser_permissions {
+                body["permissions"] = permissions;
+                if !administers_accounts && let Some(links) = body["_links"].as_object_mut() {
+                    for relation in [
+                        "rpt:access-users",
+                        "rpt:access-roles",
+                        "rpt:access-role-groups",
+                        "rpt:api-keys",
+                    ] {
+                        links.remove(relation);
+                    }
+                }
+            }
             let target = req.target.as_str();
             let tag = validator(
                 target,
@@ -1700,8 +2025,19 @@ impl<R: Runtime> Coordinator<R> {
                 req.respond(reply);
             }
             Ok(Some(reply)) => req.respond(reply),
-            Ok(None) => {
+            Ok(None) if matches!(route.target, Target::SpeechVoices | Target::SpeechVoice) => {
                 let busy = send_error(Fault::Conflict);
+                if let Err(error) = self.voice_requests.submit(req) {
+                    let (TrySendError::Full(req) | TrySendError::Disconnected(req)) = *error;
+                    req.respond(busy);
+                }
+            }
+            Ok(None) => {
+                let busy = send_error(if route.target == Target::Operation {
+                    Fault::Unavailable
+                } else {
+                    Fault::Conflict
+                });
                 if self
                     .busy
                     .compare_exchange(
@@ -1736,6 +2072,7 @@ impl<R> Drop for Coordinator<R> {
         self.backend
             .stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        self.voice_requests.stop();
         self.status_projection.stop();
         self.send.take();
         if let Some(worker) = self.worker.take() {

@@ -82,7 +82,7 @@ Remove controller INI-specific examples, installed paths, tests and documentatio
 
 ## Microphone carrier and speaker output
 
-A held key on the selected keyboard supplies RX squelch carrier until release. A microphone switch may supply carrier through GPIO, including inverted wiring. Both use normal receive qualification, mute and routing. An ordinary exact ALSA PCM with no effective physical PTT actuator plays selected output on its speaker without keying or key-up delay. A sound-chip endpoint can select ptt.source = "none" for the same output while retaining GPIO microphone input. A configured radio actuator retains its keying and timing.
+A held key on the selected keyboard supplies RX squelch carrier until release. A microphone switch may supply carrier through GPIO, including inverted wiring. Both use normal receive qualification, mute and routing. An ordinary exact ALSA PCM with no effective physical PTT actuator plays selected output on its speaker without keying or key-up delay. A radio interface endpoint can select ptt.source = "none" for the same output while retaining GPIO microphone input. A configured radio actuator retains its keying and timing.
 
 The released radio provider supports input polarity on external signaling sources. A DSP squelch or DSP CTCSS decoder uses normal polarity with that provider. Resolve an unsupported inversion to normal polarity with the standard value-free warning, including when a source change inherits an inverted external input. Effective status and station preparation use that same resolved polarity.
 
@@ -180,7 +180,7 @@ Editable [RX mute examples](../../../examples/rx-mute.example.json) show all tar
 
 ### Target resolution and toggle state
 
-Use one runtime mute bit per ingress. The implementation proposals are: a port bit lives for that port/controller run; each peer/caller bit lives for its exact connection generation. New streams start unmuted except for an incoming phone-patch call. Successful mailbox authentication automatically attaches that call to its account’s local port. The attached call hears its mix-minus immediately. Caller audio and keying start muted and stay muted until its own phone-patch toggle (`*99#` by default). Individual and group operations preserve that initial mute. Reconnects start from the source type’s default, unchanged live identities preserve state through reload, and process restart clears the old bits. These are runtime observations, not saved configuration toggles.
+Use one runtime mute bit per ingress. The implementation proposals are: a port bit lives for that port/controller run; each peer/caller bit lives for its exact connection generation. New streams start unmuted except for an incoming phone-patch call. Successful mailbox authentication opens the private menu described in the [voice messaging and access design](2026-12-03-voice-messaging-and-access-design.md). The caller can select reverse patch to attach to the account’s local port and hear its mix-minus. Caller audio and keying start muted and stay muted until its own phone-patch toggle (`*99#` by default). Individual and group operations preserve that initial mute. Reconnects start from the source type’s default, unchanged live identities preserve state through reload, and process restart clears the old bits. These are runtime observations, not saved configuration toggles.
 
 For a group, snapshot connected matching peers at execution. If every selected ingress is muted, unmute all; otherwise mute all, including a mixed selection. An empty set is a no-op. Group and individual operations update those same ingress bits, with no extra group latch or future-peer policy. Never dial/attach a peer or set retained permanent retry intent as a side effect.
 
@@ -225,6 +225,14 @@ Store one logical section per resource, rather than one file per parameter or on
 Fan `ptt_nodes` selectors use exact registered port keys. Omission selects the actual owning port for a port-owned fan and an empty PTT set for a site-owned fan. Site ownership never implies all ports or a synthetic port; temperature control remains independent of PTT selection.
 
 Telemetry has one ordinary `telemetry-settings` resource at `telemetry/settings.json` for ducking, timing, speech and Morse controls. Its API is `/{scope}/telemetry/` (GET, PUT, PATCH). Four independent named kinds use `telemetry/identifiers`, `telemetry/announcements`, `telemetry/tails` and `telemetry/courtesies`; each collection supports GET, PUT, PATCH, POST and DELETE, and each UUID member supports GET, PUT, PATCH and DELETE. Here `{scope}` is `site` or `ports/{port}`. Names are bare authored keys, unique within their scope and family, so two families can use the same key. The separate named message kind remains at `telemetry/messages`.
+Station General Settings groups courtesy delay with PTT and CTCSS hangtime. The three fields keep their existing storage and REST paths. Activity indicator settings use the existing site or port `telemetry-settings` resource at `/configuration/{scope}/telemetry/settings/`. The sparse `activity_indicator` object has `mode`, `frequency_hz`, and `timing.interval_ms`. Omitted values inherit. The built-in defaults are `tone`, 880 Hz, and 1,000 ms.
+
+During an operator command wait, `tone` holds PTT and plays a 60 ms cue after each configured interval. `silent` holds PTT without a cue. `disabled` lets normal traffic, safety gates, and hangtime govern PTT until reply audio is ready. Disable the indicator on a half-duplex port to make the receiver available during long command waits. Normal transmit startup and settle times still apply when the reply plays.
+
+Message Parts, Announcements, Station IDs, Tail Messages and Courtesy Tones support a display name in `configuration.name`. The resource key and any DTMF selector keep their identities when the name changes. Announcements, Station IDs and Tail Messages default to enabled for automatic playback and inherit a site setting when the port leaves it unset.
+
+Uploaded audio for all five families uses `configuration.file_contents` on the existing named resource. It carries standard Base64 of a self-contained WAV, MP3, Ogg or FLAC file, up to 704 KiB and 120 seconds. The authored file form replaces an inherited local path or upload. Save either `file` or `file_contents` on a resource. The existing speech and Morse fallback rules apply. The controller validates new uploads before accepting the configuration and validates selected uploads at startup with its native file decoder. Configuration storage retains the original bytes as Base64 and the editor can preview them without entering the radio audio path.
+
 
 This refines the unreleased prototype's generic `telemetry/definitions` catalog. Retire that unused kind explicitly; old prototype identities must be rejected or converted offline, never silently interpreted as telemetry settings or another family. No installed controller JSON layout is being migrated by this source change.
 
@@ -961,7 +969,7 @@ There is one event schema, one named events map and one REST collection. Start-o
 
 Event creation uses a root key, optional sequence_number and restart_recovery, root start and optional end. Stored/member authoring fields use the same flat shape, with identity and HAL metadata projected by the resource profile. GET adds HAL navigation and server metadata at the root; it does not reintroduce configuration.
 
-Remove remote_node and group_name from window configuration. The referenced macros own connect/disconnect operations and message playback. Remove the old timing object, end_inactivity_ms, warning lead arrays and warning_message from canonical window authoring. This does not remove remote_node/group_name from the separate legacy permanent-group contract. The optional replace_permanent reference remains subject to explicit existing route-ownership coordination; it is omitted from the simple example.
+Remove remote_node and group_name from window configuration. The referenced macros own connect/disconnect operations and message playback. Remove the old timing object, end_inactivity_ms, warning lead arrays and warning_message from canonical window authoring. This does not remove remote_node/group_name from the separate legacy permanent-group contract. An optional name gives the event an editable display label while preserving its registry key. The optional replace_permanent array selects existing group keys in the invoking scope and requires a paired end when nonempty. An empty array clears inherited selections. Existing single-key strings remain valid input. The simple example omits these fields.
 
 Editable examples use the same event profile: [start-only event](../../../examples/hal-rest/scheduler-event-create.json) and [event with end](../../../examples/hal-rest/scheduler-window-create.json). Both POST to `{scope}/schedule/events/`; the second filename describes an example, not a separate resource type:
 
@@ -1134,7 +1142,7 @@ On controller startup inside a paired window, restart_recovery=false ignores tha
 
 Skip calendar opportunities missed by delayed checks or a forward wall-clock jump. Do not replay intermediate boundaries or warnings. A boundary already pending retains its monotonic deadline: when the next check observes that its deadline elapsed, force its pending politeness attempt, subject to paired-occurrence cancellation at nominal end and the existing safety/admission gates. A backward clock jump does not rearm consumed UTC occurrence identities or extend a pending monotonic deadline. Continue to evaluate new opportunities against one captured clock observation per scheduling pass.
 
-Permanent-group replacement retains the existing route-owner/hold and stale-completion fences. When an adjacent start begins in the same serialized turn as route selection, publish its group hold to the route owner before that owner can offer a dial. A same-group handoff must produce zero intervening permanent reconnect offers, even if a later check would cancel a pending dial. When a replacement begins, withdraw direct connections already bound to the replaced group's members, including inbound connections. Keep the retiring identity reserved until the host acknowledges detachment. Admission of later incoming calls follows the existing access policy; the active hold suppresses automatic group connections. Arbitrary macro link actions do not themselves acquire that ownership; the optional replace_permanent reference must use the same existing owner rather than an independent reconnect loop. Same-instant sequence ordering remains as specified above; differently timed work retains its own original deadline and cannot revive an occurrence cancelled at its end.
+Permanent-group replacement retains the existing route-owner/hold and stale-completion fences. When an adjacent start begins in the same serialized turn as route selection, publish its group holds to the route owner before that owner can offer a dial. Group holds shared across the two events must produce zero intervening permanent reconnect offers, even if a later check would cancel a pending dial. When a replacement begins, withdraw direct connections already bound to the replaced group's members, including inbound connections. Keep the retiring identity reserved until the host acknowledges detachment. Admission of later incoming calls follows the existing access policy; the active hold suppresses automatic group connections. Arbitrary macro link actions do not themselves acquire that ownership; the optional replace_permanent selection uses the same existing owner rather than an independent reconnect loop. Same-instant sequence ordering remains as specified above; differently timed work retains its own original deadline and cannot revive an occurrence cancelled at its end.
 
 Required tests include P=0, P=1 and P=2; idle before B; activity that postpones admission; continuous activity and final forcing; independent start/end and warning state; suppressed checks after admission; failed queue admission without false completion; reload state retention; the repeated DST hour; forward/backward clock changes; and no duplicate macro dispatch.
 
@@ -1228,7 +1236,7 @@ Extend the existing `BindingSource` and `MessageValueSnapshot` path. Capture the
 | `allstarlink-node-number`, `allstarlink-callsign` | The local port's own AllStarLink account |
 | `echolink-node-number`, `echolink-callsign` | The local port's own EchoLink account |
 | `peer-node-number`, `peer-callsign`, `peer-protocol`, `event-kind` | Captured `event.peer.*` and `event.kind` |
-| `date`, `time`, `day-of-week`, `greeting`, `link-status`, `time-remaining` | Existing public telemetry/deadline bindings |
+| `date`, `time`, `time-with-seconds`, `day-of-week`, `greeting`, `link-status`, `time-remaining` | Public telemetry and deadline bindings. The clock defaults to minutes and includes seconds for `time-with-seconds`. |
 
 Additional `bindings` entries can select those explicit sources or existing `sensor:<exact-id>` / `input:<exact-id>` sources. A sensor example is `"temperature": "sensor:outdoor"`, used as `{ $temperature }`. These checked source strings are not Fluent object paths and do not expose arbitrary config/environment/credential access. Punctuation-bearing sensor/input IDs remain exact; no sanitizing aliases are necessary. An inline consumer uses the standard arguments; custom aliases are declared on a named definition or an existing media/content owner that has `bindings`.
 
@@ -1263,7 +1271,7 @@ Use one reusable $defs.controllerAction union. Runtime requests reference it thr
 | Maintenance | Physical/processing/active-configuration queries, mixer read/write, test tone, EEPROM read/write/save-tuning, CTCSS inhibit, subaudible override, manual TX and explicit manual-state cleanup |
 | Management | Node/configuration-location/status/help queries, reload, configuration/secret/provider validation, typed host lifecycle and reload polling |
 | Source-owned operations | Interactive lock/unlock/pad test, actual DTMF ingress/unkey, phone authentication/retirement, provider incoming authorization/admission and host-only receive-policy query |
-| Compatibility | Provider RF channel/frequency controls, generic sound-chip GPIO/parallel writes, RX/TX CTCSS switches and Asterisk-only radio-channel echo |
+| Compatibility | Provider RF channel/frequency controls, generic radio interface GPIO/parallel writes, RX/TX CTCSS switches and Asterisk-only radio-channel echo |
 
 All 28 LinkAction variants have mappings, including the remote-radio family and collector-only branches. A message selector is resolved to its canonical message ID/template and audience; it does not become a new numeric message identity. Raw C function pointers, live peer/reply handles and trusted source identities remain server-owned context. Existing phone grammar foundations are recorded with explicit unavailable status; a grammar enum is not a working routing/PTT implementation. Mailboxes provide private-call authentication identities, not nonexistent stored-voicemail commands.
 
@@ -1301,7 +1309,7 @@ command.mappings is a named map with arbitrary stable keys. A value has the same
       "mode": "transceive"
     },
     "restore_permanent": {
-      "command": "*903",
+      "command": "*501",
       "protected": true,
       "action": "call_macro",
       "macro": "permanent_links"
@@ -1315,7 +1323,7 @@ command.mappings is a named map with arbitrary stable keys. A value has the same
 }
 ```
 
-With # configured as a terminator, *8132001# matches command *813 and passes the unchanged tail 2001 to the connect_permanent handler, with the fixed mode transceive. *903# invokes permanent_links. *70# invokes link_status without the additional mapping lock gate. These are action bindings, not a fixed vocabulary of command-name string settings. Multiple named entries may bind different codes to the same action or macro.
+With # configured as a terminator, *8132001# matches command *813 and passes the unchanged tail 2001 to the connect_permanent handler, with the fixed mode transceive. *501# invokes permanent_links. *70# invokes link_status without the additional mapping lock gate. These are action bindings, not a fixed vocabulary of command-name string settings. Multiple named entries may bind different codes to the same action or macro.
 
 The editable [DTMF mapping example](../../../examples/dtmf-mappings.example.json) includes the referenced macro. A macro needs only its actions array; remove macro.trigger and macro.protected. DTMF aliases use call_macro mappings, allowing several codes with independently chosen protection to call one named macro. Scheduled and other named calls use their own authorized caller context.
 
@@ -1349,13 +1357,23 @@ Never store administration codes or private-call authentication PINs in public m
 
 ### Code-verified default mapping coverage
 
-Current main remains 8188d5f0e6a738ac38e04e6fea2ba64c150e5ce9. A fresh review of the core settings table and radio parser finds26 core entries and51 explicit radio forms:35 exact spellings and16 parameterized prefixes, covering all27 RemoteCommand variants. The code-derived catalog contains77 bindings; the canonical defaults/full example also add the designed phone-only *99 mute mapping, for78 total. The generic radio fallback is one of the26 core entries and remains available to classify unknown/malformed family input through its handler.
+The shipped bindings are defined in [defaults.json](../../../rust/core/src/command_language/defaults.json) and shown in the [complete example](../../../examples/dtmf-mappings-complete.example.json). The matrix uses AllStarLink's standard connection codes and suggested command families. Use the site's terminator, normally `#`, to finish a command. [AllStarLink standard commands](https://allstarlink.github.io/basics/standardcommands/)
 
-Editable [complete DTMF mappings](../../../examples/dtmf-mappings-complete.example.json) and the [source-linked DTMF audit](../../dtmf-mapping-inventory.json) record every code, fixed argument and parameter grammar. Configured macro triggers remain operator-defined call_macro mappings. DisconnectAll/ReconnectAll have no native DTMF defaults;806/816 continue to pause/resume permanent links only. No code is invented for typed-only operations or inert phone grammar.
+| Family | Shipped behavior |
+| --- | --- |
+| `*1<node>`, `*2<node>`, `*3<node>`, `*4<node>` | Disconnect, monitor, transceive, and enter remote command mode. A literal `#` leaves remote command mode. The selected peer receives other digits while forwarding is active. |
+| `*5…` | Assign site macro triggers here using `call_macro` and the configured macro key. The sample maps `*501` to a macro. |
+| `*6…` | Rig control uses the existing radio decoder and aliases. `*680<number>` dials from the local receiver and `*681` hangs up its outgoing call. Both require unlock and a configured phone account. |
+| `*7…` | Status, time, and messages. Protected `*71` disconnects all links and holds permanent links; protected `*74` resumes link retries. Protected `*79<0–3>` selects EchoLink telemetry off, on, follow, or demand when dynamic telemetry is configured. |
+| `*8…` | Existing administrative, permanent link, pad test, and voice menu codes. `*806` and `*816` pause and resume permanent links. |
+| `*9…` | Protected `*900` toggles local receiver mute, `*901<node>` toggles one peer, and `*902` toggles all peers. `*904`, `*905`, and `*906` select AllStarLink, EchoLink, and WebRTC peers. `*910` inhibits site transmission and `*911` clears that inhibit. The existing `*99` toggles the authenticated phone caller's audio. |
+| `*0`, `*A…`–`*D…` | `*0` returns a reverse-patch caller to the private phone menu. The letter families are available for site-specific mappings. |
 
-The source core table leaves the radio family disabled until the provider installs it. The provider defaults to family6 and locked mutation access. Radio family and expanded aliases require the enabled shared-radio owner and are dormant otherwise. Import expands the actual legacy provider prefix into complete canonical codes. These aliases are independent mappings afterward; changing/disabling the generic radio entry does not silently alter their command strings.
+Additional factory mappings yield when their code overlaps an enabled authored command in either direction or contains the configured terminator. The supplemental binding remains visible with `binding_enabled: false`. Explicit site and port overrides still determine each mapping's code and protection. Exact duplicates between enabled authored commands remain invalid.
 
-Parrot and dynamic EchoLink telemetry mappings now show protected=true to reflect their intrinsic live-grant requirement. Radio bindings keep protected=false so public queries and configured Open mutation policy remain possible; the existing per-operation Open/Locked/Disabled/capability policy still applies. Echo telemetry remains disabled by its empty default code, and requires telemetry_dynamic when enabled.
+Named outputs, alarms, extrema, automatic telemetry, and macros need site resources. Bind them with their configured keys. A raw digit sequence or pause can be part of an authored macro. Management, provider callbacks, and private phone session functions retain their source requirements.
+
+Rig-control mappings require the configured radio owner. The existing per-operation Open/Locked/Disabled policy and provider capabilities still govern the actions.
 
 Every fixed radio spelling rejects a nonempty parameter instead of silently accepting extra digits. Variable forms use their existing decoder; static direction/preset/mode/step fields are retained. Keep priority997 parameterized:0,00 and other zero spellings all disable priority. A separate9970 mapping would break leading-zero selectors under longest-match dispatch. Apply last-destination0 only to node-taking handlers, not to every generic parameter.
 
@@ -1417,9 +1435,9 @@ Implementation must share or factor the existing per-operation decoders. The gen
 
 ### Inheritance, protection and migration
 
-Mappings inherit by stable key. A same-variant local override merges fixed fields; command and protected can inherit independently. Changing an explicit action, operation within an action, or rx_mute_toggle target replaces inherited action-specific fields while preserving eligible mapping metadata. Apply the complete RFC6902 patch before cleanup/inheritance so later patch operations still see their expected local fields. Removing a local mapping can reveal the site mapping; command:"" masks it.
+Mappings inherit by stable key. A same-variant local override merges fixed fields. The command, protected, binding_enabled and optional binding_name fields can inherit independently. A binding name is display metadata and leaves the mapping key intact. It contains 1–63 Unicode scalar values after trimming and disallows control characters. Changing an explicit action, operation within an action, or rx_mute_toggle target replaces inherited action-specific fields while preserving eligible mapping metadata. Apply the complete RFC6902 patch before cleanup/inheritance so later patch operations still see their expected local fields. Removing a local mapping can reveal the site mapping. Set binding_enabled to false to keep the command digits and turn off the binding. The switch defaults to true. An empty command remains an inactive mask.
 
-Reject duplicate effective nonempty command codes. Overlaps use longest match at any eligible completion boundary. Reject an enabled mapping whose command contains that terminator; other symbols are ordinary code characters. A mapping protected=true needs a valid actual-source grant at admission and rechecks it after waits/before effects. Scheduler/system callers cannot borrow RF grants. Removing macro.protected moves the extra entry gate to DTMF mappings; domain/source permissions remain separate and cannot be disabled by this boolean.
+Reject duplicate active command codes. Overlaps use longest match at any eligible completion boundary. Reject an enabled mapping whose command contains that terminator; other symbols are ordinary code characters. A mapping protected=true needs a valid actual-source grant at admission and rechecks it after waits/before effects. Scheduler/system callers cannot borrow RF grants. Removing macro.protected moves the extra entry gate to DTMF mappings; domain/source permissions remain separate and cannot be disabled by this boolean.
 
 Import old fixed-name string settings into typed entries, preserving actual behavior: old disconnect_all/reconnect_all aliases become pause_permanent_links/resume_permanent_links, not the broader all-link actions. Compatibility defaults retain old handler checks. Parrot/dynamic-Echo bindings use protected=true; other core/radio defaults omit an additional gate unless their existing policy requires it. Operators may choose protection per entry. Import macro.trigger plus its old protected value into a call_macro mapping and remove those fields from the macro. Diagnose duplicate codes/keys and any former nested macro-entry protection that cannot be preserved without strengthening the entry mapping; never silently weaken that policy.
 
@@ -1447,6 +1465,7 @@ The following table illustrates common macro actions. The complete action and op
 | `reconnect_all` | No required operand | Invoke the existing all-link reconnect action |
 | `execute_dtmf` | Required `digits` | Interpret an arbitrary DTMF string through the local command collector in the invoking scope |
 | `message` | Required `message` string and `destination` | Play a composed message locally, to eligible connected peers, or both |
+| `set_telemetry_enabled` | Required `kind`, `name`, and `enabled` | Change automatic playback for one named member on the invoking port |
 | `pause` | Optional `timing.duration_ms` | Pause this sequence; omission uses `command.macro_limits.timing.pause_ms` |
 | `connect_permanent` | `parameter` | Ensure one permanent transceive target is connected or retained for recovery |
 | `pause_permanent_links` | None | Disconnect/pause permanent links and retained recovery for this local node |
@@ -1454,6 +1473,8 @@ The following table illustrates common macro actions. The complete action and op
 | `call_macro` | `macro` | Await the named macro inline with shared caller/budgets |
 
 Reject fields belonging to another action variant. All actions may carry generic `parameter`; all-link handlers require no destination and decide whether supplied text is valid or unused. Reuse normal domain handlers and preserve the current distinction between all-link and permanent-link operations. A handler's normal asynchronous admission is the action result; a connect action does not introduce an implicit wait until a remote link is established.
+
+Station IDs, periodic announcements, and tail messages use their inherited `enabled` setting at startup, with a default of true. Start and end macros can set `enabled` at runtime by exact resource key (`name`) with `kind` equal to `identifier`, `announcement`, or `tail`. The setting applies to the invoking port. Disabling retires the selected member's pending and active automatic playback. Enabling permits the next normal opportunity. Explicit playback remains available. Macro changes leave the saved configuration intact and survive unrelated configuration changes that retain the same resource identity and saved `enabled` value.
 
 The `message` action prepares its single `message` composition through the Fluent catalog and existing compositor described above. Structural named references resolve in the invoking scope's effective registry, including packaged catalog defaults. HAL resources expose dependencies through `rpt:messages` links. A message reference does not invoke a DTMF command or macro.
 
@@ -1575,7 +1596,7 @@ Copy/move into a secret slot is also outside its writable profile. Secret change
 
 Replacing/removing an ordinary parent while omitting a secret preserves private records; only explicit secret-path instructions or explicit supplied secret values change them. Deleting the owning account/mailbox is a separate lifecycle removal. Bind new secrets only after the full candidate is known, then commit public/private changes together.
 
-Mailbox PIN hashes remain bounded Argon2id values, never returned. Same-scope omission preserves a retained mailbox's hash; a new node mailbox cannot borrow its parent's PIN identity. Empty/removed PIN data cannot make an existing mailbox permissive: an incomplete identity is rejected. Removing a local mailbox removes that complete local identity and its private record; if a same-key site mailbox exists, the complete site identity becomes effective again without reusing any local profile/hash. If no inherited identity exists, the mailbox is disabled. Admin hash omission preserves, valid replacement updates, and clear masks inheritance without bypassing DTMF authorization.
+Mailbox authoring accepts a write-only PIN string at /configuration/pin. The controller hashes 4–32 ASCII digits using a fresh salt before storing it in the protected credential record. The PIN and its bounded Argon2id hash are never returned. Same-scope omission preserves a retained mailbox's hash; a new node mailbox cannot borrow its parent's PIN identity. Empty/removed PIN data cannot make an existing mailbox permissive: an incomplete identity is rejected. Removing a local mailbox removes that complete local identity and its private record; if a same-key site mailbox exists, the complete site identity becomes effective again without reusing any local profile/hash. If no inherited identity exists, the mailbox is disabled. Admin hash omission preserves, valid replacement updates, and clear masks inheritance without bypassing DTMF authorization.
 
 The existing contract has no separate credential reset-to-inherited instruction. Remove means clear/mask, not restore inheritance. Entity recreation does not recover deleted secrets.
 
@@ -1767,7 +1788,7 @@ Ordinary section profiles use an object-valued `configuration`. Unified event pr
 | Consumers | Controller CLI, React single-page web app and domain commands | Follow HAL and resource-local updates; CLI uses mTLS and browser uses the authorized reverse proxy; retain usbradioplus-tune for USBRadioPlus |
 | Documentation | Parameter inventory and project quality gate | Resource schemas, examples, migration and matching OpenAPI |
 
-Keep one `duplex_mode`, independent audio enables/qualifiers, separate inversion, sound-chip GPIO naming and single GPIO pin for squelch/PTT. Preserve fixed three-band compressor/multiband limiter and final peak limiter. Memory modes include AM/FM/USB/LSB; RF frequencies and offsets are MHz at the API and decimal-safe integer Hz internally.
+Keep one `duplex_mode`, independent audio enables/qualifiers, separate inversion, radio interface GPIO naming and single GPIO pin for squelch/PTT. Preserve fixed three-band compressor/multiband limiter and final peak limiter. Memory modes include AM/FM/USB/LSB; RF frequencies and offsets are MHz at the API and decimal-safe integer Hz internally.
 
 Remove legacy VOX as already recorded in the wishlist. Remove public raw-graph overrides while retaining generated DSP graphs. Reject unsupported simultaneous CTCSS/DCS combinations explicitly. Preserve real all-link versus permanent-link command semantics and longest-code/post-termination DTMF behavior.
 

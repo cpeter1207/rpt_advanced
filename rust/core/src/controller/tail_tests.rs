@@ -442,3 +442,118 @@ fn tail_identifier_preempts_pending_values_only_on_an_audio_sample() {
     );
     assert_eq!(at(&mut node, 2012, false).1, 0.5);
 }
+
+#[test]
+fn telemetry_enable_cancels_and_rearms_the_exact_automatic_source() {
+    for kind in [
+        ResourceKind::Identifier,
+        ResourceKind::Announcement,
+        ResourceKind::Tail,
+    ] {
+        let ids = (kind == ResourceKind::Identifier)
+            .then(|| Identifier {
+                media: pcm(0.5, 4800),
+                interval_ms: 1,
+                priority: 1,
+                first_key_only: false,
+                regardless_of_activity: true,
+                polite_maximum_wait_ms: None,
+            })
+            .into_iter()
+            .collect();
+        let announcements = (kind == ResourceKind::Announcement)
+            .then(|| Announcement {
+                media: pcm(0.5, 4800),
+                interval_ms: 1,
+            })
+            .into_iter()
+            .collect();
+        let (mut node, mut control) = NodeController::new(
+            ControllerSettings {
+                full_duplex: true,
+                ..Default::default()
+            },
+            ids,
+            announcements,
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        if kind == ResourceKind::Tail {
+            node.set_tails(vec![Tail {
+                media: pcm(0.5, 4800),
+                interval_ms: 0,
+                delay_ms: 0,
+            }])
+            .unwrap();
+        }
+        let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+        let binding = ResourceBinding {
+            id,
+            scope: crate::config::resources::candidate::ResourceScope::Port(id),
+            kind,
+        };
+        node.bind_automatic_telemetry(&mut control, binding, "net", Some(0), false);
+        assert_eq!(at(&mut node, 100, true).1, 0.0, "{kind:?}");
+        assert_eq!(at(&mut node, 101, false).1, 0.0, "{kind:?}");
+        assert!(!control.set_automatic_telemetry(kind, "other", true));
+        assert!(control.set_automatic_telemetry(kind, "net", true));
+        if kind == ResourceKind::Tail {
+            assert_eq!(at(&mut node, 102, false).1, 0.0);
+            at(&mut node, 103, true);
+        }
+        assert_eq!(at(&mut node, 104, false).1, 0.5, "{kind:?}");
+        assert!(control.set_automatic_telemetry(kind, "net", false));
+        assert_eq!(at(&mut node, 105, false).1, 0.0, "{kind:?}");
+        assert_eq!(at(&mut node, 200, false).1, 0.0, "{kind:?}");
+        assert!(control.set_automatic_telemetry(kind, "net", true));
+        if kind == ResourceKind::Tail {
+            assert_eq!(at(&mut node, 201, false).1, 0.0);
+            at(&mut node, 202, true);
+        }
+        assert_eq!(at(&mut node, 203, false).1, 0.5, "{kind:?}");
+    }
+}
+
+#[test]
+fn telemetry_enable_retains_runtime_state_only_for_unchanged_saved_members() {
+    let make = || {
+        NodeController::new(
+            ControllerSettings::default(),
+            Vec::new(),
+            Vec::new(),
+            CourtesySettings::default(),
+        )
+        .unwrap()
+        .1
+    };
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+    let binding = ResourceBinding {
+        id,
+        scope: crate::config::resources::candidate::ResourceScope::Port(id),
+        kind: ResourceKind::Tail,
+    };
+    let replacement = ResourceBinding {
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap(),
+        ..binding
+    };
+    let mut old = make();
+    old.register_automatic_telemetry(binding, "net", true);
+    assert!(old.set_automatic_telemetry(ResourceKind::Tail, "net", false));
+
+    for (resource, saved, expected) in [
+        (binding, true, false),
+        (binding, false, false),
+        (replacement, true, true),
+    ] {
+        let mut next = make();
+        let enabled = next.register_automatic_telemetry(resource, "net", saved);
+        next.retain_automatic_telemetry(&old);
+        assert_eq!(enabled.load(Ordering::Acquire), expected);
+    }
+    let mut old = make();
+    old.register_automatic_telemetry(binding, "net", true);
+    let mut next = make();
+    let enabled = next.register_automatic_telemetry(binding, "net", false);
+    next.retain_automatic_telemetry(&old);
+    assert!(!enabled.load(Ordering::Acquire));
+}

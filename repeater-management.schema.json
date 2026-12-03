@@ -167,6 +167,20 @@
     "mailbox": {
       "type": "object",
       "properties": {
+        "announcement_ports": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "uniqueItems": true,
+          "description": "Ports that announce this mailbox\u2019s unread count. Omit for all ports. An empty array selects no ports."
+        },
+        "owner_account": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Stable account identity for a site-owned mailbox."
+        },
         "first_name": {
           "type": "string",
           "minLength": 1,
@@ -177,6 +191,14 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9/-]{1,16}$"
         },
+        "pin": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "pattern": "^[0-9]+$",
+          "writeOnly": true,
+          "description": "Telephone PIN. The controller hashes it before saving."
+        },
         "pin_hash": {
           "type": "string",
           "maxLength": 256,
@@ -186,11 +208,26 @@
         }
       },
       "additionalProperties": false,
+      "not": { "required": ["pin", "pin_hash"] },
       "description": "Partial update to a stored mailbox in one scope; that scope must contain a complete identity after the patch. During inheritance a node record shadows the complete site record, preventing a node identity from borrowing a site PIN hash."
     },
     "publicMailbox": {
       "type": "object",
       "properties": {
+        "announcement_ports": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "uniqueItems": true,
+          "description": "Ports that announce this mailbox\u2019s unread count. Omit for all ports. An empty array selects no ports."
+        },
+        "owner_account": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Stable account identity for a site-owned mailbox."
+        },
         "first_name": {
           "type": "string"
         },
@@ -509,6 +546,24 @@
               },
               "additionalProperties": false
             },
+            "parallel": {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "enum": [
+                    "rbi-1",
+                    "rtx",
+                    "16-channel"
+                  ]
+                },
+                "device": {
+                  "type": "string",
+                  "pattern": "^/dev/parport[0-9]+$"
+                }
+              },
+              "additionalProperties": false
+            },
             "timing": {
               "type": "object",
               "properties": {
@@ -556,8 +611,7 @@
               "type": "string",
               "enum": [
                 "hamlib",
-                "parallel_channel",
-                "parallel_rtx"
+                "parallel"
               ]
             }
           },
@@ -871,6 +925,30 @@
     "commandSettings": {
       "type": "object",
       "properties": {
+        "voice_menu": {
+          "type": "object",
+          "properties": {
+            "timing": {
+              "type": "object",
+              "properties": {
+                "inactivity_ms": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "default": 120000,
+                  "description": "Inactivity timeout for an RF voice session after prompts finish."
+                },
+                "unread_interval_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 300000,
+                  "description": "Unread notice interval, with zero disabling notices on this port."
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "muting": {
           "type": "boolean",
           "default": true
@@ -1012,6 +1090,11 @@
               "protected": false,
               "action": "link_status"
             },
+            "disconnect_links": {
+              "command": "*71",
+              "protected": true,
+              "action": "disconnect_all"
+            },
             "disconnect_all": {
               "command": "*806",
               "protected": false,
@@ -1050,6 +1133,11 @@
               "protected": false,
               "action": "network_status"
             },
+            "reconnect_links": {
+              "command": "*74",
+              "protected": true,
+              "action": "reconnect_all"
+            },
             "reconnect_all": {
               "command": "*816",
               "protected": false,
@@ -1081,6 +1169,16 @@
               "protected": false,
               "action": "lock_administration"
             },
+            "restart_controller": {
+              "command": "*802",
+              "protected": true,
+              "action": "restart_controller"
+            },
+            "reboot_system": {
+              "command": "*803",
+              "protected": true,
+              "action": "reboot_system"
+            },
             "parrot_enable": {
               "command": "*804",
               "protected": true,
@@ -1092,6 +1190,16 @@
               "protected": true,
               "action": "set_parrot",
               "enabled": false
+            },
+            "voice_menu": {
+              "command": "*87",
+              "protected": false,
+              "action": "enter_voice_menu"
+            },
+            "exit_voice_menu": {
+              "command": "*88",
+              "protected": false,
+              "action": "exit_voice_menu"
             },
             "pad_test": {
               "command": "*82",
@@ -1114,7 +1222,7 @@
               "action": "cancel_message"
             },
             "echo_telemetry": {
-              "command": "",
+              "command": "*79",
               "protected": true,
               "action": "set_echo_telemetry"
             },
@@ -1122,6 +1230,16 @@
               "command": "*6",
               "protected": false,
               "action": "radio"
+            },
+            "phone_dial": {
+              "command": "*680",
+              "protected": true,
+              "action": "phone_dial"
+            },
+            "phone_hangup": {
+              "command": "*681",
+              "protected": true,
+              "action": "phone_hangup"
             },
             "radio_recall_memory_0": {
               "command": "*60",
@@ -1249,7 +1367,7 @@
               "protected": false,
               "action": "radio",
               "operation": "step",
-              "step_mhz": -0.00002
+              "step_mhz": -2e-05
             },
             "radio_step_714": {
               "command": "*6714",
@@ -1270,7 +1388,7 @@
               "protected": false,
               "action": "radio",
               "operation": "step",
-              "step_mhz": 0.00002
+              "step_mhz": 2e-05
             },
             "radio_step_716": {
               "command": "*6716",
@@ -1478,6 +1596,57 @@
               "protected": false,
               "action": "rx_mute_toggle",
               "target": "phone_patch"
+            },
+            "rx_mute_port": {
+              "command": "*900",
+              "protected": true,
+              "action": "rx_mute_toggle",
+              "target": "port"
+            },
+            "rx_mute_peer": {
+              "command": "*901",
+              "protected": true,
+              "action": "rx_mute_toggle",
+              "target": "peer"
+            },
+            "rx_mute_peers": {
+              "command": "*902",
+              "protected": true,
+              "action": "rx_mute_toggle",
+              "target": "peers"
+            },
+            "rx_mute_allstarlink": {
+              "command": "*904",
+              "protected": true,
+              "action": "rx_mute_toggle",
+              "target": "peers",
+              "link_type": "allstarlink"
+            },
+            "rx_mute_echolink": {
+              "command": "*905",
+              "protected": true,
+              "action": "rx_mute_toggle",
+              "target": "peers",
+              "link_type": "echolink"
+            },
+            "rx_mute_webrtc": {
+              "command": "*906",
+              "protected": true,
+              "action": "rx_mute_toggle",
+              "target": "peers",
+              "link_type": "webrtc"
+            },
+            "inhibit_transmit": {
+              "command": "*910",
+              "protected": true,
+              "action": "set_transmit_inhibit",
+              "enabled": true
+            },
+            "allow_transmit": {
+              "command": "*911",
+              "protected": true,
+              "action": "set_transmit_inhibit",
+              "enabled": false
             }
           },
           "description": "Complete default catalog:26 core mappings plus51 explicit radio forms. Radio family/aliases require an enabled effective shared-radio owner; protected=false retains operation-specific Open/Locked/Disabled and capability policy. No independent DTMF code is invented for typed-only all-link actions. New design default*99 is rx_mute_toggle against phone_patch only; it does not toggle the local RF receiver or network peers."
@@ -1543,7 +1712,11 @@
                   "action": {
                     "enum": [
                       "unlock_administration",
+                      "restart_controller",
+                      "reboot_system",
                       "start_pad_test",
+                      "enter_voice_menu",
+                      "exit_voice_menu",
                       "phone_session",
                       "controller_lifecycle",
                       "controller_admission",
@@ -1679,11 +1852,14 @@
             "timing": {
               "type": "object",
               "properties": {
-                "speed_percent": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 1000,
-                  "default": 100
+                "speed": {
+                  "type": "string",
+                  "enum": [
+                    "slow",
+                    "medium",
+                    "fast"
+                  ],
+                  "default": "medium"
                 }
               },
               "additionalProperties": false
@@ -1743,6 +1919,17 @@
     "identifier": {
       "type": "object",
       "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable automatic playback for this resource. A port inherits this setting from the site when omitted."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Optional display name. Renaming does not change the exact resource key or any DTMF selector."
+        },
         "content": {
           "$ref": "#/$defs/messageTemplate"
         },
@@ -1808,6 +1995,14 @@
         "file": {
           "type": "string"
         },
+        "file_contents": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 961196,
+          "contentEncoding": "base64",
+          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+          "description": "Uploaded WAV, MP3, Ogg or FLAC source using standard base64. Up to 720896 bytes and 120 seconds of decodable audio. Use either this field or file on a resource. The authored file source replaces any inherited alternative. Supply complete Morse fallback for a Station ID with recorded audio."
+        },
         "speech": {
           "type": "object",
           "properties": {
@@ -1815,22 +2010,27 @@
               "$ref": "#/$defs/fluentPattern"
             },
             "model": {
-              "type": "string"
+              "type": "string",
+              "description": "Omission uses the General speech voice for the invoking scope."
             },
             "timing": {
               "type": "object",
               "properties": {
-                "speed_percent": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 1000,
-                  "default": 100
+                "speed": {
+                  "type": "string",
+                  "enum": [
+                    "slow",
+                    "medium",
+                    "fast"
+                  ],
+                  "description": "Omission uses the General speech speed."
                 }
               },
               "additionalProperties": false
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General speech level."
             }
           },
           "additionalProperties": false
@@ -1848,7 +2048,7 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 100,
-                  "default": 20
+                  "description": "Omission uses the General Morse speed."
                 }
               },
               "additionalProperties": false
@@ -1857,7 +2057,8 @@
               "$ref": "#/$defs/frequency"
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General Morse level."
             }
           },
           "additionalProperties": false
@@ -1891,13 +2092,38 @@
           "$ref": "#/$defs/messageBindings"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "file",
+          "file_contents"
+        ]
+      }
     },
     "announcement": {
       "type": "object",
       "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable automatic playback for this resource. A port inherits this setting from the site when omitted."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Optional display name. Renaming does not change the exact resource key or any DTMF selector."
+        },
         "file": {
           "type": "string"
+        },
+        "file_contents": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 961196,
+          "contentEncoding": "base64",
+          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+          "description": "Uploaded WAV, MP3, Ogg or FLAC source using standard base64. Up to 720896 bytes and 120 seconds of decodable audio. Use either this field or file on a resource. The authored file source replaces any inherited alternative."
         },
         "speech": {
           "type": "object",
@@ -1906,22 +2132,27 @@
               "$ref": "#/$defs/fluentPattern"
             },
             "model": {
-              "type": "string"
+              "type": "string",
+              "description": "Omission uses the General speech voice for the invoking scope."
             },
             "timing": {
               "type": "object",
               "properties": {
-                "speed_percent": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 1000,
-                  "default": 100
+                "speed": {
+                  "type": "string",
+                  "enum": [
+                    "slow",
+                    "medium",
+                    "fast"
+                  ],
+                  "description": "Omission uses the General speech speed."
                 }
               },
               "additionalProperties": false
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General speech level."
             }
           },
           "additionalProperties": false
@@ -1939,7 +2170,7 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 100,
-                  "default": 20
+                  "description": "Omission uses the General Morse speed."
                 }
               },
               "additionalProperties": false
@@ -1948,7 +2179,8 @@
               "$ref": "#/$defs/frequency"
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General Morse level."
             }
           },
           "additionalProperties": false
@@ -1968,11 +2200,28 @@
           "$ref": "#/$defs/messageBindings"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "file",
+          "file_contents"
+        ]
+      }
     },
     "tail": {
       "type": "object",
       "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable automatic playback for this resource. A port inherits this setting from the site when omitted."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Optional display name. Renaming does not change the exact resource key or any DTMF selector."
+        },
         "content": {
           "$ref": "#/$defs/messageTemplate"
         },
@@ -2034,6 +2283,14 @@
         "file": {
           "type": "string"
         },
+        "file_contents": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 961196,
+          "contentEncoding": "base64",
+          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+          "description": "Uploaded WAV, MP3, Ogg or FLAC source using standard base64. Up to 720896 bytes and 120 seconds of decodable audio. Use either this field or file on a resource. The authored file source replaces any inherited alternative."
+        },
         "speech": {
           "type": "object",
           "properties": {
@@ -2041,22 +2298,27 @@
               "$ref": "#/$defs/fluentPattern"
             },
             "model": {
-              "type": "string"
+              "type": "string",
+              "description": "Omission uses the General speech voice for the invoking scope."
             },
             "timing": {
               "type": "object",
               "properties": {
-                "speed_percent": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 1000,
-                  "default": 100
+                "speed": {
+                  "type": "string",
+                  "enum": [
+                    "slow",
+                    "medium",
+                    "fast"
+                  ],
+                  "description": "Omission uses the General speech speed."
                 }
               },
               "additionalProperties": false
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General speech level."
             }
           },
           "additionalProperties": false
@@ -2074,7 +2336,7 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 100,
-                  "default": 20
+                  "description": "Omission uses the General Morse speed."
                 }
               },
               "additionalProperties": false
@@ -2083,7 +2345,8 @@
               "$ref": "#/$defs/frequency"
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General Morse level."
             }
           },
           "additionalProperties": false
@@ -2121,7 +2384,13 @@
           "$ref": "#/$defs/messageBindings"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "file",
+          "file_contents"
+        ]
+      }
     },
     "fluentIdentifier": {
       "type": "string",
@@ -2169,6 +2438,7 @@
             "event.peer.protocol",
             "date",
             "time",
+            "time_with_seconds",
             "day_of_week",
             "greeting",
             "link_status",
@@ -2199,6 +2469,12 @@
     "message": {
       "type": "object",
       "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Optional display name. The Fluent-compatible registry key remains unchanged."
+        },
         "content": {
           "$ref": "#/$defs/messageTemplate"
         },
@@ -2261,6 +2537,14 @@
         "file": {
           "type": "string"
         },
+        "file_contents": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 961196,
+          "contentEncoding": "base64",
+          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+          "description": "Uploaded WAV, MP3, Ogg or FLAC source using standard base64. Up to 720896 bytes and 120 seconds of decodable audio. Use either this field or file on a resource. The authored file source replaces any inherited alternative."
+        },
         "speech": {
           "type": "object",
           "properties": {
@@ -2268,22 +2552,27 @@
               "$ref": "#/$defs/fluentPattern"
             },
             "model": {
-              "type": "string"
+              "type": "string",
+              "description": "Omission uses the General speech voice for the invoking scope."
             },
             "timing": {
               "type": "object",
               "properties": {
-                "speed_percent": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 1000,
-                  "default": 100
+                "speed": {
+                  "type": "string",
+                  "enum": [
+                    "slow",
+                    "medium",
+                    "fast"
+                  ],
+                  "description": "Omission uses the General speech speed."
                 }
               },
               "additionalProperties": false
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General speech level."
             }
           },
           "additionalProperties": false
@@ -2301,7 +2590,7 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 100,
-                  "default": 20
+                  "description": "Omission uses the General Morse speed."
                 }
               },
               "additionalProperties": false
@@ -2310,7 +2599,8 @@
               "$ref": "#/$defs/frequency"
             },
             "level_db": {
-              "$ref": "#/$defs/decibels"
+              "$ref": "#/$defs/decibels",
+              "description": "Omission uses the General Morse level."
             }
           },
           "additionalProperties": false
@@ -2345,13 +2635,30 @@
         }
       },
       "additionalProperties": false,
-      "description": "Named definition with one source form: locales for localized Fluent text; content for composition; or existing file/speech/Morse/tone media. Validate mutually exclusive payload forms after sparse inheritance, retaining renderer options and complete Morse fallback. ID is its Fluent-compatible map key; dtmf_id is only a DTMF alias."
+      "not": {
+        "required": ["file", "file_contents"]
+      },
+      "description": "Named definition with one source form: locales for localized Fluent text; content for composition; or local file, uploaded file, speech, Morse or tone media. Validate mutually exclusive payload forms after sparse inheritance, retaining renderer options and complete Morse fallback. ID is its Fluent-compatible map key; dtmf_id is only a DTMF alias."
     },
     "courtesy": {
       "type": "object",
       "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Optional display name. Renaming does not change the exact resource key or any DTMF selector."
+        },
         "file": {
           "type": "string"
+        },
+        "file_contents": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 961196,
+          "contentEncoding": "base64",
+          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+          "description": "Uploaded WAV, MP3, Ogg or FLAC source using standard base64. Up to 720896 bytes and 120 seconds of decodable audio. Use either this field or file on a resource. The authored file source replaces any inherited alternative."
         },
         "speech": {
           "type": "object",
@@ -2360,16 +2667,20 @@
               "$ref": "#/$defs/fluentPattern"
             },
             "model": {
-              "type": "string"
+              "type": "string",
+              "description": "Omission uses the General speech voice for the invoking scope."
             },
             "timing": {
               "type": "object",
               "properties": {
-                "speed_percent": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 1000,
-                  "default": 100
+                "speed": {
+                  "type": "string",
+                  "enum": [
+                    "slow",
+                    "medium",
+                    "fast"
+                  ],
+                  "description": "Omission uses the General speech speed."
                 }
               },
               "additionalProperties": false
@@ -2390,7 +2701,7 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 100,
-                  "default": 20
+                  "description": "Omission uses the General Morse speed."
                 }
               },
               "additionalProperties": false
@@ -2430,7 +2741,13 @@
           "$ref": "#/$defs/messageBindings"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "file",
+          "file_contents"
+        ]
+      }
     },
     "telemetry": {
       "type": "object",
@@ -2440,6 +2757,38 @@
           "minimum": -60,
           "maximum": 0,
           "default": -20
+        },
+        "activity_indicator": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "tone",
+                "silent",
+                "disabled"
+              ],
+              "default": "tone"
+            },
+            "frequency_hz": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 23999,
+              "default": 880
+            },
+            "timing": {
+              "type": "object",
+              "properties": {
+                "interval_ms": {
+                  "type": "integer",
+                  "minimum": 61,
+                  "default": 1000
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         },
         "timing": {
           "type": "object",
@@ -2566,18 +2915,41 @@
         "const": "controller_start"
       }
     },
+    "replacementGroupKeys": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63
+      }
+    },
     "event": {
       "type": "object",
       "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "description": "Optional display name. The registry key remains unchanged."
+        },
         "restart_recovery": {
           "type": "boolean",
           "default": false,
           "description": "If true, on a controller restart while an event occurrence is between start (inclusive) and nominal end (exclusive), invoke its start macro again after safe activation, even if it ran before the restart. Requires an effective end. Recovery is once per controller-start identifier and active event occurrence; it is not triggered by configuration reload. Recovery admission suppresses unadmitted ordinary-start work for the same occurrence in this controller run. Recheck active-window membership before admission and initial dispatch; expire pending recovery at end."
         },
         "replace_permanent": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 63
+          "anyOf": [
+            {
+              "$ref": "#/$defs/replacementGroupKeys"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63
+            }
+          ],
+          "description": "Permanent-group keys to suspend during this paired event. An empty array clears inherited selections. Existing single-key strings are accepted."
         },
         "start": {
           "$ref": "#/$defs/eventStartBoundary"
@@ -6176,11 +6548,14 @@
             "timing": {
               "type": "object",
               "properties": {
-                "speed_percent": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 1000,
-                  "default": 100
+                "speed": {
+                  "type": "string",
+                  "enum": [
+                    "slow",
+                    "medium",
+                    "fast"
+                  ],
+                  "default": "medium"
                 }
               },
               "additionalProperties": false
@@ -6422,6 +6797,20 @@
     "input": {
       "type": "object",
       "properties": {
+        "allow_ports": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Exact configured port keys that may read this input. Omit or leave empty to allow any port that is not denied."
+        },
+        "deny_ports": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Exact configured port keys that may not read this input. Deny takes precedence."
+        },
         "enabled": {
           "type": "boolean",
           "default": false
@@ -6470,6 +6859,20 @@
     "output": {
       "type": "object",
       "properties": {
+        "allow_ports": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Exact configured port keys that may write this output. Omit or leave empty to allow any port that is not denied."
+        },
+        "deny_ports": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Exact configured port keys that may not write this output. Deny takes precedence."
+        },
         "enabled": {
           "type": "boolean",
           "default": false
@@ -9835,7 +10238,7 @@
           "type": "string",
           "enum": [
             "dsp",
-            "sound_chip_gpio",
+            "radio_interface_gpio",
             "parallel",
             "serial",
             "key_down"
@@ -9958,7 +10361,7 @@
             ],
             "properties": {
               "source": {
-                "const": "sound_chip_gpio"
+                "const": "radio_interface_gpio"
               }
             }
           },
@@ -10023,7 +10426,7 @@
           }
         }
       ],
-      "description": "Carrier qualification. A sound-chip GPIO binding selects exactly one pin. Serial and parallel domains retain their supported pin arrays; normalize inversion before input aggregation. Resolve bindings after inheritance."
+      "description": "Carrier qualification. A radio interface GPIO binding selects exactly one pin. Serial and parallel domains retain their supported pin arrays; normalize inversion before input aggregation. Resolve bindings after inheritance."
     },
     "vad": {
       "type": "object",
@@ -10064,7 +10467,7 @@
           "type": "string",
           "enum": [
             "dsp",
-            "sound_chip_gpio",
+            "radio_interface_gpio",
             "parallel",
             "serial",
             "external",
@@ -10185,7 +10588,7 @@
             ],
             "properties": {
               "source": {
-                "const": "sound_chip_gpio"
+                "const": "radio_interface_gpio"
               }
             }
           },
@@ -10282,7 +10685,7 @@
         "source": {
           "type": "string",
           "enum": [
-            "sound_chip_gpio",
+            "radio_interface_gpio",
             "parallel",
             "serial",
             "none",
@@ -10377,7 +10780,7 @@
             ],
             "properties": {
               "source": {
-                "const": "sound_chip_gpio"
+                "const": "radio_interface_gpio"
               }
             }
           },
@@ -10421,7 +10824,7 @@
           }
         }
       ],
-      "description": "Selects a physical transmitter output. An ordinary exact ALSA PCM without a selected actuator defaults to none. Sound-chip radios default to GPIO. Select none for speaker playback with a sound-chip microphone switch. A GPIO binding selects one pin. Serial and parallel outputs may drive supported pin arrays together."
+      "description": "Selects a physical transmitter output. An ordinary exact ALSA PCM without a selected actuator defaults to none. Radio interface radios default to GPIO. Select none for speaker playback with a radio interface microphone switch. A GPIO binding selects one pin. Serial and parallel outputs may drive supported pin arrays together."
     },
     "encoderOutput": {
       "type": "object",
@@ -10429,7 +10832,7 @@
         "source": {
           "type": "string",
           "enum": [
-            "sound_chip_gpio",
+            "radio_interface_gpio",
             "parallel",
             "serial"
           ]
@@ -10521,7 +10924,7 @@
             ],
             "properties": {
               "source": {
-                "const": "sound_chip_gpio"
+                "const": "radio_interface_gpio"
               }
             }
           },
@@ -10763,10 +11166,10 @@
         "backend": {
           "type": "string",
           "enum": [
-            "sound_chip",
+            "radio_interface",
             "alsa"
           ],
-          "default": "sound_chip"
+          "default": "radio_interface"
         }
       },
       "additionalProperties": false
@@ -10866,12 +11269,12 @@
                 ],
                 "default": "in"
               },
-              "description": "Available GPIO pin identifiers and directions come from the sound-chip provider; no fixed pin-count limit."
+              "description": "Available GPIO pin identifiers and directions come from the radio interface provider; no fixed pin-count limit."
             },
             "wiring_profile": {
               "type": "string",
               "minLength": 1,
-              "description": "Provider-specific wiring profile for GPIO integrated with the selected sound chip."
+              "description": "Provider-specific wiring profile for GPIO integrated with the selected radio interface."
             },
             "clip_led_pin": {
               "anyOf": [
@@ -10889,11 +11292,11 @@
                 }
               ],
               "default": null,
-              "description": "Sound-chip GPIO clipping indicator; null disables it."
+              "description": "Radio interface GPIO clipping indicator; null disables it."
             }
           },
           "additionalProperties": false,
-          "description": "GPIO integrated with the audio/sound chip. Capability discovery supplies available pins and supported modes."
+          "description": "GPIO integrated with the radio interface. Capability discovery supplies available pins and supported modes."
         }
       },
       "additionalProperties": false,
@@ -10929,16 +11332,19 @@
       "properties": {
         "voice": {
           "type": "string",
-          "default": "en_US-lessac-medium.onnx"
+          "default": "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx"
         },
         "timing": {
           "type": "object",
           "properties": {
-            "speed_percent": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 1000,
-              "default": 100
+            "speed": {
+              "type": "string",
+              "enum": [
+                "slow",
+                "medium",
+                "fast"
+              ],
+              "default": "medium"
             }
           },
           "additionalProperties": false
@@ -11045,7 +11451,10 @@
           "type": "string",
           "enum": [
             "interface",
-            "gpiod"
+            "gpiod",
+            "radio_interface_gpio",
+            "parallel",
+            "serial"
           ]
         },
         "device": {
@@ -11064,6 +11473,11 @@
         "property": {
           "type": "string",
           "pattern": "^/(?:gpio|parallel|audio)(?:/(?:[^~/]|~[01])*)+$"
+        },
+        "pin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
         }
       },
       "additionalProperties": false,
@@ -11082,7 +11496,8 @@
           "then": {
             "properties": {
               "device": false,
-              "line": false
+              "line": false,
+              "pin": false
             }
           }
         },
@@ -11100,7 +11515,95 @@
           "then": {
             "properties": {
               "node": false,
-              "property": false
+              "property": false,
+              "pin": {
+                "pattern": "^[0-9]+$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "radio_interface_gpio"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "node": false,
+              "property": false,
+              "line": false,
+              "pin": {
+                "enum": [
+                  "1",
+                  "2",
+                  "3",
+                  "4",
+                  "5",
+                  "6",
+                  "7",
+                  "8"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "parallel"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "node": false,
+              "property": false,
+              "line": false,
+              "pin": {
+                "enum": [
+                  "10",
+                  "12",
+                  "13",
+                  "15"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "serial"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "node": false,
+              "property": false,
+              "line": false,
+              "pin": {
+                "enum": [
+                  "CTS",
+                  "DSR",
+                  "DCD",
+                  "RI"
+                ]
+              }
             }
           }
         }
@@ -11115,7 +11618,10 @@
           "enum": [
             "interface",
             "gpiod",
-            "hwmon"
+            "hwmon",
+            "radio_interface_gpio",
+            "parallel",
+            "serial"
           ]
         },
         "device": {
@@ -11139,6 +11645,11 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 255
+        },
+        "pin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
         }
       },
       "additionalProperties": false,
@@ -11158,7 +11669,8 @@
             "properties": {
               "device": false,
               "line": false,
-              "channel": false
+              "channel": false,
+              "pin": false
             }
           }
         },
@@ -11177,7 +11689,10 @@
             "properties": {
               "node": false,
               "property": false,
-              "channel": false
+              "channel": false,
+              "pin": {
+                "pattern": "^[0-9]+$"
+              }
             }
           }
         },
@@ -11196,7 +11711,98 @@
             "properties": {
               "node": false,
               "property": false,
-              "line": false
+              "line": false,
+              "pin": false
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "radio_interface_gpio"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "node": false,
+              "property": false,
+              "line": false,
+              "channel": false,
+              "pin": {
+                "enum": [
+                  "1",
+                  "2",
+                  "3",
+                  "4",
+                  "5",
+                  "6",
+                  "7",
+                  "8"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "parallel"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "node": false,
+              "property": false,
+              "line": false,
+              "channel": false,
+              "pin": {
+                "enum": [
+                  "2",
+                  "3",
+                  "4",
+                  "5",
+                  "6",
+                  "7",
+                  "8",
+                  "9"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "serial"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "node": false,
+              "property": false,
+              "line": false,
+              "channel": false,
+              "pin": {
+                "enum": [
+                  "RTS",
+                  "DTR"
+                ]
+              }
             }
           }
         }
@@ -11247,7 +11853,7 @@
               "bank": {
                 "type": "string",
                 "enum": [
-                  "sound_chip_gpio",
+                  "radio_interface_gpio",
                   "parallel"
                 ]
               },
@@ -11568,6 +12174,30 @@
     "publicCommandSettings": {
       "type": "object",
       "properties": {
+        "voice_menu": {
+          "type": "object",
+          "properties": {
+            "timing": {
+              "type": "object",
+              "properties": {
+                "inactivity_ms": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "default": 120000,
+                  "description": "Inactivity timeout for an RF voice session after prompts finish."
+                },
+                "unread_interval_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 300000,
+                  "description": "Unread notice interval, with zero disabling notices on this port."
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "muting": {
           "type": "boolean",
           "default": true
@@ -12140,6 +12770,12 @@
         "directory_file": {
           "type": "string"
         },
+        "directory_file_contents": {
+          "type": "string",
+          "maxLength": 524288,
+          "pattern": "^[^\\u0000]*$",
+          "description": "Uploaded UTF-8 [extnodes] directory (maximum 524288 bytes). When supplied, including an empty file, it replaces the external directory path as the file lookup source. Static node and DNS priority are unchanged."
+        },
         "lookup_method": {
           "type": "string",
           "enum": [
@@ -12504,6 +13140,12 @@
         "directory_file": {
           "type": "string"
         },
+        "directory_file_contents": {
+          "type": "string",
+          "maxLength": 524288,
+          "pattern": "^[^\\u0000]*$",
+          "description": "Uploaded UTF-8 [extnodes] directory (maximum 524288 bytes). When supplied, including an empty file, it replaces the external directory path as the file lookup source. Static node and DNS priority are unchanged."
+        },
         "lookup_method": {
           "type": "string",
           "enum": [
@@ -12678,6 +13320,138 @@
       "$comment": "Design-only provider/routing integration remains unfinished. Phone provider credentials use the same password-write/password_configured-readback contract as AllStarLink and EchoLink. Mailboxes resolve separately by scope.",
       "description": "Phone-patch settings with shared VAD/jitter. VAD-disabled caller reception is continuous while live/usable unless muted. Runtime mute AND-gates audio and keying; DTMF control remains available. Use the owning port common inactivity timeout and existing private credential contract."
     },
+    "device": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "parallel",
+            "serial",
+            "gpiod",
+            "radio_interface_gpio"
+          ]
+        },
+        "device": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "base_address": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65534
+        },
+        "baud": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 9600
+        },
+        "data_bits": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 8,
+          "default": 8
+        },
+        "parity": {
+          "enum": [
+            "none",
+            "even",
+            "odd",
+            "mark",
+            "space"
+          ],
+          "default": "none"
+        },
+        "stop_half_bits": {
+          "enum": [
+            2,
+            3,
+            4
+          ],
+          "default": 2
+        },
+        "clip_led_pin": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "wiring_profile": {
+          "enum": [
+            "dudeusb",
+            "sphusb",
+            "nhrc",
+            "custom"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "device"
+      ],
+      "additionalProperties": false
+    },
+    "discoveredEquipmentDevice": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "parallel",
+            "serial",
+            "gpiod",
+            "radio_interface_gpio"
+          ]
+        },
+        "device": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "name": {
+          "type": "string"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "pins": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pin": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "directions": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "input",
+                    "output"
+                  ]
+                },
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "pin",
+              "directions"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "type",
+        "device",
+        "name",
+        "available",
+        "pins"
+      ],
+      "additionalProperties": false
+    },
     "siteDefinition": {
       "type": "object",
       "properties": {
@@ -12691,6 +13465,11 @@
           "const": null,
           "default": null,
           "description": "The site inherits only built-in defaults; it has no parent configuration scope."
+        },
+        "multiport": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow multiple configured ports. A legacy site with more than one port and no saved value is treated as enabled."
         },
         "enabled": {
           "type": "boolean",
@@ -12719,6 +13498,12 @@
         },
         "telemetry": {
           "$ref": "#/$defs/telemetry"
+        },
+        "devices": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/device"
+          }
         },
         "sensors": {
           "type": "object",
@@ -13006,6 +13791,23 @@
         {
           "if": {
             "required": [
+              "replace_permanent"
+            ],
+            "properties": {
+              "replace_permanent": {
+                "minItems": 1
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "end"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
               "restart_recovery"
             ],
             "properties": {
@@ -13056,6 +13858,9 @@
         "start"
       ],
       "properties": {
+        "replace_permanent": {
+          "$ref": "#/$defs/replacementGroupKeys"
+        },
         "start": {
           "allOf": [
             {
@@ -13202,6 +14007,13 @@
             "action": {
               "const": "disconnect_all"
             },
+            "link_type": {
+              "enum": [
+                "allstarlink",
+                "echolink"
+              ],
+              "description": "Optional exact account protocol. Valid for authenticated management only."
+            },
             "parameter": {
               "$ref": "#/$defs/actionParameter"
             }
@@ -13210,7 +14022,7 @@
             "action"
           ],
           "additionalProperties": false,
-          "description": "Typed-only all-current-link disconnection; retains paused original modes/permanence including temporary peers. Do not confuse DTMF *806.",
+          "description": "Typed-only all-current-link disconnection; retains paused original modes/permanence including temporary peers. Do not confuse DTMF *806. When link_type is supplied, authenticated management affects only that protocol and discards temporary retry intent so a temporary link can be dialed again.",
           "x-source-variants": [
             "DisconnectAll"
           ],
@@ -13225,6 +14037,13 @@
             "action": {
               "const": "pause_permanent_links"
             },
+            "link_type": {
+              "enum": [
+                "allstarlink",
+                "echolink"
+              ],
+              "description": "Optional exact account protocol. Valid for authenticated management only."
+            },
             "parameter": {
               "$ref": "#/$defs/actionParameter"
             }
@@ -13233,7 +14052,7 @@
             "action"
           ],
           "additionalProperties": false,
-          "description": "All permanent peers/retries/configured-route intent on invoking local node. Disconnects active permanent peers; pauses recovery, invalidates scheduled reservations. Temporary peers remain.",
+          "description": "All permanent peers/retries/configured-route intent on invoking local node. Disconnects active permanent peers; pauses recovery, invalidates scheduled reservations. Temporary peers remain. When link_type is supplied, authenticated management holds only that protocol.",
           "x-source-variants": [
             "DisconnectPermanentAll"
           ],
@@ -13342,6 +14161,13 @@
             "action": {
               "const": "resume_permanent_links"
             },
+            "link_type": {
+              "enum": [
+                "allstarlink",
+                "echolink"
+              ],
+              "description": "Optional exact account protocol. Valid for authenticated management only."
+            },
             "parameter": {
               "$ref": "#/$defs/actionParameter"
             }
@@ -13350,7 +14176,7 @@
             "action"
           ],
           "additionalProperties": false,
-          "description": "All automatic permanent retries/configured-route intent on invoking local node; current schedule is rechecked. Temporary links/retries unchanged.",
+          "description": "All automatic permanent retries/configured-route intent on invoking local node; current schedule is rechecked. Temporary links/retries unchanged. When link_type is supplied, authenticated management resumes only that protocol.",
           "x-source-variants": [
             "ReconnectPermanentAll"
           ],
@@ -13756,6 +14582,40 @@
             "action"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "const": "set_telemetry_enabled"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "identifier",
+                "announcement",
+                "tail"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[^\\s\\[\\]:]+$",
+              "description": "Exact registered resource key in the invoking port."
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "action",
+            "kind",
+            "name",
+            "enabled"
+          ],
+          "additionalProperties": false,
+          "description": "Set automatic playback for one named member of the invoking port. Existing settings provide the startup state and explicit playback remains available."
         }
       ]
     },
@@ -13823,6 +14683,22 @@
           ],
           "additionalProperties": false,
           "description": "Actual local-RF collector only, terminated by receiver unkey; not peer/scheduled capture."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "enum": [
+                "enter_voice_menu",
+                "exit_voice_menu"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "description": "The actual local receiver or authenticated private caller may use this remappable DTMF command."
         }
       ]
     },
@@ -14390,6 +15266,22 @@
       ],
       "description": "Management/offline operations require their original trusted lifecycle context; not a reentrant scheduler bypass."
     },
+    "serviceControlAction": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "enum": [
+            "restart_controller",
+            "reboot_system"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false,
+      "description": "A directly entered DTMF command on an unlocked receiver or connection. The source grant must remain current through host submission."
+    },
     "controllerLifecycleAction": {
       "oneOf": [
         {
@@ -14703,13 +15595,18 @@
           "properties": {
             "action": {
               "const": "phone_hangup"
+            },
+            "parameter": {
+              "type": "string",
+              "pattern": "^(all|[0-9a-f]{32})$",
+              "description": "Authenticated management selection of one exact active call or all live calls on this port."
             }
           },
           "required": [
             "action"
           ],
           "additionalProperties": false,
-          "description": "End this port's sole pending or active outgoing call. An absent or ambiguous outgoing call rejects the command.",
+          "description": "End the sole pending or active outgoing call when no parameter is supplied. Authenticated management may select one exact call or all live calls on this port.",
           "x-source-restrictions": [
             "Actual receiver or authenticated management on the owning port, including macros retaining that source."
           ]
@@ -15130,6 +16027,9 @@
           "$ref": "#/$defs/controllerManagementAction"
         },
         {
+          "$ref": "#/$defs/serviceControlAction"
+        },
+        {
           "$ref": "#/$defs/controllerLifecycleAction"
         },
         {
@@ -15193,14 +16093,47 @@
     "dtmfCommand": {
       "type": "string",
       "pattern": "^[0-9A-D*#]{0,63}$",
-      "description": "Complete DTMF command code. Any literal * is part of the code, not a prefix marker. Empty disables the inherited mapping. An effective nonempty mapping command cannot contain the configured terminator."
+      "description": "Complete DTMF command code. Any literal * is part of the code, not a prefix marker. Empty disables the inherited mapping. An active mapping command cannot contain the configured terminator."
     },
     "dtmfProtection": {
       "type": "boolean",
       "description": "Require the actual originating source to have a valid lock-code administration grant before dispatching this DTMF mapping. False omits this additional entry gate; action/source/capability and safety permissions remain in force."
     },
+    "dtmfBindingName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "description": "Optional display name for this binding. Surrounding whitespace is ignored. Control characters are disallowed. Inherits independently of the action and does not change the mapping key."
+    },
+    "dtmfBindingEnabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Controls whether this mapping participates in DTMF matching. False retains the authored command and action. An empty command is always inactive."
+    },
     "dtmfActionBindingShapes": {
       "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/serviceControlAction/properties/action"
+            },
+            "command": {
+              "$ref": "#/$defs/dtmfCommand"
+            },
+            "protected": {
+              "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
+            }
+          },
+          "additionalProperties": false,
+          "x-action-schema": "#/$defs/serviceControlAction"
+        },
         {
           "type": "object",
           "properties": {
@@ -15212,6 +16145,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15228,6 +16167,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15244,6 +16189,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15260,6 +16211,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15276,6 +16233,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15292,6 +16255,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15308,6 +16277,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15324,6 +16299,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15340,6 +16321,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15356,6 +16343,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15372,6 +16365,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15388,6 +16387,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15407,6 +16412,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15426,6 +16437,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15445,6 +16462,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15461,6 +16484,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15480,6 +16509,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15499,6 +16534,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15518,6 +16559,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15534,6 +16581,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15553,6 +16606,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15575,6 +16634,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15600,6 +16665,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15625,6 +16696,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15650,6 +16727,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15672,6 +16755,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15694,6 +16783,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15716,6 +16811,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15738,6 +16839,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15763,6 +16870,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15782,6 +16895,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15804,6 +16923,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15832,6 +16957,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15854,6 +16985,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15873,6 +17010,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15892,6 +17035,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15911,6 +17060,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15933,6 +17088,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15952,6 +17113,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15974,6 +17141,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -15999,6 +17172,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16021,6 +17200,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16043,6 +17228,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16065,6 +17256,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16087,6 +17284,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16109,6 +17312,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16128,6 +17337,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16150,6 +17365,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16172,6 +17393,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16194,6 +17421,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16213,6 +17446,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16232,6 +17471,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16251,6 +17496,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16273,6 +17524,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16292,6 +17549,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16311,6 +17574,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16330,6 +17599,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16352,6 +17627,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16371,6 +17652,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16387,6 +17674,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16403,6 +17696,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16419,6 +17718,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16438,6 +17743,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16457,6 +17768,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16476,6 +17793,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16495,6 +17818,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16514,6 +17843,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16533,6 +17868,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16552,6 +17893,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16571,6 +17918,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16593,6 +17946,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16618,6 +17977,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16640,6 +18005,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16659,6 +18030,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16681,6 +18058,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16703,6 +18086,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16725,6 +18114,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16744,6 +18139,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16769,6 +18170,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16788,6 +18195,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16807,6 +18220,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16826,6 +18245,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16845,6 +18270,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16864,6 +18295,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16883,6 +18320,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16902,6 +18345,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16921,6 +18370,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16940,6 +18395,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16959,6 +18420,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16975,6 +18442,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -16991,6 +18464,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17007,6 +18486,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17026,6 +18511,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17045,6 +18536,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17061,6 +18558,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17077,6 +18580,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17093,6 +18602,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17109,6 +18624,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17125,6 +18646,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17147,6 +18674,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17166,6 +18699,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17185,6 +18724,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17204,6 +18749,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17226,6 +18777,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17248,6 +18805,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17270,6 +18833,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17298,6 +18867,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17332,6 +18907,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17351,6 +18932,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17373,6 +18960,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17395,6 +18988,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17414,6 +19013,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17433,6 +19038,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17455,6 +19066,12 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
@@ -17474,10 +19091,92 @@
             },
             "protected": {
               "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
             }
           },
           "additionalProperties": false,
           "x-action-schema": "#/$defs/receiveControlAction/oneOf/3"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "const": "radio"
+            },
+            "command": {
+              "$ref": "#/$defs/dtmfCommand"
+            },
+            "protected": {
+              "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
+            }
+          },
+          "additionalProperties": false,
+          "title": "Remote radio command",
+          "description": "Interpret the complete raw DTMF tail with the remote radio command handler."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/macroControlAction/oneOf/4/properties/action"
+            },
+            "kind": {
+              "$ref": "#/$defs/macroControlAction/oneOf/4/properties/kind"
+            },
+            "name": {
+              "$ref": "#/$defs/macroControlAction/oneOf/4/properties/name"
+            },
+            "enabled": {
+              "$ref": "#/$defs/macroControlAction/oneOf/4/properties/enabled"
+            },
+            "command": {
+              "$ref": "#/$defs/dtmfCommand"
+            },
+            "protected": {
+              "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
+            }
+          },
+          "additionalProperties": false,
+          "x-action-schema": "#/$defs/macroControlAction/oneOf/4"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/interactiveCommandAction/oneOf/3/properties/action"
+            },
+            "command": {
+              "$ref": "#/$defs/dtmfCommand"
+            },
+            "protected": {
+              "$ref": "#/$defs/dtmfProtection"
+            },
+            "binding_enabled": {
+              "$ref": "#/$defs/dtmfBindingEnabled"
+            },
+            "binding_name": {
+              "$ref": "#/$defs/dtmfBindingName"
+            }
+          },
+          "additionalProperties": false,
+          "x-action-schema": "#/$defs/interactiveCommandAction/oneOf/3"
         }
       ],
       "description": "Transport input projections over canonical action property schemas; sparse declarations may inherit static fields or bind supported arguments from the raw DTMF tail. This does not weaken concrete runtime/macro action requirements."
@@ -17519,7 +19218,7 @@
           }
         }
       ],
-      "description": "Flat action fields plus command and protected. parameter is runtime-supplied by DTMF and is not stored in this binding; use call_macro for a fixed parameter action. Canonical property schemas are shared. Sparse overrides may inherit static fields. Ephemeral administration codes/private PINs are excluded even from selector-less sparse JSON; hardware pin objects remain permitted."
+      "description": "Flat action fields plus command, protected, binding_enabled and optional binding_name. parameter is runtime-supplied by DTMF and is not stored in this binding; use call_macro for a fixed parameter action. Canonical property schemas are shared. Sparse overrides may inherit static fields. Ephemeral administration codes/private PINs are excluded even from selector-less sparse JSON; hardware pin objects remain permitted."
     },
     "effectiveDtmfMapping": {
       "allOf": [
@@ -17530,7 +19229,8 @@
           "required": [
             "action",
             "command",
-            "protected"
+            "protected",
+            "binding_enabled"
           ]
         },
         {
@@ -17712,8 +19412,7 @@
                   "required": [
                     "action",
                     "command",
-                    "protected",
-                    "enabled"
+                    "protected"
                   ]
                 }
               ]
@@ -17742,7 +19441,8 @@
                   "required": [
                     "action",
                     "command",
-                    "protected"
+                    "protected",
+                    "enabled"
                   ]
                 }
               ]
@@ -17826,8 +19526,7 @@
                   "required": [
                     "action",
                     "command",
-                    "protected",
-                    "digit"
+                    "protected"
                   ]
                 }
               ]
@@ -17842,7 +19541,7 @@
                     "action",
                     "command",
                     "protected",
-                    "operation"
+                    "digit"
                   ]
                 }
               ]
@@ -18247,8 +19946,7 @@
                     "action",
                     "command",
                     "protected",
-                    "operation",
-                    "state"
+                    "operation"
                   ]
                 }
               ]
@@ -18263,7 +19961,7 @@
                     "action",
                     "command",
                     "protected",
-                    "name",
+                    "operation",
                     "state"
                   ]
                 }
@@ -18279,7 +19977,8 @@
                     "action",
                     "command",
                     "protected",
-                    "name"
+                    "name",
+                    "state"
                   ]
                 }
               ]
@@ -18324,8 +20023,7 @@
                     "action",
                     "command",
                     "protected",
-                    "name",
-                    "duty"
+                    "name"
                   ]
                 }
               ]
@@ -18340,7 +20038,8 @@
                     "action",
                     "command",
                     "protected",
-                    "enabled"
+                    "name",
+                    "duty"
                   ]
                 }
               ]
@@ -18355,7 +20054,7 @@
                     "action",
                     "command",
                     "protected",
-                    "macro"
+                    "enabled"
                   ]
                 }
               ]
@@ -18370,7 +20069,7 @@
                     "action",
                     "command",
                     "protected",
-                    "digits"
+                    "macro"
                   ]
                 }
               ]
@@ -18384,7 +20083,8 @@
                   "required": [
                     "action",
                     "command",
-                    "protected"
+                    "protected",
+                    "digits"
                   ]
                 }
               ]
@@ -18454,8 +20154,7 @@
                   "required": [
                     "action",
                     "command",
-                    "protected",
-                    "operation"
+                    "protected"
                   ]
                 }
               ]
@@ -18575,6 +20274,21 @@
                     "action",
                     "command",
                     "protected",
+                    "operation"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/71"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
                     "operation",
                     "target"
                   ]
@@ -18584,7 +20298,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/71"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/72"
                 },
                 {
                   "required": [
@@ -18601,7 +20315,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/72"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/73"
                 },
                 {
                   "required": [
@@ -18617,21 +20331,6 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/73"
-                },
-                {
-                  "required": [
-                    "action",
-                    "command",
-                    "protected",
-                    "operation"
-                  ]
-                }
-              ]
-            },
-            {
-              "allOf": [
-                {
                   "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/74"
                 },
                 {
@@ -18639,8 +20338,7 @@
                     "action",
                     "command",
                     "protected",
-                    "operation",
-                    "words"
+                    "operation"
                   ]
                 }
               ]
@@ -18656,7 +20354,7 @@
                     "command",
                     "protected",
                     "operation",
-                    "enabled"
+                    "words"
                   ]
                 }
               ]
@@ -18687,7 +20385,8 @@
                     "action",
                     "command",
                     "protected",
-                    "operation"
+                    "operation",
+                    "enabled"
                   ]
                 }
               ]
@@ -18696,6 +20395,21 @@
               "allOf": [
                 {
                   "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/78"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "operation"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/79"
                 },
                 {
                   "required": [
@@ -18724,21 +20438,6 @@
                       ]
                     }
                   }
-                }
-              ]
-            },
-            {
-              "allOf": [
-                {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/79"
-                },
-                {
-                  "required": [
-                    "action",
-                    "command",
-                    "protected",
-                    "operation"
-                  ]
                 }
               ]
             },
@@ -18872,7 +20571,7 @@
                     "action",
                     "command",
                     "protected",
-                    "digit"
+                    "operation"
                   ]
                 }
               ]
@@ -18886,7 +20585,8 @@
                   "required": [
                     "action",
                     "command",
-                    "protected"
+                    "protected",
+                    "digit"
                   ]
                 }
               ]
@@ -18928,8 +20628,7 @@
                   "required": [
                     "action",
                     "command",
-                    "protected",
-                    "digit"
+                    "protected"
                   ]
                 }
               ]
@@ -18958,7 +20657,8 @@
                   "required": [
                     "action",
                     "command",
-                    "protected"
+                    "protected",
+                    "digit"
                   ]
                 }
               ]
@@ -19000,10 +20700,7 @@
                   "required": [
                     "action",
                     "command",
-                    "protected",
-                    "operation",
-                    "mailbox",
-                    "pin"
+                    "protected"
                   ]
                 }
               ]
@@ -19017,8 +20714,7 @@
                   "required": [
                     "action",
                     "command",
-                    "protected",
-                    "operation"
+                    "protected"
                   ]
                 }
               ]
@@ -19032,8 +20728,7 @@
                   "required": [
                     "action",
                     "command",
-                    "protected",
-                    "operation"
+                    "protected"
                   ]
                 }
               ]
@@ -19048,7 +20743,9 @@
                     "action",
                     "command",
                     "protected",
-                    "operation"
+                    "operation",
+                    "mailbox",
+                    "pin"
                   ]
                 }
               ]
@@ -19057,6 +20754,51 @@
               "allOf": [
                 {
                   "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/101"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "operation"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/102"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "operation"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/103"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "operation"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/104"
                 },
                 {
                   "required": [
@@ -19072,7 +20814,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/102"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/105"
                 },
                 {
                   "required": [
@@ -19088,7 +20830,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/103"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/106"
                 },
                 {
                   "required": [
@@ -19104,7 +20846,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/104"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/107"
                 },
                 {
                   "required": [
@@ -19145,7 +20887,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/105"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/108"
                 },
                 {
                   "required": [
@@ -19163,7 +20905,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/106"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/109"
                 },
                 {
                   "required": [
@@ -19178,7 +20920,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/107"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/110"
                 },
                 {
                   "required": [
@@ -19194,7 +20936,7 @@
             {
               "allOf": [
                 {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/108"
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/111"
                 },
                 {
                   "required": [
@@ -19203,51 +20945,6 @@
                     "protected",
                     "operation",
                     "digits"
-                  ]
-                }
-              ]
-            },
-            {
-              "allOf": [
-                {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/109"
-                },
-                {
-                  "required": [
-                    "action",
-                    "command",
-                    "protected",
-                    "target"
-                  ]
-                }
-              ]
-            },
-            {
-              "allOf": [
-                {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/110"
-                },
-                {
-                  "required": [
-                    "action",
-                    "command",
-                    "protected",
-                    "target"
-                  ]
-                }
-              ]
-            },
-            {
-              "allOf": [
-                {
-                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/111"
-                },
-                {
-                  "required": [
-                    "action",
-                    "command",
-                    "protected",
-                    "target"
                   ]
                 }
               ]
@@ -19268,29 +20965,99 @@
               ]
             },
             {
-              "type": "object",
-              "properties": {
-                "action": {
-                  "const": "radio"
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/113"
                 },
-                "command": {
-                  "$ref": "#/$defs/dtmfCommand"
-                },
-                "protected": {
-                  "$ref": "#/$defs/dtmfProtection"
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "target"
+                  ]
                 }
-              },
-              "required": [
-                "action",
-                "command",
-                "protected"
-              ],
-              "additionalProperties": false
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/114"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "target"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/115"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "target"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/116"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/117"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected",
+                    "kind",
+                    "name",
+                    "enabled"
+                  ]
+                }
+              ]
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/dtmfActionBindingShapes/anyOf/118"
+                },
+                {
+                  "required": [
+                    "action",
+                    "command",
+                    "protected"
+                  ]
+                }
+              ]
             }
           ]
         }
       ],
-      "description": "Post-inheritance input profile: require action/command/protected, retain canonical effective cross-field rules and static fields unless the action DTMF decoder supplies them. Dispatcher always passes the raw tail as parameter, including empty input. Handler owns argument interpretation and responses. No decoder means static typed fields must be complete."
+      "description": "Post-inheritance input profile: require action, command, protected and binding_enabled, retain canonical effective cross-field rules and static fields unless the action DTMF decoder supplies them. Dispatcher always passes the raw tail as parameter, including empty input. Handler owns argument interpretation and responses. No decoder means static typed fields must be complete."
     },
     "dtmfMappings": {
       "type": "object",
@@ -19302,7 +21069,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/dtmfMapping"
       },
-      "description": "Named inheritable DTMF bindings with arbitrary stable keys. Each value is an action object plus command/protected. Duplicate effective nonempty codes are rejected; overlapping codes use longest match only after valid termination. Noncommands are silently ignored. Defaults include all51 existing remote-radio spellings/parameterized prefixes plus the26 core entries. Fixed forms require empty parameter; variable forms use the existing handler grammar. All radio entries, including fallback, are dormant when their shared-radio owner is absent/disabled. The additional designed*99 phone-patch RX-mute binding brings canonical defaults to78."
+      "description": "Named inheritable DTMF bindings with arbitrary stable keys. Each value is an action object plus command, protected and binding_enabled. Duplicate active codes are rejected; overlapping codes use longest match only after valid termination. Noncommands are silently ignored. Defaults include all51 existing remote-radio spellings/parameterized prefixes plus the26 core entries. Fixed forms require empty parameter; variable forms use the existing handler grammar. All radio entries, including fallback, are dormant when their shared-radio owner is absent/disabled. The phone-patch RX-mute and two protected service-control bindings bring the canonical defaults to 80."
     },
     "actionParameter": {
       "type": "string",
@@ -19619,7 +21386,7 @@
         "inherit_from": null,
         "allstarlink": {
           "callsign": "N0CALL",
-          "node_number": 524950,
+          "node_number": 123456,
           "credentials": {
             "password_configured": true
           },
@@ -19646,7 +21413,7 @@
           "inherit_from": "site",
           "allstarlink": {
             "callsign": "N0NODE",
-            "node_number": 524950,
+            "node_number": 123456,
             "credentials": {
               "password_configured": true
             }

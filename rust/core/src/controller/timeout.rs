@@ -105,7 +105,7 @@ impl NodeController {
                     && made != 0
                     && let Some(ticket) = &mut media.9
                 {
-                    self.telemetry.trace.started(ticket, self.now);
+                    self.telemetry.trace.started(ticket, self.now, None);
                 }
                 continuing = playback.has_output() && !playback.is_finished();
                 if playback.is_finished() {

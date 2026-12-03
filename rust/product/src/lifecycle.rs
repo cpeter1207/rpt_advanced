@@ -70,6 +70,9 @@ pub(crate) mod bootstrap;
 #[path = "lifecycle_management.rs"]
 mod management;
 #[cfg(target_os = "linux")]
+#[path = "lifecycle_manual_links.rs"]
+mod manual_links;
+#[cfg(target_os = "linux")]
 #[path = "lifecycle_native.rs"]
 mod native;
 #[path = "lifecycle_site.rs"]
@@ -91,6 +94,7 @@ pub(crate) struct Engine {
     host: Mutex<Option<Host>>,
     services: HostServices,
     origin: Instant,
+    pub(crate) media_activity: Arc<crate::media::prewarm::Activity>,
     health: SchedulerHealth,
     stop_barrier: Mutex<Option<StopBarrier>>,
     accepting: Arc<AtomicBool>,
@@ -107,6 +111,8 @@ pub(crate) struct Engine {
     _managed_store: Option<Arc<crate::management::ManagedStore>>,
     #[cfg(target_os = "linux")]
     management_state: management::ManagementState,
+    #[cfg(target_os = "linux")]
+    manual_links: Mutex<manual_links::Persistence>,
 }
 /// Read-only fence for asynchronous media and dial receipts. The atomics cannot keep the Engine alive.
 #[cfg(target_os = "linux")]
@@ -127,7 +133,7 @@ impl MediaAdmission {
     }
 }
 
-pub(crate) struct Call(Arc<Engine>);
+pub(crate) struct Call(Arc<Engine>, Option<crate::media::ActivityGuard>);
 enum Dial {
     Connect(ConnectAttempt),
     Retry(RetryWork),
@@ -180,12 +186,18 @@ impl Drop for Call {
     }
 }
 impl Engine {
-    fn new(services: HostServices, executor: ControlClient, origin: Instant) -> Self {
+    fn new(
+        services: HostServices,
+        executor: ControlClient,
+        origin: Instant,
+        media_activity: Arc<crate::media::prewarm::Activity>,
+    ) -> Self {
         Self {
             executor,
             host: Mutex::new(None),
             services,
             origin,
+            media_activity,
             health: SchedulerHealth::default(),
             stop_barrier: Mutex::new(None),
             accepting: Arc::new(AtomicBool::new(true)),
@@ -200,6 +212,8 @@ impl Engine {
             _managed_store: None,
             #[cfg(target_os = "linux")]
             management_state: Default::default(),
+            #[cfg(target_os = "linux")]
+            manual_links: Mutex::new(manual_links::Persistence::default()),
         }
     }
 
@@ -212,13 +226,17 @@ impl Engine {
         control: *const ControlDescriptor,
         file: *const FileDescriptor,
         speech: *const SpeechDescriptor,
+        speech_cache: Option<std::path::PathBuf>,
     ) -> Result<Arc<Self>, RuntimeError> {
         // SAFETY: the caller supplies process-lifetime descriptor storage for all four owners.
         let (services, executor, media) = unsafe { host_components(host, control, file, speech) }?;
+        if let Some(directory) = speech_cache {
+            media.use_speech_cache_directory(directory);
+        }
         let origin = Instant::now();
         let engine = Arc::new(Self {
             _managed_store: Some(store),
-            ..Self::new(services, executor, origin)
+            ..Self::new(services, executor, origin, Arc::clone(&media.activity))
         });
         let target = Arc::clone(&engine);
         let (send, receive) = mpsc::sync_channel(1);
@@ -281,7 +299,16 @@ impl Engine {
                 self.run(move |host| host.runtime.queue_macro_stopped(&local, reply))?;
                 Ok(LinkEffect::None)
             }
-            DigitOutcome::Operation(operation) => self.operation(local, operation),
+            DigitOutcome::Operation(operation) => {
+                let operator = operation.reply.is_none();
+                self.operation(local, operation).map(|effect| {
+                    if operator {
+                        effect.for_rf_operator()
+                    } else {
+                        effect
+                    }
+                })
+            }
             DigitOutcome::RemoteCandidate(operation) => {
                 self.operation(local, operation).or(Ok(LinkEffect::None))
             }
@@ -320,7 +347,14 @@ impl Engine {
         let peer = operation.command.node.clone();
         let reply = operation.reply.clone();
         match self.operation(&local, operation) {
-            Ok(effect) => self.effect(local, effect, revision),
+            Ok(effect) => {
+                let effect = if dtmf_source && reply.is_none() {
+                    effect.for_rf_operator()
+                } else {
+                    effect
+                };
+                self.effect(local, effect, revision)
+            }
             Err(RuntimeError::Link(rpt_advanced_core::link::AdmissionError::Loop))
                 if dtmf_source =>
             {
@@ -369,13 +403,13 @@ impl Engine {
                 self.begin_phone_dial(local, number, permit, revision, false)
             }
             #[cfg(target_os = "linux")]
-            LinkEffect::PhoneHangup(permit) => {
+            LinkEffect::PhoneHangup(target, permit) => {
                 let engine = Arc::clone(self);
                 self.run(move |host| {
                     if !engine.current(revision) || !permit.current(Some(engine.elapsed_ms())) {
                         return Err(RuntimeError::Rejected);
                     }
-                    host.hangup_outgoing_phone(&local)
+                    host.hangup_selected_phone(&local, target)
                 })
             }
             effect => {
@@ -420,6 +454,21 @@ impl Engine {
         attempt: Dial,
         revision: u64,
     ) -> Result<(), RuntimeError> {
+        let operator_wait = if matches!(&attempt, Dial::Connect(work) if work.local_receiver())
+            && self.current(revision)
+            && attempt.current(self.elapsed_ms())
+        {
+            let name = local.clone();
+            let engine = Arc::clone(self);
+            self.run(move |host| {
+                Ok(engine
+                    .current(revision)
+                    .then(|| host.runtime.begin_operator_work(&name))
+                    .flatten())
+            })?
+        } else {
+            None
+        };
         let name = local.clone();
         let remote = attempt.remote().to_owned();
         let destination_remote = remote.clone();
@@ -512,6 +561,7 @@ impl Engine {
                 None
             };
             let receiver = if current
+                && attempt.current(clock.now_ms)
                 && matches!(&attempt, Dial::Connect(attempt) if attempt.local_receiver())
             {
                 host.runtime
@@ -527,6 +577,7 @@ impl Engine {
                 asl: observed_asl,
                 phone,
                 receiver,
+                operator_wait,
             };
             let attached = match attempt {
                 Dial::Connect(attempt) if !current => {
@@ -654,7 +705,7 @@ impl Engine {
             return Err(RuntimeError::Rejected);
         }
         *count += 1;
-        Ok(Call(Arc::clone(self)))
+        Ok(Call(Arc::clone(self), None))
     }
     pub(crate) fn run<T: Send + 'static>(
         self: &Arc<Self>,
@@ -755,6 +806,10 @@ impl Engine {
     }
     fn pump(self: &Arc<Self>, clock: RuntimeClock, schedule: bool) -> Result<(), RuntimeError> {
         let revision = self.revision.load(Ordering::Acquire);
+        #[cfg(target_os = "linux")]
+        if schedule {
+            self.sync_manual_links(clock.now_ms, false);
+        }
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut index = 0;
         while index < jobs.len() {
@@ -1015,6 +1070,8 @@ impl Engine {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        self.sync_manual_links(self.elapsed_ms(), true);
         if !self.stop_sites() {
             return defer("site safe-output barrier did not confirm shutdown");
         }
@@ -1077,7 +1134,8 @@ fn selected_reload(reload: bool) -> Result<(Arc<Engine>, Call), RuntimeError> {
         .as_ref()
         .cloned()
         .ok_or(RuntimeError::Rejected)?;
-    let call = engine.enter_reload(reload)?;
+    let mut call = engine.enter_reload(reload)?;
+    call.1 = Some(engine.media_activity.begin());
     Ok((engine, call))
 }
 fn capture(origin: Instant, services: HostServices) -> RuntimeClock {

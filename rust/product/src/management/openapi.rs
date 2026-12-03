@@ -51,6 +51,7 @@ fn parameter(
 
 pub(super) fn media(route: &Route) -> &'static str {
     match route.target {
+        Target::VoiceAudio => "audio/ogg",
         Target::OpenApi => "application/json",
         Target::Schema => "application/schema+json",
         _ => "application/hal+json",
@@ -99,6 +100,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
         Fault::Invalid,
         Fault::PreconditionRequired,
         Fault::Unavailable,
+        Fault::MailboxFull,
     ];
     for error in errors {
         let (status, code) = error.wire();
@@ -118,7 +120,9 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
     for route in routes.values() {
         let browser_signaling = route.target.is_webrtc();
         let access = route.target.is_access();
+        let mailbox = route.target.is_voice();
         let radio_preview = matches!(route.target, Target::RadioPreview(_));
+        let speech_voice = matches!(route.target, Target::SpeechVoices | Target::SpeechVoice);
         let mut item = PathItemBuilder::new();
         let parameters: Vec<_> = route
             .path
@@ -139,7 +143,28 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
             item = item.parameters(Some(parameters));
         }
         for &name in route.methods {
+            let account_member = matches!(
+                route.target,
+                Target::AccessUser | Target::AccessRole | Target::AccessRoleGroup
+            );
+            let account_created = name == "POST"
+                && matches!(
+                    route.target,
+                    Target::AccessUsers | Target::AccessRoles | Target::AccessRoleGroups
+                );
             let mut op = OperationBuilder::new().summary(Some(format!("{name} {}", route.profile)));
+            if mailbox {
+                let description = if route.target == Target::VoiceAnnouncements {
+                    "Requires a signed-in user with announcement management access to the selected site or port."
+                } else if route.target == Target::VoiceSessions && name == "GET" {
+                    "Returns the signed-in user's own mailbox unread count with voice messaging access."
+                } else if route.target == Target::VoiceSessions {
+                    "Opens the signed-in user's own mailbox session using their browser sign-in and voice messaging grant."
+                } else {
+                    "Requires the signed-in owner of the authenticated mailbox session."
+                };
+                op = op.description(Some(description));
+            }
             if browser_signaling {
                 op = op.description(Some(
                     "Requires an OIDC browser principal asserted by an authorized mutual TLS reverse proxy. Session operations bind the principal, port, service boot and session.",
@@ -149,11 +174,14 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 op = op.description(Some("Requires an authorized browser principal. Changes apply temporarily to one live radio and expire automatically."));
             }
             let created_session = name == "POST" && route.target == Target::WebRtcSessions;
+            let created_voice = name == "POST" && route.target == Target::SpeechVoices;
             let status_capture =
                 matches!(route.target, Target::StatusSnapshot | Target::StatusStream);
             let success = match (name, route.target) {
                 ("GET", Target::StatusStream) => "101",
-                ("DELETE", _) if access => "204",
+                ("DELETE", _) if access || speech_voice || mailbox => "204",
+                ("PUT" | "PATCH", Target::VoiceMessage) => "200",
+                ("PUT" | "PATCH", _) if speech_voice => "200",
                 ("PUT" | "PATCH", _) if access => "200",
                 ("DELETE", Target::RadioPreview(_)) => "204",
                 ("GET", _)
@@ -177,10 +205,13 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 _ if browser_signaling => "Current private signaling representation",
                 _ => "Current representation or operation receipt",
             });
-            let read = if !access
+            let read = if (!access && !mailbox || account_member || account_created)
                 && (name == "GET"
                     || browser_signaling
                     || radio_preview
+                    || speech_voice
+                    || account_created
+                    || account_member
                     || matches!(route.target, Target::Operation | Target::MaintenanceLease))
             {
                 let response_route = if created_session {
@@ -188,6 +219,22 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                         .values()
                         .find(|route| route.target == Target::WebRtcSession)
                         .expect("registered WebRTC session resource")
+                } else if account_created {
+                    let target = match route.target {
+                        Target::AccessUsers => Target::AccessUser,
+                        Target::AccessRoles => Target::AccessRole,
+                        Target::AccessRoleGroups => Target::AccessRoleGroup,
+                        _ => unreachable!("account collection"),
+                    };
+                    routes
+                        .values()
+                        .find(|route| route.target == target)
+                        .expect("registered account member")
+                } else if created_voice {
+                    routes
+                        .values()
+                        .find(|route| route.target == Target::SpeechVoice)
+                        .expect("registered speech voice resource")
                 } else {
                     route
                 };
@@ -282,6 +329,10 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 && !access
                 && !matches!(route.target, Target::RadioPreviews(_)))
                 || (radio_preview && matches!(name, "PUT" | "PATCH"))
+                || (speech_voice && name != "DELETE")
+                || (route.target == Target::VoiceMessage && name != "DELETE")
+                || (account_member && name != "DELETE")
+                || account_created
             {
                 result = result.header("ETag", Header::new(Object::with_type(Type::String)));
             }
@@ -294,6 +345,11 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
             }
             op = op.response(success, result);
             for error in errors {
+                if error == Fault::MailboxFull
+                    && !(route.target == Target::VoiceDeposits && name == "POST")
+                {
+                    continue;
+                }
                 let status = error.wire().0.as_u16().to_string();
                 if browser_signaling
                     && matches!(
@@ -317,7 +373,29 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 {
                     continue;
                 }
-                op = op.response(&status, Ref::from_response_name(&status));
+                let account_conflict = match (route.target, name, error) {
+                    (Target::AccessUsers, "POST", Fault::Conflict) => Some(
+                        "An existing or concurrent account conflicts. Error account_exists identifies an occupied Linux username.",
+                    ),
+                    (Target::AccessUser, "DELETE", Fault::Conflict) => Some(
+                        "Account deletion conflicts. Error last_account identifies the final account.",
+                    ),
+                    _ => None,
+                };
+                if let Some(description) = account_conflict {
+                    op = op.response(
+                        &status,
+                        ResponseBuilder::new()
+                            .description(description)
+                            .content(
+                                "application/hal+json",
+                                Content::new(Some(Ref::from_schema_name("ManagementError"))),
+                            )
+                            .build(),
+                    );
+                } else {
+                    op = op.response(&status, Ref::from_response_name(&status));
+                }
             }
             if name == "GET"
                 && matches!(
@@ -344,7 +422,12 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                     Type::String,
                 ));
             }
-            if name != "GET" && !browser_signaling && !access {
+            if name != "GET"
+                && !browser_signaling
+                && (!access || account_member)
+                && (!mailbox || route.target == Target::VoiceMessage)
+                && !created_voice
+            {
                 let create = name == "PUT"
                     && (radio_preview
                         || matches!(route.target, Target::Operation | Target::MaintenanceLease));
@@ -376,7 +459,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                         .required(Some(Required::True))
                         .content(
                             content,
-                            if access && name != "PATCH" {
+                            if (access || mailbox) && name != "PATCH" {
                                 Content::new(Some(Object::with_type(Type::Object)))
                             } else {
                                 Content::new(Some(Ref::new(format!("{mount}/schemas/{profile}/"))))
@@ -392,13 +475,128 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
     api.paths = paths.build();
     let mut document = serde_json::to_value(api).expect("serializable OpenAPI document");
     document["x-rptadv-status-stream"] = super::status::profile(true);
+    voice_messaging_schema(&mut document);
     document
+}
+
+fn voice_messaging_schema(api: &mut Value) {
+    use serde_json::json;
+    let paths = &mut api["paths"];
+    if !paths
+        .as_object()
+        .is_some_and(|paths| paths.contains_key("/voice-messaging/sessions/"))
+    {
+        return;
+    }
+    paths["/voice-messaging/sessions/"]["get"]["responses"]["200"]["content"]["application/hal+json"]
+        ["schema"] = json!({
+        "type":"object", "required":["_links","unread_count"], "properties":{
+            "_links":{"type":"object"},
+            "unread_count":{"type":"integer","minimum":0}
+        }
+    });
+    let pcm = json!({
+        "type":"string",
+        "contentEncoding":"base64",
+        "description":"Signed 16-bit little-endian mono PCM at 8000 Hz."
+    });
+    for (path, method, schema) in [
+        (
+            "/voice-messaging/sessions/",
+            "post",
+            json!({
+                "type":"object", "additionalProperties":false,
+                "description":"Open the authenticated browser account's own mailbox. Send an empty object."
+            }),
+        ),
+        (
+            "/voice-messaging/sessions/{session}/deposits/",
+            "post",
+            json!({
+                "type":"object","required":["number","pcm_s16le_8000"],"properties":{
+                    "number":{"type":"string","pattern":"^[0-9]+$"},"pcm_s16le_8000":pcm.clone()
+                }
+            }),
+        ),
+        (
+            "/voice-messaging/announcements/",
+            "post",
+            json!({
+                "type":"object","required":["minutes","pcm_s16le_8000"],"properties":{
+                    "port":{"type":"string","format":"uuid"},"member":{"type":"string","format":"uuid"},
+                    "minutes":{"type":"integer","minimum":1,"maximum":4294967295u64},"pcm_s16le_8000":pcm
+                }
+            }),
+        ),
+        (
+            "/voice-messaging/sessions/{session}/messages/{member}/",
+            "put",
+            json!({
+                "type":"object","required":["unread","saved"],"properties":{
+                    "unread":{"type":"boolean"}, "saved":{"type":"boolean"}
+                }
+            }),
+        ),
+    ] {
+        paths[path][method]["requestBody"]["content"]["application/hal+json"]["schema"] = schema;
+    }
+    paths["/voice-messaging/sessions/{session}/messages/{member}/audio/"]["get"]["responses"]["200"]
+        ["content"]["audio/ogg"]["schema"] = json!({"type":"string","format":"binary"});
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{Api, Observed};
     use super::*;
+
+    #[test]
+    fn voice_inventory_requires_its_owner_and_describes_private_writes() {
+        let disabled = Api::with_access_owner("/api/v1", false, false, true).unwrap();
+        assert!(
+            !disabled
+                .routes
+                .values()
+                .any(|route| route.target.is_voice())
+        );
+        let enabled = Api::with_service_owners("/api/v1", false, false, true, true).unwrap();
+        let doc = document(&enabled.mount, &enabled.routes);
+        let paths = &doc["paths"];
+        let count = &paths["/voice-messaging/sessions/"]["get"]["responses"]["200"]["content"]["application/hal+json"]
+            ["schema"];
+        assert_eq!(count["properties"]["unread_count"]["type"], "integer");
+        assert_eq!(count["properties"]["unread_count"]["minimum"], 0);
+        let start = &paths["/voice-messaging/sessions/"]["post"]["requestBody"]["content"]["application/hal+json"]
+            ["schema"];
+        assert_eq!(start["type"], "object");
+        assert_eq!(start["additionalProperties"], false);
+        assert!(start.get("properties").is_none() && start.get("required").is_none());
+        for (path, method) in [
+            ("/voice-messaging/sessions/", "post"),
+            ("/voice-messaging/sessions/{session}/", "delete"),
+            ("/voice-messaging/sessions/{session}/deposits/", "post"),
+            ("/voice-messaging/announcements/", "post"),
+        ] {
+            let operation = &paths[path][method];
+            assert!(operation.is_object(), "missing {method} {path}");
+            assert!(
+                operation["parameters"].as_array().is_none_or(|parameters| {
+                    parameters
+                        .iter()
+                        .all(|parameter| parameter["name"] != "If-Match")
+                }),
+                "{method} {path} advertises a validator the handler does not require"
+            );
+        }
+        let item = &paths["/voice-messaging/sessions/{session}/messages/{member}/"];
+        assert_eq!(item["patch"]["parameters"][0]["name"], "If-Match");
+        assert_eq!(item["patch"]["parameters"][0]["required"], true);
+        assert!(item["get"]["responses"]["200"]["headers"]["ETag"].is_object());
+        let audio = &paths["/voice-messaging/sessions/{session}/messages/{member}/audio/"];
+        assert_eq!(
+            audio["get"]["responses"]["200"]["content"]["audio/ogg"]["schema"]["format"],
+            "binary"
+        );
+    }
 
     #[test]
     fn webrtc_openapi_uses_browser_runtime_schemas_and_generation_preconditions() {

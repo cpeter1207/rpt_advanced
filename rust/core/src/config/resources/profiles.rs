@@ -5,6 +5,8 @@ mod allstarlink;
 pub mod command_policy;
 /// Final public ownership and account projections for private records.
 pub mod credentials;
+/// Shared physical equipment device settings.
+pub mod devices;
 mod echolink;
 /// Checked station equipment and physical interface bindings.
 pub mod equipment;

@@ -1,0 +1,682 @@
+//! The adapter sends one literal request at a time to a resident Sherpa process.
+use crate::{
+    Config, MediaError,
+    abi::{RawStep, STEP_EOF, STEP_FORMAT_READY, STEP_SAMPLES},
+    process::{self, ReaperGuard, reap_process, set_nonblocking},
+};
+use std::{
+    borrow::Cow,
+    io::{self, Read, Write},
+    mem::MaybeUninit,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::{Path, PathBuf},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const WORKER: &str = match option_env!("RPTADV_SHERPA_WORKER_PATH") {
+    Some(path) => path,
+    None if cfg!(target_arch = "aarch64") => {
+        "/usr/lib/aarch64-linux-gnu/rpt_advanced/sherpa/sherpa-speech"
+    }
+    None if cfg!(target_arch = "x86_64") => {
+        "/usr/lib/x86_64-linux-gnu/rpt_advanced/sherpa/sherpa-speech"
+    }
+    None => "/usr/libexec/rpt-advanced/sherpa-speech",
+};
+const AMY: &str = "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx";
+const PIPE_RECHECK: Duration = Duration::from_millis(2);
+
+pub(crate) struct Session {
+    sender: Option<mpsc::Sender<Job>>,
+    owner: Option<JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
+    program: PathBuf,
+    budget: Duration,
+}
+
+impl Session {
+    pub(crate) fn new(config: &Config) -> Self {
+        let program = std::env::var_os("RPTADV_SHERPA_WORKER")
+            .map_or_else(|| PathBuf::from(WORKER), PathBuf::from);
+        let (sender, requests) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let program_for_owner = program.clone();
+        let stopping_for_owner = Arc::clone(&stopping);
+        let reaper = config.child_reaper;
+        let owner = thread::Builder::new()
+            .name("rpt-sherpa-owner".into())
+            .spawn(move || {
+                let mut worker = None;
+                let mut incompatible = None;
+                for job in requests {
+                    let result = synthesize(
+                        &job,
+                        &mut worker,
+                        &mut incompatible,
+                        &program_for_owner,
+                        Path::new(AMY),
+                        reaper,
+                        &stopping_for_owner,
+                    );
+                    let _ = job.send(Response::Finished(result), &stopping_for_owner);
+                }
+            })
+            .ok();
+        Self {
+            sender: Some(sender),
+            owner,
+            stopping,
+            program,
+            // The first native load can take 30 seconds on a throttled Raspberry Pi.
+            budget: config.process_timeout.max(Duration::from_secs(90)),
+        }
+    }
+
+    pub(crate) fn open(
+        &self,
+        model: &Path,
+        text: &str,
+        speed: u32,
+        level: i32,
+    ) -> Result<Stream, MediaError> {
+        if !self.program.is_file() {
+            return Err(MediaError::Unavailable);
+        }
+        let (output, input) = mpsc::sync_channel(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            model: model.to_owned(),
+            text: text.to_owned(),
+            speed,
+            idle: process::is_background(),
+            deadline: Instant::now() + self.budget,
+            cancelled: Arc::clone(&cancelled),
+            output,
+        };
+        self.sender
+            .as_ref()
+            .ok_or(MediaError::Io)?
+            .send(job)
+            .map_err(|_| MediaError::Io)?;
+        Ok(Stream {
+            input,
+            cancelled,
+            gain: 10_f32.powf(level as f32 / 20.0),
+            clip: Vec::new(),
+            position: 0,
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.sender.take();
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+    }
+}
+
+struct Job {
+    model: PathBuf,
+    text: String,
+    speed: u32,
+    idle: bool,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    output: SyncSender<Response>,
+}
+
+impl Job {
+    fn check(&self, stopping: &AtomicBool, in_flight: bool) -> Result<(), MediaError> {
+        // A submitted idle fragment still owns a response on the worker pipe.
+        // Drain it at idle priority before handing the model to foreground.
+        if stopping.load(Ordering::Acquire)
+            || (!(self.idle && in_flight) && self.cancelled.load(Ordering::Acquire))
+        {
+            return Err(MediaError::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(MediaError::TimedOut);
+        }
+        Ok(())
+    }
+
+    fn send(&self, mut response: Response, stopping: &AtomicBool) -> Result<(), MediaError> {
+        loop {
+            // A timed-out producer must still deliver its terminal status.
+            if stopping.load(Ordering::Acquire) {
+                return Err(MediaError::Cancelled);
+            }
+            if self.cancelled.load(Ordering::Acquire) {
+                return if self.idle {
+                    Ok(())
+                } else {
+                    Err(MediaError::Cancelled)
+                };
+            }
+            match self.output.try_send(response) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(value)) => {
+                    response = value;
+                    thread::sleep(PIPE_RECHECK);
+                }
+                Err(TrySendError::Disconnected(_)) if self.idle => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Err(MediaError::Cancelled),
+            }
+        }
+    }
+}
+
+fn synthesize(
+    job: &Job,
+    worker: &mut Option<Worker>,
+    incompatible: &mut Option<VoiceStamp>,
+    program: &Path,
+    amy: &Path,
+    reaper: Option<crate::ChildReaper>,
+    stopping: &AtomicBool,
+) -> Result<(), MediaError> {
+    job.check(stopping, false)?;
+    let requested = installed_voice(&job.model);
+    let stamp = VoiceStamp::read(&requested);
+    let probe = job
+        .model
+        .file_name()
+        .is_some_and(|name| name == "voice.part.onnx");
+    let same = incompatible
+        .as_ref()
+        .is_some_and(|excluded| excluded == &stamp);
+    let selected = if same && !probe {
+        amy
+    } else {
+        requested.as_ref()
+    };
+    let mut prepare = |model: &Path| {
+        job.check(stopping, false)?;
+        if worker.is_none() {
+            *worker = Some(Worker::start(program, reaper)?);
+        }
+        job.check(stopping, false)?;
+        let result = worker.as_mut().unwrap().render(model, job, stopping);
+        if !matches!(result, Ok(WorkerReply::Synthesized)) {
+            worker.take();
+        }
+        result
+    };
+    let reply = match prepare(selected)? {
+        // A missing worker, broken pipe or malformed result says nothing
+        // about voice compatibility, so it must not persist a fallback.
+        WorkerReply::ModelRejected if !probe && selected != amy && amy.is_file() => {
+            *incompatible = Some(stamp);
+            prepare(amy)?
+        }
+        reply => reply,
+    };
+    match reply {
+        WorkerReply::Synthesized => Ok(()),
+        WorkerReply::ModelRejected => Err(MediaError::Unavailable),
+    }
+}
+
+fn installed_voice(model: &Path) -> Cow<'_, Path> {
+    if model.components().count() != 1 || model.is_file() {
+        return Cow::Borrowed(model);
+    }
+    [
+        "/opt/rpt-advanced-tts/voices",
+        "/usr/lib/piper-tts/voices",
+        "/usr/share/piper-voices",
+    ]
+    .into_iter()
+    .map(|root| Path::new(root).join(model))
+    .find(|candidate| candidate.is_file())
+    .map_or(Cow::Borrowed(model), Cow::Owned)
+}
+
+#[derive(PartialEq, Eq)]
+struct VoiceStamp {
+    model: PathBuf,
+    version: Option<(u64, std::time::SystemTime)>,
+    sidecar: Option<(u64, std::time::SystemTime)>,
+}
+
+impl VoiceStamp {
+    fn read(model: &Path) -> Self {
+        let stamp = |path: &Path| {
+            let file = path.metadata().ok()?;
+            Some((file.len(), file.modified().ok()?))
+        };
+        Self {
+            model: model.into(),
+            version: stamp(model),
+            sidecar: stamp(&model.with_extension("onnx.json")),
+        }
+    }
+}
+
+enum WorkerReply {
+    Synthesized,
+    ModelRejected,
+}
+
+struct Worker {
+    // Drop the process before dropping its pipes.
+    _process: PidFd,
+    input: ChildStdin,
+    output: ChildStdout,
+}
+
+impl Worker {
+    fn start(program: &Path, reaper: Option<crate::ChildReaper>) -> Result<Self, MediaError> {
+        let guard = ReaperGuard::acquire(reaper);
+        let mut command = Command::new(program);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        process::prepare_child_scheduler(&mut command);
+        let mut child = command.spawn().map_err(process::io_error)?;
+        // SAFETY: the host reaper is excluded until an exact process descriptor is owned.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
+        if fd < 0 {
+            reap_process(&mut child);
+            return Err(MediaError::Io);
+        }
+        // SAFETY: successful pidfd_open returns a fresh owned file descriptor.
+        let process = PidFd {
+            fd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
+            reaper,
+        };
+        if wait_pidfd(&process.fd, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT).is_err() {
+            reap_process(&mut child);
+            return Err(MediaError::Io);
+        }
+        drop(guard);
+        let input = child.stdin.take().ok_or(MediaError::Io)?;
+        let output = child.stdout.take().ok_or(MediaError::Io)?;
+        set_nonblocking(&input).map_err(process::io_error)?;
+        set_nonblocking(&output).map_err(process::io_error)?;
+        Ok(Self {
+            _process: process,
+            input,
+            output,
+        })
+    }
+
+    fn render(
+        &mut self,
+        model: &Path,
+        job: &Job,
+        stopping: &AtomicBool,
+    ) -> Result<WorkerReply, MediaError> {
+        let model = model.to_str().ok_or(MediaError::InvalidRequest)?;
+        let mut request = serde_json::to_vec(&serde_json::json!({
+            "model": model, "text": job.text, "speed": job.speed, "idle": job.idle
+        }))
+        .map_err(|_| MediaError::InvalidRequest)?;
+        request.push(b'\n');
+        let mut sent = 0;
+        while sent < request.len() {
+            sent += retry(job, stopping, || self.input.write(&request[sent..]))?;
+        }
+
+        let mut read_int = |bytes: &mut [u8]| {
+            let mut offset = 0;
+            while offset < bytes.len() {
+                offset += retry(job, stopping, || self.output.read(&mut bytes[offset..]))?;
+            }
+            Ok::<_, MediaError>(())
+        };
+        let mut bytes = [0; 4];
+        read_int(&mut bytes)?;
+        let rate = u32::from_le_bytes(bytes);
+        if rate == 0 {
+            return Ok(WorkerReply::ModelRejected);
+        }
+        if !(8_000..=192_000).contains(&rate) {
+            return Err(MediaError::InvalidOutput);
+        }
+        let mut started = false;
+        loop {
+            read_int(&mut bytes)?;
+            let count = u32::from_le_bytes(bytes);
+            if count == 0 {
+                return if started {
+                    Ok(WorkerReply::Synthesized)
+                } else {
+                    Err(MediaError::InvalidOutput)
+                };
+            }
+            if count > 1024 {
+                return Err(MediaError::InvalidOutput);
+            }
+            let mut decoded = [0; 1024 * 4];
+            read_int(&mut decoded[..count as usize * 4])?;
+            let frames: Vec<_> = decoded[..count as usize * 4]
+                .chunks_exact(4)
+                .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
+                .collect();
+            if frames
+                .iter()
+                .any(|value| !value.is_finite() || value.abs() > 1.0)
+            {
+                return Err(MediaError::InvalidOutput);
+            }
+            if !started {
+                job.send(Response::Rate(rate), stopping)?;
+                started = true;
+            }
+            job.send(Response::Audio(frames), stopping)?;
+        }
+    }
+}
+
+fn retry(
+    job: &Job,
+    stopping: &AtomicBool,
+    mut operation: impl FnMut() -> io::Result<usize>,
+) -> Result<usize, MediaError> {
+    loop {
+        job.check(stopping, true)?;
+        match operation() {
+            Ok(0) => return Err(MediaError::ProcessFailed),
+            Ok(size) => return Ok(size),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(PIPE_RECHECK),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                return Err(MediaError::ProcessFailed);
+            }
+            Err(error) => return Err(process::io_error(error)),
+        }
+    }
+}
+
+struct PidFd {
+    fd: OwnedFd,
+    reaper: Option<crate::ChildReaper>,
+}
+
+impl Drop for PidFd {
+    fn drop(&mut self) {
+        let _guard = ReaperGuard::acquire(self.reaper);
+        // SAFETY: a pidfd refers to the exact original child after any PID reuse.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            );
+        }
+        let _ = wait_pidfd(&self.fd, libc::WEXITED);
+    }
+}
+
+fn wait_pidfd(fd: &OwnedFd, flags: libc::c_int) -> io::Result<()> {
+    loop {
+        let mut status = MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: waitid writes into local status storage, using the owned descriptor.
+        if unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                fd.as_raw_fd() as libc::id_t,
+                status.as_mut_ptr(),
+                flags,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+enum Response {
+    Rate(u32),
+    Audio(Vec<f32>),
+    Finished(Result<(), MediaError>),
+}
+
+pub(crate) struct Stream {
+    input: Receiver<Response>,
+    cancelled: Arc<AtomicBool>,
+    gain: f32,
+    clip: Vec<f32>,
+    position: usize,
+}
+
+impl Stream {
+    pub(crate) fn step(&mut self, output: &mut [MaybeUninit<f32>]) -> Result<RawStep, MediaError> {
+        if self.position == self.clip.len() {
+            match self.input.try_recv() {
+                Ok(Response::Rate(rate)) => {
+                    return Ok(RawStep {
+                        kind: STEP_FORMAT_READY,
+                        sample_rate_hz: rate,
+                        ..RawStep::default()
+                    });
+                }
+                Ok(Response::Audio(samples)) => {
+                    self.clip = samples;
+                    self.position = 0;
+                }
+                Ok(Response::Finished(result)) => {
+                    return result.map(|()| RawStep {
+                        kind: STEP_EOF,
+                        ..RawStep::default()
+                    });
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(RawStep::default()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(MediaError::ProcessFailed),
+            }
+        }
+        let count = (self.clip.len() - self.position).min(output.len());
+        for (target, sample) in output
+            .iter_mut()
+            .zip(&self.clip[self.position..self.position + count])
+        {
+            target.write(sample * self.gain);
+        }
+        self.position += count;
+        Ok(RawStep {
+            kind: STEP_SAMPLES,
+            samples: count,
+            ..RawStep::default()
+        })
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn worker_distinguishes_model_rejection_from_transient_failure() {
+        let directory =
+            std::env::temp_dir().join(format!("rpt-sherpa-rejection-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let program = directory.join("worker");
+        fs::write(
+            &program,
+            r#"#!/usr/bin/env python3
+import json, pathlib, struct, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    text = request["text"]
+    if pathlib.Path(request["model"]).name == "fallback.onnx":
+        reply = struct.pack("<IIfI", 16000, 1, .25, 0)
+    elif text == "crash":
+        sys.exit(1)
+    else:
+        reply = struct.pack("<I", 0 if text == "incompatible" else 1)
+    sys.stdout.buffer.write(reply)
+    sys.stdout.buffer.flush()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let stopping = AtomicBool::new(false);
+        let amy = directory.join("fallback.onnx");
+        fs::write(&amy, []).unwrap();
+        let run = |program: &Path, model: &str, text: &str| {
+            let (output, response) = mpsc::sync_channel(3);
+            let job = Job {
+                model: directory.join(model),
+                text: text.into(),
+                speed: 100,
+                idle: false,
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                output,
+            };
+            let mut incompatible = None;
+            let result = synthesize(
+                &job,
+                &mut None,
+                &mut incompatible,
+                program,
+                &amy,
+                None,
+                &stopping,
+            );
+            let audio = response
+                .try_iter()
+                .any(|reply| matches!(reply, Response::Audio(samples) if samples == [0.25]));
+            (result, incompatible.is_some(), audio)
+        };
+        assert_eq!(
+            run(&program, "voice.part.onnx", "incompatible"),
+            (Err(MediaError::Unavailable), false, false)
+        );
+        assert_eq!(
+            run(&program, "voice.onnx", "incompatible"),
+            (Ok(()), true, true)
+        );
+        assert_eq!(
+            run(&program, "voice.onnx", "crash"),
+            (Err(MediaError::ProcessFailed), false, false)
+        );
+        assert_eq!(
+            run(&program, "voice.onnx", "bad format"),
+            (Err(MediaError::InvalidOutput), false, false)
+        );
+        assert_eq!(
+            run(
+                &directory.join("missing-worker"),
+                "voice.onnx",
+                "incompatible"
+            ),
+            (Err(MediaError::Unavailable), false, false)
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn cancelled_warmup_leaves_the_worker_for_playback() {
+        let directory =
+            std::env::temp_dir().join(format!("rpt-sherpa-handoff-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let program = directory.join("worker");
+        fs::write(
+            &program,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, struct, sys, time
+root = pathlib.Path(sys.argv[0]).parent
+for line in sys.stdin:
+    job = json.loads(line)
+    marker = root / ("warm-pid" if job["idle"] else "playback-pid")
+    marker.write_text(str(os.getpid()))
+    if job["idle"]:
+        while not (root / "cancelled").exists():
+            time.sleep(.001)
+    sys.stdout.buffer.write(struct.pack("<IIfI", 16000, 1, .25, 0))
+    sys.stdout.buffer.flush()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = |idle| {
+            let (output, response) = mpsc::sync_channel(3);
+            (
+                Job {
+                    model: directory.join("voice.onnx"),
+                    text: "warmable speech".into(),
+                    speed: 100,
+                    idle,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    output,
+                },
+                response,
+            )
+        };
+        let (warm, warm_output) = fixture(true);
+        let (playback, playback_output) = fixture(false);
+        let stopping = AtomicBool::new(false);
+        let mut worker = None;
+        let mut incompatible = None;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let marker = directory.join("warm-pid");
+                while !marker.exists() {
+                    assert!(Instant::now() < warm.deadline);
+                    thread::sleep(PIPE_RECHECK);
+                }
+                warm.cancelled.store(true, Ordering::Release);
+                drop(warm_output);
+                fs::write(directory.join("cancelled"), []).unwrap();
+            });
+            let _ = synthesize(
+                &warm,
+                &mut worker,
+                &mut incompatible,
+                &program,
+                Path::new(AMY),
+                None,
+                &stopping,
+            );
+            synthesize(
+                &playback,
+                &mut worker,
+                &mut incompatible,
+                &program,
+                Path::new(AMY),
+                None,
+                &stopping,
+            )
+            .unwrap();
+        });
+        drop(worker);
+        let warm_pid = fs::read(directory.join("warm-pid")).unwrap();
+        let playback_pid = fs::read(directory.join("playback-pid")).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(warm_pid, playback_pid);
+        assert!(matches!(
+            playback_output.recv().unwrap(),
+            Response::Rate(16000)
+        ));
+        assert!(
+            matches!(playback_output.recv().unwrap(), Response::Audio(samples) if samples == [0.25])
+        );
+    }
+}

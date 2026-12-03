@@ -64,6 +64,7 @@ fn main() {
             env::var("URP_PRODUCT_INCLUDE").unwrap_or_else(|_| "/usr/include".to_owned())
         ))
         .allowlist_type("rptadv_.*")
+        .allowlist_var("RPTADV_PEER_REMOTE_HANGUP")
         .allowlist_var("RPTADV_SITE_.*")
         .allowlist_var("RPTADV_RADIO_CONTROL_.*")
         .allowlist_var("RPTADV_IAX2_SERVICE_ONLY")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Check standalone service isolation and package boundaries."""
 
 import json
@@ -67,6 +67,49 @@ def test_standalone_package_ships_service_example_for_explicit_provisioning() ->
     assert all(
         set(client) == {"identity", "leaf_certificate"} for client in example["clients"]
     )
+
+
+def test_only_confirmed_reboot_exit_queues_power_action() -> None:
+    unit = (ROOT / "debian/rpt-advanced.service").read_text()
+    for setting in (
+        "Environment=RPT_ADVANCED_SERVICE_ACTIONS=1",
+        "RestartForceExitStatus=75",
+        "SuccessExitStatus=76",
+        "ExecStopPost=!/usr/libexec/rpt-advanced/service-stop",
+    ):
+        assert setting in unit
+    helper = ROOT / "debian/service-stop"
+    assert helper.stat().st_mode & 0o111
+    assert (
+        "debian/service-stop usr/libexec/rpt-advanced/"
+        in (ROOT / "debian/rpt-advanced.install").read_text()
+    )
+    script = helper.read_text()
+    assert script.count("/usr/bin/systemctl") == 1
+    # The test runs only the shell guard. The privileged executable is replaced before execution.
+    script = script.replace("/usr/bin/systemctl", "/bin/echo")
+    for enabled, result, code, status, expected in (
+        ("1", "success", "exited", "76", "--no-block reboot"),
+        ("1", "exit-code", "exited", "75", ""),
+        ("1", "success", "exited", "0", ""),
+        ("1", "success", "killed", "76", ""),
+        ("1", "timeout", "exited", "76", ""),
+        ("0", "success", "exited", "76", ""),
+        ("", "", "", "", ""),
+    ):
+        run = subprocess.run(
+            ["/bin/sh", "-c", script],
+            env={
+                "RPT_ADVANCED_SERVICE_ACTIONS": enabled,
+                "SERVICE_RESULT": result,
+                "EXIT_CODE": code,
+                "EXIT_STATUS": status,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert run.stdout.strip() == expected
 
 
 def test_debian_install_manifests_are_not_executable_scripts() -> None:
@@ -174,6 +217,7 @@ def test_shlibdeps_searches_every_private_adapter_library_directory() -> None:
 if __name__ == "__main__":
     for test in (
         test_standalone_service_runs_as_dedicated_unprivileged_user,
+        test_only_confirmed_reboot_exit_queues_power_action,
         test_standalone_package_ships_service_example_for_explicit_provisioning,
         test_debian_install_manifests_are_not_executable_scripts,
         test_standalone_package_does_not_depend_on_asterisk,

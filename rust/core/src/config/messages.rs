@@ -19,6 +19,8 @@ pub enum BindingSource {
     Date,
     /// Local civil time using the node's clock format.
     Time,
+    /// Local civil time with the captured seconds component.
+    TimeWithSeconds,
     /// Localized weekday.
     DayOfWeek,
     /// Localized daypart greeting.
@@ -105,6 +107,11 @@ const STANDARD: &[(&str, &str, BindingSource)] = &[
     ),
     ("date", "date", BindingSource::Date),
     ("time", "time", BindingSource::Time),
+    (
+        "time-with-seconds",
+        "time_with_seconds",
+        BindingSource::TimeWithSeconds,
+    ),
     ("day-of-week", "day_of_week", BindingSource::DayOfWeek),
     ("greeting", "greeting", BindingSource::Greeting),
     ("link-status", "link_status", BindingSource::LinkStatus),
@@ -158,6 +165,7 @@ impl FromStr for BindingSource {
             "node" => Self::Node,
             "date" => Self::Date,
             "time" => Self::Time,
+            "time_with_seconds" => Self::TimeWithSeconds,
             "day_of_week" => Self::DayOfWeek,
             "greeting" => Self::Greeting,
             "link_status" => Self::LinkStatus,

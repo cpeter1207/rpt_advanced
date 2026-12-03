@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Privilege-separated Linux account operations and one PAM assertion endpoint."""
+import hashlib
 import hmac
 import grp
 from http.server import BaseHTTPRequestHandler
@@ -14,18 +15,43 @@ import socketserver
 import struct
 import subprocess
 import tempfile
+import unicodedata
 from threading import Lock, Thread
 from time import monotonic
+from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 LOGIN = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 PAM_SERVICE = "rpt-advanced-console"
 PAM_DOMAIN = "rpt-advanced.invalid"
-MAX_REQUEST = 4096
+MAX_REQUEST = 1024 * 1024
+MAX_FORM = 4096
 MIN_UID = 1000
 MAX_UID = 60000
 MAX_REGISTRY = 1024 * 1024
-PRIVILEGED = {"root", "sudo", "adm", "wheel", "docker", "lxd", "disk", "shadow"}
+PRIVILEGED = {"root", "adm", "wheel", "docker", "lxd", "disk", "shadow"}
+SSH_DENY_GROUP = "rpt-no-ssh"
+GLOBAL_PERMISSIONS = {
+    "ssh",
+    "sudo",
+    "web_console",
+    "account_administration",
+    "account_lifecycle",
+    "site_administration",
+    "port_management",
+    "system_administration",
+    "voice_messaging",
+}
+PORT_PERMISSIONS = {
+    "port_configuration",
+    "link_control",
+    "radio_listen",
+    "radio_ptt",
+    "radio_dtmf",
+    "announcement_management",
+}
+PROTECTED_DELEGATION = {"sudo", "system_administration"}
+FACTORY_ROSTER_VERSION = 3
 
 
 class AccountError(Exception):
@@ -60,6 +86,198 @@ def command(program, args, body=None):
     )
 
 
+def in_group(name, group_name):
+    try:
+        return name in grp.getgrnam(group_name).gr_mem
+    except KeyError:
+        return False
+
+
+def set_group(name, group_name, member):
+    if member and group_name == SSH_DENY_GROUP:
+        try:
+            grp.getgrnam(group_name)
+        except KeyError:
+            command("groupadd", ["--system", group_name])
+    command("gpasswd", ["--add" if member else "--delete", name, group_name])
+
+
+def is_uuid(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def entry(uid, *, owner=False, legacy=False, marker=None, identity=None):
+    return {"id": identity or str(uuid4()), "uid": uid, "owner": owner, "legacy": legacy,
+            "enabled": True, "marker": marker, "roles": [], "role_groups": []}
+
+
+def encoded(rows):
+    return json.dumps(rows, sort_keys=True).encode()
+
+
+def revision(rows):
+    return hashlib.sha256(encoded(rows)).hexdigest()
+
+
+def references(value, table):
+    if not isinstance(value, list) or not all(is_uuid(item) and item in table for item in value):
+        raise AccountError("invalid")
+    if len(set(value)) != len(value):
+        raise AccountError("invalid")
+    return value
+
+
+def grant_pairs(values):
+    return {(grant["permission"], grant.get("port")) for grant in values}
+
+
+def grant_records(values):
+    return [
+        {"permission": permission, **({"port": port} if port else {})}
+        for permission, port in sorted(
+            values, key=lambda item: (item[0], item[1] or "")
+        )
+    ]
+
+
+def assigned_grants(item, rows):
+    """Resolve assignments even when an account is currently disabled."""
+    if item["owner"]:
+        return {
+            (permission, None) for permission in GLOBAL_PERMISSIONS | PORT_PERMISSIONS
+        }
+    roles = set(item["roles"])
+    for group in item["role_groups"]:
+        roles.update(rows["role_groups"][group]["roles"])
+    values = set()
+    for role in roles:
+        values.update(grant_pairs(rows["roles"][role]["grants"]))
+    if item["legacy"]:
+        values.update({("ssh", None), ("web_console", None)})
+    return values
+
+
+def grants(item, rows):
+    return grant_records(assigned_grants(item, rows)) if item["enabled"] else []
+
+
+def permissions(values):
+    return {grant["permission"] for grant in values}
+
+
+def require_covered(actor, values):
+    """Only system administrators can delegate system administration or sudo."""
+    if ("system_administration", None) in actor:
+        return
+    for permission, port in values:
+        if permission in PROTECTED_DELEGATION or not (
+            (permission, port) in actor or (permission, None) in actor
+        ):
+            raise AccountError("protected")
+
+
+def require_account_control(actor, item, rows):
+    values = assigned_grants(item, rows)
+    if ("account_administration", None) in values and (
+        "account_lifecycle",
+        None,
+    ) not in actor:
+        raise AccountError("protected")
+    require_covered(actor, values)
+
+
+def policy_grants(kind, item, rows):
+    if kind == "roles":
+        return grant_pairs(item["grants"])
+    return {
+        pair
+        for role in item["roles"]
+        for pair in grant_pairs(rows["roles"][role]["grants"])
+    }
+
+
+def migrate_factory_roles(rows):
+    """Seed unassigned role definitions and carry forward existing grants once."""
+    for role in rows["roles"].values():
+        values = grant_pairs(role["grants"])
+        for previous, extended in (
+            ("account_administration", "account_lifecycle"),
+            ("site_administration", "port_management"),
+        ):
+            if (previous, None) in values and (extended, None) not in values:
+                role["grants"].append({"permission": extended})
+
+    user = {"web_console", "voice_messaging", "radio_listen", "radio_ptt", "radio_dtmf"}
+    operator = user | {
+        "ssh",
+        "account_administration",
+        "site_administration",
+        "port_configuration",
+        "link_control",
+        "announcement_management",
+    }
+    controller = operator | {"port_management"}
+    site = controller | {"account_lifecycle"}
+    for identity, name, values in (
+        ("02265f01-36bb-5718-96c7-dbbc8269f605", "User", user),
+        ("c281892a-8053-54cb-9394-2d93e6acbbe0", "Control Operator", operator),
+        (
+            "759df44d-39c4-5aa5-87aa-0e14eab65787",
+            "Controller Administrator",
+            controller,
+        ),
+        ("73f4c848-f55c-5e6c-b4a7-21764ba70044", "Site Administrator", site),
+        (
+            "8ef54328-937e-52e3-b114-0bd4da07adcd",
+            "System Administrator",
+            GLOBAL_PERMISSIONS | PORT_PERMISSIONS,
+        ),
+    ):
+        rows["roles"].setdefault(
+            identity,
+            {
+                "name": name,
+                "grants": grant_records({(permission, None) for permission in values}),
+            },
+        )
+    rows["version"] = FACTORY_ROSTER_VERSION
+
+
+def validate_policy(kind, value, rows):
+    if not isinstance(value, dict):
+        raise AccountError("invalid")
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80 or not name.isprintable():
+        raise AccountError("invalid")
+    if kind == "role_groups":
+        if not {"name", "roles"} <= value.keys() <= {"name", "roles", "users"}:
+            raise AccountError("invalid")
+        return {"name": name.strip(), "roles": references(value["roles"], rows["roles"])}
+    if value.keys() != {"name", "grants"} or not isinstance(value["grants"], list):
+        raise AccountError("invalid")
+    seen = set()
+    for grant in value["grants"]:
+        if not isinstance(grant, dict):
+            raise AccountError("invalid")
+        permission = grant.get("permission")
+        if not isinstance(permission, str):
+            raise AccountError("invalid")
+        if grant.keys() == {"permission"} and permission in GLOBAL_PERMISSIONS | PORT_PERMISSIONS:
+            pass
+        elif grant.keys() != {"permission", "port"} or permission not in PORT_PERMISSIONS or not is_uuid(grant["port"]):
+            raise AccountError("invalid")
+        key = (permission, grant.get("port"))
+        if key in seen:
+            raise AccountError("invalid")
+        seen.add(key)
+    return {"name": name.strip(), "grants": value["grants"]}
+
+
 class Accounts:
     def __init__(self, directory, owners):
         self.directory = directory
@@ -72,17 +290,40 @@ class Accounts:
             with self.path.open("rb") as source:
                 data = source.read(MAX_REGISTRY + 1)
         except FileNotFoundError:
-            return {}
+            data = b"{}"
         rows = json.loads(data) if len(data) <= MAX_REGISTRY else None
-        if not isinstance(rows, dict) or any(
-            LOGIN.fullmatch(name) is None or type(uid) is not int or not MIN_UID <= uid < MAX_UID
-            for name, uid in rows.items()
+        if not isinstance(rows, dict):
+            raise AccountError("unavailable")
+        migrated = rows.keys() != {"version", "users", "roles", "role_groups"}
+        if migrated:
+            if any(LOGIN.fullmatch(name) is None or type(uid) is not int or not MIN_UID <= uid < MAX_UID
+                   for name, uid in rows.items()):
+                raise AccountError("unavailable")
+            users = {}
+            for name, uid in rows.items():
+                row = lookup(name)
+                if (ordinary(row) and row.pw_uid == uid and not has_root_role(name, row.pw_gid)
+                        and not in_group(name, "sudo")):
+                    users[name] = entry(uid, legacy=True, marker=getattr(row, "pw_gecos", ""))
+            rows = {"version": 2, "users": users, "roles": {}, "role_groups": {}}
+        if rows["version"] not in (2, FACTORY_ROSTER_VERSION) or not all(
+            isinstance(rows[k], dict) for k in ("users", "roles", "role_groups")
         ):
             raise AccountError("unavailable")
+        if rows["version"] == 2:
+            migrate_factory_roles(rows)
+            migrated = True
+        for name in self.owners:
+            row = lookup(name)
+            if ordinary(row) and name not in rows["users"]:
+                rows["users"][name] = entry(row.pw_uid, owner=True)
+                migrated = True
+        if migrated:
+            self.save(rows)
         return rows
 
     def save(self, rows):
-        data = json.dumps(rows, sort_keys=True).encode()
+        data = encoded(rows)
         if len(data) > MAX_REGISTRY:
             raise AccountError("unavailable")
         filename = None
@@ -102,84 +343,266 @@ class Accounts:
             if filename is not None:
                 Path(filename).unlink(missing_ok=True)
 
-    def record(self, name, roster):
+    def same_linux_account(self, name, item):
         row = lookup(name)
-        if not ordinary(row):
+        owner = name in self.owners
+        return (ordinary(row) and row.pw_uid == item["uid"] and owner == item["owner"]
+                and (owner or (getattr(row, "pw_gecos", "") == item["marker"]
+                               and not has_root_role(name, row.pw_gid))))
+
+    def record(self, name, rows):
+        item = rows["users"].get(name)
+        if item is None or not self.same_linux_account(name, item):
             return None
-        if name in self.owners:
-            return {"username": name, "managed": False}
-        if roster.get(name) == row.pw_uid and not has_root_role(name, row.pw_gid):
-            return {"username": name, "managed": True}
-        return None
+        active = grants(item, rows)
+        if not item["owner"] and in_group(name, "sudo") and "sudo" not in permissions(active):
+            return None
+        return {"username": name, "managed": not item["owner"], "account_id": item["id"],
+                **({"first_name": item["first_name"]} if "first_name" in item else {}),
+                "roles": item["roles"], "role_groups": item["role_groups"], "enabled": item["enabled"],
+                "effective_grants": active, "revision": revision(rows)}
+
+    def authority(self, identity, rows):
+        if not is_uuid(identity):
+            raise AccountError("invalid")
+        for name, item in rows["users"].items():
+            if item["id"] == identity:
+                record = self.record(name, rows)
+                if record is not None and record["enabled"]:
+                    return record
+                break
+        raise AccountError("missing")
+
+    def actor_grants(self, actor, rows):
+        if actor is None:
+            # The locally authorized CLI retains ordinary account administration.
+            return {
+                (permission, None)
+                for permission in GLOBAL_PERMISSIONS | PORT_PERMISSIONS
+                if permission not in PROTECTED_DELEGATION | {"account_administration"}
+            }
+        values = grant_pairs(self.authority(actor, rows)["effective_grants"])
+        if ("account_administration", None) not in values:
+            raise AccountError("protected")
+        return values
 
     def perform(self, data):
-        fields = {
-            "list": {"op"},
-            "get": {"op", "username"},
-            "create": {"op", "username", "password"},
-            "password": {"op", "username", "password"},
-            "delete": {"op", "username"},
-        }
         if not isinstance(data, dict) or not isinstance(data.get("op"), str):
             raise AccountError("invalid")
         operation = data["op"]
-        if fields.get(operation) != data.keys():
-            raise AccountError("invalid")
-        name = data.get("username")
-        if operation != "list" and (not isinstance(name, str) or LOGIN.fullmatch(name) is None):
-            raise AccountError("invalid")
-        password = data.get("password")
-        if operation in {"create", "password"} and not valid_password(password):
-            raise AccountError("invalid")
         with self.lock:
             rows = self.roster()
-            if operation == "list":
-                return [row for name in sorted(rows.keys() | self.owners) if (row := self.record(name, rows))]
-            record = self.record(name, rows)
-            if operation == "get":
-                if record is None:
+            if operation == "list" and data.keys() == {"op"}:
+                return [row for name in sorted(rows["users"]) if (row := self.record(name, rows))]
+            if operation == "authority" and data.keys() == {"op", "id"}:
+                return self.authority(data["id"], rows)
+            if operation.startswith("policy-"):
+                return self.policy(operation.removeprefix("policy-"), data, rows)
+            name = data.get("username")
+            if not isinstance(name, str) or LOGIN.fullmatch(name) is None:
+                raise AccountError("invalid")
+            person = self.record(name, rows)
+            if operation == "get" and data.keys() == {"op", "username"}:
+                if person is None:
                     raise AccountError("missing")
-                return record
+                return person
+            if operation in {"user-create", "user-edit", "user-delete"}:
+                return self.user_operation(operation.removeprefix("user-"), name, data, rows, person)
+            raise AccountError("invalid")
+
+    def policy(self, operation, data, rows):
+        kind = data.get("kind")
+        if kind not in ("roles", "role_groups"):
+            raise AccountError("invalid")
+        table = rows[kind]
+        identity = data.get("id")
+
+        def public(key):
+            item = {"id": key, **table[key], "revision": revision(rows)}
+            if kind == "role_groups":
+                item["users"] = sorted(
+                    user["id"] for user in rows["users"].values() if key in user["role_groups"]
+                )
+            return item
+
+        if operation == "list":
+            return [public(key) for key in sorted(table)]
+        if operation != "create" and (not is_uuid(identity) or identity not in table):
+            raise AccountError("missing")
+        if operation == "get":
+            return public(identity)
+        actor = self.actor_grants(data.get("actor"), rows)
+        if operation not in {"create", "edit", "delete"}:
+            raise AccountError("invalid")
+        if operation != "create" and data.get("revision") != revision(rows):
+            raise AccountError("stale")
+        old = table.get(identity)
+        value = data.get("value")
+        new = None if operation == "delete" else validate_policy(kind, value, rows)
+        for item in (old, new):
+            if item is not None:
+                require_covered(actor, policy_grants(kind, item, rows))
+        old_rows = json.loads(encoded(rows))
+        if operation == "delete":
+            if any(identity in user[kind] for user in rows["users"].values()) or (
+                kind == "roles" and any(identity in group["roles"] for group in rows["role_groups"].values())
+            ):
+                raise AccountError("referenced")
+            del table[identity]
+        else:
             if operation == "create":
-                return self.create(name, password, rows)
-            if record is None or not record["managed"]:
+                identity = str(uuid4())
+            table[identity] = new
+            if kind == "role_groups" and "users" in value:
+                self.assign_group_users(identity, value["users"], rows)
+        for name, item in rows["users"].items():
+            prior = old_rows["users"][name]
+            if item != prior or assigned_grants(item, rows) != assigned_grants(prior, old_rows):
+                require_account_control(actor, prior, old_rows)
+                require_account_control(actor, item, rows)
+        self.publish(rows, old_rows)
+        return {"deleted": True} if operation == "delete" else public(identity)
+
+    @staticmethod
+    def assign_group_users(identity, requested, rows):
+        users = {user["id"]: user for user in rows["users"].values()}
+        assigned = set(references(requested, users))
+        for key, user in users.items():
+            desired = key in assigned
+            groups = user["role_groups"]
+            if desired == (identity in groups):
+                continue
+            if desired:
+                groups.append(identity)
+            else:
+                groups.remove(identity)
+            user["legacy"] = False
+
+    def user_operation(self, operation, name, data, rows, person):
+        actor = self.actor_grants(data.get("actor"), rows)
+        created = operation == "create"
+        if operation in {"create", "delete"} and ("account_lifecycle", None) not in actor:
+            raise AccountError("protected")
+        if created:
+            if name in rows["users"] or lookup(name) is not None:
+                raise AccountError("exists")
+        else:
+            if person is None:
                 raise AccountError("protected")
-            if operation == "password":
-                set_password(name, password)
-                return record
+            require_account_control(actor, rows["users"][name], rows)
+            if data.get("revision") != revision(rows):
+                raise AccountError("stale")
+        old_rows = json.loads(encoded(rows))
+        if operation == "delete":
+            if not any(other != name and self.record(other, rows) for other in rows["users"]):
+                raise AccountError("last_account")
+            if not person["managed"]:
+                raise AccountError("protected")
             command("userdel", ["--", name])
-            rows.pop(name)
+            del rows["users"][name]
             self.save(rows)
             return {"deleted": True}
 
-    def create(self, name, password, rows):
-        if name in self.owners or lookup(name) is not None:
-            raise AccountError("exists")
-        command("useradd", ["--create-home", "--user-group", "--shell", "/bin/bash", "--", name])
+        value = data.get("value")
+        fields = {"first_name", "roles", "role_groups", "enabled", "password"}
+        if not isinstance(value, dict) or not value.keys() <= fields:
+            raise AccountError("invalid")
+        password = value.get("password")
+        if (created or "password" in value) and not valid_password(password):
+            raise AccountError("invalid")
+        if "enabled" in value and type(value["enabled"]) is not bool:
+            raise AccountError("invalid")
+        identity = data.get("account_id") or (str(uuid4()) if created else person["account_id"])
+        if not is_uuid(identity) or (not created and identity != person["account_id"]) or (
+            created and any(item["id"] == identity for item in rows["users"].values())
+        ):
+            raise AccountError("invalid")
+        marker = "rpt-advanced-" + identity
+        current = entry(None, marker=marker, identity=identity) if created else rows["users"][name]
+        if "first_name" in value:
+            first_name = value["first_name"]
+            if not isinstance(first_name, str) or len(first_name) > 64 or any(
+                unicodedata.category(character) == "Cc" for character in first_name
+            ):
+                raise AccountError("invalid")
+            current["first_name"] = first_name.strip()
+        for kind in ("roles", "role_groups"):
+            if kind in value:
+                assigned = references(value[kind], rows[kind])
+                if assigned != current[kind]:
+                    current["legacy"] = False
+                current[kind] = assigned
+        if "enabled" in value:
+            if current["owner"] and not value["enabled"]:
+                raise AccountError("protected")
+            current["enabled"] = value["enabled"]
+        require_account_control(actor, current, rows)
+        if data.get("validate_only") is True:
+            return {"valid": True}
+        if password is not None:
+            # Rotate the public validator without hashing or retaining the password.
+            current["password_revision"] = str(uuid4())
+        if created:
+            command("useradd", ["--create-home", "--user-group", "--shell", "/bin/bash",
+                                "--comment", marker, "--", name])
         try:
             row = lookup(name)
-            if not ordinary(row) or has_root_role(name, row.pw_gid):
+            if not ordinary(row) or (not current["owner"] and has_root_role(name, row.pw_gid)):
                 raise AccountError("unavailable")
-            set_password(name, password)
-            rows[name] = row.pw_uid
+            if created:
+                if getattr(row, "pw_gecos", "") != marker or in_group(name, "sudo"):
+                    raise AccountError("unavailable")
+                current["uid"] = row.pw_uid
+            rows["users"][name] = current
+            self.publish(rows, old_rows, (name, password) if password is not None else None)
+        except (AccountError, OSError, subprocess.SubprocessError):
+            if created:
+                command("userdel", ["--", name])
+            raise
+        return self.record(name, rows)
+
+    def publish(self, rows, old_rows, credential=None):
+        adjusted = []
+        try:
+            for name, item in rows["users"].items():
+                if item["owner"] or not self.same_linux_account(name, item):
+                    continue
+                current = permissions(grants(item, rows))
+                prior = old_rows["users"].get(name)
+                previous = permissions(grants(prior, old_rows)) if prior else set()
+                for permission, group, inverse in (("ssh", SSH_DENY_GROUP, True), ("sudo", "sudo", False)):
+                    desired = (permission in current) != inverse
+                    if prior is not None and (permission in current) == (permission in previous):
+                        continue
+                    actual = in_group(name, group)
+                    if desired != actual:
+                        set_group(name, group, desired)
+                        adjusted.append((name, group, actual))
+            if credential is not None:
+                set_password(*credential)
             self.save(rows)
         except (AccountError, OSError, subprocess.SubprocessError):
-            command("userdel", ["--", name])
+            for name, group, member in reversed(adjusted):
+                set_group(name, group, member)
             raise
-        return {"username": name, "managed": True}
 
     def authenticate(self, name, password):
         import pamela
 
         if LOGIN.fullmatch(name) is None or not valid_password(password):
-            return False
+            return None
         try:
-            self.perform({"op": "get", "username": name})
+            before = self.perform({"op": "get", "username": name})
+            if "web_console" not in permissions(before["effective_grants"]):
+                return None
             pamela.authenticate(name, password, service=PAM_SERVICE)
             pamela.check_account(name, service=PAM_SERVICE)
+            after = self.perform({"op": "authority", "id": before["account_id"]})
+            if "web_console" in permissions(after["effective_grants"]):
+                return f"{name}+{after['account_id']}"
         except (pamela.PAMError, AccountError):
-            return False
-        return True
+            return None
+        return None
 
 
 def valid_password(password):
@@ -336,7 +759,7 @@ class PamRequest(BaseHTTPRequestHandler):
         try:
             state = self.state()
             length = int(self.headers.get("Content-Length", ""))
-            if state is None or not 0 < length <= MAX_REQUEST or (
+            if state is None or not 0 < length <= MAX_FORM or (
                 self.headers.get_content_type() != "application/x-www-form-urlencoded"
             ):
                 raise ValueError
@@ -357,10 +780,11 @@ class PamRequest(BaseHTTPRequestHandler):
             return
         name, password = fields["username"][0], fields["password"][0]
         try:
-            if not self.server.accounts.authenticate(name, password):
+            identity = self.server.accounts.authenticate(name, password)
+            if identity is None:
                 self.show(state, rejected=True)
                 return
-            proof = self.server.proofs.create(state, name)
+            proof = self.server.proofs.create(state, identity)
         except (AccountError, OSError, ValueError):
             self.send_error(503)
             return

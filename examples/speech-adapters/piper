@@ -12,4 +12,4 @@ if [ "$1" = "--model" ]; then
             ;;
     esac
 fi
-exec "$root/piper" --espeak_data "$root/espeak-ng-data" "$@"
+exit 64

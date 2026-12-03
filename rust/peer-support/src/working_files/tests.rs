@@ -576,3 +576,101 @@ fn explicit_provisioning_and_guarded_pointer_replace_preserve_unexpected_data() 
     assert!(guard.replace_state(Some(&[1; 32]), b"lost", 32).is_err());
     assert_eq!(fs::read(empty.join("state.json")).unwrap(), b"external");
 }
+
+#[test]
+fn manual_permanent_links_require_expected_record_and_store_writer() {
+    use super::immutable::artifact_sha256;
+
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let lease = store.try_writer_lease().unwrap();
+    let guard = store.try_edit().unwrap();
+
+    let another_fixture = Fixture::new();
+    let another = another_fixture.open();
+    let wrong_lease = another.try_writer_lease().unwrap();
+    let initial = b"{\"version\":1,\"ports\":{}}";
+    let changed = b"{\"version\":1,\"ports\":{\"local\":{\"2000\":\"monitor\"}}}";
+
+    assert!(guard.read_permanent_links(128).unwrap().is_none());
+    assert!(
+        guard
+            .replace_permanent_links(&wrong_lease, None, initial, 128)
+            .is_err()
+    );
+    guard
+        .replace_permanent_links(&lease, None, initial, 128)
+        .unwrap();
+    assert!(
+        guard
+            .replace_permanent_links(&lease, None, changed, 128)
+            .is_err()
+    );
+    let expected = artifact_sha256(initial);
+    guard
+        .replace_permanent_links(&lease, Some(&expected), changed, 128)
+        .unwrap();
+    drop(guard);
+    let reopened = fixture.open();
+    assert_eq!(
+        reopened
+            .try_edit()
+            .unwrap()
+            .read_permanent_links(128)
+            .unwrap(),
+        Some(changed.to_vec())
+    );
+}
+
+#[test]
+fn voice_model_append_is_guarded_and_publishes_only_the_complete_pair() {
+    use super::{immutable::InstallError, transaction::new_identity};
+    let f = Fixture::new();
+    let foreign = Fixture::new();
+    let files = f.open();
+    let lease = files.try_writer_lease().unwrap();
+    let foreign_store = foreign.open();
+    let foreign_lease = foreign_store.try_writer_lease().unwrap();
+    let guard = files.try_edit().unwrap();
+    let id = new_identity().unwrap();
+    assert!(guard.voice_uploads(128).unwrap().is_empty());
+    assert!(
+        guard
+            .create_voice(&foreign_lease, id, b"name", b"config")
+            .is_err()
+    );
+    guard.create_voice(&lease, id, b"name", b"config").unwrap();
+    let model = f
+        .root
+        .join("speech-voices")
+        .join(id.to_string())
+        .join("voice.onnx");
+    assert!(!model.exists());
+    let draft = guard.voice_upload(id, 128).unwrap().unwrap();
+    assert_eq!(
+        (&draft.metadata[..], draft.offset, draft.ready),
+        (&b"name"[..], 0, false)
+    );
+    assert_eq!(
+        guard.append_voice(&lease, id, 1, 6, b"abc"),
+        Err(InstallError::Conflict)
+    );
+    assert!(!guard.append_voice(&lease, id, 0, 6, b"abc").unwrap());
+    assert!(!model.exists());
+    assert!(guard.append_voice(&lease, id, 3, 6, b"def").unwrap());
+    assert!(!model.exists());
+    assert!(!guard.voice_upload(id, 128).unwrap().unwrap().ready);
+    assert!(guard.append_voice(&lease, id, 6, 6, &[]).unwrap());
+    guard.commit_voice(&lease, id, 6).unwrap();
+    let ready = guard.voice_upload(id, 128).unwrap().unwrap();
+    assert_eq!((ready.offset, ready.ready), (6, true));
+    assert_eq!(std::fs::read(&model).unwrap(), b"abcdef");
+    assert_eq!(
+        std::fs::read(model.with_extension("onnx.json")).unwrap(),
+        b"config"
+    );
+    assert!(guard.remove_voice(&foreign_lease, id).is_err());
+    guard.remove_voice(&lease, id).unwrap();
+    assert!(!model.exists());
+    assert!(guard.voice_uploads(128).unwrap().is_empty());
+}

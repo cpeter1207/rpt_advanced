@@ -523,6 +523,7 @@ impl Engine {
                 host.finish_asl_selection(attempt)?;
                 state.1 = observed;
                 gate.store(false, Ordering::Release);
+                host.prewarm_speech(configuration);
                 Ok(true)
             });
             match result {

@@ -1,6 +1,6 @@
 //! Fixed direct radio callbacks and control-only reservation lifetime.
 use crate::{
-    Error,
+    Error, abi,
     link::ring::{
         InboundConsumer, InboundObserver, InboundPolicy, InboundProducer, InboundRing, Observation,
         RingError,
@@ -674,7 +674,7 @@ struct TransmitContext {
     /// Borrowed only while measuring the serial TX callback's programme inputs.
     status_pcm: UnsafeCell<[Box<[f32]>; 6]>,
     remote_controls: UnsafeCell<u32>,
-    linked_active: UnsafeCell<bool>,
+    transmit_media_flags: UnsafeCell<u32>,
     #[cfg(target_os = "linux")]
     receive_release: UnsafeCell<ReceiveReleaseTracker>,
 }
@@ -696,16 +696,16 @@ unsafe impl Sync for TransmitContext {}
 unsafe extern "C" fn metadata_callback(
     context: *mut c_void,
     controls: u32,
-    linked: *mut u32,
+    flags: *mut u32,
 ) -> i32 {
     // SAFETY: the host retains the context and serializes metadata with transmit.
-    let (Some(context), Some(linked)) = (
+    let (Some(context), Some(flags)) = (
         unsafe { context.cast::<TransmitContext>().as_ref() },
-        unsafe { linked.as_mut() },
+        unsafe { flags.as_mut() },
     ) else {
         return -1;
     };
-    *linked = 0;
+    *flags = 0;
     if controls & !31 != 0 {
         return -1;
     }
@@ -719,7 +719,7 @@ unsafe extern "C" fn metadata_callback(
         .store(controls, Ordering::Release);
     if context.active.load(Ordering::Acquire) {
         // SAFETY: same owner as the writer in transmit.
-        *linked = u32::from(unsafe { *context.linked_active.get() });
+        *flags = unsafe { *context.transmit_media_flags.get() };
     }
     0
 }
@@ -1121,6 +1121,10 @@ unsafe extern "C" fn transmit_callback(
     // SAFETY: the host retains this callback context through synchronous destroy.
     let callback_context = unsafe { context.cast::<TransmitContext>().as_ref() };
     let status = callback_context.map(|context| &context.status);
+    if let Some(context) = callback_context {
+        // SAFETY: the host serializes PCM and metadata on the same TX owner.
+        unsafe { *context.transmit_media_flags.get() = 0 };
+    }
     // SAFETY: the host supplies writable key storage for this call.
     let keyed = unsafe { keyed.as_mut() };
     // SAFETY: the host supplies writable CTCSS state storage for this call.
@@ -1400,6 +1404,7 @@ unsafe fn transmit(
     if take_test_failure(TestFailure::TransmitPanic) {
         panic!("injected transmit processing panic");
     }
+    let mut preserve_timing = false;
     let result = transmit.adapter.process_with_branches(
         &mut transmit.controller,
         receiving,
@@ -1412,15 +1417,19 @@ unsafe fn transmit(
             public_telemetry,
             incoming_text,
             regeneration,
+            preserve_timing: &mut preserve_timing,
         }),
         |mix| link_mix_level.observe(span, mix),
     );
-    // SAFETY: this callback owns both adapter and metadata state.
-    unsafe {
-        *context.linked_active.get() = result.is_ok() && transmit.adapter.peer_source_active();
-    }
     match result {
         Ok(value) => {
+            // SAFETY: this callback owns both adapter and metadata state.
+            unsafe {
+                *context.transmit_media_flags.get() =
+                    (u32::from(transmit.adapter.peer_source_active())
+                        * abi::URP_AST_DIRECT_TX_LINKED)
+                        | (u32::from(preserve_timing) * abi::URP_AST_DIRECT_TX_PRESERVE_TIMING);
+            }
             transmit_program.observe(span, samples);
             voice_level.observe(span, voice);
             telemetry_level.observe(span, public_telemetry);
@@ -1766,7 +1775,7 @@ impl RadioWorker {
                 vec![0.0; maximum].into_boxed_slice()
             })),
             remote_controls: UnsafeCell::new(0),
-            linked_active: UnsafeCell::new(false),
+            transmit_media_flags: UnsafeCell::new(0),
             #[cfg(target_os = "linux")]
             receive_release: UnsafeCell::new(ReceiveReleaseTracker::default()),
         });

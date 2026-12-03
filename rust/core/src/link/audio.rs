@@ -775,7 +775,7 @@ impl<P: PeerInput> LinkAudio<P> {
         if count > self.local.len() {
             return Err(AdmissionError::Invalid);
         }
-        let receiving = controller.admits_local_receive(receiving);
+        let receiving = controller.public_qualified_rx(receiving, audio);
         let isolation_epoch = self.media_isolation.as_ref().map_or(0, |gate| gate.epoch());
         let outgoing_isolation = isolation_epoch & 1 != 0;
         self.local[..count].copy_from_slice(audio);

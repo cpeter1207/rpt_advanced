@@ -205,7 +205,7 @@ impl Projections {
                 let out = &binding["output"];
                 let base = match out["source"].as_str() {
                     Some("parallel") => "/parallel/outputs",
-                    Some("sound_chip_gpio") => "/gpio/pins",
+                    Some("radio_interface_gpio") => "/gpio/pins",
                     _ => continue,
                 };
                 let Some(pin) = out["pin"]

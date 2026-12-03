@@ -364,8 +364,23 @@ impl RadioSite {
         }
     }
     /// Resolve configured physical pins and exclude duplicate output aliases.
+    #[cfg(test)]
     pub fn prepare(
         settings: &BTreeMap<String, ResolvedSiteSettings>,
+    ) -> Result<Self, ReadingQuality> {
+        Self::prepare_owners(settings, true)
+    }
+
+    /// Direct modular source devices have already been separated from radio leases.
+    pub fn prepare_modular(
+        settings: &BTreeMap<String, ResolvedSiteSettings>,
+    ) -> Result<Self, ReadingQuality> {
+        Self::prepare_owners(settings, false)
+    }
+
+    fn prepare_owners(
+        settings: &BTreeMap<String, ResolvedSiteSettings>,
+        legacy_endpoints: bool,
     ) -> Result<Self, ReadingQuality> {
         let mut result = Self::default();
         for (node, settings) in settings {
@@ -395,7 +410,9 @@ impl RadioSite {
                 });
             for (name, active_high, endpoint, interface, sensor, stale_ms) in inputs.chain(sensors)
             {
-                if let Some((owner, bank, mask)) = owned_pin(endpoint, interface, false)? {
+                if let Some((owner, bank, mask)) =
+                    owned_pin(endpoint.filter(|_| legacy_endpoints), interface, false)?
+                {
                     result
                         .banks
                         .entry((owner, bank))
@@ -417,9 +434,11 @@ impl RadioSite {
                 }
             }
             for output in settings.outputs.iter().filter(|output| output.enabled) {
-                if let Some((owner, bank, mask)) =
-                    owned_pin(output.endpoint.as_ref(), output.interface.as_ref(), true)?
-                {
+                if let Some((owner, bank, mask)) = owned_pin(
+                    output.endpoint.as_ref().filter(|_| legacy_endpoints),
+                    output.interface.as_ref(),
+                    true,
+                )? {
                     let bank = result.banks.entry((owner, bank)).or_default();
                     if bank.mask() & mask != 0 {
                         return Err(ReadingQuality::Fault);

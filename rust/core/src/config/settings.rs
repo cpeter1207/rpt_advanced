@@ -42,6 +42,46 @@ impl Default for ResolvedDtmfRegenerationSettings {
     }
 }
 
+/// RF behavior while waiting for an operator command response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityIndicatorMode {
+    /// Hold transmit and play recurring activity tones until the reply is ready.
+    #[default]
+    Tone,
+    /// Hold transmit without playing an activity tone.
+    Silent,
+    /// Let normal transmit demand and hang time control PTT.
+    Disabled,
+}
+
+/// Cue parameters available to each station after site and port inheritance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityIndicatorSettings {
+    /// RF behavior while the operator response is pending.
+    pub mode: ActivityIndicatorMode,
+    /// Frequency of the generated tone in Hz.
+    pub frequency_hz: u32,
+    /// Milliseconds before the first tone and between successive tones.
+    pub interval_ms: u64,
+}
+
+impl ActivityIndicatorSettings {
+    /// Duration of the prepared activity tone in milliseconds.
+    pub const TONE_MS: u64 = 60;
+    /// Largest whole-Hz tone below Nyquist at the 48 kHz station rate.
+    pub const MAX_FREQUENCY_HZ: u32 = 23_999;
+}
+
+impl Default for ActivityIndicatorSettings {
+    fn default() -> Self {
+        Self {
+            mode: ActivityIndicatorMode::Tone,
+            frequency_hz: 880,
+            interval_ms: 1_000,
+        }
+    }
+}
+
 /// Fully owned node settings after general and node-scoped inheritance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedNodeSettings {

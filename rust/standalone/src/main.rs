@@ -97,10 +97,10 @@ fn usage() -> ExitCode {
 }
 
 fn foreground_exit_code(
-    result: Result<(), rpt_advanced_standalone::foreground::ForegroundError>,
+    result: Result<ExitCode, rpt_advanced_standalone::foreground::ForegroundError>,
 ) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(exit) => exit,
         Err(error) => {
             eprintln!("rpt-advanced: {error}");
             ExitCode::FAILURE
@@ -137,7 +137,9 @@ mod tests {
 
     #[test]
     fn foreground_exit_code_reports_success_and_failure() {
-        assert_eq!(foreground_exit_code(Ok(())), ExitCode::SUCCESS);
+        for code in [0, 75, 76] {
+            assert_eq!(foreground_exit_code(Ok(code.into())), code.into());
+        }
         assert_eq!(
             foreground_exit_code(Err(ForegroundError::RootUser)),
             ExitCode::FAILURE

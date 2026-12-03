@@ -56,7 +56,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
     put(
         &client,
         &format!("{port}rx/signaling/"),
-        json!({"squelch":{"source":"sound_chip_gpio","enabled":true}}),
+        json!({"squelch":{"source":"radio_interface_gpio","enabled":true}}),
     );
     if transceive {
         put(

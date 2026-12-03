@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Enforce ADR 0036's source-level Asterisk and ASL3 dependency boundary.
 
 The check permits public Asterisk APIs and AllStarLink wire-protocol strings,

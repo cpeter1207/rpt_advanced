@@ -430,3 +430,41 @@ fn polite_id_observation_retains_its_deadline_without_a_pcm_start() {
     assert_eq!(queued.deadline_sample, Some(14_880));
     assert!(control.take_telemetry_observation().is_none());
 }
+
+#[test]
+fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
+    use super::super::{ControllerSettings, CourtesySettings, NodeController, TelemetryPhase};
+
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let text = format!("Connected to {}secret", "界".repeat(100));
+    let media = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
+        .unwrap()
+        .with_display_text(&text);
+    assert!(control.queue_prepared_status(media));
+    let mut audio = [0.0; 12_480];
+    node.process_audio(false, false, &[], &mut audio);
+    let queued = control.take_telemetry_observation().unwrap();
+    let started = control.take_telemetry_observation().unwrap();
+    let finished = control.take_telemetry_observation().unwrap();
+    assert_eq!(queued.display_text(), None);
+    assert_eq!(started.phase, TelemetryPhase::Started);
+    let display = started.display_text().unwrap();
+    assert!(display.starts_with("Connected to 界"));
+    assert!(display.len() <= 160);
+    assert!(!display.contains("secret"));
+    assert_eq!(finished.display_text(), None);
+
+    let private = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
+        .unwrap()
+        .with_display_text("unpublished voice menu")
+        .private_telemetry();
+    assert!(control.queue_prepared_status(private));
+    node.process_audio(false, false, &[], &mut audio);
+    assert!(control.take_telemetry_observation().is_none());
+}

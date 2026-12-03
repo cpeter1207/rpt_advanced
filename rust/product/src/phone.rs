@@ -35,10 +35,34 @@ pub struct PrivatePhoneReply {
     playback: Playback,
     login_prompt: Option<Arc<LoginPrompt>>,
     auth_success_revision: Option<u64>,
+    #[cfg(target_os = "linux")]
+    voice_receipt: Option<crate::host::voice_menu::Receipt>,
 }
 impl PrivatePhoneReply {
     pub(crate) fn tracks_login_prompt(&self) -> bool {
-        self.login_prompt.is_some()
+        self.login_prompt.is_some() || self.voice_prompt()
+    }
+    pub(crate) fn voice_prompt(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.voice_receipt.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+    pub(crate) fn voice_cancelled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.voice_receipt
+                .as_ref()
+                .is_some_and(|receipt| !receipt.pending())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn obsolete_before_output(&self, revision: Option<u64>) -> bool {
@@ -51,6 +75,12 @@ impl PrivatePhoneReply {
     }
 
     pub(crate) fn played_login_prompt(&self, at: u64, revision: Option<u64>) {
+        #[cfg(target_os = "linux")]
+        if self.playback.has_output()
+            && let Some(receipt) = &self.voice_receipt
+        {
+            receipt.complete();
+        }
         if let Some(prompt) = &self.login_prompt
             && Some(prompt.revision) == revision
             && self.playback.has_output()
@@ -65,7 +95,7 @@ impl PrivatePhoneReply {
     }
     /// Retirement wins even after this item has left its bounded control queue.
     pub fn current(&self) -> bool {
-        !self.reply.ended()
+        !self.reply.ended() && !self.voice_cancelled()
     }
     /// Render canonical 48 kHz PCM only while the same call remains live.
     /// This belongs to serialized media, never a hardware audio callback.
@@ -86,6 +116,17 @@ impl PrivatePhoneReply {
             self.playback.outcome()
         } else {
             PlaybackOutcome::Cancelled
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PrivatePhoneReply {
+    fn drop(&mut self) {
+        if let Some(receipt) = &self.voice_receipt
+            && receipt.pending()
+        {
+            receipt.cancel();
         }
     }
 }
@@ -229,6 +270,13 @@ impl PhoneCalls {
         replies
             .try_reserve_exact(self.maximum_replies)
             .map_err(|_| Error::Allocation)?;
+        let signals = Arc::new(if outgoing {
+            PeerSignals::for_outgoing_phone(source.clone())
+        } else {
+            let signals = PeerSignals::for_reverse_phone(source.clone());
+            signals.set_reverse_phone_attachment(false);
+            signals
+        });
         self.calls.push(Call {
             local: io.local().to_owned(),
             io: Some(io),
@@ -243,11 +291,7 @@ impl PhoneCalls {
             },
             _isolation: isolation,
             source: source.clone(),
-            signals: std::sync::Arc::new(if outgoing {
-                PeerSignals::for_outgoing_phone(source.clone())
-            } else {
-                PeerSignals::for_reverse_phone(source.clone())
-            }),
+            signals,
             mailbox: None,
             attempts: 0,
             login_deadline_ms: now_ms.saturating_add(60_000),
@@ -279,9 +323,54 @@ impl PhoneCalls {
             return Err(Error::Admission);
         }
         if call.attachment == Attachment::Detached {
+            call.signals.set_reverse_phone_attachment(true);
             call.attachment = Attachment::Publishing;
         }
         Ok(())
+    }
+
+    /// Synchronously close the public media gate before any private prompt can be queued.
+    pub(crate) fn detach_radio(
+        &mut self,
+        source: &PhoneSource,
+        reply: &PeerReply,
+    ) -> Result<(), Error> {
+        let call = self.current(source, reply)?;
+        if !reply.phone_authenticated() || call.transport.is_none() {
+            return Err(Error::Admission);
+        }
+        call.signals.set_reverse_phone_attachment(false);
+        call.attachment = Attachment::Detached;
+        Ok(())
+    }
+
+    pub(crate) fn start_voice_recording(
+        &mut self,
+        source: &PhoneSource,
+        reply: &PeerReply,
+        frames: usize,
+    ) -> Result<(), Error> {
+        let call = self.current(source, reply)?;
+        if !reply.phone_authenticated() || call.attachment != Attachment::Detached {
+            return Err(Error::Admission);
+        }
+        call.transport
+            .as_ref()
+            .ok_or(Error::Admission)?
+            .start_recording(frames);
+        Ok(())
+    }
+
+    pub(crate) fn finish_voice_recording(
+        &mut self,
+        source: &PhoneSource,
+        reply: &PeerReply,
+    ) -> Option<(u32, Vec<f32>)> {
+        self.current(source, reply)
+            .ok()?
+            .transport
+            .as_ref()?
+            .finish_recording()
     }
 
     /// Return reverse calls awaiting the mailbox attachment retry path.
@@ -332,6 +421,7 @@ impl PhoneCalls {
                 && call.attachment == Attachment::Publishing
                 && missing.contains(&call.signals.reply_target().identity())
             {
+                call.signals.set_reverse_phone_attachment(false);
                 call.attachment = Attachment::Detached;
                 failed.push((call.source.clone(), call.signals.reply_target()));
             }
@@ -448,6 +538,30 @@ impl PhoneCalls {
             }
         }
         expired
+    }
+
+    /// End selected established transport legs, including private inbound callers.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_live_on(
+        &mut self,
+        local: &str,
+        selected: Option<PhoneCallId>,
+    ) -> Vec<PeerReply> {
+        let mut retired = Vec::new();
+        self.calls.retain(|call| {
+            if call.local != local || selected.is_some_and(|id| call.source.call_id() != id) {
+                return true;
+            }
+            let reply = call.signals.reply_target();
+            if reply.ended() || (reply.outgoing_phone() && call.attachment != Attachment::Attached)
+            {
+                return true;
+            }
+            call.signals.end();
+            retired.push(reply);
+            false
+        });
+        retired
     }
 
     #[cfg(target_os = "linux")]
@@ -668,7 +782,14 @@ impl PhoneCalls {
         reply: &PeerReply,
         stream: Box<dyn PcmStreamReader>,
     ) -> Result<(), Error> {
-        self.queue_prepared_reply(source, reply, stream, None)
+        self.queue_prepared_reply(
+            source,
+            reply,
+            stream,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
     }
 
     pub(crate) fn queue_login_prompt(
@@ -678,7 +799,25 @@ impl PhoneCalls {
         stream: Box<dyn PcmStreamReader>,
         prompt: PhoneAuthenticationPrompt,
     ) -> Result<(), Error> {
-        self.queue_prepared_reply(source, reply, stream, Some(prompt))
+        self.queue_prepared_reply(
+            source,
+            reply,
+            stream,
+            Some(prompt),
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn queue_voice_reply(
+        &mut self,
+        source: &PhoneSource,
+        reply: &PeerReply,
+        stream: Box<dyn PcmStreamReader>,
+        receipt: crate::host::voice_menu::Receipt,
+    ) -> Result<(), Error> {
+        self.queue_prepared_reply(source, reply, stream, None, Some(receipt))
     }
 
     fn queue_prepared_reply(
@@ -687,6 +826,7 @@ impl PhoneCalls {
         reply: &PeerReply,
         stream: Box<dyn PcmStreamReader>,
         prompt: Option<PhoneAuthenticationPrompt>,
+        #[cfg(target_os = "linux")] voice_receipt: Option<crate::host::voice_menu::Receipt>,
     ) -> Result<(), Error> {
         use PhoneAuthenticationPrompt::{Authenticated, Login, Password, Retry};
 
@@ -715,6 +855,8 @@ impl PhoneCalls {
             playback: Playback::new_stream(stream),
             login_prompt: login_prompt.clone(),
             auth_success_revision: (prompt == Some(Authenticated)).then_some(call.login_revision),
+            #[cfg(target_os = "linux")]
+            voice_receipt,
         };
         if let Some(transport) = &mut call.transport {
             transport.send(prepared)?;

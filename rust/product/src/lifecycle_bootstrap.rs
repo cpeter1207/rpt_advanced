@@ -19,6 +19,7 @@ use rptadv_peer_support::{
 };
 use serde::Deserialize;
 use std::{
+    ffi::OsStr,
     net::{IpAddr, SocketAddr},
     path::{Component, PathBuf},
 };
@@ -37,6 +38,8 @@ struct Provisioning {
     store_path: PathBuf,
     #[serde(default)]
     access: Option<crate::management::access::AccessProvisioning>,
+    #[serde(default)]
+    voice_messaging: VoiceStoragePolicy,
     store_uuid: String,
     write_key_id: String,
     listen: SocketAddr,
@@ -51,6 +54,24 @@ struct Provisioning {
     server_key: String,
     client_issuers: Vec<String>,
     clients: Vec<Client>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct VoiceStoragePolicy {
+    retention_days: Option<u32>,
+}
+
+impl VoiceStoragePolicy {
+    fn limits(&self) -> crate::voice_storage::Limits {
+        crate::voice_storage::Limits {
+            retention_ms: self
+                .retention_days
+                .filter(|days| *days > 0)
+                .map(|days| u64::from(days) * 86_400_000),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -156,6 +177,17 @@ impl Provisioning {
     }
 }
 
+// Keep derived PCM beside the managed store in the provisioned service state.
+// Unmatched environments keep the existing in-memory cache.
+fn speech_cache_directory(store: &Path, state_directories: &OsStr) -> Option<PathBuf> {
+    let parent = store
+        .parent()
+        .filter(|path| path.is_absolute() && path.parent().is_some())?;
+    let cache = parent.join("speech-cache");
+    (store != cache && std::env::split_paths(state_directories).any(|state| state == parent))
+        .then_some(cache)
+}
+
 /// Validate the provisioned service and its verified selected generation without binding
 /// the listener, taking a writer lease, editing the store, or opening a physical device.
 fn check(bytes: &[u8]) -> Result<crate::management::PreparedConfiguration, RuntimeError> {
@@ -183,10 +215,23 @@ fn check(bytes: &[u8]) -> Result<crate::management::PreparedConfiguration, Runti
     {
         return Err(RuntimeError::Preparation);
     }
-    let candidate = selected
-        .desired
-        .assemble_candidate()
-        .map_err(|_| RuntimeError::Preparation)?;
+    let mut graph = crate::management::graph::Graph::selected(&selected.desired);
+    let manifest;
+    let candidate = if graph
+        .migrate_radio_interface()
+        .map_err(|_| RuntimeError::Preparation)?
+    {
+        let id = crate::management::graph::fresh().map_err(|_| RuntimeError::Preparation)?;
+        manifest = graph.manifest(id).map_err(|_| RuntimeError::Preparation)?;
+        graph
+            .assemble(&manifest)
+            .map_err(|_| RuntimeError::Preparation)?
+    } else {
+        selected
+            .desired
+            .assemble_candidate()
+            .map_err(|_| RuntimeError::Preparation)?
+    };
     let prepared = crate::management::PreparedConfiguration::prepare(
         &candidate,
         crate::schedule_zone::capture().as_deref(),
@@ -231,10 +276,38 @@ unsafe extern "C" fn start_management(
             STORE_LIMITS,
         )?);
         let (listener, mut inbox) = config.listener()?;
+        let access = config
+            .access
+            .as_ref()
+            .map(|input| Arc::new(crate::management::access::Access::new(input.clone())));
+        // Keep mutable recordings outside the accepted configuration transaction directory.
+        let voicemail = Arc::new(
+            crate::voice_storage::VoiceStore::open(
+                store.voice_root(),
+                config.voice_messaging.limits(),
+            )
+            .map_err(|_| RuntimeError::Preparation)?,
+        );
+        let speech_cache = std::env::var_os("STATE_DIRECTORY")
+            .and_then(|directories| speech_cache_directory(&config.store_path, &directories));
         // SAFETY: the frontend retains these matched descriptors until confirmed shutdown.
-        let engine =
-            unsafe { Engine::start_management(Arc::clone(&store), host, control, file, speech)? };
+        let engine = unsafe {
+            Engine::start_management(
+                Arc::clone(&store),
+                host,
+                control,
+                file,
+                speech,
+                speech_cache,
+            )?
+        };
         let service: Result<(), RuntimeError> = (|| {
+            let runtime_voice = Arc::clone(&voicemail);
+            let runtime_access = access.clone();
+            engine.run(move |host| {
+                host.install_voice_services(runtime_voice, runtime_access);
+                Ok(())
+            })?;
             engine.start_ticker()?;
             engine.start_domain_observer();
             let turn = config.webrtc_relay()?;
@@ -247,14 +320,15 @@ unsafe extern "C" fn start_management(
                 .transpose()
                 .map_err(|_| RuntimeError::Preparation)?;
             let runtime = Arc::new(NativeRuntime::new(Arc::clone(&engine)));
-            let coordinator = if config.access.is_some() {
+            let coordinator = if access.is_some() {
                 Coordinator::for_service_with_access(
                     store,
                     key,
                     runtime,
                     ProfileInputs::installed(),
                     webrtc,
-                    config.access,
+                    access,
+                    Some(voicemail),
                 )
             } else if let Some(webrtc) = webrtc {
                 Coordinator::for_service_with_webrtc(
@@ -268,6 +342,11 @@ unsafe extern "C" fn start_management(
                 Coordinator::for_service(store, key, runtime, ProfileInputs::installed())
             }
             .map_err(|_| RuntimeError::Preparation)?;
+            let recorded_announcements = coordinator.announcement_publisher();
+            engine.run(move |host| {
+                host.install_voice_announcement_publisher(recorded_announcements);
+                Ok(())
+            })?;
             *engine
                 .management_state
                 .reload
@@ -405,4 +484,32 @@ static INSPECTION: abi::rptadv_product_inspection_v1 = abi::rptadv_product_inspe
 pub extern "C" fn rptadv_product_inspection_descriptor_v1()
 -> *const abi::rptadv_product_inspection_v1 {
     &INSPECTION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_cache_is_a_sibling_inside_the_matching_service_state_directory() {
+        let roots = OsStr::new("/var/lib/trial:/var/lib/packaged");
+        for directory in ["/var/lib/trial", "/var/lib/packaged"] {
+            let state = Path::new(directory);
+            assert_eq!(
+                speech_cache_directory(&state.join("configuration"), roots),
+                Some(state.join("speech-cache"))
+            );
+        }
+        for store in [
+            "/var/lib/another/configuration",
+            "/var/lib/trial",
+            "/var/lib/trial/speech-cache",
+        ] {
+            assert_eq!(speech_cache_directory(Path::new(store), roots), None);
+        }
+        assert_eq!(
+            speech_cache_directory(Path::new("/configuration"), OsStr::new("/")),
+            None
+        );
+    }
 }

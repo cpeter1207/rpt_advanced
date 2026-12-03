@@ -33,7 +33,9 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
     ) -> i32 {
         let state = unsafe { &*context.cast::<Arc<SpeechFixture>>() }.clone();
         let request = unsafe { &*request };
-        assert_eq!((request.speed_percent, request.level_db), (100, -6));
+        assert_eq!(request.speed_percent, 100);
+        // Cached telemetry asks the provider for unscaled PCM. Linked text applies gain there.
+        assert!(matches!(request.level_db, -6 | 0));
         assert_eq!(unsafe { CStr::from_ptr(request.model) }, c"voice.onnx");
         let text = unsafe { CStr::from_ptr(request.text) }
             .to_str()
@@ -127,6 +129,7 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
     let mut preparer =
         NativeMediaPreparer::new(Path::new("unused"), Path::new("unused"), 30000).unwrap();
     preparer.speech = Arc::new(super::super::Context {
+        pcm: Default::default(),
         handle: NonNull::new(Box::into_raw(Box::new(state)).cast()).unwrap(),
         destroy,
         step_stream: read,

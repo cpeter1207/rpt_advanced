@@ -182,6 +182,23 @@ pub fn same_status_observation(previous: &Value, current: &Value) -> bool {
     }
 }
 
+/// Renew unchanged valid samples halfway to expiry, leaving room for stream pacing.
+fn meter_observation_due(previous: &Value, current: &Value) -> bool {
+    if !same_status_observation(previous, current) {
+        return true;
+    }
+    if current["quality"] != "valid" {
+        return false;
+    }
+    let Some(freshness_ms) = current["freshness_ms"].as_u64().filter(|&ms| ms > 0) else {
+        return false;
+    };
+    let monotonic_ms = |value: &Value| value["monotonic_ms"].as_str()?.parse::<u64>().ok();
+    monotonic_ms(previous)
+        .zip(monotonic_ms(current))
+        .is_some_and(|(last, next)| next.saturating_sub(last) >= freshness_ms.div_ceil(2))
+}
+
 #[derive(Clone)]
 struct MeterBatch {
     records: Arc<[StatusMeter]>,
@@ -272,7 +289,7 @@ impl StatusPublisher {
                     inbox
                         .sent_meters
                         .get(&row.key)
-                        .is_none_or(|value| !same_status_observation(value, &row.value))
+                        .is_none_or(|value| meter_observation_due(value, &row.value))
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -850,6 +867,45 @@ mod tests {
             "rx",
             json!({"peak_dbfs":-21,"monotonic_ms":"4","signal_state":"audio"}),
         )]);
+        assert!(
+            timeout(Duration::from_millis(75), stream.next(false))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_meter_renews_fresh_observation_before_expiry() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        let silence = |timestamp: &str| {
+            reading(
+                "rx",
+                json!({
+                    "peak_dbfs": null, "monotonic_ms": timestamp, "freshness_ms": 500,
+                    "quality": "valid", "signal_state": "silence"
+                }),
+            )
+        };
+        publisher.seed_meters([silence("100")]);
+        publisher.meters(&[silence("349")]);
+        assert!(
+            timeout(Duration::from_millis(10), stream.next(false))
+                .await
+                .is_err()
+        );
+
+        let current = silence("350");
+        publisher.meters(std::slice::from_ref(&current));
+        let Outgoing::Meters(batch, _) = timeout(Duration::from_millis(100), stream.next(false))
+            .await
+            .expect("unchanged meter needs a fresh observation")
+        else {
+            panic!("expected a meter update");
+        };
+        assert_eq!(batch.records[0].value, current.value);
+        assert!(stream.admit_meter_chunk(&batch, 1));
+
+        publisher.meters(&[current]);
         assert!(
             timeout(Duration::from_millis(75), stream.next(false))
                 .await

@@ -125,6 +125,8 @@ pub enum ResourceKind {
     Tail,
     /// Named receiver or peer courtesy.
     Courtesy,
+    /// Site-owned physical device settings.
+    Device,
     /// sensor resource.
     Sensor,
     /// input resource.
@@ -251,6 +253,8 @@ impl ResourceRegistry {
         }
         for (binding, key) in members {
             if !binding.kind.is_named()
+                || binding.kind == ResourceKind::Device
+                    && !matches!(binding.scope, ResourceScope::Site(_))
                 || registry
                     .binding(binding.scope, ResourceKind::Metadata)
                     .is_none()
@@ -377,6 +381,10 @@ pub enum CandidateProblem {
     DuplicateCapture,
     /// A site or port lacks its required local metadata.
     MissingMetadata,
+    /// The site permits only one configured port.
+    MultiplePortsDisabled,
+    /// An ordinary single-port change would remove the previously configured port.
+    SinglePortRemoval,
     /// A required envelope field is absent, unusable or inconsistent.
     InvalidEnvelope(&'static str),
     /// The resource has ambiguous JSON or unusable local metadata.
@@ -415,6 +423,12 @@ impl fmt::Display for CandidateError {
             CandidateProblem::DuplicateCapture => formatter.write_str("duplicate capture"),
             CandidateProblem::MissingMetadata => {
                 formatter.write_str("required metadata is missing")
+            }
+            CandidateProblem::MultiplePortsDisabled => {
+                formatter.write_str("multiple ports require multiport mode")
+            }
+            CandidateProblem::SinglePortRemoval => {
+                formatter.write_str("enable multiport mode before removing the configured port")
             }
             CandidateProblem::InvalidEnvelope(field) => {
                 write!(formatter, "invalid envelope field {field}")
@@ -525,6 +539,9 @@ impl<'registry> ModularCandidate<'registry> {
             ScopeParent::BuiltIn,
             &mut warnings,
         )?);
+        if site.local().multiport == Some(false) && registry.ports.len() > 1 {
+            return Err(site_binding.error(CandidateProblem::MultiplePortsDisabled));
+        }
         let mut ports = BTreeMap::new();
         for &port in registry.ports.values() {
             let binding = ResourceScope::Port(port).metadata_binding();
@@ -567,6 +584,31 @@ impl<'registry> ModularCandidate<'registry> {
     /// The site's sparse and effective typed metadata.
     pub fn site_metadata(&self) -> &SiteMetadata {
         &self.site
+    }
+
+    /// Legacy sites with multiple registered ports default to multiport mode.
+    pub fn multiport(&self) -> bool {
+        self.site.local().multiport.unwrap_or(self.ports.len() > 1)
+    }
+
+    /// Protect port membership in an ordinary save or working-file reload.
+    pub fn validate_port_transition_from(
+        &self,
+        previous: &ModularCandidate<'_>,
+    ) -> Result<(), CandidateError> {
+        if previous.multiport() || self.site.local().multiport == Some(true) {
+            return Ok(());
+        }
+        let site = ResourceScope::Site(self.registry.site).metadata_binding();
+        if self.ports.len() > 1 {
+            return Err(site.error(CandidateProblem::MultiplePortsDisabled));
+        }
+        if let Some((id, _)) = previous.registry.port_order.first()
+            && !self.ports.contains_key(id)
+        {
+            return Err(site.error(CandidateProblem::SinglePortRemoval));
+        }
+        Ok(())
     }
 
     /// The specified port's sparse metadata, resolvable against the site's metadata.

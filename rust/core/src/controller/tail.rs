@@ -14,6 +14,7 @@ pub struct Tail {
 
 pub(super) struct TailState {
     pub tail: Tail,
+    pub enabled: bool,
     pending: bool,
     pub started: bool,
     pub suspended: bool,
@@ -42,6 +43,7 @@ impl TailPlanner {
                 .into_iter()
                 .map(|tail| TailState {
                     tail,
+                    enabled: true,
                     pending: false,
                     started: false,
                     suspended: false,
@@ -84,7 +86,8 @@ impl TailPlanner {
         } else if self.traffic {
             self.hang_until = (!suppressed).then(|| now.saturating_add(hang));
             for item in &mut self.items {
-                if !suppressed
+                if item.enabled
+                    && !suppressed
                     && !item.pending
                     && item.completed.is_none_or(|last| {
                         now.saturating_sub(last) >= samples(item.tail.interval_ms)

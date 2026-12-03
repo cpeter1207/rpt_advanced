@@ -435,6 +435,7 @@ fn phone_commands_stay_on_the_current_authenticated_calls_port() {
         generation: Arc::new(host.control().work().unwrap()),
         source: CommandSource::Scheduler,
         requires_grant: false,
+        authorization: None,
     };
     let a = prepare_runtime_action(&json!({"action":"phone_manual_key"})).unwrap();
     assert!(matches!(a.admit(&ctx, false), Err(ActionError::SourceOnly)));

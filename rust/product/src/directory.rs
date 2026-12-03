@@ -61,6 +61,8 @@ pub struct ManagedDirectory {
     pub method: u32,
     /// Downloaded directory feed, independent of any controller-authored static entries.
     pub external: String,
+    /// Optional account feed selected in place of the external host path.
+    pub external_contents: Option<Arc<str>>,
     /// Registered rows, empty when none were selected.
     pub registered: Arc<BTreeMap<String, AllStarLinkStaticNode>>,
 }
@@ -87,6 +89,7 @@ impl ManagedDirectory {
                 LinkLookupMethod::File => 2,
             },
             external: settings.directory_file.clone(),
+            external_contents: settings.directory_file_contents.clone(),
             registered: Arc::clone(&settings.static_nodes),
         }
     }
@@ -115,8 +118,11 @@ impl ManagedDirectory {
             format!("radio@{host}:{port}/{remote}")
         } else {
             // Managed static input is typed; no legacy controller file is consulted.
-            DirectoryResolver::new(backend, self.method, "", &self.external)
-                .lookup(remote, source.map(|ip| ip.to_string()).as_deref())?
+            DirectoryResolver::new(backend, self.method, "", &self.external).lookup_with_contents(
+                remote,
+                source.map(|ip| ip.to_string()).as_deref(),
+                self.external_contents.as_deref(),
+            )?
         };
         Ok(VerifiedRoute {
             owner: Arc::clone(self),
@@ -249,6 +255,15 @@ impl<B: Backend> DirectoryResolver<B> {
 
     /// Resolve a decimal node and optionally authenticate its numeric source IP.
     pub fn lookup(&self, node: &str, source: Option<&str>) -> Result<String, DirectoryError> {
+        self.lookup_with_contents(node, source, None)
+    }
+
+    fn lookup_with_contents(
+        &self,
+        node: &str,
+        source: Option<&str>,
+        external_contents: Option<&str>,
+    ) -> Result<String, DirectoryError> {
         if self.method > 2
             || node.is_empty()
             || node.len() > 63
@@ -263,7 +278,7 @@ impl<B: Backend> DirectoryResolver<B> {
                     .map_err(|_| DirectoryError::InvalidRecord)
             })
             .transpose()?;
-        if let Some(destination) = self.file(&self.static_file, node, source)? {
+        if let Some(destination) = self.file(&self.static_file, None, node, source)? {
             return Ok(destination);
         }
         if self.method != 2 {
@@ -275,7 +290,9 @@ impl<B: Backend> DirectoryResolver<B> {
             }
         }
         if self.method != 1 {
-            if let Some(destination) = self.file(&self.external_file, node, source)? {
+            if let Some(destination) =
+                self.file(&self.external_file, external_contents, node, source)?
+            {
                 return Ok(destination);
             }
         }
@@ -307,17 +324,20 @@ impl<B: Backend> DirectoryResolver<B> {
     fn file(
         &self,
         path: &str,
+        contents: Option<&str>,
         node: &str,
         source: Option<IpAddr>,
     ) -> Result<Option<String>, DirectoryError> {
-        if path.is_empty() {
-            return Ok(None);
-        }
-        let Some(record) = self
-            .backend
-            .record(path, node)
-            .map_err(|_| DirectoryError::InvalidRecord)?
-        else {
+        let record = if let Some(text) = contents {
+            rptadv_peer_support::allstarlink::directory_record(text, node).map(str::to_owned)
+        } else if path.is_empty() {
+            None
+        } else {
+            self.backend
+                .record(path, node)
+                .map_err(|_| DirectoryError::InvalidRecord)?
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
         let (target, address) = record

@@ -31,6 +31,7 @@ pub(super) struct Pending {
     work: Option<Lookup>,
     response: Receiver<Option<VerifiedRoute>>,
     receipt: Option<rpt_advanced_core::runtime::CommandReceipt>,
+    _operator_wait: Option<rpt_advanced_core::controller::CommandWait>,
 }
 impl Host {
     pub(super) fn begin_target_selection(
@@ -52,6 +53,10 @@ impl Host {
             remote: operation.command.node.clone(),
             answer,
         };
+        let operator_wait = operation
+            .rf_operator()
+            .then(|| self.runtime.begin_operator_work(local))
+            .flatten();
         self.target_selections.push(Pending {
             station: account.station,
             local: local.to_owned(),
@@ -62,6 +67,7 @@ impl Host {
             work: Some(work),
             receipt,
             response,
+            _operator_wait: operator_wait,
         });
         Ok(LinkEffect::None)
     }

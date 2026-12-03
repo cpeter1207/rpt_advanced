@@ -48,9 +48,12 @@ impl Drop for MediaIsolationClaim {
     }
 }
 
-// A reverse caller's first unmute belongs to that caller. This odd epoch
-// also invalidates any PCM or regenerated DTMF captured before consent.
-const WAITING_FOR_CALLER_UNMUTE: u64 = u64::MAX;
+// Reverse caller admission follows that call across media generations.
+#[derive(Debug)]
+struct ReversePhone {
+    attached: AtomicBool,
+    awaiting_unmute: AtomicBool,
+}
 
 #[derive(Debug)]
 struct WebRtcSource {
@@ -66,6 +69,7 @@ struct ReplyState {
     webrtc: OnceLock<Arc<WebRtcSource>>,
     phone_authenticated: AtomicBool,
     phone_media_only: bool,
+    reverse_phone: Option<Arc<ReversePhone>>,
     peer_callsign: OnceLock<Arc<str>>,
     rx_muted: Arc<AtomicU64>,
     media_isolation: OnceLock<Arc<MediaIsolation>>,
@@ -122,16 +126,32 @@ impl PeerReply {
         let _ = self.0.media_isolation.set(isolation);
     }
     pub(crate) fn set_rx_muted(&self, muted: bool) {
+        if self
+            .0
+            .reverse_phone
+            .as_ref()
+            .is_some_and(|phone| phone.awaiting_unmute.load(Ordering::Acquire))
+        {
+            return;
+        }
+        self.update_rx_mute(muted);
+    }
+    fn update_rx_mute(&self, muted: bool) {
         let _ = self
             .0
             .rx_muted
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                (old != WAITING_FOR_CALLER_UNMUTE && (old & 1 != 0) != muted)
-                    .then(|| old.wrapping_add(1))
+                ((old & 1 != 0) != muted).then(|| old.wrapping_add(1))
             });
     }
     /// Toggle the verified caller's own ingress, including its initial mute.
     pub(crate) fn toggle_caller_rx_mute(&self) {
+        if let Some(phone) = &self.0.reverse_phone {
+            if !phone.attached.load(Ordering::Acquire) {
+                return;
+            }
+            phone.awaiting_unmute.store(false, Ordering::Release);
+        }
         self.0.rx_muted.fetch_add(1, Ordering::AcqRel);
     }
     /// Exact private call source, absent for ordinary node peers.
@@ -155,7 +175,13 @@ impl PeerReply {
     /// Media admission follows either verified mailbox attachment or the outbound leg.
     pub fn phone_media_allowed(&self) -> bool {
         !self.ended()
-            && (self.0.phone_media_only || self.0.phone_authenticated.load(Ordering::Acquire))
+            && (self.0.phone_media_only
+                || (self.0.phone_authenticated.load(Ordering::Acquire)
+                    && self
+                        .0
+                        .reverse_phone
+                        .as_ref()
+                        .is_none_or(|phone| phone.attached.load(Ordering::Acquire))))
     }
     /// The called party has a PCM route and no command-input lane.
     pub fn outgoing_phone(&self) -> bool {
@@ -235,13 +261,17 @@ impl PeerSignals {
     pub fn for_reverse_phone(source: super::PhoneSource) -> Self {
         Self::with_mute(
             Some(source),
-            Arc::new(AtomicU64::new(WAITING_FOR_CALLER_UNMUTE)),
+            Arc::new(AtomicU64::new(1)),
             false,
+            Some(Arc::new(ReversePhone {
+                attached: AtomicBool::new(true),
+                awaiting_unmute: AtomicBool::new(true),
+            })),
         )
     }
     /// An outgoing recipient can exchange PCM without any mailbox grant.
     pub fn for_outgoing_phone(source: super::PhoneSource) -> Self {
-        Self::with_mute(Some(source), Arc::new(AtomicU64::new(0)), true)
+        Self::with_mute(Some(source), Arc::new(AtomicU64::new(0)), true, None)
     }
     /// Bind the authenticated provider callsign before publishing the connection.
     pub fn bind_peer_callsign(&self, callsign: &str) {
@@ -257,6 +287,7 @@ impl PeerSignals {
             previous.phone_source().cloned(),
             previous.0.rx_muted.clone(),
             previous.0.phone_media_only,
+            previous.0.reverse_phone.clone(),
         );
         if let Some(source) = previous.0.webrtc.get() {
             let _ = next.reply.0.webrtc.set(Arc::clone(source));
@@ -270,12 +301,13 @@ impl PeerSignals {
         next
     }
     fn with_phone(phone: Option<super::PhoneSource>) -> Self {
-        Self::with_mute(phone, Arc::new(AtomicU64::new(0)), false)
+        Self::with_mute(phone, Arc::new(AtomicU64::new(0)), false, None)
     }
     fn with_mute(
         phone: Option<super::PhoneSource>,
         rx_muted: Arc<AtomicU64>,
         phone_media_only: bool,
+        reverse_phone: Option<Arc<ReversePhone>>,
     ) -> Self {
         Self {
             pcm: AtomicU64::new(0),
@@ -285,6 +317,7 @@ impl PeerSignals {
                 webrtc: OnceLock::new(),
                 phone_authenticated: AtomicBool::new(false),
                 phone_media_only,
+                reverse_phone,
                 peer_callsign: OnceLock::new(),
                 rx_muted,
                 media_isolation: OnceLock::new(),
@@ -311,6 +344,20 @@ impl PeerSignals {
             .phone_authenticated
             .store(true, Ordering::Release);
         true
+    }
+    /// Explicitly admit or suspend reverse patch media while private commands stay authorized.
+    /// A newly selected patch is muted until its exact caller consents.
+    pub fn set_reverse_phone_attachment(&self, attached: bool) {
+        if let Some(phone) = &self.reply.0.reverse_phone {
+            if !attached {
+                phone.attached.store(false, Ordering::Release);
+            }
+            phone.awaiting_unmute.store(true, Ordering::Release);
+            self.reply.update_rx_mute(true);
+            if attached {
+                phone.attached.store(true, Ordering::Release);
+            }
+        }
     }
     /// Publish only after real decoded samples become visible in the shared ring.
     pub fn publish_pcm(&self) {

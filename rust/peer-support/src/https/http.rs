@@ -24,6 +24,7 @@ use super::{
 };
 
 mod compression;
+pub use compression::canonical_validator;
 
 const HEADERS: usize = 64;
 const HEADER_BYTES: usize = 16 * 1024;

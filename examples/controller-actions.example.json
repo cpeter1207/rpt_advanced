@@ -271,6 +271,12 @@
       "destination": "local"
     },
     {
+      "action": "set_telemetry_enabled",
+      "kind": "tail",
+      "name": "net_tail",
+      "enabled": true
+    },
+    {
       "action": "pause"
     },
     {

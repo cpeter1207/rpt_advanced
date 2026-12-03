@@ -1,6 +1,10 @@
 //! Linux account administration and separately owned opaque REST credentials.
+mod mailbox;
 use super::{AdmittedRequest, Api, Fault, Id, ManagedStore, Route, Target, fresh, hex, response};
-use rpt_advanced_core::management::routes::{Parameters, linux_username};
+use rpt_advanced_core::management::{
+    patch::{self, PatchPolicy, PrivateChange},
+    routes::{Parameters, linux_username},
+};
 use rptadv_peer_support::{
     https::{BrowserPrincipal, Method, Response, ServiceId, StatusCode},
     working_files::immutable::{InstallError, artifact_sha256},
@@ -13,7 +17,10 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::{Component, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -22,7 +29,7 @@ const USER_ROOT: &str = "/access/users/";
 const KEY_ROOT: &str = "/access/api-keys/";
 const LIMIT: u64 = 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccessProvisioning {
     account_socket: PathBuf,
@@ -47,9 +54,10 @@ impl AccessProvisioning {
     }
 }
 
-pub(super) struct Access {
+pub(crate) struct Access {
     config: AccessProvisioning,
     keys: Mutex<Option<KeyRoster>>,
+    revision: Arc<AtomicU64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -118,6 +126,20 @@ fn canonical_id(text: &str) -> Option<Id> {
     (parsed.to_string() == text).then_some(parsed)
 }
 
+fn account_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Id, D::Error> {
+    let text = String::deserialize(input)?;
+    canonical_id(&text).ok_or_else(|| serde::de::Error::custom("invalid account identity"))
+}
+
+fn registered_port(snapshot: Option<&super::Snapshot>, port: Id) -> bool {
+    snapshot.is_some_and(|snapshot| {
+        snapshot
+            .registry
+            .binding(super::Scope::Port(port), super::Kind::Metadata)
+            .is_some()
+    })
+}
+
 fn key_name(text: &str) -> Option<String> {
     let trimmed = text.trim();
     (!trimmed.is_empty() && trimmed.chars().count() <= 80 && !trimmed.chars().any(char::is_control))
@@ -134,12 +156,6 @@ fn public_key(api: &Api, id: &str, key: &Key) -> Value {
     let mut links = api.links(&format!("{KEY_ROOT}{id}/"), "api-key");
     links["up"] = api.href(KEY_ROOT);
     json!({"name":key.name,"_links":links})
-}
-
-fn public_user(api: &Api, name: &str, managed: bool) -> Value {
-    let mut links = api.links(&format!("{USER_ROOT}{name}/"), "access-user");
-    links["up"] = api.href(USER_ROOT);
-    json!({"username":name,"managed":managed,"_links":links})
 }
 
 fn collection(api: &Api, path: &str, profile: &str, items: Vec<Value>) -> Value {
@@ -179,45 +195,459 @@ fn no_content() -> Response<Vec<u8>> {
     reply
 }
 
-#[derive(Deserialize)]
-struct User {
+/// A controller capability assigned by an access role.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Permission {
+    Ssh,
+    Sudo,
+    WebConsole,
+    AccountAdministration,
+    AccountLifecycle,
+    SystemAdministration,
+    SiteAdministration,
+    PortManagement,
+    PortConfiguration,
+    LinkControl,
+    RadioListen,
+    RadioPtt,
+    RadioDtmf,
+    VoiceMessaging,
+    AnnouncementManagement,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Grant {
+    permission: Permission,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<String>,
+}
+
+/// Grants resolved against a currently valid, stable Linux account.
+#[derive(Clone, Deserialize)]
+pub(crate) struct AccountAuthority {
+    #[serde(rename = "account_id", deserialize_with = "account_id")]
+    pub(crate) id: Id,
     username: String,
     managed: bool,
+    enabled: bool,
+    effective_grants: Vec<Grant>,
+}
+
+impl AccountAuthority {
+    /// Whether the Linux account is currently enabled.
+    pub(crate) fn active(&self) -> bool {
+        self.enabled
+    }
+
+    /// A site grant covers every port. A port grant covers exactly that port.
+    pub(crate) fn permits(&self, permission: Permission, port: Option<Id>) -> bool {
+        self.active()
+            && self.effective_grants.iter().any(|grant| {
+                grant.permission == permission
+                    && grant
+                        .port
+                        .as_deref()
+                        .is_none_or(|id| canonical_id(id) == port && port.is_some())
+            })
+    }
+
+    fn can_issue_api_keys(&self) -> bool {
+        [
+            Permission::AccountAdministration,
+            Permission::SiteAdministration,
+            Permission::PortManagement,
+            Permission::PortConfiguration,
+            Permission::LinkControl,
+            Permission::AnnouncementManagement,
+            Permission::RadioDtmf,
+        ]
+        .into_iter()
+        .all(|permission| self.permits(permission, None))
+    }
+
+    pub(super) fn capabilities(&self) -> Value {
+        json!({
+            "account_lifecycle": self.permits(Permission::AccountLifecycle, None),
+            "port_management": self.permits(Permission::PortManagement, None),
+            "system_administration": self.permits(Permission::SystemAdministration, None),
+            "issue_api_keys": self.can_issue_api_keys()
+        })
+    }
+}
+
+// The browser identity is independently resolved from the proxy's assertion.
+const ACCOUNT_ACTOR_PREFIX: &str = "linux-account-";
+
+pub(super) fn browser_actor(authority: &AccountAuthority) -> Result<ServiceId, Fault> {
+    ServiceId::new(&format!("{ACCOUNT_ACTOR_PREFIX}{}", authority.id)).map_err(|_| Fault::Storage)
+}
+
+pub(super) fn actor_account(actor: &str) -> Option<Id> {
+    canonical_id(actor.strip_prefix(ACCOUNT_ACTOR_PREFIX)?)
+}
+
+pub(super) fn route_authority(
+    authority: &AccountAuthority,
+    target: Target,
+    params: Parameters<'_>,
+    method: &Method,
+) -> Result<(), Fault> {
+    use rpt_advanced_core::config::resources::candidate::ResourceKind as Kind;
+    let permission = match target {
+        Target::Collection(Kind::Mailbox)
+        | Target::Member(Kind::Mailbox)
+        | Target::Credentials(Kind::Mailbox) => {
+            if *method != Method::GET && authority.managed {
+                return Err(Fault::Forbidden);
+            }
+            Permission::AccountAdministration
+        }
+        Target::AccessUsers if *method == Method::POST => Permission::AccountLifecycle,
+        Target::AccessUser if *method == Method::DELETE => Permission::AccountLifecycle,
+        Target::ApiKeys if *method == Method::POST => {
+            return authority
+                .can_issue_api_keys()
+                .then_some(())
+                .ok_or(Fault::Forbidden);
+        }
+        target if target.is_access() => Permission::AccountAdministration,
+        target if target.is_webrtc() => Permission::RadioListen,
+        Target::Operation => return Ok(()), // Check the assembled action and targets.
+        _ if *method == Method::GET || target.is_voice() => return Ok(()),
+        Target::Collection(Kind::Metadata) | Target::Metadata
+            if *method == Method::POST || *method == Method::DELETE && params.port.is_some() =>
+        {
+            return authority
+                .permits(Permission::PortManagement, None)
+                .then_some(())
+                .ok_or(Fault::Forbidden);
+        }
+        Target::Collection(Kind::Announcement) | Target::Member(Kind::Announcement) => {
+            Permission::AnnouncementManagement
+        }
+        _ if params.port.is_some() => Permission::PortConfiguration,
+        _ => Permission::SiteAdministration,
+    };
+    if authority.permits(permission, params.port) {
+        Ok(())
+    } else {
+        Err(Fault::Forbidden)
+    }
+}
+
+/// Classify each decoded action, including children of a browser's DTMF invocation.
+fn browser_dtmf_action_allowed(
+    action: &rpt_advanced_core::command_language::Action,
+    link: bool,
+    configuration: bool,
+    site: bool,
+    announcements: bool,
+) -> bool {
+    use rpt_advanced_core::{
+        command::LinkAction as L,
+        command_language::{Action as A, HostAction, RadioAction},
+        config::resources::candidate::ResourceKind,
+    };
+    match action {
+        A::Link(command) => match command.action {
+            L::Status
+            | L::LastKeyed
+            | L::FullStatus
+            | L::Time
+            | L::SiteStatus
+            | L::Message
+            | L::CancelMessage => true,
+            L::Disconnect
+            | L::Monitor
+            | L::Transceive
+            | L::Command
+            | L::DisconnectAll
+            | L::DisconnectPermanentAll
+            | L::LocalMonitor
+            | L::DisconnectPermanent
+            | L::PermanentMonitor
+            | L::PermanentTransceive
+            | L::ReconnectAll
+            | L::ReconnectPermanentAll
+            | L::PermanentLocalMonitor
+            | L::DisconnectNonPermanentAll
+            | L::EchoTelemetry => link,
+            L::ParrotEnable | L::ParrotDisable => configuration,
+            L::AdminUnlock | L::AdminLock | L::PadTest | L::RemoteBase => false,
+        },
+        A::PhoneDial(_)
+        | A::PhoneHangup(_)
+        | A::ScopedLinks(..)
+        | A::Mute(_)
+        | A::ExitCommandMode
+        | A::SendCommandDigit(..) => link,
+        A::Radio(RadioAction::Command(command)) => !command.administrative() || configuration,
+        A::Radio(_) | A::Message(..) => configuration,
+        A::SetTelemetryEnabled {
+            kind: ResourceKind::Announcement,
+            ..
+        } => announcements,
+        A::SetTelemetryEnabled { .. } => configuration,
+        A::Site(_) => site,
+        A::CallMacro(_) | A::ExecuteDtmf(_) | A::Pause(_) | A::Host(HostAction::LinkStatus) => true,
+        _ => false,
+    }
+}
+
+pub(super) fn operation_authority(authority: &AccountAuthority, body: &Value) -> Result<(), Fault> {
+    if !authority.permits(Permission::WebConsole, None) {
+        return Err(Fault::Forbidden);
+    }
+    let action = body["action"]["action"].as_str().ok_or(Fault::Invalid)?;
+    let permission = match action {
+        "connect"
+        | "connect_permanent"
+        | "disconnect"
+        | "disconnect_permanent"
+        | "disconnect_all"
+        | "disconnect_nonpermanent_all"
+        | "pause_permanent_links"
+        | "resume_permanent_links"
+        | "reconnect_all"
+        | "phone_dial"
+        | "phone_hangup"
+        | "select_command_target"
+        | "rx_mute_toggle"
+        | "link_status"
+        | "last_keyed"
+        | "network_status" => Permission::LinkControl,
+        "execute_dtmf" => Permission::RadioDtmf,
+        "apply_configuration"
+        | "restore_configuration"
+        | "reload_configuration"
+        | "restart_controller"
+        | "reboot_system"
+        | "run_macro"
+        | "macro" => Permission::SiteAdministration,
+        _ => Permission::PortConfiguration,
+    };
+    // Site operations and arbitrary macros can affect more than their selected port.
+    if permission == Permission::SiteAdministration {
+        return authority
+            .permits(permission, None)
+            .then_some(())
+            .ok_or(Fault::Forbidden);
+    }
+    let targets = body["targets"].as_array().ok_or(Fault::Invalid)?;
+    if targets.iter().all(|target| {
+        target
+            .as_str()
+            .and_then(canonical_id)
+            .is_some_and(|port| authority.permits(permission, Some(port)))
+    }) {
+        Ok(())
+    } else {
+        Err(Fault::Forbidden)
+    }
+}
+
+#[derive(Deserialize)]
+struct User {
+    #[serde(flatten)]
+    authority: AccountAuthority,
+    first_name: Option<String>,
+    roles: Vec<String>,
+    role_groups: Vec<String>,
+    revision: String,
 }
 
 impl User {
-    fn public(&self, api: &Api) -> Result<Value, Fault> {
-        if !linux_username(&self.username) {
+    fn authoring(&self, snapshot: Option<&super::Snapshot>) -> Value {
+        let first_name = self
+            .first_name
+            .as_deref()
+            .or_else(|| mailbox::first_name(snapshot, self.authority.id))
+            .unwrap_or_default();
+        json!({
+            "first_name": first_name,
+            "roles": self.roles,
+            "role_groups": self.role_groups,
+            "enabled": self.authority.enabled
+        })
+    }
+
+    fn public(&self, api: &Api, snapshot: Option<&super::Snapshot>) -> Result<Value, Fault> {
+        let name = &self.authority.username;
+        if !linux_username(name) {
             return Err(Fault::Unavailable);
         }
-        Ok(public_user(api, &self.username, self.managed))
+        let mut links = api.links(&format!("{USER_ROOT}{name}/"), "access-user");
+        links["up"] = api.href(USER_ROOT);
+        let mut user = self.authoring(snapshot);
+        user["username"] = json!(name);
+        user["mailbox"] = mailbox::summary(snapshot, self.authority.id);
+        user["managed"] = json!(self.authority.managed);
+        user["account_id"] = json!(self.authority.id.to_string());
+        user["password_configured"] = json!(true);
+        user["_links"] = links;
+        Ok(user)
     }
 }
 
+fn edit(
+    request: &AdmittedRequest,
+    prior: &Value,
+    writable: &[&str],
+    secret_slots: &[&str],
+) -> Result<patch::StagedPatch, Fault> {
+    let policy = PatchPolicy {
+        writable,
+        server_owned: &[
+            "/_links",
+            "/id",
+            "/account_id",
+            "/managed",
+            "/password_configured",
+            "/mailbox/pin_configured",
+        ],
+        secret_slots,
+    };
+    let limits = super::authoring::LIMITS;
+    if request.method == Method::PATCH {
+        patch::stage_patch(prior, request.body.as_bytes(), &policy, limits)
+    } else {
+        patch::stage_replacement(request.body.as_bytes(), &policy, limits)
+    }
+    .map_err(|error| match error.kind {
+        patch::PatchErrorKind::Syntax => Fault::Malformed,
+        patch::PatchErrorKind::TestFailed => Fault::Conflict,
+        _ => Fault::Invalid,
+    })
+}
+
+fn with_member_validator(api: &Api, mut value: Value, revision: &str) -> Result<Value, Fault> {
+    let path = value["_links"]["self"]["href"]
+        .as_str()
+        .and_then(|href| href.strip_prefix(&api.mount))
+        .ok_or(Fault::Storage)?;
+    value["etag"] = json!(super::validator(path, revision, &value));
+    Ok(value)
+}
+
+fn member_response(
+    api: &Api,
+    request: &AdmittedRequest,
+    value: Value,
+    revision: &str,
+    route: &Route,
+) -> Result<Response<Vec<u8>>, Fault> {
+    let tagged = with_member_validator(api, value, revision)?;
+    let etag = tagged["etag"]
+        .as_str()
+        .ok_or(Fault::Storage)?
+        .parse()
+        .map_err(|_| Fault::Storage)?;
+    let mut reply = success(tagged, route, request.method == Method::POST);
+    reply.headers_mut().insert("etag", etag);
+    Ok(reply)
+}
+
+fn require_member(
+    api: &Api,
+    request: &AdmittedRequest,
+    value: &Value,
+    revision: &str,
+) -> Result<(), Fault> {
+    let path = value["_links"]["self"]["href"]
+        .as_str()
+        .and_then(|href| href.strip_prefix(&api.mount))
+        .ok_or(Fault::Storage)?;
+    super::require(&request.headers, &super::validator(path, revision, value))
+}
+
 impl Access {
-    pub(super) fn new(config: AccessProvisioning) -> Self {
+    pub(crate) fn new(config: AccessProvisioning) -> Self {
         Self {
             config,
             keys: Mutex::new(None),
+            revision: Arc::new(AtomicU64::new(1)),
         }
     }
 
-    pub(super) fn browser_allowed(&self, principal: &BrowserPrincipal) -> Result<(), Fault> {
-        let Some(username) = principal.username().filter(|name| linux_username(name)) else {
-            return Err(Fault::Forbidden);
-        };
+    pub(crate) fn browser_authority(
+        &self,
+        principal: &BrowserPrincipal,
+    ) -> Result<AccountAuthority, Fault> {
         if principal.issuer() != self.config.issuer {
             return Err(Fault::Forbidden);
         }
-        self.accounts(&json!({"op":"get","username":username}))
-            .map(|_| ())
-            .map_err(|fault| {
-                if fault == Fault::Missing {
-                    Fault::Forbidden
-                } else {
-                    fault
-                }
-            })
+        let asserted = principal.username().ok_or(Fault::Forbidden)?;
+        let (username, identity) = asserted
+            .split_once('+')
+            .map_or((asserted, None), |(name, id)| (name, canonical_id(id)));
+        if !linux_username(username) || (asserted != username && identity.is_none()) {
+            return Err(Fault::Forbidden);
+        }
+        let authority: AccountAuthority = serde_json::from_value(
+            self.accounts(&json!({"op":"get","username":username}))
+                .map_err(|fault| {
+                    if fault == Fault::Missing {
+                        Fault::Forbidden
+                    } else {
+                        fault
+                    }
+                })?,
+        )
+        .map_err(|_| Fault::Unavailable)?;
+        if !authority.permits(Permission::WebConsole, None)
+            || (identity != Some(authority.id) && (identity.is_some() || authority.managed))
+        {
+            return Err(Fault::Forbidden);
+        }
+        Ok(authority)
+    }
+
+    /// Revision of controller-managed grants, used to revoke existing sessions.
+    pub(crate) fn authority_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub(super) fn command_authorization(
+        &self,
+        authority: &AccountAuthority,
+        revision: u64,
+        port: Id,
+    ) -> Arc<rpt_advanced_core::command_language::CommandAuthorization> {
+        let link = authority.permits(Permission::LinkControl, Some(port));
+        let configuration = authority.permits(Permission::PortConfiguration, Some(port));
+        let site = authority.permits(Permission::SiteAdministration, None);
+        let announcements = authority.permits(Permission::AnnouncementManagement, Some(port));
+        Arc::new(
+            rpt_advanced_core::command_language::CommandAuthorization::new(
+                Arc::clone(&self.revision),
+                revision,
+                move |action| {
+                    browser_dtmf_action_allowed(action, link, configuration, site, announcements)
+                },
+            ),
+        )
+    }
+
+    /// Resolve the signed-in account before a private voice session.
+    pub(crate) fn voice_user(
+        &self,
+        principal: &BrowserPrincipal,
+    ) -> Result<AccountAuthority, Fault> {
+        self.browser_authority(principal)
+    }
+
+    pub(super) fn asl3_mailbox_cutover_owner(&self) -> Result<Id, Fault> {
+        let authority: AccountAuthority =
+            serde_json::from_value(self.accounts(&json!({"op":"get","username":"asl3"}))?)
+                .map_err(|_| Fault::Unavailable)?;
+        Ok(authority.id)
+    }
+
+    /// Resolve a current account identity from an authenticated mailbox owner.
+    pub(crate) fn account_authority(&self, id: Id) -> Result<AccountAuthority, Fault> {
+        serde_json::from_value(self.accounts(&json!({"op":"authority","id":id.to_string()}))?)
+            .map_err(|_| Fault::Unavailable)
     }
 
     pub(super) fn machine(&self, store: &ManagedStore, token: &str) -> Result<ServiceId, Fault> {
@@ -277,33 +707,61 @@ impl Access {
             .set_write_timeout(Some(Duration::from_secs(3)))
             .map_err(|_| Fault::Unavailable)?;
         let bytes = Zeroizing::new(serde_json::to_vec(operation).map_err(|_| Fault::Invalid)?);
-        socket.write_all(&bytes).map_err(|_| Fault::Unavailable)?;
-        socket
-            .shutdown(Shutdown::Write)
-            .map_err(|_| Fault::Unavailable)?;
-        let mut reply = Vec::new();
-        socket
-            .take(LIMIT + 1)
-            .read_to_end(&mut reply)
-            .map_err(|_| Fault::Unavailable)?;
-        if reply.len() as u64 > LIMIT {
-            return Err(Fault::Unavailable);
+        let changes_authority = operation["validate_only"] != Value::Bool(true)
+            && matches!(
+                operation["op"].as_str(),
+                Some(
+                    "user-create"
+                        | "user-edit"
+                        | "user-delete"
+                        | "policy-create"
+                        | "policy-edit"
+                        | "policy-delete"
+                )
+            );
+        let exchange = || {
+            socket.write_all(&bytes).map_err(|_| Fault::Unavailable)?;
+            socket
+                .shutdown(Shutdown::Write)
+                .map_err(|_| Fault::Unavailable)?;
+            let mut reply = Vec::new();
+            socket
+                .take(LIMIT + 1)
+                .read_to_end(&mut reply)
+                .map_err(|_| Fault::Unavailable)?;
+            if reply.len() as u64 > LIMIT {
+                return Err(Fault::Unavailable);
+            }
+            rptadv_json::decode_value(&reply).map_err(|_| Fault::Unavailable)
+        };
+        let reply = exchange();
+        // A lost reply after the request was sent does not establish a rollback.
+        // Revalidate live authority against the broker before continuing to use it.
+        let error = reply
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("error"))
+            .and_then(Value::as_str);
+        if changes_authority && error.is_none_or(|error| error == "unavailable") {
+            self.revision.fetch_add(1, Ordering::Release);
         }
-        let value = rptadv_json::decode_value(&reply).map_err(|_| Fault::Unavailable)?;
-        match value.get("error").and_then(Value::as_str) {
+        match error {
             Some("missing") => Err(Fault::Missing),
             Some("protected") => Err(Fault::Forbidden),
-            Some("exists") => Err(Fault::Conflict),
+            Some("exists") => Err(Fault::AccountExists),
+            Some("last_account") => Err(Fault::LastAccount),
+            Some("referenced") => Err(Fault::Conflict),
+            Some("stale") => Err(Fault::PreconditionFailed),
             Some("invalid") => Err(Fault::Invalid),
             Some(_) => Err(Fault::Unavailable),
-            None => value.get("result").cloned().ok_or(Fault::Unavailable),
+            None => reply?.get("result").cloned().ok_or(Fault::Unavailable),
         }
     }
 
-    pub(super) fn request(
+    pub(super) fn request<R: super::Runtime>(
         &self,
         api: &Api,
-        store: &ManagedStore,
+        backend: &super::Backend<R>,
         request: &AdmittedRequest,
         route: &Route,
         params: Parameters<'_>,
@@ -314,30 +772,51 @@ impl Access {
         if request.target.query().is_some() {
             return Err(Fault::Malformed);
         }
+        let actor = request
+            .browser_principal()
+            .map(|principal| {
+                let authority = self.browser_authority(principal)?;
+                route_authority(&authority, route.target, params, &request.method)?;
+                Ok::<_, Fault>(authority.id)
+            })
+            .transpose()?;
         match route.target {
             Target::AccessUsers | Target::AccessUser => {
-                self.users(api, request, route, params.name)
+                self.users(api, backend, request, route, params.name, actor)
+            }
+            Target::AccessRoles
+            | Target::AccessRole
+            | Target::AccessRoleGroups
+            | Target::AccessRoleGroup => {
+                self.policy(api, backend, request, route, params.request, actor)
             }
             Target::ApiKeys | Target::ApiKey => {
-                self.keys(api, store, request, route, params.request)
+                self.keys(api, &backend.store, request, route, params.request)
             }
             _ => Err(Fault::Missing),
         }
     }
 
-    fn users(
+    fn users<R: super::Runtime>(
         &self,
         api: &Api,
+        backend: &super::Backend<R>,
         request: &AdmittedRequest,
         route: &Route,
         username: Option<&str>,
+        actor: Option<Id>,
     ) -> Result<Response<Vec<u8>>, Fault> {
+        let captured = backend.cached.read().map_err(|_| Fault::Storage)?.clone();
+        let snapshot = captured.as_deref();
+        let saved = snapshot.map(|snapshot| snapshot.revision.as_str());
+        let version = |user: &User| format!("{}:{}", user.revision, saved.unwrap_or_default());
+        let public = |user: &User| user.public(api, snapshot);
         if request.method == Method::GET && username.is_none() {
             let rows: Vec<User> = serde_json::from_value(self.accounts(&json!({"op":"list"}))?)
                 .map_err(|_| Fault::Unavailable)?;
             let items = rows
                 .iter()
-                .map(|row| row.public(api))
+                .map(|user| with_member_validator(api, public(user)?, &version(user)))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(success(
                 collection(api, USER_ROOT, &route.profile, items),
@@ -345,56 +824,299 @@ impl Access {
                 false,
             ));
         }
-        let body = matches!(request.method, Method::POST | Method::PUT | Method::PATCH)
-            .then(|| rptadv_json::decode_value(request.body.as_bytes()).map_err(|_| Fault::Invalid))
+        let prior = username
+            .map(|name| {
+                if !linux_username(name) {
+                    return Err(Fault::Invalid);
+                }
+                serde_json::from_value::<User>(self.accounts(&json!({"op":"get","username":name}))?)
+                    .map_err(|_| Fault::Unavailable)
+            })
             .transpose()?;
-        let name = username
-            .or_else(|| body.as_ref().and_then(|value| value["username"].as_str()))
-            .filter(|name| linux_username(name))
-            .ok_or(Fault::Invalid)?;
-        let operation = match request.method {
-            Method::GET => json!({"op":"get","username":name}),
-            Method::DELETE => json!({"op":"delete","username":name}),
-            Method::POST | Method::PUT => {
-                let body = body.as_ref().ok_or(Fault::Invalid)?;
-                let create = request.method == Method::POST;
-                if body
-                    .as_object()
-                    .is_none_or(|fields| fields.len() != if create { 2 } else { 1 })
-                {
-                    return Err(Fault::Invalid);
-                }
-                let pass = password(&body["password"]).ok_or(Fault::Invalid)?;
-                json!({"op":if create {"create"} else {"password"},"username":name,"password":pass})
-            }
-            Method::PATCH => {
-                let ops = body
-                    .as_ref()
-                    .and_then(Value::as_array)
-                    .filter(|ops| ops.len() == 1)
-                    .ok_or(Fault::Invalid)?;
-                let op = &ops[0];
-                if !matches!(op["op"].as_str(), Some("add" | "replace"))
-                    || op["path"] != "/password"
-                    || op.as_object().is_none_or(|fields| fields.len() != 3)
-                {
-                    return Err(Fault::Invalid);
-                }
-                let pass = password(&op["value"]).ok_or(Fault::Invalid)?;
-                json!({"op":"password","username":name,"password":pass})
-            }
-            _ => return Err(Fault::Method),
-        };
-        let reply = self.accounts(&operation)?;
+        if request.method == Method::GET {
+            let user = prior.ok_or(Fault::Missing)?;
+            return member_response(api, request, public(&user)?, &version(&user), route);
+        }
+        let revision = prior.as_ref().map(|user| user.revision.as_str());
+        if let Some(user) = &prior {
+            require_member(api, request, &public(user)?, &version(user))?;
+        }
         if request.method == Method::DELETE {
+            self.accounts(&json!({
+                "op":"user-delete",
+                "username":username.ok_or(Fault::Missing)?,
+                "actor":actor.map(|id| id.to_string()),
+                "revision":revision
+            }))?;
             return Ok(no_content());
         }
-        let user: User = serde_json::from_value(reply).map_err(|_| Fault::Unavailable)?;
-        Ok(success(
-            user.public(api)?,
-            route,
-            request.method == Method::POST,
-        ))
+        let existing = prior
+            .as_ref()
+            .map_or_else(|| json!({"first_name":""}), |user| user.authoring(snapshot));
+        let previous_mailbox = prior.as_ref().map_or(Value::Null, |user| {
+            mailbox::summary(snapshot, user.authority.id)
+        });
+        let mut base = existing.clone();
+        base["mailbox"] = if previous_mailbox.is_null() {
+            json!({})
+        } else {
+            previous_mailbox.clone()
+        };
+        if let Some(fields) = base["mailbox"].as_object_mut() {
+            fields.remove("pin_configured");
+        }
+        let mut staged = edit(
+            request,
+            &base,
+            if request.method == Method::POST {
+                &[
+                    "/username",
+                    "/first_name",
+                    "/roles",
+                    "/role_groups",
+                    "/enabled",
+                    "/password",
+                    "/mailbox",
+                ]
+            } else {
+                &[
+                    "/first_name",
+                    "/roles",
+                    "/role_groups",
+                    "/enabled",
+                    "/password",
+                    "/mailbox",
+                ]
+            },
+            &["/password", "/mailbox/pin"],
+        )?;
+        let fields = staged.authoring.as_object_mut().ok_or(Fault::Invalid)?;
+        let name = if let Some(name) = username {
+            name.to_owned()
+        } else {
+            fields
+                .remove("username")
+                .and_then(|name| {
+                    name.as_str()
+                        .filter(|name| linux_username(name))
+                        .map(str::to_owned)
+                })
+                .ok_or(Fault::Invalid)?
+        };
+        let mut pin = None;
+        for private in staged.private_edits {
+            match (private.slot, private.change) {
+                (0, PrivateChange::Set(value)) => {
+                    let parsed: Value =
+                        serde_json::from_slice(value.as_json()).map_err(|_| Fault::Invalid)?;
+                    password(&parsed).ok_or(Fault::Invalid)?;
+                    fields.insert("password".into(), parsed);
+                }
+                (1, change @ PrivateChange::Set(_)) => pin = Some(change),
+                (1, PrivateChange::Remove) if fields.get("mailbox").is_none_or(Value::is_null) => {}
+                _ => return Err(Fault::Invalid),
+            }
+        }
+        let previous_first_name = existing["first_name"].as_str().unwrap_or_default();
+        let first_name = if let Some(value) = fields.get_mut("first_name") {
+            let supplied = value
+                .as_str()
+                .filter(|text| text.chars().count() <= 64 && !text.chars().any(char::is_control))
+                .ok_or(Fault::Invalid)?;
+            let name = supplied.trim().to_owned();
+            *value = json!(name);
+            name
+        } else if request.method == Method::PATCH {
+            fields.insert("first_name".into(), json!(""));
+            String::new()
+        } else {
+            previous_first_name.to_owned()
+        };
+        let first_name_changed = first_name != previous_first_name;
+        let patch = request.method == Method::PATCH;
+        let desired_mailbox = fields.remove("mailbox").or_else(|| {
+            // Preserve an omitted mailbox while updating the greeting with the account name.
+            (!patch && first_name_changed && !previous_mailbox.is_null())
+                .then(|| previous_mailbox.clone())
+        });
+        let mailbox = mailbox::Change::read(
+            desired_mailbox,
+            &previous_mailbox,
+            patch,
+            pin,
+            first_name_changed,
+        )?;
+        let identity = prior
+            .as_ref()
+            .map(|user| user.authority.id)
+            .map_or_else(fresh, Ok)?;
+        let only_mailbox =
+            prior.is_some() && fields.iter().all(|(key, value)| &existing[key] == value);
+        let protected_owner = prior.as_ref().is_some_and(|user| !user.authority.managed);
+        if protected_owner
+            && actor
+                .and_then(|id| self.account_authority(id).ok())
+                .is_none_or(|actor| actor.managed)
+        {
+            return Err(Fault::Forbidden);
+        }
+        let operation = json!({
+            "op":if prior.is_some() {"user-edit"} else {"user-create"},
+            "username":name,
+            "account_id":identity.to_string(),
+            "actor":actor.map(|id| id.to_string()),
+            "revision":revision,
+            "value":staged.authoring
+        });
+        if !matches!(mailbox, mailbox::Change::Unchanged) && (!only_mailbox || !protected_owner) {
+            let mut preflight = operation.clone();
+            preflight["validate_only"] = json!(true);
+            self.accounts(&preflight)?;
+        }
+        let apply_account = || {
+            if only_mailbox {
+                return prior.ok_or(Fault::Missing);
+            }
+            serde_json::from_value(self.accounts(&operation)?).map_err(|_| Fault::Unavailable)
+        };
+        let user = if matches!(mailbox, mailbox::Change::Unchanged) {
+            apply_account()?
+        } else {
+            backend.write_account_mailbox(
+                identity,
+                if first_name.is_empty() {
+                    &name
+                } else {
+                    &first_name
+                },
+                saved.ok_or(Fault::Unavailable)?,
+                mailbox,
+                apply_account,
+            )?
+        };
+        let latest = backend.cached.read().map_err(|_| Fault::Storage)?.clone();
+        let snapshot = latest.as_deref();
+        let document = user.public(api, snapshot)?;
+        let revision = format!(
+            "{}:{}",
+            user.revision,
+            snapshot.map_or("", |snapshot| snapshot.revision.as_str())
+        );
+        member_response(api, request, document, &revision, route)
+    }
+
+    fn policy<R: super::Runtime>(
+        &self,
+        api: &Api,
+        backend: &super::Backend<R>,
+        request: &AdmittedRequest,
+        route: &Route,
+        id: Option<Id>,
+        actor: Option<Id>,
+    ) -> Result<Response<Vec<u8>>, Fault> {
+        let (kind, path, profile, writable): (_, _, _, &[_]) =
+            if matches!(route.target, Target::AccessRoles | Target::AccessRole) {
+                (
+                    "roles",
+                    "/access/roles/",
+                    "access-role",
+                    &["/name", "/grants"],
+                )
+            } else {
+                (
+                    "role_groups",
+                    "/access/role-groups/",
+                    "access-role-group",
+                    &["/name", "/roles", "/users"],
+                )
+            };
+        let public = |mut config: Value| -> Result<(Value, String), Fault> {
+            let revision = config
+                .as_object_mut()
+                .ok_or(Fault::Unavailable)?
+                .remove("revision")
+                .and_then(|revision| revision.as_str().map(str::to_owned))
+                .ok_or(Fault::Unavailable)?;
+            let id = config["id"]
+                .as_str()
+                .and_then(canonical_id)
+                .ok_or(Fault::Unavailable)?;
+            let mut links = api.links(&format!("{path}{id}/"), profile);
+            links["up"] = api.href(path);
+            config["_links"] = links;
+            Ok((config, revision))
+        };
+        if request.method == Method::GET && id.is_none() {
+            let result = self.accounts(&json!({"op":"policy-list","kind":kind}))?;
+            let rows = result.as_array().ok_or(Fault::Unavailable)?;
+            let items = rows
+                .iter()
+                .map(|row| {
+                    let (value, revision) = public(row.clone())?;
+                    with_member_validator(api, value, &revision)
+                })
+                .collect::<Result<Vec<_>, Fault>>()?;
+            return Ok(success(
+                collection(api, path, &route.profile, items),
+                route,
+                false,
+            ));
+        }
+        let prior = id
+            .map(|id| {
+                public(self.accounts(&json!({"op":"policy-get","kind":kind,"id":id.to_string()}))?)
+            })
+            .transpose()?;
+        if request.method == Method::GET {
+            let (body, revision) = prior.ok_or(Fault::Missing)?;
+            return member_response(api, request, body, &revision, route);
+        }
+        if let Some((body, revision)) = &prior {
+            require_member(api, request, body, revision)?;
+        }
+        let revision = prior.as_ref().map(|(_, revision)| revision);
+        if request.method == Method::DELETE {
+            self.accounts(&json!({
+                "op":"policy-delete", "id":id.map(|id| id.to_string()), "kind":kind, "actor":actor.map(|id| id.to_string()), "revision":revision
+            }))?;
+            return Ok(no_content());
+        }
+        let prior_body = prior.as_ref().map_or_else(
+            || json!({}),
+            |(body, _)| {
+                if kind == "roles" {
+                    json!({"name":body["name"], "grants":body["grants"]})
+                } else {
+                    json!({"name":body["name"], "roles":body["roles"], "users":body["users"]})
+                }
+            },
+        );
+        let mut staged = edit(request, &prior_body, writable, &[])?;
+        if kind == "role_groups"
+            && request.method == Method::PATCH
+            && staged.authoring.get("users").is_none()
+        {
+            staged.authoring["users"] = json!([]);
+        }
+        if let Some(grants) = staged.authoring["grants"].as_array() {
+            let snapshot = backend.cached.read().map_err(|_| Fault::Storage)?;
+            for grant in grants {
+                if let Some(reference) = grant.get("port") {
+                    let port = reference
+                        .as_str()
+                        .and_then(canonical_id)
+                        .ok_or(Fault::Invalid)?;
+                    if !registered_port(snapshot.as_deref(), port) {
+                        return Err(Fault::Invalid);
+                    }
+                }
+            }
+        }
+        let (body, revision) = public(self.accounts(&json!({
+            "op":if prior.is_some() {"policy-edit"} else {"policy-create"},
+            "id":id.map(|id| id.to_string()), "kind":kind, "actor":actor.map(|id| id.to_string()), "revision":revision, "value":staged.authoring
+        }))?)?;
+        member_response(api, request, body, &revision, route)
     }
 
     fn keys(
@@ -457,6 +1179,181 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_port_grant_does_not_grant_site_or_other_radio_control() {
+        let port = fresh().unwrap();
+        let authority = AccountAuthority {
+            id: fresh().unwrap(),
+            username: "operator".into(),
+            managed: true,
+            enabled: true,
+            effective_grants: vec![
+                Grant {
+                    permission: Permission::WebConsole,
+                    port: None,
+                },
+                Grant {
+                    permission: Permission::RadioDtmf,
+                    port: Some(port.to_string()),
+                },
+                Grant {
+                    permission: Permission::AnnouncementManagement,
+                    port: None,
+                },
+            ],
+        };
+        assert!(authority.permits(Permission::RadioDtmf, Some(port)));
+        assert!(!authority.permits(Permission::RadioDtmf, None));
+        assert!(!authority.permits(Permission::RadioDtmf, Some(fresh().unwrap())));
+        assert!(authority.permits(Permission::AnnouncementManagement, None));
+        assert!(authority.permits(Permission::AnnouncementManagement, Some(port)));
+        let dtmf = json!({"action":{"action":"execute_dtmf"},"targets":[port.to_string()]});
+        assert_eq!(operation_authority(&authority, &dtmf), Ok(()));
+        let link = json!({"action":{"action":"connect"},"targets":[port.to_string()]});
+        assert_eq!(
+            operation_authority(&authority, &link),
+            Err(Fault::Forbidden)
+        );
+    }
+
+    #[test]
+    fn topology_and_account_lifecycle_are_independent_of_edit_access() {
+        use rpt_advanced_core::config::resources::candidate::ResourceKind;
+        let port = Parameters {
+            port: Some(fresh().unwrap()),
+            ..Default::default()
+        };
+        let site = Parameters::default();
+        let mut operator = AccountAuthority {
+            id: fresh().unwrap(),
+            username: "operator".into(),
+            managed: true,
+            enabled: true,
+            effective_grants: [
+                Permission::AccountAdministration,
+                Permission::SiteAdministration,
+                Permission::PortConfiguration,
+                Permission::LinkControl,
+                Permission::AnnouncementManagement,
+                Permission::RadioDtmf,
+            ]
+            .into_iter()
+            .map(|permission| Grant {
+                permission,
+                port: None,
+            })
+            .collect(),
+        };
+        for (target, scope, method) in [
+            (Target::AccessUsers, site, Method::POST),
+            (Target::AccessUser, site, Method::DELETE),
+            (
+                Target::Collection(ResourceKind::Metadata),
+                site,
+                Method::POST,
+            ),
+            (Target::Metadata, port, Method::DELETE),
+            (Target::ApiKeys, site, Method::POST),
+        ] {
+            assert_eq!(
+                route_authority(&operator, target, scope, &method),
+                Err(Fault::Forbidden)
+            );
+        }
+        assert_eq!(
+            route_authority(&operator, Target::AccessUser, site, &Method::PATCH),
+            Ok(())
+        );
+        assert_eq!(
+            route_authority(&operator, Target::Metadata, port, &Method::PATCH),
+            Ok(())
+        );
+        operator.effective_grants.push(Grant {
+            permission: Permission::PortManagement,
+            port: None,
+        });
+        assert_eq!(
+            route_authority(&operator, Target::Metadata, port, &Method::DELETE),
+            Ok(())
+        );
+        assert_eq!(
+            route_authority(&operator, Target::ApiKeys, site, &Method::POST),
+            Ok(())
+        );
+        assert_eq!(
+            route_authority(&operator, Target::AccessUsers, site, &Method::POST),
+            Err(Fault::Forbidden)
+        );
+        operator.effective_grants.push(Grant {
+            permission: Permission::AccountLifecycle,
+            port: None,
+        });
+        assert_eq!(
+            route_authority(&operator, Target::AccessUsers, site, &Method::POST),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn browser_dtmf_does_not_confer_link_or_radio_configuration_permissions() {
+        use rpt_advanced_core::command_language::CommandLanguage;
+        let language = CommandLanguage::standard();
+        for (digits, allowed) in [
+            ("*70", true),
+            ("*350001", false),
+            ("*6998", true),
+            ("*664", false),
+        ] {
+            let action = language.match_completed(digits).unwrap().decode().unwrap();
+            assert_eq!(
+                browser_dtmf_action_allowed(&action, false, false, false, false),
+                allowed,
+                "{digits}"
+            );
+            assert!(
+                browser_dtmf_action_allowed(&action, true, true, true, true),
+                "{digits}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_account_writes_invalidate_existing_authority() {
+        let path = std::env::temp_dir().join(format!("rptadv-access-{}", fresh().unwrap()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let broker = std::thread::spawn(move || {
+            for response in [
+                "broken",
+                "broken",
+                r#"{"error":"exists"}"#,
+                r#"{"result":{"enabled":true}}"#,
+            ] {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.read_to_end(&mut Vec::new()).unwrap();
+                peer.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let access = Access::new(AccessProvisioning {
+            account_socket: path.clone(),
+            issuer: "https://fixture.local".into(),
+        });
+        let check = |op: Value| {
+            let before = access.authority_revision();
+            let result = access.accounts(&op);
+            (result.err(), access.authority_revision() - before)
+        };
+        let uncertain = check(json!({"op":"policy-edit"}));
+        let preflight = check(json!({"op":"user-edit","validate_only":true}));
+        let duplicate = check(json!({"op":"user-create"}));
+        let success = check(json!({"op":"user-edit"}));
+        broker.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(uncertain, (Some(Fault::Unavailable), 1));
+        assert_eq!(preflight, (Some(Fault::Unavailable), 0));
+        assert_eq!(duplicate, (Some(Fault::AccountExists), 0));
+        assert_eq!(success, (None, 1));
+    }
 
     #[test]
     fn an_issued_key_is_opaque_and_revocation_survives_reload() {

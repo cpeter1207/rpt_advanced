@@ -382,7 +382,7 @@ fn static_telemetry_is_registered_and_identifiers_request_fresh_attempts() {
     controller.process_audio(false, false, &[], &mut [0.0; 960]);
     let request = control.take_message_request().unwrap();
     let super::super::composition::MessageRecipe::Composition(recipe) =
-        &recipes.items[request.content_index]
+        &recipes.items[request.content_index.unwrap()]
     else {
         panic!("identifier composition");
     };
@@ -595,4 +595,347 @@ fn station_registration_and_start_fail_before_publishing_controller_state() {
 fn status_clock_conversion_is_still_sample_rate_independent() {
     let civil = crate::schedule::CivilTime::new(2026, 9, 15, Weekday::Tuesday, 9, 7).unwrap();
     assert_eq!(civil.components().4, 9);
+}
+
+#[test]
+fn speech_prewarm_keeps_only_resolved_speech_for_enabled_ports() {
+    use crate::station_fixture::{SECOND, SITE, THIRD};
+
+    let config = configuration(
+        &[(PORT, "radio"), (SECOND, "dormant"), (THIRD, "other")],
+        &[
+            (
+                SITE,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({
+                    "speech":{"voice":"site.onnx","timing":{"speed_percent":90},"level_db":-5}
+                }),
+            ),
+            (SECOND, ResourceKind::Metadata, "", json!({"enabled":false})),
+            (
+                SECOND,
+                ResourceKind::Message,
+                "dormant",
+                json!({"content":"Dormant only."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({
+                    "speech":{"text":"Station identification ready.","model":"id.onnx",
+                              "timing":{"speed_percent":75},"level_db":-9},
+                    "morse":{"text":"ID"}
+                }),
+            ),
+            (
+                SITE,
+                ResourceKind::Message,
+                "shared",
+                json!({"content":"Saved message."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "dynamic",
+                json!({"content":"Current time { $time }."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Tail,
+                "tail",
+                json!({"content":"{ shared } Tail notice."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Announcement,
+                "news",
+                json!({
+                    "speech":{"text":"Local announcement."}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Macro,
+                "speak-inline",
+                json!({"actions":[{"action":"message","destination":"local","message":"Macro notice. At { $time }."}]}),
+            ),
+            (
+                PORT,
+                ResourceKind::Courtesy,
+                "link",
+                json!({
+                    "input":"link", "speech":{"text":"Courtesy only."}
+                }),
+            ),
+        ],
+    );
+    let requests = config.speech_prewarm();
+    let texts: Vec<_> = requests
+        .iter()
+        .map(|request| request.text.as_str())
+        .collect();
+    assert_eq!(
+        texts.first().copied(),
+        Some("Station identification ready.")
+    );
+    assert_eq!(requests[0].model, std::path::Path::new("id.onnx"));
+    assert_eq!((requests[0].speed_percent, requests[0].level_db), (75, -9));
+    for expected in [
+        "Saved message.",
+        "Tail notice.",
+        "Local announcement.",
+        "Courtesy only.",
+        "Macro notice.",
+        "No links",
+        "Good Morning.",
+        "Good Afternoon.",
+        "Good Evening.",
+        "The time is",
+        "0",
+        "59",
+        "90",
+        "thousand",
+        "point",
+        "AM",
+    ] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| {
+                    request.model == std::path::Path::new("site.onnx") && request.text == expected
+                })
+                .count(),
+            1,
+            "{expected}"
+        );
+    }
+    let fluent = texts.iter().position(|text| *text == "No links").unwrap();
+    for model in ["id.onnx", "site.onnx"] {
+        for atom in ["0", "5", "A", "slash", "node"] {
+            let queued = requests.iter().position(|request| {
+                request.text == atom && request.model == std::path::Path::new(model)
+            });
+            assert!(
+                queued.is_some_and(|index| (1..fluent).contains(&index)),
+                "{model}: {atom} should follow station IDs and precede the Fluent catalog"
+            );
+        }
+    }
+    assert_eq!(requests[1].model, std::path::Path::new("site.onnx"));
+    assert_eq!((requests[1].speed_percent, requests[1].level_db), (100, -5));
+    assert!(
+        !texts.iter().any(|text| matches!(*text, "Dormant only."))
+            && texts.contains(&"Current time")
+    );
+}
+
+#[test]
+fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
+    use crate::station_fixture::SECOND;
+
+    let config = configuration(
+        &[(PORT, "radio"), (SECOND, "dormant")],
+        &[
+            (
+                PORT,
+                ResourceKind::Metadata,
+                "",
+                json!({"name":"Hilltop","callsign":"KG0BP"}),
+            ),
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"site.onnx","timing":{"speed":"slow"}}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Allstarlink,
+                "",
+                json!({"node_number":524950,"callsign":"K0TEST"}),
+            ),
+            (
+                PORT,
+                ResourceKind::PermanentGroup,
+                "Coffee",
+                json!({"remote_node":["51018"],"group_name":"Coffee Break"}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({"speech":{"text":"Station { $node-callsign }.","model":"id.onnx","timing":{"speed":"fast"}},"morse":{"text":"ID"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "name",
+                json!({"content":"From { $node-name }."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "time-and-node",
+                json!({"content":"Node { $allstarlink-node-number }. Time { $time }."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Memories,
+                "",
+                json!({"entries":[{
+                    "frequency":445.975, "mode":"FM",
+                    "offset":{"enabled":false,"direction":"plus","frequency":0},
+                    "rx_ctcss":{"enabled":false,"frequency":100},
+                    "tx_ctcss":{"enabled":false,"frequency":100}
+                }]}),
+            ),
+            (
+                PORT,
+                ResourceKind::ScanLists,
+                "",
+                json!({"RidgeScan":{"selector":21,"members":[1]}}),
+            ),
+            (
+                SECOND,
+                ResourceKind::Metadata,
+                "",
+                json!({"name":"Dormant Summit","enabled":false}),
+            ),
+            (
+                SECOND,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"dormant.onnx"}}),
+            ),
+        ],
+    );
+    let requests = config.speech_prewarm();
+    let for_voice = |model: &str, speed, text: &str| {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.model == std::path::Path::new(model)
+                    && request.speed_percent == speed
+                    && request.text == text),
+            "missing {text:?} for {model} at {speed}"
+        );
+    };
+    for_voice("id.onnx", 125, "Station \u{2066}K,G,0,B,P\u{2069}.");
+    for expected in [
+        "From \u{2066}Hilltop\u{2069}.",
+        "\u{2066}5,2,4,9,5,0\u{2069}",
+        "Memory 1, 1.",
+        "Scan list 21, RidgeScan.",
+        "Selector 21, choice 1.",
+    ] {
+        for_voice("site.onnx", 75, expected);
+    }
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.text.contains("Coffee Break")
+                && request.text.contains("node,5,1,0,1,8"))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains("Dormant Summit")
+                || request.model == std::path::Path::new("dormant.onnx")
+                || request.text.contains(['\u{2067}', '\u{2068}']))
+    );
+}
+
+#[test]
+fn experimental_speech_warmup_uses_static_sentences_and_preserves_inherited_voice_settings() {
+    use crate::station_fixture::{SECOND, SITE};
+
+    let config = configuration(
+        &[(PORT, "radio"), (SECOND, "dormant")],
+        &[
+            (
+                SITE,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({
+                    "speech":{"voice":"site.sherpa.onnx","timing":{"speed_percent":90},"level_db":-5}
+                }),
+            ),
+            (SECOND, ResourceKind::Metadata, "", json!({"enabled":false})),
+            (
+                SITE,
+                ResourceKind::Message,
+                "shared",
+                json!({"content":"First saved sentence. Current time { $time }. Second saved sentence."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({
+                    "speech":{"text":"Welcome. The time is { $time }. Station ready.","model":"id.sherpa.onnx",
+                              "timing":{"speed_percent":75},"level_db":-9},
+                    "morse":{"text":"ID"}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Tail,
+                "tail",
+                json!({"content":"{ shared } Goodbye."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Announcement,
+                "news",
+                json!({"speech":{"text":"News bulletin."}}),
+            ),
+            (
+                SECOND,
+                ResourceKind::Message,
+                "dormant",
+                json!({"content":"Dormant only."}),
+            ),
+        ],
+    );
+    let requests = config.speech_prewarm();
+    let request_for = |text| {
+        let mut matching = requests.iter().filter(|request| {
+            request.text == text
+                && if matches!(text, "Welcome." | "Station ready." | "The time is") {
+                    request.model == std::path::Path::new("id.sherpa.onnx")
+                } else {
+                    request.model == std::path::Path::new("site.sherpa.onnx")
+                }
+        });
+        let first = matching
+            .next()
+            .unwrap_or_else(|| panic!("missing {text:?}"));
+        assert!(matching.next().is_none(), "duplicated {text:?}");
+        first
+    };
+    for text in ["Welcome.", "Station ready."] {
+        let selected = request_for(text);
+        assert_eq!(selected.model, std::path::Path::new("id.sherpa.onnx"));
+        assert_eq!((selected.speed_percent, selected.level_db), (75, -9));
+    }
+    for text in [
+        "First saved sentence.",
+        "Current time",
+        "Second saved sentence.",
+        "Goodbye.",
+        "News bulletin.",
+        "No links",
+    ] {
+        let selected = request_for(text);
+        assert_eq!(selected.model, std::path::Path::new("site.sherpa.onnx"));
+        assert_eq!((selected.speed_percent, selected.level_db), (100, -5));
+    }
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains(['\u{2067}', '\u{2068}'])
+                || request.text == "Dormant only.")
+    );
 }

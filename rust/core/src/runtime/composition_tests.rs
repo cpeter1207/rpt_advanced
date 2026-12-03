@@ -99,7 +99,16 @@ fn composition_value_forms_and_invalid_observations() {
         (BindingSource::Node, "node,5,2,4,9,5,0", "524950"),
         (BindingSource::Callsign, "K,G,0,B,P", "KG0BP"),
         (BindingSource::Date, "2026-10-18", "2026-10-18"),
-        (BindingSource::Time, "1:25 PM", "1:25 PM"),
+        (
+            BindingSource::Time,
+            "\u{2067}one\u{2063}twenty-five\u{2063}PM\u{2069}",
+            "1:25 PM",
+        ),
+        (
+            BindingSource::TimeWithSeconds,
+            "\u{2068}one\u{2063}twenty-five\u{2063}and\u{2063}oh\u{2063}nine\u{2063}seconds\u{2063}PM\u{2069}",
+            "1:25:09 PM",
+        ),
     ] {
         let BoundValue::Available(MessageArgument::Forms(forms)) =
             values.binding(&source, &catalog).unwrap()
@@ -191,6 +200,7 @@ fn optional_compositions_never_emit_a_partial_morse_substitute() {
 fn snapshot() -> MessageValueSnapshot {
     MessageValueSnapshot {
         civil: CivilTime::new(2026, 10, 18, Weekday::Sunday, 13, 25).unwrap(),
+        civil_second: 9,
         time_format: TimeFormat::TwelveHour,
         node: "524950".into(),
         callsign: "KG0BP".into(),
@@ -260,11 +270,11 @@ fn composition_prepares_new_values_without_mutating_prior_attempt() {
     let second = recipe.prepare(&catalog, &values).unwrap();
     assert_eq!(
         first.primary[0].speech.as_ref().unwrap().text,
-        "The time is 1:25 PM."
+        "The time is \u{2067}one\u{2063}twenty-five\u{2063}PM\u{2069}."
     );
     assert_eq!(
         second.primary[0].speech.as_ref().unwrap().text,
-        "The time is 1:26 PM."
+        "The time is \u{2067}one\u{2063}twenty-six\u{2063}PM\u{2069}."
     );
     assert_eq!(first.morse[0].text, "1:25 PM");
 }
@@ -619,7 +629,7 @@ fn review35_captured_typed_and_ordinary_values_share_the_actual_format_call() {
         time: "12:34",
     });
     assert_eq!(
-        message_forms(&settings, &TextValues::Playback(&values), &catalog)
+        message_forms(&settings, &TextValues::Playback(&values, false), &catalog)
             .unwrap()
             .text,
         "Good day / Station"
@@ -651,8 +661,12 @@ fn real_argument_fallback_resolves_the_installed_forms_own_normal_binding() {
     settings.message_id = Some("no-links".into());
     let mut at_playback = snapshot();
     at_playback.port.name = "z".repeat(126);
-    let formatted =
-        message_forms(&settings, &TextValues::Playback(&at_playback), &catalog).unwrap();
+    let formatted = message_forms(
+        &settings,
+        &TextValues::Playback(&at_playback, false),
+        &catalog,
+    )
+    .unwrap();
     assert_eq!(formatted.text, format!("PORT {}", at_playback.node));
 }
 #[test]
@@ -678,7 +692,7 @@ fn sparse_builtin_presentation_retains_its_captured_arguments() {
         time: "12:34",
     });
     assert_eq!(
-        message_forms(&settings, &TextValues::Playback(&values), &catalog)
+        message_forms(&settings, &TextValues::Playback(&values, false), &catalog)
             .unwrap()
             .tts,
         "Hello. The time is 12:34."
@@ -796,7 +810,7 @@ fn round_two_site_fallback_keeps_its_alias_binding() {
     let mut values = snapshot();
     values.port.name = "Z".repeat(126);
     assert_eq!(
-        message_forms(&settings, &TextValues::Playback(&values), &catalog)
+        message_forms(&settings, &TextValues::Playback(&values, false), &catalog)
             .unwrap()
             .text,
         format!("SITE {}", values.node)
@@ -854,14 +868,14 @@ fn round_three_site_candidate_localizes_unavailable_readings_only_when_selected(
         );
         values.port.name = "AB".into();
         assert_eq!(
-            message_forms(&settings, &TextValues::Playback(&values), &catalog)
+            message_forms(&settings, &TextValues::Playback(&values, false), &catalog)
                 .unwrap()
                 .text,
             "LONG AB"
         );
         values.port.name = "Z".repeat(126);
         let unavailable =
-            message_forms(&settings, &TextValues::Playback(&values), &catalog).unwrap();
+            message_forms(&settings, &TextValues::Playback(&values, false), &catalog).unwrap();
         assert_eq!(unavailable.text, "outdoor indisponible");
         assert_eq!(unavailable.tts, "outdoor absent");
         let readings = if input {
@@ -871,7 +885,7 @@ fn round_three_site_candidate_localizes_unavailable_readings_only_when_selected(
         };
         readings.get_mut("outdoor").unwrap().quality = ReadingQuality::Valid;
         assert_eq!(
-            message_forms(&settings, &TextValues::Playback(&values), &catalog)
+            message_forms(&settings, &TextValues::Playback(&values, false), &catalog)
                 .unwrap()
                 .text,
             "TEMP 7"

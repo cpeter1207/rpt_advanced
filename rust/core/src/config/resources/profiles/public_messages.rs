@@ -15,7 +15,7 @@ use crate::{
         resources::ResourceWarning,
     },
     controller::{PlaybackDestination, PlaybackPolicy, PoliteBusy, PoliteDelivery, PoliteExpiry},
-    media::{MediaSource, MorseSource, SpeechSource, ToneSource},
+    media::{MediaSource, MorseSource, SpeechSource, ToneSource, UploadedSound},
     messages::{
         MessageCatalog,
         patterns::{NativePattern, identifier},
@@ -30,6 +30,43 @@ use std::{
 use unic_langid::LanguageIdentifier;
 
 type Object = Map<String, Value>;
+
+const SPEECH_SPEEDS: [(&str, u64); 3] = [("slow", 75), ("medium", 100), ("fast", 125)];
+const SPEECH_TIMING: Rule = Rule::Object(&[
+    ("speed", Rule::Choice(&["slow", "medium", "fast"])),
+    // Accept stored numeric settings at the normalizing boundary.
+    ("speed_percent", Rule::Unsigned(1, 1000)),
+]);
+
+fn speech_speed_name(percent: u64) -> &'static str {
+    SPEECH_SPEEDS
+        .iter()
+        .min_by_key(|(_, speed)| speed.abs_diff(percent))
+        .expect("speech presets")
+        .0
+}
+
+fn speech_speed_percent(value: &Value) -> Option<u64> {
+    let name = value.as_str()?;
+    SPEECH_SPEEDS
+        .iter()
+        .find_map(|(preset, speed)| (*preset == name).then_some(*speed))
+}
+
+fn migrate_speech_speed(fields: &mut Object) {
+    if let Some(timing) = fields
+        .get_mut("speech")
+        .and_then(|speech| speech.get_mut("timing"))
+        .and_then(Value::as_object_mut)
+        && let Some(legacy) = timing.remove("speed_percent")
+    {
+        timing.entry("speed").or_insert_with(|| {
+            Value::from(speech_speed_name(
+                legacy.as_u64().expect("normalized speed"),
+            ))
+        });
+    }
+}
 fn text(v: &Value) -> Option<Value> {
     v.as_str().filter(|s| !s.contains('\0')).map(Value::from)
 }
@@ -60,8 +97,18 @@ fn sequence(v: &Value) -> Option<Value> {
         .map(Value::from)
 }
 const FIELDS: Fields = &[
+    (
+        "name",
+        Rule::Value(|value| {
+            value
+                .as_str()
+                .filter(|name| !name.contains('\0') && (1..=63).contains(&name.chars().count()))
+                .map(Value::from)
+        }),
+    ),
     ("content", Rule::Value(pattern)),
     ("file", Rule::Value(text)),
+    ("file_contents", Rule::Value(text)),
     ("dtmf_id", Rule::Value(selector)),
     (
         "speech",
@@ -69,10 +116,7 @@ const FIELDS: Fields = &[
             ("text", Rule::Value(pattern)),
             ("model", Rule::Value(text)),
             ("level_db", Rule::Value(level)),
-            (
-                "timing",
-                Rule::Object(&[("speed_percent", Rule::Unsigned(1, 1000))]),
-            ),
+            ("timing", SPEECH_TIMING),
         ]),
     ),
     (
@@ -142,7 +186,17 @@ fn normalized(
         FIELDS,
         warnings,
     );
+    migrate_speech_speed(&mut fields);
     let fail = PublicMessageError::Definition(binding);
+    if let Some(contents) = body.get("file_contents")
+        && (body.contains_key("file")
+            || contents
+                .as_str()
+                .and_then(UploadedSound::from_base64)
+                .is_none())
+    {
+        return Err(fail);
+    }
     if body.get("content").is_some_and(Value::is_string) && !fields.contains_key("content") {
         return Err(fail);
     }
@@ -231,6 +285,7 @@ fn payload(body: &Object, binding: ResourceBinding) -> Result<Option<Payload>, P
         kinds.push(Payload::Locales);
     }
     if body.contains_key("file")
+        || body.contains_key("file_contents")
         || [("speech", "text"), ("morse", "text"), ("tone", "sequence")]
             .iter()
             .any(|(k, f)| body.get(*k).and_then(|v| v.get(*f)).is_some())
@@ -256,7 +311,7 @@ fn merge(base: &mut Object, overlay: &Object) {
 }
 
 fn replace_payload(fields: &mut Object) {
-    for k in ["content", "file", "locales"] {
+    for k in ["content", "file", "file_contents", "locales"] {
         fields.remove(k);
     }
     for (k, f) in [("speech", "text"), ("morse", "text"), ("tone", "sequence")] {
@@ -264,6 +319,26 @@ fn replace_payload(fields: &mut Object) {
             nested.remove(f);
         }
     }
+}
+
+fn merge_message_fields(
+    inherited: &mut Object,
+    origin: ResourceBinding,
+    authored: &Object,
+    binding: ResourceBinding,
+) -> Result<(), PublicMessageError> {
+    if let Some(choice) = payload(authored, binding)?
+        && payload(inherited, origin)?.is_some_and(|prior| choice != prior)
+    {
+        replace_payload(inherited);
+    }
+    if authored.contains_key("file_contents") {
+        inherited.remove("file");
+    } else if authored.contains_key("file") {
+        inherited.remove("file_contents");
+    }
+    merge(inherited, authored);
+    Ok(())
 }
 
 /// Prepared named members, their inherited bodies and one immutable playback catalog.
@@ -328,7 +403,10 @@ fn settings(
     if let Some(model) = nested("speech", "model").and_then(Value::as_str) {
         speech.voice = model.to_owned();
     }
-    if let Some(speed) = timing("speech", "speed_percent") {
+    if let Some(speed) = nested("speech", "timing")
+        .and_then(|timing| timing.get("speed"))
+        .and_then(speech_speed_percent)
+    {
         speech.speed_percent = speed;
     }
     if let Some(level) = nested("speech", "level_db").and_then(Value::as_i64) {
@@ -351,6 +429,10 @@ fn settings(
     };
     let media = MediaSource {
         file: nonempty(fields.get("file")).map(Into::into),
+        upload: fields
+            .get("file_contents")
+            .and_then(Value::as_str)
+            .and_then(UploadedSound::from_base64),
         speech: nonempty(nested("speech", "text")).map(|text| SpeechSource {
             text,
             model: speech.voice.clone().into(),
@@ -449,12 +531,7 @@ impl ModularCandidate<'_> {
                 let (identity, inherited) = effective
                     .entry(key.as_str().into())
                     .or_insert((*binding, Object::new()));
-                if let Some(new) = payload(&body, *binding)?
-                    && payload(inherited, *identity)?.is_some_and(|old| new != old)
-                {
-                    replace_payload(inherited);
-                }
-                merge(inherited, &body);
+                merge_message_fields(inherited, *identity, &body, *binding)?;
                 *identity = *binding;
                 local.insert(binding.id, body);
                 owners
@@ -600,7 +677,7 @@ impl ModularCandidate<'_> {
             merge(fields,json!({
                 "playback":{"repeat":s.playback.repeat_during_playback,"destination":destination_name(s.playback.destination)},
                 "polite":{"timing":{"maximum_wait_ms":s.delivery.maximum_wait_ms},"expiry":match s.delivery.expiry {PoliteExpiry::Skip=>"skip",PoliteExpiry::Morse=>"morse"},"busy":match s.delivery.busy {PoliteBusy::Skip=>"skip",PoliteBusy::Wait=>"wait"}},
-                "speech":{"model":s.speech_defaults.voice,"level_db":s.speech_defaults.level_db,"timing":{"speed_percent":s.speech_defaults.speed_percent}},
+                "speech":{"model":s.speech_defaults.voice,"level_db":s.speech_defaults.level_db,"timing":{"speed":speech_speed_name(s.speech_defaults.speed_percent)}},
                 "morse":{"frequency_hz":s.morse_defaults.frequency_hz,"level_db":s.morse_defaults.level_db,"timing":{"speed_wpm":s.morse_defaults.speed_wpm}}
             }).as_object().expect("canonical message fields"));
         }
@@ -623,6 +700,13 @@ impl ModularCandidate<'_> {
 }
 
 impl ScopedMessages {
+    /// Effective uploaded Message Part files for native admission.
+    pub fn uploaded_sounds(&self) -> impl Iterator<Item = &UploadedSound> {
+        self.definitions
+            .values()
+            .filter_map(|message| message.media.upload.as_ref())
+    }
+
     /// Effective renderer settings used by built-in status messages in this scope.
     pub fn renderer_defaults(&self) -> &ResolvedMessageSettings {
         &self.defaults
@@ -761,7 +845,7 @@ mod tests {
             (
                 b(4, site, ResourceKind::Message),
                 Some("greeting-part"),
-                json!({"locales":{"en-US":{"text":"Hello { $node-name }","tts":"Hello { $node-name }","morse":"HI"}}}),
+                json!({"name":"Greeting","locales":{"en-US":{"text":"Hello { $node-name }","tts":"Hello { $node-name }","morse":"HI"}}}),
             ),
             (
                 b(5, site, ResourceKind::Message),
@@ -771,7 +855,7 @@ mod tests {
             (
                 b(6, port, ResourceKind::Message),
                 Some("greeting-part"),
-                json!({"locales":{"fr":{"tts":"Salut { $node-name }"}}}),
+                json!({"name":"Localized greeting","locales":{"fr":{"tts":"Salut { $node-name }"}}}),
             ),
             (
                 b(7, site, ResourceKind::Macro),
@@ -820,12 +904,12 @@ mod tests {
         let speech = ResolvedSpeechSettings {
             voice: "voice".into(),
             speed_percent: 100,
-            level_db: 0,
+            level_db: -11,
         };
         let morse = ResolvedMorseSettings {
             frequency_hz: 800,
-            speed_wpm: 20,
-            level_db: -6,
+            speed_wpm: 31,
+            level_db: -17,
         };
         let catalog = MessageCatalog::from_sources(
             "en-US",
@@ -873,6 +957,18 @@ mod tests {
             matches!(&scoped.recipes["announce"].segments()[0],Segment::FluentMedia{owner:Some(name),..} if name=="tone")
         );
         assert_eq!(scoped.effective["greeting-part"].0.id, id(6));
+        assert_eq!(scoped.local[&id(4)]["name"], "Greeting");
+        assert_eq!(scoped.local[&id(6)]["name"], "Localized greeting");
+        let (_, greeting) = &scoped.effective["greeting-part"];
+        assert_eq!(greeting["name"], "Localized greeting");
+        assert_eq!(greeting["speech"]["model"], "voice");
+        assert_eq!(greeting["speech"]["level_db"], -11);
+        assert_eq!(greeting["morse"]["level_db"], -17);
+        assert_eq!(greeting["morse"]["timing"]["speed_wpm"], 31);
+        assert_eq!(
+            scoped.definitions["greeting-part"].message_id.as_deref(),
+            Some("greeting-part")
+        );
         assert_eq!(
             scoped.local[&id(6)]["locales"].as_object().unwrap().len(),
             1

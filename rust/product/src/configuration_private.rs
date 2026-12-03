@@ -263,7 +263,9 @@ fn check_envelope(binding: ResourceBinding, bytes: &[u8], staging: bool) -> bool
             }
             _ => staging && !has_admin_hash(admin),
         }),
-        Mailbox => !body.contains_key("pin_hash") && !body.contains_key("pin_configured"),
+        Mailbox => ["pin", "pin_hash", "pin_configured"]
+            .iter()
+            .all(|key| !body.contains_key(*key)),
         _ => true,
     }
 }

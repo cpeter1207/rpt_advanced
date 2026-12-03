@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Public Asterisk registration/descriptor ABI fixture; never installed. */
 #include <assert.h>
 #include <asterisk.h>

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the actual dynamic client against a product-created temporary graph."""
 
 from __future__ import annotations

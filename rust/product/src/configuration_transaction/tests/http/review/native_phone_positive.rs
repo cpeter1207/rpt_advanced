@@ -104,6 +104,7 @@ fn mailbox_access(
     let mut permitted = Caller::connect(socket, contact, 3, true);
     permitted.audible_greeting();
     permitted.digits("0741#1234#");
+    permitted.digits("*3#");
     permitted.digits("*99#");
     permitted.audio(25, false);
     let admitted = count(&fixture::PHONE_MAILBOX_VERIFIED) == verified + 1
@@ -147,7 +148,7 @@ fn mailbox_access(
     (blocked[0], blocked[1], admitted, revoked)
 }
 
-struct AutomaticAttachment {
+struct ExplicitAttachment {
     private: bool,
     authenticated: bool,
     attached: bool,
@@ -160,13 +161,13 @@ struct AutomaticAttachment {
 
 /// Prove login, attachment and mute with real caller digits and the station's
 /// carrier held false. Keep the missing-attachment baseline able to close.
-fn automatic_attachment(
+fn explicit_attachment(
     client: &Client<'_>,
     port: &str,
     socket: &UdpSocket,
     contact: SocketAddr,
     output: &fixture::ReviewOutput,
-) -> AutomaticAttachment {
+) -> ExplicitAttachment {
     fn call(document: &serde_json::Value) -> &serde_json::Value {
         &document["_embedded"]["item"][0]
     }
@@ -214,22 +215,35 @@ fn automatic_attachment(
         greeting && private_phase && rejection_observed && quiet_output && no_route && no_grant;
 
     caller.digits("741#1234#");
-    let (authenticated, attached) = caller.during(true, || {
-        let authenticated = live_status::wait_for(client, &calls, |document| {
+    let authenticated = caller.during(true, || {
+        live_status::wait_for(client, &calls, |document| {
             current(document)
                 && matches!(
                     call(document)["phase"].as_str(),
                     Some("authenticated" | "attached")
                 )
                 && count(&fixture::PHONE_MAILBOX_VERIFIED) == verified + 1
-        });
-        let attached = live_status::wait_for(client, &calls, |document| {
+        })
+    });
+    // Give a mistaken automatic publication enough time to install its route.
+    caller.audio(18, false);
+    let document = client.get(&calls).body;
+    assert!(
+        authenticated
+            && current(&document)
+            && call(&document)["attached"] == false
+            && count(&fixture::PHONE_ROUTE_INSTALLS) == installs
+            && station() == quiet,
+        "successful login must leave the caller private until reverse patch is selected"
+    );
+    caller.digits("*3#");
+    let attached = caller.during(true, || {
+        live_status::wait_for(client, &calls, |document| {
             current(document)
                 && call(document)["phase"] == "attached"
                 && call(document)["attached"] == true
                 && count(&fixture::PHONE_ROUTE_INSTALLS) > installs
-        });
-        (authenticated, attached)
+        })
     });
     let muted = |expected: bool| {
         live_status::wait_for(client, &calls, |document| {
@@ -239,7 +253,7 @@ fn automatic_attachment(
                 && (!expected || call(document)["active"] == false)
         })
     };
-    let mut result = AutomaticAttachment {
+    let mut result = ExplicitAttachment {
         private,
         authenticated,
         attached,
@@ -402,7 +416,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
     wait_until(|| output.value.load(Ordering::Acquire) == 0);
     let mut auto_attach = None;
     let receipt = if std::env::var(CASE).as_deref() == Ok("native-private-auto-attach") {
-        auto_attach = Some(automatic_attachment(
+        auto_attach = Some(explicit_attachment(
             &client, &path, &socket, contact, &output,
         ));
         None
@@ -427,6 +441,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
             "private prompt escaped to RF"
         );
         caller.digits("741#1234#");
+        caller.digits("*3#");
         caller.digits("*99#");
         caller.audio(18, false);
         assert!(
@@ -683,7 +698,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
                 .try_writer_lease()
                 .is_ok()
         );
-        let AutomaticAttachment {
+        let ExplicitAttachment {
             private,
             authenticated,
             attached,
@@ -702,7 +717,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         );
         assert!(
             attached,
-            "successful reverse login must attach without an explicit attach command"
+            "an authenticated caller must be able to select reverse patch explicitly"
         );
         assert!(
             starts_muted && muted_quiet,

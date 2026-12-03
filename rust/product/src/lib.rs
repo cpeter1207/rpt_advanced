@@ -34,6 +34,7 @@ pub(crate) mod radio_feedback;
 mod remote_reply;
 pub mod schedule_zone;
 mod scheduler_health;
+mod service_request;
 pub mod services;
 pub mod site;
 #[cfg(test)]
@@ -41,6 +42,8 @@ pub mod site;
 mod site_iio_tests;
 pub(crate) mod status_meter;
 pub(crate) mod status_post;
+#[cfg(target_os = "linux")]
+pub(crate) mod voice_storage;
 pub mod worker;
 
 #[cfg(test)]
@@ -66,8 +69,10 @@ pub enum Error {
     UnsupportedFormat,
     /// PCM conversion failed.
     Translation,
-    /// The host ended a live channel.
+    /// The host ended a live channel without a confirmed remote hangup.
     Hangup,
+    /// The peer explicitly ended its call.
+    RemoteHangup,
     /// Input or output PCM was malformed.
     InvalidFrame,
     /// The host rejected output.

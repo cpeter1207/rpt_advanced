@@ -185,7 +185,8 @@ fn release(phone: bool) -> Result<(Option<usize>, bool), Fault> {
             _ => false,
         };
         if let Some(request) = control.take_message_request() {
-            let marker = match request.content_index {
+            let index = request.content_index.expect("configured courtesy recipe");
+            let marker = match index {
                 1 => 0.5,
                 2 => -0.75,
                 _ => panic!("invalid recipe"),
@@ -196,7 +197,7 @@ fn release(phone: bool) -> Result<(Option<usize>, bool), Fault> {
                     .complete_message(request.attempt, Ok(stream))
                     .is_ok()
             );
-            assert!(recipe.replace(request.content_index).is_none());
+            assert!(recipe.replace(index).is_none());
         }
     }
     Ok((recipe, audible))

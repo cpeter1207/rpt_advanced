@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the Rust metadata loader in one isolated, test-owned Asterisk PID."""
 
 import json

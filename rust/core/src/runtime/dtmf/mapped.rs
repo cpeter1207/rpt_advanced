@@ -8,6 +8,12 @@ use crate::{
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
+const RETURN_TO_PHONE_MENU: &str = "*0";
+
+fn reverse_patch_active(reply: &PeerReply) -> bool {
+    reply.phone_authenticated() && reply.phone_media_allowed()
+}
+
 /// Shared immutable settings and exact registry owner installed by the node.
 pub(crate) struct CommandProfile {
     pub owner: ResourceScope,
@@ -41,6 +47,24 @@ impl MappedInput {
             .filter(|reply| reply.phone_source().is_some())
     }
 
+    /// A disconnected reverse caller may select its private menu or patch, without dispatching
+    /// other radio operations before attachment.
+    pub fn private_phone_control(&self) -> bool {
+        self.phone_reply().is_some()
+            && self
+                .profile
+                .language
+                .match_completed(&self.symbols)
+                .is_some_and(|matched| {
+                    matched.voice_entry() || matched.voice_exit() || matched.phone_attach()
+                })
+    }
+
+    pub(crate) fn returns_to_phone_menu(&self) -> bool {
+        self.symbols.as_str() == RETURN_TO_PHONE_MENU
+            && self.phone_reply().is_some_and(reverse_patch_active)
+    }
+
     pub(crate) fn claim(&self) -> bool {
         !self
             .consumed
@@ -69,6 +93,7 @@ pub(crate) struct MappedCollector {
     pub generation: u64,
     lifetime: Arc<()>,
     buffer: Zeroizing<String>,
+    phone: Option<PeerReply>,
     deadline: Option<u64>,
     overflow: bool,
 }
@@ -79,9 +104,14 @@ impl MappedCollector {
             generation,
             lifetime: Arc::new(()),
             buffer: Zeroizing::new(String::new()),
+            phone: None,
             deadline: None,
             overflow: false,
         }
+    }
+    pub(super) fn with_phone(mut self, phone: Option<PeerReply>) -> Self {
+        self.phone = phone;
+        self
     }
     pub(super) fn pin(&self) -> Arc<()> {
         self.lifetime.clone()
@@ -100,12 +130,15 @@ impl MappedCollector {
     }
     fn finish(&mut self, grant: bool) -> Option<DigitOutcome> {
         self.deadline = None;
+        let return_to_menu = self.buffer.as_str() == RETURN_TO_PHONE_MENU
+            && self.phone.as_ref().is_some_and(reverse_patch_active);
         if std::mem::take(&mut self.overflow)
-            || self
-                .profile
-                .language
-                .match_completed(&self.buffer)
-                .is_none_or(|matched| matched.mapping.protected && !grant)
+            || !return_to_menu
+                && self
+                    .profile
+                    .language
+                    .match_completed(&self.buffer)
+                    .is_none_or(|matched| matched.mapping.protected && !grant)
         {
             self.buffer.zeroize();
             return None;

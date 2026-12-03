@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Managed configuration of one isolated Asterisk integration process."""
 
 import base64
@@ -336,6 +336,14 @@ class WorkingStore:
         return headers.get("location")
 
     def station(self, key, channel, duplex="full"):
+        if not self.ports:
+            site = "/api/v1/configuration/site/"
+            status, _, resource = self.request("GET", site)
+            assert status == 200, (site, status)
+            configuration = resource["configuration"]
+            if not configuration["multiport"]:
+                configuration["multiport"] = True
+                self.edit("PUT", site, {"configuration": configuration})
         location = self.edit(
             "POST",
             PORTS,

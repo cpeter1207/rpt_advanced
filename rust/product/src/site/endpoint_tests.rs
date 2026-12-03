@@ -193,6 +193,7 @@ pub(crate) fn backends() -> Arc<SiteBackends> {
             },
             _library: libloading::os::unix::Library::this().into(),
         }),
+        ..Default::default()
     })
 }
 fn settings(backend: SiteBackend) -> SiteEndpoint {
@@ -333,6 +334,7 @@ fn site_endpoint_requires_the_selected_capability_without_fallback() {
     let missing = Arc::new(SiteBackends {
         gpiod: None,
         hwmon: None,
+        ..Default::default()
     });
     for backend in [
         SiteBackend::Gpiod,

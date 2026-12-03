@@ -51,6 +51,32 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
         assert_eq!(page.code, 200);
         assert_eq!(page.body["_embedded"]["item"], json!([]));
     }
+    {
+        use crate::management::live::{Domain, Port};
+        let mut observed = runtime.observed.lock().unwrap();
+        observed.status_ready = true;
+        observed.domain = Arc::new(Domain {
+            ports: BTreeMap::from([(
+                station,
+                Port {
+                    allstarlink_permanent_paused: true,
+                    ..Port::default()
+                },
+            )]),
+            ..Domain::default()
+        });
+    }
+    let registration_id = public.body["id"].as_str().unwrap();
+    let snapshot = format!("/api/v1/status/snapshot/?port={station}&topics=links");
+    assert!(wait_for(client, &snapshot, |body| {
+        body["status"]["ports"][station.to_string()]["link_registrations"]["registrations"]
+            [registration_id]["permanent_links_paused"]
+            == true
+    }));
+    assert_eq!(
+        client.get(account_status).body["status"]["registration"]["permanent_links_paused"],
+        true
+    );
     runtime.observed.lock().unwrap().owners.remove(&station);
     let withdrawn = client.get(account_status);
     assert_eq!(withdrawn.code, 200);

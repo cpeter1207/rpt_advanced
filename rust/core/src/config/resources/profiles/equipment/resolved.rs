@@ -2,6 +2,25 @@
 use super::*;
 
 impl ScopedEquipment {
+    /// Check this scope's permission to read an input or operate an output.
+    pub fn allows(&self, kind: ResourceKind, name: &str) -> bool {
+        match self.scope {
+            ResourceScope::Site(_) => true,
+            ResourceScope::Port(port) => self.allows_port(port, kind, name),
+        }
+    }
+
+    /// Check a requesting port against this view of the selected pin.
+    pub fn allows_port(&self, port: ResourceId, kind: ResourceKind, name: &str) -> bool {
+        self.port_access
+            .get(&kind)
+            .and_then(|pins| pins.get(name))
+            .is_none_or(|access| {
+                !access.deny.contains(&port)
+                    && (access.allow.is_empty() || access.allow.contains(&port))
+            })
+    }
+
     /// Resolve the declaration supplying a canonical leaf, or None for a built-in.
     pub fn source(
         &self,
@@ -89,22 +108,29 @@ impl ScopedEquipment {
 
     /// Enabled fans resolve their output and sensor references where their policy runs.
     fn enabled_local_fans(&self) -> impl Iterator<Item = &FanSettings> {
-        self.settings
-            .fans
-            .iter()
-            .filter(|f| f.enabled && self.declares(ResourceKind::Fan, &f.name))
+        self.settings.fans.iter().filter(|f| {
+            f.enabled
+                && self.declares(ResourceKind::Fan, &f.name)
+                && self.allows(ResourceKind::Output, &f.output)
+        })
     }
 
     /// Keep each scope's logical readings and execute shared actuators and alarms only at their declarations.
     pub fn policy(&self) -> ResolvedSiteSettings {
         let mut policy = self.settings.clone();
         let owned = |kind, name: &str| self.declares(kind, name);
+        policy.alarms.retain(|a| {
+            owned(ResourceKind::Alarm, &a.name) && self.allows(ResourceKind::Input, &a.source)
+        });
+        policy.fans.retain(|f| {
+            owned(ResourceKind::Fan, &f.name) && self.allows(ResourceKind::Output, &f.output)
+        });
         policy
-            .alarms
-            .retain(|a| owned(ResourceKind::Alarm, &a.name));
-        policy.fans.retain(|f| owned(ResourceKind::Fan, &f.name));
+            .inputs
+            .retain(|i| self.allows(ResourceKind::Input, &i.name));
         for output in &mut policy.outputs {
-            output.enabled &= owned(ResourceKind::Output, &output.name);
+            output.enabled &= owned(ResourceKind::Output, &output.name)
+                && self.allows(ResourceKind::Output, &output.name);
         }
         for input in &mut policy.inputs {
             let key = PortKey::new(&input.name);
@@ -200,14 +226,14 @@ impl ScopedEquipment {
                 .settings
                 .inputs
                 .iter()
-                .filter(|i| i.enabled)
+                .filter(|i| i.enabled && scope.allows(ResourceKind::Input, &i.name))
                 .flat_map(|i| i.on_active.iter().chain(&i.on_inactive))
                 .chain(
                     scope
                         .settings
                         .alarms
                         .iter()
-                        .filter(|a| a.enabled)
+                        .filter(|a| a.enabled && scope.allows(ResourceKind::Input, &a.source))
                         .flat_map(|a| a.on_trip.iter().chain(&a.on_clear)),
                 );
             for name in actions
@@ -217,7 +243,9 @@ impl ScopedEquipment {
                 })
                 .chain(scope.command_outputs.iter().map(PortKey::as_str))
             {
-                if let Some(target) = output(name) {
+                if scope.allows(ResourceKind::Output, name)
+                    && let Some(target) = output(name)
+                {
                     direct.insert(target.id);
                 }
             }
@@ -323,7 +351,12 @@ impl ScopedEquipment {
                 observed.sensors.insert(sensor.name.clone(), value);
             }
         }
-        for input in self.settings.inputs.iter().filter(|i| i.enabled) {
+        for input in self
+            .settings
+            .inputs
+            .iter()
+            .filter(|i| i.enabled && self.allows(ResourceKind::Input, &i.name))
+        {
             if let Some(source) = &input.interface {
                 let value = cache
                     .get(source)
@@ -353,7 +386,9 @@ fn endpoint_fields(
         SiteBackend::Gpiod => ("gpiod", "line"),
         SiteBackend::Hwmon => ("hwmon", "channel"),
         SiteBackend::Iio => ("iio", "channel"),
-        SiteBackend::Cm119 | SiteBackend::Parallel => return None,
+        SiteBackend::Cm119 => ("radio_interface_gpio", "pin"),
+        SiteBackend::Parallel => ("parallel", "pin"),
+        SiteBackend::Serial => ("serial", "pin"),
     };
     let mut body = serde_json::json!({"type":typ,"device":e.device});
     body[leaf] = Value::String(e.channel.clone());
@@ -371,8 +406,15 @@ impl ScopedEquipment {
                 .1;
             target.extend(fields.as_object().expect("typed equipment fields").clone());
             if io {
-                target.remove("source");
-                if let Some(source) = source {
+                let authored = target.remove("source");
+                if let Some(mut source) = source {
+                    if source["type"] == "gpiod"
+                        && authored.is_some_and(|value| value.get("pin").is_some())
+                        && let Some(line) =
+                            source.as_object_mut().and_then(|row| row.remove("line"))
+                    {
+                        source["pin"] = line;
+                    }
                     target.insert("source".into(), source);
                 }
             }

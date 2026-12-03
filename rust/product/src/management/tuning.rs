@@ -1,6 +1,6 @@
 //! Volatile, acknowledged changes to a saved port section.
 use super::*;
-use rptadv_peer_support::https::BrowserPrincipal;
+use rptadv_peer_support::https::{BrowserPrincipal, canonical_validator};
 
 const LIFETIME: Duration = Duration::from_secs(60);
 
@@ -184,11 +184,13 @@ impl<R: Runtime> Backend<R> {
         if req.method == Method::PUT {
             let input =
                 rptadv_json::decode_value(req.body.as_bytes()).map_err(|_| Fault::Malformed)?;
-            base_etag = input
-                .get("base_etag")
-                .and_then(Value::as_str)
-                .ok_or(Fault::Invalid)?
-                .to_owned();
+            base_etag = canonical_validator(
+                input
+                    .get("base_etag")
+                    .and_then(Value::as_str)
+                    .ok_or(Fault::Invalid)?,
+            )
+            .into_owned();
             config = input
                 .get("configuration")
                 .filter(|value| value.is_object())
@@ -204,12 +206,7 @@ impl<R: Runtime> Backend<R> {
                 json!({"configuration": row.configuration}),
                 req.body.as_bytes(),
             )?;
-            config = edit
-                .fields
-                .get("configuration")
-                .filter(|value| value.is_object())
-                .ok_or(Fault::Invalid)?
-                .clone();
+            config = Value::Object(edit.fields);
         }
         let digest = artifact_sha256(&serde_json::to_vec(&config).map_err(|_| Fault::Malformed)?);
         let generation = *live.owners.get(&port).ok_or(Fault::Conflict)?;
@@ -292,10 +289,7 @@ impl<R: Runtime> Backend<R> {
         }
         let mut graph = Graph::selected(&selected.desired);
         let binding = graph.ensure_section(Scope::Port(port), kind)?;
-        let fields = json!({"configuration": draft})
-            .as_object()
-            .expect("section draft")
-            .clone();
+        let fields = draft.as_object().ok_or(Fault::Invalid)?.clone();
         graph.replace(binding, fields)?;
         let manifest = graph.manifest(fresh()?)?;
         let candidate = graph.assemble(&manifest)?;

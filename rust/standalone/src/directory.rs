@@ -77,24 +77,7 @@ fn file_record(path: &str, remote: &str) -> Option<String> {
     let Ok(contents) = fs::read_to_string(path) else {
         return None;
     };
-    let mut extnodes = false;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            extnodes = &line[1..line.len() - 1] == "extnodes";
-            continue;
-        }
-        if !extnodes || line.is_empty() || line.starts_with([';', '#']) {
-            continue;
-        }
-        let Some((node, value)) = line.split_once('=') else {
-            continue;
-        };
-        if node.trim() == remote {
-            return Some(value.trim().to_owned());
-        }
-    }
-    None
+    rptadv_peer_support::allstarlink::directory_record(&contents, remote).map(str::to_owned)
 }
 
 /// Read the existing extnodes file format without interpreting directory policy.

@@ -14,8 +14,17 @@ use std::{
 
 #[path = "media/finite.rs"]
 mod finite;
+#[path = "media/prewarm.rs"]
+pub(crate) mod prewarm;
+pub use prewarm::ActivityGuard;
+#[path = "media/speech.rs"]
+mod speech;
+#[path = "media/speech_disk.rs"]
+mod speech_disk;
 #[path = "media/text.rs"]
 pub mod text;
+#[path = "media/upload.rs"]
+mod upload;
 #[path = "media/worker.rs"]
 mod worker;
 
@@ -23,6 +32,7 @@ mod worker;
 #[derive(Clone)]
 pub struct NativeMediaPreparer {
     timeout_ms: u32,
+    pub(crate) activity: Arc<prewarm::Activity>,
     lifecycle: Arc<std::sync::Mutex<Option<Arc<worker::Lifecycle>>>>,
     file_api: FileDescriptor,
     speech_api: SpeechDescriptor,
@@ -45,6 +55,7 @@ struct Context {
         *mut ffi::rptadv_media_step,
     ) -> i32,
     close_stream: unsafe extern "C" fn(*mut c_void),
+    pcm: speech::SpeechCache,
     open_file: Option<
         unsafe extern "C" fn(
             *const c_void,
@@ -78,25 +89,84 @@ impl NativeMediaPreparer {
         &self,
         request: &SpeechRequest<'_>,
     ) -> Result<SpeechStream, MediaError> {
-        let text = CString::new(request.text).map_err(|_| MediaError::InvalidRequest)?;
-        let model = path_string(request.model)?;
+        let activity = self.activity.begin();
+        let mut stream = self.open_speech_until(
+            request.text,
+            request.model,
+            request.speed_percent,
+            request.level_db,
+            &raw_cancellation(request.cancellation),
+        )?;
+        stream.foreground = Some(activity);
+        Ok(SpeechStream(stream))
+    }
+
+    fn open_speech_until(
+        &self,
+        text: &str,
+        model: &Path,
+        speed_percent: u32,
+        level_db: i32,
+        cancellation: &ffi::rptadv_media_cancellation,
+    ) -> Result<ProviderStream, MediaError> {
+        let text = CString::new(text).map_err(|_| MediaError::InvalidRequest)?;
+        let model = path_string(model)?;
         let raw = ffi::rptadv_media_speech_request {
             text: text.as_ptr(),
             model: model.as_ptr(),
-            speed_percent: request.speed_percent,
-            level_db: request.level_db,
+            speed_percent,
+            level_db,
         };
-        let cancellation = raw_cancellation(request.cancellation);
         let mut stream = self.speech.open(|handle| unsafe {
             self.speech.open_speech.unwrap()(
                 self.speech.handle.as_ptr(),
                 &raw,
-                &cancellation,
+                cancellation,
                 handle,
             )
         })?;
-        stream.await_format(&cancellation)?;
-        Ok(SpeechStream(stream))
+        stream.await_format(cancellation)?;
+        Ok(stream)
+    }
+
+    /// Select the provisioned service cache directory before media owners start.
+    pub(crate) fn use_speech_cache_directory(&self, directory: std::path::PathBuf) {
+        self.speech.pcm.use_disk(directory);
+    }
+
+    /// Fill the shared source-rate cache without creating a playout ring or touching audio.
+    pub(crate) fn warm_speech(
+        &self,
+        source: &rpt_advanced_core::media::SpeechSource,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        self.speech
+            .speech_fragments(source, None, 0, true, cancelled, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn warm_timed_speech(
+        &self,
+        source: &rpt_advanced_core::media::SpeechSource,
+        window: speech::Validity,
+        now: i64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        self.speech.speech_fragments(
+            source,
+            Some(window),
+            now,
+            false,
+            cancelled,
+            |_, _, _| Ok(()),
+        )
+    }
+
+    pub(crate) fn speech_wall_time(&self) -> i64 {
+        self.speech.pcm.now()
+    }
+
+    pub(crate) fn expire_speech(&self, now: i64) {
+        self.speech.pcm.expire(now);
     }
 
     /// Compose independent file/speech capabilities and the host's paired child-reaper guard.
@@ -164,6 +234,7 @@ impl NativeMediaPreparer {
             destroy: file_api.destroy.unwrap(),
             step_stream: file_api.step_stream.unwrap(),
             close_stream: file_api.close_stream.unwrap(),
+            pcm: speech::SpeechCache::default(),
             open_file: file_api.open_file,
             open_speech: None,
         };
@@ -176,11 +247,13 @@ impl NativeMediaPreparer {
             destroy: speech_api.destroy.unwrap(),
             step_stream: speech_api.step_stream.unwrap(),
             close_stream: speech_api.close_stream.unwrap(),
+            pcm: speech::SpeechCache::default(),
             open_file: None,
             open_speech: speech_api.open_speech,
         };
         Ok(Self {
             timeout_ms,
+            activity: Arc::default(),
             lifecycle: Arc::default(),
             file_api,
             speech_api,
@@ -199,6 +272,7 @@ struct ProviderStream {
     rate: Option<u32>,
     has_pcm: bool,
     eof: bool,
+    foreground: Option<ActivityGuard>,
 }
 
 // SAFETY: the provider supports transferring an exclusively owned stream between workers.
@@ -305,19 +379,11 @@ impl SpeechStream {
         output: &mut [f32],
         cancelled: &impl Fn() -> bool,
     ) -> Result<usize, MediaError> {
-        unsafe extern "C" fn callback<F: Fn() -> bool>(context: *const c_void) -> u32 {
-            u32::from(unsafe { (*context.cast::<F>())() })
-        }
-        fn token<F: Fn() -> bool>(cancelled: &F) -> ffi::rptadv_media_cancellation {
-            ffi::rptadv_media_cancellation {
-                context: ptr::from_ref(cancelled).cast(),
-                is_cancelled: Some(callback::<F>),
-            }
-        }
         if cancelled() {
             return Err(MediaError::Cancelled);
         }
-        self.0.blocking_read(output, &token(cancelled))
+        self.0
+            .blocking_read(output, &closure_cancellation(cancelled))
     }
 }
 
@@ -331,6 +397,17 @@ impl Drop for ProviderStream {
 }
 
 impl Context {
+    fn open_path(
+        self: &Arc<Self>,
+        path: &Path,
+        cancellation: &ffi::rptadv_media_cancellation,
+    ) -> Result<ProviderStream, MediaError> {
+        let path = path_string(path)?;
+        let open = self.open_file.ok_or(MediaError::IncompatibleAdapter)?;
+        // SAFETY: the context is pinned and strings and cancellation owner are borrowed.
+        self.open(|out| unsafe { open(self.handle.as_ptr(), path.as_ptr(), cancellation, out) })
+    }
+
     fn open(
         self: &Arc<Self>,
         open: impl FnOnce(*mut *mut c_void) -> i32,
@@ -343,6 +420,7 @@ impl Context {
             rate: None,
             has_pcm: false,
             eof: false,
+            foreground: None,
         };
         status(code)?;
         if handle.is_null() {
@@ -374,6 +452,113 @@ impl Context {
         native(rate, &samples, cancellation)
     }
 }
+impl Context {
+    fn render_speech(
+        self: &Arc<Self>,
+        source: &rpt_advanced_core::media::SpeechSource,
+        validity: Option<speech::Validity>,
+        now: i64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<PreparedAudio, MediaError> {
+        let mut complete = Vec::new();
+        let mut rate = 0;
+        self.speech_fragments(
+            source,
+            validity,
+            now,
+            false,
+            cancelled,
+            |clip, pause, gain| {
+                rate = clip.rate;
+                validate_source_count((complete.len() + pause + clip.samples.len()) as u64)?;
+                complete.resize(complete.len() + pause, 0.0);
+                complete.extend(clip.samples.iter().map(|sample| sample * gain));
+                Ok(())
+            },
+        )?;
+        PreparedAudio::new(rate, complete)
+    }
+
+    fn speech_fragments(
+        self: &Arc<Self>,
+        source: &rpt_advanced_core::media::SpeechSource,
+        validity: Option<speech::Validity>,
+        now: i64,
+        persist: bool,
+        cancelled: &impl Fn() -> bool,
+        mut emit: impl FnMut(speech::Clip, usize, f32) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        let speed = source.speed_percent;
+        let model = path_string(&source.model)?;
+        let voice = speech_disk::DiskCache::voice_key(&source.model);
+        let gain = 10_f32.powf(source.level_db as f32 / 20.0);
+        let cancellation = closure_cancellation(cancelled);
+        let open = self.open_speech.ok_or(MediaError::IncompatibleAdapter)?;
+        let mut rate = None;
+        let now = if validity.is_some() {
+            now
+        } else {
+            self.pcm.now()
+        };
+        for fragment in speech::fragments(&source.text) {
+            let validity = fragment.period.map(|period| {
+                let base = validity.map_or(now, |(start, _)| start);
+                let from = base - base.rem_euclid(period);
+                (from, from + period)
+            });
+            if cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            let key = speech::Key::new(voice, speed, &fragment.text, validity);
+            let clip = if let Some(clip) = self.pcm.lookup(key, now) {
+                clip
+            } else {
+                let text =
+                    CString::new(fragment.text.as_str()).map_err(|_| MediaError::InvalidRequest)?;
+                let request = ffi::rptadv_media_speech_request {
+                    text: text.as_ptr(),
+                    model: model.as_ptr(),
+                    speed_percent: speed,
+                    level_db: 0,
+                };
+                // SAFETY: request fields and the borrowed cancellation live through open.
+                let mut stream = self.open(|out| unsafe {
+                    open(self.handle.as_ptr(), &request, &cancellation, out)
+                })?;
+                stream.await_format(&cancellation)?;
+                let mut pcm = Vec::new();
+                let mut buffer = [0.0; 2048];
+                loop {
+                    if cancelled() {
+                        return Err(MediaError::Cancelled);
+                    }
+                    let read = stream.blocking_read(&mut buffer, &cancellation)?;
+                    if read == 0 {
+                        break;
+                    }
+                    validate_source_count((pcm.len() + read) as u64)?;
+                    pcm.extend_from_slice(&buffer[..read]);
+                }
+                let clip = speech::Clip {
+                    rate: stream.rate.ok_or(MediaError::InvalidOutput)?,
+                    samples: speech::trim(pcm).into(),
+                };
+                self.pcm.insert(key, clip.clone());
+                clip
+            };
+            if *rate.get_or_insert(clip.rate) != clip.rate {
+                return Err(MediaError::InvalidOutput);
+            }
+            if persist && !cancelled() {
+                self.pcm.persist(key, &source.model, voice, &clip);
+            }
+            let padding = speech::pause_samples(clip.rate, fragment.pause_ms, speed);
+            emit(clip, padding, gain)?;
+        }
+        rate.map(|_| ()).ok_or(MediaError::InvalidRequest)
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: exclusive owner drops only after all borrowed preparations return.
@@ -384,6 +569,7 @@ impl Drop for Context {
 }
 impl rpt_advanced_core::runtime::NativeFilePreparer for NativeMediaPreparer {
     fn file(&self, request: &FileRequest<'_>) -> Result<PreparedAudio, MediaError> {
+        let _foreground = self.activity.begin();
         let path = path_string(request.path)?;
         let cancellation = raw_cancellation(request.cancellation);
         self.file.collect_stream(request.cancellation, |output| {
@@ -410,7 +596,9 @@ impl rpt_advanced_core::runtime::NativeMediaPreparer for NativeMediaPreparer {
             match slot.as_ref() {
                 Some(life) => Arc::clone(life),
                 None => {
-                    let life = Arc::new(worker::Lifecycle::new()?);
+                    let life = Arc::new(worker::Lifecycle::with_activity(Arc::clone(
+                        &self.activity,
+                    ))?);
                     *slot = Some(Arc::clone(&life));
                     life
                 }
@@ -428,6 +616,7 @@ impl rpt_advanced_core::runtime::NativeMediaPreparer for NativeMediaPreparer {
 }
 impl rpt_advanced_core::runtime::NativeSpeechPreparer for NativeMediaPreparer {
     fn speech(&self, request: &SpeechRequest<'_>) -> Result<PreparedAudio, MediaError> {
+        let _foreground = self.activity.begin();
         let text = CString::new(request.text).map_err(|_| MediaError::InvalidRequest)?;
         let model = path_string(request.model)?;
         let raw = ffi::rptadv_media_speech_request {
@@ -463,6 +652,17 @@ fn raw_cancellation(token: &Cancellation) -> ffi::rptadv_media_cancellation {
         is_cancelled: Some(cancelled),
     }
 }
+fn closure_cancellation<F: Fn() -> bool>(cancelled: &F) -> ffi::rptadv_media_cancellation {
+    unsafe extern "C" fn callback<F: Fn() -> bool>(context: *const c_void) -> u32 {
+        // SAFETY: this pointer is borrowed for the synchronous provider invocation.
+        u32::from(unsafe { (*context.cast::<F>())() })
+    }
+    ffi::rptadv_media_cancellation {
+        context: ptr::from_ref(cancelled).cast(),
+        is_cancelled: Some(callback::<F>),
+    }
+}
+
 fn status(code: i32) -> Result<(), MediaError> {
     Err(match code {
         0 => return Ok(()),
@@ -477,7 +677,7 @@ fn status(code: i32) -> Result<(), MediaError> {
     })
 }
 
-fn native(
+pub(crate) fn native(
     rate: u32,
     source: &[f32],
     cancellation: &Cancellation,

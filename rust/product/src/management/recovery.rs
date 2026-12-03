@@ -133,8 +133,10 @@ impl<R: Runtime> Backend<R> {
         } else {
             let draft = import_working(&source, selected.desired.manifest().registry())?;
             let mut graph = Graph::import(&draft, &selected.desired)?;
+            graph.preserve_legacy_multiport(&selected.desired)?;
             let initial = graph.manifest(target)?;
             let candidate = graph.assemble(&initial)?;
+            validate_port_transition(selected, &candidate)?;
             let validated =
                 PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
             for warning in &validated.public.warnings {

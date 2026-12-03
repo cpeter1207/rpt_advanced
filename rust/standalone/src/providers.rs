@@ -606,13 +606,22 @@ impl ProviderSet {
     pub(crate) fn management_descriptor(
         &self,
     ) -> Result<&crate::abi::rptadv_product_management_v1, ProviderError> {
+        checked_management(self.management_library()?)
+    }
+
+    fn management_library(&self) -> Result<&Library, ProviderError> {
         const NAME: &str = "librptadv_product.so.3";
-        let index = self
-            .descriptors
+        self.descriptors
             .iter()
             .position(|p| p.library == NAME)
-            .ok_or(ProviderError::MissingDescriptor(NAME))?;
-        checked_management(&self._libraries[index])
+            .and_then(|index| self._libraries.get(index))
+            .ok_or(ProviderError::MissingDescriptor(NAME))
+    }
+
+    pub(crate) fn service_request_reader(&self) -> Option<unsafe extern "C" fn() -> u32> {
+        let product = self.management_library().ok()?;
+        // SAFETY: this versioned Product extension takes no arguments and returns a uint32_t.
+        Some(*unsafe { product.get(b"rptadv_product_take_service_request_v1\0") }.ok()?)
     }
 
     /// Borrow validated product lifecycle descriptors while retaining all provider libraries.

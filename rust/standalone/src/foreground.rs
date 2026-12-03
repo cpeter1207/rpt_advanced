@@ -42,7 +42,7 @@ impl std::error::Error for ForegroundError {}
 
 /// Run the modular service until signal shutdown, retaining all owners while stop is pending.
 #[cfg(target_os = "linux")]
-pub fn run_managed(path: &Path) -> Result<(), ForegroundError> {
+pub fn run_managed(path: &Path) -> Result<std::process::ExitCode, ForegroundError> {
     // SAFETY: geteuid takes no arguments and returns the process identity.
     if unsafe { libc::geteuid() } == 0 {
         return Err(ForegroundError::RootUser);
@@ -52,10 +52,15 @@ pub fn run_managed(path: &Path) -> Result<(), ForegroundError> {
     install_signal_handlers()?;
     let (mut runtime, started) = crate::runtime::ProductRuntime::start_management(&provisioning)
         .map_err(ForegroundError::Runtime)?;
+    let mut exit = std::process::ExitCode::SUCCESS;
     if started {
         eprintln!("rpt-advanced management service started");
         let mut pending = false;
         while !STOP.load(Ordering::Acquire) {
+            if let Some(requested) = runtime.service_exit() {
+                exit = requested;
+                break;
+            }
             if pending || RELOAD.swap(false, Ordering::AcqRel) {
                 match runtime.working_reload(pending) {
                     Ok(next) => pending = next,
@@ -74,7 +79,7 @@ pub fn run_managed(path: &Path) -> Result<(), ForegroundError> {
         std::thread::sleep(Duration::from_millis(20));
     }
     if started {
-        Ok(())
+        Ok(exit)
     } else {
         Err(ForegroundError::Runtime(
             crate::runtime::RuntimeError::Start,

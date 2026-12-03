@@ -1,5 +1,8 @@
 //! Serial control-plane ownership of peers, admission and reconnect intent.
-use super::{GroupMemberSelection, Protocol, Route, decimal_identity, identity, valid_digit};
+use super::{
+    GroupMemberSelection, PeerIdentity, Protocol, ProtocolId, Route, decimal_identity, identity,
+    valid_digit,
+};
 use crate::access::AccessPolicy;
 
 /// Link setup or publication rejection.
@@ -68,6 +71,8 @@ pub(super) struct Attached {
     pub name: String,
     pub mode: Mode,
     pub permanent: bool,
+    recover_after_loss: bool,
+    remote_hung_up: bool,
     pub ended: bool,
     pub routes: Vec<Route>,
     pub group: Option<String>,
@@ -95,6 +100,8 @@ struct Retry {
     name: String,
     mode: Mode,
     automatic: bool,
+    /// Repeat failed attempts until this outage has cleared.
+    repeat_after_failure: bool,
     paused: bool,
     /// The last dial failed or the transport was lost since the last operator pause.
     outage_observed: bool,
@@ -133,7 +140,7 @@ pub struct LinkStatus {
     pub ended: bool,
     /// No published transport; retained connection intent exists.
     pub retrying: bool,
-    /// Operator disconnect-all is holding this retained intent.
+    /// Automatic retry is on hold until the next requested activation.
     pub paused: bool,
     /// Monotonic retry deadline, absent for published peers.
     pub due_ms: Option<u64>,
@@ -243,7 +250,14 @@ impl LinkManager {
         group: Option<&str>,
     ) -> Result<(), AdmissionError> {
         self.check_group(name, true, group)?;
-        self.publish(name, mode, permanent, group.map(str::to_owned), None);
+        self.publish(
+            name,
+            mode,
+            permanent,
+            permanent,
+            group.map(str::to_owned),
+            None,
+        );
         Ok(())
     }
     /// Attach a configured priority member and publish its shared callback selection.
@@ -254,9 +268,29 @@ impl LinkManager {
         permanent: bool,
         member: Option<GroupMemberSelection>,
     ) -> Result<(), AdmissionError> {
+        self.attach_bound_member(name, mode, permanent, member, permanent)
+    }
+    /// Publish an answered outgoing link and retain its intent through transport loss.
+    pub(crate) fn attach_outgoing_member(
+        &mut self,
+        name: &str,
+        mode: Mode,
+        permanent: bool,
+        member: Option<GroupMemberSelection>,
+    ) -> Result<(), AdmissionError> {
+        self.attach_bound_member(name, mode, permanent, member, true)
+    }
+    fn attach_bound_member(
+        &mut self,
+        name: &str,
+        mode: Mode,
+        permanent: bool,
+        member: Option<GroupMemberSelection>,
+        recover_after_loss: bool,
+    ) -> Result<(), AdmissionError> {
         self.check_group(name, true, member.as_ref().map(GroupMemberSelection::label))?;
         let label = member.as_ref().map(|member| member.label().to_owned());
-        self.publish(name, mode, permanent, label, member);
+        self.publish(name, mode, permanent, recover_after_loss, label, member);
         Ok(())
     }
     fn publish(
@@ -264,6 +298,7 @@ impl LinkManager {
         name: &str,
         mode: Mode,
         permanent: bool,
+        recover_after_loss: bool,
         group: Option<String>,
         group_member: Option<GroupMemberSelection>,
     ) {
@@ -271,6 +306,8 @@ impl LinkManager {
             name: name.into(),
             mode,
             permanent,
+            recover_after_loss,
+            remote_hung_up: false,
             ended: false,
             routes: Vec::new(),
             group,
@@ -410,15 +447,23 @@ impl LinkManager {
             self.refresh_group_selections();
         }
     }
-    /// Reject a proven topology loop without scheduling permanent recovery into it.
+    /// Suppress a peer that ended its call and hold any permanent intent.
+    pub(crate) fn remote_hangup(&mut self, name: &str) {
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.name == name) {
+            peer.remote_hung_up = true;
+        }
+        self.end(name);
+    }
+    /// Reject a proven topology loop without scheduling recovery into it.
     /// The direct identity remains reserved until the adapter reader has been joined.
     pub fn reject_loop(&mut self, name: &str) {
         if let Some(peer) = self.peers.iter_mut().find(|peer| peer.name == name) {
             peer.permanent = false;
+            peer.recover_after_loss = false;
         }
         self.end(name);
     }
-    /// Remove an ended port after adapter quiescence; retain unexpected permanent failure.
+    /// Remove an ended port after adapter quiescence and retain eligible intent.
     pub fn reclaim(&mut self, name: &str, now_ms: u64) {
         if let Some(index) = self
             .peers
@@ -426,13 +471,14 @@ impl LinkManager {
             .position(|peer| peer.name == name && peer.ended)
         {
             let peer = self.peers.remove(index);
-            if peer.permanent {
+            if peer.recover_after_loss && (!peer.remote_hung_up || peer.permanent) {
                 self.retries.push(Retry {
                     name: peer.name,
                     mode: peer.mode,
-                    automatic: true,
-                    paused: false,
-                    outage_observed: true,
+                    automatic: peer.permanent,
+                    repeat_after_failure: true,
+                    paused: peer.remote_hung_up,
+                    outage_observed: !peer.remote_hung_up,
                     due: now_ms,
                     delay: 0,
                     attempt: None,
@@ -467,6 +513,7 @@ impl LinkManager {
             name: name.into(),
             mode,
             automatic: true,
+            repeat_after_failure: true,
             paused: false,
             outage_observed: true,
             due: now_ms,
@@ -491,6 +538,7 @@ impl LinkManager {
             name: name.into(),
             mode,
             automatic: true,
+            repeat_after_failure: true,
             paused: false,
             outage_observed: true,
             due: now_ms,
@@ -515,6 +563,7 @@ impl LinkManager {
         if let Some(retry) = self.retries.iter_mut().find(|retry| retry.name == name) {
             retry.mode = mode;
             retry.automatic = true;
+            retry.repeat_after_failure = true;
             retry.paused = false;
             retry.attempt = None;
             retry.outage_observed = true;
@@ -527,6 +576,7 @@ impl LinkManager {
             name: name.into(),
             mode,
             automatic: true,
+            repeat_after_failure: true,
             paused: false,
             outage_observed: true,
             due: 0,
@@ -586,7 +636,7 @@ impl LinkManager {
         let automatic = self.retries[index].automatic;
         let group = self.retries[index].group.clone();
         let member = self.retries[index].group_member.clone();
-        self.publish(&attempt.name, attempt.mode, automatic, group, member);
+        self.publish(&attempt.name, attempt.mode, automatic, true, group, member);
         Ok(())
     }
     /// Release a dial token, retrying failures at 1, 2, 4...300 seconds.
@@ -605,7 +655,7 @@ impl LinkManager {
         if success
             || attempt.generation != self.generation
             || self.peers.iter().any(|peer| peer.name == attempt.name)
-            || !self.retries[index].automatic
+            || !self.retries[index].repeat_after_failure
         {
             self.retries.remove(index);
             return;
@@ -625,7 +675,7 @@ impl LinkManager {
     /// Group outage telemetry requires an ended transport or an observed failed attempt.
     pub(crate) fn member_unavailable(&self, remote: &str) -> bool {
         if let Some(peer) = self.peers.iter().find(|peer| peer.name == remote) {
-            return peer.ended;
+            return peer.ended && !peer.remote_hung_up;
         }
         self.retries
             .iter()
@@ -668,7 +718,13 @@ impl LinkManager {
 
     /// Resume only automatic permanent recovery records.
     pub fn resume_permanent_retries(&mut self, now_ms: u64) {
-        for retry in self.retries.iter_mut().filter(|retry| retry.automatic) {
+        self.resume_permanent_filtered(now_ms, None);
+    }
+
+    pub(crate) fn resume_permanent_filtered(&mut self, now_ms: u64, protocol: Option<ProtocolId>) {
+        for retry in self.retries.iter_mut().filter(|retry| {
+            retry.automatic && PeerIdentity::matches_protocol(&retry.name, protocol)
+        }) {
             retry.paused = false;
             retry.delay = 0;
             retry.due = now_ms;
@@ -715,6 +771,21 @@ impl LinkManager {
                 .any(|retry| retry.name == name && retry.automatic)
     }
 
+    pub(crate) fn manual_permanent_links(&self) -> impl Iterator<Item = (&str, Mode)> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.permanent && peer.group.is_none() && peer.group_member.is_none())
+            .map(|peer| (peer.name.as_str(), peer.mode))
+            .chain(
+                self.retries
+                    .iter()
+                    .filter(|retry| {
+                        retry.automatic && retry.group.is_none() && retry.group_member.is_none()
+                    })
+                    .map(|retry| (retry.name.as_str(), retry.mode)),
+            )
+    }
+
     pub(crate) fn attached_group_member(&self, name: &str, label: &str) -> bool {
         self.peers
             .iter()
@@ -731,6 +802,7 @@ impl LinkManager {
         {
             detach = !peer.ended;
             peer.permanent = false;
+            peer.recover_after_loss = false;
             if detach {
                 self.end(name);
             }
@@ -739,31 +811,29 @@ impl LinkManager {
         detach
     }
 
-    /// Unpublish one temporary peer. The adapter must then stop and drain its reader.
+    /// Cancel recovery and unpublish one temporary peer before external reader detachment.
     pub fn disconnect(&mut self, name: &str) -> bool {
         self.disconnect_mode(name, false)
     }
 
     /// Cancel recovery and unpublish one permanent peer, invalidating in-flight results.
     pub fn disconnect_permanent(&mut self, name: &str) -> bool {
-        let count = self.retries.len();
-        self.retries
-            .retain(|retry| retry.name != name || !retry.automatic);
-        let changed_retry = count != self.retries.len();
-        let changed_peer = self.disconnect_mode(name, true);
-        if changed_retry {
-            self.refresh_group_selections();
-        }
-        changed_peer || changed_retry
+        self.disconnect_mode(name, true)
     }
 
     fn disconnect_mode(&mut self, name: &str, permanent: bool) -> bool {
+        let retry_count = self.retries.len();
+        self.retries
+            .retain(|retry| retry.name != name || retry.automatic != permanent);
         let before = self.peers.len();
         self.peers
             .retain(|peer| peer.name != name || peer.permanent != permanent);
-        let changed = before != self.peers.len();
-        if changed {
+        let changed_peer = before != self.peers.len();
+        if changed_peer {
             self.revision = self.revision.wrapping_add(1);
+        }
+        let changed = changed_peer || retry_count != self.retries.len();
+        if changed {
             self.refresh_group_selections();
         }
         changed
@@ -810,8 +880,9 @@ impl LinkManager {
             .collect()
     }
 
-    /// Unpublish temporary links; returned identities require external stop/drain.
+    /// Cancel temporary recovery and unpublish links requiring external stop/drain.
     pub fn disconnect_temporary(&mut self) -> Vec<String> {
+        self.retries.retain(|retry| retry.automatic);
         let removed = self
             .peers
             .iter()
@@ -826,59 +897,65 @@ impl LinkManager {
 
     /// Unpublish permanent links and pause their retry intent, preserving temporary links.
     pub fn disconnect_permanent_all(&mut self) -> Vec<String> {
-        for retry in self.retries.iter_mut().filter(|retry| retry.automatic) {
-            retry.paused = true;
-            retry.outage_observed = false;
-            retry.attempt = None;
-        }
-        let mut removed = Vec::new();
-        let mut retained = Vec::with_capacity(self.peers.len());
-        for peer in std::mem::take(&mut self.peers) {
-            if !peer.permanent {
-                retained.push(peer);
-                continue;
-            }
-            removed.push(peer.name.clone());
-            self.retries.push(Retry {
-                name: peer.name,
-                mode: peer.mode,
-                automatic: true,
-                paused: true,
-                outage_observed: false,
-                due: 0,
-                delay: 0,
-                attempt: None,
-                blocked_topology: None,
-                group: peer.group,
-                group_member: peer.group_member,
-            });
-        }
-        self.peers = retained;
-        self.revision = self.revision.wrapping_add(1);
-        self.refresh_group_selections();
-        removed
+        self.disconnect_filtered(true, None)
     }
 
     /// Unpublish every link and pause original intent for explicit reconnect-all.
     pub fn disconnect_all(&mut self) -> Vec<String> {
-        self.pause_retries();
-        let mut removed = Vec::new();
-        for peer in self.peers.drain(..) {
-            removed.push(peer.name.clone());
-            self.retries.push(Retry {
-                name: peer.name,
-                mode: peer.mode,
-                automatic: peer.permanent,
-                paused: true,
-                outage_observed: false,
-                due: 0,
-                delay: 0,
-                attempt: None,
-                blocked_topology: None,
-                group: peer.group,
-                group_member: peer.group_member,
+        self.disconnect_filtered(false, None)
+    }
+
+    pub(crate) fn disconnect_filtered(
+        &mut self,
+        permanent_only: bool,
+        protocol: Option<ProtocolId>,
+    ) -> Vec<String> {
+        if protocol.is_some() && !permanent_only {
+            // A temporary account link can be dialed again explicitly after Disconnect All.
+            self.retries.retain(|retry| {
+                retry.automatic || !PeerIdentity::matches_protocol(&retry.name, protocol)
             });
         }
+        for retry in self.retries.iter_mut().filter(|retry| {
+            (!permanent_only || retry.automatic)
+                && PeerIdentity::matches_protocol(&retry.name, protocol)
+        }) {
+            retry.paused = true;
+            retry.outage_observed = false;
+            // An explicit reconnect-all keeps the original one-shot temporary dial.
+            retry.repeat_after_failure = retry.automatic;
+            if permanent_only || protocol.is_some() {
+                retry.attempt = None;
+            }
+        }
+        let mut removed = Vec::new();
+        let mut retained = Vec::with_capacity(self.peers.len());
+        for peer in self.peers.drain(..) {
+            if (permanent_only && !peer.permanent)
+                || !PeerIdentity::matches_protocol(&peer.name, protocol)
+            {
+                retained.push(peer);
+                continue;
+            }
+            removed.push(peer.name.clone());
+            if peer.permanent || protocol.is_none() {
+                self.retries.push(Retry {
+                    name: peer.name,
+                    mode: peer.mode,
+                    automatic: peer.permanent,
+                    repeat_after_failure: peer.permanent,
+                    paused: true,
+                    outage_observed: false,
+                    due: 0,
+                    delay: 0,
+                    attempt: None,
+                    blocked_topology: None,
+                    group: peer.group,
+                    group_member: peer.group_member,
+                });
+            }
+        }
+        self.peers = retained;
         self.revision = self.revision.wrapping_add(1);
         self.refresh_group_selections();
         removed

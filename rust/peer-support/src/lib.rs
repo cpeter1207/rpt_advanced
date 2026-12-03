@@ -1,5 +1,6 @@
 //! Shared host-side ownership and descriptor glue; no controller or codec algorithms.
 
+pub mod allstarlink;
 pub mod control;
 pub mod echolink;
 pub mod remote_ticket;

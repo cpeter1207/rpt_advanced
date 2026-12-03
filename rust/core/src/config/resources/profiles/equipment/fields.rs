@@ -73,16 +73,37 @@ const SENSOR_SOURCE: Fields = &[
     ("property", Rule::Value(property)),
 ];
 const INPUT_SOURCE: Fields = &[
-    ("type", Rule::Choice(&["gpiod", "interface"])),
+    (
+        "type",
+        Rule::Choice(&[
+            "gpiod",
+            "radio_interface_gpio",
+            "parallel",
+            "serial",
+            "interface",
+        ]),
+    ),
     ("device", Rule::Value(device)),
     ("line", Rule::Value(device)),
+    ("pin", Rule::Value(device)),
     ("node", Rule::Value(|v| v.as_str().map(Value::from))),
     ("property", Rule::Value(property)),
 ];
 const OUTPUT_SOURCE: Fields = &[
-    ("type", Rule::Choice(&["hwmon", "gpiod", "interface"])),
+    (
+        "type",
+        Rule::Choice(&[
+            "hwmon",
+            "gpiod",
+            "radio_interface_gpio",
+            "parallel",
+            "serial",
+            "interface",
+        ]),
+    ),
     ("device", Rule::Value(device)),
     ("line", Rule::Value(device)),
+    ("pin", Rule::Value(device)),
     ("channel", Rule::Value(device)),
     ("node", Rule::Value(|v| v.as_str().map(Value::from))),
     ("property", Rule::Value(property)),
@@ -114,6 +135,8 @@ pub(super) const SENSOR: Fields = &[
 ];
 pub(super) const INPUT: Fields = &[
     ("enabled", Rule::Bool),
+    ("allow_ports", Rule::Value(ports)),
+    ("deny_ports", Rule::Value(ports)),
     ("active_level", Rule::Choice(&["high", "low"])),
     ("dtmf_id", Rule::Value(selector)),
     (
@@ -126,6 +149,8 @@ pub(super) const INPUT: Fields = &[
 ];
 pub(super) const OUTPUT: Fields = &[
     ("enabled", Rule::Bool),
+    ("allow_ports", Rule::Value(ports)),
+    ("deny_ports", Rule::Value(ports)),
     ("active_level", Rule::Choice(&["high", "low"])),
     ("startup_state", Rule::Choice(&["on", "off"])),
     ("safe_state", Rule::Choice(&["on", "off"])),

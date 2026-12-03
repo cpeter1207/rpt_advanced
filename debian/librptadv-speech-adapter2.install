@@ -1,1 +1,5 @@
 usr/lib/*/rpt_advanced/librptadv_speech_adapter.so.2*
+usr/lib/*/rpt_advanced/sherpa/sherpa-speech
+usr/lib/*/rpt_advanced/sherpa/sherpa-runtime/*.so
+usr/share/rpt-advanced/voices/amy-low/*
+usr/lib/*/rpt_advanced/sherpa/espeak-ng-data

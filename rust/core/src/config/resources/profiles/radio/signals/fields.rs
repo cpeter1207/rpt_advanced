@@ -53,7 +53,13 @@ fn dcs(v: &Value) -> Option<Value> {
 const RX_SQUELCH: Fields = &[
     (
         "source",
-        Rule::Choice(&["dsp", "sound_chip_gpio", "parallel", "serial", "key_down"]),
+        Rule::Choice(&[
+            "dsp",
+            "radio_interface_gpio",
+            "parallel",
+            "serial",
+            "key_down",
+        ]),
     ),
     ("level", Rule::Unsigned(0, 999)),
     ("hysteresis", Rule::Unsigned(0, 32767)),
@@ -74,7 +80,7 @@ const RX_CTCSS: Fields = &[
         "source",
         Rule::Choice(&[
             "dsp",
-            "sound_chip_gpio",
+            "radio_interface_gpio",
             "parallel",
             "serial",
             "external",
@@ -122,7 +128,13 @@ const TX_PTT: Fields = &[
     ("timing", Rule::Object(TX_PTT_TIMING)),
     (
         "source",
-        Rule::Choice(&["sound_chip_gpio", "parallel", "serial", "none", "hamlib"]),
+        Rule::Choice(&[
+            "radio_interface_gpio",
+            "parallel",
+            "serial",
+            "none",
+            "hamlib",
+        ]),
     ),
     ("inverted", Rule::Bool),
     ("pin", Rule::Value(pins)),
@@ -141,7 +153,7 @@ const TX_CTCSS_TIMING: Fields = &[("hang_ms", Rule::Unsigned(0, 4294967295))];
 const TX_CTCSS_OUTPUT: Fields = &[
     (
         "source",
-        Rule::Choice(&["sound_chip_gpio", "parallel", "serial"]),
+        Rule::Choice(&["radio_interface_gpio", "parallel", "serial"]),
     ),
     ("inverted", Rule::Bool),
     ("pin", Rule::Value(pins)),
@@ -168,7 +180,7 @@ const TX_DCS_TURNOFF: Fields = &[
 const TX_DCS_OUTPUT: Fields = &[
     (
         "source",
-        Rule::Choice(&["sound_chip_gpio", "parallel", "serial"]),
+        Rule::Choice(&["radio_interface_gpio", "parallel", "serial"]),
     ),
     ("inverted", Rule::Bool),
     ("pin", Rule::Value(pins)),

@@ -8,6 +8,8 @@ use crate::{
     runtime::dtmf::{CommandProfile, MappedInput},
 };
 
+use std::borrow::Cow;
+
 /// Renderer inputs already resolved by the owning generation.
 pub struct CommandRenderers<'a> {
     /// Installed locale catalog used by the active station.
@@ -25,6 +27,23 @@ pub(super) struct CommandMessages {
     pub(super) port: super::super::MessagePortIdentity,
     selectors: std::collections::BTreeMap<String, String>,
 }
+impl CommandMessages {
+    fn recipe(&self, text: &str) -> Result<Cow<'_, crate::composition::Composition>, RuntimeError> {
+        self.fixed
+            .get(text)
+            .or_else(|| self.messages.recipes.get(text))
+            .map_or_else(
+                || {
+                    self.messages
+                        .compile_inline(text, crate::composition::MorseRequirement::Optional)
+                        .map(Cow::Owned)
+                        .map_err(|_| RuntimeError::Rejected)
+                },
+                |recipe| Ok(Cow::Borrowed(recipe)),
+            )
+    }
+}
+
 pub(super) struct PreparedCommands {
     profile: Arc<CommandProfile>,
     messages: CommandMessages,
@@ -208,13 +227,139 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
     }
 }
 
+/// Provenance and admission deadline for a cooperative command step.
+#[derive(Clone, Copy)]
+pub(super) struct ProgramStep<'a> {
+    pub(super) deadline: Option<u64>,
+    pub(super) ticket: Option<&'a super::super::scheduler::EventTicket>,
+    pub(super) rf_response: bool,
+}
+
 enum MessageTrigger<'a> {
     None,
+    Operator,
     Scheduled(&'a super::super::scheduler::EventTicket),
     Connection(&'a crate::link::PeerReply),
 }
 
 impl<A: Send, C: Send> RuntimeNode<A, C> {
+    pub(super) fn forecast_event_speech(
+        &self,
+        clock: RuntimeClock,
+    ) -> Vec<crate::media::SpeechSource> {
+        let (Some(source), Some(profile), Some(scheduler)) = (
+            &self.command_messages,
+            self.links.command_profile(),
+            &self.programs.scheduler,
+        ) else {
+            return Vec::new();
+        };
+        let language = &profile.language;
+        let catalog = &source.messages.catalog;
+        let mut speech = Vec::new();
+        for upcoming in scheduler.forecast_events(clock) {
+            let (Ok(mut values), Some(commands)) = (
+                self.message_values(clock, catalog),
+                language.macros.get(&upcoming.command.key),
+            ) else {
+                continue;
+            };
+            if !matches!(
+                capture_event_message(&upcoming, catalog, &mut values, clock),
+                Ok(true)
+            ) {
+                continue;
+            }
+            let mut stack = vec![commands.iter()];
+            let mut remaining = language.limits.max_actions;
+            while let Some(actions) = stack.last_mut() {
+                let Some(action) = actions.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let Some(left) = remaining.checked_sub(1) else {
+                    break;
+                };
+                remaining = left;
+                let text = match &action.action {
+                    Action::CallMacro(key) => {
+                        if stack.len() < language.limits.max_depth
+                            && let Some(commands) = language.macros.get(key)
+                        {
+                            stack.push(commands.iter());
+                        }
+                        continue;
+                    }
+                    Action::Message(text, _) => Some(text),
+                    Action::Link(link) if link.action == LinkAction::Message => {
+                        source.selectors.get(link.node.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(text) = text
+                    && let Ok(recipe) = source.recipe(text)
+                    && let Ok(program) = recipe.prepare(catalog, &values)
+                {
+                    speech.extend(program.primary.into_iter().filter_map(|item| item.speech));
+                }
+            }
+        }
+        speech
+    }
+
+    /// Determine whether an admitted action has an on-air response before a macro waits.
+    pub(super) fn action_expects_rf_reply(&self, action: &Action, source: &CommandSource) -> bool {
+        use crate::command_language::{Destination, HostAction};
+        use crate::controller::PlaybackDestination;
+        match action {
+            Action::Message(_, destination) => *destination != Destination::Peers,
+            Action::Host(HostAction::LinkStatus) => true,
+            Action::PhoneDial(_) | Action::Radio(RadioAction::Command(_)) => {
+                matches!(source, CommandSource::Receiver)
+            }
+            Action::Link(link) => match link.action {
+                LinkAction::Message => self.command_messages.as_ref().is_some_and(|messages| {
+                    messages
+                        .selectors
+                        .get(link.node.as_str())
+                        .and_then(|name| messages.recipe(name).ok())
+                        .is_some_and(|recipe| {
+                            recipe.settings_for(None).playback.destination
+                                != PlaybackDestination::Peers
+                        })
+                }),
+                LinkAction::SiteStatus => {
+                    let messages = &self.control.messages;
+                    let index = messages
+                        .site_selectors
+                        .get(link.node.as_str())
+                        .copied()
+                        .unwrap_or(messages.site_unavailable);
+                    messages.items[index]
+                        .playback()
+                        .is_none_or(|(policy, _)| policy.destination != PlaybackDestination::Peers)
+                }
+                LinkAction::Status
+                | LinkAction::FullStatus
+                | LinkAction::LastKeyed
+                | LinkAction::Time
+                | LinkAction::Monitor
+                | LinkAction::Transceive
+                | LinkAction::LocalMonitor
+                | LinkAction::PermanentMonitor
+                | LinkAction::PermanentTransceive
+                | LinkAction::PermanentLocalMonitor
+                | LinkAction::Disconnect
+                | LinkAction::DisconnectPermanent
+                | LinkAction::DisconnectAll
+                | LinkAction::DisconnectPermanentAll
+                | LinkAction::DisconnectNonPermanentAll => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn queue_command_message(
         &mut self,
         text: &str,
@@ -224,29 +369,22 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
         clock: RuntimeClock,
         trigger: MessageTrigger<'_>,
     ) -> Result<LinkEffect, RuntimeError> {
-        use crate::{composition::MorseRequirement, controller::PreparedMedia};
+        use crate::controller::PreparedMedia;
         let source = self
             .command_messages
             .as_ref()
             .ok_or(RuntimeError::Unavailable)?;
-        let compiled;
-        let recipe = if let Some(fixed) = source.fixed.get(text) {
-            fixed
-        } else if let Some(named) = source.messages.recipes.get(text) {
-            named
-        } else {
-            compiled = source
-                .messages
-                .compile_inline(text, MorseRequirement::Optional)
-                .map_err(|_| RuntimeError::Rejected)?;
-            &compiled
-        };
+        let recipe = source.recipe(text)?;
         if reply.as_ref().is_some_and(crate::link::PeerReply::ended) {
             return Err(RuntimeError::Rejected);
         }
         let settings = recipe.settings_for(None);
         let audience = audience.unwrap_or(settings.playback.destination);
         let phone = reply.as_ref().is_some_and(|r| r.phone_source().is_some());
+        let operator = matches!(trigger, MessageTrigger::Operator)
+            && reply.is_none()
+            && audience != crate::controller::PlaybackDestination::Peers;
+        let _wait = operator.then(|| self.control.telemetry.begin_operator_work());
         if (reply.is_none() || configured_audience && !phone)
             && audience == crate::controller::PlaybackDestination::Peers
             && !self
@@ -258,17 +396,31 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
         {
             return Ok(LinkEffect::None);
         }
+        let mut values = self.message_values(clock, &source.messages.catalog)?;
+        let warning_ticket = match &trigger {
+            MessageTrigger::Scheduled(ticket) if ticket.warning_boundary.is_some() => Some(*ticket),
+            _ => None,
+        };
+        let warning_remaining = warning_ticket
+            .and_then(|ticket| ticket.warning_boundary.as_ref())
+            .map(|boundary| {
+                u64::try_from(boundary.due.saturating_sub(clock.wall_seconds))
+                    .unwrap_or_default()
+                    .saturating_mul(1_000)
+                    .saturating_sub(u64::from(clock.wall_subsecond_ms))
+            });
+        match trigger {
+            MessageTrigger::None | MessageTrigger::Operator => {}
+            MessageTrigger::Scheduled(ticket) => {
+                if !capture_event_message(ticket, &source.messages.catalog, &mut values, clock)? {
+                    return Ok(LinkEffect::None);
+                }
+            }
+            MessageTrigger::Connection(reply) => values.event = self.command_message_event(reply),
+        }
         self.control.telemetry.reclaim().for_each(drop);
         if !phone && !self.control.telemetry.can_queue_status() {
             return Err(RuntimeError::Busy);
-        }
-        let mut values = self.message_values(clock, &source.messages.catalog)?;
-        match trigger {
-            MessageTrigger::None => {}
-            MessageTrigger::Scheduled(ticket) => {
-                capture_event_message(ticket, &source.messages.catalog, &mut values)?;
-            }
-            MessageTrigger::Connection(reply) => values.event = self.command_message_event(reply),
         }
         let program = recipe
             .prepare(&source.messages.catalog, &values)
@@ -288,19 +440,45 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
         }
         let mut policy = settings.playback;
         policy.destination = audience;
+        let mut delivery = settings.delivery;
+        if let Some(remaining_ms) = warning_remaining {
+            delivery.maximum_wait_ms = delivery.maximum_wait_ms.min(remaining_ms);
+            // After its boundary a warning is obsolete, even as a Morse reply.
+            delivery.expiry = crate::controller::PoliteExpiry::Skip;
+        }
         let deadline = self
             .control
             .activity
             .current_sample()
-            .saturating_add(settings.delivery.maximum_wait_ms.saturating_mul(48));
+            .saturating_add(delivery.maximum_wait_ms.saturating_mul(48));
+        let stream = if let Some(ticket) = warning_ticket {
+            self.control
+                .telemetry
+                .prepare_warning(
+                    crate::controller::WarningRecipe {
+                        composition: recipe.into_owned(),
+                        ticket: ticket.clone(),
+                    },
+                    stream,
+                    clock.wall_seconds,
+                )
+                .map_err(|_| RuntimeError::Preparation)?
+        } else {
+            stream
+        };
         let prepared = PreparedMedia::new_stream(stream)
             .map_err(|_| RuntimeError::Preparation)?
             .with_playback_policy(policy)
-            .with_delivery(deadline, settings.delivery);
+            .with_delivery(deadline, delivery);
         let prepared = if configured_audience {
             prepared.wait_for_unkey(reply)
         } else {
             prepared.reply_to(reply)
+        };
+        let prepared = if operator {
+            prepared.with_command_response()
+        } else {
+            prepared
         };
         self.control
             .telemetry
@@ -308,13 +486,52 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
             .then_some(LinkEffect::None)
             .ok_or(RuntimeError::Busy)
     }
+    pub(super) fn refresh_warning(
+        &mut self,
+        warning: &crate::controller::WarningRecipe,
+        initial: Option<Box<dyn crate::audio::PcmStreamReader>>,
+        clock: RuntimeClock,
+    ) -> Result<Box<dyn crate::audio::PcmStreamReader>, RuntimeError> {
+        if warning
+            .ticket
+            .warning_boundary
+            .as_ref()
+            .is_some_and(|boundary| clock.wall_seconds >= boundary.due)
+        {
+            return Err(RuntimeError::Rejected);
+        }
+        if let Some(stream) = initial {
+            return Ok(stream);
+        }
+        let catalog = &self
+            .command_messages
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable)?
+            .messages
+            .catalog;
+        let mut values = self.message_values(clock, catalog)?;
+        if !capture_event_message(&warning.ticket, catalog, &mut values, clock)? {
+            return Err(RuntimeError::Rejected);
+        }
+        let program = warning
+            .composition
+            .prepare(catalog, &values)
+            .map_err(|_| RuntimeError::Preparation)?;
+        self.control
+            .media_session
+            .as_mut()
+            .ok_or(RuntimeError::Unavailable)?
+            .register_program(program, true)
+            .map_err(|_| RuntimeError::Preparation)
+    }
 }
 
 fn capture_event_message(
     ticket: &super::super::scheduler::EventTicket,
     catalog: &MessageCatalog,
     values: &mut super::super::MessageValueSnapshot,
-) -> Result<(), RuntimeError> {
+    clock: RuntimeClock,
+) -> Result<bool, RuntimeError> {
     use super::super::scheduler::EventWork;
     let kind = match ticket.kind {
         EventWork::Start => "start",
@@ -329,21 +546,19 @@ fn capture_event_message(
         peer_callsign: None,
     });
     let Some(boundary) = &ticket.warning_boundary else {
-        return Ok(());
+        return Ok(true);
     };
-    let seconds = boundary
-        .due
-        .saturating_sub(ticket.observed.wall_seconds)
-        .max(0) as u64;
-    let Some((civil, _)) = ticket.observed.civil else {
-        return Ok(());
-    };
-    let duration = catalog
-        .format_duration(seconds, civil)
+    let seconds = boundary.due.saturating_sub(clock.wall_seconds);
+    if seconds <= 0 {
+        return Ok(false);
+    }
+    let mut duration = catalog
+        .format_duration(seconds as u64, values.civil)
         .map_err(|_| RuntimeError::Preparation)?;
+    duration.tts = format!("\u{2068}{}\u{2069}", duration.tts);
     values.time_remaining = Some(MessageArgument::Forms(duration.clone()));
     let Some((target, connecting)) = &boundary.route else {
-        return Ok(());
+        return Ok(true);
     };
     let target = target.as_str();
     values.capture_builtin(&Message::ScheduledLinkChange {
@@ -364,7 +579,7 @@ fn capture_event_message(
             morse: target.to_owned(),
         }),
     );
-    Ok(())
+    Ok(true)
 }
 
 // A generic warning can name one unambiguous authored route. Dynamic expansion
@@ -438,6 +653,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             source: CommandSource::Management(principal.into()),
             generation: node.command_work().ok_or(RuntimeError::Rejected)?,
             requires_grant: false,
+            authorization: None,
         };
         let invocation = action
             .admit(&context, false)
@@ -471,6 +687,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             let permit = super::super::dtmf::ActionPermit {
                 source: invocation.context.source,
                 receiver: false,
+                rf_response: false,
                 generation: invocation.context.generation,
                 grant: None,
                 reply: None,
@@ -516,6 +733,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     generation: token.generation.clone(),
                     source: token.source.clone(),
                     requires_grant: token.grant.is_some(),
+                    authorization: None,
                 }
             }
             Some(_) => return Err(RuntimeError::Rejected),
@@ -524,6 +742,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 generation: active,
                 source: CommandSource::Host,
                 requires_grant: false,
+                authorization: None,
             },
         };
         self.dispatch_action(
@@ -535,10 +754,50 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 origin: ParameterOrigin::Typed,
             },
             clock,
-            permit
-                .and_then(|p| p.deadline)
-                .map(|deadline| (deadline, None)),
+            permit.map(|permit| ProgramStep {
+                deadline: permit.deadline,
+                ticket: None,
+                rf_response: permit.rf_operator(),
+            }),
         )
+    }
+
+    /// Inspect just the two private-menu control commands against the current port binding.
+    /// Authentication digits must never reach the ordinary operational command dispatcher.
+    pub fn voice_menu_command(
+        &mut self,
+        local: &str,
+        digits: &str,
+        reply: Option<&crate::link::PeerReply>,
+        now: u64,
+    ) -> Option<bool> {
+        let node = self.node(local)?;
+        let profile = node.links.command_profile()?.clone();
+        let complete = profile.language.match_completed(digits)?;
+        if complete.mapping.phone_only && reply.is_none() {
+            return None;
+        }
+        if complete.mapping.protected {
+            // Use the already-admitted source's unlock state; mailbox access is independent.
+            let source = reply.map_or(CommandSource::Receiver, |reply| CommandSource::Connection {
+                origin: reply
+                    .phone_source()
+                    .expect("exact phone source")
+                    .call_id()
+                    .to_string(),
+                reply: reply.clone(),
+            });
+            if !node.links.command_source(&source)?.admin_unlocked(now) {
+                return None;
+            }
+        }
+        if complete.voice_exit() {
+            Some(true)
+        } else if reply.is_some() && complete.phone_attach() {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     /// Admit a consumed DTMF buffer against its exact current generation, scope, source and grant.
@@ -590,25 +849,36 @@ impl<A: Send, C: Send> Runtime<A, C> {
             generation: node.command_work().ok_or(RuntimeError::Rejected)?,
             source,
             requires_grant: false,
+            authorization: None,
         };
         let commands = node
             .links
             .command_source(&context.source)
             .ok_or(RuntimeError::Rejected)?;
-        let invocation = input
-            .profile
-            .language
-            .match_completed(&input.symbols)
-            .ok_or(RuntimeError::Rejected)?
-            .admit(
-                &context,
-                commands.admin_unlocked(clock.now_ms),
-                commands.radio_enabled(),
-                false,
-            )
-            .map_err(|_| RuntimeError::Rejected)?;
+        let invocation = if input.returns_to_phone_menu() {
+            context.recheck(false).map_err(|_| RuntimeError::Rejected)?;
+            Invocation {
+                context,
+                action: Action::VoiceMenu { exit: false },
+                parameter: None,
+                origin: ParameterOrigin::Dtmf,
+            }
+        } else {
+            input
+                .profile
+                .language
+                .match_completed(&input.symbols)
+                .ok_or(RuntimeError::Rejected)?
+                .admit(
+                    &context,
+                    commands.admin_unlocked(clock.now_ms),
+                    commands.radio_enabled(),
+                    false,
+                )
+                .map_err(|_| RuntimeError::Rejected)?
+        };
         let specific = match &invocation.action {
-            Action::PadTest | Action::Message(..) => true,
+            Action::PadTest | Action::Message(..) | Action::VoiceMenu { .. } => true,
             Action::Link(command) => command.action == LinkAction::Message,
             _ => false,
         };
@@ -622,7 +892,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         local: &str,
         invocation: Invocation,
         clock: RuntimeClock,
-        sequence: Option<(u64, Option<&super::super::scheduler::EventTicket>)>,
+        sequence: Option<ProgramStep<'_>>,
     ) -> Result<LinkEffect, RuntimeError> {
         let node = self.node(local).ok_or(RuntimeError::MissingNode)?;
         if node
@@ -645,9 +915,18 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .context
             .recheck(grant)
             .map_err(|_| RuntimeError::Rejected)?;
+        let dtmf = invocation.origin == ParameterOrigin::Dtmf;
+        let operator = sequence.map_or_else(
+            || {
+                matches!(source, CommandSource::Receiver)
+                    || dtmf && matches!(source, CommandSource::Management(_))
+            },
+            |step| step.rf_response,
+        );
         let mut permit = super::super::dtmf::ActionPermit {
             source: source.clone(),
             receiver: matches!(source, CommandSource::Receiver),
+            rf_response: operator,
             reply: match source {
                 CommandSource::Connection { reply, .. } => Some(reply.clone()),
                 _ => None,
@@ -663,26 +942,48 @@ impl<A: Send, C: Send> Runtime<A, C> {
             } else {
                 None
             },
-            deadline: sequence.map(|(deadline, _)| deadline),
+            deadline: sequence.and_then(|step| step.deadline),
         };
-        let message_trigger = match (sequence.and_then(|(_, ticket)| ticket), source) {
+        let message_trigger = match (sequence.and_then(|step| step.ticket), source) {
             (Some(ticket), _) => MessageTrigger::Scheduled(ticket),
             (None, CommandSource::Connection { reply, .. }) => MessageTrigger::Connection(reply),
+            (None, _) if operator => MessageTrigger::Operator,
             (None, _) => MessageTrigger::None,
         };
-        let dtmf = invocation.origin == ParameterOrigin::Dtmf;
         let mut op = match invocation.action {
+            Action::VoiceMenu { exit } => {
+                let actual = matches!(source, CommandSource::Receiver)
+                    || permit
+                        .reply
+                        .as_ref()
+                        .is_some_and(|reply| reply.phone_authenticated());
+                if !dtmf || sequence.is_some() || !actual {
+                    return Err(RuntimeError::Rejected);
+                }
+                return Ok(LinkEffect::VoiceMenu(exit, permit));
+            }
             Action::PhoneDial(number) => {
                 if !Action::permits_outgoing_phone(source) {
                     return Err(RuntimeError::Rejected);
                 }
                 return Ok(LinkEffect::PhoneDial(number, permit));
             }
-            Action::PhoneHangup => {
+            Action::PhoneHangup(target) => {
                 if !Action::permits_outgoing_phone(source) {
                     return Err(RuntimeError::Rejected);
                 }
-                return Ok(LinkEffect::PhoneHangup(permit));
+                return Ok(LinkEffect::PhoneHangup(target, permit));
+            }
+            Action::ScopedLinks(action, link_type) => {
+                let mut operation = DigitOperation::new(
+                    Command {
+                        action,
+                        node: String::new(),
+                    },
+                    None,
+                );
+                operation.link_type = Some(link_type);
+                operation
             }
             Action::Link(c) => {
                 let target = if matches!(
@@ -714,6 +1015,14 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     },
                     None,
                 )
+            }
+            Action::Service(command) => {
+                // Injected digits also decode as DTMF, but run inside a command sequence.
+                if !dtmf || sequence.is_some() || !grant {
+                    return Err(RuntimeError::Rejected);
+                }
+                permit.grant = Some(commands.ok_or(RuntimeError::Rejected)?.grant_deadline());
+                return Ok(LinkEffect::Service(command, permit));
             }
             Action::Site(command) => {
                 if !matches!(
@@ -754,14 +1063,19 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 ));
             }
             Action::Host(crate::command_language::HostAction::LinkStatus) => {
-                return Ok(LinkEffect::Telemetry(
+                let effect = LinkEffect::Telemetry(
                     LinkAction::Status,
                     match source {
                         CommandSource::Connection { reply, .. } => Some(reply.clone()),
                         CommandSource::Receiver | CommandSource::Management(_) => None,
                         _ => return Err(RuntimeError::Unavailable),
                     },
-                ));
+                );
+                return Ok(if operator {
+                    effect.for_rf_operator()
+                } else {
+                    effect
+                });
             }
             Action::Mute(crate::command_language::MuteTarget::Port) => {
                 node.control
@@ -787,6 +1101,18 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 }
                 return Ok(LinkEffect::None);
             }
+            Action::SetTelemetryEnabled {
+                kind,
+                name,
+                enabled,
+            } => {
+                return node
+                    .control
+                    .telemetry
+                    .set_automatic_telemetry(kind, &name, enabled)
+                    .then_some(LinkEffect::None)
+                    .ok_or(RuntimeError::Rejected);
+            }
             Action::Pause(_) | Action::ExecuteDtmf(_) => {
                 return node
                     .enqueue_single(invocation, clock.now_ms)
@@ -794,7 +1120,13 @@ impl<A: Send, C: Send> Runtime<A, C> {
             }
             Action::CallMacro(key) => {
                 return node
-                    .enqueue_program(key, invocation.context, clock.now_ms, permit.deadline)
+                    .enqueue_program(
+                        key,
+                        invocation.context,
+                        clock.now_ms,
+                        permit.deadline,
+                        operator,
+                    )
                     .map(LinkEffect::CommandQueued);
             }
             Action::Message(name, destination) => {
@@ -887,7 +1219,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     }
                     self.echo_response_requested(local, reply, clock.now_ms);
                 }
-                self.queue_link_rejection(local, &peer, reply, message)?;
+                self.queue_link_rejection_response(local, &peer, reply, message, operator)?;
                 return Ok(if sequence.is_none() {
                     LinkEffect::SpecificReplyQueued
                 } else {
@@ -905,6 +1237,8 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 .cloned()
                 .ok_or(RuntimeError::Rejected)?;
             node.queue_command_message(&name, None, true, reply, clock, message_trigger)
+        } else if operator {
+            Ok(result.for_rf_operator())
         } else {
             Ok(result)
         }

@@ -2,6 +2,7 @@
 
 /// Native Fluent parsing and composition boundaries for modular configuration.
 pub mod patterns;
+mod prewarm;
 /// Configuration preparation of native Fluent locale overlays.
 pub mod projection;
 
@@ -25,6 +26,19 @@ const ADMIN_DIRS: [&str; 2] = [
     "/etc/asterisk/rpt_advanced/messages",
 ];
 pub(crate) const MAX_MESSAGE_BYTES: usize = 127;
+/// Count audible source bytes without charging internal speech-assembly separators.
+pub(crate) fn speech_text_bytes(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{2062}' | '\u{2063}' | '\u{2066}' | '\u{2067}' | '\u{2068}' | '\u{2069}'
+            )
+        })
+        .map(char::len_utf8)
+        .sum()
+}
+
 const ATTRIBUTES: [&str; 3] = ["text", "tts", "morse"];
 const REQUIRED_IDS: &[&str] = &[
     "remote-applied",
@@ -57,6 +71,9 @@ const REQUIRED_IDS: &[&str] = &[
     "remote-command-unsupported",
     "dtmf-macro-stopped",
     "phone-authentication",
+    "voice-menu",
+    "voice-announcement-choice",
+    "voice-unread",
     "operation-result",
     "phone-dial-failure",
     "echo-peer-identity",
@@ -86,6 +103,31 @@ pub enum Message<'a> {
     PhoneAuthentication {
         /// Login/result stage; no caller-supplied digits can enter the catalog.
         prompt: PhoneAuthenticationPrompt,
+    },
+    /// Credential-free RF or telephone voice navigation prompt.
+    VoiceMenu {
+        /// Menu stage.
+        prompt: VoicePrompt,
+        /// Localized name of the active DTMF terminator.
+        terminator: &'a str,
+        /// Localized name of the first digit in the Back command.
+        back: &'a str,
+    },
+    /// Name and operations of a periodic announcement.
+    VoiceAnnouncementChoice {
+        /// Configured display name.
+        name: &'a str,
+        /// Localized name of the active DTMF terminator.
+        terminator: &'a str,
+        /// Localized name of the first digit in the Back command.
+        back: &'a str,
+    },
+    /// Current count for a configured mailbox owner's call sign.
+    VoiceUnread {
+        /// Localized station identity.
+        callsign: &'a str,
+        /// Number of unread messages.
+        count: usize,
     },
     /// Fixed outcome of a local or caller command without supplied digits or credentials.
     OperationResult {
@@ -233,6 +275,81 @@ pub enum PhoneAuthenticationPrompt {
     Unavailable,
     /// Credential-free failure of the exact caller's requested operation.
     Failed,
+}
+
+/// Voice menu stages with no caller-supplied values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePrompt {
+    /// Ask for a valid mailbox number.
+    Mailbox,
+    /// Ask for a valid PIN.
+    Pin,
+    /// Authentication failed.
+    Retry,
+    /// List the currently authorized menu choices.
+    Menu {
+        /// Mailbox inbox and deposit access.
+        voice: bool,
+        /// Announcement recording access.
+        announcement: bool,
+        /// The caller may select the same account's reverse patch.
+        phone: bool,
+    },
+    /// Select Inbox or Saved.
+    Folders,
+    /// Choose an inbox operation.
+    Inbox,
+    /// No further messages in the selected folder.
+    Empty,
+    /// Identify the recipient mailbox.
+    Destination,
+    /// Record one local receive burst.
+    RecordRf,
+    /// Record until the telephone end key.
+    RecordPhone,
+    /// Review a finished private telephone recording before delivery.
+    Review {
+        /// Sending voicemail, as opposed to saving a periodic announcement.
+        send: bool,
+    },
+    /// Confirm that a recording or inbox change was stored.
+    Saved,
+    /// Quota prevented a deposit.
+    Full,
+    /// Authenticated action failed or unavailable.
+    Unavailable,
+    /// Ask for the positive announcement interval.
+    Interval,
+    /// Ask for the existing announcement number or zero to create.
+    Announcement,
+}
+
+impl VoicePrompt {
+    /// The private submenu Back key sequence, before the terminator.
+    pub fn back_command(terminator: char) -> &'static str {
+        if terminator == '*' { "#0" } else { "*0" }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Mailbox => "mailbox",
+            Self::Pin => "pin",
+            Self::Retry => "retry",
+            Self::Menu { .. } => "menu",
+            Self::Folders => "folders",
+            Self::Inbox => "inbox",
+            Self::Empty => "empty",
+            Self::Destination => "destination",
+            Self::RecordRf => "record-rf",
+            Self::RecordPhone => "record-phone",
+            Self::Review { .. } => "review",
+            Self::Saved => "saved",
+            Self::Full => "full",
+            Self::Unavailable => "unavailable",
+            Self::Interval => "interval",
+            Self::Announcement => "announcement",
+        }
+    }
 }
 
 /// Generic operation outcomes returned only to the command source.
@@ -422,6 +539,16 @@ pub struct MessageCatalog {
 }
 
 impl MessageCatalog {
+    pub(crate) fn speech_is_english(&self) -> bool {
+        self.overlays
+            .last()
+            .unwrap_or(&self.english)
+            .bundle
+            .locales
+            .first()
+            .is_some_and(|locale| locale.language.as_str() == "en")
+    }
+
     /// Validation issues in the optional locale overlay; bad attributes use English fallback.
     pub fn translation_warnings(&self) -> &[String] {
         &self.translation_warnings
@@ -527,6 +654,83 @@ impl MessageCatalog {
     /// Format three RF variants, falling back independently to English per attribute.
     pub fn format(&self, message: &Message<'_>) -> Result<MessageForms, CatalogError> {
         self.format_attributes(message.id(), |_| message.args())
+    }
+
+    /// Spell the callsign in speech while preserving its ordinary spelling in Morse and text.
+    pub(crate) fn format_voice_unread(
+        &self,
+        callsign: &str,
+        spoken_callsign: &str,
+        count: usize,
+    ) -> Result<MessageForms, CatalogError> {
+        self.format_attributes("voice-unread", |attribute| {
+            let mut args = FluentArgs::new();
+            args.set(
+                "callsign",
+                if attribute == "tts" {
+                    spoken_callsign
+                } else {
+                    callsign
+                },
+            );
+            args.set("count", count);
+            args
+        })
+    }
+
+    /// Resolve the keypad labels shared by menu rendering and speech prewarming.
+    pub(crate) fn voice_menu_keys(
+        &self,
+        terminator: char,
+    ) -> Result<(MessageForms, MessageForms), CatalogError> {
+        let back = char::from(VoicePrompt::back_command(terminator).as_bytes()[0]);
+        Ok((
+            self.format(&Message::DtmfSymbol { symbol: terminator })?,
+            self.format(&Message::DtmfSymbol { symbol: back })?,
+        ))
+    }
+
+    /// Resolve the fixed menu phrases for the active keypad and speech cache.
+    pub(crate) fn voice_menu_warmup(&self, symbol: char) -> Vec<String> {
+        let Ok((terminator, back)) = self.voice_menu_keys(symbol) else {
+            return Vec::new();
+        };
+        use VoicePrompt::*;
+        let prompts = [
+            Mailbox,
+            Pin,
+            Retry,
+            Folders,
+            Inbox,
+            Empty,
+            Destination,
+            RecordRf,
+            RecordPhone,
+            Review { send: true },
+            Review { send: false },
+            Saved,
+            Full,
+            Unavailable,
+            Interval,
+            Announcement,
+        ]
+        .into_iter()
+        .chain((1_u8..8).map(|abilities| Menu {
+            voice: abilities & 1 != 0,
+            announcement: abilities & 2 != 0,
+            phone: abilities & 4 != 0,
+        }));
+        prompts
+            .filter_map(|prompt| {
+                self.format(&Message::VoiceMenu {
+                    prompt,
+                    terminator: &terminator.tts,
+                    back: &back.tts,
+                })
+                .ok()
+            })
+            .map(|forms| forms.tts)
+            .collect()
     }
 
     /// Format the configured EchoLink identity in the normal local connection
@@ -760,7 +964,12 @@ impl MessageCatalog {
                     if text.contains('\0') {
                         return None;
                     }
-                    if text.len() > maximum(attribute) {
+                    let length = if attribute == "tts" {
+                        speech_text_bytes(&text)
+                    } else {
+                        text.len()
+                    };
+                    if length > maximum(attribute) {
                         too_long = true;
                         None
                     } else {
@@ -962,6 +1171,9 @@ impl Message<'_> {
         match self {
             Self::PhoneDialFailure { .. } => "phone-dial-failure",
             Self::PhoneAuthentication { .. } => "phone-authentication",
+            Self::VoiceMenu { .. } => "voice-menu",
+            Self::VoiceAnnouncementChoice { .. } => "voice-announcement-choice",
+            Self::VoiceUnread { .. } => "voice-unread",
             Self::OperationResult { .. } => "operation-result",
             Self::DtmfMacroStopped => "dtmf-macro-stopped",
             Self::PadTestEmpty => "pad-test-empty",
@@ -1046,6 +1258,46 @@ impl Message<'_> {
                         OperationResult::CallerUnmuted => "unmuted",
                     },
                 );
+            }
+            Self::VoiceMenu {
+                prompt,
+                terminator,
+                back,
+            } => {
+                args.set("state", prompt.key());
+                args.set("terminator", *terminator);
+                args.set("back", *back);
+                if let VoicePrompt::Review { send } = prompt {
+                    args.set("review_action", if *send { "send" } else { "save" });
+                }
+                let VoicePrompt::Menu {
+                    voice,
+                    announcement,
+                    phone,
+                } = *prompt
+                else {
+                    return args;
+                };
+                for (key, allowed) in [
+                    ("voice", voice),
+                    ("announcement", announcement),
+                    ("phone", phone),
+                ] {
+                    args.set(key, if allowed { "shown" } else { "hidden" });
+                }
+            }
+            Self::VoiceAnnouncementChoice {
+                name,
+                terminator,
+                back,
+            } => {
+                args.set("name", *name);
+                args.set("terminator", *terminator);
+                args.set("back", *back);
+            }
+            Self::VoiceUnread { callsign, count } => {
+                args.set("callsign", *callsign);
+                args.set("count", *count);
             }
             Self::PhoneAuthentication { prompt } => {
                 args.set(
@@ -1271,6 +1523,24 @@ fn required_sample_args(id: &str) -> FluentArgs<'static> {
         "operation-result" => args.set("result", "failed"),
         "phone-authentication" => {
             args.set("state", "login");
+        }
+        "voice-menu" => {
+            args.set("state", "menu");
+            args.set("voice", "shown");
+            args.set("phone", "shown");
+            args.set("announcement", "shown");
+            args.set("terminator", "pound");
+            args.set("back", "star");
+            args.set("review_action", "send");
+        }
+        "voice-announcement-choice" => {
+            args.set("name", "Test announcement");
+            args.set("terminator", "pound");
+            args.set("back", "star");
+        }
+        "voice-unread" => {
+            args.set("callsign", "K1ABC");
+            args.set("count", 2);
         }
         "echo-peer-identity" => {
             args.set("mode", "both");

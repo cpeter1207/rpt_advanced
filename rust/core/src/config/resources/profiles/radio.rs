@@ -12,9 +12,10 @@ macro_rules! choices {
     }
 }
 mod claims;
+mod equipment;
 mod inputs;
 mod remote;
-pub use remote::{RemoteAccess, RemoteBackend, RemotePolicy, RemoteSettings};
+pub use remote::{RemoteAccess, RemoteBackend, RemoteParallelModel, RemotePolicy, RemoteSettings};
 mod signals;
 pub use signals::*;
 mod memories;
@@ -174,6 +175,15 @@ impl ResolvedRadioProfiles {
 impl ModularCandidate<'_> {
     /// Resolve radio resources for every registered port.
     pub fn resolve_radio_profiles(&self) -> Result<ResolvedRadioProfiles, RadioProfileError> {
+        self.resolve_radio_profiles_with_devices(&Default::default(), |a, b| a == b)
+    }
+
+    /// Resolve physical radio bindings using the same site device settings as general-purpose I/O.
+    pub fn resolve_radio_profiles_with_devices(
+        &self,
+        devices: &super::devices::EquipmentDevices,
+        same_device: impl Fn(&str, &str) -> bool,
+    ) -> Result<ResolvedRadioProfiles, RadioProfileError> {
         let registry = self.registry();
         let site = ResourceScope::Site(registry.site_id());
         let mut local = BTreeMap::new();
@@ -242,10 +252,10 @@ impl ModularCandidate<'_> {
         let site_settings = self.radio_settings(
             site,
             &local,
-            &mut site_warnings,
-            &mut site_diagnostics,
+            (&mut site_warnings, &mut site_diagnostics),
             Some(&mut partial_site_scans),
             &mut band_sources,
+            (devices, &same_device),
         );
         let mut device_claims = BTreeMap::new();
         let mut ports = BTreeMap::new();
@@ -255,10 +265,10 @@ impl ModularCandidate<'_> {
             let settings = self.radio_settings(
                 scope,
                 &local,
-                &mut warnings,
-                &mut diagnostics,
+                (&mut warnings, &mut diagnostics),
                 None,
                 &mut band_sources,
+                (devices, &same_device),
             );
             if let Some(error) = diagnostics.into_iter().next() {
                 return Err(error);
@@ -320,11 +330,16 @@ impl ModularCandidate<'_> {
         &self,
         scope: ResourceScope,
         local: &BTreeMap<ResourceId, NormalizedProfileResource>,
-        warnings: &mut Vec<CandidateWarning>,
-        diagnostics: &mut Vec<RadioProfileError>,
+        diagnostics: (&mut Vec<CandidateWarning>, &mut Vec<RadioProfileError>),
         partial_site_scans: Option<&mut BTreeMap<String, PartialSiteScan>>,
         band_sources: &mut BandSources,
+        devices: (
+            &super::devices::EquipmentDevices,
+            &impl Fn(&str, &str) -> bool,
+        ),
     ) -> RadioSettings {
+        let (warnings, diagnostics) = diagnostics;
+        let (devices, same_device) = devices;
         let registry = self.registry();
         let site = ResourceScope::Site(registry.site_id());
         let site_only = scope == site;
@@ -410,7 +425,42 @@ impl ModularCandidate<'_> {
             });
             remote.enabled = true;
         }
-        let default_ptt = if !remote.enabled && interface.audio.exact_alsa_pcm() {
+        let parallel_model = remote.active_parallel_model();
+        let mut conflicting_parallel_device = false;
+        if remote.backend == Some(RemoteBackend::Parallel) {
+            let interface_inputs = inputs(ResourceKind::Interface);
+            let device = interface_inputs
+                .get(&["parallel", "device"])
+                .and_then(|v| v.as_str());
+            if let (Some(model), Some(rig_device)) =
+                (parallel_model, remote.parallel_device.as_ref())
+            {
+                conflicting_parallel_device = device.is_some_and(|device| device != rig_device);
+                if let Err(error) = claims::select_parallel_device(
+                    &mut interface.parallel,
+                    model,
+                    rig_device,
+                    conflicting_parallel_device,
+                    owner,
+                ) {
+                    diagnostics.push(error);
+                }
+            }
+            if remote.parallel_device.is_none()
+                && remote::fields::parallel_device_path(&interface.parallel.device)
+            {
+                remote.parallel_device = Some(interface.parallel.device.clone());
+            }
+        }
+        if let Some(model) = parallel_model
+            && let Err(error) = claims::prepare_parallel_rig(&mut interface.parallel, model, owner)
+        {
+            diagnostics.push(error);
+        }
+        interface.apply_device_settings(devices, same_device);
+        let default_ptt = if parallel_model == Some(RemoteParallelModel::Rtx) {
+            SignalSource::Parallel
+        } else if !remote.enabled && interface.audio.exact_alsa_pcm() {
             SignalSource::NoActuator
         } else {
             SignalSource::SoundChipGpio
@@ -432,7 +482,13 @@ impl ModularCandidate<'_> {
         } else {
             &mut interface
         };
-        if let Err(error) = claims::apply(wiring, &signals, owner) {
+        if let Err(error) = claims::apply(
+            wiring,
+            &signals,
+            parallel_model,
+            conflicting_parallel_device,
+            owner,
+        ) {
             diagnostics.push(error);
         }
         let scan_lists = memories::scans(

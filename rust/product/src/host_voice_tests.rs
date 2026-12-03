@@ -1,0 +1,220 @@
+use super::*;
+use crate::{
+    fixture::station::{self, LOCAL, SITE},
+    host::tests::{clock, services},
+    link::session::tests::{Input, private_phone_peer_on},
+    management::{access::AccessProvisioning, native::AccountCredentials},
+    media::text::tests::{SpeechFixture, preparer},
+    phone::PhoneLogin,
+};
+use serde_json::json;
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixListener,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+const OWNER: &str = "d9b08a5d-d8e7-4dc7-a429-fc1cb9081180";
+
+fn keypad(host: &mut Host, source: &PhoneSource, now: &mut RuntimeClock, digits: &str) {
+    for digit in digits.chars() {
+        now.now_ms += 1;
+        assert!(host.private_voice_phone_digit(source, digit, now.now_ms, *now));
+    }
+}
+
+#[track_caller]
+fn until(host: &mut Host, now: &mut RuntimeClock, condition: impl Fn(&Host) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !condition(host) {
+        assert!(
+            Instant::now() < deadline,
+            "phone IVR fixture did not advance"
+        );
+        now.now_ms += 1;
+        host.pump_voice(*now);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn phone_ivr_recording_review_does_not_publish_until_send() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let directory = std::env::temp_dir().join(format!(
+        "rpt-ivr-review-{}",
+        rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+    ));
+    let store = Arc::new(VoiceStore::open(directory.join("voice"), Default::default()).unwrap());
+    let socket = directory.join("accounts");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let access = Access::new(
+        serde_json::from_value::<AccessProvisioning>(json!({
+            "account_socket":socket, "issuer":"https://fixture.local"
+        }))
+        .unwrap(),
+    );
+    let shutdown = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !shutdown.load(Ordering::Acquire) {
+                let Ok((mut peer, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let mut input = Vec::new();
+                peer.read_to_end(&mut input).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&input).unwrap();
+                assert_eq!(request["id"], OWNER);
+                peer.write_all(
+                    &serde_json::to_vec(&json!({"result":{
+                        "account_id":OWNER, "username":"operator", "managed":true, "enabled":true,
+                        "effective_grants":[{"permission":"voice_messaging"}]
+                    }}))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        });
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop = Stop(&shutdown);
+        let configuration = station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::TelemetrySettings,
+                    "",
+                    json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Mailbox,
+                    "100",
+                    json!({"first_name":"Radio","callsign":"N0TEST","owner_account":OWNER}),
+                ),
+            ],
+        );
+        let port: ResourceId = LOCAL.parse().unwrap();
+        let scope = ResourceScope::Port(port);
+        let mailbox = configuration.runtime().scopes[&scope].mailboxes.effective["100"]
+            .binding
+            .id;
+        let pin = rpt_advanced_core::config::hash_mailbox_pin("1234", &[3; 16]).unwrap();
+        let version = "ff000000-0000-4000-8000-000000000001".parse().unwrap();
+        let credentials =
+            AccountCredentials::fixture(&[(mailbox, CredentialSlot::Pin, version, pin.as_bytes())]);
+        let speech = Arc::<SpeechFixture>::default();
+        let mut now = clock();
+        let mut host = Host::fixture_start_with_credentials(
+            configuration,
+            preparer(Arc::clone(&speech)),
+            services(),
+            Instant::now(),
+            now,
+            None,
+            credentials,
+        )
+        .unwrap();
+        host.install_voice_services(Arc::clone(&store), Some(Arc::new(access)));
+
+        let (phone, state) = private_phone_peer_on(LOCAL);
+        state.lock().unwrap().continuous_async = true;
+        let source = host.phone_calls.admit(phone, now.now_ms).unwrap();
+        let reply = host.phone_reply(&source).unwrap();
+        host.phone_calls
+            .start_transport(&source, &reply, &mut host.peer_io)
+            .unwrap();
+        let profiles = &host.runtime.modular_configuration().unwrap().scopes[&scope].mailboxes;
+        let credentials = host.radio_preparation.credentials.as_ref().unwrap();
+        assert_eq!(
+            host.phone_calls
+                .authenticate_scoped(
+                    &source,
+                    &reply,
+                    profiles,
+                    |mailbox| credentials.get(mailbox.binding.id, CredentialSlot::Pin),
+                    ("100", "1234"),
+                    now.now_ms
+                )
+                .unwrap(),
+            PhoneLogin::Authenticated
+        );
+        host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+            .unwrap();
+        let key = Source::Phone(source.clone());
+        let ready = |host: &Host| {
+            host.voice
+                .sessions
+                .get(&key)
+                .is_some_and(|s| matches!(s.stage, Stage::Record { started: true, .. }))
+        };
+        let review = |host: &Host| {
+            host.voice
+                .sessions
+                .get(&key)
+                .is_some_and(|s| matches!(s.stage, Stage::Review(_)))
+        };
+        keypad(&mut host, &source, &mut now, "2#100##");
+        assert!(
+            !ready(&host),
+            "the finish key during the prompt must not arm capture"
+        );
+        until(&mut host, &mut now, ready);
+        assert!(!reply.phone_media_allowed());
+        let capture = |host: &mut Host, now: &mut RuntimeClock, level| {
+            state
+                .lock()
+                .unwrap()
+                .input
+                .push_back(Input::Audio(vec![level; 1_600]));
+            until(host, now, |_| state.lock().unwrap().input.is_empty());
+            keypad(host, &source, now, "#");
+            assert!(review(host));
+            assert!(store.list(mailbox, unix_ms()).unwrap().is_empty());
+        };
+        capture(&mut host, &mut now, 0.15);
+        keypad(&mut host, &source, &mut now, "1#");
+        assert!(host.voice.sessions[&key].followup.is_some());
+        until(&mut host, &mut now, |host| {
+            host.voice.sessions[&key].followup.is_none()
+        });
+        keypad(&mut host, &source, &mut now, "2#");
+        assert!(!ready(&host));
+        until(&mut host, &mut now, ready);
+        capture(&mut host, &mut now, 0.25);
+        keypad(&mut host, &source, &mut now, "*0#");
+        assert!(matches!(
+            host.voice.sessions[&key].stage,
+            Stage::Destination
+        ));
+        assert!(store.list(mailbox, unix_ms()).unwrap().is_empty());
+        keypad(&mut host, &source, &mut now, "100#");
+        until(&mut host, &mut now, ready);
+        capture(&mut host, &mut now, 0.35);
+        keypad(&mut host, &source, &mut now, "3#");
+        until(&mut host, &mut now, |host| {
+            matches!(host.voice.sessions[&key].stage, Stage::Menu)
+                && host.voice.sessions[&key].followup.is_none()
+        });
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap().len(), 1);
+        assert!(!reply.phone_media_allowed());
+        assert!(host.fixture_stop(now.now_ms));
+    });
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}

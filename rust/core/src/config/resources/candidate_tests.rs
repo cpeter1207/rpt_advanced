@@ -82,6 +82,45 @@ fn registry(resources: &[ResourceBinding]) -> ResourceRegistry {
 }
 
 #[test]
+fn multiport_is_site_only_and_missing_mode_preserves_legacy_ports() {
+    let empty = ResourceRegistry::new(id(SITE), &[], &[]).unwrap();
+    let single =
+        ResourceRegistry::new(id(SITE), &[(id(FIRST), PortKey::new(FIRST_KEY))], &[]).unwrap();
+    let multiple = registry(&[]);
+    let captures = metadata(SITE_JSON);
+    let unconfigured = ModularCandidate::assemble(&empty, &captures[..1]).unwrap();
+    let one = ModularCandidate::assemble(&single, &captures[..2]).unwrap();
+    let legacy = ModularCandidate::assemble(&multiple, &captures).unwrap();
+    assert!(!unconfigured.multiport());
+    assert!(!one.multiport());
+    assert!(legacy.multiport());
+    assert!(one.validate_port_transition_from(&unconfigured).is_ok());
+    assert!(legacy.validate_port_transition_from(&one).is_err());
+    assert!(unconfigured.validate_port_transition_from(&one).is_err());
+
+    let with_mode = |multiport: Value| {
+        let mut doc: Value = serde_json::from_slice(SITE_JSON).unwrap();
+        doc["configuration"]["multiport"] = multiport;
+        doc.to_string()
+    };
+    let single_only = with_mode(json!(false));
+    assert!(ModularCandidate::assemble(&multiple, &metadata(single_only.as_bytes())).is_err());
+    let enabled = with_mode(json!(true));
+    let candidate = ModularCandidate::assemble(&multiple, &metadata(enabled.as_bytes())).unwrap();
+    assert!(candidate.validate_port_transition_from(&one).is_ok());
+
+    let invalid = with_mode(json!("invalid"));
+    let candidate = ModularCandidate::assemble(&multiple, &metadata(invalid.as_bytes())).unwrap();
+    assert!(candidate.multiport());
+    assert!(
+        candidate
+            .warnings()
+            .iter()
+            .any(|warning| { warning.warning == ResourceWarning::InvalidValue("multiport") })
+    );
+}
+
+#[test]
 fn exact_port_identities_survive_changes_to_inherited_metadata() {
     let registry = registry(&[]);
     assert_eq!(registry.port_id(&PortKey::new(FIRST_KEY)), Some(id(FIRST)));

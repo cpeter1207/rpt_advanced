@@ -48,10 +48,13 @@ impl Engine {
                 (id.to_string(), settings.clone())
             })
             .collect();
-        let providers = Arc::new(SiteBackends::load_scopes(settings.values())?);
+        let providers = Arc::new(SiteBackends::load_modular(
+            settings.values(),
+            configuration.devices.clone(),
+        )?);
         let acquisition = Acquisition::prepare_reload(&settings, providers, self.origin, known)
             .map_err(|_| RuntimeError::Preparation)?;
-        let radio = RadioSite::prepare(&settings).map_err(|_| RuntimeError::Preparation)?;
+        let radio = RadioSite::prepare_modular(&settings).map_err(|_| RuntimeError::Preparation)?;
         Ok(PreparedSite {
             revision,
             replaced,

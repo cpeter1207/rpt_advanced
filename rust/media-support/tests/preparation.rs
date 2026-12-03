@@ -111,7 +111,7 @@ fn synthesizes_literal_text_with_speed_and_speech_only_gain() {
         (1000, "000.100000"),
         (333, "000.300300"),
     ] {
-        let model = directory.join(format!("{scale}.onnx"));
+        let model = directory.join(format!("{scale}.voice"));
         write_model_config(&model);
         let audio = adapter
             .prepare_speech(&SpeechRequest {
@@ -127,10 +127,24 @@ fn synthesizes_literal_text_with_speed_and_speech_only_gain() {
         assert!((audio.samples()[1102] - 0.0030517578).abs() < 0.000000001);
         remove_model_config(&model);
     }
-    let model = directory.join("001.000000.onnx");
+    let neural = directory.join("voice.part.onnx");
+    write_model_config(&neural);
+    let rewritten = adapter.prepare_speech(&SpeechRequest {
+        text: "Identifier; $(not a command)\n",
+        model: &neural,
+        speed_percent: 100,
+        level_db: 0,
+        cancellation: &Cancellation::default(),
+    });
+    remove_model_config(&neural);
+    assert!(
+        rewritten.is_err(),
+        "neural selector reached a non-neural helper"
+    );
+    let model = directory.join("001.000000.voice");
     write_model_config(&model);
     fs::write(
-        model.with_extension("onnx.json"),
+        model.with_extension("voice.json"),
         br#"{"audio":{"sample_rate":{"$serde_json::private::Number":"22050"}}}"#,
     )
     .unwrap();
@@ -254,7 +268,7 @@ fn failed_timed_out_and_cancelled_streams_are_reaped_without_files() {
             .success()
     );
     let marker = directory.join("child-pid");
-    let model = directory.join("002.000000.onnx");
+    let model = directory.join("002.000000.voice");
     write_model_config(&model);
     for (text, expected) in [
         ("fail", MediaError::ProcessFailed),

@@ -32,7 +32,9 @@ impl PreparedSite {
         for (scope, view) in &configuration.scopes {
             for fan in view.equipment.settings.fans.iter().filter(|fan| {
                 let slot = (ResourceKind::Fan, PortKey::new(&fan.name));
-                fan.enabled && view.equipment.effective[&slot].0.scope == *scope
+                fan.enabled
+                    && view.equipment.effective[&slot].0.scope == *scope
+                    && view.equipment.allows(ResourceKind::Output, &fan.output)
             }) {
                 let slot = (ResourceKind::Output, PortKey::new(&fan.output));
                 if let Some((binding, _)) = view.equipment.effective.get(&slot) {

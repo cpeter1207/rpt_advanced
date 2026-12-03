@@ -472,7 +472,16 @@ impl<R: Runtime> Backend<R> {
         }
         Ok(ledger)
     }
-    fn admit_domain(&self, actor: &str, body: &Value) -> Result<Vec<(Id, Invocation)>, Fault> {
+    fn admit_domain(
+        &self,
+        actor: &str,
+        body: &Value,
+        browser_authority: Option<(
+            &super::access::Access,
+            &super::access::AccountAuthority,
+            u64,
+        )>,
+    ) -> Result<Vec<(Id, Invocation)>, Fault> {
         let expected = body["expected_active_revision"]
             .as_str()
             .ok_or(Fault::Invalid)?;
@@ -496,6 +505,9 @@ impl<R: Runtime> Backend<R> {
                     generation: owner.generation,
                     requires_grant: owner.requires_grant,
                     source: CommandSource::Management(actor.to_owned()),
+                    authorization: browser_authority.map(|(access, authority, revision)| {
+                        access.command_authorization(authority, revision, target)
+                    }),
                 };
                 Ok((
                     target,
@@ -582,7 +594,10 @@ impl<R: Runtime> Backend<R> {
         }
         let key = (boot, request);
         let work = {
-            let guard = self.store.files.try_edit().map_err(lock_error)?;
+            let guard = self.store.files.try_edit().map_err(|error| match error {
+                CaptureError::Busy if req.connection.is_some() => Fault::Unavailable,
+                _ => lock_error(error),
+            })?;
             let tx = Transaction::new(&guard, self.store.limits).with_write_key(&self.key);
             let mut ledger = self.read_ledger(&guard)?;
             let prior = ledger.rows.get(&key);
@@ -653,6 +668,25 @@ impl<R: Runtime> Backend<R> {
             let submitted = body["submitted"].as_bool().ok_or(Fault::Invalid)?;
             operands.apply(staged.private_edits)?;
             operands.with_full(&body, |full| validate(full, req.actor, submitted))?;
+            let browser_authority =
+                if submitted && let Some(identity) = super::access::actor_account(req.actor) {
+                    let access = self.access.as_deref().ok_or(Fault::Forbidden)?;
+                    let revision = access.authority_revision();
+                    let authority = access.account_authority(identity).map_err(|fault| {
+                        if fault == Fault::Missing {
+                            Fault::Forbidden
+                        } else {
+                            fault
+                        }
+                    })?;
+                    super::access::operation_authority(&authority, &body)?;
+                    if access.authority_revision() != revision {
+                        return Err(Fault::Forbidden);
+                    }
+                    Some((access, authority, revision))
+                } else {
+                    None
+                };
             // The edit guard anchors both the verified receipt and every staged request read.
             // A refused apply drops this provisional lease before returning to read-only service.
             let fresh_lease = if submitted
@@ -770,7 +804,15 @@ impl<R: Runtime> Backend<R> {
                                 .as_str()
                                 .ok_or(Fault::Invalid)?
                                 .to_owned(),
-                            operands.with_full(&body, |full| self.admit_domain(req.actor, full))?,
+                            operands.with_full(&body, |full| {
+                                let authority = browser_authority
+                                    .as_ref()
+                                    .filter(|_| body["action"]["action"] == "execute_dtmf")
+                                    .map(|(access, authority, revision)| {
+                                        (*access, authority, *revision)
+                                    });
+                                self.admit_domain(req.actor, full, authority)
+                            })?,
                             grant,
                         ))
                     }

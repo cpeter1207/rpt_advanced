@@ -26,6 +26,18 @@ pub(super) const FIELDS: Fields = &[
     ("deny_nodes", Rule::Value(node_list)),
     ("static_nodes", Rule::Value(normalize_static_nodes)),
     ("directory_file", Rule::Value(directory_path)),
+    (
+        "directory_file_contents",
+        Rule::Value(|value| {
+            value
+                .as_str()
+                .filter(|text| {
+                    text.len() <= AllStarLinkProfileSettings::DIRECTORY_FILE_BYTES
+                        && !text.contains('\0')
+                })
+                .map(Value::from)
+        }),
+    ),
     ("lookup_method", Rule::Choice(&["both", "dns", "file"])),
     (
         "iax",
@@ -173,6 +185,8 @@ pub struct AllStarLinkProfileSettings {
     pub static_nodes: Arc<BTreeMap<String, AllStarLinkStaticNode>>,
     /// Downloaded external directory feed path. Empty leaves file lookup unavailable.
     pub directory_file: String,
+    /// Authored external feed, including an explicitly empty file.
+    pub directory_file_contents: Option<Arc<str>>,
     /// Source order after the separately owned static node table.
     pub lookup_method: LinkLookupMethod,
     /// Canonical HTTPS endpoint, or None when registration is disabled.
@@ -197,6 +211,9 @@ pub struct AllStarLinkAccountIdentity<'a> {
 }
 
 impl AllStarLinkProfileSettings {
+    /// Maximum decoded UTF-8 byte length of an account directory upload.
+    pub const DIRECTORY_FILE_BYTES: usize = 512 * 1024;
+
     /// Inspect the checked, public identity used to match an IAX private record.
     pub fn account_identity(&self) -> Option<AllStarLinkAccountIdentity<'_>> {
         Some(AllStarLinkAccountIdentity {
@@ -244,6 +261,7 @@ impl AllStarLinkProfileSettings {
                 .text(&["directory_file"])
                 .unwrap_or_default()
                 .to_owned(),
+            directory_file_contents: layers.text(&["directory_file_contents"]).map(Arc::from),
             lookup_method: match layers.text(&["lookup_method"]) {
                 Some("dns") => LinkLookupMethod::Dns,
                 Some("file") => LinkLookupMethod::File,

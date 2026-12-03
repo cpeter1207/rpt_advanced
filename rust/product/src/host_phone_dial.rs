@@ -6,7 +6,9 @@ use crate::{
     phone::accounts::DialAccount,
     services::PhoneDial,
 };
-use rpt_advanced_core::{link::MediaIsolationClaim, runtime::dtmf::ActionPermit};
+use rpt_advanced_core::{
+    command_language::PhoneHangupTarget, link::MediaIsolationClaim, runtime::dtmf::ActionPermit,
+};
 use std::{sync::Weak, time::Duration};
 
 enum Phase {
@@ -33,6 +35,7 @@ pub(super) struct Pending {
     failure_status: u32,
     observed_generation: Option<u64>,
     observed_phase: &'static str,
+    _operator_wait: Option<rpt_advanced_core::controller::CommandWait>,
 }
 
 pub(super) struct Failure {
@@ -42,6 +45,7 @@ pub(super) struct Failure {
     engine: Weak<Engine>,
     revision: u64,
     account: Option<DialAccount>,
+    _operator_wait: Option<rpt_advanced_core::controller::CommandWait>,
 }
 
 impl Pending {
@@ -197,6 +201,10 @@ impl Host {
         account: Option<&DialAccount>,
     ) {
         if self.phone_failures.try_reserve(1).is_ok() {
+            let operator_wait = permit
+                .rf_operator()
+                .then(|| self.runtime.begin_operator_work(local))
+                .flatten();
             self.phone_failures.push_back(Failure {
                 local: local.to_owned(),
                 status,
@@ -204,6 +212,7 @@ impl Host {
                 engine: engine.clone(),
                 revision,
                 account: account.cloned(),
+                _operator_wait: operator_wait,
             });
         }
     }
@@ -232,14 +241,17 @@ impl Host {
         let base = engine.elapsed_ms();
         let permit = failure.permit.clone();
         let admission = engine.media_admission(failure.revision);
-        let result =
-            self.runtime
-                .queue_phone_dial_failure(&failure.local, failure.status, move || {
-                    admission.current()
-                        && permit.current(Some(
-                            base.saturating_add(clock.elapsed().as_millis() as u64),
-                        ))
-                });
+        let result = self.runtime.queue_phone_dial_failure_response(
+            &failure.local,
+            failure.status,
+            permit.rf_operator(),
+            move || {
+                admission.current()
+                    && permit.current(Some(
+                        base.saturating_add(clock.elapsed().as_millis() as u64),
+                    ))
+            },
+        );
         if matches!(result, Err(RuntimeError::Busy)) {
             self.phone_failures.push_back(failure);
         }
@@ -260,6 +272,27 @@ impl Host {
         if attempt.report {
             self.services.command_notice(&attempt.local, completed);
         }
+    }
+
+    /// Resolve the exact current calls within the selected port, then retire their transport.
+    pub(crate) fn hangup_selected_phone(
+        &mut self,
+        local: &str,
+        target: PhoneHangupTarget,
+    ) -> Result<(), RuntimeError> {
+        let selected = match target {
+            PhoneHangupTarget::UniqueOutgoing => return self.hangup_outgoing_phone(local),
+            PhoneHangupTarget::Call(id) => Some(id),
+            PhoneHangupTarget::All => None,
+        };
+        let retired = self.phone_calls.retire_live_on(local, selected);
+        if retired.is_empty() {
+            return Err(RuntimeError::Rejected);
+        }
+        for reply in retired {
+            self.retire_phone_source(&reply);
+        }
+        Ok(())
     }
 
     /// Select and cancel in the same serialized turn so a successor cannot be substituted.
@@ -329,6 +362,10 @@ impl Host {
             .upgrade()
             .filter(|owner| owner.current(revision) && permit.current(Some(owner.elapsed_ms())))
             .ok_or(RuntimeError::Rejected)?;
+        let operator_wait = permit
+            .rf_operator()
+            .then(|| self.runtime.begin_operator_work(&local))
+            .flatten();
         let Some(account) = self.phone_accounts.dial_selection(self.services, &local) else {
             self.enqueue_phone_failure(&local, 0, &permit, &engine, revision, None);
             return Err(RuntimeError::Rejected);
@@ -373,6 +410,7 @@ impl Host {
             failure_status: 0,
             observed_generation,
             observed_phase: "dialing",
+            _operator_wait: operator_wait,
             deadline: Some(Instant::now() + Duration::from_secs(35)),
             phase: Phase::Dialing(dial),
         };

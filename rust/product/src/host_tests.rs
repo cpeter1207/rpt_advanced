@@ -46,10 +46,10 @@ fn service_table() -> abi::rptadv_host_services_v11 {
     table.asl_provider = &crate::fixture::asl::PROVIDER;
     table
 }
-fn services() -> HostServices {
+pub(super) fn services() -> HostServices {
     unsafe { HostServices::open(Box::leak(Box::new(service_table()))) }.unwrap()
 }
-fn clock() -> RuntimeClock {
+pub(super) fn clock() -> RuntimeClock {
     RuntimeClock {
         now_ms: 10,
         wall_seconds: 0,
@@ -267,11 +267,14 @@ fn mapped_dtmf_macro_advances_without_civil_scheduling_and_reload_cancels_due_wo
     else {
         panic!("admitted sequence")
     };
-    let Some((effect @ LinkEffect::Telemetry(LinkAction::Status, None), receipt)) =
-        host.runtime.advance_commands(LOCAL, now).unwrap()
-    else {
+    let Some((effect, receipt)) = host.runtime.advance_commands(LOCAL, now).unwrap() else {
         panic!("first status action")
     };
+    assert!(matches!(
+        &effect,
+        LinkEffect::OperatorResponse(reply)
+            if matches!(reply.as_ref(), LinkEffect::Telemetry(LinkAction::Status, None))
+    ));
     host.immediate(LOCAL, effect, now).unwrap();
     receipt.settle(true);
     assert!(host.runtime.advance_commands(LOCAL, now).unwrap().is_none());

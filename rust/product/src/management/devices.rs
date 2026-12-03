@@ -1,0 +1,329 @@
+//! Non-owning inventory for the shared equipment editor.
+use super::rig_control_options::{parallel_devices, serial_devices};
+use libloading::Library;
+use rpt_advanced_core::config::{
+    ResolvedSiteSettings, SiteBackend,
+    resources::{
+        candidate::ResourceScope,
+        profiles::{
+            devices::{EquipmentDevice, EquipmentDevices},
+            radio::WiringProfile,
+        },
+    },
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{CString, c_char, c_void},
+    fs,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::Path,
+};
+
+#[derive(Serialize)]
+struct Device {
+    r#type: &'static str,
+    device: String,
+    name: String,
+    available: bool,
+    pins: Vec<Pin>,
+}
+
+#[derive(Serialize)]
+struct Pin {
+    pin: String,
+    directions: &'static [&'static str],
+}
+
+const INPUT: &[&str] = &["input"];
+const OUTPUT: &[&str] = &["output"];
+const DIGITAL: &[&str] = &["input", "output"];
+
+fn pin(number: impl ToString, directions: &'static [&'static str]) -> Pin {
+    Pin {
+        pin: number.to_string(),
+        directions,
+    }
+}
+
+fn device(kind: &'static str, selector: String, pins: Vec<Pin>) -> Device {
+    let name = Path::new(&selector)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&selector)
+        .to_owned();
+    Device {
+        r#type: kind,
+        device: selector,
+        name,
+        available: true,
+        pins,
+    }
+}
+
+/// Read product-supported device identities without requesting or driving lines.
+pub(super) fn inventory(configured: Option<&EquipmentDevices>) -> serde_json::Value {
+    let mut devices = Vec::new();
+    let mut parallel = parallel_devices();
+    if cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+        && fs::metadata("/dev/port").is_ok_and(|m| m.file_type().is_char_device())
+    {
+        parallel.push("/dev/port".into());
+    }
+    devices.extend(parallel.into_iter().map(|selector| {
+        let pins = (2..=9)
+            .map(|n| pin(n, OUTPUT))
+            .chain([10, 12, 13, 15].into_iter().map(|n| pin(n, INPUT)))
+            .collect();
+        device("parallel", selector, pins)
+    }));
+    let mut serial = serial_devices();
+    let present: BTreeSet<_> = serial
+        .iter()
+        .filter_map(|path| device_number(path))
+        .collect();
+    if let Some(configured) = configured {
+        for (backend, path) in configured.keys() {
+            if *backend == SiteBackend::Serial
+                && !serial.contains(path)
+                && device_number(path).is_some_and(|number| present.contains(&number))
+            {
+                serial.push(path.clone());
+            }
+        }
+    }
+    devices.extend(serial.into_iter().map(|selector| {
+        let pins = ["CTS", "DSR", "DCD", "RI"]
+            .into_iter()
+            .map(|n| pin(n, INPUT))
+            .chain(["RTS", "DTR"].into_iter().map(|n| pin(n, OUTPUT)))
+            .collect();
+        device("serial", selector, pins)
+    }));
+    devices.extend(gpio_chips(Path::new("/dev")));
+    devices.extend(
+        crate::site::backends::sound_chip_devices()
+            .into_iter()
+            .map(|selector| {
+                let (wiring, led) = match configured
+                    .and_then(|settings| settings.get(&(SiteBackend::Cm119, selector.clone())))
+                {
+                    Some(EquipmentDevice::SoundChipGpio {
+                        wiring_profile,
+                        clip_led_pin,
+                    }) => (wiring_profile.as_deref(), *clip_led_pin),
+                    _ => (None, None),
+                };
+                let wiring = [
+                    WiringProfile::DudeUsb,
+                    WiringProfile::SphUsb,
+                    WiringProfile::Nhrc,
+                    WiringProfile::Custom,
+                ]
+                .into_iter()
+                .find(|profile| Some(profile.as_str()) == wiring)
+                .unwrap_or(WiringProfile::DudeUsb);
+                let pins = (1..=8)
+                    .filter(|n| wiring.ordinary_pin(*n) && led != Some(*n))
+                    .map(|n| pin(n, DIGITAL))
+                    .collect();
+                device("sound_chip_gpio", selector, pins)
+            }),
+    );
+    serde_json::json!(devices)
+}
+
+/// Compare device identity without following a configured port into hardware operations.
+pub(super) fn device_number(path: &str) -> Option<u64> {
+    let metadata = fs::metadata(path).ok()?;
+    metadata
+        .file_type()
+        .is_char_device()
+        .then(|| metadata.rdev())
+}
+
+/// Match configured locators to the same physical character device.
+pub(super) fn same_device(a: &str, b: &str) -> bool {
+    a == b
+        || device_number(a)
+            .zip(device_number(b))
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// Alias paths to the same character device use one worker. Explicit settings win
+/// over auto-selected paths without replacing the operator's authoring value.
+pub(super) fn coalesce_aliases(
+    settings: &mut BTreeMap<ResourceScope, ResolvedSiteSettings>,
+    configured: &EquipmentDevices,
+    identify: impl Fn(&str) -> Option<u64>,
+) -> Result<(), super::Fault> {
+    let mut names: BTreeMap<_, String> = BTreeMap::new();
+    for ((backend, path), options) in configured {
+        if let Some(id) = identify(path) {
+            if let Some(existing) = names.get(&(*backend, id)) {
+                if configured.get(&(*backend, existing.clone())) != Some(options) {
+                    return Err(super::Fault::Conflict);
+                }
+            } else {
+                names.insert((*backend, id), path.clone());
+            }
+        }
+    }
+    let mut inputs = BTreeSet::new();
+    let mut outputs = BTreeSet::new();
+    for scope in settings.values_mut() {
+        for (output, endpoint) in scope
+            .inputs
+            .iter_mut()
+            .filter(|pin| pin.enabled)
+            .filter_map(|pin| pin.endpoint.as_mut().map(|endpoint| (false, endpoint)))
+            .chain(
+                scope
+                    .outputs
+                    .iter_mut()
+                    .filter(|pin| pin.enabled)
+                    .filter_map(|pin| pin.endpoint.as_mut().map(|endpoint| (true, endpoint))),
+            )
+        {
+            if let Some(id) = identify(&endpoint.device) {
+                endpoint.device = names
+                    .entry((endpoint.backend, id))
+                    .or_insert_with(|| endpoint.device.clone())
+                    .clone();
+            }
+            if output {
+                if !outputs.insert(endpoint.clone()) {
+                    return Err(super::Fault::Conflict);
+                }
+            } else {
+                inputs.insert(endpoint.clone());
+            }
+        }
+    }
+    if inputs
+        .intersection(&outputs)
+        .any(|pin| matches!(pin.backend, SiteBackend::Cm119 | SiteBackend::Gpiod))
+    {
+        return Err(super::Fault::Conflict);
+    }
+    Ok(())
+}
+
+// Only query the chip information. Line reservations remain with the worker.
+fn gpio_chips(root: &Path) -> Vec<Device> {
+    // SAFETY: libgpiod.so.3 is the installed Debian GPIO provider dependency.
+    let Ok(library) = (unsafe { Library::new("libgpiod.so.3") }) else {
+        return Vec::new();
+    };
+    type Handle = *mut c_void;
+    type Open = unsafe extern "C" fn(*const c_char) -> Handle;
+    type Close = unsafe extern "C" fn(Handle);
+    type Info = unsafe extern "C" fn(Handle) -> Handle;
+    type Count = unsafe extern "C" fn(Handle) -> usize;
+    // SAFETY: fixed public libgpiod 2 symbols, used while the library is retained.
+    let symbols = unsafe {
+        (
+            library.get::<Open>(b"gpiod_chip_open"),
+            library.get::<Close>(b"gpiod_chip_close"),
+            library.get::<Info>(b"gpiod_chip_get_info"),
+            library.get::<Count>(b"gpiod_chip_info_get_num_lines"),
+            library.get::<Close>(b"gpiod_chip_info_free"),
+        )
+    };
+    let (Ok(open), Ok(close), Ok(info), Ok(count), Ok(free)) = symbols else {
+        return Vec::new();
+    };
+    let mut chips: Vec<_> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("gpiochip"))
+                .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+                && entry.file_type().is_ok_and(|ty| ty.is_char_device())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    chips.sort_unstable();
+    chips
+        .into_iter()
+        .filter_map(|path| {
+            let selector = path.to_str()?;
+            let c_path = CString::new(selector).ok()?;
+            // SAFETY: the path is terminated, and each non-null handle/info is released once.
+            let pins = unsafe {
+                let chip = open(c_path.as_ptr());
+                if chip.is_null() {
+                    return None;
+                }
+                let details = info(chip);
+                let lines = if details.is_null() {
+                    0
+                } else {
+                    let line_count = count(details);
+                    free(details);
+                    line_count
+                };
+                close(chip);
+                (0..lines).map(|n| pin(n, DIGITAL)).collect()
+            };
+            Some(device("gpiod", selector.to_owned(), pins))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpt_advanced_core::config::{OutputSettings, SiteEndpoint};
+
+    #[test]
+    fn device_aliases_keep_one_owner_without_allowing_two_names_to_drive_the_same_bit() {
+        let scope = ResourceScope::Site("00000000-0000-4000-8000-000000000001".parse().unwrap());
+        let output = |name: &str, path: &str, channel: &str| OutputSettings {
+            name: name.into(),
+            enabled: true,
+            endpoint: Some(SiteEndpoint {
+                backend: SiteBackend::Parallel,
+                device: path.into(),
+                channel: channel.into(),
+            }),
+            interface: None,
+            active_high: true,
+            startup_on: false,
+            safe_on: false,
+            pulse_ms: 100,
+        };
+        let by_id = "/dev/parallel/by-path/panel";
+        let canonical = "/dev/parport3";
+        let config = BTreeMap::from([(
+            (SiteBackend::Parallel, by_id.into()),
+            EquipmentDevice::Parallel { base_address: None },
+        )]);
+        let alias = |path: &str| [by_id, canonical].contains(&path).then_some(17);
+        let mut settings = BTreeMap::from([(
+            scope,
+            ResolvedSiteSettings {
+                outputs: vec![output("Aux", canonical, "4"), output("Light", by_id, "5")],
+                ..Default::default()
+            },
+        )]);
+        coalesce_aliases(&mut settings, &config, alias).unwrap();
+        for output in &settings[&scope].outputs {
+            assert_eq!(output.endpoint.as_ref().unwrap().device, by_id);
+        }
+
+        settings
+            .get_mut(&scope)
+            .unwrap()
+            .outputs
+            .push(output("Other", canonical, "4"));
+        assert!(matches!(
+            coalesce_aliases(&mut settings, &config, alias),
+            Err(super::super::Fault::Conflict)
+        ));
+    }
+}

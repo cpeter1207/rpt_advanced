@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file rptadv_asterisk_adapter.h
  * @brief Versioned public-Asterisk product lifecycle boundary.
  * The loader retains the product and all adapter libraries through successful unload.

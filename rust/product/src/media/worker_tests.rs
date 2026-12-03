@@ -881,6 +881,7 @@ fn job_cancellation_checks_stop_generation_and_explicit_cancel() {
 fn fixture_context(fixture: Fixture, open_file: bool, open_speech: bool) -> Arc<Context> {
     let handle = Box::into_raw(Box::new(fixture)).cast::<c_void>();
     Arc::new(Context {
+        pcm: Default::default(),
         // SAFETY: Box::into_raw returns a non-null aligned fixture pointer.
         handle: unsafe { std::ptr::NonNull::new_unchecked(handle) },
         destroy: destroy_fixture_context,
@@ -1150,6 +1151,7 @@ fn context(
     >,
 ) -> Arc<Context> {
     Arc::new(Context {
+        pcm: Default::default(),
         handle: std::ptr::NonNull::new(std::ptr::dangling_mut::<c_void>()).unwrap(),
         destroy: destroy_test_context,
         step_stream: read_test_file,
@@ -1220,6 +1222,121 @@ fn producer_streams_first_pcm_while_provider_is_still_decoding() {
 }
 
 #[test]
+fn speech_prepares_every_fragment_before_starting_playback() {
+    for (text, blocked) in [
+        ("First. Second.", c"Second."),
+        ("“Ready?” Wait!", c"Wait!"),
+        ("准备好了吗？！请发送。", c"请发送。"),
+        ("\u{2066}Ready.\u{2069} Wait.", c"Wait."),
+        ("K G zero B P", c"G"),
+        ("Node \u{2066}5,0,6,3,1,5\u{2069}.", c"0"),
+    ] {
+        verify_speech_boundary(&[text], blocked);
+    }
+    verify_speech_boundary(&["First.", "Second."], c"Second.");
+}
+
+fn verify_speech_boundary(segments: &[&str], blocked: &'static std::ffi::CStr) {
+    struct SpeechFixture {
+        blocked: &'static std::ffi::CStr,
+        fragments: [Fixture; 2],
+    }
+    unsafe extern "C" fn close_context(handle: *mut c_void) {
+        drop(unsafe { Box::from_raw(handle.cast::<SpeechFixture>()) });
+    }
+    unsafe extern "C" fn open_speech(
+        handle: *const c_void,
+        request: *const ffi::rptadv_media_speech_request,
+        _: *const ffi::rptadv_media_cancellation,
+        output: *mut *mut c_void,
+    ) -> i32 {
+        let text = unsafe { std::ffi::CStr::from_ptr((*request).text) };
+        let fixture = unsafe { &*handle.cast::<SpeechFixture>() };
+        let fragment = &fixture.fragments[usize::from(text == fixture.blocked)];
+        fragment.reads.store(0, Ordering::Release);
+        unsafe { open_fixture(ptr::from_ref(fragment).cast(), output) }
+    }
+    let gate = Arc::new(StreamingGate::default());
+    let mut second = fixture(48_000, 1_024, 0.1);
+    second.streaming_gate = Some(Arc::clone(&gate));
+    let context_speech = Arc::new(Context {
+        pcm: Default::default(),
+        handle: std::ptr::NonNull::new(
+            Box::into_raw(Box::new(SpeechFixture {
+                blocked,
+                fragments: [fixture(48_000, 1_024, 0.25), second],
+            }))
+            .cast(),
+        )
+        .unwrap(),
+        destroy: close_context,
+        open_speech: Some(open_speech),
+        open_file: None,
+        step_stream: read_fixture_stream,
+        close_stream: close_test_stream,
+    });
+    let mut session = StationSession::new("1000".into(), 1, context(None), context_speech).unwrap();
+    let _release = ReleaseStreamingRead(Arc::clone(&gate));
+    let mut reader = session
+        .register_program(
+            MediaProgram {
+                primary: segments
+                    .iter()
+                    .map(|&text| MediaSource {
+                        speech: Some(rpt_advanced_core::media::SpeechSource {
+                            text: text.into(),
+                            model: "test.onnx".into(),
+                            speed_percent: 100,
+                            level_db: 0,
+                        }),
+                        ..MediaSource::default()
+                    })
+                    .collect(),
+                morse: vec![],
+            },
+            false,
+        )
+        .unwrap();
+    session.start().unwrap();
+    reader.start();
+    for _ in 0..1000 {
+        if gate.entered.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        gate.entered.load(Ordering::Acquire),
+        "second fragment was not requested"
+    );
+    let mut output = [0.0; 64];
+    let mut audible = false;
+    for _ in 0..1000 {
+        if matches!(reader.render(&mut output), PcmRead::Samples(count) if count != 0) {
+            audible = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!gate.exited.load(Ordering::Acquire));
+    assert!(
+        !audible,
+        "Speech started before all fragments were ready for {segments:?}"
+    );
+    gate.released.store(true, Ordering::Release);
+    if !audible {
+        for _ in 0..1000 {
+            if matches!(reader.render(&mut output), PcmRead::Samples(count) if count != 0) {
+                audible = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(audible && (output[0] - 0.25).abs() < 0.003);
+}
+
+#[test]
 fn station_worker_starts_even_without_preconfigured_media() {
     let mut session = StationSession::new(
         "1000".into(),
@@ -1281,7 +1398,11 @@ fn file_open_failure_falls_back_to_streamed_speech_with_provider_gain() {
     reader.start();
 
     let samples = collect_samples(reader.as_mut(), &mut [0.0; 64]);
-    assert!(samples.iter().any(|sample| (*sample - 0.125).abs() < 0.003));
+    assert!(
+        samples
+            .iter()
+            .any(|sample| (*sample - 0.0628).abs() < 0.003)
+    );
 }
 
 #[test]
@@ -1411,7 +1532,7 @@ fn empty_file_output_falls_back_to_speech() {
     assert!(
         collect_samples(reader.as_mut(), &mut [0.0; 64])
             .iter()
-            .any(|sample| (*sample - 0.25).abs() < 0.003)
+            .any(|sample| (*sample - 0.1253).abs() < 0.003)
     );
 }
 

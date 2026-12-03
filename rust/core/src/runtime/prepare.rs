@@ -101,6 +101,7 @@ pub(super) fn status_source(
 ) -> MediaSource {
     MediaSource {
         file: None,
+        upload: None,
         speech: (!speech_text.is_empty()).then(|| SpeechSource {
             text: speech_text.to_owned(),
             model: settings.speech_model.clone().into(),
@@ -131,6 +132,7 @@ pub(super) fn streamed_parrot(
         station
             .register_once(MediaSource {
                 file: None,
+                upload: None,
                 speech: Some(SpeechSource {
                     text: speech_text.to_owned(),
                     model: settings.speech_model.clone().into(),

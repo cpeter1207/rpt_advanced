@@ -161,6 +161,7 @@ fn check_private_fields() {
             json!({"credentials":{"password":""}}),
         ),
         (ResourceKind::Command, json!({"admin":{"unlock_hash":"x"}})),
+        (ResourceKind::Mailbox, json!({"pin":"1234"})),
         (ResourceKind::Mailbox, json!({"pin_hash":"x"})),
     ] {
         let id = SITE.parse().unwrap();

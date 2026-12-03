@@ -218,6 +218,10 @@ fn status_schema(kind: Kind, port: bool) -> Value {
                 "registered","retry","withdrawn","registering","online","retrying","inactive","starting","retiring","failed"]},
                 "generation":uint,"registered":flag,"fresh":flag,"available":flag}),
             );
+            if kind != Kind::PhonePatch {
+                p["registration"]["properties"]["permanent_links_paused"] =
+                    json!({"type":"boolean"});
+            }
         }
         Kind::Sensor => {
             for name in ["value", "smoothed", "minimum", "maximum"] {
@@ -302,6 +306,9 @@ fn field_schema(kind: Kind, port: bool) -> Value {
                 name,
                 &["name", "inherit_from", "enabled", "callsign", "language"],
             );
+            if !port {
+                schema["properties"]["multiport"] = extracted(name, "multiport");
+            }
             schema["required"] = json!(["name", "inherit_from"]);
             schema
         }
@@ -338,6 +345,7 @@ fn field_schema(kind: Kind, port: bool) -> Value {
                 "deny_nodes",
                 "static_nodes",
                 "directory_file",
+                "directory_file_contents",
                 "lookup_method",
                 "iax",
                 "status_post",
@@ -373,7 +381,10 @@ fn field_schema(kind: Kind, port: bool) -> Value {
         Kind::Event => defs["event"].clone(),
         Kind::Macro => defs["commandMacro"].clone(),
         Kind::Message => defs["message"].clone(),
-        Kind::TelemetrySettings => only("telemetry", &["duck_db", "timing", "speech", "morse"]),
+        Kind::TelemetrySettings => only(
+            "telemetry",
+            &["duck_db", "activity_indicator", "timing", "speech", "morse"],
+        ),
         Kind::Identifier | Kind::Announcement | Kind::Tail | Kind::Courtesy => {
             defs[kind.as_str()].clone()
         }
@@ -439,6 +450,75 @@ pub(super) fn response_name(route: &Route) -> String {
 
 /// The read envelope is independent of the write instruction schema. Credential slots
 /// are excluded before resolving any reusable schema definitions.
+fn access_properties(target: Target, read: bool) -> Value {
+    let id = json!({"type":"string","format":"uuid"});
+    let ids = json!({"type":"array","items":id,"uniqueItems":true});
+    let name = json!({"type":"string","minLength":1,"maxLength":80});
+    match target {
+        Target::AccessUser | Target::AccessUsers => {
+            let mut user = json!({
+                "roles":ids,
+                "role_groups":ids,
+                "first_name":{"type":"string","maxLength":64},
+                "enabled":{"type":"boolean"}
+            });
+            if read {
+                user["account_id"] = id;
+                user["managed"] = json!({"type":"boolean"});
+                user["password_configured"] = json!({"type":"boolean"});
+            } else {
+                user["password"] =
+                    json!({"type":"string","minLength":1,"maxLength":512,"writeOnly":true});
+            }
+            let mut mailbox = json!({"number":{"type":"string","pattern":"^[0-9]{1,32}$"},
+                "callsign":{"type":"string","pattern":"^[A-Za-z0-9/-]{1,16}$"},
+                "announcement_ports":ids});
+            if read {
+                mailbox["pin_configured"] = json!({"type":"boolean"});
+            } else {
+                mailbox["pin"] =
+                    json!({"type":"string","pattern":"^[0-9]{4,32}$","writeOnly":true});
+            }
+            user["mailbox"] =
+                json!({"type":["object","null"],"properties":mailbox,"additionalProperties":false});
+            if read || target == Target::AccessUsers {
+                user["username"] = json!({"type":"string","pattern":"^[a-z_][a-z0-9_-]{0,31}$"});
+            }
+            user
+        }
+        Target::AccessRole | Target::AccessRoles => json!({
+            "name":name,
+            "grants":{"type":"array","uniqueItems":true,"items":{
+                "type":"object","additionalProperties":false,"required":["permission"],
+                "properties":{
+                    "permission":{"enum":[
+                        "ssh","sudo","web_console","account_administration","account_lifecycle",
+                        "system_administration","site_administration","port_management",
+                        "port_configuration","link_control","radio_listen","radio_ptt","radio_dtmf",
+                        "voice_messaging","announcement_management"
+                    ]},
+                    "port":id
+                }
+            }}
+        }),
+        Target::AccessRoleGroup | Target::AccessRoleGroups => {
+            json!({"name":name,"roles":ids,"users":ids})
+        }
+        _ => json!({"name":name}),
+    }
+}
+
+fn voice_properties() -> Value {
+    json!({
+        "id":{"type":"string","format":"uuid"},
+        "provider":{"enum":["sherpa","picotts","espeak-ng","flite","rhvoice","dectalk"]},
+        "name":{"type":"string"},"model":{"type":"string"},
+        "sample_rate_hz":{"type":"integer","minimum":8000,"maximum":192000},
+        "managed":{"type":"boolean"},"ready":{"type":"boolean"},
+        "offset":{"type":"integer","minimum":0},"bytes":{"type":"integer","minimum":1}
+    })
+}
+
 pub(super) fn response_document(route: &Route) -> Value {
     let name = response_name(route);
     let mut s = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","title":name,"type":"object"});
@@ -449,6 +529,20 @@ pub(super) fn response_document(route: &Route) -> Value {
     let links = json!({"type":"object","properties":{"self":link,"profile":link,"item":{"type":"array","items":link},"curies":{"type":"array","items":link}},"required":["self","profile","curies"]});
     let text = json!({"type":"string"});
     let id = json!({"type":"string","format":"uuid"});
+    if matches!(
+        route.target,
+        Target::AccessUser | Target::AccessRole | Target::AccessRoleGroup
+    ) {
+        let mut properties = access_properties(route.target, true);
+        if route.target != Target::AccessUser {
+            properties["id"] = id;
+        }
+        properties["etag"] = text;
+        properties["_links"] = links;
+        s["properties"] = properties;
+        s["required"] = json!(["_links", "etag"]);
+        return s;
+    }
     if route.target.is_webrtc() {
         let mut properties = json!({"_links":links});
         properties["_links"]["properties"]["up"] = link.clone();
@@ -507,6 +601,12 @@ pub(super) fn response_document(route: &Route) -> Value {
             } else {
                 let mut cfg = field_schema(kind, route.profile == "port");
                 if let Some(props) = cfg.get_mut("properties").and_then(Value::as_object_mut) {
+                    if route.view == Some(View::Effective) && kind == Kind::Event {
+                        props.insert(
+                            "replace_permanent".into(),
+                            json!({"$ref":"#/$defs/replacementGroupKeys"}),
+                        );
+                    }
                     if route.view == Some(View::Effective) && kind == Kind::Limits {
                         for key in ["modes", "rx_ranges_mhz"] {
                             if let Some(constraints) =
@@ -517,7 +617,10 @@ pub(super) fn response_document(route: &Route) -> Value {
                         }
                     }
                     props.remove("credentials");
-                    props.remove("pin_hash");
+                    if kind == Kind::Mailbox {
+                        props.remove("pin");
+                        props.remove("pin_hash");
+                    }
                     if let Some(admin) = props
                         .get_mut("admin")
                         .and_then(|a| a.get_mut("properties"))
@@ -551,7 +654,11 @@ pub(super) fn response_document(route: &Route) -> Value {
                 }
             }
         }
-        Target::Collection(_) => {
+        Target::Collection(kind) => {
+            if kind == Kind::Device && route.view == Some(View::Configuration) {
+                properties["discovered"] =
+                    json!({"type":"array","items":{"$ref":"#/$defs/discoveredEquipmentDevice"}});
+            }
             properties[if route.view == Some(View::Effective) {
                 "effective"
             } else {
@@ -581,6 +688,101 @@ pub(super) fn response_document(route: &Route) -> Value {
             properties["configuration"] = field_schema(kind, false);
             properties["phase"] = json!({"enum":["applied","restoring"]});
             properties["lease_seconds"] = json!({"type":"integer","minimum":1});
+        }
+        Target::RigControlOptions => {
+            properties["models"] = json!({
+                "type":"array","uniqueItems":true,
+                "items":{"type":"string","pattern":"^RIG_MODEL_[A-Za-z0-9_]+$"},
+                "description":"Model names supplied by the installed Hamlib adapter."
+            });
+            properties["devices"] = json!({
+                "type":"array","uniqueItems":true,
+                "items":{"type":"string","pattern":"^/dev/"},
+                "description":"Attached local serial device paths, with persistent aliases preferred."
+            });
+            let options = |models: Value, devices: Value| {
+                json!({
+                    "type":"object","required":["models","devices"],"additionalProperties":false,
+                    "properties":{"models":models,"devices":devices}
+                })
+            };
+            let parallel_devices = json!({
+                "type":"array","uniqueItems":true,
+                "items":{"type":"string","pattern":"^/dev/parport[0-9]+$"},
+                "description":"Attached Linux parallel port device paths."
+            });
+            let mut hamlib = options(properties["models"].clone(), properties["devices"].clone());
+            hamlib["required"] = json!([
+                "models",
+                "devices",
+                "serial_models",
+                "model_labels",
+                "serial_settings",
+                "model_capabilities"
+            ]);
+            hamlib["properties"]["model_capabilities"] =
+                super::rig_control_options::controls_schema(
+                    json!({"pattern":"^RIG_MODEL_[A-Za-z0-9_]+$"}),
+                );
+            hamlib["properties"]["serial_models"] = properties["models"].clone();
+            hamlib["properties"]["model_labels"] = json!({
+                "type":"object",
+                "propertyNames":{"pattern":"^RIG_MODEL_[A-Za-z0-9_]+$"},
+                "additionalProperties":{"type":"string","minLength":1}
+            });
+            hamlib["properties"]["serial_settings"] = json!({
+                "type":"object",
+                "propertyNames":{"pattern":"^RIG_MODEL_[A-Za-z0-9_]+$"},
+                "additionalProperties": {
+                    "type":"object",
+                    "required":["baud_rates","framing","xcat","defaults"],
+                    "additionalProperties":false,
+                    "properties": {
+                        "baud_rates":{"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1}},
+                        "framing":{"type":"boolean"},
+                        "xcat":{"type":"boolean"},
+                        "sa818":{"type":"boolean"},
+                        "defaults": {
+                            "type":"object",
+                            "additionalProperties":false,
+                            "properties": {
+                                "serial_speed":{"type":"string","pattern":"^[1-9][0-9]*$"},
+                                "data_bits":{"enum":["7","8"]},
+                                "stop_bits":{"enum":["1","2"]},
+                                "serial_parity":{"enum":["None","Odd","Even","Mark","Space"]},
+                                "serial_handshake":{"enum":["None","XONXOFF","Hardware"]}
+                            }
+                        }
+                    }
+                }
+            });
+            let parallel_models = json!({
+                "type":"array","uniqueItems":true,
+                "items":{"enum":["rbi-1","rtx","16-channel"]}
+            });
+            let mut parallel = options(parallel_models.clone(), parallel_devices);
+            parallel["required"] = json!(["models", "devices", "model_capabilities"]);
+            parallel["properties"]["model_capabilities"] =
+                super::rig_control_options::controls_schema(parallel_models["items"].clone());
+            properties["backends"] = json!({
+                "type":"object","required":["hamlib","parallel"],
+                "additionalProperties":false,
+                "properties":{"hamlib":hamlib,"parallel":parallel}
+            });
+        }
+        Target::SpeechVoices => {
+            properties["upload_supported"] = json!({"type":"boolean"});
+            let mut row = voice_properties();
+            row["_links"] = links.clone();
+            properties["_embedded"] = object(json!({"item":{"type":"array","items":object(row)}}));
+        }
+        Target::SpeechVoice => {
+            properties.as_object_mut().expect("response fields").extend(
+                voice_properties()
+                    .as_object()
+                    .expect("voice fields")
+                    .clone(),
+            );
         }
         Target::Operations => properties["boot_id"] = id.clone(),
         Target::Active => properties["active_revision"] = nullable_text.clone(),
@@ -640,6 +842,8 @@ pub(super) fn response_document(route: &Route) -> Value {
             "selection",
             "status"
         ]);
+    } else if route.target == Target::RigControlOptions {
+        s["required"] = json!(["_links", "models", "devices", "backends"]);
     } else if matches!(route.target, Target::RadioPreview(_)) {
         s["required"] = json!(["_links", "configuration", "phase", "lease_seconds"]);
     } else {
@@ -661,6 +865,35 @@ pub(super) fn response_document(route: &Route) -> Value {
 pub(super) fn document(route: &Route, create: bool) -> Value {
     let mut schema = match route.target {
         target if target.is_webrtc() => webrtc_request(target),
+        target if target.is_access() => {
+            let mut schema = object(access_properties(target, false));
+            match target {
+                Target::AccessUsers if create => {
+                    schema["required"] = json!(["username", "password"])
+                }
+                Target::AccessRoles | Target::AccessRole => {
+                    schema["required"] = json!(["name", "grants"])
+                }
+                Target::AccessRoleGroups | Target::AccessRoleGroup => {
+                    schema["required"] = json!(["name", "roles"])
+                }
+                _ => {}
+            }
+            schema
+        }
+        Target::SpeechVoices => object(json!({"configuration":{
+            "type":"object","required":["name","bytes","model_config"],
+            "properties":{"name":{"type":"string","minLength":1,"maxLength":63},
+                "bytes":{"type":"integer","minimum":1,"maximum":268435456},
+                "model_config":{"type":"object"}},
+            "additionalProperties":false
+        }})),
+        Target::SpeechVoice => object(json!({"configuration":{
+            "type":"object","required":["offset","chunk"],
+            "properties":{"offset":{"type":"integer","minimum":0},
+                "chunk":{"type":"string","contentEncoding":"base64","maxLength":699052}},
+            "additionalProperties":false
+        }})),
         Target::MaintenanceLease => object(json!({"configuration":lease_fields()})),
         Target::RadioPreview(kind) => object(json!({
             "base_etag":{"type":"string"},
@@ -710,7 +943,7 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
     };
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!(name(route, create));
-    if route.methods.contains(&"PUT")
+    if (route.methods.contains(&"PUT") || route.target == Target::SpeechVoices)
         && route.view != Some(View::Effective)
         && !matches!(route.target,Target::Member(Kind::Event)|Target::Collection(Kind::Event) if create)
         && schema["properties"].get("configuration").is_some()
@@ -737,10 +970,30 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
 }
 
 fn resource(kind: Kind, route: &Route, create: bool) -> Value {
-    let cfg = field_schema(
-        kind,
-        kind == Kind::Metadata && (create || route.path.contains("{port}")),
-    );
+    use super::factory_defaults::{self, PortProfile};
+    let port = route.path.contains("{port}");
+    let mut cfg = field_schema(kind, kind == Kind::Metadata && (create || port));
+    if create {
+        match kind {
+            Kind::Metadata => {
+                let values = PortProfile::ALL.map(PortProfile::as_str);
+                cfg["properties"]["factory_profile"] = json!({
+                    "type":"string","enum":values,"default":PortProfile::default().as_str(),
+                    "description":"Optional radio setup preset. Equipment bindings and station details remain local."
+                });
+            }
+            Kind::Identifier => {
+                cfg["properties"]["timing"]["properties"]["interval_ms"]["default"] =
+                    factory_defaults::identifier_interval().clone();
+            }
+            Kind::Courtesy => {
+                cfg["x-factory-courtesy-tones"] = factory_defaults::courtesy().clone()
+            }
+            _ => {}
+        }
+    } else if !port && let Some(defaults) = factory_defaults::site(kind) {
+        cfg["x-factory-defaults"] = defaults.clone();
+    }
     let mut s = if kind == Kind::Event {
         cfg
     } else {
@@ -773,14 +1026,14 @@ fn dependencies(schema: &Value, out: &mut serde_json::Map<String, Value>) {
             if let Some(name) = fields
                 .get("$ref")
                 .and_then(Value::as_str)
-                .and_then(|s| s.strip_prefix("#/$defs/"))
-                && !out.contains_key(name)
+                .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                .map(|pointer| pointer.split_once('/').map_or(pointer, |(name, _)| name))
+                .map(|name| name.replace("~1", "/").replace("~0", "~"))
+                && !out.contains_key(&name)
+                && let Some(child) = definitions().get(name.as_str())
             {
-                let child = &definitions()[name];
-                if !child.is_null() {
-                    out.insert(name.to_owned(), child.clone());
-                    dependencies(child, out);
-                }
+                out.insert(name, child.clone());
+                dependencies(child, out);
             }
             for v in fields.values() {
                 dependencies(v, out);
@@ -821,4 +1074,124 @@ pub(super) fn patch() -> Value {
     })
     .collect::<Vec<_>>();
     json!({"type":"array","maxItems":512,"items":{"oneOf":variants}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_first_name_is_advertised_separately_from_login_and_credentials() {
+        let routes =
+            rpt_advanced_core::management::routes::inventory_with_access(false, false, true);
+        let collection = &routes["/access/users/"];
+        let member = &routes["/access/users/{username}/"];
+        let create = document(collection, true);
+        let update = document(member, false);
+        let read = response_document(member);
+        for schema in [&create, &update, &read] {
+            assert_eq!(
+                schema["properties"]["first_name"],
+                json!({"type":"string","maxLength":64})
+            );
+        }
+        assert!(create["properties"].get("username").is_some());
+        assert!(update["properties"].get("username").is_none());
+        assert_eq!(
+            update["properties"]["mailbox"]["properties"]["pin"]["writeOnly"],
+            true
+        );
+        assert!(
+            read["properties"]["mailbox"]["properties"]
+                .get("pin")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn user_group_schema_exposes_roles_and_editable_members() {
+        let routes =
+            rpt_advanced_core::management::routes::inventory_with_access(false, false, true);
+        let collection = &routes["/access/role-groups/"];
+        let member = &routes["/access/role-groups/{request}/"];
+        let member_ids =
+            json!({"type":"array","items":{"type":"string","format":"uuid"},"uniqueItems":true});
+        let create = document(collection, true);
+        let update = document(member, false);
+        let read = response_document(member);
+        for schema in [&create, &update, &read] {
+            assert_eq!(schema["properties"]["roles"], member_ids);
+            assert_eq!(schema["properties"]["users"], member_ids);
+        }
+        assert_eq!(update["required"], json!(["name", "roles"]));
+    }
+
+    fn assert_reference_closure(schema: &Value, node: &Value) {
+        match node {
+            Value::Object(fields) => {
+                if let Some(reference) = fields
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|reference| reference.strip_prefix('#'))
+                {
+                    assert!(
+                        schema.pointer(reference).is_some(),
+                        "unresolved #{reference}"
+                    );
+                }
+                for child in fields.values() {
+                    assert_reference_closure(schema, child);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    assert_reference_closure(schema, child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn advertised_command_schemas_resolve_nested_mapping_references() {
+        let routes = rpt_advanced_core::management::routes::inventory();
+        for scope in ["site", "ports/{port}"] {
+            let authored = &routes[&format!("/configuration/{scope}/command/settings/")];
+            let effective = &routes[&format!("/effective/{scope}/command/settings/")];
+            for schema in [
+                document(authored, false),
+                response_document(authored),
+                response_document(effective),
+            ] {
+                assert_reference_closure(&schema, &schema);
+                let variants = schema["$defs"]["dtmfActionBindingShapes"]["anyOf"]
+                    .as_array()
+                    .expect("advertised DTMF binding variants");
+                for action in ["radio", "call_macro"] {
+                    let fields = variants
+                        .iter()
+                        .find_map(|variant| {
+                            let fields = &variant["properties"];
+                            let kind = &fields["action"];
+                            let kind = kind["$ref"]
+                                .as_str()
+                                .and_then(|reference| reference.strip_prefix('#'))
+                                .and_then(|pointer| schema.pointer(pointer))
+                                .unwrap_or(kind);
+                            (kind["const"] == action
+                                || kind["enum"]
+                                    .as_array()
+                                    .is_some_and(|values| values.iter().any(|name| name == action)))
+                            .then_some(fields)
+                        })
+                        .unwrap_or_else(|| panic!("missing {action} DTMF binding variant"));
+                    assert!(fields.get("command").is_some());
+                    assert!(fields.get("binding_enabled").is_some());
+                    if action == "call_macro" {
+                        assert!(fields.get("macro").is_some());
+                    }
+                }
+            }
+        }
+    }
 }

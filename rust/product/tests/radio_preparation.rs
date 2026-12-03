@@ -288,7 +288,7 @@ fn physical_parallel_inputs_prepare_with_per_pin_polarity_and_positive_radio_qua
 fn physical_ordinary_parallel_ptt_prepares_for_sound_chip_and_generic_alsa_without_remote_policy() {
     let api = RadioPreparationApi::open().unwrap();
     let mut previous = None;
-    for backend in ["sound_chip", "alsa"] {
+    for backend in ["radio_interface", "alsa"] {
         let resources = [
             (
                 K::Interface,
@@ -626,8 +626,8 @@ fn physical_inverted_sound_chip_roles_visit_validity_aware_native_qualifiers() {
     let api = RadioPreparationApi::open().unwrap();
     for (carrier, expected) in [(true, (7, 0)), (false, (8, 6))] {
         let rx = json!({
-            "squelch":{"enabled":carrier,"source":"sound_chip_gpio","inverted":true},
-            "ctcss":{"enabled":!carrier,"source":"sound_chip_gpio","inverted":true}
+            "squelch":{"enabled":carrier,"source":"radio_interface_gpio","inverted":true},
+            "ctcss":{"enabled":!carrier,"source":"radio_interface_gpio","inverted":true}
         });
         station_with(&[(K::RxSignaling, rx)], |profile| {
             let prepared = api.prepare_station(profile, "6").unwrap();

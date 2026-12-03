@@ -1365,6 +1365,7 @@ name = "rpt-advanced-core"
 version = "0.1.0-alpha24"
 dependencies = [
  "argon2",
+ "base64",
  "fluent-bundle",
  "fluent-syntax",
  "json-patch",
@@ -1534,6 +1535,7 @@ dependencies = [
 name = "rptadv-product"
 version = "0.1.0-alpha24"
 dependencies = [
+ "base64",
  "bindgen",
  "crossbeam-queue",
  "libc",
@@ -1579,6 +1581,7 @@ dependencies = [
  "libc",
  "rpt-advanced-core",
  "rptadv-json",
+ "serde_json",
 ]
 
 [[package]]

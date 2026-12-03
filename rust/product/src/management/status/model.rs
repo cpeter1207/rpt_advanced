@@ -342,6 +342,32 @@ impl Capture {
                     })),
                 }),
             );
+            for (kind, topic, family) in [
+                (Kind::Allstarlink, Topic::Links, "link_registrations"),
+                (Kind::Echolink, Topic::Links, "link_registrations"),
+                (Kind::PhonePatch, Topic::PhonePatch, "phone_patch"),
+            ] {
+                let Some(binding) = saved.registry.binding(ResourceScope::Port(id), kind) else {
+                    continue;
+                };
+                let Some((generation, registration)) =
+                    domain.registration_status(id, binding.id, kind)
+                else {
+                    continue;
+                };
+                let account_id = binding.id.to_string();
+                put(
+                    RecordKey::new(
+                        owner,
+                        Some(topic),
+                        &[family, "registrations", &account_id],
+                        "registration",
+                        account_id.clone(),
+                        generation,
+                    ),
+                    registration,
+                );
+            }
             let Some(port) = live else {
                 continue;
             };
@@ -487,25 +513,6 @@ impl Capture {
                     json!(call),
                 );
             }
-        }
-        for (&(port, account), registration) in &domain.registrations {
-            let account_id = account.to_string();
-            let (topic, family) = match saved.registry.by_id(account).map(|binding| binding.kind) {
-                Some(Kind::PhonePatch) => (Topic::PhonePatch, "phone_patch"),
-                Some(Kind::Allstarlink | Kind::Echolink) => (Topic::Links, "link_registrations"),
-                _ => continue,
-            };
-            put(
-                RecordKey::new(
-                    Owner::Port(port),
-                    Some(topic),
-                    &[family, "registrations", &account_id],
-                    "registration",
-                    account_id.clone(),
-                    Some(registration.generation),
-                ),
-                json!(registration),
-            );
         }
         for (&(scope, id), value) in &domain.resources {
             let owner = match scope {

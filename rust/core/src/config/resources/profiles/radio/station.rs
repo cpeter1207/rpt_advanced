@@ -12,7 +12,7 @@ OutputRoute{Disabled=>"disabled",Voice=>"voice",Tone=>"tone",Composite=>"composi
 choices!(/// Native sound-card selection policy.
 DeviceSelection{Exact=>"exact",Automatic=>"automatic_lowest_alsa_card"});
 choices!(/// Selected audio hardware capabilities.
-AudioBackend{SoundChip=>"sound_chip",Alsa=>"alsa"});
+AudioBackend{SoundChip=>"radio_interface",Alsa=>"alsa"});
 choices!(/// CM119 provider wiring profile.
 WiringProfile{DudeUsb=>"dudeusb",SphUsb=>"sphusb",Nhrc=>"nhrc",Custom=>"custom"});
 choices!(/// Ordinary CM119 GPIO direction and initial output state.
@@ -177,7 +177,7 @@ impl InterfaceAudio {
     fn read(v: &Inputs<'_>) -> Self {
         let gain = |key| v.get(&["audio", key]).and_then(Value::as_f64);
         Self {
-            backend: AudioBackend::read(v.text(&["audio", "backend"], "sound_chip")),
+            backend: AudioBackend::read(v.text(&["audio", "backend"], "radio_interface")),
             selection: DeviceSelection::read(v.text(&["audio", "device_selection"], "exact")),
             device_identifier: v.text(&["audio", "device_identifier"], "").into(),
             usb_serial: v.text(&["audio", "usb_serial"], "").into(),
@@ -233,7 +233,7 @@ pub struct Serial {
 pub struct Interface {
     /// Audio selectors and gains.
     pub audio: InterfaceAudio,
-    /// Sound-chip assignments.
+    /// Radio interface assignments.
     pub gpio: Gpio,
     /// Parallel-port configuration.
     pub parallel: Parallel,
@@ -351,5 +351,63 @@ impl Interface {
                 stop_bits,
             },
         }
+    }
+}
+
+use crate::config::SiteBackend;
+use crate::config::resources::profiles::devices::{EquipmentDevice, EquipmentDevices};
+
+impl Interface {
+    /// Apply the shared physical setup for selected, explicit devices.
+    pub(super) fn apply_device_settings(
+        &mut self,
+        devices: &EquipmentDevices,
+        same_device: &impl Fn(&str, &str) -> bool,
+    ) {
+        let find = |backend, selector: &str| {
+            devices.iter().find_map(|((class, path), options)| {
+                (*class == backend && same_device(selector, path)).then_some(options)
+            })
+        };
+        if let Some(EquipmentDevice::Parallel { base_address }) =
+            find(SiteBackend::Parallel, &self.parallel.device)
+        {
+            self.parallel.base_address = u32::from(base_address.unwrap_or(u16::MAX));
+        }
+        if let Some(path) = &self.serial.device
+            && let Some(EquipmentDevice::Serial {
+                baud,
+                data_bits,
+                parity,
+                stop_half_bits,
+            }) = find(SiteBackend::Serial, path)
+        {
+            self.serial.baud_rate = *baud;
+            self.serial.data_bits = *data_bits;
+            self.serial.parity = *parity;
+            self.serial.stop_bits = f64::from(*stop_half_bits) / 2.0;
+        }
+        if self.audio.backend == AudioBackend::SoundChip
+            && let Some(EquipmentDevice::SoundChipGpio {
+                wiring_profile,
+                clip_led_pin,
+            }) = self.sound_chip_settings(devices)
+        {
+            if let Some(profile) = wiring_profile {
+                self.gpio.wiring_profile = WiringProfile::read(profile);
+            }
+            if let Some(pin) = clip_led_pin {
+                self.gpio.clip_led_pin = Some(*pin);
+            }
+        }
+    }
+
+    fn sound_chip_settings<'a>(
+        &self,
+        devices: &'a EquipmentDevices,
+    ) -> Option<&'a EquipmentDevice> {
+        [&self.audio.device_identifier, &self.audio.usb_serial]
+            .into_iter()
+            .find_map(|selector| devices.get(&(SiteBackend::Cm119, selector.clone())))
     }
 }

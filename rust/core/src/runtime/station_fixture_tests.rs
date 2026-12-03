@@ -87,6 +87,7 @@ pub(crate) fn configuration(
         protocols,
         scopes,
         acquisition,
+        devices: Default::default(),
     })
 }
 
@@ -100,7 +101,7 @@ fn unsupported_dsp_inversion_warns_without_rejecting_other_signal_settings() {
                 SITE,
                 ResourceKind::RxSignaling,
                 "",
-                json!({"squelch":{"source":"sound_chip_gpio","inverted":true}}),
+                json!({"squelch":{"source":"radio_interface_gpio","inverted":true}}),
             ),
             (
                 PORT,
