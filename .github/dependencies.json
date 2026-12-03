@@ -60,7 +60,7 @@
   },
   {
     "repository": "USBRadioPlus",
-    "sha": "91f175c56a0b62c7dc84e24064f67ff49f142d8d",
+    "sha": "7f27b002bdc725ecb237a30e7acdee00f764650d",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
   },
   {
