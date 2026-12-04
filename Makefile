@@ -331,7 +331,7 @@ dist: | build
 	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
 		--exclude='__pycache__' --exclude='*.pyc' \
 		--exclude='*.profraw' --exclude='*.profdata' \
-		--transform='s,^,$(DIST_NAME)/,' -czf build/$(DIST_NAME).tar.gz $(DIST_FILES)
+		--transform='s,^,$(DIST_NAME)/,' -czf build/$(DIST_NAME).tar.gz $(DIST_FILES) $(DIST_EXTRA_FILES)
 
 distcheck: dist
 	+@set -e; stage=$$(mktemp -d "$(CURDIR)/build/dist-check.XXXXXX"); \
