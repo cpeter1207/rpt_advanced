@@ -19,8 +19,8 @@ _Static_assert(RPTADV_PEER_PHONE == 3 && RPTADV_PEER_PRIVATE_CALL == 32,
 _Static_assert(RPTADV_PEER_INFO_PREFIX_SIZE == 80, "preserve the original peer metadata prefix");
 _Static_assert(RPTADV_PEER_INFO_PHONE_SIZE == 96,
                "phone admission requires the complete account tail");
-_Static_assert(URP_AST_DIRECT_CALLBACKS_ABI_VERSION == 6,
-               "use the canonical metadata-aware SDK callbacks");
+_Static_assert(URP_AST_DIRECT_CALLBACKS_ABI_VERSION == 7,
+               "use the canonical programme-timing SDK callbacks");
 _Static_assert(sizeof(UrpNativeReceiveMetadata) == 72,
                "preserve the source-associated receive metadata record");
 _Static_assert(offsetof(struct rptadv_host_services_v11, radio_metadata_bind) == 344,
@@ -42,7 +42,11 @@ _Static_assert(offsetof(struct rptadv_host_services_v11, phone_provider) == 392,
 _Static_assert(offsetof(struct rptadv_host_services_v11, asl_provider) == 400,
                "complete phone tail");
 _Static_assert(sizeof(struct rptadv_asl_admission_v1) == 24, "complete admission callbacks");
-_Static_assert(sizeof(struct rptadv_asl_provider_v2) == 48, "complete managed ASL operations");
+_Static_assert(offsetof(struct rptadv_asl_provider_v2, prepare_with_codecs) == 48,
+               "preserve the original managed ASL operations prefix");
+_Static_assert(offsetof(struct rptadv_asl_provider_v2, peer_codec) == 56,
+               "preserve the managed ASL codec observation offset");
+_Static_assert(sizeof(struct rptadv_asl_provider_v2) == 64, "complete managed ASL operations");
 _Static_assert(offsetof(struct rptadv_host_services_v11, managed_echo_provider) == 408,
                "complete ASL tail");
 _Static_assert(sizeof(struct rptadv_managed_echo_status_v1) == 32, "managed Echo observation");

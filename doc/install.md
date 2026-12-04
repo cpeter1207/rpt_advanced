@@ -310,7 +310,7 @@ Install the resulting runtime packages with APT. See the
 
 ## Typed physical radio on Asterisk
 
-Install `usbradioplus` version `0.1.0~alpha38-1` or later when an Asterisk
+Install `usbradioplus` version `0.1.0~alpha39-1` or later when an Asterisk
 port uses a typed physical radio. This optional package supplies the driver
 station binding in `libusbradioplus_asterisk.so.1`. The standalone host uses
 the station ownership operations in `libusbradioplus-product1`.
