@@ -27,7 +27,7 @@
   },
   {
     "repository": "librptadviax2",
-    "sha": "d92d5081402c21491725518ab4f98cb1d726dd1a",
+    "sha": "d63cf314b551c53c54dbb03fac8e720234626c76",
     "packages": ["librptadv-iax2-client2", "librptadv-iax2-client-dev"]
   },
   {
@@ -60,7 +60,7 @@
   },
   {
     "repository": "USBRadioPlus",
-    "sha": "488792540917f274b95294315a6c77ce668fb812",
+    "sha": "10602e37dc3b2bb13b506bc7062cc521357ef18d",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
   },
   {
