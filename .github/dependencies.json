@@ -32,7 +32,7 @@
   },
   {
     "repository": "rptadv-portaudio-alsa-adapter",
-    "sha": "af2fc704e316fd2d58b52de146b8a97d1a2a302d",
+    "sha": "176c499dfe012535cc3508c236834a6a2b1d85f3",
     "packages": [
       "librptadv-portaudio-alsa-adapter2",
       "librptadv-portaudio-alsa-adapter-dev"
