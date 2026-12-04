@@ -31,6 +31,7 @@ fn authenticated_review_regressions() {
         "schemas",
         "event-timezones",
         "message-sound-upload",
+        "recorded-announcement-retention",
         "live-status",
         "snapshot-paging",
         "maintenance-lease",
@@ -861,6 +862,109 @@ fn message_sound_upload(client: &Client<'_>, runtime: &RuntimeFixture) {
     }
 }
 
+fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
+    let store = scenario.fixture.managed_store().unwrap();
+    let root = store.voice_root();
+    struct RemoveVoiceRoot(std::path::PathBuf);
+    impl Drop for RemoveVoiceRoot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let _cleanup = RemoveVoiceRoot(root.clone());
+    let _voice = crate::voice_storage::VoiceStore::open(root.clone(), Default::default()).unwrap();
+    let managed = root.join("announcement-79519814-cc32-41c7-93f7-8326ba426edd.opus");
+    let voicemail = root.join("a7804da2-2133-477a-be82-750eefcdf32d.opus");
+    let custom = root.join("announcement-custom.opus");
+    let symlink = root.join("announcement-c52883bd-66ed-47e3-ae53-e3c2f9ad06bf.opus");
+    let alias = root.join("shared-recording.opus");
+    fs::write(&managed, b"managed recording fixture").unwrap();
+    fs::write(&voicemail, b"voicemail fixture").unwrap();
+    fs::write(&custom, b"custom audio fixture").unwrap();
+    std::os::unix::fs::symlink(&custom, &symlink).unwrap();
+    std::os::unix::fs::symlink(&managed, &alias).unwrap();
+    scenario.serve_with_store(store, inputs(), |client, runtime| {
+        let create = |key, file: &std::path::Path| {
+            edit(
+                client,
+                "POST",
+                "/api/v1/configuration/site/telemetry/announcements/",
+                json!({"key":key,"configuration":{"file":file}}),
+            )
+            .headers["location"]
+                .clone()
+        };
+        let announcement = create("alias-clip", &alias);
+        client.ready();
+        let shared = create("shared-clip", &managed);
+        client.ready();
+        assert_eq!(client.edit("DELETE", &shared, None).code, 202);
+        client.ready();
+        assert_eq!(client.get(&shared).code, 404);
+        assert!(
+            managed.is_file(),
+            "the announcement still uses the shared recording"
+        );
+
+        runtime.rollback.store(true, Ordering::Release);
+        assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while client.get("/api/v1/health/").body["status"]["historical_activation"] != "failed" {
+            assert!(Instant::now() < limit, "expected confirmed rollback");
+            thread::sleep(Duration::from_millis(4));
+        }
+        assert!(
+            managed.is_file(),
+            "last-known-good still uses the recording"
+        );
+        assert_eq!(
+            recover(client, "restore_configuration", "last_known_good").body["receipt"]["state"],
+            "completed"
+        );
+        client.ready();
+        assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
+        client.ready();
+        let limit = Instant::now() + Duration::from_secs(1);
+        while managed.exists() {
+            assert!(
+                Instant::now() < limit,
+                "unreferenced announcement remained on disk"
+            );
+            thread::sleep(Duration::from_millis(4));
+        }
+        for untouched in [&voicemail, &custom, &symlink] {
+            assert!(untouched.exists());
+        }
+    });
+
+    let pinned = root.join("announcement-9f27cf5e-9236-4843-a892-4beb6531157b.opus");
+    fs::write(&pinned, b"recording fixture selected by retained recovery").unwrap();
+    let announcement = scenario.serve(inputs(), |client, _| {
+        let created = edit(
+            client,
+            "POST",
+            &format!("{SITE_PATH}telemetry/announcements/"),
+            json!({"key":"retained-clip","configuration":{"file":pinned}}),
+        );
+        client.ready();
+        created.headers["location"].clone()
+    });
+    let mut state = StatePointer::decode(&fs::read(scenario.fixture.0.join("state.json")).unwrap())
+        .unwrap()
+        .value;
+    state.retained_recovery.push(state.desired.clone());
+    scenario.fixture.put("state.json", &state.encode().unwrap());
+    scenario.serve(inputs(), |client, _| {
+        assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
+        client.ready();
+        assert_eq!(client.get(&announcement).code, 404);
+    });
+    assert!(
+        pinned.is_file(),
+        "retained recovery still uses the recording"
+    );
+}
+
 fn speech_voices(client: &Client<'_>) {
     let root = client.get("/api/v1/").body;
     let catalogue = root["_links"]["rpt:speech-voices"]["href"]
@@ -1420,6 +1524,7 @@ pub(super) fn run(
         "speech-voices" => scenario.serve(inputs(), |client, _| speech_voices(client)),
         "event-timezones" => scenario.serve(inputs(), |c, _| event_timezones(c)),
         "message-sound-upload" => scenario.serve(inputs(), message_sound_upload),
+        "recorded-announcement-retention" => recorded_announcement_retention(&mut scenario),
         "mailbox-plaintext-pin" => {
             scenario.serve(inputs(), |c, _| mailbox_plaintext_pin(c, fixture))
         }

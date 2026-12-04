@@ -210,6 +210,8 @@ pub enum Diagnostic {
     PrivateSettings(usize),
     /// An accepted configuration save remains in a pre-publication phase.
     SlowSave(&'static str),
+    /// An unused managed recording could not be reconciled after adoption.
+    RecordingCleanup,
     /// The coordinator fenced TX after losing a trustworthy owner or storage observation.
     Inhibited(Fault),
 }
@@ -803,24 +805,16 @@ impl<R: Runtime> Backend<R> {
         if self.store.check_writer(&guard, None).is_err() {
             selected.status = StartupStatus::StorageFault;
         }
-        self.publish_verified(selected, startup, None).map(|_| ())
-    }
-
-    fn publish_snapshot(
-        &self,
-        tx: &Transaction<'_, '_>,
-        startup: bool,
-    ) -> Result<Inspection, Fault> {
-        self.publish_verified(tx.inspect()?, startup, None)
+        self.publish_verified(&selected, startup, None).map(|_| ())
     }
 
     fn publish_verified(
         &self,
-        selected: Selected,
+        selected: &Selected,
         startup: bool,
         prepared: Option<PreparedConfiguration>,
     ) -> Result<Inspection, Fault> {
-        let view = self.snapshot(&selected, prepared)?;
+        let view = self.snapshot(selected, prepared)?;
         let projection_error = view.views.result.as_ref().err().copied();
         // The failing bookkeeping write issued its inhibit at the point of failure.
         // Polling that same latch must not invalidate a later explicit repair.
@@ -868,10 +862,10 @@ impl<R: Runtime> Backend<R> {
                 if selected.state.desired != *expected
                     || cold_selection.is_some_and(|digest| digest != selected.digest)
                 {
-                    self.publish_verified(selected, false, None)?;
+                    self.publish_verified(&selected, false, None)?;
                     return Err(Fault::DurabilityUnknown);
                 }
-                self.publish_verified(selected, false, prepared)
+                self.publish_verified(&selected, false, prepared)
             })
             .map_err(|fault| {
                 self.runtime
@@ -1192,9 +1186,25 @@ impl<R: Runtime> Backend<R> {
             }
             tx.record_activation(&selected, observed)
                 .map_err(|_| Fault::DurabilityUnknown)?;
-            self.publish_snapshot(&tx, false)
-                .map(|_| ())
-                .map_err(|_| Fault::DurabilityUnknown)
+            let selected = tx.inspect().map_err(|_| Fault::DurabilityUnknown)?;
+            let inspection = self
+                .publish_verified(&selected, false, None)
+                .map_err(|_| Fault::DurabilityUnknown)?;
+            if observed == Activation::Confirmed
+                && inspection.status == StartupStatus::Ready
+                && inspection.projection_error.is_none()
+                && !inspection.bookkeeping_fault
+                && recorded_announcements::reclaim(
+                    &self.store.voice_root(),
+                    &guard,
+                    self.store.limits,
+                    &selected,
+                )
+                .is_err()
+            {
+                self.runtime.diagnostic(Diagnostic::RecordingCleanup);
+            }
+            Ok(())
         })();
         if result.is_err() {
             self.store.files.mark_bookkeeping_fault();
