@@ -76,6 +76,8 @@ Use the existing Periodic Announcements resources and scheduler. Authorized user
 
 Check the announcement grant before accepting a recording or a timing change. Publish a replacement recording and its metadata together so the prior announcement remains usable until the replacement is ready. Use the usual scheduler, playback, and enabled-state rules once the recording is published.
 
+The console records up to 45 seconds of mono audio at 48 kHz with automatic gain, echo cancellation, and noise suppression disabled. Upload PCM through the announcement endpoint's advertised `pcm_s16le_48000` field and encode it to mono Opus at capture rate. Retain `pcm_s16le_8000` for existing clients. Recorded audio uses unity gain through file preparation and enters the port's configured transmit processing chain.
+
 ## Audio files and storage
 
 Store voicemail, recorded announcements, and persistent speech-cache entries as standard mono Ogg Opus files ending in `.opus`. Use capped variable bitrate with a target bitrate and an explicit maximum encoded packet size for the selected frame duration. Test the packet ceiling independently of Ogg framing overhead. Reuse the project Opus codec boundary and give stored audio its own encoder settings. [Ogg Opus specification](https://www.rfc-editor.org/rfc/rfc7845.html) · [Opus encoder controls](https://www.opus-codec.org/docs/opus_api-1.3.1/group__opus__encoderctls.html)

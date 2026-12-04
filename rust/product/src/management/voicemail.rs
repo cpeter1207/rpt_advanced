@@ -149,9 +149,13 @@ fn input(req: &AdmittedRequest, media: &str) -> Result<Value, Fault> {
     rptadv_json::decode_value(req.body.as_bytes()).map_err(|_| Fault::Malformed)
 }
 
-fn samples(value: &Value) -> Result<Vec<f32>, Fault> {
+const ANNOUNCEMENT_RATE: u32 = 48_000;
+const ANNOUNCEMENT_MAX_FRAMES: usize = ANNOUNCEMENT_RATE as usize * 45;
+pub(super) const ANNOUNCEMENT_BASE64_MAX: usize = (2 * ANNOUNCEMENT_MAX_FRAMES).div_ceil(3) * 4;
+
+fn samples(encoded: &Value) -> Result<Vec<f32>, Fault> {
     let data = STANDARD
-        .decode(value["pcm_s16le_8000"].as_str().ok_or(Fault::Invalid)?)
+        .decode(encoded.as_str().ok_or(Fault::Invalid)?)
         .map_err(|_| Fault::Invalid)?;
     if data.is_empty() || data.len() % 2 != 0 {
         return Err(Fault::Invalid);
@@ -160,6 +164,19 @@ fn samples(value: &Value) -> Result<Vec<f32>, Fault> {
         .chunks_exact(2)
         .map(|chunk| f32::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32768.0)
         .collect())
+}
+
+fn announcement_audio(value: &Value) -> Result<Vec<u8>, Fault> {
+    let (rate, encoded) = match (value.get("pcm_s16le_48000"), value.get("pcm_s16le_8000")) {
+        (Some(encoded), None) => (ANNOUNCEMENT_RATE, encoded),
+        (None, Some(encoded)) => (8_000, encoded),
+        _ => return Err(Fault::Invalid),
+    };
+    let pcm = samples(encoded)?;
+    if rate == ANNOUNCEMENT_RATE && pcm.len() > ANNOUNCEMENT_MAX_FRAMES {
+        return Err(Fault::Invalid);
+    }
+    crate::voice_storage::encode_clip(rate, &pcm).map_err(failure)
 }
 
 fn mutation(req: &AdmittedRequest, prior: &Value) -> Result<(bool, bool), Fault> {
@@ -241,8 +258,7 @@ fn request<R: Runtime>(
             .and_then(|minutes| u32::try_from(minutes).ok())
             .filter(|minutes| *minutes != 0)
             .ok_or(Fault::Invalid)?;
-        let samples = samples(&value)?;
-        let data = crate::voice_storage::encode_clip(8000, &samples).map_err(failure)?;
+        let data = announcement_audio(&value)?;
         let member = announcements.submit(recorded_announcements::Edit {
             owner: account.id,
             scope: port.map_or(Scope::Site(site), Scope::Port),
@@ -380,7 +396,7 @@ fn request<R: Runtime>(
         (Target::VoiceDeposits, &Method::POST) => {
             let value = input(req, "application/hal+json")?;
             let target = value["number"].as_str().ok_or(Fault::Invalid)?;
-            let samples = samples(&value)?;
+            let samples = samples(&value["pcm_s16le_8000"])?;
             let destination = {
                 let guard = backend
                     .store
@@ -472,5 +488,51 @@ fn request<R: Runtime>(
             Ok(response)
         }
         _ => Err(Fault::Method),
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn announcement_preserves_wideband_detail_and_level_at_48_khz() {
+        let tone = |frame: usize| (frame as f32 * std::f32::consts::FRAC_PI_4).sin();
+        let payload = STANDARD.encode(
+            (0..ANNOUNCEMENT_RATE as usize)
+                .flat_map(|frame| ((tone(frame) * 4096.0).round() as i16).to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let encoded = announcement_audio(&json!({"pcm_s16le_48000": payload})).unwrap();
+        let decoded =
+            crate::voice_storage::decode_clip(&encoded, ANNOUNCEMENT_RATE as usize).unwrap();
+        assert_eq!(decoded.rate, ANNOUNCEMENT_RATE);
+        assert_eq!(decoded.samples.len(), ANNOUNCEMENT_RATE as usize);
+        // At 48 kHz this is a 6 kHz tone. Ignore the codec's startup and tail.
+        let stable = &decoded.samples[4_800..43_200];
+        let amplitude = stable
+            .iter()
+            .enumerate()
+            .map(|(frame, sample)| tone(frame) * sample)
+            .sum::<f32>()
+            * 2.0
+            / stable.len() as f32;
+        assert!((0.10..0.15).contains(&amplitude), "amplitude {amplitude}");
+    }
+
+    #[test]
+    fn announcement_accepts_the_legacy_rate_and_rejects_ambiguous_or_oversized_pcm() {
+        let legacy = STANDARD.encode(vec![0; 1600]);
+        let encoded = announcement_audio(&json!({"pcm_s16le_8000": legacy})).unwrap();
+        let decoded = crate::voice_storage::decode_clip(&encoded, 4_800).unwrap();
+        assert_eq!(decoded.samples.len(), 4_800);
+        let too_long = STANDARD.encode(vec![0; 2 * (ANNOUNCEMENT_MAX_FRAMES + 1)]);
+        for input in [
+            json!({"pcm_s16le_48000": too_long}),
+            json!({"pcm_s16le_48000": legacy, "pcm_s16le_8000": legacy}),
+            json!({}),
+        ] {
+            assert!(matches!(announcement_audio(&input), Err(Fault::Invalid)));
+        }
     }
 }

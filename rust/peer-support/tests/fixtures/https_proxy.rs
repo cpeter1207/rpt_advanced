@@ -406,6 +406,49 @@ fn packaged_controller_admits_only_authenticated_browser_requests() {
         }
         let token = csrf_cookie.unwrap();
         assert_eq!(token.len(), 32);
+        let upload = "/api/v1/voice-messaging/announcements/";
+        let recording = format!(
+            r#"{{"minutes":5,"pcm_s16le_48000":"{}"}}"#,
+            "A".repeat(5_760_000)
+        );
+        let upload_headers = |path, session, submitted, length| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {ORIGIN}\r\n\
+                 Cookie: session={session}; __Host-rpt-csrf={token}\r\nX-CSRF-Token: {submitted}\r\n\
+                 Content-Type: application/hal+json\r\nContent-Length: {length}\r\n\r\n"
+            )
+        };
+        for (path, session, submitted, length, expected) in [
+            (upload, "invalid", token.as_str(), 2, 401),
+            (upload, "valid", "incorrect", 2, 403),
+            (signaling, "valid", token.as_str(), recording.len(), 413),
+        ] {
+            let mut denied = open();
+            send(
+                &mut denied,
+                upload_headers(path, session, submitted, length).as_bytes(),
+            )
+            .unwrap();
+            if length == 2 {
+                send(&mut denied, b"{}").unwrap();
+            }
+            assert_eq!(status(&mut denied).unwrap(), expected);
+            assert!(inbox.try_recv().is_none());
+        }
+        let mut recording_request = open();
+        send(
+            &mut recording_request,
+            upload_headers(upload, "valid", token.as_str(), recording.len()).as_bytes(),
+        )
+        .unwrap();
+        send(&mut recording_request, recording.as_bytes()).unwrap();
+        let request = claim(&mut inbox);
+        assert_eq!(request.target.path(), upload);
+        assert_eq!(request.browser_principal(), Some(&principal));
+        assert_eq!(request.body.as_bytes(), recording.as_bytes());
+        request.respond(hyper::Response::new(Vec::new()));
+        assert_eq!(status(&mut recording_request).unwrap(), 200);
+
         for (origin, submitted, media, expected) in [
             (
                 "https://elsewhere.local",

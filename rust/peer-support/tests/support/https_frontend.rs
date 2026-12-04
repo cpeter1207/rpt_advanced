@@ -83,6 +83,7 @@ impl Proxy {
             for file in [
                 "controller-http.conf".to_owned(),
                 "controller-server.conf".to_owned(),
+                "controller-api-location.conf".to_owned(),
                 format!("controller-{mode}.conf"),
             ] {
                 let config = fs::read_to_string(snippets.join(&file))

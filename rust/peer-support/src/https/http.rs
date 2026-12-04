@@ -30,10 +30,12 @@ const HEADERS: usize = 64;
 const HEADER_BYTES: usize = 16 * 1024;
 const TARGET_BYTES: usize = 2048;
 const BODY_BYTES: usize = 1024 * 1024;
+const ANNOUNCEMENT_BODY_BYTES: usize = 6 * BODY_BYTES;
 pub(super) const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const HANDSHAKE_TIME: Duration = Duration::from_secs(3);
 const HEADER_TIME: Duration = Duration::from_secs(8);
 const BODY_TIME: Duration = Duration::from_secs(5);
+const ANNOUNCEMENT_BODY_TIME: Duration = Duration::from_secs(30);
 const CONNECTION_TIME: Duration = Duration::from_secs(120);
 const SHUTDOWN_TIME: Duration = Duration::from_secs(3);
 
@@ -245,9 +247,8 @@ fn media(method: &Method, headers: &HeaderMap) -> Result<bool, StatusCode> {
     Ok(true)
 }
 
-async fn read_body(mut input: Incoming, allowed: bool) -> Result<RequestBody, StatusCode> {
-    let cap = if allowed { BODY_BYTES } else { 0 };
-    let error = if allowed {
+async fn read_body(mut input: Incoming, cap: usize) -> Result<RequestBody, StatusCode> {
+    let error = if cap != 0 {
         StatusCode::PAYLOAD_TOO_LARGE
     } else {
         StatusCode::BAD_REQUEST
@@ -322,6 +323,16 @@ impl Connection {
             browser_principal(request.headers(), &trust, &self.chain)?
         };
         let allowed = media(request.method(), request.headers())?;
+        let (body_cap, body_time) = if !allowed {
+            (0, BODY_TIME)
+        } else if request.method() == Method::POST
+            && target.path().ends_with("/voice-messaging/announcements/")
+        {
+            // 45 seconds of 48 kHz mono S16LE takes 5,760,000 bytes in base64.
+            (ANNOUNCEMENT_BODY_BYTES, ANNOUNCEMENT_BODY_TIME)
+        } else {
+            (BODY_BYTES, BODY_TIME)
+        };
         let gzip = compression::accepts_gzip(request.headers());
         let upgrade = status::accept_key(
             target.path(),
@@ -347,7 +358,7 @@ impl Connection {
                 headers.append(name.clone(), value);
             }
         }
-        let body = timeout(BODY_TIME, read_body(body, allowed))
+        let body = timeout(body_time, read_body(body, body_cap))
             .await
             .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
         let reply = dispatch(

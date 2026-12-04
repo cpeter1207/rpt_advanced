@@ -1021,10 +1021,9 @@ fn recorded_announcement_decodes_through_the_native_file_provider() {
     ));
     fs::create_dir(&directory).unwrap();
     let path = directory.join("announcement.opus");
-    let source: Vec<_> = (0..4_001)
-        .map(|sample| (sample as f32 * 0.13).sin() * 0.5)
-        .collect();
-    let encoded = crate::voice_storage::encode_clip(8_000, &source).unwrap();
+    let tone = |frame: usize| (frame as f32 * std::f32::consts::FRAC_PI_4).sin();
+    let source: Vec<_> = (0..48_001).map(|frame| tone(frame) * 0.125).collect();
+    let encoded = crate::voice_storage::encode_clip(48_000, &source).unwrap();
     crate::voice_storage::publish_recording(&directory, &path, &encoded).unwrap();
     extern "C" fn no_reaper() {}
     // SAFETY: the linked file and speech descriptors live for the process lifetime.
@@ -1048,12 +1047,21 @@ fn recorded_announcement_decodes_through_the_native_file_provider() {
 
     let audio = result.unwrap();
     assert_eq!(audio.sample_rate_hz(), 48_000);
-    assert_eq!(audio.samples().len(), source.len() * 6);
+    assert_eq!(audio.samples().len(), source.len());
     assert!(
         audio
             .samples()
             .iter()
             .all(|value| value.is_finite() && value.abs() <= 1.0)
     );
-    assert!(audio.samples().iter().any(|value| value.abs() > 0.25));
+    // Measure the 6 kHz tone away from the encoder's startup and tail.
+    let stable = &audio.samples()[4_800..43_200];
+    let amplitude = stable
+        .iter()
+        .enumerate()
+        .map(|(frame, sample)| tone(frame) * sample)
+        .sum::<f32>()
+        * 2.0
+        / stable.len() as f32;
+    assert!((0.10..0.15).contains(&amplitude), "amplitude {amplitude}");
 }

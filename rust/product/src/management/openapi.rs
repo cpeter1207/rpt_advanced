@@ -522,9 +522,14 @@ fn voice_messaging_schema(api: &mut Value) {
             "/voice-messaging/announcements/",
             "post",
             json!({
-                "type":"object","required":["minutes","pcm_s16le_8000"],"properties":{
+                "type":"object","required":["minutes"],
+                "oneOf":[{"required":["pcm_s16le_48000"]},{"required":["pcm_s16le_8000"]}],
+                "properties":{
                     "port":{"type":"string","format":"uuid"},"member":{"type":"string","format":"uuid"},
-                    "minutes":{"type":"integer","minimum":1,"maximum":4294967295u64},"pcm_s16le_8000":pcm
+                    "minutes":{"type":"integer","minimum":1,"maximum":4294967295u64},
+                    "pcm_s16le_48000":{"type":"string","contentEncoding":"base64","maxLength":super::voicemail::ANNOUNCEMENT_BASE64_MAX,
+                        "description":"Signed 16-bit little-endian mono PCM at 48000 Hz, up to 45 seconds."},
+                    "pcm_s16le_8000":pcm
                 }
             }),
         ),
@@ -570,6 +575,11 @@ mod tests {
         assert_eq!(start["type"], "object");
         assert_eq!(start["additionalProperties"], false);
         assert!(start.get("properties").is_none() && start.get("required").is_none());
+        let announcement = &paths["/voice-messaging/announcements/"]["post"]["requestBody"]
+            ["content"]["application/hal+json"]["schema"];
+        assert_eq!(announcement["properties"]["pcm_s16le_48000"]["maxLength"], 5_760_000);
+        assert_eq!(announcement["oneOf"][0]["required"][0], "pcm_s16le_48000");
+        assert_eq!(announcement["oneOf"][1]["required"][0], "pcm_s16le_8000");
         for (path, method) in [
             ("/voice-messaging/sessions/", "post"),
             ("/voice-messaging/sessions/{session}/", "delete"),

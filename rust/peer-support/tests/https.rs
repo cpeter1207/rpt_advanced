@@ -633,6 +633,43 @@ fn enforces_origin_media_uri_and_streamed_body_bounds_before_claim() {
     assert!(result.is_err());
 }
 #[test]
+fn accepts_a_full_announcement_upload_with_a_separate_body_limit() {
+    let pki = Pki::new();
+    let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
+    let addr = listener.local_addr();
+    let config = pki.client("backend", Some("cli"));
+    let announcement = "/api/v1/voice-messaging/announcements/";
+    let body = format!(
+        r#"{{"minutes":5,"pcm_s16le_48000":"{}"}}"#,
+        "A".repeat(5_760_000)
+    );
+    let headers = |path, size| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/hal+json\r\nContent-Length: {size}\r\n\r\n"
+        )
+    };
+    for (path, size) in [("/api/v1/profile/", body.len()), (announcement, 6 * 1024 * 1024 + 1)] {
+        let mut client = connect(addr, config.clone(), "localhost");
+        send(&mut client, headers(path, size).as_bytes()).unwrap();
+        assert_eq!(status(&mut client).unwrap(), 413);
+        assert!(inbox.try_recv().is_none());
+    }
+
+    let mut client = connect(addr, config, "localhost");
+    send(&mut client, headers(announcement, body.len()).as_bytes()).unwrap();
+    send(&mut client, body.as_bytes()).unwrap();
+    let request = claim(&mut inbox);
+    assert_eq!(request.body.as_bytes(), body.as_bytes());
+    request.respond(
+        hyper::Response::builder()
+            .status(204)
+            .body(Vec::new())
+            .unwrap(),
+    );
+    assert_eq!(status(&mut client).unwrap(), 204);
+}
+
+#[test]
 fn kept_session_expires_and_reconnect_performs_full_handshake() {
     let pki = Pki::new();
     let (listener, mut inbox) = pki.start(pki.trust("client", &[("short", "short")]));
