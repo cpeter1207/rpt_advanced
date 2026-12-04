@@ -582,6 +582,7 @@ fn enforces_origin_media_uri_and_streamed_body_bounds_before_claim() {
         ("GET / HTTP/1.1\r\nHost: untrusted.local\r\n\r\n".into(), 403),
         ("GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n".into(), 400),
         (valid("/", "Origin: https://untrusted.local\r\n"), 403),
+        (valid("/", "Authorization: Bearer rptadv_fixture\r\n"), 403),
         (valid("/", "X-HTTP-Method-Override: GET\r\n"), 400),
         (valid("https://elsewhere.local/a", ""), 400),
         (valid("//user@elsewhere.local/a", ""), 400),
@@ -599,7 +600,7 @@ fn enforces_origin_media_uri_and_streamed_body_bounds_before_claim() {
     }
 
     let mut client = connect(listener.local_addr(), Arc::clone(&config), "localhost");
-    send(&mut client, valid("/profile#fragment", "Origin: https://console.local\r\nIf-Match: \"v1\"\r\nAuthorization: Bearer synthetic\r\nX-Forwarded-Client-Cert: synthetic\r\n").as_bytes()).unwrap();
+    send(&mut client, valid("/profile#fragment", "Origin: https://console.local\r\nIf-Match: \"v1\"\r\nX-Forwarded-Client-Cert: synthetic\r\n").as_bytes()).unwrap();
     let request = claim(&mut inbox);
     assert_eq!(request.target.as_str(), "/profile");
     assert_eq!(request.actor.as_str(), "provisioned-service");
@@ -939,6 +940,60 @@ fn browser_principal_is_per_request_and_requires_an_exact_proxy_pin() {
     send(&mut proxy, b"{}").unwrap();
     assert_eq!(status(&mut proxy).unwrap(), 403);
     assert!(inbox.try_recv().is_none());
+}
+
+#[test]
+fn machine_credentials_require_a_trusted_proxy_and_ingress_marker() {
+    let pki = Pki::new();
+    let trust = pki
+        .trust("client", &[("cli", "management"), ("nginx", "management")])
+        .with_browser_principal_proxies([ServiceTrust::leaf_pin(&pki.cert("nginx"))])
+        .unwrap();
+    let (listener, mut inbox) = pki.start(trust);
+    let config = pki.client("backend", Some("nginx"));
+    let machine_marker = "X-Rpt-Advanced-Oidc-Issuer: rptadv-machine-key\r\n";
+    let key = "rptadv_fixture-test_key";
+    let wire = |key: &str, headers: &str| {
+        format!(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\n{headers}\r\n"
+        )
+    };
+    let oversized_key = format!("rptadv_{}", "x".repeat(128));
+    let conflicting_subject = format!("{machine_marker}X-Rpt-Advanced-Oidc-Subject: fixture\r\n");
+    let conflicting_username =
+        format!("{machine_marker}X-Rpt-Advanced-Linux-Username: fixture\r\n");
+    for (key, headers, expected) in [
+        ("invalid", machine_marker, 401),
+        (oversized_key.as_str(), machine_marker, 401),
+        ("rptadv_invalid.value", machine_marker, 401),
+        (key, "", 400),
+        (
+            key,
+            "X-Rpt-Advanced-Oidc-Issuer: https://fixture.local\r\n",
+            400,
+        ),
+        (key, conflicting_subject.as_str(), 400),
+        (key, conflicting_username.as_str(), 400),
+    ] {
+        let mut client = connect(listener.local_addr(), config.clone(), "localhost");
+        send(&mut client, wire(key, headers).as_bytes()).unwrap();
+        assert_eq!(status(&mut client).unwrap(), expected);
+        assert!(inbox.try_recv().is_none());
+    }
+
+    let mut client = connect(listener.local_addr(), config, "localhost");
+    send(&mut client, wire(key, machine_marker).as_bytes()).unwrap();
+    let request = claim(&mut inbox);
+    assert_eq!(request.api_credential(), Some(key));
+    assert!(request.browser_principal().is_none());
+    assert!(!request.headers.contains_key("authorization"));
+    request.respond(
+        hyper::Response::builder()
+            .status(204)
+            .body(Vec::new())
+            .unwrap(),
+    );
+    assert_eq!(status(&mut client).unwrap(), 204);
 }
 
 #[test]
