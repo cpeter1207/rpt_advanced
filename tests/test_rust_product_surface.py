@@ -36,6 +36,18 @@ STANDALONE_BINARY = "rpt-advanced"
 STORE_MAINTENANCE_BINARY = "rpt-advanced-store"
 OPERATOR_BINARY = "rpt-advanced-cli"
 PRODUCT = "librptadv_product.so.3"
+SIP_HEADER = "rptadv_sip_adapter.h"
+SHERPA_LIBRARIES = (
+    "libonnxruntime.so",
+    "libpiper_phonemize_core.so",
+    "libsherpa-onnx-c-api.so",
+)
+AMY_VOICE_FILES = (
+    "amy-low.sherpa.onnx",
+    "amy-low.sherpa.onnx.json",
+    "tokens.txt",
+    "MODEL_CARD",
+)
 RING_MINIMUM_VERSION = "3.0.0~alpha6"
 SAMPLERATE_MINIMUM_VERSION = "0.2.0~alpha3"
 TONE_MINIMUM_VERSION = "0.1.0~alpha1"
@@ -50,6 +62,7 @@ ELF_DEPENDENCIES = {
     "app_rpt_advanced.so": LIBRARIES,
     ASTERISK: set(),
     PRODUCT: {
+        "libcrypto.so.3",
         "librate_adjusting_pcm_ring3.so.3",
         "librptadv_samplerate_adapter.so.2",
         "librptadvtone.so.1",
@@ -57,6 +70,8 @@ ELF_DEPENDENCIES = {
         "librptadvdtmf.so.1",
         "librptadvschedule.so.1",
         "librptadvradio.so.5",
+        "librptadvtemplate.so.1",
+        "libssl.so.3",
     },
     ASTERISK_CONTROL: set(),
     FILE: set(),
@@ -180,6 +195,27 @@ def artifacts(directory: Path, runpath: str = "$ORIGIN/../../rpt_advanced") -> N
     )
 
 
+def speech_assets(root: Path, library: Path) -> dict[Path, Path]:
+    sherpa = library / "sherpa"
+    voice = Path("usr/share/rpt-advanced/voices/amy-low")
+    espeak = root / "build/espeak-ng-data"
+    for name in ("phondata", "phonindex", "phontab"):
+        assert (espeak / name).is_file(), f"missing eSpeak data: {name}"
+    return {
+        sherpa / "sherpa-speech": root / "build/sherpa-speech",
+        **{
+            sherpa / "sherpa-runtime" / name: root / "build/sherpa-runtime" / name
+            for name in SHERPA_LIBRARIES
+        },
+        **{voice / name: root / "build/amy-low" / name for name in AMY_VOICE_FILES},
+        **{
+            sherpa / "espeak-ng-data" / source.relative_to(espeak): source
+            for source in espeak.rglob("*")
+            if source.is_file() or source.is_symlink()
+        },
+    }
+
+
 def staged(
     root: Path, stage: Path, multiarch: str, module_directory: Path | None = None
 ) -> None:
@@ -230,6 +266,11 @@ def staged(
     expected.add(header)
     assert (stage / header).read_bytes() == (
         root / "rust/jitter-adapter/include/rptadv_jitter_adapter.h"
+    ).read_bytes()
+    header = Path("usr/include/rpt_advanced/sip") / SIP_HEADER
+    expected.add(header)
+    assert (stage / header).read_bytes() == (
+        root / "rust/sip-adapter/include" / SIP_HEADER
     ).read_bytes()
     pkgconfig = Path(f"usr/lib/{multiarch}/pkgconfig/rptadv_jitter_adapter.pc")
     expected.add(pkgconfig)
@@ -313,6 +354,10 @@ def staged(
     assert (stage / standalone_catalog).read_bytes() == (
         root / "messages/en-US.ftl"
     ).read_bytes()
+    for destination, source in speech_assets(root, library).items():
+        expected.add(destination)
+        installed = stage / destination
+        assert installed.read_bytes() == source.read_bytes(), str(destination)
     found = {
         path.relative_to(stage)
         for path in stage.rglob("*")
@@ -1150,6 +1195,17 @@ def verify_stage_policy() -> None:
         write(root, "rust/jitter-adapter/include/rptadv_jitter_adapter.h")
         write(stage, "usr/include/rpt_advanced/jitter/rptadv_jitter_adapter.h")
         (stage / library / "librptadv_jitter_adapter.so").symlink_to(JITTER)
+        write(root, f"rust/sip-adapter/include/{SIP_HEADER}")
+        write(stage, f"usr/include/rpt_advanced/sip/{SIP_HEADER}")
+        write(root, "build/sherpa-speech")
+        for name in ("phondata", "phonindex", "phontab", "lang/test"):
+            write(root, f"build/espeak-ng-data/{name}")
+        for name in SHERPA_LIBRARIES:
+            write(root, f"build/sherpa-runtime/{name}")
+        for name in AMY_VOICE_FILES:
+            write(root, f"build/amy-low/{name}")
+        for destination, source in speech_assets(root, Path(library)).items():
+            write(stage, str(destination), source.read_text())
         for name, soname in (("gpiod", GPIOD), ("hwmon", HWMON)):
             write(root, f"rust/{name}-adapter/include/rptadv_{name}_adapter.h")
             write(stage, f"usr/include/rpt_advanced/{name}/rptadv_{name}_adapter.h")

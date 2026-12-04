@@ -87,7 +87,7 @@ def test_standalone_package_declares_its_native_runtime_providers() -> None:
 def test_either_host_installs_the_dynamically_loaded_echolink_runtime() -> None:
     stanzas = package_stanzas()
     for host in ("rpt-advanced", "app-rpt-advanced"):
-        assert "librptadvecholink1 (>= 0.1.0~alpha1)" in depends(stanzas[host])
+        assert "librptadvecholink1 (>= 0.1.0~alpha3-1)" in depends(stanzas[host])
     assert "librptadvecholink" not in depends(stanzas["librptadv-product3"])
 
 

@@ -123,14 +123,14 @@ def test_standalone_package_does_not_depend_on_asterisk() -> None:
     depends = stanza.split("Depends:", 1)[1].split("Description:", 1)[0]
     assert "asterisk" not in depends.lower()
     assert "app-rpt-advanced" not in depends.lower()
-    assert "librptadv-iax2-client2 (>= 0.1.0~alpha9)" in depends
+    assert "librptadv-iax2-client2 (>= 0.1.0~alpha16)" in depends
 
 
 def test_standalone_requires_current_radio_adapters() -> None:
     control = (ROOT / "debian/control").read_text(encoding="utf-8")
     standalone = package_stanza("rpt-advanced")
     for development, runtime, minimum in (
-        ("librptadvradio-dev", "librptadvradio5", "0.1.0~alpha13"),
+        ("librptadvradio-dev", "librptadvradio5", "0.1.0~alpha15"),
         (
             "librptadv-portaudio-alsa-adapter-dev",
             "librptadv-portaudio-alsa-adapter2",
