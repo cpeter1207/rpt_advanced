@@ -60,7 +60,7 @@ RADIO_MINIMUM_VERSION = "0.1.0~alpha15"
 LIBRARIES = {PRODUCT, ASTERISK, ASTERISK_CONTROL, FILE, SPEECH}
 ELF_DEPENDENCIES = {
     "app_rpt_advanced.so": LIBRARIES,
-    ASTERISK: set(),
+    ASTERISK: {"libcrypto.so.3", "libssl.so.3"},
     PRODUCT: {
         "libcrypto.so.3",
         "librate_adjusting_pcm_ring3.so.3",
@@ -92,6 +92,7 @@ EXPORTS = {
         "rptadv_product_management_descriptor_v1",
         "rptadv_product_inspection_descriptor_v1",
         "rptadv_product_store_maintenance_descriptor_v1",
+        "rptadv_product_take_service_request_v1",
     },
     ASTERISK_CONTROL: {"rptadv_control_descriptor_v1"},
     FILE: {"rptadv_file_adapter_descriptor"},
