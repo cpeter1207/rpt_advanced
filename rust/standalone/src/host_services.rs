@@ -2249,7 +2249,7 @@ mod tests {
             (5, 0, Some(4)),
             (6, 0, Some(5)),
             (7, 0, Some(6)),
-            (3, -1, None),
+            (3, abi::RPTADV_PEER_REMOTE_HANGUP, None),
         ];
         for (event, result, forwarded) in events {
             let peer = crate::iax::tests::peer_for_host_callback(event, false, false);
