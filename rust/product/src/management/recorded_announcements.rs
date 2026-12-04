@@ -1,5 +1,106 @@
 use super::*;
+use crate::configuration_manifest::{LoadedPublicManifest, load_public_manifest};
 use crate::voice_storage::{decode_clip, publish_recording};
+use std::{
+    ffi::OsStr,
+    fs::{self, OpenOptions},
+    io,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+fn managed_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("announcement-")?.strip_suffix(".opus"))
+        .is_some_and(|id| {
+            id.parse::<Id>()
+                .is_ok_and(|parsed| parsed.to_string() == id)
+        })
+}
+
+fn retain_recordings(
+    candidates: &mut BTreeSet<PathBuf>,
+    voice: &Path,
+    root: &Path,
+    manifest: &LoadedPublicManifest,
+) -> Result<(), Fault> {
+    for (_, bytes) in manifest.verified_objects() {
+        let value = rptadv_json::decode_value(bytes).map_err(|_| Fault::Storage)?;
+        let Some(path) = value["configuration"]["file"].as_str().map(Path::new) else {
+            continue;
+        };
+        if path.parent() == Some(voice)
+            && let Some(name) = path.file_name()
+            && candidates.remove(&root.join(name))
+        {
+            continue;
+        }
+        if let Ok(path) = path.canonicalize() {
+            candidates.remove(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Retire only managed files whose references have disappeared from every recovery root.
+pub(super) fn reclaim(
+    voice: &Path,
+    guard: &EditGuard<'_>,
+    limits: CaptureLimits,
+    selected: &Selected,
+) -> Result<(), Fault> {
+    let directory = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(voice)
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Fault::Storage),
+    };
+    let anchor = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    let root = anchor.canonicalize().map_err(|_| Fault::Storage)?;
+    let mut candidates = BTreeSet::new();
+    for entry in fs::read_dir(&anchor).map_err(|_| Fault::Storage)? {
+        let entry = entry.map_err(|_| Fault::Storage)?;
+        if managed_name(&entry.file_name())
+            && entry.file_type().map_err(|_| Fault::Storage)?.is_file()
+        {
+            candidates.insert(root.join(entry.file_name()));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    retain_recordings(&mut candidates, voice, &root, &selected.desired)?;
+    if let Some(manifest) = &selected.last_known_good {
+        retain_recordings(&mut candidates, voice, &root, manifest)?;
+    }
+    for reference in &selected.state.retained_recovery {
+        if reference == &selected.state.desired
+            || Some(reference) == selected.state.last_known_good.as_ref()
+        {
+            continue;
+        }
+        let manifest = load_public_manifest(
+            guard,
+            &reference.manifest,
+            &reference.revision,
+            &reference.sha256,
+            limits,
+        )
+        .map_err(|_| Fault::Storage)?;
+        retain_recordings(&mut candidates, voice, &root, &manifest)?;
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    for path in candidates {
+        let name = path.file_name().expect("selected recording basename");
+        fs::remove_file(anchor.join(name)).map_err(|_| Fault::Storage)?;
+    }
+    directory.sync_all().map_err(|_| Fault::Storage)
+}
 
 pub(super) struct Edit {
     pub owner: Id,
