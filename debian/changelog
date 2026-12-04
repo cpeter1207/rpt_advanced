@@ -1,4 +1,4 @@
-rpt-advanced (0.1.0~alpha25-1) unstable; urgency=medium
+rpt-advanced (0.1.0~alpha25-2) unstable; urgency=medium
 
   * Add portable factory defaults and five standard roles for fresh installs.
   * Support voice messaging, recorded announcements, and shared station equipment.
@@ -7,6 +7,7 @@ rpt-advanced (0.1.0~alpha25-1) unstable; urgency=medium
   * Configure AllStarLink codec preference and report the negotiated codec.
   * Preserve 48 kHz announcement recordings and clean up unreferenced managed files.
   * Package the SIP development header and preserve the bundled ONNX runtime.
+  * Make the public package upgrade the installed alpha25 trial.
 
  -- Chris Peterson <cpeter1207@users.noreply.github.com>  Thu, 03 Dec 2026 22:39:31 +0000
 
