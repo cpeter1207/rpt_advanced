@@ -140,10 +140,9 @@ def reconcile(original, reports):
 def main(command):
     """Run the ordinary report, then export every object with its exact profile."""
     output = Path(command[command.index("--output-path") + 1])
-    completed = subprocess.run(
-        [*command, "--verbose"], capture_output=True, text=True, check=True
-    )
+    completed = subprocess.run([*command, "--verbose"], capture_output=True, text=True)
     output.with_suffix(".commands.log").write_text(completed.stderr, encoding="utf-8")
+    completed.check_returncode()
     commands = object_commands(completed.stderr)
     original = json.loads(output.read_text(encoding="utf-8"))
     reports = (

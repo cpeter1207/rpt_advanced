@@ -38,6 +38,7 @@ DIST_FILES += tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
 DIST_FILES += repeater-management.schema.json
 
 .PHONY: all rust-build standalone-build standalone-check standalone-install artifacts quality lint static-analysis docs dependency-boundary product-surface product-abi-check rust-quality rust-check rust-coverage loader-check loader-coverage check coverage install install-check integration dist distcheck platform-verify ci clean
+.PHONY: coverage-install-check coverage-integration
 # The small loader must reflect directory overrides even when Rust DSOs are unchanged.
 .PHONY: build/app_rpt_advanced.so
 .PHONY: install-jitter-development jitter-ring-check radio-interlock-check
@@ -171,7 +172,7 @@ rust-coverage: | build
 		export LIBRARY_PATH="$$CARGO_TARGET_DIR/release:$$LIBRARY_PATH"; \
 		export LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH"; \
 		$(CARGO) test --locked --release --workspace --all-targets; \
-		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" integration; \
+		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration; \
 		python3 tests/export_rust_coverage.py $(CARGO) llvm-cov report --release \
 			--ignore-filename-regex '(/tests[/.]|_tests\.rs$$|/fixture\.rs$$|/build\.rs$$)' \
 			--json --output-path build/coverage/rust.json
@@ -304,6 +305,12 @@ standalone-install: standalone-build install-jitter-development install-site-dev
 	install -D -m 0644 messages/en-US.ftl $(DESTDIR)$(prefix)/share/rpt-advanced/messages/en-US.ftl
 
 install-check: artifacts
+
+# Inspect release ELF composition on the native release build. Coverage stages
+# the instrumented binaries and checks the same install inventory and runtime ABI.
+coverage-install-check: all product-abi-check
+
+install-check coverage-install-check:
 	rm -rf -- $(CURDIR)/build/stage
 	$(MAKE) -o rust-build DESTDIR=$(CURDIR)/build/stage prefix=/usr install
 	python3 tests/test_rust_product_surface.py --stage build/stage --multiarch $(multiarch) --asteriskmoddir "$(asteriskmoddir)"
@@ -319,9 +326,11 @@ build/asterisk-fixture/libusbradioplus_asterisk.so.1: tests/asterisk_station_fix
 		$(shell pkg-config --cflags --libs usbradioplus_product) $(LDFLAGS) -Wl,-soname,libusbradioplus_asterisk.so.1 -o $@
 
 # Test hosts must select the same source-built private adapters they exercise.
-integration platform-verify: export RPT_ADVANCED_LIBDIR = $(CURDIR)/build
+integration coverage-integration platform-verify: export RPT_ADVANCED_LIBDIR = $(CURDIR)/build
 
-integration: install-check build/chan_rpt_fixture.so build/asterisk-fixture/libusbradioplus_asterisk.so.1 site-gpio-check site-hwmon-check
+integration: install-check
+coverage-integration: coverage-install-check
+integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixture/libusbradioplus_asterisk.so.1 site-gpio-check site-hwmon-check
 	install -m 0755 build/chan_rpt_fixture.so build/stage$(asteriskmoddir)/
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_rust_asterisk_lifecycle.py
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_asterisk_integration.py
