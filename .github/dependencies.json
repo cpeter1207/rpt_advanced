@@ -65,7 +65,7 @@
   },
   {
     "repository": "librptadvecholink",
-    "sha": "6c24c3672ad60b0fb480f4d75644991480e82909",
+    "sha": "057012bf6967b3329a7fb450fba7344b85215fbc",
     "packages": ["librptadvecholink1", "librptadvecholink-dev"]
   }
 ]
