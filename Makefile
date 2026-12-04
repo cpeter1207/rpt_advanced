@@ -244,7 +244,7 @@ install-site-development:
 			"$(DESTDIR)$(prefix)/include/rpt_advanced/$$name/rptadv_$${name}_adapter.h"; \
 	done
 
-install: all install-jitter-development install-site-development install-sherpa
+install: all install-jitter-development install-site-development install-sip-development install-sherpa
 	install -d $(DESTDIR)$(asteriskmoddir) $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/include
 	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
 	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced-store $(DESTDIR)$(prefix)/bin/rpt-advanced-store
