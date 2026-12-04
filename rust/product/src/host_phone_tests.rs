@@ -556,28 +556,67 @@ fn private_prompt_queue_requires_the_exact_live_token_and_never_uses_radio_media
     assert!(host.fixture_stop(20));
 }
 
-fn authenticated_command_phone(host: &mut Host) -> (PhoneSource, PeerReply) {
+fn admit_command_phone(host: &mut Host, now_ms: u64) -> (PhoneSource, PeerReply) {
+    let (phone, state) = crate::link::session::tests::private_phone_peer_on(LOCAL);
+    state.lock().unwrap().no_async_thread = true;
+    let source = host.phone_calls.admit(phone, now_ms).unwrap();
+    let reply = host.phone_reply(&source).unwrap();
+    (source, reply)
+}
+
+fn authenticate_command_phone(
+    host: &mut Host,
+    source: &PhoneSource,
+    reply: &PeerReply,
+    now_ms: u64,
+) {
     use crate::phone::PhoneLogin;
 
-    let (phone, _) = crate::link::session::tests::phone_peer_on(LOCAL);
-    let source = host.phone_calls.admit(phone, clock().now_ms).unwrap();
-    let reply = host.phone_reply(&source).unwrap();
     let port = ResourceScope::Port(LOCAL.parse().unwrap());
     let mailboxes = &host.runtime.modular_configuration().unwrap().scopes[&port].mailboxes;
     let credentials = host.radio_preparation.credentials.as_ref().unwrap();
     assert_eq!(
         host.phone_calls
             .authenticate_scoped(
-                &source,
-                &reply,
+                source,
+                reply,
                 mailboxes,
                 |mailbox| credentials.get(mailbox.binding.id, CredentialSlot::Pin),
                 ("100", "1234"),
-                clock().now_ms,
+                now_ms,
             )
             .unwrap(),
         PhoneLogin::Authenticated
     );
+    assert!(!reply.phone_media_allowed());
+}
+
+fn attached_command_phone(
+    host: &mut Host,
+) -> (
+    PhoneSource,
+    PeerReply,
+    crate::link::private_phone::FixtureReplies,
+) {
+    let now_ms = clock().now_ms;
+    let (source, reply) = admit_command_phone(host, now_ms);
+    let replies = host
+        .phone_calls
+        .fixture_reply_queue(&source, &reply)
+        .unwrap();
+    authenticate_command_phone(host, &source, &reply, now_ms);
+    host.phone_calls.attach_radio(&source, &reply).unwrap();
+    host.phone_calls.confirm_radio_attachment(&reply);
+    assert!(reply.phone_media_allowed());
+    (source, reply, replies)
+}
+
+fn authenticated_command_phone(host: &mut Host) -> (PhoneSource, PeerReply) {
+    let now_ms = clock().now_ms;
+    let (phone, _) = crate::link::session::tests::phone_peer_on(LOCAL);
+    let source = host.phone_calls.admit(phone, now_ms).unwrap();
+    let reply = host.phone_reply(&source).unwrap();
+    authenticate_command_phone(host, &source, &reply, now_ms);
     (source, reply)
 }
 
@@ -587,7 +626,7 @@ fn phone_commands_confirm_mute_and_report_failures_privately() {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut host = mailbox_host();
-    let (source, reply) = authenticated_command_phone(&mut host);
+    let (source, reply, mut replies) = attached_command_phone(&mut host);
     assert!(reply.rx_muted());
 
     let mut now = clock();
@@ -616,13 +655,13 @@ fn phone_commands_confirm_mute_and_report_failures_privately() {
             }
         }
         assert_eq!(reply.rx_muted(), muted, "{command}");
-        let prepared = host.take_phone_reply(&source, &reply).unwrap();
+        let prepared = replies.pop();
         if expected_reply && prepared.is_none() {
             missing.push(command);
         } else if let Some(prepared) = prepared {
             assert!(expected_reply, "unexpected reply to {command}");
             assert_eq!(prepared.source(), &source);
-            assert!(host.take_phone_reply(&source, &reply).unwrap().is_none());
+            assert!(replies.pop().is_none());
         }
     }
     assert!(host.fixture_stop(40));
@@ -700,34 +739,23 @@ fn reverse_patch_zero_detaches_before_returning_a_private_authenticated_menu() {
 #[test]
 fn phone_status_keeps_private_authentication_and_both_mute_edges() {
     use crate::management::status::edges::Payload;
-    use crate::phone::PhoneLogin;
 
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut host = mailbox_host();
-    let (phone, _) = crate::link::session::tests::phone_peer_on(LOCAL);
-    let source = host.phone_calls.admit(phone, clock().now_ms).unwrap();
-    let reply = host.phone_reply(&source).unwrap();
-    let id = source.call_id().to_string();
     let mut now = clock();
+    let (source, reply) = admit_command_phone(&mut host, now.now_ms);
+    host.phone_calls
+        .start_transport(&source, &reply, &mut host.peer_io)
+        .unwrap();
+    let id = source.call_id().to_string();
     host.collect_phone_status_edges(now.now_ms);
-    let port = ResourceScope::Port(LOCAL.parse().unwrap());
-    let mailboxes = &host.runtime.modular_configuration().unwrap().scopes[&port].mailboxes;
-    let credentials = host.radio_preparation.credentials.as_ref().unwrap();
-    assert_eq!(
-        host.phone_calls
-            .authenticate_scoped(
-                &source,
-                &reply,
-                mailboxes,
-                |mailbox| credentials.get(mailbox.binding.id, CredentialSlot::Pin),
-                ("100", "1234"),
-                now.now_ms,
-            )
-            .unwrap(),
-        PhoneLogin::Authenticated
-    );
+    authenticate_command_phone(&mut host, &source, &reply, now.now_ms);
+    host.collect_phone_status_edges(now.now_ms);
+    host.phone_calls.attach_radio(&source, &reply).unwrap();
+    host.phone_calls.confirm_radio_attachment(&reply);
+    assert!(reply.phone_media_allowed());
     host.collect_phone_status_edges(now.now_ms);
     for digit in "*99#*99#".chars() {
         now.now_ms += 1;
@@ -760,7 +788,15 @@ fn phone_status_keeps_private_authentication_and_both_mute_edges() {
                     assert!(value.get("pin").is_none());
                     assert!(value.get("mailbox").is_none());
                     assert!(value.get("number").is_none());
-                    assert_eq!(value["attached"], false);
+                    assert_eq!(
+                        value["attached"],
+                        matches!(
+                            kind,
+                            "phone_patch.call_attached"
+                                | "phone_patch.call_unmuted"
+                                | "phone_patch.call_muted"
+                        )
+                    );
                 }
                 Some((kind, value.and_then(|state| state["muted"].as_bool())))
             }
@@ -772,6 +808,7 @@ fn phone_status_keeps_private_authentication_and_both_mute_edges() {
         [
             ("phone_patch.call_private", None),
             ("phone_patch.call_authenticated", Some(true)),
+            ("phone_patch.call_attached", Some(true)),
             ("phone_patch.call_unmuted", Some(false)),
             ("phone_patch.call_muted", Some(true)),
             ("phone_patch.call_disconnected", None),
@@ -843,13 +880,11 @@ fn phone_link_feedback_waits_for_matching_ack_and_fences_reused_calls() {
 }
 
 fn collect_private_link_speech(
-    host: &mut Host,
-    source: &PhoneSource,
-    reply: &PeerReply,
+    mut next: impl FnMut() -> Option<crate::phone::PrivatePhoneReply>,
     speech: &crate::media::text::tests::SpeechFixture,
     actual: &mut Vec<String>,
 ) {
-    while let Some(mut result) = host.take_phone_reply(source, reply).unwrap() {
+    while let Some(mut result) = next() {
         let start = Instant::now();
         loop {
             let _ = result.render(false, &mut [0.0; 960]);
@@ -868,6 +903,56 @@ fn collect_private_link_speech(
     }
 }
 
+fn link_fragment_sample(text: &str) -> f32 {
+    [
+        "node",
+        "0",
+        "1",
+        "2",
+        "3",
+        "connected",
+        "disconnected",
+        "Connection to",
+        "rejected because it would create a link loop",
+    ]
+    .iter()
+    .position(|fragment| *fragment == text)
+    .map_or(0.75, |index| (index + 1) as f32 / 16.0)
+}
+
+fn collect_marked_link_audio(
+    replies: &mut crate::link::private_phone::FixtureReplies,
+    source: &PhoneSource,
+    actual: &mut Vec<Vec<f32>>,
+) {
+    use rpt_advanced_core::audio::PlaybackOutcome;
+
+    while let Some(mut reply) = replies.pop() {
+        assert_eq!(reply.source(), source);
+        let started = Instant::now();
+        let mut samples = Vec::new();
+        let mut buffer = [0.0; 960];
+        while reply.outcome() == PlaybackOutcome::Active {
+            let count = reply.render(false, &mut buffer);
+            samples.extend(
+                buffer[..count]
+                    .iter()
+                    .copied()
+                    .filter(|sample| *sample != 0.0),
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "private link reply did not finish"
+            );
+            if count == 0 {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(reply.outcome(), PlaybackOutcome::Succeeded);
+        actual.push(samples);
+    }
+}
+
 #[test]
 fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages() {
     use crate::media::text::tests::{SpeechFixture, preparer};
@@ -875,16 +960,17 @@ fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages()
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let speech = Arc::<SpeechFixture>::default();
     let mut host = mailbox_host_with_rows(
-        preparer(Arc::clone(&speech)),
+        preparer(Arc::new(SpeechFixture::with_fragment_samples(
+            link_fragment_sample,
+        ))),
         &[(
             Kind::TelemetrySettings,
             "",
-            json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+            json!({"speech":{"voice":"voice.onnx","level_db":0}}),
         )],
     );
-    let (source, reply) = authenticated_command_phone(&mut host);
+    let (source, reply, mut replies) = attached_command_phone(&mut host);
     let generation = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
     let mut sessions = Vec::new();
     for remote in ["2000", "3000"] {
@@ -922,7 +1008,7 @@ fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages()
         }
     }
     let mut actual = Vec::new();
-    collect_private_link_speech(&mut host, &source, &reply, &speech, &mut actual);
+    collect_marked_link_audio(&mut replies, &source, &mut actual);
 
     let mut now = clock();
     for command in ["*806#", "*31000#"] {
@@ -939,22 +1025,34 @@ fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages()
                     .unwrap();
             }
         }
-        collect_private_link_speech(&mut host, &source, &reply, &speech, &mut actual);
+        collect_marked_link_audio(&mut replies, &source, &mut actual);
     }
     assert!(host.peers.is_empty());
     for session in sessions {
         session.stop();
     }
     assert!(host.fixture_stop(40));
-    assert_eq!(
-        actual,
-        [
-            "node,2,0,0,0 connected",
-            "node,2,0,0,0 disconnected",
-            "node,3,0,0,0 disconnected",
-            "Connection to node,1,0,0,0 rejected because it would create a link loop",
-        ]
-    );
+    let expected = [
+        &["node", "2", "0", "0", "0", "connected"][..],
+        &["node", "2", "0", "0", "0", "disconnected"],
+        &["node", "3", "0", "0", "0", "disconnected"],
+        &[
+            "Connection to",
+            "node",
+            "1",
+            "0",
+            "0",
+            "0",
+            "rejected because it would create a link loop",
+        ],
+    ]
+    .map(|parts| {
+        parts
+            .iter()
+            .map(|text| link_fragment_sample(text))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -998,7 +1096,11 @@ fn phone_echolink_confirmation_obeys_the_originating_ports_announcement_setting(
         );
         host.finish_link_dial(connection, LOCAL, remote, true);
         let mut actual = Vec::new();
-        collect_private_link_speech(&mut host, &source, &reply, &speech, &mut actual);
+        collect_private_link_speech(
+            || host.take_phone_reply(&source, &reply).unwrap(),
+            &speech,
+            &mut actual,
+        );
         session.stop();
         assert!(host.fixture_stop(40));
         assert_eq!(
@@ -1025,7 +1127,7 @@ fn local_rf_uses_the_same_generic_results_as_the_phone_for_silent_commands() {
             json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
         )],
     );
-    let (source, reply) = authenticated_command_phone(&mut host);
+    let (source, reply, mut responses) = attached_command_phone(&mut host);
     let mut now = RuntimeClock {
         civil: None,
         ..clock()
@@ -1047,7 +1149,7 @@ fn local_rf_uses_the_same_generic_results_as_the_phone_for_silent_commands() {
         }
     }
     let mut replies = 0;
-    while let Some(mut media) = host.take_phone_reply(&source, &reply).unwrap() {
+    while let Some(mut media) = responses.pop() {
         let start = Instant::now();
         let mut audio = [0.0; 960];
         loop {

@@ -18,6 +18,22 @@ thread_local! {
     };
 }
 
+impl PhoneCalls {
+    pub(crate) fn fixture_reply_queue(
+        &mut self,
+        source: &PhoneSource,
+        reply: &PeerReply,
+    ) -> Result<crate::link::private_phone::FixtureReplies, Error> {
+        let capacity = self.maximum_replies;
+        let call = self.current(source, reply)?;
+        let io = call.io.take().ok_or(Error::Admission)?;
+        let (replies, control) =
+            crate::link::private_phone::FixtureReplies::open(io, reply.clone(), capacity)?;
+        call.transport = Some(control);
+        Ok(replies)
+    }
+}
+
 /// One-shot scheduling checkpoint; the real shared owner performs retirement.
 pub(super) fn before_authenticate() {
     let callback = BEFORE_AUTHENTICATE.with_borrow_mut(Option::take);

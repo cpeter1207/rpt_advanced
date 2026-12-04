@@ -2630,7 +2630,10 @@ fn egress_future_reopen_and_redirect_discard_uncommitted_media() {
     let sent = state.lock().unwrap().prepared.clone();
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[2], (vec![75; 960], 2_020));
+    // A live station clock allows one additional native handoff interval.
     session.step(1_060).unwrap();
+    assert_eq!(state.lock().unwrap().prepared, sent);
+    session.step(1_080).unwrap();
     assert_eq!(
         state.lock().unwrap().prepared.last(),
         Some(&(vec![], 2_040))

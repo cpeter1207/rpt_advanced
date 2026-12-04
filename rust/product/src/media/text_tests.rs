@@ -16,6 +16,16 @@ pub(crate) struct SpeechFixture {
     pub(crate) opened: Mutex<Vec<String>>,
     active: AtomicUsize,
     maximum: AtomicUsize,
+    fragment_sample: Option<fn(&str) -> f32>,
+}
+
+impl SpeechFixture {
+    pub(crate) fn with_fragment_samples(sample: fn(&str) -> f32) -> Self {
+        Self {
+            fragment_sample: Some(sample),
+            ..Self::default()
+        }
+    }
 }
 struct StreamFixture {
     state: Arc<SpeechFixture>,
@@ -104,17 +114,18 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
         } else {
             usize::from(stream.read == 0)
         };
+        let sample = match stream.state.fragment_sample {
+            Some(sample) => sample(body),
+            None if body.starts_with('B') => 0.5,
+            None => 0.25,
+        };
         unsafe {
             *event = super::super::ffi::rptadv_media_step {
                 kind: if frames == 0 { 3 } else { 2 },
                 sample_rate_hz: 0,
                 samples: frames,
             };
-            std::slice::from_raw_parts_mut(output, frames).fill(if body.starts_with('B') {
-                0.5
-            } else {
-                0.25
-            });
+            std::slice::from_raw_parts_mut(output, frames).fill(sample);
         }
         stream.read += 1;
         0

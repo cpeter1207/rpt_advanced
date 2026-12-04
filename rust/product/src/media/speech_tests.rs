@@ -148,8 +148,12 @@ fn restart_reuses_configured_pcm_and_leaves_transient_audio_in_memory() {
     let reopened = SpeechCache::default();
     reopened.use_disk(root.clone());
     let retained = reopened.lookup(configured, 121).unwrap();
-    assert_eq!(retained.rate, clip.rate);
-    assert_eq!(retained.samples, clip.samples);
+    let record_key = DiskCache::key(voice, 100, "configured station name");
+    let encoded =
+        crate::voice_storage::encode_cache(clip.rate, &clip.samples, &record_key).unwrap();
+    let expected = crate::voice_storage::decode_cache(&encoded, 960, &record_key).unwrap();
+    assert_eq!(retained.rate, expected.rate);
+    assert_eq!(&*retained.samples, expected.samples.as_slice());
     assert!(reopened.lookup(clock, 121).is_none());
     assert!(reopened.lookup(live, 121).is_none());
     std::fs::remove_dir_all(root).unwrap();

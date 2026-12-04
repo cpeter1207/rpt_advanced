@@ -557,6 +557,26 @@ pub(super) unsafe extern "C" fn step(context: *mut c_void) -> i32 {
     -1
 }
 
+/// Let command tests drain the real transport queue without a wall-clock executor.
+#[cfg(test)]
+pub(crate) struct FixtureReplies(Session);
+
+#[cfg(test)]
+impl FixtureReplies {
+    pub(crate) fn open(
+        io: PeerIo,
+        reply: PeerReply,
+        capacity: usize,
+    ) -> Result<(Self, Control), Error> {
+        let (session, control) = Session::new(io, reply, Instant::now(), capacity)?;
+        Ok((Self(session), control))
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<PrivatePhoneReply> {
+        self.0.incoming.pop().ok()
+    }
+}
+
 #[cfg(test)]
 mod cadence_tests {
     use super::*;
