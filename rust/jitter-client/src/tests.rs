@@ -96,7 +96,7 @@ fn native_get_failure_returns_no_packet_and_retains_the_context_until_drop() {
 #[test]
 fn invalid_source_clock_and_loss_units_fail_before_context_creation() {
     let descriptor = descriptor();
-    for (rate, loss_unit) in [(44100, 160), (8000, 0), (8000, 4001)] {
+    for (rate, loss_unit) in [(0, 1), (48_001, 160), (8000, 0), (8000, 4001)] {
         assert!(matches!(
             unsafe {
                 Jitter::new_at_rate(
@@ -108,6 +108,32 @@ fn invalid_source_clock_and_loss_units_fail_before_context_creation() {
             },
             Err(Error::InvalidDescriptor)
         ));
+    }
+}
+
+#[test]
+fn arbitrary_source_rates_keep_positive_sample_units() {
+    let api = descriptor();
+    let descriptor = ptr::from_ref(&api).cast();
+    for (rate, loss_unit, expected) in [
+        (1, 1, [1, 1, 1, 1, 1]),
+        (44_101, 1, [883, 1765, 4411, 442, 883]),
+    ] {
+        let jitter =
+            unsafe { Jitter::with_delays(descriptor, rate, loss_unit, 960, [20, 40, 100]) }
+                .unwrap();
+        let config = unsafe { &*jitter.context.as_ptr().cast::<State>() }.config;
+        assert_eq!(config.clock_rate_hz, rate);
+        assert_eq!(
+            [
+                config.minimum_delay,
+                config.initial_delay,
+                config.maximum_delay,
+                config.adjustment_step,
+                jitter.release_span()
+            ],
+            expected,
+        );
     }
 }
 

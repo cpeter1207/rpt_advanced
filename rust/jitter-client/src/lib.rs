@@ -232,9 +232,9 @@ impl Jitter {
         maximum_payload_bytes: usize,
         delays_ms: [u32; 3],
     ) -> Result<Self, Error> {
-        if !matches!(rate, 8000 | 16000 | 48000)
+        if !(1..=48_000).contains(&rate)
             || loss_unit == 0
-            || loss_unit > rate / 2
+            || loss_unit > (rate / 2).max(1)
             || !(1..=65_527).contains(&maximum_payload_bytes)
         {
             return Err(Error::InvalidDescriptor);
@@ -286,7 +286,7 @@ impl Jitter {
             minimum_delay,
             initial_delay,
             maximum_delay,
-            adjustment_step: rate / 100,
+            adjustment_step: rate.div_ceil(100),
             concealment_span: loss_unit,
             maximum_packets: 64,
             maximum_payload_bytes: maximum_payload_bytes as u32,
@@ -298,7 +298,7 @@ impl Jitter {
         Ok(Self {
             api,
             context: NonNull::new(context).ok_or(Error::OperationFailed)?,
-            release_span: (rate / 50).div_ceil(loss_unit) * loss_unit,
+            release_span: rate.div_ceil(50).div_ceil(loss_unit) * loss_unit,
             rate,
             delays_ms,
             update_delays,
@@ -434,7 +434,8 @@ fn delay_samples(rate: u32, [minimum, initial, maximum]: [u32; 3]) -> Result<[u3
         return Err(Error::InvalidDescriptor);
     }
     let convert = |ms: u32| {
-        u32::try_from(u64::from(rate) * u64::from(ms) / 1000).map_err(|_| Error::InvalidDescriptor)
+        u32::try_from((u64::from(rate) * u64::from(ms)).div_ceil(1_000))
+            .map_err(|_| Error::InvalidDescriptor)
     };
     Ok([convert(minimum)?, convert(initial)?, convert(maximum)?])
 }
