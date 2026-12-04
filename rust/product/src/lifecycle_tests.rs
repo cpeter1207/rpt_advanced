@@ -178,6 +178,18 @@ unsafe fn start_table(
     configuration: PreparedConfiguration,
     table: *const abi::rptadv_host_services_v11,
 ) -> i32 {
+    unsafe { start_table_with_peer_info(configuration, table, info) }
+}
+
+unsafe fn start_table_with_peer_info(
+    configuration: PreparedConfiguration,
+    table: *const abi::rptadv_host_services_v11,
+    peer_info: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *mut abi::rptadv_peer_info_v1,
+    ) -> i32,
+) -> i32 {
     if table.is_null() {
         return i32::from(
             unsafe { fixture_engine(configuration, table, crate::fixture::control_descriptor()) }
@@ -192,14 +204,7 @@ unsafe fn start_table(
         provider
     });
     *DIAL_CALLBACK.lock().unwrap() = table.peer_dial;
-    if table.peer_info.is_some_and(|callback| {
-        std::ptr::fn_addr_eq(
-            callback,
-            crate::fixture::peer_info as unsafe extern "C" fn(_, _, _) -> _,
-        )
-    }) {
-        table.peer_info = Some(info);
-    }
+    table.peer_info = Some(peer_info);
     DIAL_REMOTE.set(b"2000");
     i32::from(
         unsafe {
@@ -600,7 +605,7 @@ fn site_lifecycle_installs_configured_acquisition_before_station_polling() {
 }
 
 #[test]
-fn site_backends_reload_rejection_preserves_live_generation() {
+fn site_backends_reload_without_gpio_hardware_preserves_live_radio() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -618,14 +623,39 @@ fn site_backends_reload_rejection_preserves_live_generation() {
         json!({"enabled":true,"source":{"type":"gpiod","device":"/no-device","line":"0"}}),
     )]);
     let result = reload(&engine, configuration);
+    let reading = engine
+        .run(|host| {
+            Ok(host
+                .poll_sites(0)
+                .get(LOCAL)
+                .and_then(|site| site.inputs.get("door"))
+                .map(|input| input.quality))
+        })
+        .unwrap();
     let after = engine
         .run(|host| Ok(host.runtime.status(0)[0].1.active))
         .unwrap();
     let after_drops = crate::fixture::RADIO_DROPS.load(Ordering::Relaxed);
     drop(call);
     assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
-    assert_ne!(result, Ok(AdoptionOutcome::Confirmed));
-    assert_eq!(after, active);
+    if std::path::Path::new(env!("RPT_ADVANCED_LIBDIR"))
+        .join("librptadv_gpiod_adapter.so.1")
+        .is_file()
+    {
+        // A staged GPIO provider can adopt configuration without attached hardware.
+        assert_eq!(result, Ok(AdoptionOutcome::Confirmed));
+        assert!(
+            reading.is_some_and(|quality| {
+                quality != rpt_advanced_core::site::ReadingQuality::Valid
+            })
+        );
+        assert!(after.is_some());
+        assert_ne!(after, active);
+    } else {
+        assert_eq!(result, Err(RuntimeError::Preparation));
+        assert!(reading.is_none());
+        assert_eq!(after, active);
+    }
     assert_eq!(after_drops, drops);
 }
 
@@ -1114,10 +1144,13 @@ fn public_phone_admission_borrows_metadata_and_releases_accountless_calls() {
         .unwrap_or_else(|error| error.into_inner());
     assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
     SKIP_TICKER_THREAD.store(true, Ordering::Release);
-    let mut table = unsafe { crate::fixture::host_descriptor().read() };
-    table.peer_info = Some(phone_info);
     let source = active_configuration(&[]);
-    assert_eq!(unsafe { start_table(source, &table) }, 0);
+    assert_eq!(
+        unsafe {
+            start_table_with_peer_info(source, crate::fixture::host_descriptor(), phone_info)
+        },
+        0
+    );
     let before = crate::fixture::PEER_DROPS.load(Ordering::Acquire);
     let peer = crate::fixture::peer();
     let mut request = crate::fixture::incoming_request(
