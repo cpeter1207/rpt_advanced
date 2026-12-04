@@ -455,9 +455,9 @@ struct rptadv_asl_admission_v1 {
 
 /** Borrowed codec policy for one numeric AllStarLink account or a configured peer. */
 struct rptadv_asl_codec_policy_v1 {
-    uint64_t local_node;                 /**< Nonzero local wire number. */
-    struct rptadv_peer_bytes_v1 remote;  /**< Empty for the site order, otherwise a numeric peer. */
-    struct rptadv_peer_bytes_v1 codecs;  /**< Nonempty comma-separated canonical codec selectors. */
+    uint64_t local_node;                /**< Nonzero local wire number. */
+    struct rptadv_peer_bytes_v1 remote; /**< Empty for the site order, otherwise a numeric peer. */
+    struct rptadv_peer_bytes_v1 codecs; /**< Nonempty comma-separated canonical codec selectors. */
 };
 
 /** Optional ordinary IAX provider. No operation runs on an audio callback. */
@@ -484,10 +484,10 @@ struct rptadv_asl_provider_v2 {
                      rptadv_current_v1 current, void *current_context, void **host_peer);
     /** Optional sized suffix. Copy the site and static-peer orders during preparation. */
     int (*prepare_with_codecs)(void *host, uint64_t basis, uint64_t attempt,
-                   const struct rptadv_asl_account_v2 *rows, size_t count,
-                   const struct rptadv_asl_admission_v1 *product,
-                   const struct rptadv_asl_codec_policy_v1 *policies, size_t policy_count,
-                   void **transaction);
+                               const struct rptadv_asl_account_v2 *rows, size_t count,
+                               const struct rptadv_asl_admission_v1 *product,
+                               const struct rptadv_asl_codec_policy_v1 *policies,
+                               size_t policy_count, void **transaction);
     /** Optional suffix. Copy the negotiated wire codec selector before peer attachment. */
     size_t (*peer_codec)(const void *host_peer, uint8_t *selector, size_t capacity);
 };

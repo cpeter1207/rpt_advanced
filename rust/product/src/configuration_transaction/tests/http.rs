@@ -754,7 +754,7 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
     remove(&group);
     let site_account = format!("{site}protocol-defaults/allstarlink/");
     assert_eq!(
-        client.get(&site).body["_links"]["rpt:allstarlink-codecs"]["href"],
+        client.get(site).body["_links"]["rpt:allstarlink-codecs"]["href"],
         site_account
     );
     write(&site_account, json!({"node_number":4242}));

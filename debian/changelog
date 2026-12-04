@@ -4,6 +4,9 @@ rpt-advanced (0.1.0~alpha25-1) unstable; urgency=medium
   * Support voice messaging, recorded announcements, and shared station equipment.
   * Ship the standalone configuration and management interfaces with the separate CLI.
   * Stop automatic redial after an explicit peer hangup and retain outage recovery.
+  * Configure AllStarLink codec preference and report the negotiated codec.
+  * Preserve 48 kHz announcement recordings and clean up unreferenced managed files.
+  * Package the SIP development header and preserve the bundled ONNX runtime.
 
  -- Chris Peterson <cpeter1207@users.noreply.github.com>  Thu, 03 Dec 2026 22:39:31 +0000
 
