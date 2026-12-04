@@ -58,7 +58,7 @@ fn with_keepalives<T>(
                 socket
                     .set_read_timeout(Some(Duration::from_millis(100)))
                     .unwrap();
-                match registrar::receive_with_keepalives(socket, &mut bytes, |source| {
+                match registrar::receive_with_keepalives(socket, &mut bytes, |_, source| {
                     assert_eq!(source, contact);
                     answered += 1;
                 }) {

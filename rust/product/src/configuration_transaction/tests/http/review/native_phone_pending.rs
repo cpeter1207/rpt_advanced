@@ -110,7 +110,7 @@ pub(super) fn exercise(
         }
         socket.set_read_timeout(Some(left)).unwrap();
         let (message, source) =
-            match registrar::receive_with_keepalives(socket, &mut wire, |source| {
+            match registrar::receive_with_keepalives(socket, &mut wire, |_, source| {
                 assert_eq!(source, contact)
             }) {
                 Ok(packet) => packet,
@@ -148,10 +148,11 @@ pub(super) fn exercise(
             .checked_duration_since(Instant::now())
             .expect("refused INVITE ACK deadline");
         socket.set_read_timeout(Some(left)).unwrap();
-        let (message, source) = registrar::receive_with_keepalives(socket, &mut wire, |source| {
-            assert_eq!(source, contact)
-        })
-        .unwrap();
+        let (message, source) =
+            registrar::receive_with_keepalives(socket, &mut wire, |_, source| {
+                assert_eq!(source, contact)
+            })
+            .unwrap();
         assert_eq!(source, contact);
         let id = registrar::header(&message, "Call-ID");
         let offer = offers.get(id).expect("unknown transaction after refusal");

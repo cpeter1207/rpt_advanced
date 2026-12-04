@@ -87,7 +87,7 @@ fn wire(socket: &UdpSocket, call: &Invite, method: &str) -> Option<String> {
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
     let mut bytes = [0; 8192];
-    let (msg, from) = registrar::receive_with_keepalives(socket, &mut bytes, |from| {
+    let (msg, from) = registrar::receive_with_keepalives(socket, &mut bytes, |_, from| {
         assert_eq!(from, call.source)
     })
     .ok()?;

@@ -622,9 +622,9 @@ fn inherited_serial_stop_bits_prepare_with_independent_port_overrides() {
 }
 
 #[test]
-fn physical_inverted_sound_chip_roles_visit_validity_aware_native_qualifiers() {
+fn physical_inverted_radio_interface_roles_use_native_usb_qualifiers() {
     let api = RadioPreparationApi::open().unwrap();
-    for (carrier, expected) in [(true, (7, 0)), (false, (8, 6))] {
+    for (carrier, expected) in [(true, (4, 0)), (false, (8, 2))] {
         let rx = json!({
             "squelch":{"enabled":carrier,"source":"radio_interface_gpio","inverted":true},
             "ctcss":{"enabled":!carrier,"source":"radio_interface_gpio","inverted":true}

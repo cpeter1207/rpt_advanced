@@ -57,14 +57,14 @@ pub(crate) fn receive_register(
     socket: &UdpSocket,
     bytes: &mut [u8],
 ) -> std::io::Result<(String, std::net::SocketAddr)> {
-    receive_with_keepalives(socket, bytes, |_| {})
+    receive_with_keepalives(socket, bytes, |_, _| {})
 }
 
 /// Receive a signaling packet while accounting for any OPTIONS handled along the way.
 pub(crate) fn receive_with_keepalives(
     socket: &UdpSocket,
     bytes: &mut [u8],
-    mut on_keepalive: impl FnMut(std::net::SocketAddr),
+    mut on_keepalive: impl FnMut(&str, std::net::SocketAddr),
 ) -> std::io::Result<(String, std::net::SocketAddr)> {
     let deadline = Instant::now() + socket.read_timeout()?.expect("bounded fixture receive");
     loop {
@@ -80,7 +80,7 @@ pub(crate) fn receive_with_keepalives(
         };
         let packet = std::str::from_utf8(&bytes[..count]).unwrap();
         if packet.starts_with("OPTIONS ") {
-            on_keepalive(remote);
+            on_keepalive(packet, remote);
             socket.send_to(response(packet, 200, false).as_bytes(), remote)?;
         } else {
             return Ok((packet.to_owned(), remote));

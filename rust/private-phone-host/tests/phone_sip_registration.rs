@@ -36,6 +36,7 @@ fn private_sip_account_registers_on_activation_and_retires_on_its_owner() {
         assert!(
             registrar::header(&authenticated, "Authorization").contains("username=\"synthetic\"")
         );
+        let accepted_at = Instant::now();
         socket
             .send_to(
                 registrar::response(&authenticated, 200, false).as_bytes(),
@@ -43,8 +44,9 @@ fn private_sip_account_registers_on_activation_and_retires_on_its_owner() {
             )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(24);
-        let mut count = 0;
-        let mut first_two = [None; 2];
+        let mut packets = 0;
+        let mut first = None;
+        let mut periodic_gap = None;
         let (withdrawal, source) = loop {
             socket
                 .set_read_timeout(Some(
@@ -54,12 +56,23 @@ fn private_sip_account_registers_on_activation_and_retires_on_its_owner() {
                 ))
                 .unwrap();
             let (register, source) =
-                registrar::receive_with_keepalives(&socket, &mut bytes, |source| {
+                registrar::receive_with_keepalives(&socket, &mut bytes, |request, source| {
                     assert_eq!(source, peer);
-                    if let Some(time) = first_two.get_mut(count) {
-                        *time = Some(Instant::now());
+                    packets += 1;
+                    // Sofia reuses the template's Call-ID and CSeq. Require a
+                    // new transaction near the scheduled interval, even if the
+                    // UDP socket sees extra sends or retries before withdrawal.
+                    let branch = registrar::header(request, "Via")
+                        .split(';')
+                        .find_map(|part| part.trim().strip_prefix("branch="))
+                        .expect("fixture OPTIONS Via must have a branch");
+                    let elapsed = accepted_at.elapsed();
+                    let (immediate, initial_branch) =
+                        first.get_or_insert_with(|| (elapsed, branch.to_owned()));
+                    let gap = elapsed - *immediate;
+                    if branch != initial_branch.as_str() && gap >= Duration::from_secs(4) {
+                        periodic_gap.get_or_insert(gap);
                     }
-                    count += 1;
                 })
                 .unwrap();
             assert_eq!(source, peer);
@@ -87,7 +100,7 @@ fn private_sip_account_registers_on_activation_and_retires_on_its_owner() {
                 source,
             )
             .unwrap();
-        (count, first_two)
+        (packets, first.map(|(delay, _)| delay), periodic_gap)
     });
     // The outer provider lease survives the owning thread and its native TLS.
     thread::spawn(move || {
@@ -140,19 +153,18 @@ fn private_sip_account_registers_on_activation_and_retires_on_its_owner() {
     })
     .join()
     .unwrap();
-    let (count, first_two) = registrar.join().unwrap();
+    let (packets, first, gap) = registrar.join().unwrap();
     drop(provider);
 
-    let gap = first_two[0]
-        .zip(first_two[1])
-        .map(|(first, next)| next - first);
     eprintln!(
-        "SIP_KEEPALIVE_CLOSED options={} first_gap_ms={} registered_200=true withdrawal_200=true shutdown=true owners_joined=true",
-        count,
+        "SIP_KEEPALIVE_CLOSED options={} packets={} first_delay_ms={} first_gap_ms={} registered_200=true withdrawal_200=true shutdown=true owners_joined=true",
+        usize::from(first.is_some()) + usize::from(gap.is_some()),
+        packets,
+        first.map_or(0, |duration| duration.as_millis()),
         gap.map_or(0, |duration| duration.as_millis()),
     );
     assert!(
-        count == 2
+        first.is_some_and(|duration| duration < Duration::from_secs(4))
             && gap.is_some_and(
                 |duration| (Duration::from_secs(12)..=Duration::from_secs(18)).contains(&duration)
             ),
