@@ -6,17 +6,17 @@
   },
   {
     "repository": "rptadv-gpio-adapter",
-    "sha": "66726ead2d43945d9e6e090d369288d950bba754",
+    "sha": "da8ef4e7470c804f17423c66ff86e09db0b99d38",
     "packages": ["librptadv-gpio-adapter1", "librptadv-gpio-adapter-dev"]
   },
   {
     "repository": "librptadvdtmf",
-    "sha": "35ecdc48b850305ee912a19f75407cb30b847785",
+    "sha": "4a16f3738bfdb08523fd90af0f800325d2dc7e3c",
     "packages": ["librptadvdtmf1", "librptadvdtmf-dev"]
   },
   {
     "repository": "rptadv-codec-adapters",
-    "sha": "4f5d885af9d593b333671953a65343aca0d6204e",
+    "sha": "f8cb12dfb25595ab1e4c0a26dd548f5d833c7e01",
     "packages": [
       "librptadv-codec-dev", "librptadv-codec-g7111", "librptadv-codec-pcm1",
       "librptadv-codec-gsm1", "librptadv-codec-speex1", "librptadv-codec-opus1",
@@ -27,7 +27,7 @@
   },
   {
     "repository": "librptadviax2",
-    "sha": "35ff86cb2a8546c90443ea55b8ec6e1963e22bee",
+    "sha": "63d70018add607642585d5c7a04d089722d38f40",
     "packages": ["librptadv-iax2-client2", "librptadv-iax2-client-dev"]
   },
   {
@@ -60,7 +60,7 @@
   },
   {
     "repository": "USBRadioPlus",
-    "sha": "7f27b002bdc725ecb237a30e7acdee00f764650d",
+    "sha": "488792540917f274b95294315a6c77ce668fb812",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
   },
   {
