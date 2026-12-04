@@ -36,6 +36,13 @@ endif
 override_dh_missing:
 	dh_missing --fail-missing
 
+# Keep the prebuilt ONNX Runtime ELF bytes intact on both architectures.
+override_dh_dwz:
+	dh_dwz -X/sherpa/sherpa-runtime/libonnxruntime.so
+
+override_dh_strip:
+	dh_strip -X/sherpa/sherpa-runtime/libonnxruntime.so
+
 override_dh_shlibdeps:
 	dh_shlibdeps -l$(PRIVATE_LIB_DIRS):$(CURDIR)/debian/librptadv-speech-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced/sherpa/sherpa-runtime
 
