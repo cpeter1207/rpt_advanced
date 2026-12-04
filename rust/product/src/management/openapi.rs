@@ -575,9 +575,12 @@ mod tests {
         assert_eq!(start["type"], "object");
         assert_eq!(start["additionalProperties"], false);
         assert!(start.get("properties").is_none() && start.get("required").is_none());
-        let announcement = &paths["/voice-messaging/announcements/"]["post"]["requestBody"]
-            ["content"]["application/hal+json"]["schema"];
-        assert_eq!(announcement["properties"]["pcm_s16le_48000"]["maxLength"], 5_760_000);
+        let announcement = &paths["/voice-messaging/announcements/"]["post"]["requestBody"]["content"]
+            ["application/hal+json"]["schema"];
+        assert_eq!(
+            announcement["properties"]["pcm_s16le_48000"]["maxLength"],
+            5_760_000
+        );
         assert_eq!(announcement["oneOf"][0]["required"][0], "pcm_s16le_48000");
         assert_eq!(announcement["oneOf"][1]["required"][0], "pcm_s16le_8000");
         for (path, method) in [

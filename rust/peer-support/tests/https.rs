@@ -648,7 +648,10 @@ fn accepts_a_full_announcement_upload_with_a_separate_body_limit() {
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/hal+json\r\nContent-Length: {size}\r\n\r\n"
         )
     };
-    for (path, size) in [("/api/v1/profile/", body.len()), (announcement, 6 * 1024 * 1024 + 1)] {
+    for (path, size) in [
+        ("/api/v1/profile/", body.len()),
+        (announcement, 6 * 1024 * 1024 + 1),
+    ] {
         let mut client = connect(addr, config.clone(), "localhost");
         send(&mut client, headers(path, size).as_bytes()).unwrap();
         assert_eq!(status(&mut client).unwrap(), 413);
