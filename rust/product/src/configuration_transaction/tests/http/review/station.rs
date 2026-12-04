@@ -141,6 +141,13 @@ pub(super) fn serial(client: &Client<'_>) {
         assert_eq!(doc["effective"][name]["pin"], pins);
         source(&doc, &format!("/{name}/pin"), &site_rx);
     }
+    // The factory simplex profile supplies a local no-actuator PTT override.
+    edit(
+        client,
+        "PATCH",
+        &tx,
+        json!([{"op":"remove","path":"/configuration/ptt/source"}]),
+    );
     let (doc, _) = checked_schema(
         client,
         "/effective/ports/{port}/tx/signaling/",

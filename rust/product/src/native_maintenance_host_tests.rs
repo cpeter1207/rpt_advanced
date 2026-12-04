@@ -174,7 +174,10 @@ fn physical_status_mixer_and_cleanup_keep_the_live_lease_during_controller_retir
         physical_query(&host, op);
         assert_eq!(host.runtime.status(10)[0].1.retiring, Some(held.id()));
     }
-    assert_eq!(calls.lock().unwrap().operations, [10, 11, 1, 2, 4]);
+    assert_eq!(
+        calls.lock().unwrap().operations,
+        [abi::RPTADV_RADIO_CONTROL_BIND_FEEDBACK, 10, 11, 1, 2, 4]
+    );
     assert_eq!(device_counts(), before);
     drop(held);
     pump_until(&mut host, |host| {
@@ -239,7 +242,10 @@ fn unsupported_physical_update_uses_handoff_and_later_failure_aborts_the_retaine
     physical_query(&host, 1);
     let calls = calls.lock().unwrap();
     assert_eq!(calls.unsupported, 1);
-    assert_eq!(calls.operations, [10, 12, 1]);
+    assert_eq!(
+        calls.operations,
+        [abi::RPTADV_RADIO_CONTROL_BIND_FEEDBACK, 10, 12, 1]
+    );
     drop(calls);
     // The unsupported station was closed and restored after its new open failed.
     // The first station used its staged reverse on the same live handle.

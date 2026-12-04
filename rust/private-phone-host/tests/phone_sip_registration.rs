@@ -42,31 +42,49 @@ fn private_sip_account_registers_on_activation_and_retires_on_its_owner() {
                 peer,
             )
             .unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(24)))
-            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(24);
         let mut count = 0;
         let mut first_two = [None; 2];
-        let (withdrawal, source) =
-            registrar::receive_with_keepalives(&socket, &mut bytes, |source| {
-                assert_eq!(source, peer);
-                if let Some(time) = first_two.get_mut(count) {
-                    *time = Some(Instant::now());
-                }
-                count += 1;
-            })
-            .unwrap();
-        assert_eq!(source, peer);
-        assert!(withdrawal.starts_with("REGISTER "));
-        assert_eq!(registrar::header(&withdrawal, "Expires"), "0");
-        assert_eq!(
-            registrar::header(&withdrawal, "Call-ID"),
-            registrar::header(&authenticated, "Call-ID")
-        );
+        let (withdrawal, source) = loop {
+            socket
+                .set_read_timeout(Some(
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("fixture withdrawal deadline"),
+                ))
+                .unwrap();
+            let (register, source) =
+                registrar::receive_with_keepalives(&socket, &mut bytes, |source| {
+                    assert_eq!(source, peer);
+                    if let Some(time) = first_two.get_mut(count) {
+                        *time = Some(Instant::now());
+                    }
+                    count += 1;
+                })
+                .unwrap();
+            assert_eq!(source, peer);
+            assert!(register.starts_with("REGISTER "));
+            assert_eq!(
+                registrar::header(&register, "Call-ID"),
+                registrar::header(&authenticated, "Call-ID")
+            );
+            let expiration = registrar::header(&register, "Expires");
+            if expiration == "0" {
+                break (register, source);
+            }
+            // Sofia may retransmit or refresh the accepted registration before withdrawal.
+            assert_eq!(expiration, "60");
+            socket
+                .send_to(
+                    registrar::response(&register, 200, false).as_bytes(),
+                    source,
+                )
+                .unwrap();
+        };
         socket
             .send_to(
                 registrar::response(&withdrawal, 200, false).as_bytes(),
-                peer,
+                source,
             )
             .unwrap();
         (count, first_two)

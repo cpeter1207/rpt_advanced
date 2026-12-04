@@ -848,7 +848,7 @@ fn delayed_directory_selection_preserves_ingress_order_and_rejects_a_retired_con
         });
         let mut replacement = None;
         if retire {
-            let now = engine.elapsed_ms();
+            let clock = engine.clock();
             replacement = Some(
                 engine
                     .run(move |host| {
@@ -859,7 +859,15 @@ fn delayed_directory_selection_preserves_ingress_order_and_rejects_a_retired_con
                             .unwrap()
                             .control
                             .reply_target();
-                        host.detach(LOCAL, "2000", now);
+                        // Deliberately retire the old peer instead of scheduling
+                        // automatic recovery as for an unplanned transport loss.
+                        let effect = host.runtime.command(
+                            LOCAL,
+                            operation(LinkAction::Disconnect, "2000"),
+                            clock,
+                            false,
+                        )?;
+                        host.immediate(LOCAL, effect, clock)?;
                         let next = attach(host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
                         let current = host
                             .peers

@@ -3068,6 +3068,8 @@ fn peer_processing_preparation_and_retirement_follow_the_audio_generation() {
             ordinary.link_process = Some(process);
             ordinary.link_process_f32 = None;
             ordinary.link_destroy = Some(destroy);
+            // The synthetic link handle cannot be passed to the provider's observer.
+            ordinary.link_observer_create = None;
             roles.prepare = Some(role);
             roles.equal = Some(role_equal);
             roles.link_prepare = Some(prepare);

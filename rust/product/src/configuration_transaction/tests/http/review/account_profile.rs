@@ -29,7 +29,8 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
         json!({
             "username":"owner","managed":false,"account_id":OWNER,
             "roles":[],"role_groups":[],"enabled":true,"effective_grants":[
-                {"permission":"account_administration"},{"permission":"web_console"}
+                {"permission":"account_administration"},{"permission":"account_lifecycle"},
+                {"permission":"web_console"}
             ]
         }),
     )]);
