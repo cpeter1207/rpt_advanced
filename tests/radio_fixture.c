@@ -34,7 +34,7 @@ struct fixture {
     unsigned int echo_hz;       /**< Dominant wire marker in the current keyed output run. */
     unsigned int echo_blocks;   /**< Consecutive matching 20 ms output blocks. */
     unsigned int file_blocks;   /**< Recognizable prepared-file blocks before reception. */
-    unsigned int morse_blocks;  /**< Negative Morse samples mixed with positive receive PCM. */
+    unsigned int morse_blocks;  /**< Morse tone observed while the receiver is keyed. */
     unsigned int ticks;         /**< Hardware-paced direct receive calls. */
     unsigned int writes;        /**< Transmit blocks received. */
     unsigned int nonzero;       /**< Blocks with nonzero output. */
@@ -180,17 +180,20 @@ static void receive_audio(struct fixture *device) {
     }
 }
 
-/** @brief Identify one of the two loopback peer's GSM tones at the actual radio output. */
-static unsigned int echo_marker(const float *samples) {
-    const unsigned int hz[] = {950, 1450};
+/** @brief Identify a dominant fixture tone at the actual radio output. */
+static unsigned int dominant_tone(const float *samples, const unsigned int *hz, size_t count) {
     double energy = 0;
+    double sum = 0;
     for (size_t i = 0; i < 960; ++i) {
         energy += samples[i] * samples[i];
+        sum += samples[i];
     }
+    /* The receiver's synthetic DC does not contribute energy to these tone bins. */
+    energy -= sum * sum / 960;
     if (energy < 0.00096) {
         return 0;
     }
-    for (size_t k = 0; k < 2; ++k) {
+    for (size_t k = 0; k < count; ++k) {
         double coefficient = 2 * cos(2 * 3.14159265358979323846 * hz[k] / 48000);
         double previous = 0, older = 0;
         for (size_t i = 0; i < 960; ++i) {
@@ -212,14 +215,12 @@ static unsigned int echo_marker(const float *samples) {
 static void inspect_audio(struct fixture *device) {
     ++device->writes;
     const float *samples = device->audio;
-    bool file = false;
-    bool morse = false;
-    for (size_t i = 0; i < 960; ++i) {
-        file |= !device->carrier && fabsf(samples[i] - 2345.0F / 32768.0F) < 1.0F / 32768.0F;
-        morse |= device->carrier && samples[i] < 0;
+    if (device->media) {
+        const unsigned int media_tones[] = {1450, 800};
+        unsigned int tone = dominant_tone(samples, media_tones, 2);
+        device->file_blocks += !device->carrier && tone == media_tones[0];
+        device->morse_blocks += device->carrier && tone == media_tones[1];
     }
-    device->file_blocks += file;
-    device->morse_blocks += morse;
     for (size_t i = 0; i < 960; ++i) {
         if (samples[i]) {
             ++device->nonzero;
@@ -334,7 +335,9 @@ static void *clock_run(void *context) {
         bool changed = observe_ptt(device, keyed != 0);
         inspect_audio(device);
         if (device->phase == 100) {
-            unsigned int hz = keyed && !device->carrier ? echo_marker(device->audio) : 0;
+            const unsigned int echo_tones[] = {950, 1450};
+            unsigned int hz =
+                keyed && !device->carrier ? dominant_tone(device->audio, echo_tones, 2) : 0;
             if (hz != device->echo_hz) {
                 device->echo_hz = hz;
                 device->echo_blocks = 0;

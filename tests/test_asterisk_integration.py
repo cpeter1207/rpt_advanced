@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """! @brief Load, reload, and unload the built module in an isolated Asterisk process."""
 
+import math
 import os
 import re
 import shutil
@@ -112,7 +113,14 @@ def media_case(configuration, radio_configuration, logfile, process) -> None:
     source = radio_configuration.directory / "identifier.wav"
     with wave.open(str(source), "wb") as output:
         output.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
-        output.writeframes((2345).to_bytes(2, "little", signed=True) * 48000)
+        output.writeframes(
+            b"".join(
+                round(2345 * math.sin(math.tau * 1450 * index / 48000)).to_bytes(
+                    2, "little", signed=True
+                )
+                for index in range(48000)
+            )
+        )
     offset = len(logfile.read_text(encoding="utf-8", errors="replace"))
     radio_configuration.station("media", "media")
     radio_configuration.telemetry(
@@ -121,7 +129,7 @@ def media_case(configuration, radio_configuration, logfile, process) -> None:
         "periodic",
         {
             "file": str(source),
-            "morse": {"text": "E"},
+            "morse": {"text": "E", "frequency_hz": 800},
             "timing": {"interval_ms": 50},
             "regardless_of_activity": True,
         },
@@ -279,6 +287,7 @@ def main() -> None:
                     module_directory / "chan_rpt_fixture.so",
                 )
                 cli(configuration, "module load chan_rpt_fixture.so")
+                radio_configuration.start()
                 audio_case(configuration, radio_configuration, logfile, process)
                 announcement_case(configuration, radio_configuration, logfile, process)
                 media_case(configuration, radio_configuration, logfile, process)

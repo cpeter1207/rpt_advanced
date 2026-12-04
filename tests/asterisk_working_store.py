@@ -221,12 +221,12 @@ class WorkingStore:
                 time.sleep(0.05)
                 continue
             assert code == 200 and headers["etag"]
-            break
-        health = self.request("GET", "/api/v1/health/")[2]["status"]
-        if (
-            health["active_revision"] != health["desired_revision"]
-            or health["historical_activation"] != "confirmed"
-        ):
+            health = self.request("GET", "/api/v1/health/")[2]["status"]
+            if (
+                health["active_revision"] == health["desired_revision"]
+                and health["historical_activation"] == "confirmed"
+            ):
+                break
             boot = self.request("GET", "/api/v1/operations/")[2]["boot_id"]
             code, _, _ = self.request(
                 "PUT",
@@ -241,7 +241,10 @@ class WorkingStore:
                 {"If-None-Match": "*"},
             )
             # Boot may already own activation when the HTTP listener first becomes available.
-            assert code in (200, 201, 202, 409), code
+            if code in (200, 201, 202, 409):
+                break
+            assert code == 503 and time.monotonic() < deadline, code
+            time.sleep(0.05)
         self.confirmed()
 
     def identity(self, key):
@@ -304,9 +307,19 @@ class WorkingStore:
     def edit(self, method, path, body=None, reject=False):
         status, headers, _ = self.request("GET", path)
         assert status == 200, (path, status)
-        code, headers, response = self.request(
-            method, path, body, {"If-Match": headers["etag"]}
-        )
+        expected = headers["etag"]
+        deadline = time.monotonic() + 3
+        while True:
+            code, headers, response = self.request(
+                method, path, body, {"If-Match": expected}
+            )
+            if reject or code != 409 or time.monotonic() >= deadline:
+                break
+            # Reload can briefly own the writer. Never rebase the test's edit.
+            time.sleep(0.05)
+            status, current, _ = self.request("GET", path)
+            if status != 200 or current.get("etag") != expected:
+                break
         if reject:
             if code == 202:
                 deadline = time.monotonic() + 20
