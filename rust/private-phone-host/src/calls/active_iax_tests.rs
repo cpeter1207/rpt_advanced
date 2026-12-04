@@ -2,6 +2,7 @@
 use super::{
     PrivateCall, Transport, abi,
     source_capture::{self, Audio},
+    test_provider,
 };
 use crate::{
     Error,
@@ -153,14 +154,12 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
         .trim()
         .parse::<u16>()
         .expect("private Asterisk reported its bound UDP port");
-    let path =
-        |var, default| std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from);
     let host = PhoneHost::new(
         NativePaths {
             sip: "/absent/sip".into(),
-            iax: path("RPTADV_TEST_PRIVATE_IAX", "librptadviax2.so.2"),
-            g711: path("RPTADV_TEST_PRIVATE_G711", "librptadv_codec_g711.so.1"),
-            jitter: path(
+            iax: test_provider("RPTADV_TEST_PRIVATE_IAX", "librptadviax2.so.2"),
+            g711: test_provider("RPTADV_TEST_PRIVATE_G711", "librptadv_codec_g711.so.1"),
+            jitter: test_provider(
                 "RPTADV_JITTER_TEST_PROVIDER",
                 "librptadv_jitter_adapter.so.1",
             ),
@@ -294,13 +293,15 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
     assert_ne!(replies.read_line(&mut line).unwrap(), 0);
     let port: u16 = line.trim().parse().unwrap();
     let (send, receive) = mpsc::sync_channel(1);
-    let sdk = |name| PathBuf::from(std::env::var_os(name).expect("qualified native SDK path"));
     let host = PhoneHost::new(
         NativePaths {
             sip: "/absent/sip".into(),
-            iax: sdk("RPTADV_TEST_PRIVATE_IAX"),
-            g711: sdk("RPTADV_TEST_PRIVATE_G711"),
-            jitter: sdk("RPTADV_JITTER_TEST_PROVIDER"),
+            iax: test_provider("RPTADV_TEST_PRIVATE_IAX", "librptadviax2.so.2"),
+            g711: test_provider("RPTADV_TEST_PRIVATE_G711", "librptadv_codec_g711.so.1"),
+            jitter: test_provider(
+                "RPTADV_JITTER_TEST_PROVIDER",
+                "librptadv_jitter_adapter.so.1",
+            ),
         },
         Arc::new(move |call| {
             assert!(
@@ -411,13 +412,15 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
     let mut line = String::new();
     assert_ne!(replies.read_line(&mut line).unwrap(), 0);
     let port: u16 = line.trim().parse().unwrap();
-    let sdk = |name| PathBuf::from(std::env::var_os(name).expect("qualified native SDK path"));
     let host = PhoneHost::new(
         NativePaths {
             sip: "/absent/sip".into(),
-            iax: sdk("RPTADV_TEST_PRIVATE_IAX"),
-            g711: sdk("RPTADV_TEST_PRIVATE_G711"),
-            jitter: sdk("RPTADV_JITTER_TEST_PROVIDER"),
+            iax: test_provider("RPTADV_TEST_PRIVATE_IAX", "librptadviax2.so.2"),
+            g711: test_provider("RPTADV_TEST_PRIVATE_G711", "librptadv_codec_g711.so.1"),
+            jitter: test_provider(
+                "RPTADV_JITTER_TEST_PROVIDER",
+                "librptadv_jitter_adapter.so.1",
+            ),
         },
         Arc::new(|_| panic!("only the requested outgoing IAX legs are admissible")),
     );

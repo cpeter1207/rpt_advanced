@@ -27,12 +27,12 @@
   },
   {
     "repository": "librptadviax2",
-    "sha": "63d70018add607642585d5c7a04d089722d38f40",
+    "sha": "d92d5081402c21491725518ab4f98cb1d726dd1a",
     "packages": ["librptadv-iax2-client2", "librptadv-iax2-client-dev"]
   },
   {
     "repository": "rptadv-portaudio-alsa-adapter",
-    "sha": "af2fc704e316fd2d58b52de146b8a97d1a2a302d",
+    "sha": "176c499dfe012535cc3508c236834a6a2b1d85f3",
     "packages": [
       "librptadv-portaudio-alsa-adapter2",
       "librptadv-portaudio-alsa-adapter-dev"

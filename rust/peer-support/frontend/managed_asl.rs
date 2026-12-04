@@ -1,6 +1,8 @@
 type Station = [u8; 16];
 type Rows = BTreeMap<Station, Row>;
 type Registrar = Arc<Mutex<ManagedRegistrar>>;
+type PeerCodecOrders = BTreeMap<String, Arc<[String]>>;
+type CodecOrders = BTreeMap<NonZeroU64, PeerCodecOrders>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Registration {
@@ -13,6 +15,7 @@ struct Registration {
 struct Row {
     authority: Authority,
     delays: Delays,
+    codecs: PeerCodecOrders,
     registration: Option<Registration>,
     worker: Option<Registrar>,
 }
@@ -165,6 +168,7 @@ impl State {
         basis: u64,
         attempt: u64,
         rows: &[abi::rptadv_asl_account_v2],
+        mut codec_orders: CodecOrders,
         callbacks: abi::rptadv_asl_admission_v1,
     ) -> Option<Selection> {
         let attempt = NonZeroU64::new(attempt)?;
@@ -189,6 +193,7 @@ impl State {
                 return None;
             }
             let a = authority(&input.id)?;
+            let codecs = codec_orders.remove(&a.wire).unwrap_or_default();
             let delays = Delays::new(
                 input.jitter_min_ms,
                 input.jitter_initial_ms,
@@ -238,7 +243,9 @@ impl State {
             } else {
                 None
             };
-            if input.admission_changed != 0 || old.is_none_or(|old| old.delays != delays) {
+            if input.admission_changed != 0
+                || old.is_none_or(|old| old.delays != delays || old.codecs != codecs)
+            {
                 affected.insert(a.station);
             }
             if next
@@ -247,6 +254,7 @@ impl State {
                     Row {
                         authority: a,
                         delays,
+                        codecs,
                         registration,
                         worker,
                     },
@@ -255,6 +263,9 @@ impl State {
             {
                 return None;
             }
+        }
+        if !codec_orders.is_empty() {
+            return None;
         }
         validate_rows(&next)?;
         affected.extend(
@@ -285,6 +296,24 @@ unsafe extern "C" fn prepare(
     product: *const abi::rptadv_asl_admission_v1,
     out: *mut *mut c_void,
 ) -> i32 {
+    prepare_rows(
+        host,
+        (basis, attempt),
+        (rows, count),
+        product,
+        || Some(CodecOrders::new()),
+        out,
+    )
+}
+
+fn prepare_rows(
+    host: *mut c_void,
+    (basis, attempt): (u64, u64),
+    (rows, count): (*const abi::rptadv_asl_account_v2, usize),
+    product: *const abi::rptadv_asl_admission_v1,
+    codec_orders: impl FnOnce() -> Option<CodecOrders>,
+    out: *mut *mut c_void,
+) -> i32 {
     boundary(-1, || {
         if out.is_null() || !out.is_aligned() {
             return -1;
@@ -309,8 +338,13 @@ unsafe extern "C" fn prepare(
             }
             unsafe { std::slice::from_raw_parts(rows, count) }
         };
+        let Some(codec_orders) = codec_orders() else {
+            return -1;
+        };
         let mut state = host.shared.lock();
-        let Some(selection) = (unsafe { state.selection(basis, attempt, rows, callbacks) }) else {
+        let Some(selection) = (unsafe {
+            state.selection(basis, attempt, rows, codec_orders, callbacks)
+        }) else {
             return -1;
         };
         let selection = Arc::new(selection);
@@ -458,10 +492,7 @@ impl Owner {
                     return Err(());
                 }
                 if !self.materialized {
-                    let authorities = job.next.values().map(|r| r.authority).collect::<Vec<_>>();
-                    self.listeners
-                        .prepare(job.basis, job.attempt, &authorities)
-                        .map_err(|_| ())?;
+                    prepare_transport(&mut self.listeners, job)?;
                     self.materialized = true;
                 }
                 shared.lock().peers.fence(&job.affected);

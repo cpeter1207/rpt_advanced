@@ -469,6 +469,7 @@ fn peer_value(
             })
         });
         Some(json!({
+            "codec": peer.control.codec,
             "input_rate_hz": snapshot.input_rate,
             "ring": {
                 "available_samples": snapshot.ring.available_samples.to_string(),

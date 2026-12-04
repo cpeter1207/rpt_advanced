@@ -220,20 +220,28 @@ pub(super) unsafe extern "C" fn originate(
             || remote.is_empty()
             || remote.len() > 63
             || !remote.bytes().all(|b| b.is_ascii_digit())
-            || selected(&host.shared.lock(), id).is_none()
             || unsafe { current(context) } == 0
         {
             return -1;
         }
+        let Some(codecs) = selected(&host.shared.lock(), id).map(|row| {
+            row.codecs
+                .get(remote)
+                .or_else(|| row.codecs.get(""))
+                .cloned()
+        }) else {
+            return -1;
+        };
         let Ok(ingress) = host.shared.network.open() else {
             return -1;
         };
-        let Ok(peer) =
-            ingress
-                .client
-                .clone()
-                .dial(endpoint, &id.wire.to_string(), remote, "", 4000)
-        else {
+        let client = ingress.client.clone();
+        let local = id.wire.to_string();
+        let peer = match codecs {
+            Some(codecs) => client.dial_with_codecs(endpoint, &local, remote, &codecs, 4000),
+            None => client.dial(endpoint, &local, remote, "", 4000),
+        };
+        let Ok(peer) = peer else {
             return -1;
         };
         if unsafe { current(context) } == 0 {
@@ -385,6 +393,7 @@ mod tests {
             Row {
                 authority,
                 delays,
+                codecs: PeerCodecOrders::new(),
                 registration: None,
                 worker: None,
             },

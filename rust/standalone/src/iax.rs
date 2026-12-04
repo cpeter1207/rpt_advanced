@@ -9,7 +9,7 @@ pub mod playout;
 use crate::abi;
 use std::{
     ffi::{CString, c_void},
-    mem::size_of,
+    mem::{offset_of, size_of},
     net::SocketAddr,
     path::Path,
     ptr::NonNull,
@@ -136,42 +136,44 @@ impl Drop for IaxOwner {
     }
 }
 
-// Composition manifest: neutral profiles only; wire IDs belong to the IAX DSO.
+// Selection and display share the neutral profile IDs in the IAX provider catalog.
 // iLBC's IAX mapping selects mode 30; no inferred or per-peer mode switching.
-const CODEC_PROVIDERS: [(u32, &str); 16] = [
-    (1, "g711"),
-    (2, "g711"),
-    (3, "gsm"),
-    (4, "ffmpeg"),
-    (5, "spandsp"),
-    (6, "dialogic"),
-    (7, "pcm"),
-    (8, "spandsp"),
-    (9, "bcg729"),
-    (10, "speex"),
-    (11, "ilbc"),
-    (12, "spandsp"),
-    (13, "spandsp"),
-    (14, "pcm"),
-    (15, "speex"),
-    (16, "opus"),
+const CODEC_PROVIDERS: [(u32, &str, &str, u32); 16] = [
+    (1, "g711", "ulaw", 2),
+    (2, "g711", "alaw", 3),
+    (3, "gsm", "gsm", 1),
+    (4, "ffmpeg", "g723", 0),
+    (5, "spandsp", "g726aal2", 4),
+    (6, "dialogic", "adpcm", 5),
+    (7, "pcm", "slin", 6),
+    (8, "spandsp", "lpc10", 7),
+    (9, "bcg729", "g729", 8),
+    (10, "speex", "speex", 9),
+    (11, "ilbc", "ilbc", 10),
+    (12, "spandsp", "g726", 11),
+    (13, "spandsp", "g722", 12),
+    (14, "pcm", "slin16", 15),
+    (15, "speex", "speex16", 33),
+    (16, "opus", "opus", 34),
 ];
 
 fn open_catalog(api: &ClientDescriptor) -> Result<NonNull<c_void>, IaxError> {
     let paths: Vec<_> = CODEC_PROVIDERS
         .iter()
-        .map(|(_, name)| {
+        .map(|(_, name, _, _)| {
             CString::new(format!("librptadv_codec_{name}.so.1")).expect("static DSO name")
         })
         .collect();
     let selections: Vec<_> = CODEC_PROVIDERS
         .iter()
         .zip(&paths)
-        .map(|((id, _), path)| abi::rptadv_iax2_codec_selection_v2 {
-            struct_size: size_of::<abi::rptadv_iax2_codec_selection_v2>() as u32,
-            profile_id: *id,
-            provider_path: path.as_ptr(),
-        })
+        .map(
+            |((id, _, _, _), path)| abi::rptadv_iax2_codec_selection_v2 {
+                struct_size: size_of::<abi::rptadv_iax2_codec_selection_v2>() as u32,
+                profile_id: *id,
+                provider_path: path.as_ptr(),
+            },
+        )
         .collect();
     let mut catalog = std::ptr::null_mut();
     if unsafe { api.open_catalog.unwrap()(selections.as_ptr(), selections.len(), &mut catalog) }
@@ -180,6 +182,18 @@ fn open_catalog(api: &ClientDescriptor) -> Result<NonNull<c_void>, IaxError> {
         return Err(IaxError::Codec);
     }
     NonNull::new(catalog).ok_or(IaxError::Codec)
+}
+
+/// A derived order held for a synchronous dial or listener preparation.
+struct IaxCatalog<'a> {
+    client: &'a IaxClient,
+    handle: NonNull<c_void>,
+}
+
+impl Drop for IaxCatalog<'_> {
+    fn drop(&mut self) {
+        unsafe { self.client.0.api.close_catalog.unwrap()(self.handle.as_ptr()) };
+    }
 }
 
 impl IaxClient {
@@ -224,9 +238,98 @@ impl IaxClient {
         secret: &str,
         timeout_ms: u32,
     ) -> Result<IaxPeer, IaxError> {
+        let catalog = self.0.catalog;
+        self.dial_catalog(catalog, remote, local_node, remote_node, secret, timeout_ms)
+    }
+
+    /// Establish an ordinary numeric call with the account's selected codec order.
+    pub(crate) fn dial_with_codecs(
+        self,
+        remote: SocketAddr,
+        local_node: &str,
+        remote_node: &str,
+        codecs: &[String],
+        timeout_ms: u32,
+    ) -> Result<IaxPeer, IaxError> {
+        let catalog = self.select_codecs(codecs)?;
+        self.clone().dial_catalog(
+            catalog.handle,
+            remote,
+            local_node,
+            remote_node,
+            "",
+            timeout_ms,
+        )
+    }
+
+    fn select_codecs(&self, codecs: &[String]) -> Result<IaxCatalog<'_>, IaxError> {
+        let mut standard = Vec::new();
+        let mut rates = Vec::new();
+        for codec in codecs {
+            if let Some((id, _, _, _)) = CODEC_PROVIDERS
+                .iter()
+                .find(|entry| entry.2 == codec.as_str())
+            {
+                standard.push(*id);
+            } else {
+                let rate_hz = codec
+                    .strip_prefix("slin@")
+                    .and_then(|rate| rate.parse().ok())
+                    .ok_or(IaxError::Codec)?;
+                rates.push(abi::rptadv_iax2_linear_rate_v1 {
+                    rate_hz,
+                    before_standard: standard.len() as u32,
+                });
+            }
+        }
+        let mut result = std::ptr::null_mut();
+        let source = self.0.catalog.as_ptr();
+        let status = if rates.is_empty() {
+            let select = self
+                .0
+                .api
+                .select_catalog
+                .ok_or(IaxError::IncompatibleAdapter)?;
+            unsafe { select(source, standard.as_ptr(), standard.len(), &mut result) }
+        } else {
+            let select = self
+                .0
+                .api
+                .select_catalog_with_linear_rates
+                .ok_or(IaxError::IncompatibleAdapter)?;
+            unsafe {
+                select(
+                    source,
+                    standard.as_ptr(),
+                    standard.len(),
+                    rates.as_ptr(),
+                    rates.len(),
+                    &mut result,
+                )
+            }
+        };
+        if status != 0 {
+            return Err(IaxError::Codec);
+        }
+        let handle = NonNull::new(result).ok_or(IaxError::Codec)?;
+        Ok(IaxCatalog {
+            client: self,
+            handle,
+        })
+    }
+
+    fn dial_catalog(
+        self,
+        catalog: NonNull<c_void>,
+        remote: SocketAddr,
+        local_node: &str,
+        remote_node: &str,
+        secret: &str,
+        timeout_ms: u32,
+    ) -> Result<IaxPeer, IaxError> {
         let handle = dial_handle(
             &self.0.api,
-            self.0.catalog.as_ptr(),
+            catalog.as_ptr(),
             remote,
             local_node,
             remote_node,
@@ -337,6 +440,59 @@ impl IaxServer {
             .then_some(())
             .ok_or(IaxError::Operation)
     }
+
+    /// Replace numeric membership and its codec policies in one provider update.
+    pub(crate) fn configure_codecs<'a>(
+        &mut self,
+        local_nodes: &[String],
+        policies: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>,
+    ) -> Result<(), IaxError> {
+        let mut policies = policies.into_iter().peekable();
+        let Some(prepare) = self.api.prepare_configuration_batch_with_catalogs else {
+            if policies.peek().is_some() {
+                return Err(IaxError::IncompatibleAdapter);
+            }
+            return self.set_local_nodes(local_nodes);
+        };
+        let commit = self
+            .api
+            .commit_configuration_batch
+            .ok_or(IaxError::IncompatibleAdapter)?;
+        let span = |text: &str| abi::rptadv_iax2_bytes_v1 {
+            data: text.as_ptr(),
+            length: text.len(),
+        };
+        let catalogs = policies
+            .map(|(local, remote, codecs)| Ok((local, remote, self._owner.select_codecs(codecs)?)))
+            .collect::<Result<Vec<_>, IaxError>>()?;
+        let rows: Vec<_> = catalogs
+            .iter()
+            .map(
+                |(local, remote, catalog)| abi::rptadv_iax2_numeric_catalog_v1 {
+                    local_node: span(local),
+                    remote_node: span(remote),
+                    catalog: catalog.handle.as_ptr(),
+                },
+            )
+            .collect();
+        let bindings = local_nodes.join(",");
+        let entry = abi::rptadv_iax2_configuration_entry_v2 {
+            struct_size: size_of::<abi::rptadv_iax2_configuration_entry_v2>() as u32,
+            abi_version: ABI_VERSION,
+            listener: self.handle.as_ptr(),
+            local_nodes: span(&bindings),
+            accounts: std::ptr::null(),
+            account_count: 0,
+            numeric_catalogs: rows.as_ptr(),
+            numeric_catalog_count: rows.len(),
+        };
+        let mut pending = std::ptr::null_mut();
+        if unsafe { prepare(&entry, 1, &mut pending) } != 0 || pending.is_null() {
+            return Err(IaxError::Operation);
+        }
+        unsafe { commit(pending) };
+        Ok(())
+    }
 }
 
 impl Drop for IaxServer {
@@ -345,34 +501,27 @@ impl Drop for IaxServer {
     }
 }
 
-fn valid_server_descriptor(pointer: *const ServerDescriptor) -> bool {
-    if pointer.is_null() {
-        return false;
-    }
-    let header = unsafe { pointer.cast::<DescriptorHeader>().read_unaligned() };
-    if header.struct_size < size_of::<ServerDescriptor>() as u32
-        || header.abi_version != ABI_VERSION
-        || header.capability != SERVER_CAPABILITY
-    {
-        return false;
-    }
-    let api = unsafe { &*pointer };
-    api.bind.is_some()
-        && api.poll.is_some()
-        && api.set_local_nodes.is_some()
-        && api.destroy.is_some()
-}
-
 fn checked_server_descriptor(
     pointer: *const ServerDescriptor,
 ) -> Result<ServerDescriptor, IaxError> {
-    if !valid_server_descriptor(pointer) {
-        return Err(IaxError::IncompatibleAdapter);
-    }
-    // SAFETY: validation checked the complete immutable descriptor before copying it.
-    unsafe { pointer.as_ref() }
-        .copied()
-        .ok_or(IaxError::IncompatibleAdapter)
+    let api = unsafe {
+        read_descriptor(
+            pointer,
+            offset_of!(ServerDescriptor, prepare_configuration_batch_with_catalogs),
+            SERVER_CAPABILITY,
+        )?
+    };
+    (api.bind.is_some()
+        && api.poll.is_some()
+        && api.set_local_nodes.is_some()
+        && api.destroy.is_some())
+    .then_some(api)
+    .ok_or(IaxError::IncompatibleAdapter)
+}
+
+#[cfg(test)]
+fn valid_server_descriptor(pointer: *const ServerDescriptor) -> bool {
+    checked_server_descriptor(pointer).is_ok()
 }
 
 fn server_handle(
@@ -519,6 +668,21 @@ impl IaxPeer {
         unsafe { self.api.sample_rate_hz.unwrap()(self.handle.as_ptr()) }
     }
 
+    /// Return the confirmed wire codec selector, including an exact extended PCM rate.
+    pub(crate) fn codec(&self) -> Option<String> {
+        if let Some(read_rate) = self.api.negotiated_linear_rate_hz {
+            let rate = unsafe { read_rate(self.handle.as_ptr()) };
+            if rate != 0 {
+                return Some(format!("slin@{rate}"));
+            }
+        }
+        let format = unsafe { self.api.negotiated_format?(self.handle.as_ptr()) };
+        CODEC_PROVIDERS
+            .iter()
+            .find(|entry| format == 1u64 << entry.3)
+            .map(|entry| entry.2.to_owned())
+    }
+
     /// Send one ASL text payload.
     pub fn send_text(&mut self, text: &[u8]) -> Result<(), IaxError> {
         // SAFETY: the peer has one mutable owner and the borrowed slice remains live.
@@ -593,21 +757,54 @@ impl Drop for IaxPeer {
     }
 }
 
-fn valid_descriptor(pointer: *const ClientDescriptor) -> bool {
+/// Read only complete pointer slots from an ABI table with an optional suffix.
+/// The provider must supply the stated readable storage, and all-zero fields
+/// must represent absent slots in the known C descriptor type.
+unsafe fn read_descriptor<T>(
+    pointer: *const T,
+    base_size: usize,
+    capability: [u8; 16],
+) -> Result<T, IaxError> {
     if pointer.is_null() {
-        return false;
+        return Err(IaxError::IncompatibleAdapter);
     }
-    // SAFETY: the external descriptor guarantees at least its fixed prefix is readable.
     let header = unsafe { pointer.cast::<DescriptorHeader>().read_unaligned() };
-    if header.struct_size < size_of::<ClientDescriptor>() as u32
+    if (header.struct_size as usize) < base_size
         || header.abi_version != ABI_VERSION
-        || header.capability != CAPABILITY
+        || header.capability != capability
     {
-        return false;
+        return Err(IaxError::IncompatibleAdapter);
     }
-    // SAFETY: the validated size covers the complete function table.
-    let api = unsafe { &*pointer };
-    api.open_catalog.is_some()
+    let size = (header.struct_size as usize).min(size_of::<T>());
+    let copied = size - (size - base_size) % size_of::<*const c_void>();
+    let mut table = std::mem::MaybeUninit::<T>::zeroed();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            pointer.cast::<u8>(),
+            table.as_mut_ptr().cast::<u8>(),
+            copied,
+        );
+        Ok(table.assume_init())
+    }
+}
+
+/// Check the complete current capability without opening a call.
+///
+/// # Safety
+/// Pointer must refer to a readable provider descriptor prefix, with its stated storage live.
+pub(crate) unsafe fn valid_client_descriptor(pointer: *const c_void) -> bool {
+    checked_descriptor(pointer.cast()).is_ok()
+}
+
+fn checked_descriptor(pointer: *const ClientDescriptor) -> Result<ClientDescriptor, IaxError> {
+    let api = unsafe {
+        read_descriptor(
+            pointer,
+            offset_of!(ClientDescriptor, select_catalog),
+            CAPABILITY,
+        )?
+    };
+    (api.open_catalog.is_some()
         && api.close_catalog.is_some()
         && api.dial.is_some()
         && api.sample_rate_hz.is_some()
@@ -619,25 +816,14 @@ fn valid_descriptor(pointer: *const ClientDescriptor) -> bool {
         && api.prepare_audio.is_some()
         && api.reset_encoder.is_some()
         && api.send_prepared_audio.is_some()
-        && api.elapsed_ms.is_some()
+        && api.elapsed_ms.is_some())
+    .then_some(api)
+    .ok_or(IaxError::IncompatibleAdapter)
 }
 
-/// Check the complete current capability without opening a call.
-///
-/// # Safety
-/// Pointer must refer to a readable provider descriptor prefix, with its stated storage live.
-pub(crate) unsafe fn valid_client_descriptor(pointer: *const c_void) -> bool {
-    valid_descriptor(pointer.cast())
-}
-
-fn checked_descriptor(pointer: *const ClientDescriptor) -> Result<ClientDescriptor, IaxError> {
-    if !valid_descriptor(pointer) {
-        return Err(IaxError::IncompatibleAdapter);
-    }
-    // SAFETY: validation checked the complete immutable descriptor before copying it.
-    unsafe { pointer.as_ref() }
-        .copied()
-        .ok_or(IaxError::IncompatibleAdapter)
+#[cfg(test)]
+fn valid_descriptor(pointer: *const ClientDescriptor) -> bool {
+    checked_descriptor(pointer).is_ok()
 }
 
 #[cfg(test)]
@@ -812,6 +998,9 @@ pub(crate) mod tests {
             send_prepared_audio_timed: None,
             retire_egress: None,
             negotiated_format: None,
+            select_catalog: None,
+            select_catalog_with_linear_rates: None,
+            negotiated_linear_rate_hz: None,
         }
     }
 
@@ -901,7 +1090,7 @@ pub(crate) mod tests {
         let owner = Arc::get_mut(&mut client.0).unwrap();
         let backend = CODEC_PROVIDERS
             .iter()
-            .find(|(id, _)| *id == profile)
+            .find(|(id, _, _, _)| *id == profile)
             .unwrap()
             .1;
         let path = CString::new(format!("librptadv_codec_{backend}.so.1")).unwrap();
@@ -998,6 +1187,7 @@ pub(crate) mod tests {
             prepare_configuration_batch: None,
             commit_configuration_batch: None,
             destroy_configuration_batch: None,
+            prepare_configuration_batch_with_catalogs: None,
         }
     }
 
@@ -1008,6 +1198,9 @@ pub(crate) mod tests {
         api.abi_version += 1;
         assert!(!valid_server_descriptor(&api));
         api = server_descriptor();
+        api.struct_size =
+            offset_of!(ServerDescriptor, prepare_configuration_batch_with_catalogs) as u32;
+        assert!(valid_server_descriptor(&api));
         api.struct_size -= 1;
         assert!(!valid_server_descriptor(&api));
         api = server_descriptor();
@@ -1067,6 +1260,8 @@ pub(crate) mod tests {
         api.abi_version += 1;
         assert!(!valid_descriptor(&api));
         api = descriptor();
+        api.struct_size = offset_of!(ClientDescriptor, select_catalog) as u32;
+        assert!(valid_descriptor(&api));
         api.struct_size -= 1;
         assert!(!valid_descriptor(&api));
         api = descriptor();

@@ -65,6 +65,8 @@ fn product_finishes_acl_withdrawal_after_the_rejected_peer_detaches() {
         step: Some(step),
         observe: Some(observe),
         originate: Some(originate),
+        prepare_with_codecs: None,
+        peer_codec: None,
     };
     // The independently bound frontend and product both use the same checked C header.
     let mut table = unsafe {
@@ -116,6 +118,10 @@ fn product_finishes_acl_withdrawal_after_the_rejected_peer_detaches() {
             static_nodes: Default::default(),
             directory_file: String::new(),
             directory_file_contents: None,
+            codecs: rpt_advanced_core::config::resources::profiles::DEFAULT_ALLSTARLINK_CODECS
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             lookup_method: LinkLookupMethod::File,
             registration_url: None,
             registration_interval_s: 60,

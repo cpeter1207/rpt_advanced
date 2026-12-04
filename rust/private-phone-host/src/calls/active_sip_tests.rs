@@ -2,6 +2,7 @@
 use super::{
     Transport,
     source_capture::{Audio, read},
+    test_provider,
 };
 use crate::test_sip_registrar as registrar;
 use crate::{
@@ -10,7 +11,6 @@ use crate::{
 };
 use std::{
     net::{SocketAddr, UdpSocket},
-    path::PathBuf,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -50,13 +50,10 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
     let upstream = signaling.local_addr().unwrap();
     let rtp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
-    let path = |name, fallback| {
-        std::env::var_os(name).map_or_else(|| PathBuf::from(fallback), PathBuf::from)
-    };
     let host = PhoneHost::new(
         NativePaths {
-            sip: path("RPTADV_SIP_TEST_PROVIDER", "librptadv_sip_adapter.so.2"),
-            jitter: path(
+            sip: test_provider("RPTADV_SIP_TEST_PROVIDER", "librptadv_sip_adapter.so.2"),
+            jitter: test_provider(
                 "RPTADV_JITTER_TEST_PROVIDER",
                 "librptadv_jitter_adapter.so.1",
             ),
@@ -319,8 +316,11 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
         0
     }
 
-    let provider_path = PathBuf::from(std::env::var_os("RPTADV_SIP_TEST_PROVIDER").unwrap());
-    let jitter_path = PathBuf::from(std::env::var_os("RPTADV_JITTER_TEST_PROVIDER").unwrap());
+    let provider_path = test_provider("RPTADV_SIP_TEST_PROVIDER", "librptadv_sip_adapter.so.2");
+    let jitter_path = test_provider(
+        "RPTADV_JITTER_TEST_PROVIDER",
+        "librptadv_jitter_adapter.so.1",
+    );
     let provider = unsafe { Provider::load(&provider_path) }.unwrap();
     let jitter = unsafe { JitterProvider::load(&jitter_path) }.unwrap();
     let mut phones = SipPhones::new(provider, jitter).unwrap();

@@ -111,6 +111,7 @@ pub(super) struct Outbound {
     retired_rejections: u64,
     converter: Egress,
     rate: u32,
+    age_budget_ns: u64,
     native: [f32; BLOCK],
     encoded: [u8; BLOCK * 2 + 64],
     pcm_used: usize,
@@ -144,6 +145,7 @@ impl Outbound {
             retired_rejections: 0,
             converter: Egress::new(rate, BLOCK).map_err(|_| Error::Allocation)?,
             rate,
+            age_budget_ns: AGE_NS,
             native: [0.0; BLOCK],
             encoded: [0; BLOCK * 2 + 64],
             pcm_used: 0,
@@ -185,6 +187,21 @@ impl Outbound {
         let (codec, codec_reader) = Tap::at_rate(self.rate).unzip();
         self.meters = Some(MeterWriters { mixed, codec });
         (Some(mixed_reader), codec_reader)
+    }
+
+    /// Retain a very-low-rate extended PCM packet for its negotiated capture
+    /// interval and two native handoff periods.
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_wire_codec(&mut self, codec: Option<&str>) {
+        let Some(rate) = codec
+            .and_then(|codec| codec.strip_prefix("slin@"))
+            .and_then(|rate| rate.parse::<u64>().ok())
+            .filter(|&rate| rate > 0)
+        else {
+            return;
+        };
+        let cadence_ns = 1_000u64.div_ceil(rate) * 1_000_000;
+        self.age_budget_ns = AGE_NS.max(cadence_ns + BLOCK_NS * 2);
     }
 
     /// Select the provenance of the next private segment before feeding the encoder.
@@ -319,7 +336,7 @@ impl Outbound {
         let oldest = self
             .pending
             .as_ref()
-            .map(|pending| pending.expires.saturating_sub(AGE_NS))
+            .map(|pending| pending.expires.saturating_sub(self.age_budget_ns))
             .or_else(|| self.encoder.as_ref().map(|encoder| encoder.born_ns))
             .or_else(|| self.queue.peek_span().and_then(|span| span.span.born_ns));
         if let Some(born) = oldest {
@@ -350,7 +367,7 @@ impl Outbound {
             if read
                 .span
                 .born_ns
-                .is_none_or(|born| now >= born.saturating_add(AGE_NS))
+                .is_none_or(|born| now >= born.saturating_add(self.age_budget_ns))
                 || read.isolation_epoch != self.isolation_epoch
                 || !self.current(read.span.stream)
             {
@@ -420,7 +437,7 @@ impl Outbound {
             }
             // An idle marker is uncommitted media too: keep its source timestamp
             // while waiting for writable, but never retain it indefinitely.
-            let expires = deadline.saturating_add(AGE_NS);
+            let expires = deadline.saturating_add(self.age_budget_ns);
             if self.private_reply.is_none()
                 && self.sent
                 && now < expires
@@ -454,7 +471,7 @@ impl Outbound {
                 });
             let grace = deadline.saturating_add(BLOCK_NS);
             // Retain a millisecond of age budget for the provider's clock conversion.
-            if grace.saturating_add(1_000_000) < oldest.saturating_add(AGE_NS) {
+            if grace.saturating_add(1_000_000) < oldest.saturating_add(self.age_budget_ns) {
                 return Some(grace);
             }
         }
@@ -468,7 +485,7 @@ impl Outbound {
                 && previous.span.generation == span.generation
                 && previous.span.burst == span.burst
                 && previous.next == span.source_start
-                && now < previous.born_ns.saturating_add(AGE_NS)
+                && now < previous.born_ns.saturating_add(self.age_budget_ns)
         })
     }
     fn encode(
@@ -569,7 +586,9 @@ impl Outbound {
             self.reset_encoder = false;
         }
         let encoder = self.encoder.as_ref().expect("prepared encoder origin");
-        if now >= encoder.born_ns.saturating_add(AGE_NS) || !self.current(encoder.stream) {
+        if now >= encoder.born_ns.saturating_add(self.age_budget_ns)
+            || !self.current(encoder.stream)
+        {
             self.statistics.expired.fetch_add(
                 ((self.pcm_used - self.pcm_position) as u64
                     + encoder.input_frames.saturating_sub(encoder.source_end))
@@ -619,7 +638,7 @@ impl Outbound {
         let origin = encoder.origin_ns
             + u128::from(encoder.wire_frames) * 1_000_000_000 / u128::from(self.rate);
         let born = encoder.born_ns;
-        let expires = born.saturating_add(AGE_NS);
+        let expires = born.saturating_add(self.age_budget_ns);
         let stream = encoder.stream;
         encoder.wire_frames = encoder
             .wire_frames
@@ -711,7 +730,7 @@ impl Outbound {
                 )?
             };
             if accepted {
-                let age = now.saturating_sub(pending.expires.saturating_sub(AGE_NS));
+                let age = now.saturating_sub(pending.expires.saturating_sub(self.age_budget_ns));
                 self.statistics.ages[(age / 1_000_000).min(200) as usize]
                     .fetch_add(1, Ordering::Relaxed);
                 self.statistics.accepted.fetch_add(1, Ordering::Relaxed);
@@ -991,5 +1010,23 @@ mod tests {
         outbound.sent = true;
         outbound.pcm_step(&mut io, 20).unwrap();
         assert!(outbound.sent, "unfinished drain must not publish unkey");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn very_slow_signed_linear_frames_extend_only_their_peer_age_budget() {
+        for (codec, budget_ms) in [
+            (None, 200),
+            (Some("opus"), 200),
+            (Some("slin@48000"), 200),
+            (Some("slin@187"), 200),
+            (Some("slin@5"), 240),
+            (Some("slin@1"), 1040),
+        ] {
+            let (_, output) = LinkAudioQueue::new(9600, 64).unwrap().into_endpoints();
+            let mut outbound = Outbound::new(8000, output).unwrap();
+            outbound.set_wire_codec(codec);
+            assert_eq!(outbound.age_budget_ns, budget_ms * 1_000_000, "{codec:?}");
+        }
     }
 }

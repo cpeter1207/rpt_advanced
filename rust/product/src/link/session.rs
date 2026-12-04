@@ -151,6 +151,8 @@ pub(crate) use observation::describe as describe_peer_observation;
 /// Single control producer/event consumer; never borrowed by audio callbacks.
 pub struct PeerControl {
     callsign: String,
+    #[cfg(target_os = "linux")]
+    pub(crate) codec: Option<String>,
     can_forward_text: bool,
     text_identity: Arc<TextIdentity>,
     egress: Arc<EgressStatistics>,
@@ -720,6 +722,10 @@ impl PeerSession {
         }
         let rate = io.rate();
         let mut outbound = Outbound::new(rate, outbound)?;
+        #[cfg(target_os = "linux")]
+        let codec = io.codec();
+        #[cfg(target_os = "linux")]
+        outbound.set_wire_codec(codec.as_deref());
         let egress_meters = outbound.status_meters(io.prepared_media());
         let (decoded_meter, decoded_reader) = DecodedMeter::new(rate);
         let ingress_graph_generation = Arc::new(AtomicU64::new(0));
@@ -759,6 +765,8 @@ impl PeerSession {
         observer.signals().bind_peer_callsign(io.callsign());
         let control = PeerControl {
             callsign: io.callsign().to_owned(),
+            #[cfg(target_os = "linux")]
+            codec,
             can_forward_text: io.can_forward_text(),
             text_identity: Arc::clone(&text_identity),
             egress: outbound.statistics.clone(),

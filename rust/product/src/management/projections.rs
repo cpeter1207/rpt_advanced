@@ -207,7 +207,7 @@ impl PreparedConfiguration {
                 let s = &p.settings;
                 let mut public = json!({"node_number":s.node_number,"callsign":s.callsign,"allow_nodes":s.allow_nodes,"deny_nodes":s.deny_nodes,
                     "directory_file":s.directory_file,"lookup_method":match s.lookup_method{LinkLookupMethod::Both=>"both",LinkLookupMethod::Dns=>"dns",LinkLookupMethod::File=>"file"},
-                    "iax":{"local_port":s.local_port,"timing":{"registration_interval_s":s.registration_interval_s}},
+                    "iax":{"local_port":s.local_port,"codecs":s.codecs,"timing":{"registration_interval_s":s.registration_interval_s}},
                     "status_post":{"timing":{"interval_s":s.status_post_interval_s}}});
                 if let Some(contents) = &s.directory_file_contents {
                     public["directory_file_contents"] = Value::from(contents.as_ref());

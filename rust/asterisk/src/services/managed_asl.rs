@@ -62,6 +62,15 @@ impl Listeners {
         Ok(())
     }
 }
+fn prepare_transport(listeners: &mut Listeners, job: &Selection) -> Result<(), ()> {
+    let authorities = job
+        .next
+        .values()
+        .map(|row| row.authority)
+        .collect::<Vec<_>>();
+    listeners.prepare(job.basis, job.attempt, &authorities)
+}
+
 fn apply_transport(listeners: &mut Listeners, shared: &Shared, job: &Selection) -> Result<(), ()> {
     let (_, port) = listeners
         .stage
@@ -87,6 +96,8 @@ pub(super) static OPERATIONS: abi::rptadv_asl_provider_v2 = abi::rptadv_asl_prov
     step: Some(step),
     observe: Some(observe),
     originate: Some(originate),
+    prepare_with_codecs: None,
+    peer_codec: None,
 };
 include!("../../../peer-support/frontend/managed_asl.rs");
 
@@ -427,9 +438,9 @@ mod policy_tests {
         row.jitter_initial_ms = 40;
         row.jitter_max_ms = 100;
         row.jitter_authored = 1;
-        assert!(unsafe { state.selection(0, 1, &[row], table) }.is_none());
+        assert!(unsafe { state.selection(0, 1, &[row], CodecOrders::new(), table) }.is_none());
         row.jitter_authored = 0;
-        assert!(unsafe { state.selection(0, 1, &[row], table) }.is_some());
+        assert!(unsafe { state.selection(0, 1, &[row], CodecOrders::new(), table) }.is_some());
         assert!(state.published.is_empty());
     }
 }

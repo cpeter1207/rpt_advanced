@@ -405,6 +405,10 @@ impl Api {
                 {
                     links["rpt:maintenance"] = self.href(&format!("/maintenance/ports/{port}/"));
                 }
+                if r.path == "/configuration/site/" {
+                    links["rpt:allstarlink-codecs"] =
+                        self.href("/configuration/site/protocol-defaults/allstarlink/");
+                }
                 links["rpt:changes"] = self.href("/changes/");
                 if r.view == Some(View::Configuration) {
                     links["rpt:effective"] =

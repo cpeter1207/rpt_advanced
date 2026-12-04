@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr},
     num::{NonZeroU16, NonZeroU64},
+    sync::Arc,
 };
 
 const MAX_IAX_DATAGRAMS_PER_POLL: usize = 256;
@@ -48,6 +49,7 @@ pub struct Authority {
 }
 
 type Groups = BTreeMap<NonZeroU16, BTreeMap<NonZeroU64, Authority>>;
+type CodecOrders = BTreeMap<NonZeroU64, BTreeMap<String, Arc<[String]>>>;
 
 enum Change {
     Added(NonZeroU16),
@@ -57,6 +59,7 @@ enum Change {
 struct Transition {
     ticket: NonZeroU64,
     desired: Groups,
+    codecs: CodecOrders,
     started: bool,
     applied: bool,
     published: bool,
@@ -69,6 +72,7 @@ pub struct Listeners {
     serial: Option<NonZeroU64>,
     last_ticket: Option<NonZeroU64>,
     active: Groups,
+    codecs: CodecOrders,
     sockets: BTreeMap<NonZeroU16, IaxServer>,
     pending: Option<Transition>,
 }
@@ -86,6 +90,17 @@ impl Listeners {
         ticket: NonZeroU64,
         accounts: &[Authority],
     ) -> Result<(), IaxError> {
+        self.prepare_with_codecs(basis, ticket, accounts, CodecOrders::new())
+    }
+
+    /// Stage the numeric authorities and their next-call codec policies together.
+    pub(crate) fn prepare_with_codecs(
+        &mut self,
+        basis: Option<NonZeroU64>,
+        ticket: NonZeroU64,
+        accounts: &[Authority],
+        codecs: CodecOrders,
+    ) -> Result<(), IaxError> {
         if self.pending.is_some()
             || basis != self.serial
             || self.last_ticket.is_some_and(|old| ticket <= old)
@@ -96,6 +111,7 @@ impl Listeners {
         self.pending = Some(Transition {
             ticket,
             desired,
+            codecs,
             started: false,
             applied: false,
             published: false,
@@ -128,6 +144,27 @@ fn groups(accounts: &[Authority]) -> Result<Groups, IaxError> {
     Ok(desired)
 }
 
+fn configure(
+    server: &mut IaxServer,
+    members: &BTreeMap<NonZeroU64, Authority>,
+    codecs: &CodecOrders,
+) -> Result<(), IaxError> {
+    let nodes: Vec<_> = members.keys().map(ToString::to_string).collect();
+    let orders = members
+        .keys()
+        .zip(&nodes)
+        .filter_map(|(wire, node)| codecs.get(wire).map(|orders| (node.as_str(), orders)));
+    let default = orders.clone().find_map(|(_, orders)| orders.get(""));
+    let defaults = default.into_iter().map(|codecs| ("", "", codecs.as_ref()));
+    let overrides = orders.flat_map(|(node, orders)| {
+        orders
+            .iter()
+            .filter(|(remote, _)| !remote.is_empty())
+            .map(move |(remote, codecs)| (node, remote.as_str(), codecs.as_ref()))
+    });
+    server.configure_codecs(&nodes, defaults.chain(overrides))
+}
+
 impl Listeners {
     /// Bind new ports and change retained memberships. Keep the previous membership
     /// and all fallible updates until the aggregate releases or reverses this attempt.
@@ -150,16 +187,23 @@ impl Listeners {
         }
         stage.started = true;
         for (&port, members) in &stage.desired {
-            let nodes: Vec<_> = members.keys().map(ToString::to_string).collect();
             if let Some(server) = self.sockets.get_mut(&port) {
-                if !self.active[&port].keys().eq(members.keys()) {
+                if !self.active[&port].keys().eq(members.keys())
+                    || members
+                        .keys()
+                        .any(|wire| self.codecs.get(wire) != stage.codecs.get(wire))
+                {
                     // A failed provider update can leave its result uncertain. Reverse it too.
                     stage.touched.push(Change::Membership(port));
-                    server.set_local_nodes(&nodes)?;
+                    configure(server, members, &stage.codecs)?;
                 }
             } else {
+                let nodes: Vec<_> = members.keys().map(ToString::to_string).collect();
                 let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port.get()));
                 let mut server = IaxServer::bind(client, addr, &nodes)?;
+                if members.keys().any(|wire| stage.codecs.contains_key(wire)) {
+                    configure(&mut server, members, &stage.codecs)?;
+                }
                 enable(&mut server)?;
                 self.sockets.insert(port, server);
                 stage.touched.push(Change::Added(port));
@@ -196,6 +240,7 @@ impl Listeners {
         self.sockets
             .retain(|port, _| stage.desired.contains_key(port));
         self.active = stage.desired;
+        self.codecs = stage.codecs;
         self.serial = Some(ticket);
         Ok(())
     }
@@ -220,11 +265,8 @@ impl Listeners {
                     self.sockets.remove(port);
                 }
                 Change::Membership(port) => {
-                    let nodes: Vec<_> = self.active[port].keys().map(ToString::to_string).collect();
-                    self.sockets
-                        .get_mut(port)
-                        .ok_or(IaxError::Operation)?
-                        .set_local_nodes(&nodes)?;
+                    let server = self.sockets.get_mut(port).ok_or(IaxError::Operation)?;
+                    configure(server, &self.active[port], &self.codecs)?;
                 }
             }
             stage.touched.pop();
@@ -588,31 +630,47 @@ mod tests {
         assert_eq!(probe.accepted, [high, high]);
     }
 
-    fn check_wire(listeners: &mut Listeners, client: IaxClient, local: Authority) {
+    fn check_wire(
+        listeners: &mut Listeners,
+        client: IaxClient,
+        local: Authority,
+        policy: Option<(&str, &[&str])>,
+    ) {
         struct Probe {
             expected: Authority,
-            accepted: bool,
+            selected: Option<(u32, Option<String>)>,
         }
         impl Incoming for Probe {
             fn authorize(&mut self, local: Authority, remote: &str, source: &str) -> bool {
                 local == self.expected && remote == "716799" && source == "127.0.0.1"
             }
-            fn accept(&mut self, local: Authority, remote: &str, source: &str, _peer: IaxPeer) {
-                self.accepted = self.authorize(local, remote, source);
+            fn accept(&mut self, local: Authority, remote: &str, source: &str, peer: IaxPeer) {
+                assert!(self.authorize(local, remote, source));
+                self.selected = Some((peer.sample_rate_hz(), peer.codec()));
             }
         }
         let mut probe = Probe {
             expected: local,
-            accepted: false,
+            selected: None,
         };
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, local.port.get()));
+        let offer = policy.map(|(_, codecs)| {
+            codecs
+                .iter()
+                .map(|&codec| codec.to_owned())
+                .collect::<Vec<_>>()
+        });
         let dial = std::thread::spawn(move || {
-            client
-                .dial(address, "716799", &local.wire.to_string(), "", 4000)
-                .is_ok()
+            let wire = local.wire.to_string();
+            let peer = match offer {
+                Some(codecs) => client.dial_with_codecs(address, "716799", &wire, &codecs, 4000),
+                None => client.dial(address, "716799", &wire, "", 4000),
+            }
+            .unwrap();
+            (peer.sample_rate_hz(), peer.codec())
         });
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !probe.accepted && std::time::Instant::now() < until {
+        while probe.selected.is_none() && std::time::Instant::now() < until {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -620,7 +678,12 @@ mod tests {
             listeners.poll(now, &mut probe).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(dial.join().unwrap() && probe.accepted);
+        let outgoing = dial.join().unwrap();
+        let incoming = probe.selected.expect("accepted peer");
+        assert_eq!(outgoing, incoming);
+        if let Some((expected, _)) = policy {
+            assert_eq!(incoming, (48_000, Some(expected.into())));
+        }
     }
 
     #[test]
@@ -658,7 +721,7 @@ mod tests {
         listeners.reverse(number(3)).unwrap();
         assert!(listeners.current(b));
         assert_eq!(listeners.basis(), Some(number(2)));
-        check_wire(&mut listeners, client.clone(), b);
+        check_wire(&mut listeners, client.clone(), b, None);
         let changed = Authority {
             account: [99; 16],
             generation: number(4),
@@ -678,6 +741,47 @@ mod tests {
         listeners.publish(number(5)).unwrap();
         listeners.finish(number(5)).unwrap();
         drop(UdpSocket::bind(address).unwrap());
+    }
+
+    #[test]
+    fn static_peer_order_selects_slin48_and_site_order_falls_back_to_opus() {
+        let client = IaxClient::load(Path::new("librptadviax2.so.2")).unwrap();
+        let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = account(1, reserved.local_addr().unwrap().port().try_into().unwrap());
+        drop(reserved);
+        let offer = ["slin@48000", "opus", "ulaw"];
+        let orders = CodecOrders::from([(
+            local.wire,
+            BTreeMap::from([("".into(), Arc::from(["opus".into(), "ulaw".into()]))]),
+        )]);
+        let mut specific = orders.clone();
+        specific
+            .get_mut(&local.wire)
+            .unwrap()
+            .insert("716799".into(), Arc::from(offer.map(str::to_owned)));
+        let mut listeners = Listeners::default();
+        for (ticket, order, commit, expected) in [
+            (number(1), specific, true, "slin@48000"),
+            (number(2), orders.clone(), false, "slin@48000"),
+            (number(3), orders, true, "opus"),
+        ] {
+            listeners
+                .prepare_with_codecs(listeners.basis(), ticket, &[local], order)
+                .unwrap();
+            listeners.apply(ticket, &client, |_| Ok(())).unwrap();
+            if commit {
+                listeners.publish(ticket).unwrap();
+                listeners.finish(ticket).unwrap();
+            } else {
+                listeners.reverse(ticket).unwrap();
+            }
+            check_wire(
+                &mut listeners,
+                client.clone(),
+                local,
+                Some((expected, &offer)),
+            );
+        }
     }
 
     #[test]

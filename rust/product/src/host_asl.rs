@@ -78,6 +78,8 @@ impl Account {
 
     fn retains_native(&self, previous: &Self) -> bool {
         self.retains_admission(previous)
+            && self.settings.codecs == previous.settings.codecs
+            && self.settings.static_nodes == previous.settings.static_nodes
             && self.version == previous.version
             && (self.version.is_none()
                 || (self.settings.registration_url == previous.settings.registration_url
@@ -155,7 +157,12 @@ impl Participant {
                         && a.settings.lookup_method == plan.settings.lookup_method
                         && a.settings.allow_nodes == plan.settings.allow_nodes
                         && a.settings.deny_nodes == plan.settings.deny_nodes
-                        && a.settings.static_nodes == plan.settings.static_nodes
+                        && a.settings.static_nodes.len() == plan.settings.static_nodes.len()
+                        && a.settings.static_nodes.iter().all(|(name, node)| {
+                            plan.settings.static_nodes.get(name).is_some_and(|new| {
+                                node.endpoint() == new.endpoint() && node.source() == new.source()
+                            })
+                        })
                 })
                 .map(|a| Arc::clone(&a.directory))
                 .unwrap_or_else(|| Arc::new(ManagedDirectory::for_account(&plan, generation)));
@@ -245,16 +252,52 @@ impl Participant {
                 })
                 .collect::<Vec<_>>();
             let mut token = ptr::null_mut();
-            let code = unsafe {
-                group.prepare.unwrap()(
-                    services.context(),
-                    self.basis,
-                    attempt.get(),
-                    rows.as_ptr(),
-                    rows.len(),
-                    &crate::lifecycle::asl::ADMISSION,
-                    &mut token,
-                )
+            let code = if let Some(prepare) = group.prepare_with_codecs {
+                let authored: Vec<_> = next
+                    .values()
+                    .flat_map(|account| {
+                        std::iter::once((account.wire.get(), "", account.settings.codecs.join(",")))
+                            .chain(account.settings.static_nodes.iter().filter_map(
+                                move |(peer, node)| {
+                                    let order = node.codecs()?.join(",");
+                                    Some((account.wire.get(), peer.as_str(), order))
+                                },
+                            ))
+                    })
+                    .collect();
+                let policies: Vec<_> = authored
+                    .iter()
+                    .map(|(local, remote, codecs)| abi::rptadv_asl_codec_policy_v1 {
+                        local_node: *local,
+                        remote: span(remote.as_bytes()),
+                        codecs: span(codecs.as_bytes()),
+                    })
+                    .collect();
+                unsafe {
+                    prepare(
+                        services.context(),
+                        self.basis,
+                        attempt.get(),
+                        rows.as_ptr(),
+                        rows.len(),
+                        &crate::lifecycle::asl::ADMISSION,
+                        policies.as_ptr(),
+                        policies.len(),
+                        &mut token,
+                    )
+                }
+            } else {
+                unsafe {
+                    group.prepare.unwrap()(
+                        services.context(),
+                        self.basis,
+                        attempt.get(),
+                        rows.as_ptr(),
+                        rows.len(),
+                        &crate::lifecycle::asl::ADMISSION,
+                        &mut token,
+                    )
+                }
             };
             if code != 0 {
                 return Err(RuntimeError::Preparation);

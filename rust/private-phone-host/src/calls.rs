@@ -488,3 +488,9 @@ mod source_capture;
 #[cfg(test)]
 #[path = "calls/active_iax_tests.rs"]
 mod active_iax_tests;
+
+/// Use the optional fixture SDK override or the installed ABI SONAME.
+#[cfg(test)]
+fn test_provider(variable: &str, soname: &str) -> std::path::PathBuf {
+    std::env::var_os(variable).map_or_else(|| soname.into(), Into::into)
+}

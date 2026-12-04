@@ -23,6 +23,7 @@ pub mod radio;
 
 pub use allstarlink::{
     AllStarLinkAccountIdentity, AllStarLinkProfileSettings, AllStarLinkStaticNode,
+    DEFAULT_ALLSTARLINK_CODECS,
 };
 pub use echolink::{EchoLinkDirectoryIdentity, EchoLinkProxyIdentity};
 pub use jitter::{JitterField, JitterProfile, JitterTiming};

@@ -34,7 +34,87 @@ pub(super) static OPERATIONS: abi::rptadv_asl_provider_v2 = abi::rptadv_asl_prov
     step: Some(step),
     observe: Some(observe),
     originate: Some(peers::originate),
+    prepare_with_codecs: Some(prepare_with_codecs),
+    peer_codec: Some(peer_codec),
 };
+
+/// Read the selected codec from the unique peer during product attachment.
+unsafe extern "C" fn peer_codec(
+    handle: *const c_void,
+    selector: *mut u8,
+    capacity: usize,
+) -> usize {
+    boundary(0, || {
+        let Some(codec) = (unsafe { iax_peer_ref(handle) }).and_then(|peer| peer.peer.codec())
+        else {
+            return 0;
+        };
+        if selector.is_null() || codec.len() > capacity {
+            return 0;
+        }
+        unsafe { ptr::copy_nonoverlapping(codec.as_ptr(), selector, codec.len()) };
+        codec.len()
+    })
+}
+
+/// Copy the product's codec orders as part of the same dormant listener selection.
+unsafe extern "C" fn prepare_with_codecs(
+    host: *mut c_void,
+    basis: u64,
+    attempt: u64,
+    rows: *const abi::rptadv_asl_account_v2,
+    count: usize,
+    product: *const abi::rptadv_asl_admission_v1,
+    policies: *const abi::rptadv_asl_codec_policy_v1,
+    policy_count: usize,
+    out: *mut *mut c_void,
+) -> i32 {
+    prepare_rows(
+        host,
+        (basis, attempt),
+        (rows, count),
+        product,
+        || unsafe { copy_codec_orders(policies, policy_count) },
+        out,
+    )
+}
+
+unsafe fn copy_codec_orders(
+    policies: *const abi::rptadv_asl_codec_policy_v1,
+    count: usize,
+) -> Option<CodecOrders> {
+    let mut orders = CodecOrders::new();
+    if count == 0 {
+        return Some(orders);
+    }
+    if policies.is_null()
+        || !policies.is_aligned()
+        || count > isize::MAX as usize / size_of::<abi::rptadv_asl_codec_policy_v1>()
+    {
+        return None;
+    }
+    for policy in unsafe { std::slice::from_raw_parts(policies, count) } {
+        let local = NonZeroU64::new(policy.local_node)?;
+        let remote = unsafe { borrowed(policy.remote, 63) }?;
+        if !remote.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        let codecs = unsafe { borrowed(policy.codecs, isize::MAX as usize) }?
+            .split(',')
+            .map(str::to_owned)
+            .collect::<Arc<[_]>>();
+        if codecs.iter().any(String::is_empty)
+            || orders
+                .entry(local)
+                .or_default()
+                .insert(remote.into(), codecs)
+                .is_some()
+        {
+            return None;
+        }
+    }
+    Some(orders)
+}
 
 #[cfg(test)]
 mod tests {
@@ -102,6 +182,7 @@ mod tests {
                 Row {
                     authority: local,
                     delays: Delays::new(20, 40, 100).unwrap(),
+                    codecs: PeerCodecOrders::new(),
                     worker: Some(old.clone()),
                     registration: Some(registration),
                 },
@@ -150,6 +231,23 @@ fn idle_admissions(_: &PeerRegistry) -> bool {
 }
 #[cfg(test)]
 use tests::before_observing_worker;
+fn prepare_transport(listeners: &mut Listeners, job: &Selection) -> Result<(), ()> {
+    let authorities = job
+        .next
+        .values()
+        .map(|row| row.authority)
+        .collect::<Vec<_>>();
+    let codecs = job
+        .next
+        .values()
+        .filter(|row| !row.codecs.is_empty())
+        .map(|row| (row.authority.wire, row.codecs.clone()))
+        .collect();
+    listeners
+        .prepare_with_codecs(job.basis, job.attempt, &authorities, codecs)
+        .map_err(|_| ())
+}
+
 fn apply_transport(listeners: &mut Listeners, shared: &Shared, job: &Selection) -> Result<(), ()> {
     let ingress = shared.network.open().map_err(|_| ())?;
     listeners

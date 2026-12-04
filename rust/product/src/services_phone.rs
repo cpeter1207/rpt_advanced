@@ -1,6 +1,6 @@
 //! Checked, process-lifetime private account provider. Ordinary hosts can omit this group.
 use super::{Error, HostServices, abi};
-use std::mem::size_of;
+use std::mem::{MaybeUninit, offset_of, size_of};
 
 impl HostServices {
     pub(crate) fn echo_provider(&self) -> Result<&abi::rptadv_managed_echo_provider_v2, Error> {
@@ -27,16 +27,29 @@ impl HostServices {
     }
 
     /// Read the ordinary IAX group only for an explicit selected authority.
-    pub(crate) fn asl_provider(&self) -> Result<&abi::rptadv_asl_provider_v2, Error> {
+    pub(crate) fn asl_provider(&self) -> Result<abi::rptadv_asl_provider_v2, Error> {
+        type Group = abi::rptadv_asl_provider_v2;
+        let prefix = offset_of!(Group, prepare_with_codecs);
         let pointer = self.0.asl_provider;
         if pointer.is_null() || !pointer.is_aligned() {
             return Err(Error::Admission);
         }
         let [extent, version] = unsafe { pointer.cast::<[u32; 2]>().read() };
-        if version != 2 || (extent as usize) < size_of::<abi::rptadv_asl_provider_v2>() {
+        if version != 2 || (extent as usize) < prefix {
             return Err(Error::Admission);
         }
-        let group = unsafe { &*pointer };
+        let extent = (extent as usize).min(size_of::<Group>());
+        let bytes = extent - (extent - prefix) % size_of::<*const std::ffi::c_void>();
+        let mut group = MaybeUninit::<Group>::zeroed();
+        // The old prefix contains complete fields. An absent suffix is a nullable function pointer.
+        let group = unsafe {
+            std::ptr::copy_nonoverlapping(
+                pointer.cast::<u8>(),
+                group.as_mut_ptr().cast::<u8>(),
+                bytes,
+            );
+            group.assume_init()
+        };
         if !matches!(group.media_kind, 1 | 2)
             || group.reserved != 0
             || group.prepare.is_none()

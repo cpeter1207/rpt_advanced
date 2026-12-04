@@ -20,6 +20,8 @@ pub(crate) static PROVIDER: abi::rptadv_asl_provider_v2 = abi::rptadv_asl_provid
     step: Some(step),
     observe: Some(observe),
     originate: Some(originate),
+    prepare_with_codecs: None,
+    peer_codec: None,
 };
 
 unsafe extern "C" fn prepare(

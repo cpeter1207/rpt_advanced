@@ -1317,6 +1317,19 @@ pub struct PeerIo {
 // SAFETY: the handle is uniquely moved to one owner thread.
 unsafe impl Send for PeerIo {}
 impl PeerIo {
+    /// Capture immutable negotiated AllStarLink metadata before ownership moves.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn codec(&self) -> Option<String> {
+        if self.identity.protocol() != ProtocolId::AllStarLink {
+            return None;
+        }
+        let read = self.services.asl_provider().ok()?.peer_codec?;
+        let mut bytes = [0; 24];
+        let len = unsafe { read(self.handle.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
+        let selector = std::str::from_utf8(bytes.get(..len)?).ok()?;
+        (!selector.is_empty()).then(|| selector.to_owned())
+    }
+
     /// Canonical protocol-qualified identity copied before taking ownership.
     pub fn identity(&self) -> &PeerIdentity {
         &self.identity
