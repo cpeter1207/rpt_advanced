@@ -300,12 +300,11 @@ fn payload(body: &Object, binding: ResourceBinding) -> Result<Option<Payload>, P
 
 fn merge(base: &mut Object, overlay: &Object) {
     for (k, v) in overlay {
-        if let Some(Value::Object(old)) = base.get_mut(k)
-            && let Value::Object(new) = v
-        {
-            merge(old, new);
-        } else {
-            base.insert(k.clone(), v.clone());
+        match (base.get_mut(k), v) {
+            (Some(Value::Object(old)), Value::Object(new)) => merge(old, new),
+            _ => {
+                base.insert(k.clone(), v.clone());
+            }
         }
     }
 }
@@ -588,16 +587,17 @@ impl ModularCandidate<'_> {
             .map(|(key, _)| key.clone())
             .collect::<BTreeSet<_>>();
         let mut previous = BTreeMap::new();
-        for (name, history) in &owners {
-            if port.is_some()
-                && let Some(parent) = history.first()
-                && parent.scope == site
-                && matches!(
-                    payload(&local[&parent.id], *parent)?,
-                    Some(Payload::Locales) | None
-                )
-            {
-                previous.insert(name.clone(), localized(&local[&parent.id])?);
+        if port.is_some() {
+            for (name, history) in &owners {
+                let parent = history[0];
+                if parent.scope == site
+                    && matches!(
+                        payload(&local[&parent.id], parent)?,
+                        Some(Payload::Locales) | None
+                    )
+                {
+                    previous.insert(name.clone(), localized(&local[&parent.id])?);
+                }
             }
         }
         let (catalog, bindings, rejected) = catalog
@@ -625,16 +625,14 @@ impl ModularCandidate<'_> {
                 None
             };
             let change = |fields: &mut Object, value: Option<Value>| {
-                if let Some(translations) = fields
-                    .get_mut("locales")
-                    .and_then(|v| v.get_mut(&language))
-                    .and_then(Value::as_object_mut)
-                {
-                    if let Some(value) = value {
-                        translations.insert(item.form.clone(), value);
-                    } else {
-                        translations.remove(&item.form);
-                    }
+                // Rejections name an authored form in the normalized message maps.
+                let translations = fields["locales"][&language]
+                    .as_object_mut()
+                    .expect("registered locale");
+                if let Some(value) = value {
+                    translations.insert(item.form.clone(), value);
+                } else {
+                    translations.remove(&item.form);
                 }
             };
             change(
@@ -1259,9 +1257,18 @@ mod tests {
             ("file", "file_contents", "/sounds/site.wav", WAVE),
             ("file_contents", "file", WAVE, "/sounds/port.wav"),
         ] {
-            let mut original = json!({"morse":{"text":"CLIP","frequency_hz":730},"dtmf_id":"8"});
+            let mut original = json!({
+                "name":"Clip",
+                "morse":{"text":"CLIP","frequency_hz":730},
+                "tone":{"sequence":"440/10"},
+                "dtmf_id":"8"
+            });
             original[site_file] = site_value.into();
-            let mut replacement = json!({});
+            let mut replacement = json!({
+                "name":"Clipped\0name",
+                "dtmf_id":"8".repeat(64),
+                "tone":{"sequence":""}
+            });
             replacement[port_file] = port_value.into();
             let runtime = configuration(
                 &[(PORT, "ridge")],
@@ -1274,11 +1281,20 @@ mod tests {
             let messages = &runtime.scopes[&scope].messages;
             let (binding, fields) = &messages.effective["clip"];
             assert_eq!(fields[port_file], port_value);
+            assert_eq!(fields["name"], "Clip");
+            assert_eq!(fields["tone"]["sequence"], "");
             assert!(fields.get(site_file).is_none());
+            for name in ["name", "dtmf_id"] {
+                assert!(messages.warnings.iter().any(|warning| {
+                    warning.resource == *binding
+                        && warning.warning == ResourceWarning::InvalidValue(name)
+                }));
+            }
             assert_eq!(messages.source("clip", &[port_file]), Some(*binding));
             assert!(messages.source("clip", &[site_file]).is_none());
             let clip = &messages.definitions["clip"];
             assert_eq!(clip.dtmf_id.as_deref(), Some("8"));
+            assert!(clip.media.tone.is_none());
             assert_eq!(clip.media.morse.as_ref().unwrap().text, "CLIP");
             assert_eq!(clip.morse_defaults.frequency_hz, 730);
             if port_file == "file" {
@@ -1393,5 +1409,93 @@ mod tests {
                 Some(PublicMessageError::MissingScope)
             );
         }
+    }
+
+    #[test]
+    fn inherited_optional_translation_is_reported_at_its_owner_and_uses_the_installed_helper() {
+        use crate::capture::Fixture;
+        use crate::messages::{MessageArgument, MessageForms};
+        use crate::station_fixture::{PORT, SITE};
+
+        let fixture = Fixture::new(
+            &[(PORT, "ridge")],
+            &[(
+                SITE,
+                ResourceKind::Message,
+                "report",
+                json!({
+                    "locales":{
+                        "en-US":{"text":"{ report-location.text }","tts":"Report.","morse":"REPORT"},
+                        "fr":{"text":"{ missing-form.text }"}
+                    }
+                }),
+            )],
+        );
+        let base = include_str!("../../../../../../messages/en-US.ftl");
+        let english =
+            format!("{base}\nreport-location =\n    .text = Report from {{ $node-name }}\n");
+        let candidate = fixture.candidate();
+        let prepare = |scope| {
+            candidate
+                .message_profiles(
+                    scope,
+                    MessageCatalog::from_sources("fr", &english, None).unwrap(),
+                    &"fr".parse().unwrap(),
+                    &ResolvedSpeechSettings {
+                        voice: "station.onnx".into(),
+                        speed_percent: 100,
+                        level_db: -10,
+                    },
+                    &ResolvedMorseSettings {
+                        frequency_hz: 800,
+                        speed_wpm: 20,
+                        level_db: -20,
+                    },
+                )
+                .unwrap()
+        };
+        let site = prepare(ResourceScope::Site(SITE.parse().unwrap()));
+        let port = prepare(ResourceScope::Port(PORT.parse().unwrap()));
+        let owner = site.effective["report"].0;
+        assert_eq!(site.local[&owner.id]["locales"]["fr"], json!({}));
+        assert_eq!(
+            port.local[&owner.id]["locales"]["fr"]["text"],
+            "{ missing-form.text }"
+        );
+        assert_eq!(port.effective["report"].1["locales"]["fr"], json!({}));
+        for scope in [&site, &port] {
+            assert!(scope.warnings.iter().any(|warning| {
+                warning.resource == owner
+                    && warning.warning == ResourceWarning::InvalidValue("locales")
+            }));
+            assert!(!scope.definitions.contains_key("report-location"));
+            let args = BTreeMap::from([(
+                "node-name".into(),
+                MessageArgument::Forms(MessageForms {
+                    text: "Ridge".into(),
+                    tts: "Ridge".into(),
+                    morse: "RIDGE".into(),
+                }),
+            )]);
+            let forms = scope.catalog.format_named("report", &args).unwrap();
+            assert_eq!(forms.text, "Report from Ridge");
+            assert_eq!(forms.tts, "Report.");
+            assert_eq!(forms.morse, "REPORT");
+        }
+    }
+
+    #[test]
+    fn recursive_message_merge_replaces_values_with_a_different_shape() {
+        let mut inherited =
+            json!({"name":"original","playback":{"repeat":true},"speech":{"model":"voice"}});
+        let overlay = json!({"name":{"text":"new"},"playback":false,"speech":{"level_db":-10}});
+        merge(
+            inherited.as_object_mut().unwrap(),
+            overlay.as_object().unwrap(),
+        );
+        assert_eq!(
+            inherited,
+            json!({"name":{"text":"new"},"playback":false,"speech":{"model":"voice","level_db":-10}})
+        );
     }
 }
