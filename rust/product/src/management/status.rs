@@ -170,8 +170,18 @@ impl Published {
                             }
                         }
                     }
-                    if value["quality"] == "valid" && next.source_stale(key) {
-                        Arc::make_mut(&mut observed)["quality"] = json!("stale");
+                    if next.source_stale(key) {
+                        if value["quality"] == "valid" {
+                            Arc::make_mut(&mut observed)["quality"] = json!("stale");
+                        } else if value["quality"] == "unavailable"
+                            && key.path == ["radio_signals", "physical_transmit"]
+                        {
+                            // Readback can be unavailable while the software values are fresh.
+                            // Clear these only from the current cut so a new sample can restore them.
+                            let observed = Arc::make_mut(&mut observed);
+                            observed["rendered_ptt"] = Value::Null;
+                            observed["serviced_ptt"] = Value::Null;
+                        }
                     }
                     next.records.insert(key.clone(), observed);
                 }
@@ -792,6 +802,57 @@ mod tests {
         assert_eq!(reading["monotonic_ms"], "102");
         hub.publish(capture(port), &BTreeMap::from([(port, 8)]));
         assert!(hub.capture(&scope(port)).unwrap().records.is_empty());
+    }
+
+    #[test]
+    fn physical_transmit_software_feedback_expires_and_recovers_without_an_edge() {
+        let port: Id = PORT.parse().unwrap();
+        let owners = BTreeMap::from([(port, 7)]);
+        let selection = scope(port);
+        let sample = |at_ms, fresh| {
+            let mut next = capture(port).with_fixture_transmit_feedback(port, fresh);
+            next.stamp.monotonic_ms = at_ms;
+            next
+        };
+
+        for (readback, quality, expired_quality, expired_software) in [
+            (None, "unavailable", "unavailable", None),
+            (Some(false), "valid", "stale", Some(true)),
+        ] {
+            let mut hub = Published::default();
+            hub.publish(sample(100, true), &owners);
+            hub.apply(
+                vec![Edge {
+                    port,
+                    generation: 7,
+                    at_ms: 101,
+                    payload: Payload::Radio(RadioSignal::PhysicalTransmit {
+                        rendered: Some(true),
+                        serviced: Some(true),
+                        observed: readback,
+                    }),
+                }],
+                &owners,
+                None,
+                false,
+            );
+
+            for (next, expected_quality, software, cursor) in [
+                (sample(200, true), quality, Some(true), 1),
+                (sample(602, false), expired_quality, expired_software, 2),
+                (sample(700, true), quality, Some(true), 3),
+            ] {
+                hub.publish(next, &owners);
+                let latest = hub.capture(&selection).unwrap();
+                let row = latest.records.values().next().unwrap();
+                assert_eq!(row["quality"], expected_quality);
+                assert_eq!(row["rendered_ptt"], json!(software));
+                assert_eq!(row["serviced_ptt"], json!(software));
+                assert_eq!(row["physical_ptt"], json!(readback));
+                assert_eq!(row["monotonic_ms"], "101");
+                assert_eq!(latest.cursor, cursor);
+            }
+        }
     }
 
     #[test]

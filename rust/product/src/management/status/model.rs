@@ -596,6 +596,13 @@ impl Capture {
             source_health: BTreeMap::new(),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn with_fixture_transmit_feedback(mut self, port: Id, fresh: bool) -> Self {
+        self.source_health
+            .insert(port, [false, false, fresh, false]);
+        self
+    }
 }
 
 fn physical_audio(
