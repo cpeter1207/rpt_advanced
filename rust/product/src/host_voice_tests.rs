@@ -237,6 +237,32 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
             messages[0].id
         );
         assert!(!reply.phone_media_allowed());
+        until(&mut host, &mut now, |host| {
+            let phone = &host.voice.sessions[&key];
+            phone.prompt.is_none() && phone.followup.is_none()
+        });
+
+        let idle_ms = host.runtime.modular_configuration().unwrap().scopes[&scope]
+            .policy
+            .voice_inactivity_ms;
+        let rf = Source::Rf(LOCAL.into());
+        host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+        let prompt = host.voice.sessions[&rf].prompt.clone().unwrap();
+        now.now_ms += idle_ms;
+        host.pump_voice(now);
+        assert!(prompt.pending(), "the RF login prompt is still queued");
+        assert!(host.voice.sessions.contains_key(&rf));
+
+        // Deliver the RF player's successful completion at the controlled clock.
+        prompt.complete();
+        host.pump_voice(now);
+        now.now_ms += idle_ms - 1;
+        host.pump_voice(now);
+        assert!(host.voice.sessions.contains_key(&rf));
+        now.now_ms += 1;
+        host.pump_voice(now);
+        assert!(!host.voice.sessions.contains_key(&rf));
+        assert!(host.voice.sessions.contains_key(&key));
         assert!(host.fixture_stop(now.now_ms));
     });
     drop(store);
