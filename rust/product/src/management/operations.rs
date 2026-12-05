@@ -159,7 +159,7 @@ impl Ledger {
                 if !body
                     .get("targets")
                     .and_then(Value::as_array)
-                    .is_some_and(|items| items.iter().any(|v| id(v) == Ok(k)))
+                    .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(target.as_str())))
                 {
                     return Err(Fault::Storage);
                 }
@@ -956,3 +956,6 @@ impl<R: Runtime> Backend<R> {
         recorded
     }
 }
+
+#[cfg(test)]
+mod tests;

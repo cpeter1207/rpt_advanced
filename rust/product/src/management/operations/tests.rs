@@ -1,0 +1,125 @@
+//! Read and publish operation receipts through the real isolated edit guard.
+use super::*;
+use rptadv_peer_support::working_files::{WorkingFiles, transaction::new_identity};
+use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+
+const BOOT: &str = "f7000000-0000-4000-8000-000000000001";
+const PAST: &str = "f7000000-0000-4000-8000-000000000002";
+const REQUEST: &str = "f7000000-0000-4000-8000-000000000003";
+const TARGET: &str = "f7000000-0000-4000-8000-000000000004";
+
+struct Store(PathBuf);
+impl Store {
+    fn new() -> (Self, WorkingFiles) {
+        let id = new_identity().unwrap();
+        let path = std::env::temp_dir().join(format!("rpt-operation-review-{id}"));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let root = Self(path);
+        let store = WorkingFiles::provision(&root.0, id).unwrap();
+        (root, store)
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn receipt(boot: &str, request: &str, phase: Phase, time: u64) -> Value {
+    let configuration = if phase == Phase::Draft {
+        json!({"submitted":false})
+    } else {
+        json!({"submitted":true,"expected_active_revision":"r1","targets":[TARGET],
+               "action":{"action":"radio_maintenance","operation":"get_mixer","target":"receive"}})
+    };
+    json!({"boot":boot,"request":request,"version":request,"time":time,"protected":0,
+           "actor":"fixture","phase":phase.name(),"configuration":configuration,"outcomes":{}})
+}
+
+#[test]
+fn historic_submissions_never_replay_and_history_bounds_preserve_current_requests() {
+    let (_root, store) = Store::new();
+    let guard = store.try_edit().unwrap();
+    let boot = BOOT.parse().unwrap();
+    assert!(Ledger::read(&guard, boot).unwrap().rows.is_empty());
+
+    let time = now().unwrap();
+    let expired = time - RETAIN_SECONDS - 1;
+    let mut rows = vec![
+        receipt(BOOT, REQUEST, Phase::Draft, expired),
+        receipt(PAST, REQUEST, Phase::Completed, expired),
+        receipt(PAST, TARGET, Phase::Frozen, time),
+    ];
+    for number in 0..MAX_HISTORICAL_REQUESTS {
+        let request = format!("f7100000-0000-4000-8000-{number:012x}");
+        rows.push(receipt(PAST, &request, Phase::Draft, time - 10));
+    }
+    let doc = json!({"format_version":1,"requests":rows});
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    guard.replace_operations(None, &bytes, MAX_BYTES).unwrap();
+    let mut ledger = Ledger::read(&guard, boot).unwrap();
+    let past = PAST.parse().unwrap();
+    let request = REQUEST.parse().unwrap();
+    let target = TARGET.parse().unwrap();
+    assert_eq!(ledger.rows.len(), MAX_HISTORICAL_REQUESTS + 1);
+    assert!(ledger.rows[&(boot, request)].phase == Phase::Draft);
+    assert_eq!(ledger.rows[&(boot, request)].version, request);
+    assert!(!ledger.rows.contains_key(&(past, request)));
+    assert!(ledger.rows[&(past, target)].phase == Phase::Indeterminate);
+
+    let mut stale = ledger.clone();
+    ledger.write(&guard, || Ok(())).unwrap();
+    assert!(stale.write(&guard, || Ok(())) == Err(Fault::Conflict));
+    let reopened = Ledger::read(&guard, boot).unwrap();
+    assert_eq!(reopened.rows.len(), ledger.rows.len());
+    assert!(reopened.rows[&(past, target)].phase == Phase::Indeterminate);
+}
+
+#[test]
+fn ledger_rejects_inconsistent_stored_receipts_and_query_results() {
+    let (_root, store) = Store::new();
+    let guard = store.try_edit().unwrap();
+    let boot = BOOT.parse().unwrap();
+    let mut row = receipt(BOOT, REQUEST, Phase::Completed, now().unwrap());
+    row["outcomes"][TARGET] = json!("admitted");
+    row["results"][TARGET] = json!({"level":380});
+    row["submitted_from"] = json!(format!("\"{}\"", "f".repeat(64)));
+    let mut stored = None;
+    let mut replace = |rows: Vec<Value>| {
+        let bytes = serde_json::to_vec(&json!({"format_version":2,"requests":rows})).unwrap();
+        guard
+            .replace_operations(stored.as_ref(), &bytes, MAX_BYTES)
+            .unwrap();
+        stored = Some(artifact_sha256(&bytes));
+    };
+    replace(vec![row.clone()]);
+    let valid = Ledger::read(&guard, boot).unwrap();
+    let key = (boot, REQUEST.parse().unwrap());
+    let target = TARGET.parse().unwrap();
+    assert!(matches!(
+        valid.rows[&key].results[&target],
+        maintenance::QueryResult::Mixer { level: 380 }
+    ));
+    assert!(valid.rows[&key].submitted_from.is_some());
+
+    for (path, invalid) in [
+        ("/actor".into(), json!("invalid actor")),
+        ("/phase".into(), json!("draft")),
+        ("/protected".into(), json!(256)),
+        ("/configuration/targets/0".into(), json!(PAST)),
+        ("/submitted_from".into(), json!("invalid-tag")),
+        (format!("/outcomes/{TARGET}"), json!("rejected")),
+        (format!("/outcomes/{TARGET}"), json!("unknown")),
+        (format!("/results/{TARGET}/level"), json!(1000)),
+    ] {
+        let mut invalid_row = row.clone();
+        *invalid_row.pointer_mut(&path).unwrap() = invalid;
+        replace(vec![invalid_row]);
+        assert!(
+            Ledger::read(&guard, boot).err() == Some(Fault::Storage),
+            "{path}"
+        );
+    }
+    replace(vec![row.clone(), row]);
+    assert!(Ledger::read(&guard, boot).err() == Some(Fault::Storage));
+}
