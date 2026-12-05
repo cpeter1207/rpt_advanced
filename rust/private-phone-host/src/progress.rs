@@ -60,7 +60,8 @@ impl Progress {
     }
 
     fn admit(&self, born: u64, samples: &[f32]) {
-        if samples.is_empty() || self.ended.load(Ordering::Acquire) {
+        // The only caller supplies the nonempty extent checked by capture.
+        if self.ended.load(Ordering::Acquire) {
             return;
         }
         let now = crate::frontend::monotonic_ns();
@@ -74,12 +75,14 @@ impl Progress {
         };
         let allowed = self.rate.load(Ordering::Acquire) as usize / 5;
         let mut held: usize = queue.iter().map(|b| b.pcm.len() - b.used).sum();
-        while queue.front().is_some_and(|b| {
-            now.saturating_sub(b.available) > PRIVATE_RESIDENCE_NS || held + samples.len() > allowed
-        }) {
-            if let Some(old) = queue.pop_front() {
-                held -= old.pcm.len() - old.used;
+        while let Some(old) = queue.front() {
+            if now.saturating_sub(old.available) <= PRIVATE_RESIDENCE_NS
+                && held + samples.len() <= allowed
+            {
+                break;
             }
+            held -= old.pcm.len() - old.used;
+            queue.pop_front();
         }
         if samples.len() <= allowed {
             queue.push_back(Block {
@@ -233,5 +236,83 @@ mod tests {
         assert_eq!(take(&mut output), (0, 486, 0, 0));
         progress.observe(false, true, 0);
         assert_eq!(take(&mut output), (0, 486, 0, 0));
+    }
+
+    #[test]
+    fn provisional_media_respects_bounded_fifo_and_never_waits_for_the_consumer() {
+        let progress = Progress::default();
+        let now = crate::frontend::monotonic_ns();
+        let sink = progress.sink(8000, now);
+        let birth = abi::rptadv_source_birth_v1 {
+            struct_size: size_of::<abi::rptadv_source_birth_v1>() as u32,
+            abi_version: 1,
+            host_clock_epoch: 1,
+            born_ns: now,
+        };
+        let pcm = [0.25; 800];
+        let record = sink.audio_timed.unwrap();
+        progress.observe(true, false, 180);
+        assert_eq!(
+            unsafe { record(sink.context, 0, pcm.as_ptr(), 800, 0, std::ptr::null()) },
+            800
+        );
+        assert_eq!(
+            unsafe { record(sink.context, 0, pcm.as_ptr(), 0, 0, &birth) },
+            0
+        );
+        assert_eq!(
+            unsafe { sink.digit.unwrap()(sink.context, u32::from(b'5')) },
+            0
+        );
+        assert_eq!(unsafe { sink.gap.unwrap()(sink.context, 0, 800) }, 800);
+        assert_eq!(
+            unsafe { sink.source_discontinuity.unwrap()(sink.context) },
+            0
+        );
+        assert_eq!(
+            unsafe { progress.copy(std::ptr::null_mut(), 0) },
+            (1, 180, 0, 0)
+        );
+
+        progress.admit(u64::MAX, &pcm);
+        progress.admit(now, &[0.25; MAX_FRAMES + 1]);
+        assert!(progress.frames.lock().unwrap().is_empty());
+        {
+            let held = progress.frames.lock().unwrap();
+            progress.admit(now, &pcm);
+            let mut out = [0.0];
+            assert_eq!(unsafe { progress.copy(out.as_mut_ptr(), 1) }.2, 0);
+            assert!(held.is_empty());
+        }
+
+        progress.admit(now, &[1.0; 1600]);
+        progress.admit(now, &pcm);
+        let mut out = [0.0; 2];
+        assert_eq!(
+            unsafe { progress.copy(out.as_mut_ptr(), 2) },
+            (0, 180, 2, 8000)
+        );
+        assert_eq!(out, [0.25; 2]);
+        {
+            let mut queue = progress.frames.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            let older = queue.front_mut().unwrap();
+            older.available = now - PRIVATE_RESIDENCE_NS - 1;
+            older.born = older.available;
+        }
+        progress.admit(now, &[0.5; 2]);
+        assert_eq!(
+            unsafe { progress.copy(out.as_mut_ptr(), 2) },
+            (0, 180, 2, 8000)
+        );
+        assert_eq!(out, [0.5; 2]);
+        progress.admit(now, &[1.0; 1601]);
+        progress.observe(false, true, 486);
+        progress.admit(now, &pcm);
+        assert!(progress.frames.lock().unwrap().is_empty());
+        assert_eq!(
+            unsafe { progress.copy(out.as_mut_ptr(), 2) },
+            (0, 486, 0, 0)
+        );
     }
 }
