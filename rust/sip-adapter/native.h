@@ -112,16 +112,14 @@ int sip_native_originate(void *context, const char *aor, const char *hop, const 
 int sip_native_acknowledge(void *context, uint64_t token);
 /** Take one bounded pending call challenge on the serial owner.
  * @param context Live native account.
- * @param token Receives exact outgoing call token.
  * @param realm Writable 256-byte realm extent.
- * @return Copied bytes, or zero when empty.
+ * @param length Receives the validated byte count when a call is returned.
+ * @return Borrowed outgoing call, valid until the next native operation, or NULL when empty.
  */
-size_t sip_native_next_authentication(void *context, uint64_t *token, char realm[256]);
-/** Supply ephemeral credentials only for the exact pending outgoing call.
- * @param context Live native account.
- * @param token Exact outgoing token.
+void *sip_native_next_authentication(void *context, char realm[256], size_t *length);
+/** Supply ephemeral credentials as the immediate next operation after taking a challenge.
+ * @param pending_call Borrowed by sip_native_next_authentication on this same owner.
  * @param credentials Native Digest syntax, copied synchronously.
- * @return Zero, -2 stale, or -3 invalid state.
  */
-int sip_native_authenticate_call(void *context, uint64_t token, const char *credentials);
+void sip_native_authenticate_call(void *pending_call, const char *credentials);
 #endif

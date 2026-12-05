@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 from urllib.parse import quote
 
@@ -353,9 +354,13 @@ def invalid_inputs(api):
         setattr(candidate, name, value)
         assert api.create(C.byref(candidate), C.byref(ctx)) == -1 and not ctx
     for name, value in (
+        ("bind", None),
+        ("bind", b""),
         ("bind", b"hostname.invalid:5060"),
         ("next_hop", b"127.0.0.1:0"),
         ("next_hop", b"224.0.0.1:5060"),
+        ("next_hop", b"0.0.0.0:5060"),
+        ("next_hop", b"[::1]:5060"),
         ("registrar", b"sip:registrar.invalid?Subject=unwanted"),
         ("aor", b"sip:synthetic@registrar.invalid\r\nVia: injected"),
         ("password", b"invalid\0secret"),
@@ -365,9 +370,11 @@ def invalid_inputs(api):
         ("username", b'quoted"user'),
         ("username", b"back\\slash"),
         ("username", b"colon:user"),
+        ("username", b"space user"),
+        ("username", b"control\x01user"),
     ):
         candidate = config(9)
-        setattr(candidate, name, Span(value, len(value)))
+        setattr(candidate, name, Span(value, 1 if value is None else len(value)))
         assert api.create(C.byref(candidate), C.byref(ctx)) == -1 and not ctx
     os.environ["TPORT_LOG"] = "1"
     try:
@@ -375,6 +382,7 @@ def invalid_inputs(api):
     finally:
         del os.environ["TPORT_LOG"]
     assert api.create(C.byref(cfg), C.byref(ctx)) == 0
+    assert api.service(None, 7) == -1
     for operation in (
         api.register,
         api.unregister,
@@ -384,9 +392,30 @@ def invalid_inputs(api):
     ):
         assert operation(ctx, 8) == -2
     small = Status(struct_size=4)
+    assert api.status(ctx, 7, None) == -1
     assert api.status(ctx, 7, C.byref(small)) == -1
     assert api.next_event(ctx, 7, C.byref(small)) == -1
     assert api.unregister(ctx, 7) == -3
+    event = Status(struct_size=C.sizeof(Status))
+    returned = []
+    worker = threading.Thread(
+        target=lambda: returned.append(api.status(ctx, 7, C.byref(event)))
+    )
+    worker.start()
+    worker.join()
+    assert returned == [-3], "only the creating thread may read native account state"
+    assert api.next_event(ctx, 7, C.byref(event)) == 1
+    assert api.register(ctx, 7) == 0
+    assert api.next_event(ctx, 7, C.byref(event)) == 0
+    assert (event.generation, event.state, event.sequence) == (7, 1, 1)
+    assert api.next_event(ctx, 7, C.byref(event)) == 1
+    close_prepared(api, ctx)
+    print("PASS input refusal, preactivation cleanup and generation fences")
+
+
+def close_prepared(api, ctx):
+    """Retire a local account that has sent no registration."""
+    assert api.shutdown(ctx, 7) == 0
     assert api.shutdown(ctx, 7) == 0
     for _ in range(1000):
         assert api.service(ctx, 7) == 0
@@ -395,7 +424,6 @@ def invalid_inputs(api):
         time.sleep(0.002)
     assert snapshot(api, ctx).state == 7
     assert api.destroy(ctx, 7) == 0
-    print("PASS input refusal, preactivation cleanup and generation fences")
 
 
 if __name__ == "__main__":

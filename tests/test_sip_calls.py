@@ -340,6 +340,11 @@ def run(path):
         peer.bind(("127.0.0.1", 0))
         peer.setblocking(False)
         f = Fixture(api, peer)
+        small = Call(struct_size=4)
+        storage = C.create_string_buffer(C.sizeof(Call) + C.alignment(Call))
+        unaligned = C.cast(C.addressof(storage) | 1, C.POINTER(Call))
+        for invalid in (None, C.byref(small), unaligned):
+            assert api.next_call(f.ctx, 7, invalid) == -1
         f.send("INVITE", body=OFFER)
         f.until(lambda f=f: bool(f.calls))
         call_id, call = next(iter(f.calls.items()))
@@ -348,6 +353,10 @@ def run(path):
         assert bytes(call.source[:4]) == socket.inet_aton("127.0.0.1")
         assert f.response(1, "INVITE", 200) is None, "implicit answer"
         answer = registration.Span(ANSWER, len(ANSWER))
+        assert (
+            api.respond_call(f.ctx, 7, call_id, 302, registration.Span(None, 0)) == -1
+        )
+        assert api.respond_call(f.ctx, 7, call_id, 486, answer) == -1
         assert api.respond_call(f.ctx, 8, call_id, 200, answer) == -2
         assert api.respond_call(f.ctx, 7, call_id + 1, 200, answer) == -2
         assert api.respond_call(f.ctx, 7, call_id, 200, answer) == 0

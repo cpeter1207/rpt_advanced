@@ -117,6 +117,10 @@ fn late_refresh_does_not_undo_pending_unregister() {
 fn outbound_failure_closes_registered_account_but_not_pending_removal() {
     let mut state = observations();
     state.status.state = 2;
+    state.observe(4, 202, 0);
+    state.observe(2, 200, 0);
+    assert_eq!(state.status.state, 2);
+    assert!(state.events.is_empty());
     state.observe(4, 408, 0);
     assert_eq!(state.status.state, 5);
     assert_eq!(state.status.sip_status, 408);
@@ -126,9 +130,8 @@ fn outbound_failure_closes_registered_account_but_not_pending_removal() {
     assert_eq!(removing.status.state, 3);
 }
 
-#[test]
-fn callbacks_survive_owner_moves_and_repeated_host_accesses() {
-    let account = Box::new(Account {
+fn prepared_account() -> Account {
+    Account {
         native: ptr::null_mut(),
         observed: Box::new(UnsafeCell::new(observations())),
         registrar: CString::new("sip:fixture.invalid").unwrap(),
@@ -137,7 +140,32 @@ fn callbacks_survive_owner_moves_and_repeated_host_accesses() {
         activation_pending: false,
         expires: CString::new("60").unwrap(),
         auth: Secret(vec![0]),
-    });
+    }
+}
+
+#[test]
+fn registration_start_retries_pending_contact_and_publishes_native_failure() {
+    let mut account = prepared_account();
+    account.activation_pending = true;
+    account.observe_registration_start(1);
+    assert!(account.activation_pending);
+    assert!(account.observed().events.is_empty());
+    account.observe_registration_start(0);
+    assert!(!account.activation_pending);
+    assert_eq!(account.observed().status.state, 1);
+    assert!(account.observed().events.is_empty());
+
+    let mut failed = prepared_account();
+    failed.activation_pending = true;
+    failed.observe_registration_start(-1);
+    assert!(!failed.activation_pending);
+    let event = failed.observed().events.front().unwrap();
+    assert_eq!((event.generation, event.state, event.sip_status), (7, 5, 0));
+}
+
+#[test]
+fn callbacks_survive_owner_moves_and_repeated_host_accesses() {
+    let account = Box::new(prepared_account());
     let callback = account.observed.get().cast();
     let mut owners = vec![account];
     let account = owners.pop().unwrap();
@@ -167,23 +195,22 @@ fn native_authentication_acknowledgement_preserves_pending_operation() {
 
 #[test]
 fn callback_copies_only_bounded_realm_and_rejects_missing_challenge() {
-    for realm in [b"\"fixture\"".as_slice(), b"", &[b'x'; 257]] {
+    for realm in [
+        Some(b"\"fixture\"".as_slice()),
+        Some(b"".as_slice()),
+        Some([b'x'; 257].as_slice()),
+        None,
+    ] {
         let storage = UnsafeCell::new(observations());
+        let (bytes, length) = realm.map_or((ptr::null(), 0), |bytes| {
+            (bytes.as_ptr().cast(), bytes.len())
+        });
         // SAFETY: owned storage and synthetic borrowed bytes live through the call.
-        unsafe {
-            observe(
-                storage.get().cast(),
-                1,
-                401,
-                0,
-                realm.as_ptr().cast(),
-                realm.len(),
-            )
-        };
+        unsafe { observe(storage.get().cast(), 1, 401, 0, bytes, length) };
         let state = storage.into_inner();
-        if realm.len() == 9 {
+        if length == 9 {
             assert!(state.authenticate);
-            assert_eq!(&state.realm[..state.realm_length], realm);
+            assert_eq!(&state.realm[..state.realm_length], realm.unwrap());
             assert_eq!(state.status.state, 1);
         } else {
             assert!(!state.authenticate);
@@ -237,11 +264,28 @@ fn first_refresh_challenge_observes_authentication_once_without_resetting_it() {
 #[test]
 fn aor_accepts_valid_percent_encoded_utf8_user_only() {
     assert!(sip_uri("sip:%C3%A9@example.test", true).is_ok());
+    assert!(sip_uri("sip:a-b_c.d+e~@example.test", true).is_ok());
     for text in [
         "sip:%@example.test",
         "sip:%3@example.test",
         "sip:%GH@example.test",
+        "sip:user@",
     ] {
         assert!(sip_uri(text, true).is_err());
     }
+}
+
+#[test]
+fn exported_descriptor_supplies_the_complete_stable_abi() {
+    let pointer = rptadv_sip_adapter_descriptor_v2().cast::<abi::rptadv_sip_descriptor_v2>();
+    // SAFETY: the export lends its immutable process-lifetime ABI table.
+    let descriptor = unsafe { &*pointer };
+    assert_eq!(
+        descriptor.struct_size as usize,
+        size_of::<abi::rptadv_sip_descriptor_v2>()
+    );
+    assert_eq!(descriptor.abi_version, 2);
+    assert_eq!(&descriptor.capability[..11], b"rptadv.sip\0");
+    assert!(descriptor.create.is_some());
+    assert!(descriptor.first_provisional.is_some());
 }

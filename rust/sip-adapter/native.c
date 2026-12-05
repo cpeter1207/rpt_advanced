@@ -772,31 +772,23 @@ int sip_native_acknowledge(void *context, uint64_t token) {
     return 0;
 }
 
-size_t sip_native_next_authentication(void *context, uint64_t *token, char realm[256]) {
+void *sip_native_next_authentication(void *context, char realm[256], size_t *length) {
     struct native *state = context;
     struct call *call;
     TAILQ_FOREACH(call, &state->calls, entries) {
         if (call->observed.state == 1 && call->realm_length) {
-            size_t length = call->realm_length;
-            for (size_t j = 0; j < length; ++j) {
-                realm[j] = call->realm[j];
-            }
+            /* Only challenge_realm can authorize filling this bounded outgoing slot. */
+            *length = call->realm_length;
+            memcpy(realm, call->realm, *length);
             call->realm_length = 0;
-            *token = call->observed.call;
-            return length;
+            return call;
         }
     }
-    return 0;
+    return NULL;
 }
 
-int sip_native_authenticate_call(void *context, uint64_t token, const char *credentials) {
-    struct call *call = find_call(context, token);
-    if (!call) {
-        return -2;
-    }
-    if (call->observed.state != 1 || call->observed.direction != 1) {
-        return -3;
-    }
+void sip_native_authenticate_call(void *pending_call, const char *credentials) {
+    struct call *call = pending_call;
     /* A Digest retry starts a fresh INVITE transaction after its challenged early dialog. */
     free(call->first);
     call->first = NULL;
@@ -805,5 +797,4 @@ int sip_native_authenticate_call(void *context, uint64_t token, const char *cred
     call->observed.source_port = 0;
     memset(call->observed.source, 0, sizeof(call->observed.source));
     nua_authenticate(call->handle, NUTAG_AUTH(credentials), TAG_END());
-    return 0;
 }

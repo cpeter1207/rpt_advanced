@@ -528,6 +528,19 @@ def run(path):
     assert api.struct_size >= C.sizeof(Descriptor), (
         "outgoing SIP capability is unavailable"
     )
+    cfg = registration.config(9)
+    ctx = C.c_void_p()
+    assert api.create(C.byref(cfg), C.byref(ctx)) == 0
+    try:
+        target = b"sip:18005550199@registrar.invalid"
+        destination = registration.Span(target, len(target))
+        offer = registration.Span(incoming.OFFER, len(incoming.OFFER))
+        assert api.originate_call(ctx, 7, destination, offer, None) == -1
+        token = C.c_uint64(17)
+        assert api.originate_call(ctx, 7, destination, offer, C.byref(token)) == -3
+        assert token.value == 0, "an unregistered account cannot leave a call token"
+    finally:
+        registration.close_prepared(api, ctx)
     happy_call(api)
     coalesced_answer_observations(api)
     lifecycle(api)

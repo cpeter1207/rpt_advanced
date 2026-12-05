@@ -70,14 +70,10 @@ unsafe extern "C" {
     fn sip_native_acknowledge(context: *mut c_void, call: u64) -> i32;
     fn sip_native_next_authentication(
         context: *mut c_void,
-        token: *mut u64,
         realm: *mut c_char,
-    ) -> usize;
-    fn sip_native_authenticate_call(
-        context: *mut c_void,
-        token: u64,
-        credentials: *const c_char,
-    ) -> i32;
+        length: *mut usize,
+    ) -> *mut c_void;
+    fn sip_native_authenticate_call(call: *mut c_void, credentials: *const c_char);
 }
 
 /// Wipe the adapter-owned formatted credential when its context retires.
@@ -212,6 +208,16 @@ impl Account {
         // SAFETY: sole-owner access never overlaps the callback's temporary mutable borrow.
         unsafe { &mut *self.observed.get() }
     }
+
+    /// Preserve a pending native Contact query and publish real setup failures.
+    fn observe_registration_start(&mut self, result: i32) {
+        if result != 1 {
+            self.activation_pending = false;
+            if result != 0 {
+                self.observed_mut().publish(5, 0, 0);
+            }
+        }
+    }
 }
 
 /// Catch only the ABI boundary; invalid input and operational failures remain explicit.
@@ -270,10 +276,7 @@ fn sip_uri(text: &str, aor: bool) -> Result<CString, i32> {
 
 /// Construct a pointer-stable account only after all neutral inputs validate.
 unsafe fn prepare(config: &Config) -> Result<Box<Account>, i32> {
-    if config.struct_size != size_of::<Config>() as u32
-        || config.generation == 0
-        || !(1..=65535).contains(&config.expires)
-    {
+    if config.generation == 0 || !(1..=65535).contains(&config.expires) {
         return Err(-1);
     }
     // SAFETY: each config extent belongs to the caller for this synchronous call.
@@ -423,13 +426,7 @@ unsafe extern "C" fn service(context: *mut c_void, generation: u64) -> i32 {
                     )
                 }
             };
-            if result != 1 {
-                let account = unsafe { &mut *pointer };
-                account.activation_pending = false;
-                if result != 0 {
-                    account.observed_mut().publish(5, 0, 0);
-                }
-            }
+            unsafe { (*pointer).observe_registration_start(result) };
         }
         let (credentials, cancel) = {
             let account = unsafe { &mut *pointer };
@@ -452,23 +449,17 @@ unsafe extern "C" fn service(context: *mut c_void, generation: u64) -> i32 {
         }
         // Call challenges live in their authoritative slots, never the account event queue.
         for _ in 0..8 {
-            let mut token = 0;
             let mut realm = [0u8; 256];
-            let length = unsafe {
-                sip_native_next_authentication(native, &mut token, realm.as_mut_ptr().cast())
+            let mut length = 0;
+            let call = unsafe {
+                sip_native_next_authentication(native, realm.as_mut_ptr().cast(), &mut length)
             };
-            if length == 0 {
+            if call.is_null() {
                 break;
             }
-            if length > realm.len() {
-                return Err(-4);
-            }
             let value = format_credentials(unsafe { &(*pointer).auth }, &realm[..length]);
-            let result =
-                unsafe { sip_native_authenticate_call(native, token, value.0.as_ptr().cast()) };
-            if result != 0 {
-                return Err(result);
-            }
+            // SAFETY: no turn or call operation has retired the borrowed native slot.
+            unsafe { sip_native_authenticate_call(call, value.0.as_ptr().cast()) };
         }
         let admission = unsafe { (*pointer).observed().status.state == 2 };
         unsafe { sip_native_admission(native, i32::from(admission)) };
