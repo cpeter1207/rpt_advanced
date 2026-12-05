@@ -158,7 +158,21 @@ impl ProductRuntime {
 
     /// Stop product workers before releasing host state and provider libraries.
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
-        if self.host.as_ref().is_some_and(|host| !host.asl_quiescent()) {
+        self.stop_with(
+            HostServicesOwner::asl_quiescent,
+            HostServicesOwner::private_stopped,
+            HostServicesOwner::join_asl,
+        )
+    }
+
+    /// Keep both owners until the ordered shutdown finishes.
+    fn stop_with(
+        &mut self,
+        asl_quiescent: fn(&HostServicesOwner) -> bool,
+        private_stopped: fn(&HostServicesOwner) -> bool,
+        join_asl: fn(&mut HostServicesOwner) -> bool,
+    ) -> Result<(), RuntimeError> {
+        if self.host.as_ref().is_some_and(|host| !asl_quiescent(host)) {
             return Err(RuntimeError::Stop);
         }
         if !self.product_stopped {
@@ -170,11 +184,11 @@ impl ProductRuntime {
         if self
             .host
             .as_ref()
-            .is_some_and(|host| !host.private_stopped())
+            .is_some_and(|host| !private_stopped(host))
         {
             return Err(RuntimeError::Stop);
         }
-        if self.host.as_mut().is_some_and(|host| !host.join_asl()) {
+        if self.host.as_mut().is_some_and(|host| !join_asl(host)) {
             return Err(RuntimeError::Stop);
         }
         self.service_request = None;
@@ -339,6 +353,62 @@ mod tests {
         assert_eq!(STOPS.load(Ordering::Relaxed), 1);
         drop(runtime());
         assert_eq!(STOPS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn each_pending_owner_fences_release_and_product_stop_is_not_repeated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static PRODUCT_STOPS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn stop_product() -> i32 {
+            PRODUCT_STOPS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        let mut runtime = ProductRuntime {
+            service_request: None,
+            reload: reject,
+            reload_poll: reject,
+            stop: stop_product,
+            host: Some(HostServicesOwner::new(None).unwrap()),
+            providers: Some(Box::new(
+                crate::providers::ProviderSet::load_selected(None, |_| false).unwrap(),
+            )),
+            product_stopped: false,
+        };
+        let ready = |_: &HostServicesOwner| true;
+        let pending = |_: &HostServicesOwner| false;
+        let unexpected_phone = |_: &HostServicesOwner| -> bool {
+            panic!("private calls were drained before ASL ingress closed")
+        };
+        let unexpected_join = |_: &mut HostServicesOwner| -> bool {
+            panic!("ASL worker was joined before preceding owners drained")
+        };
+        assert_eq!(
+            runtime.stop_with(pending, unexpected_phone, unexpected_join),
+            Err(RuntimeError::Stop)
+        );
+        assert_eq!(PRODUCT_STOPS.load(Ordering::Relaxed), 0);
+        assert!(runtime.host.is_some() && runtime.providers.is_some());
+
+        assert_eq!(
+            runtime.stop_with(ready, pending, unexpected_join),
+            Err(RuntimeError::Stop)
+        );
+        assert_eq!(PRODUCT_STOPS.load(Ordering::Relaxed), 1);
+        assert!(runtime.host.is_some() && runtime.providers.is_some());
+
+        assert_eq!(
+            runtime.stop_with(ready, ready, |_| false),
+            Err(RuntimeError::Stop)
+        );
+        assert_eq!(PRODUCT_STOPS.load(Ordering::Relaxed), 1);
+        assert!(runtime.host.is_some() && runtime.providers.is_some());
+
+        assert_eq!(runtime.stop_with(ready, ready, |_| true), Ok(()));
+        assert_eq!(PRODUCT_STOPS.load(Ordering::Relaxed), 1);
+        assert!(runtime.host.is_none() && runtime.providers.is_none());
     }
 
     #[cfg(target_os = "linux")]
