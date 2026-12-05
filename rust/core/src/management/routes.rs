@@ -790,7 +790,15 @@ mod tests {
             );
         }
         let oversized = format!("{maximum}x");
-        for name in ["", "Radio", "1radio", "one two", "radio.extra", &oversized] {
+        for name in [
+            "",
+            "Radio",
+            "1radio",
+            "one two",
+            "radio.extra",
+            "{username}",
+            &oversized,
+        ] {
             assert!(user.match_path(&format!("/access/users/{name}/")).is_none());
         }
         let session = id(10);
