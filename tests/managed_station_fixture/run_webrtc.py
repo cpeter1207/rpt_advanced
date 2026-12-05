@@ -1,0 +1,217 @@
+"""Run the native standalone WebRTC HAL reviews with in-process device substitutes."""
+
+import argparse
+import json
+import os
+import pwd
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+from contextlib import suppress
+from pathlib import Path
+
+REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
+CASES = (
+    "standalone-managed-webrtc-receive-only",
+    "standalone-managed-webrtc-transceive",
+)
+PROVIDERS = (
+    ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
+    ("gpio.c", "librptadv_gpio_adapter.so.1"),
+)
+SOURCES = Path(__file__).resolve().parent
+
+
+def cargo_reviewer(cargo: str, release: bool) -> Path:
+    command = shlex.split(cargo) + [
+        "test",
+        "--locked",
+        "-p",
+        "rptadv-product",
+        "--lib",
+        "--no-run",
+        "--message-format=json",
+    ]
+    if release:
+        command.append("--release")
+    compiled = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
+    artifacts = (
+        row["executable"]
+        for row in map(json.loads, compiled.stdout.splitlines())
+        if row["reason"] == "compiler-artifact"
+        and row["target"]["name"] == "rptadv_product"
+        and row["profile"]["test"]
+        and row["executable"]
+    )
+    (executable,) = artifacts
+    return Path(executable).resolve(strict=True)
+
+
+def build_providers(directory: Path) -> None:
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    flags = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-shared",
+        "-fPIC",
+        "-fvisibility=hidden",
+        "-Wl,-z,defs",
+    ]
+    for source, soname, *options in PROVIDERS:
+        library = directory / soname
+        subprocess.run(
+            [
+                *compiler,
+                *flags,
+                *options,
+                f"-Wl,-soname,{soname}",
+                SOURCES / source,
+                "-o",
+                library,
+            ],
+            check=True,
+        )
+        library.chmod(0o755)
+
+
+def run_case(command: list[str | Path], environment: dict[str, str]) -> int:
+    with subprocess.Popen(
+        command, cwd=environment["TMPDIR"], env=environment, start_new_session=True
+    ) as child:
+        status = None
+        try:
+            status = child.wait(timeout=100)
+            return status
+        finally:
+            # A timeout, interruption, or unexpected failure can strand the foreground child.
+            if status != 0:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+
+
+def collect_profiles(work: Path, destination: Path) -> int:
+    profiles = list(work.glob("*.profraw"))
+    for profile in profiles:
+        target = destination / profile.name
+        with profile.open("rb") as source, target.open("xb") as output:
+            try:
+                shutil.copyfileobj(source, output)
+            except BaseException:
+                target.unlink()
+                raise
+    return len(profiles)
+
+
+def review(reviewer: Path, standalone: Path) -> int:
+    # Use a parent the dropped user can always traverse.
+    with tempfile.TemporaryDirectory(
+        prefix="rptadv-native-webrtc-", dir="/tmp"
+    ) as temporary:
+        stage = Path(temporary)
+        providers = stage / "providers"
+        providers.mkdir()
+        providers.chmod(0o755)
+        build_providers(providers)
+        work = stage / "work"
+        work.mkdir(mode=0o700)
+        privilege = []
+        if os.geteuid() == 0:
+            checkout = SOURCES.parent.parent.stat()
+            uid, gid = checkout.st_uid, checkout.st_gid
+            if uid == 0 or gid == 0:
+                user = pwd.getpwnam("nobody")
+                uid, gid = user.pw_uid, user.pw_gid
+            stage.chmod(0o711)
+            os.chown(work, uid, gid)
+            privilege = [
+                "setpriv",
+                f"--reuid={uid}",
+                f"--regid={gid}",
+                "--clear-groups",
+            ]
+            pki = SOURCES.parent.parent / "rust/peer-support/tests/https-pki.sh"
+            paths = [("-x", reviewer), ("-x", standalone), ("-r", pki)]
+            if adapters := os.environ.get("RPT_ADVANCED_LIBDIR"):
+                paths.append(("-x", Path(adapters)))
+            for mode, path in paths:
+                if subprocess.run(
+                    [*privilege, "test", mode, path], check=False
+                ).returncode:
+                    raise PermissionError(
+                        f"native WebRTC reviewer UID {uid} cannot access {path}"
+                    )
+        environment = os.environ.copy()
+        environment.pop("RPTADV_HAL_TEST_CHILD", None)
+        environment.pop("RPTADV_TURN_FIXTURE_DIR", None)
+        environment.update(
+            HOME=str(work),
+            TMPDIR=str(work),
+            RPTADV_TEST_STATION_EDGE=str(providers),
+            RPTADV_TEST_STANDALONE_BIN=str(standalone),
+        )
+        template = environment.get("LLVM_PROFILE_FILE")
+        if template:
+            environment["LLVM_PROFILE_FILE"] = str(work / Path(template).name)
+        command = [*privilege, reviewer, "--exact", REVIEW]
+        inventory_env = {
+            **environment,
+            "LLVM_PROFILE_FILE": str(work / "inventory/list.profraw"),
+        }
+        inventory = subprocess.run(
+            [*command, "--list"],
+            env=inventory_env,
+            cwd=work,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=10,
+        )
+        if [
+            line for line in inventory.stdout.splitlines() if line.endswith(": test")
+        ] != [f"{REVIEW}: test"]:
+            raise RuntimeError(
+                f"expected one native WebRTC reviewer test: {inventory.stdout}"
+            )
+        command.append("--nocapture")
+        try:
+            statuses = []
+            for case in CASES:
+                print(f"Native WebRTC review {case}", flush=True)
+                environment["RPTADV_HAL_REVIEW_CASE"] = case
+                statuses.append(run_case(command, environment))
+        finally:
+            if template:
+                profiles = collect_profiles(work, Path(template).parent)
+                print(
+                    f"Collected {profiles} native WebRTC coverage profiles", flush=True
+                )
+        if template and not profiles:
+            raise RuntimeError("native WebRTC review produced no coverage profiles")
+        return int(any(statuses))
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("standalone", type=Path)
+    parser.add_argument("--cargo", default="cargo")
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument(
+        "--reviewer-binary", type=Path, help="use an already compiled reviewer"
+    )
+    arguments = parser.parse_args()
+    signal.signal(signal.SIGTERM, terminate)
+    reviewer = arguments.reviewer_binary or cargo_reviewer(
+        arguments.cargo, arguments.release
+    )
+    raise SystemExit(
+        review(reviewer.resolve(strict=True), arguments.standalone.resolve(strict=True))
+    )
