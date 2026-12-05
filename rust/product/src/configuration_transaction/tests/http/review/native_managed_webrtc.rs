@@ -58,12 +58,13 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
         &format!("{port}rx/signaling/"),
         json!({"squelch":{"source":"radio_interface_gpio","enabled":true}}),
     );
+    // Both cases use the simulated CM119 output to observe physical PTT.
+    let mut ptt = json!({"source":"radio_interface_gpio"});
     if transceive {
-        put(
-            &client,
-            &format!("{port}tx/signaling/"),
-            json!({"ptt":{"timing":{"settle_ms":0,"hang_ms":0}}}),
-        );
+        ptt["timing"] = json!({"settle_ms":0,"hang_ms":0});
+    }
+    put(&client, &format!("{port}tx/signaling/"), json!({"ptt":ptt}));
+    if transceive {
         edit(
             &client,
             "POST",
