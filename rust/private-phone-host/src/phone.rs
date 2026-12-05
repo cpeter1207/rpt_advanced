@@ -63,6 +63,10 @@ impl PreparedAccount {
     pub fn endpoint(&self) -> (&str, u16) {
         (&self.server, self.port)
     }
+    /// Check a resolved address against the prepared account's nonzero port.
+    pub(crate) fn accepts_remote(&self, remote: SocketAddr) -> bool {
+        remote.port() == self.port && !remote.ip().is_unspecified() && !remote.ip().is_multicast()
+    }
     /// Literal transport username.
     pub fn username(&self) -> &str {
         &self.username
@@ -163,12 +167,7 @@ impl PreparedAccount {
     /// Native allocation is allowed only on the reactor's apply turn, after
     /// bounded resolution. Registrar authority stays distinct from a numeric next hop.
     pub fn open_sip(&self, provider: &Arc<Provider>, remote: SocketAddr) -> Result<Account, Error> {
-        if self.protocol != Protocol::Sip
-            || !provider.can_originate()
-            || remote.port() != self.port
-            || remote.ip().is_unspecified()
-            || remote.ip().is_multicast()
-        {
+        if self.protocol != Protocol::Sip || !self.accepts_remote(remote) {
             return Err(Error::Contract);
         }
         provider.prepare(&Settings {
@@ -187,3 +186,7 @@ impl PreparedAccount {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "phone_tests.rs"]
+mod tests;

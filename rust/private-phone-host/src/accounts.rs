@@ -8,11 +8,9 @@ pub struct Route {
 impl Route {
     /// Reject malformed/unusable results before materializing a native account.
     pub fn new(account: Arc<PreparedAccount>, remote: SocketAddr) -> Option<Self> {
-        (account.endpoint().1 == remote.port()
-            && remote.port() != 0
-            && !remote.ip().is_unspecified()
-            && !remote.ip().is_multicast())
-        .then_some(Self { account, remote })
+        account
+            .accepts_remote(remote)
+            .then_some(Self { account, remote })
     }
     pub(crate) fn generation(&self) -> u64 {
         self.account.generation()
