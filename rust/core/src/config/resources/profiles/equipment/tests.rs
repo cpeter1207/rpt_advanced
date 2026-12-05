@@ -454,6 +454,115 @@ fn interface_value_projections_preserve_type_polarity_and_observation_quality() 
 }
 
 #[test]
+fn cached_interface_inputs_preserve_owner_polarity_and_report_missing_reads() {
+    let views = projected(&[
+        (
+            10,
+            2,
+            ResourceKind::Input,
+            "door",
+            json!({
+                "enabled":true,
+                "active_level":"low",
+                "source":{"type":"interface","property":"/gpio/pins/1"}
+            }),
+        ),
+        (11, 2, ResourceKind::Input, "physical", gpio("2")),
+        (
+            12,
+            2,
+            ResourceKind::Sensor,
+            "voltage",
+            json!({
+                "enabled":true,
+                "source":{"type":"interface","property":"/gpio/pins/1"}
+            }),
+        ),
+    ])
+    .unwrap();
+    let scope = &views[1];
+    let input = scope
+        .settings
+        .inputs
+        .iter()
+        .find(|item| item.name == "door")
+        .unwrap();
+    let source = input.interface.as_ref().unwrap().clone();
+    let mut observations = Default::default();
+    scope.cached_observations(&BTreeMap::new(), &mut observations);
+    assert_eq!(observations.inputs.len(), 1);
+    assert_eq!(
+        observations.inputs["door"].quality,
+        ReadingQuality::Unavailable
+    );
+    assert_eq!(
+        observations.sensors["voltage"].quality,
+        ReadingQuality::Unavailable
+    );
+
+    let cache = BTreeMap::from([(
+        source,
+        InterfaceObservation::Boolean(Observation {
+            value: Some(true),
+            observed_at_ms: Some(99),
+            quality: ReadingQuality::Valid,
+        }),
+    )]);
+    scope.cached_observations(&cache, &mut observations);
+    assert_eq!(
+        observations.inputs["door"],
+        Observation {
+            value: Some(false),
+            observed_at_ms: Some(99),
+            quality: ReadingQuality::Valid
+        }
+    );
+    assert_eq!(observations.sensors["voltage"].value, Some(1.0));
+}
+
+#[test]
+fn shared_input_actions_and_alarm_overrides_run_only_for_their_authors() {
+    use ResourceKind::*;
+    let mut door = gpio("1");
+    door["on_active"] = json!(["inhibit:on"]);
+    door["on_inactive"] = json!(["inhibit:off"]);
+    let views = projected(&[
+        (10, 1, Input, "door", door),
+        (11, 2, Input, "door", json!({"on_inactive":["inhibit:on"]})),
+        (12, 1, Output, "lamp", gpio("2")),
+        (
+            13,
+            1,
+            Alarm,
+            "alarm",
+            json!({"enabled":true,"source":"door","condition":"active"}),
+        ),
+        (14, 2, Alarm, "alarm", json!({"latched":true})),
+    ])
+    .unwrap();
+    let site = views[0].policy();
+    let changed = views[1].policy();
+    let inherited = views[2].policy();
+
+    assert_eq!(site.inputs[0].on_active, [SiteAction::Inhibit(true)]);
+    assert_eq!(site.inputs[0].on_inactive, [SiteAction::Inhibit(false)]);
+    assert!(changed.inputs[0].on_active.is_empty());
+    assert_eq!(changed.inputs[0].on_inactive, [SiteAction::Inhibit(true)]);
+    assert!(inherited.inputs[0].on_active.is_empty());
+    assert!(inherited.inputs[0].on_inactive.is_empty());
+    assert!(site.outputs[0].enabled);
+    assert!(!changed.outputs[0].enabled && !inherited.outputs[0].enabled);
+    assert!(!site.alarms[0].latched && changed.alarms[0].latched);
+    assert!(inherited.alarms.is_empty());
+
+    let plan = ScopedEquipment::acquisition_plan(&views).unwrap();
+    assert_eq!(plan[&owner(1)].outputs.len(), 1);
+    assert!(plan[&owner(2)].outputs.is_empty());
+    assert_eq!(plan[&owner(2)].alarms.len(), 1);
+    assert!(plan[&owner(3)].alarms.is_empty());
+}
+
+#[test]
 fn inherited_fan_claims_only_its_declared_sink() {
     use ResourceKind::*;
     let site_output: Row = (

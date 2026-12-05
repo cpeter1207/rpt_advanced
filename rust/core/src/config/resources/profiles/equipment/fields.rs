@@ -2,7 +2,7 @@
 use super::*;
 
 fn finite(v: &Value) -> Option<Value> {
-    v.as_f64().filter(|n| n.is_finite()).map(|_| v.clone())
+    v.as_f64().map(|_| v.clone())
 }
 fn string(v: &Value) -> Option<Value> {
     v.as_str().filter(|s| !s.contains('\0')).map(Value::from)
@@ -204,10 +204,67 @@ pub(super) const FAN: Fields = &[
     ("rpm_sensor", Rule::Value(string)),
     (
         "minimum_rpm",
-        Rule::Value(|v| {
-            v.as_f64()
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .map(|_| v.clone())
-        }),
+        Rule::Value(|v| v.as_f64().filter(|n| *n > 0.0).map(|_| v.clone())),
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn equipment_validation_accepts_only_usable_device_names_and_dtmf_ids() {
+        let max_name = json!("é".repeat(255));
+        assert_eq!(device(&max_name), Some(max_name));
+        for invalid in [
+            json!(2),
+            json!(""),
+            json!("é".repeat(256)),
+            json!("chip\0pin"),
+        ] {
+            assert_eq!(device(&invalid), None);
+        }
+        let valid = json!("401");
+        assert_eq!(selector(&valid), Some(valid));
+        for invalid in [
+            json!(401),
+            json!(""),
+            json!("0401"),
+            json!("4A1"),
+            json!("４０１"),
+        ] {
+            assert_eq!(selector(&invalid), None);
+        }
+    }
+
+    #[test]
+    fn equipment_numeric_fields_reject_values_outside_the_runtime_range() {
+        let huge = rptadv_json::decode_value(b"1e400").unwrap();
+        let finite_value = json!(-3.5);
+        assert_eq!(finite(&finite_value), Some(finite_value));
+        assert_eq!(finite(&huge), None);
+        let (_, Rule::Value(minimum_rpm)) =
+            FAN.iter().find(|(name, _)| *name == "minimum_rpm").unwrap()
+        else {
+            panic!("minimum RPM must use the numeric equipment validator");
+        };
+        for invalid in [huge, json!(-1), json!(0), json!("750")] {
+            assert_eq!(minimum_rpm(&invalid), None);
+        }
+        assert_eq!(minimum_rpm(&json!(750)), Some(json!(750)));
+    }
+
+    #[test]
+    fn temperature_curve_rejects_incomplete_and_nonmonotonic_points() {
+        for invalid in [
+            json!({"temperature": 30, "duty": 0.1}),
+            json!([{"temperature": 30}]),
+            json!([{"temperature": 30, "duty": 0.6}, {"temperature": 34, "duty": 0.2}]),
+        ] {
+            assert_eq!(temperature_curve(&invalid), None);
+        }
+        let curve = json!([{"temperature": 30.0, "duty": 0.1}, {"temperature": 34.0, "duty": 0.5}]);
+        assert_eq!(temperature_curve(&curve), Some(curve));
+    }
+}
