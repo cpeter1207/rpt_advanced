@@ -263,6 +263,7 @@ fn malformed_required_fields_and_unknown_format_fail_closed() {
         ("nonce", json!(STANDARD_NO_PAD.encode([0; 25]))),
         ("ciphertext", json!(STANDARD_NO_PAD.encode([0; 15]))),
         ("ciphertext", json!("")),
+        ("ciphertext", json!("A")),
     ] {
         let mut document = vector_fields();
         document[field] = value;
@@ -388,6 +389,12 @@ fn ciphertext_preflight_accepts_exact_tag_and_each_base64_tail_size() {
         max_document_bytes: usize::MAX,
     };
     assert!(SealedRecord::decode(identity(), VECTOR_DOCUMENT, unbounded).is_ok());
+    // The encoded buffer would exceed Rust's allocation ceiling even when the configured limit is larger.
+    let oversized_ciphertext = (isize::MAX as usize / 4 + 1) * 3;
+    assert_eq!(
+        checked_document_len(oversized_ciphertext, key.key_id(), unbounded),
+        Err(SealedError::SizeLimit)
+    );
 }
 
 #[test]

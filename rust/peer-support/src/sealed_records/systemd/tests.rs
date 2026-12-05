@@ -10,6 +10,7 @@ use std::{
     io::Cursor,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::PathBuf,
+    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -164,6 +165,40 @@ fn probes_only_one_extra_input_byte() {
     let mut input = Cursor::new([0_u8; 64]);
     assert_eq!(read_material(&mut input).err(), Some(KeyLoadError::Invalid));
     assert_eq!(input.position(), 33);
+}
+
+#[test]
+fn credential_read_retries_a_signal_and_reports_io_failures() {
+    struct CredentialRead {
+        source: Cursor<&'static [u8; 32]>,
+        fail_at: u64,
+        failure: Option<ErrorKind>,
+    }
+    impl Read for CredentialRead {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.source.position() == self.fail_at
+                && let Some(error) = self.failure.take()
+            {
+                return Err(error.into());
+            }
+            self.source.read(output)
+        }
+    }
+    let reader = |fail_at, error| CredentialRead {
+        source: Cursor::new(MATERIAL),
+        fail_at,
+        failure: Some(error),
+    };
+    let eof = MATERIAL.len() as u64;
+    let mut interrupted = reader(eof, ErrorKind::Interrupted);
+    assert_eq!(&*read_material(&mut interrupted).unwrap(), MATERIAL);
+    assert!(interrupted.failure.is_none());
+    for position in [0, eof] {
+        assert_eq!(
+            read_material(&mut reader(position, ErrorKind::PermissionDenied)).err(),
+            Some(KeyLoadError::Unavailable)
+        );
+    }
 }
 
 #[test]
@@ -329,4 +364,46 @@ fn tls_material_is_size_bounded_and_cannot_substitute_the_aead_credential() {
     mode(&tls, 0o400);
     assert_eq!(read().err(), Some(KeyLoadError::Invalid));
     assert!(fixture.load().is_ok());
+}
+
+#[test]
+fn systemd_loads_distinct_tls_turn_and_private_record_credentials() {
+    const CHILD: &str = "RPTADV_SYSTEMD_CREDENTIAL_FIXTURE";
+    const TLS: &[u8] = b"test TLS PEM";
+    const TURN: &[u8] = b"test TURN service secret";
+    if env::var_os(CHILD).is_some() {
+        let id = key_id();
+        assert!(load_systemd_key(&id).is_ok());
+        assert_eq!(&load_systemd_tls(&id).unwrap()[..], TLS);
+        assert_eq!(&load_systemd_turn(&id).unwrap()[..], TURN);
+        assert_eq!(
+            load_systemd_turn(&KeyId::new("missing-key").unwrap()).err(),
+            Some(KeyLoadError::Missing)
+        );
+        return;
+    }
+    let fixture = Fixture::new();
+    write(&fixture.leaf, MATERIAL);
+    write(
+        &fixture.credentials.join("rpt-advanced.tls.fixture-key_1"),
+        TLS,
+    );
+    write(
+        &fixture.credentials.join("rpt-advanced.turn.fixture-key_1"),
+        TURN,
+    );
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sealed_records::systemd::tests::systemd_loads_distinct_tls_turn_and_private_record_credentials",
+        ])
+        .env(CHILD, "1")
+        .env("CREDENTIALS_DIRECTORY", &fixture.credentials)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
 }
