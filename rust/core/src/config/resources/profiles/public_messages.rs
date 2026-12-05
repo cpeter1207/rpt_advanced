@@ -771,15 +771,7 @@ impl ScopedMessages {
 
     /// Prepare a protocol status or sensor label for a text-only consumer.
     pub fn compile_text_only(&self, content: &str) -> Result<Composition, PublicMessageError> {
-        let recipe = self.compile_inline(content, MorseRequirement::TextOnly)?;
-        if recipe
-            .segments()
-            .iter()
-            .any(|s| matches!(s, crate::composition::Segment::FluentMedia { .. }))
-        {
-            return Err(PublicMessageError::Composition);
-        }
-        Ok(recipe)
+        self.compile_inline(content, MorseRequirement::TextOnly)
     }
     /// Prepare a one-string consumer using this effective namespace and its checked compositor.
     pub fn compile_consumer(
@@ -860,7 +852,10 @@ mod tests {
             (
                 b(7, site, ResourceKind::Macro),
                 Some("play"),
-                json!({"actions":[{"action":"message","message":"{ announce }","destination":"local"}]}),
+                json!({"actions":[
+                    {"action":"message","message":"{ announce }","destination":"local"},
+                    {"action":"message","message":"{ announce }","destination":"peers"}
+                ]}),
             ),
             (
                 b(8, site, ResourceKind::Message),
@@ -1067,5 +1062,336 @@ mod tests {
         let accepted = normalized(binding, malformed.as_object().unwrap(), &mut warnings).unwrap();
         assert!(accepted.is_empty());
         assert_eq!(warnings.len(), 2);
+    }
+
+    const WAVE: &str = "UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQQAAAAQAPD/";
+
+    #[test]
+    fn changing_the_named_payload_preserves_renderer_settings_and_prewarms_only_effective_speech() {
+        use crate::station_fixture::{PORT, SITE, configuration};
+        let runtime = configuration(
+            &[(PORT, "ridge")],
+            &[
+                (
+                    SITE,
+                    ResourceKind::TelemetrySettings,
+                    "",
+                    json!({
+                        "speech":{"voice":"station.onnx","timing":{"speed":"fast"},"level_db":-10},
+                        "morse":{"frequency_hz":690,"timing":{"speed_wpm":23},"level_db":-20}
+                    }),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Message,
+                    "bulletin",
+                    json!({
+                        "file":"/sounds/retired.wav",
+                        "speech":{"text":"Retired bulletin.","model":"bulletin.onnx",
+                                  "timing":{"speed_percent":83},"level_db":-12},
+                        "morse":{"text":"OLD","frequency_hz":720,"timing":{"speed_wpm":16},"level_db":-8},
+                        "tone":{"sequence":"440/10","level_db":-9},
+                        "playback":{"destination":"peers","repeat":false},
+                        "polite":{"timing":{"maximum_wait_ms":4321},"expiry":"morse","busy":"wait"}
+                    }),
+                ),
+                (
+                    PORT,
+                    ResourceKind::Message,
+                    "bulletin",
+                    json!({ "content":"Updated bulletin." }),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Message,
+                    "alert",
+                    json!({
+                        "locales":{"en-US":{"text":"Old alert","tts":"Retired alert.","morse":"ALERT"}},
+                        "tone":{"level_db":-19}
+                    }),
+                ),
+                (
+                    PORT,
+                    ResourceKind::Message,
+                    "alert",
+                    json!({"tone":{"sequence":"660/10"},"playback":{"destination":"local_and_links"}}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::Message,
+                    "standard",
+                    json!({"content":"Default bulletin."}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::Message,
+                    "explicit",
+                    json!({"content":"Explicit bulletin.","speech":{"timing":{"speed":"fast","speed_percent":83}}}),
+                ),
+            ],
+        );
+
+        let site_scope = ResourceScope::Site(SITE.parse().unwrap());
+        let port_scope = ResourceScope::Port(PORT.parse().unwrap());
+        let site = &runtime.scopes[&site_scope].messages;
+        let port = &runtime.scopes[&port_scope].messages;
+        assert_eq!(
+            site.definitions["bulletin"]
+                .media
+                .speech
+                .as_ref()
+                .unwrap()
+                .text,
+            "Retired bulletin."
+        );
+        assert_eq!(
+            site.catalog
+                .format_named("alert", &BTreeMap::new())
+                .unwrap()
+                .tts,
+            "Retired alert."
+        );
+
+        let bulletin = &port.definitions["bulletin"];
+        assert_eq!(bulletin.media, MediaSource::default());
+        assert_eq!(
+            bulletin.speech_defaults,
+            ResolvedSpeechSettings {
+                voice: "bulletin.onnx".into(),
+                speed_percent: 75,
+                level_db: -12,
+            }
+        );
+        assert_eq!(
+            bulletin.morse_defaults,
+            ResolvedMorseSettings {
+                frequency_hz: 720,
+                speed_wpm: 16,
+                level_db: -8,
+            }
+        );
+        assert_eq!(bulletin.playback.destination, PlaybackDestination::Peers);
+        assert!(!bulletin.playback.repeat_during_playback);
+        assert_eq!(bulletin.delivery.maximum_wait_ms, 4321);
+        assert_eq!(bulletin.delivery.expiry, PoliteExpiry::Morse);
+        assert_eq!(bulletin.delivery.busy, PoliteBusy::Wait);
+        let fields = &port.effective["bulletin"].1;
+        assert_eq!(fields["speech"]["timing"], json!({"speed":"slow"}));
+        assert_eq!(fields["tone"], json!({"level_db":-9}));
+        assert_eq!(
+            port.source("bulletin", &["speech", "timing", "speed"])
+                .unwrap()
+                .scope,
+            site_scope
+        );
+        assert_eq!(
+            port.source("bulletin", &["content"]).unwrap().scope,
+            port_scope
+        );
+        assert!(port.source("bulletin", &["speech", "text"]).is_none());
+
+        let alert = &port.definitions["alert"];
+        assert_eq!(alert.media.tone.as_ref().unwrap().level_db, -19);
+        assert_eq!(
+            alert.playback.destination,
+            PlaybackDestination::LocalAndLinks
+        );
+        assert!(port.effective["alert"].1.get("locales").is_none());
+        assert!(matches!(
+            port.recipes["alert"].segments(),
+            [Segment::FluentMedia {
+                speech: None,
+                morse: None,
+                ..
+            }]
+        ));
+
+        assert_eq!(
+            port.compile_text_only("{ alert }").err(),
+            Some(PublicMessageError::Composition)
+        );
+
+        let defaults = port.renderer_defaults();
+        assert!(defaults.message_id.is_none());
+        assert_eq!(
+            defaults.speech_defaults,
+            port.definitions["standard"].speech_defaults
+        );
+        assert_eq!(
+            defaults.morse_defaults,
+            port.definitions["standard"].morse_defaults
+        );
+        assert_eq!(
+            defaults.morse_defaults,
+            ResolvedMorseSettings {
+                frequency_hz: 690,
+                speed_wpm: 23,
+                level_db: -20,
+            }
+        );
+        let prewarm = runtime.speech_prewarm();
+        for (text, model, speed_percent, level_db) in [
+            ("Updated bulletin.", "bulletin.onnx", 75, -12),
+            ("Default bulletin.", "station.onnx", 125, -10),
+            ("Explicit bulletin.", "station.onnx", 125, -10),
+        ] {
+            assert!(
+                prewarm.contains(&SpeechSource {
+                    text: text.into(),
+                    model: model.into(),
+                    speed_percent,
+                    level_db,
+                }),
+                "missing prewarm for {text}"
+            );
+        }
+        assert!(
+            prewarm
+                .iter()
+                .all(|source| !source.text.starts_with("Retired "))
+        );
+    }
+
+    #[test]
+    fn port_media_storage_replaces_the_inherited_path_or_upload_and_keeps_morse() {
+        use crate::station_fixture::{PORT, SITE, configuration};
+        for (site_file, port_file, site_value, port_value) in [
+            ("file", "file_contents", "/sounds/site.wav", WAVE),
+            ("file_contents", "file", WAVE, "/sounds/port.wav"),
+        ] {
+            let mut original = json!({"morse":{"text":"CLIP","frequency_hz":730},"dtmf_id":"8"});
+            original[site_file] = site_value.into();
+            let mut replacement = json!({});
+            replacement[port_file] = port_value.into();
+            let runtime = configuration(
+                &[(PORT, "ridge")],
+                &[
+                    (SITE, ResourceKind::Message, "clip", original),
+                    (PORT, ResourceKind::Message, "clip", replacement),
+                ],
+            );
+            let scope = ResourceScope::Port(PORT.parse().unwrap());
+            let messages = &runtime.scopes[&scope].messages;
+            let (binding, fields) = &messages.effective["clip"];
+            assert_eq!(fields[port_file], port_value);
+            assert!(fields.get(site_file).is_none());
+            assert_eq!(messages.source("clip", &[port_file]), Some(*binding));
+            assert!(messages.source("clip", &[site_file]).is_none());
+            let clip = &messages.definitions["clip"];
+            assert_eq!(clip.dtmf_id.as_deref(), Some("8"));
+            assert_eq!(clip.media.morse.as_ref().unwrap().text, "CLIP");
+            assert_eq!(clip.morse_defaults.frequency_hz, 730);
+            if port_file == "file" {
+                assert_eq!(
+                    clip.media.file.as_deref(),
+                    Some(std::path::Path::new(port_value))
+                );
+                assert_eq!(messages.uploaded_sounds().count(), 0);
+            } else {
+                assert!(clip.media.file.is_none());
+                assert_eq!(
+                    messages.uploaded_sounds().cloned().collect::<Vec<_>>(),
+                    vec![UploadedSound::from_base64(WAVE).unwrap()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_named_message_rejects_ambiguous_payloads_and_duplicate_selectors() {
+        use crate::capture::Fixture;
+        use crate::station_fixture::{PORT, SECOND, SITE};
+
+        let speech = ResolvedSpeechSettings {
+            voice: String::new(),
+            speed_percent: 100,
+            level_db: -10,
+        };
+        let morse = ResolvedMorseSettings {
+            frequency_hz: 800,
+            speed_wpm: 20,
+            level_db: -20,
+        };
+        let catalog = || {
+            MessageCatalog::from_sources(
+                "en-US",
+                include_str!("../../../../../../messages/en-US.ftl"),
+                None,
+            )
+            .unwrap()
+        };
+        let language = "en-US".parse().unwrap();
+        let scope = ResourceScope::Port(PORT.parse().unwrap());
+        for (key, invalid) in [
+            (
+                "invalid",
+                json!({"content":"An override.","tone":{"sequence":"440/10"}}),
+            ),
+            ("invalid", json!({"content":"{ unclosed"})),
+            (
+                "invalid",
+                json!({"file":"/sounds/clip.wav","file_contents":WAVE}),
+            ),
+            ("invalid", json!({"file_contents":"not base64"})),
+            (
+                "invalid",
+                json!({"content":"One more selector.","dtmf_id":"9"}),
+            ),
+            ("invalid.name", json!({"content":"An invalid member ID."})),
+        ] {
+            let fixture = Fixture::new(
+                &[(PORT, "ridge")],
+                &[
+                    (
+                        SITE,
+                        ResourceKind::Message,
+                        "existing",
+                        json!({"content":"Existing clip.","dtmf_id":"9"}),
+                    ),
+                    (PORT, ResourceKind::Message, key, invalid),
+                ],
+            );
+            let candidate = fixture.candidate();
+            let offending = fixture
+                .registry
+                .members()
+                .iter()
+                .find(|(_, name)| name.as_str() == key)
+                .unwrap()
+                .0;
+            assert_eq!(
+                candidate
+                    .message_profiles(scope, catalog(), &language, &speech, &morse)
+                    .err(),
+                Some(PublicMessageError::Definition(offending))
+            );
+        }
+
+        let fixture = Fixture::new(
+            &[],
+            &[(
+                SITE,
+                ResourceKind::Message,
+                "standalone",
+                json!({"content":"Site clip."}),
+            )],
+        );
+        let candidate = fixture.candidate();
+        let site = ResourceScope::Site(SITE.parse().unwrap());
+        assert!(
+            candidate
+                .message_profiles(site, catalog(), &language, &speech, &morse)
+                .unwrap()
+                .recipes
+                .contains_key("standalone")
+        );
+        for missing in [scope, ResourceScope::Site(SECOND.parse().unwrap())] {
+            assert_eq!(
+                candidate
+                    .message_profiles(missing, catalog(), &language, &speech, &morse)
+                    .err(),
+                Some(PublicMessageError::MissingScope)
+            );
+        }
     }
 }
