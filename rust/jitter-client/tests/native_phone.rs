@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use rptadv_jitter_client::{Admission, JITTER_LIBRARY_NAME, Jitter, JitterProvider, Kind};
+use rptadv_jitter_client::{Admission, Error, JITTER_LIBRARY_NAME, Jitter, JitterProvider, Kind};
 use std::{ffi::c_void, path::PathBuf, sync::Arc};
 
 fn provider() -> Arc<JitterProvider> {
@@ -282,6 +282,10 @@ fn policy_revision_short_coding_unit_rolls_back_on_the_original_call() {
 fn owned_context_retains_the_native_provider_until_after_destroy() {
     let provider = provider();
     let lease = Arc::downgrade(&provider);
+    assert!(matches!(
+        provider.create(48_000, 960, 1200, [40, 20, 100]),
+        Err(Error::InvalidDescriptor)
+    ));
     let mut context = provider.create(48_000, 960, 1200, [20, 40, 100]).unwrap();
     assert_eq!(
         context.supports_delay_update(),
