@@ -528,29 +528,30 @@ fn edit(
     })
 }
 
-fn with_member_validator(api: &Api, mut value: Value, revision: &str) -> Result<Value, Fault> {
+fn member_validator(api: &Api, value: &Value, revision: &str) -> Result<String, Fault> {
     let path = value["_links"]["self"]["href"]
         .as_str()
         .and_then(|href| href.strip_prefix(&api.mount))
         .ok_or(Fault::Storage)?;
-    value["etag"] = json!(super::validator(path, revision, &value));
+    Ok(super::validator(path, revision, value))
+}
+
+fn with_member_validator(api: &Api, mut value: Value, revision: &str) -> Result<Value, Fault> {
+    value["etag"] = json!(member_validator(api, &value, revision)?);
     Ok(value)
 }
 
 fn member_response(
     api: &Api,
     request: &AdmittedRequest,
-    value: Value,
+    mut value: Value,
     revision: &str,
     route: &Route,
 ) -> Result<Response<Vec<u8>>, Fault> {
-    let tagged = with_member_validator(api, value, revision)?;
-    let etag = tagged["etag"]
-        .as_str()
-        .ok_or(Fault::Storage)?
-        .parse()
-        .map_err(|_| Fault::Storage)?;
-    let mut reply = success(tagged, route, request.method == Method::POST);
+    let tag = member_validator(api, &value, revision)?;
+    let etag = tag.parse().expect("quoted hexadecimal member validator");
+    value["etag"] = json!(tag);
+    let mut reply = success(value, route, request.method == Method::POST);
     reply.headers_mut().insert("etag", etag);
     Ok(reply)
 }
@@ -561,11 +562,7 @@ fn require_member(
     value: &Value,
     revision: &str,
 ) -> Result<(), Fault> {
-    let path = value["_links"]["self"]["href"]
-        .as_str()
-        .and_then(|href| href.strip_prefix(&api.mount))
-        .ok_or(Fault::Storage)?;
-    super::require(&request.headers, &super::validator(path, revision, value))
+    super::require(&request.headers, &member_validator(api, value, revision)?)
 }
 
 impl Access {

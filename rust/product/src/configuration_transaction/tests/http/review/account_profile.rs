@@ -15,9 +15,11 @@ use std::{
 
 const OWNER: &str = "b9f08fb4-707c-4ae0-bd2f-6490ea38ace1";
 const ROLE: &str = "b902bd11-8064-443a-89f7-ddbbc6d7d27f";
+const SCOPED_ROLE: &str = "b902bd11-8064-443a-89f7-ddbbc6d7d280";
 const GROUP: &str = "e81ebfe7-4608-4717-bdad-32a0bfd94f96";
 const USERS: &str = "/api/v1/access/users/";
 const USER: &str = "/api/v1/access/users/owner/";
+const ROLES: &str = "/api/v1/access/roles/";
 const GROUPS: &str = "/api/v1/access/role-groups/";
 const API_KEYS: &str = "/api/v1/access/api-keys/";
 const VOICE: &str = "/api/v1/voice-messaging/sessions/";
@@ -40,7 +42,7 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
             ]
         }),
     )]);
-    let mut group = Value::Null;
+    let mut policies = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
         let Ok((mut connection, _)) = listener.accept() else {
             thread::sleep(Duration::from_millis(1));
@@ -51,6 +53,7 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
         let request: Value = serde_json::from_slice(&request).unwrap();
         let operation = request["op"].as_str().unwrap();
         let name = request["username"].as_str().unwrap_or("owner");
+        let kind = request["kind"].as_str().unwrap_or("");
         let public = |mut row: Value, version: usize| {
             if row["roles"]
                 .as_array()
@@ -67,14 +70,20 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
                 grants.push(json!({"permission":"voice_messaging"}));
             }
             row["revision"] = json!(version.to_string());
-            json!({"result":row})
+            row
         };
         let reply = match operation {
             "get" | "authority" => {
                 if operation == "authority" {
                     assert_eq!(request["id"], OWNER);
                 }
-                public(users[name].clone(), revision)
+                users.get(name).map_or_else(
+                    || json!({"error":"missing"}),
+                    |row| json!({"result":public(row.clone(), revision)}),
+                )
+            }
+            "list" => {
+                json!({"result":users.values().map(|row| public(row.clone(), revision)).collect::<Vec<_>>()})
             }
             "user-delete" => {
                 assert_eq!(request["actor"], OWNER);
@@ -104,23 +113,84 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
                         }
                     }
                     revision += 1;
-                    public(row.clone(), revision)
+                    json!({"result":public(row.clone(), revision)})
                 }
             }
-            "policy-create" | "policy-edit" if request["kind"] == "role_groups" => {
-                assert_eq!(request["actor"], OWNER);
-                group = request["value"].clone();
-                group["id"] = json!(GROUP);
-                revision += 1;
-                public(group.clone(), revision)
+            "policy-list" => {
+                json!({"result":policies.get(kind).map(|row: &Value| public(row.clone(), revision)).into_iter().collect::<Vec<_>>()})
             }
-            "policy-get" if request["id"] == GROUP => public(group.clone(), revision),
+            "policy-create" | "policy-edit" => {
+                assert_eq!(request["actor"], OWNER);
+                if operation == "policy-edit" {
+                    assert_eq!(request["revision"], revision.to_string());
+                }
+                let mut row = request["value"].clone();
+                row["id"] = json!(match kind {
+                    "roles" => SCOPED_ROLE,
+                    "role_groups" => GROUP,
+                    _ => panic!("unexpected account policy kind"),
+                });
+                policies.insert(kind.to_owned(), row.clone());
+                revision += 1;
+                json!({"result":public(row, revision)})
+            }
+            "policy-get" => policies
+                .get(kind)
+                .filter(|row| row["id"] == request["id"])
+                .map_or_else(
+                    || json!({"error":"missing"}),
+                    |row| json!({"result":public(row.clone(), revision)}),
+                ),
+            "policy-delete" => {
+                assert_eq!(request["actor"], OWNER);
+                assert_eq!(request["revision"], revision.to_string());
+                assert_eq!(policies.remove(kind).unwrap()["id"], request["id"]);
+                revision += 1;
+                json!({"result":{}})
+            }
             _ => panic!("unexpected account fixture operation"),
         };
         connection
             .write_all(&serde_json::to_vec(&reply).unwrap())
             .unwrap();
     }
+}
+
+fn role_collection(send: &impl Fn(&str, &str, Option<&str>, Option<Value>) -> Reply, port: &str) {
+    let initial = send("GET", ROLES, None, None);
+    assert_eq!(initial.body["_embedded"]["items"], json!([]));
+    let role =
+        |name, port| json!({"name":name, "grants":[{"permission":"link_control","port":port}]});
+    assert_eq!(
+        send("POST", ROLES, None, Some(role("Unknown port", SCOPED_ROLE))).code,
+        422
+    );
+    let created = send("POST", ROLES, None, Some(role("Radio operator", port)));
+    assert_eq!(created.code, 201, "{}", created.body);
+    let path = &created.headers["location"];
+    let read = send("GET", path, None, None);
+    assert_eq!(read.body["grants"][0]["port"], port);
+    assert_eq!(read.headers["etag"], created.headers["etag"]);
+    let listed = send("GET", ROLES, None, None);
+    assert_eq!(
+        listed.body["_embedded"]["items"][0]["etag"],
+        read.headers["etag"]
+    );
+    assert_eq!(listed.body["_links"]["item"][0]["href"], path.as_str());
+    let replacement = role("Link operator", port);
+    assert_eq!(send("PUT", path, None, Some(replacement.clone())).code, 428);
+    let edited = send("PUT", path, Some(&read.headers["etag"]), Some(replacement));
+    assert_eq!(edited.code, 200);
+    assert_eq!(edited.body["name"], "Link operator");
+    assert_eq!(
+        send("DELETE", path, Some(&read.headers["etag"]), None).code,
+        412
+    );
+    assert_eq!(
+        send("DELETE", path, Some(&edited.headers["etag"]), None).code,
+        204
+    );
+    assert_eq!(send("GET", path, None, None).code, 404);
 }
 
 fn credential(fixture: &Fixture, id: ResourceId, expected_pin: &str) -> Vec<u8> {
@@ -497,6 +567,14 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(send("DELETE", session, None, None).code, 204);
         assert_eq!(send("GET", session, None, None).code, 403);
+        let listed = send("GET", USERS, None, None);
+        assert_eq!(
+            listed.body["_embedded"]["items"].as_array().unwrap().len(),
+            2
+        );
+        let registered = port(scenario.client);
+        let port_id = registered.trim_end_matches('/').rsplit('/').next().unwrap();
+        role_collection(&send, port_id);
         let created_group = send(
             "POST",
             GROUPS,
@@ -515,7 +593,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             "PATCH",
             group_path,
             Some(&created_group.headers["etag"]),
-            Some(json!([{"op":"replace","path":"/users","value":[]}])),
+            Some(json!([{"op":"remove","path":"/users"}])),
         );
         assert_eq!(edited_group.code, 200, "{}", edited_group.body);
         assert_eq!(edited_group.body["users"], json!([]));
