@@ -21,7 +21,14 @@ pub(super) unsafe extern "C" fn control(
         2 => {
             let before = req.command.value;
             match req.command.command {
-                abi::URP_AST_COMMAND_GET_MIXER => req.command.value = 317,
+                abi::URP_AST_COMMAND_GET_MIXER => {
+                    req.command.value = match req.command.target {
+                        abi::URP_AST_MIXER_RECEIVE => 317,
+                        abi::URP_AST_MIXER_TRANSMIT_A => 442,
+                        abi::URP_AST_MIXER_TRANSMIT_B => 999,
+                        _ => return -7,
+                    };
+                }
                 abi::URP_AST_COMMAND_READ_EEPROM => {
                     req.command.eeprom_words[63] = 925;
                 }
@@ -66,6 +73,8 @@ pub(super) fn exercise(client: &Client<'_>, resource: &str, counters: &Counters)
     assert_eq!(
         *counters.maintenance.lock().unwrap(),
         [
+            (abi::URP_AST_COMMAND_GET_MIXER, 0),
+            (abi::URP_AST_COMMAND_GET_MIXER, 0),
             (abi::URP_AST_COMMAND_GET_MIXER, 0),
             (abi::URP_AST_COMMAND_READ_EEPROM, 0),
             (abi::URP_AST_COMMAND_SET_TEST_TONE, 1),

@@ -27,6 +27,8 @@ cli = [
 ]
 actions = [
     {"operation": "get_mixer", "target": "receive"},
+    {"operation": "get_mixer", "target": "transmit_a"},
+    {"operation": "get_mixer", "target": "transmit_b"},
     {"operation": "read_eeprom"},
     {"operation": "status"},
     {"operation": "active_configuration"},
@@ -45,8 +47,9 @@ session = subprocess.run(
 )
 assert session.returncode == 0, session.stderr
 docs = [json.loads(line) for line in session.stdout.splitlines()]
-assert docs[0]["receipt"]["outcomes"][0]["result"]["level"] == 317
-assert docs[1]["receipt"]["outcomes"][0]["result"]["words"] == [0] * 63 + [925]
+levels = [d["receipt"]["outcomes"][0]["result"]["level"] for d in docs[:3]]
+assert levels == [317, 442, 999]
+assert docs[3]["receipt"]["outcomes"][0]["result"]["words"] == [0] * 63 + [925]
 assert all(d["receipt"]["state"] == "completed" for d in docs[: len(actions)])
 ctx = ssl.create_default_context(cafile=str(keys / "backend.pem"))
 ctx.load_cert_chain(keys / "cli.pem", keys / "cli.key")
@@ -87,7 +90,7 @@ def request(c, method, path, status, body=None, conditional=None):
 
 
 one, two = connect(), connect()
-for doc, view in zip(docs[2:4], ("status", "effective"), strict=True):
+for doc, view in zip(docs[4:6], ("status", "effective"), strict=True):
     result = doc["receipt"]["outcomes"][0]["result"]
     assert result == {"href": f"{api}/{view}/ports/{op_port}/"}
     projected, _ = request(one, "GET", result["href"], 200)
