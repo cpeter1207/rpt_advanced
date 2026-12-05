@@ -620,6 +620,57 @@ fn authenticated_command_phone(host: &mut Host) -> (PhoneSource, PeerReply) {
     (source, reply)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
+    use crate::media::text::tests::{SpeechFixture, preparer};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let speech = Arc::<SpeechFixture>::default();
+    let mut host = mailbox_host_with_rows(
+        preparer(Arc::clone(&speech)),
+        &[(
+            Kind::TelemetrySettings,
+            "",
+            json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+        )],
+    );
+    let now = clock();
+    let (source, reply) = admit_command_phone(&mut host, now.now_ms);
+    let mut replies = host
+        .phone_calls
+        .fixture_reply_queue(&source, &reply)
+        .unwrap();
+    authenticate_command_phone(&mut host, &source, &reply, now.now_ms);
+    host.phone_calls.attach_radio(&source, &reply).unwrap();
+    let pending = host.phone_calls.pending_radio_attachments();
+    assert!(pending[LOCAL].contains(&reply.identity()));
+
+    // Model a route preparation failure while the existing call and station remain live.
+    let port = LOCAL.parse().unwrap();
+    let plan = host.radio_preparation.active.0.remove(&port).unwrap();
+    host.poll_phone_attachments(now);
+    assert!(host.radio_preparation.active.0.insert(port, plan).is_none());
+
+    assert!(host.phone_calls.pending_radio_attachments().is_empty());
+    assert!(!reply.phone_media_allowed());
+    assert!(reply.phone_authenticated() && !reply.ended());
+    assert_eq!(host.phone_source(source.call_id()), Some(&source));
+    let prompt = replies.pop().expect("private attachment failure prompt");
+    assert_eq!(prompt.source(), &source);
+    assert!(prompt.current());
+    let mut prompt = Some(prompt);
+    let mut spoken = Vec::new();
+    collect_private_link_speech(|| prompt.take(), &speech, &mut spoken);
+    assert_eq!(spoken, ["Command failed"]);
+
+    host.poll_phone_attachments(now);
+    assert!(replies.pop().is_none());
+    assert!(host.fixture_stop(20));
+}
+
 #[test]
 fn phone_commands_confirm_mute_and_report_failures_privately() {
     let _serial = crate::fixture::LIFECYCLE
