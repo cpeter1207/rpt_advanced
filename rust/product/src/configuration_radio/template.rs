@@ -546,6 +546,83 @@ mod tests {
     }
 
     #[test]
+    fn key_down_carrier_and_external_encoder_are_independent_of_physical_ptt() {
+        let mut profile = profile();
+        let keyboard = "/dev/input/by-path/operator";
+        profile.settings.interface.audio.backend = AudioBackend::Alsa;
+        profile.settings.interface.keyboard_device = Some(keyboard.into());
+        let (rx, tx) = (
+            &mut profile.settings.signals.rx,
+            &mut profile.settings.signals.tx,
+        );
+        rx.squelch.enabled = true;
+        rx.squelch.binding = SignalBinding {
+            source: SignalSource::KeyDown,
+            pins: Vec::new(),
+            scancode: Some(57),
+            inverted: true,
+        };
+        tx.ptt.source = SignalSource::NoActuator;
+        tx.ptt.inverted = true;
+        tx.ctcss.enabled = true;
+        tx.ctcss.source = SignalSource::External;
+        tx.dcs.enabled = false;
+        for (source, pin, field) in [
+            (SignalSource::SoundChipGpio, 1, "usb"),
+            (SignalSource::Parallel, 6, "parallel"),
+        ] {
+            profile.settings.signals.tx.ctcss.output = Some(SignalBinding {
+                source,
+                pins: vec![pin],
+                scancode: None,
+                inverted: false,
+            });
+            with_request(&profile, "6", |request| {
+                // SAFETY: with_request owns the record and JSON until this callback returns.
+                let (station, radio, bytes) = unsafe {
+                    let station = &*request.station;
+                    (
+                        station,
+                        &*station.radio,
+                        std::slice::from_raw_parts(
+                            request.settings,
+                            request.settings_length as usize,
+                        ),
+                    )
+                };
+                let payload: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                let physical = &payload["physical"];
+                assert_eq!(radio.qualification.carrier_source, 7);
+                assert_eq!(station.ptt_inverted, 0);
+                assert_eq!(physical["ordinary"]["audio_source"], "alsa");
+                assert!(physical["ordinary"].get("ptt_source").is_none());
+                assert_eq!(
+                    physical["ordinary"]["external_encode_output"],
+                    json!({(field):pin})
+                );
+                assert_eq!(physical["ordinary"]["external_encode_inverted"], false);
+                assert_eq!(
+                    physical["keyboard"],
+                    json!({"device":keyboard,"carrier":57,"carrier_inverted":true})
+                );
+                assert!(physical.get("serial").is_none());
+                Ok(())
+            })
+            .unwrap();
+        }
+        profile.settings.signals.rx.squelch.binding.scancode = None;
+        assert_eq!(
+            with_request(&profile, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("scancode"))
+        );
+        profile.settings.interface.keyboard_device = None;
+        assert_eq!(
+            with_request(&profile, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("keyboard_device"))
+        );
+    }
+
+    #[test]
     fn typed_station_preparation_retains_preemphasis_without_optional_voice_processing() {
         for (enabled, authored) in [
             (false, None),

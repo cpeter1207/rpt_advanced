@@ -877,6 +877,12 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::station::LOCAL;
+    use crate::host::tests::{clock, host};
+    use rpt_advanced_core::{
+        command::{Command, LinkAction},
+        runtime::dtmf::DigitOperation,
+    };
     use rptadv_peer_support::webrtc::{channel::Coordinate, reports::SenderRate};
 
     #[test]
@@ -920,6 +926,53 @@ mod tests {
         let ended = peer_value(&peer, rx, Some(&logical), None);
         assert_eq!(ended.state, "disconnected");
         assert!(ended.direction.is_none());
+    }
+
+    #[test]
+    fn live_domain_reports_a_failed_permanent_dial_as_retry_intent() {
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut host = host();
+        let clock = clock();
+        let port = LOCAL.parse::<Id>().unwrap();
+        let owners = BTreeMap::from([(port, host.handoff_owner(LOCAL).unwrap())]);
+        let before = host.live_domain(&owners, clock).unwrap();
+        assert!(before.ports[&port].link_retries.is_empty());
+
+        let dial = DigitOperation::new(
+            Command {
+                action: LinkAction::PermanentTransceive,
+                node: "4000".into(),
+            },
+            None,
+        );
+        let effect = host.runtime.command(LOCAL, dial, clock, false).unwrap();
+        let LinkEffect::Connect(attempt) = effect else {
+            panic!("expected an outbound dial");
+        };
+        assert!(
+            !host
+                .runtime
+                .finish_connect(LOCAL, attempt, false, clock)
+                .unwrap()
+        );
+
+        let domain = host.live_domain(&owners, clock).unwrap();
+        let status = &domain.ports[&port];
+        assert!(status.peers.is_empty());
+        let [retry] = status.link_retries.as_slice() else {
+            panic!("expected one permanent retry");
+        };
+        assert_eq!(retry.kind, "allstarlink");
+        assert_eq!(retry.node.as_deref(), Some("4000"));
+        assert_eq!(retry.state, "retrying");
+        assert_eq!(retry.direction, Some("outgoing"));
+        assert_eq!(retry.mode, Some("transceive"));
+        assert_eq!(retry.permanent, Some(true));
+        assert!(!retry.receive.active && !retry.receive.muted);
+        assert!(retry.connection_generation.is_none() && retry.media.is_none());
+        assert!(host.fixture_stop(20));
     }
 
     #[test]
