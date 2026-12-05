@@ -740,7 +740,19 @@ mod tests {
     #[test]
     fn private_owners_advertise_only_their_supported_routes_and_methods() {
         let base = inventory();
-        let routes = inventory_with_voice(false, true, true, true);
+        let routes = inventory_with_voice(true, true, true, true);
+        for route in routes.values() {
+            assert_eq!(route.target.is_access(), route.path.starts_with("/access/"));
+            assert_eq!(
+                route.target.is_voice(),
+                route.path.starts_with("/voice-messaging/")
+            );
+            assert_eq!(route.target.is_webrtc(), route.path.starts_with("/webrtc/"));
+            assert_eq!(
+                route.target.is_radio_preview(),
+                route.path.contains("/preview/")
+            );
+        }
         for (path, methods) in [
             ("/access/users/", &["GET", "POST"][..]),
             ("/access/users/{username}/", MEMBER),
@@ -792,6 +804,15 @@ mod tests {
         );
         assert!(item.match_path(path.trim_end_matches('/')).is_none());
         assert!(item.match_path(&format!("{path}extra")).is_none());
+
+        let profile = &routes["/profiles/{name}/"];
+        assert_eq!(
+            profile.match_path("/profiles/radio-2/").unwrap().name,
+            Some("radio-2")
+        );
+        for path in ["/profiles//", "/profiles/Radio/", "/profiles/word_space/"] {
+            assert!(profile.match_path(path).is_none());
+        }
     }
 
     #[test]
@@ -820,9 +841,33 @@ mod tests {
                 input(site_scope, 11, "site-only"),
                 input(port_scope, 12, "shared"),
                 input(port_scope, 13, "port-only"),
+                (
+                    ResourceBinding {
+                        id: id(14),
+                        scope: site_scope,
+                        kind: Kind::Mailbox,
+                    },
+                    PortKey::new("100"),
+                ),
+                (
+                    ResourceBinding {
+                        id: id(15),
+                        scope: port_scope,
+                        kind: Kind::Mailbox,
+                    },
+                    PortKey::new("200"),
+                ),
             ],
         )
         .unwrap();
+        assert_eq!(
+            members(&registry, site_scope, kind, Some(View::Effective)),
+            [id(10), id(11)]
+        );
+        assert_eq!(
+            members(&registry, port_scope, Kind::Mailbox, Some(View::Status)),
+            [id(15)]
+        );
         let routes = inventory();
         for view in [View::Configuration, View::Effective, View::Status] {
             let inherited = view != View::Configuration;
@@ -922,6 +967,71 @@ mod tests {
                 assert_eq!(r.methods, READ);
             }
         }
+        let config = "/configuration/ports/{port}/";
+        for (path, relation) in [
+            ("/configuration/ports/".to_owned(), "ports"),
+            (format!("{config}telemetry/announcements/"), "announcements"),
+            (format!("{config}protocols/echolink/"), "echolink"),
+            (
+                format!("{config}protocols/echolink/{{member}}/"),
+                "echolink",
+            ),
+            (
+                format!("{config}protocols/echolink/{{member}}/proxy/"),
+                "proxy",
+            ),
+            (
+                format!("{config}protocols/phone-patch/{{member}}/credentials/"),
+                "credentials",
+            ),
+        ] {
+            assert_eq!(routes[&path].relation(), relation);
+        }
+        let default_proxy = &routes["/configuration/site/protocol-defaults/echolink/proxy/"];
+        let site_registry = ResourceRegistry::new(
+            site,
+            &[],
+            &[ResourceBinding {
+                id: id(17),
+                scope: ResourceScope::Site(site),
+                kind: Kind::Echolink,
+            }],
+        )
+        .unwrap();
+        assert!(!Parameters::default().present(default_proxy, &registry));
+        assert!(Parameters::default().present(default_proxy, &site_registry));
+        assert_eq!(
+            members(
+                &registry,
+                ResourceScope::Site(site),
+                Kind::Metadata,
+                Some(View::Status)
+            ),
+            [port, other]
+        );
+        assert_eq!(
+            members(
+                &registry,
+                ResourceScope::Port(port),
+                Kind::Echolink,
+                Some(View::Effective)
+            ),
+            [echo]
+        );
+        let account = Parameters {
+            port: Some(port),
+            member: Some(phone),
+            ..Default::default()
+        };
+        assert!(account.present(
+            &routes[&format!("{config}protocols/phone-patch/{{member}}/credentials/")],
+            &registry
+        ));
+        assert!(account.present(
+            &routes["/effective/ports/{port}/protocols/phone-patch/{member}/"],
+            &registry
+        ));
+        assert!(!account.present(&routes[config], &registry));
         let route = &routes["/configuration/ports/{port}/protocols/echolink/{member}/proxy/"];
         assert_eq!(route.methods, EDIT);
         for (owner, member, exists) in [
