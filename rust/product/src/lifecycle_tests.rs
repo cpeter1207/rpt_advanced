@@ -2706,13 +2706,15 @@ fn admitted_dtmf_dial_survives_a_tick_sampled_before_its_submission() {
         .unwrap_or_else(|e| e.into_inner());
     assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
     SKIP_TICKER_THREAD.store(true, Ordering::Release);
-    assert_eq!(unsafe { start(active_configuration(&[])) }, 0);
-    let (engine, call) = selected().unwrap();
-    let port = engine.run(|host| Ok(crate::host::tests::commands::install(
-        host, LOCAL, "North", Some(1000),
+    let commands = (
+        LOCAL,
+        Kind::Command,
+        "",
         json!({"mappings":{"fixture-dial":{"action":"phone_dial","command":"*509","protected":false}}}),
-        &[],
-    ))).unwrap();
+    );
+    assert_eq!(unsafe { start(active_configuration(&[commands])) }, 0);
+    let (engine, call) = selected().unwrap();
+    let port = LOCAL.parse().unwrap();
 
     let mut outcomes = Vec::new();
     for earlier_tick in [false, true] {
@@ -2775,16 +2777,9 @@ fn outgoing_progress_reader_observes_reload_before_core_publication() {
     assert_eq!(unsafe { start(active_configuration(&[])) }, 0);
     let (engine, call) = selected().unwrap();
     let at = engine.clock();
+    let port = LOCAL.parse().unwrap();
     let permit = engine
         .run(move |host| {
-            let port = crate::host::tests::commands::install(
-                host,
-                LOCAL,
-                "North",
-                Some(1000),
-                json!({}),
-                &[],
-            );
             let action =
                 prepare_runtime_action(&json!({"action":"phone_dial","parameter":"01852"}))
                     .map_err(|_| RuntimeError::Rejected)?;

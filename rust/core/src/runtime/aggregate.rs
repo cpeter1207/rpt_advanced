@@ -29,7 +29,6 @@ use std::sync::{
 mod command_dispatch;
 #[path = "command_program.rs"]
 mod command_program;
-pub use command_dispatch::CommandRenderers;
 use command_program::CommandPrograms;
 pub use command_program::{CommandCompletion, CommandReceipt, CommandResponse};
 

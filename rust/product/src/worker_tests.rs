@@ -1619,16 +1619,7 @@ fn registered_local_rf_delay_fences_queued_audio_and_key_before_tx_callback() {
     let (mut runtime, owners) = audio_owners();
     let mut worker = worker();
     assert!(worker.attach(owners).is_ok());
-    let port = crate::host::tests::commands::install_with_other(
-        &mut runtime,
-        station::LOCAL,
-        "North é",
-        Some(1000),
-        serde_json::json!({}),
-        &[],
-        None,
-    )
-    .unwrap();
+    let port = station::LOCAL.parse().unwrap();
     let action = rpt_advanced_core::command_language::prepare_runtime_action(
         &serde_json::json!({"action":"rx_mute_toggle","target":"port"}),
     )

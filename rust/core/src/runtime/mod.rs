@@ -7,7 +7,7 @@ pub mod dtmf;
 mod prepare;
 mod render;
 pub use aggregate::{
-    CommandCompletion, CommandReceipt, CommandRenderers, CommandResponse, PreparedAdapter,
+    CommandCompletion, CommandReceipt, CommandResponse, PreparedAdapter,
     PreparedConfigurationTransition, Runtime, RuntimeAudioOwners, RuntimeClock, RuntimeNode,
     RuntimeTransmit,
 };

@@ -4,23 +4,12 @@ use crate::{
     command_language::{
         Action, CommandSource, Invocation, InvocationContext, ParameterOrigin, RadioAction,
     },
-    config::resources::candidate::{ModularCandidate, ResourceId, ResourceScope},
+    config::resources::candidate::{ResourceId, ResourceScope},
     runtime::dtmf::{CommandProfile, MappedInput},
 };
 
 use std::borrow::Cow;
 
-/// Renderer inputs already resolved by the owning generation.
-pub struct CommandRenderers<'a> {
-    /// Installed locale catalog used by the active station.
-    pub catalog: MessageCatalog,
-    /// Effective language of this port.
-    pub language: &'a unic_langid::LanguageIdentifier,
-    /// Effective public speech renderer defaults.
-    pub speech: &'a crate::config::ResolvedSpeechSettings,
-    /// Effective public Morse renderer defaults.
-    pub morse: &'a crate::config::ResolvedMorseSettings,
-}
 pub(super) struct CommandMessages {
     messages: Arc<crate::config::resources::profiles::public_messages::ScopedMessages>,
     fixed: Arc<std::collections::BTreeMap<String, crate::composition::Composition>>,
@@ -139,91 +128,7 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
     }
     /// The authenticated ASL account used on the wire. A registered port may lack an account.
     pub fn network_account(&self) -> Option<&str> {
-        match self.links.command_profile() {
-            Some(p) => p.network_node.as_deref(),
-            None => self
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-                .then_some(&self.name),
-        }
-    }
-    /// Bind the registry's command language to an already-running port. Legacy network names
-    /// identify a running slot only when its explicit AllStarLink account actually matches.
-    pub fn install_command_profile(
-        &mut self,
-        candidate: &ModularCandidate<'_>,
-        port: ResourceId,
-        zone: Option<&str>,
-        clock: RuntimeClock,
-        renderers: CommandRenderers<'_>,
-    ) -> Result<(), RuntimeError> {
-        let profiles = candidate
-            .resolve_protocol_profiles()
-            .map_err(|_| RuntimeError::Preparation)?;
-        let registered = profiles.port(port).ok_or(RuntimeError::MissingNode)?;
-        let account = registered
-            .allstarlink
-            .as_ref()
-            .and_then(|p| p.settings.node_number);
-        // Numeric and UUID runtime slots have exact registry owners. Public labels are
-        // only eligible when they do not name a different account or port.
-        let numeric_slot = self
-            .name
-            .parse::<std::num::NonZeroU64>()
-            .ok()
-            .filter(|_| self.name.bytes().all(|b| b.is_ascii_digit()));
-        let other_owner = profiles.ports().any(|(id, p)| {
-            id != port
-                && (self.name == id.to_string()
-                    || p.allstarlink
-                        .as_ref()
-                        .and_then(|a| a.settings.node_number)
-                        .is_some_and(|n| Some(n) == numeric_slot))
-        });
-        if !registered.metadata.enabled
-            || other_owner
-            || !(self.name == port.to_string()
-                || account.is_some() && numeric_slot == account
-                || self.name == registered.key.as_str())
-        {
-            return Err(RuntimeError::MissingNode);
-        }
-        let scope = ResourceScope::Port(port);
-        if self.programs.owner.is_some_and(|owner| owner != scope) {
-            return Err(RuntimeError::Rejected);
-        }
-        let settings = candidate
-            .command_language(scope)
-            .map_err(|_| RuntimeError::Preparation)?;
-        let messages = candidate
-            .message_profiles(
-                scope,
-                renderers.catalog,
-                renderers.language,
-                renderers.speech,
-                renderers.morse,
-            )
-            .map_err(|_| RuntimeError::Preparation)?;
-        let fixed = messages
-            .command_messages(&settings)
-            .map_err(|_| RuntimeError::Preparation)?;
-        let events = candidate
-            .event_profiles(&settings, zone)
-            .map_err(|_| RuntimeError::Preparation)?;
-        let prepared = PreparedCommands::new(
-            registered,
-            &settings,
-            Arc::new(messages),
-            Arc::new(fixed),
-            &events,
-            Some(self),
-            self.control.generation,
-            self.links.schedule().map(LinkScheduler::generation),
-        )?;
-        let activity = self.event_activity();
-        prepared.install(self, clock, activity);
-        Ok(())
+        self.links.command_profile()?.network_node.as_deref()
     }
 }
 

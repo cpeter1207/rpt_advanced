@@ -862,16 +862,6 @@ fn received_echo_dials(speech_latched: bool, explicit_hash: bool) -> (Vec<String
     use rpt_advanced_core::runtime::{dtmf::DigitOutcome, links::LinkEffect};
 
     let (mut runtime, worker) = setup();
-    crate::host::tests::commands::install_with_other(
-        &mut runtime,
-        station::LOCAL,
-        "North",
-        Some(1000),
-        serde_json::json!({}),
-        &[],
-        None,
-    )
-    .unwrap();
     let mut first = 0_u64;
     let mut chunk = |raw: bool, frequencies: Option<(f32, f32)>| {
         let mut pcm = std::array::from_fn::<_, 960, _>(|offset| {

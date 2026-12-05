@@ -2,182 +2,15 @@ use super::*;
 use rpt_advanced_core::{command_language::MacroOutcome, config::resources::candidate::ResourceId};
 use serde_json::{Value, json};
 
-pub(crate) fn install(
-    host: &mut Host,
-    local: &str,
-    key: &str,
-    account_number: Option<u32>,
-    settings: Value,
-    definitions: &[(&str, &str, Value)],
-) -> ResourceId {
-    install_with_other(
-        &mut host.runtime,
-        local,
-        key,
-        account_number,
-        settings,
-        definitions,
-        None,
+fn command_host(settings: Value) -> Host {
+    Host::fixture_start(
+        configuration("usb", &[(Kind::Command, "", settings)]),
+        media(),
+        services(),
+        Instant::now(),
+        clock(),
     )
     .unwrap()
-}
-pub(crate) fn install_with_other<A: Send, C: Send>(
-    runtime: &mut rpt_advanced_core::runtime::Runtime<A, C>,
-    local: &str,
-    key: &str,
-    account_number: Option<u32>,
-    settings: Value,
-    definitions: &[(&str, &str, Value)],
-    other: Option<u32>,
-) -> Result<ResourceId, RuntimeError> {
-    use rpt_advanced_core::config::resources::{
-        PortKey,
-        candidate::{
-            CapturedResource, ModularCandidate, ResourceBinding, ResourceId, ResourceKind,
-            ResourceRegistry, ResourceScope,
-        },
-    };
-
-    let site: ResourceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
-    let port: ResourceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
-    let owner = ResourceScope::Port(port);
-    let commands = ResourceBinding {
-        scope: owner,
-        kind: ResourceKind::Command,
-        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".parse().unwrap(),
-    };
-    let account = ResourceBinding {
-        scope: owner,
-        kind: ResourceKind::Allstarlink,
-        id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd".parse().unwrap(),
-    };
-
-    let mut fields = vec![
-        (
-            ResourceBinding {
-                id: site,
-                scope: ResourceScope::Site(site),
-                kind: ResourceKind::Metadata,
-            },
-            serde_json::json!({"name":"Station","inherit_from":null}),
-        ),
-        (
-            ResourceBinding {
-                id: port,
-                scope: owner,
-                kind: ResourceKind::Metadata,
-            },
-            serde_json::json!({"name":"North","inherit_from":"site"}),
-        ),
-        (commands, settings),
-        (
-            account,
-            match account_number {
-                Some(n) => serde_json::json!({"node_number":n}),
-                None => serde_json::json!({}),
-            },
-        ),
-    ];
-    let mut kinds = vec!["metadata", "metadata", "command", "allstarlink"];
-    let mut names = vec![(port, PortKey::new(key))];
-    let mut singles = vec![commands, account];
-    if let Some(number) = other {
-        let other_port = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".parse().unwrap();
-        let scope = ResourceScope::Port(other_port);
-        let other_account = ResourceBinding {
-            id: "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap(),
-            kind: ResourceKind::Allstarlink,
-            scope,
-        };
-        names.push((other_port, PortKey::new("West")));
-        singles.push(other_account);
-        fields.push((
-            ResourceBinding {
-                id: other_port,
-                kind: ResourceKind::Metadata,
-                scope,
-            },
-            json!({"name":"West","inherit_from":"site"}),
-        ));
-        fields.push((other_account, json!({"node_number":number})));
-        kinds.extend(["metadata", "allstarlink"]);
-    }
-    let mut members = Vec::new();
-    for (i, (kind, key, body)) in definitions.iter().enumerate() {
-        let binding = ResourceBinding {
-            id: format!("00000000-0000-4000-8000-{i:012}").parse().unwrap(),
-            scope: owner,
-            kind: match *kind {
-                "macro" => ResourceKind::Macro,
-                "event" => ResourceKind::Event,
-                "message" => ResourceKind::Message,
-                _ => panic!("fixture kind"),
-            },
-        };
-        fields.push((binding, body.clone()));
-        kinds.push(kind);
-        members.push((binding, PortKey::new(*key)));
-    }
-    let registry = ResourceRegistry::with_members(site, &names, &singles, &members).unwrap();
-    let bodies: Vec<_> = fields
-        .iter()
-        .zip(kinds)
-        .map(|((binding, settings), kind)| {
-            let mut body = if binding.kind == ResourceKind::Event {
-                settings.clone()
-            } else {
-                serde_json::json!({"configuration":settings})
-            };
-            body["id"] = serde_json::json!(binding.id.to_string());
-            body["kind"] = serde_json::json!(kind);
-            if let Some((_, key)) = members.iter().find(|(m, _)| m == binding) {
-                body["key"] = serde_json::json!(key.as_str());
-            }
-            serde_json::to_vec(&body).unwrap()
-        })
-        .collect();
-    let captures: Vec<_> = fields
-        .iter()
-        .zip(&bodies)
-        .map(|((binding, _), json)| CapturedResource {
-            binding: *binding,
-            json,
-        })
-        .collect();
-    let candidate = ModularCandidate::assemble(&registry, &captures).unwrap();
-    let validated = candidate
-        .command_language(owner)
-        .expect("prepared command language");
-    candidate
-        .event_profiles(&validated, Some("UTC"))
-        .expect("prepared event profiles");
-
-    let (speech, morse) = {
-        let owner = ResourceScope::Port(local.parse().map_err(|_| RuntimeError::MissingNode)?);
-        let scope = runtime
-            .modular_configuration()
-            .and_then(|config| config.scopes.get(&owner))
-            .ok_or(RuntimeError::MissingNode)?;
-        (
-            scope.telemetry.speech.clone(),
-            scope.telemetry.morse.clone(),
-        )
-    };
-    let language = "en-US".parse().unwrap();
-    let renderers = rpt_advanced_core::runtime::CommandRenderers {
-        catalog: rpt_advanced_core::messages::MessageCatalog::load("en-US").unwrap(),
-        language: &language,
-        speech: &speech,
-        morse: &morse,
-    };
-    runtime.node(local).unwrap().install_command_profile(
-        &candidate,
-        port,
-        Some("UTC"),
-        clock(),
-        renderers,
-    )?;
-    Ok(port)
 }
 
 fn at(ms: u64) -> RuntimeClock {
@@ -361,17 +194,27 @@ fn registered_same_batch_unlock_protected_and_select_forward_use_own_ingress() {
     let mut host = Host::fixture_start(
         configuration(
             "usb",
-            &[(
-                Kind::Allstarlink,
-                "",
-                json!({
-                    "node_number":1000, "iax":{"registration_url":""},
-                    "static_nodes":{
-                        "2000":{"host":"127.0.0.1","port":4569,"source":"127.0.0.1"},
-                        "4000":{"host":"127.0.0.1","port":4569,"source":"127.0.0.1"}
-                    }
-                }),
-            )],
+            &[
+                (
+                    Kind::Allstarlink,
+                    "",
+                    json!({
+                        "node_number":1000, "iax":{"registration_url":""},
+                        "static_nodes":{
+                            "2000":{"host":"127.0.0.1","port":4569,"source":"127.0.0.1"},
+                            "4000":{"host":"127.0.0.1","port":4569,"source":"127.0.0.1"}
+                        }
+                    }),
+                ),
+                (
+                    Kind::Command,
+                    "",
+                    json!({"mappings":{
+                        "mute":{"command":"B","action":"rx_mute_toggle","target":"port","protected":true},
+                        "choose":{"command":"C","protected":false,"action":"select_command_target"}
+                    }}),
+                ),
+            ],
         ),
         media(),
         services(),
@@ -379,17 +222,6 @@ fn registered_same_batch_unlock_protected_and_select_forward_use_own_ingress() {
         clock(),
     )
     .unwrap();
-    install(
-        &mut host,
-        LOCAL,
-        "North é",
-        Some(1000),
-        json!({"mappings":{
-            "mute":{"command":"B","action":"rx_mute_toggle","target":"port","protected":true},
-            "choose":{"command":"C","protected":false,"action":"select_command_target"}
-        }}),
-        &[],
-    );
     let hash =
         "$argon2id$v=19$m=1024,t=2,p=1$Zml4dHVyZTE$B1VnpG+RsPUNLprBqRc964o5W2vBdnP8VyhbqpcwHyE";
     host.runtime
@@ -426,18 +258,10 @@ fn registered_delayed_transport_batch_expires_at_exact_digit_and_addressed_envel
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for envelopes in [false, true] {
-        let mut host = host();
-        install(
-            &mut host,
-            LOCAL,
-            "North é",
-            Some(1000),
-            json!({"inactivity_timeout_ms":10,"mappings":{
-                "mute_rf":{"command":"A","protected":false,"action":"rx_mute_toggle","target":"port"},
-                "dial":{"command":"B","action":"connect","protected":false}
-            }}),
-            &[],
-        );
+        let mut host = command_host(json!({"inactivity_timeout_ms":10,"mappings":{
+            "mute_rf":{"command":"A","protected":false,"action":"rx_mute_toggle","target":"port"},
+            "dial":{"command":"B","action":"connect","protected":false}
+        }}));
         let (mut session, state) = attached_session(&mut host);
         for (time, digit, text) in [
             (10, b'A', b"D 1000 2000 1 A".as_slice()),
@@ -478,19 +302,26 @@ fn registered_delayed_transport_batch_expires_at_exact_digit_and_addressed_envel
 
 #[test]
 fn registered_private_slot_binds_incoming_account_and_writes_only_it_in_asl_query() {
-    const SLOT: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const SLOT: &str = LOCAL;
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut host = Host::fixture_start(
-        configuration("usb", &[]),
+        stations(&[(SLOT, "1000", "usb", json!({"name":"North é"}))], &[]),
         media(),
         services(),
         Instant::now(),
         clock(),
     )
     .unwrap();
-    install(&mut host, SLOT, "North é", Some(1000), json!({}), &[]);
+    assert_eq!(host.runtime.network_owner("0001000"), Some(SLOT));
+    assert_eq!(host.runtime.network_owner(SLOT), None);
+    assert_eq!(host.runtime.network_owner("North é"), None);
+    let (unowned, _) = peer(48000);
+    assert!(matches!(
+        host.accept_verified_peer(SECOND_LOCAL, "2000", unowned, clock()),
+        Err(RuntimeError::MissingNode)
+    ));
     let (io, state) = peer(48000);
     // Source admission is covered by the registered ASL boundary fixture. This
     // unit control starts at its verified handoff and checks wire/slot separation.
@@ -519,27 +350,30 @@ fn registered_private_slot_binds_incoming_account_and_writes_only_it_in_asl_quer
             .all(|t| !String::from_utf8_lossy(t).contains(SLOT))
     );
     host.detach(SLOT, "2000", 20);
-    install(&mut host, SLOT, "North é", None, json!({}), &[]);
+    host.fixture_reload(
+        station::prepare(
+            &[(SLOT, "1000", json!({"name":"North é"}))],
+            &[
+                (
+                    SLOT,
+                    Kind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (SLOT, Kind::Radio, "", json!({"duplex_mode":"full"})),
+            ],
+        ),
+        at(21),
+    )
+    .unwrap();
+    assert_eq!(host.runtime.node_names(), [SLOT]);
+    assert_eq!(host.runtime.network_owner("1000"), None);
     let (io, _) = peer(48000);
     assert!(matches!(
         host.incoming_peer(io, "127.0.0.1", at(21)),
         Err(RuntimeError::MissingNode)
     ));
     assert!(host.fixture_stop(30));
-    let mut numeric = super::host();
-    assert!(matches!(
-        install_with_other(
-            &mut numeric.runtime,
-            "missing-slot",
-            "1000",
-            Some(1001),
-            json!({}),
-            &[],
-            Some(1000)
-        ),
-        Err(RuntimeError::MissingNode)
-    ));
-    assert!(numeric.fixture_stop(30));
 }
 
 #[test]
@@ -547,17 +381,9 @@ fn registered_peer_hint_and_unkey_leave_nonradio_candidate_for_its_real_terminat
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut host = host();
-    install(
-        &mut host,
-        LOCAL,
-        "North é",
-        Some(1000),
-        json!({"inactivity_timeout_ms":5000,"mappings":{
-            "mute_rf":{"command":"A","protected":false,"action":"rx_mute_toggle","target":"port"}
-        }}),
-        &[],
-    );
+    let mut host = command_host(json!({"inactivity_timeout_ms":5000,"mappings":{
+        "mute_rf":{"command":"A","protected":false,"action":"rx_mute_toggle","target":"port"}
+    }}));
     let (mut session, state) = attached_session(&mut host);
     state.lock().unwrap().input.extend([
         Input::Text(b"!NEWKEY!"),
