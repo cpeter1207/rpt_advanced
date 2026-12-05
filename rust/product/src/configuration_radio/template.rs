@@ -309,22 +309,18 @@ fn settings(p: &RadioPortProfile, prefix: &str) -> Result<Vec<u8>> {
     let carrier = mask(rx.squelch.enabled, &rx.squelch.binding);
     let tone = mask(rx.ctcss.enabled, &rx.ctcss.binding);
     let encoder = if tx.ctcss.enabled && tx.ctcss.source == SignalSource::External {
-        Some(
-            tx.ctcss
-                .output
-                .as_ref()
-                .ok_or_else(|| rejected("external_encode_output"))?,
-        )
+        Some(&tx.ctcss.output)
     } else if tx.dcs.enabled && tx.dcs.source == SignalSource::External {
-        Some(
-            tx.dcs
-                .output
-                .as_ref()
-                .ok_or_else(|| rejected("external_encode_output"))?,
-        )
+        Some(&tx.dcs.output)
     } else {
         None
-    };
+    }
+    .map(|output| {
+        output
+            .as_ref()
+            .ok_or_else(|| rejected("external_encode_output"))
+    })
+    .transpose()?;
     let encoder_mask = encoder.map_or(0, |b| mask(true, b));
     if !p.remote.enabled
         && let Some(binding) = encoder
@@ -380,6 +376,174 @@ mod tests {
     use super::*;
     use crate::fixture::station;
     use rpt_advanced_core::config::resources::candidate::ResourceKind;
+
+    fn profile() -> RadioPortProfile {
+        station::prepare(&[(station::LOCAL, "selected", json!({}))], &[])
+            .runtime()
+            .radio
+            .port(station::LOCAL.parse().unwrap())
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn native_dcs_and_vad_preserve_independent_radio_direction_settings() {
+        let mut profile = profile();
+        let (rx, tx) = (
+            &mut profile.settings.signals.rx,
+            &mut profile.settings.signals.tx,
+        );
+        rx.squelch.enabled = false;
+        rx.vad_enabled = true;
+        rx.ctcss.enabled = false;
+        rx.dcs.enabled = true;
+        rx.dcs.source = SignalSource::Dsp;
+        rx.dcs.code = DigitalCode {
+            code: 0o23,
+            inverted: true,
+        };
+        tx.ctcss.enabled = false;
+        tx.dcs.enabled = true;
+        tx.dcs.source = SignalSource::Dsp;
+        tx.dcs.code = DigitalCode {
+            code: 0o25,
+            inverted: false,
+        };
+        tx.dcs.turnoff_enabled = true;
+        tx.dcs.duration_ms = 180;
+        tx.dcs.level_dbfs = -20.0;
+        profile.settings.tx_audio.routes = [OutputRoute::Composite, OutputRoute::AuxiliaryVoice];
+        for (mode, code) in [(VadMode::Kerchunk, 1), (VadMode::Continuous, 2)] {
+            profile.settings.signals.rx.vad_mode = mode;
+            let native = radio(&profile).unwrap();
+            assert_eq!(
+                (
+                    native.qualification.carrier_source,
+                    native.qualification.subaudible_source
+                ),
+                (8, 3)
+            );
+            assert_eq!(native.receive.vad_mode, code);
+            assert_eq!(
+                (
+                    native.receive.dcs_enabled,
+                    native.receive.dcs_code,
+                    native.receive.dcs_inverted
+                ),
+                (1, 0o23, 1)
+            );
+            let tx = native.transmit;
+            assert_eq!(
+                (tx.dcs_transmit_enabled, tx.dcs_code, tx.dcs_inverted),
+                (1, 0o25, 0)
+            );
+            assert_eq!(
+                (tx.dcs_turnoff_enabled, tx.dcs_turnoff_duration_ms),
+                (1, 180)
+            );
+            assert!((tx.dcs_peak - 0.1).abs() < 1e-6);
+            assert_eq!((tx.output_a_route, tx.output_b_route), (3, 4));
+        }
+        profile.settings.signals.rx.dcs.source = SignalSource::External;
+        assert!(matches!(
+            radio(&profile),
+            Err(PreparationError::Unsupported("receive_source"))
+        ));
+    }
+
+    #[test]
+    fn external_encoders_share_validation_and_keep_serial_ptt_independent() {
+        let mut profile = profile();
+        let (rx, tx) = (
+            &mut profile.settings.signals.rx,
+            &mut profile.settings.signals.tx,
+        );
+        rx.squelch.enabled = true;
+        rx.squelch.binding = SignalBinding {
+            source: SignalSource::Serial,
+            pins: vec![1, 8, 9],
+            scancode: None,
+            inverted: true,
+        };
+        rx.ctcss.enabled = true;
+        rx.ctcss.binding = SignalBinding {
+            source: SignalSource::Serial,
+            pins: vec![6],
+            scancode: None,
+            inverted: false,
+        };
+        tx.ptt = SignalBinding {
+            source: SignalSource::Serial,
+            pins: vec![7],
+            scancode: None,
+            inverted: false,
+        };
+        tx.ctcss.source = SignalSource::External;
+        tx.dcs.source = SignalSource::External;
+        let binding = SignalBinding {
+            source: SignalSource::Serial,
+            pins: vec![4],
+            scancode: None,
+            inverted: true,
+        };
+        tx.ctcss.output = Some(binding.clone());
+        tx.dcs.output = Some(binding);
+        profile.settings.interface.serial.device = Some("/dev/ttyS0".into());
+        profile.settings.interface.serial.stop_bits = 1.5;
+        for (parity, value) in [
+            (SerialParity::None, 0),
+            (SerialParity::Odd, 1),
+            (SerialParity::Even, 2),
+            (SerialParity::Mark, 3),
+            (SerialParity::Space, 4),
+        ] {
+            profile.settings.interface.serial.parity = parity;
+            for ctcss in [true, false] {
+                profile.settings.signals.tx.ctcss.enabled = ctcss;
+                profile.settings.signals.tx.dcs.enabled = !ctcss;
+                with_request(&profile, "6", |request| {
+                    // SAFETY: with_request retains this complete JSON span throughout the call.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            request.settings,
+                            request.settings_length as usize,
+                        )
+                    };
+                    let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    let physical = &body["physical"];
+                    let serial = &physical["serial"];
+                    assert_eq!(serial["path"], "/dev/ttyS0");
+                    assert_eq!(
+                        (serial["parity"].as_u64(), serial["stop_half_bits"].as_u64()),
+                        (Some(value), Some(3))
+                    );
+                    assert_eq!(serial["carrier"], 13);
+                    assert_eq!(serial["tone"], 2);
+                    assert_eq!(serial["outputs"], 3);
+                    assert_eq!(serial["idle"], 2);
+                    assert_eq!(serial["carrier_inverted"], true);
+                    assert_eq!(serial["tone_inverted"], false);
+                    assert_eq!(
+                        physical["ordinary"]["external_encode_output"],
+                        json!({"serial":2})
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        profile.settings.signals.tx.dcs.output = None;
+        assert_eq!(
+            with_request(&profile, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("external_encode_output"))
+        );
+        profile.settings.signals.tx.dcs.enabled = false;
+        profile.settings.interface.serial.device = None;
+        assert_eq!(
+            with_request(&profile, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("serial_device"))
+        );
+    }
 
     #[test]
     fn typed_station_preparation_retains_preemphasis_without_optional_voice_processing() {
