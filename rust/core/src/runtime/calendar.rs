@@ -304,21 +304,21 @@ impl Capture {
         }
     }
 }
-fn warnings(spec: &Event) -> impl Iterator<Item = (EventWork, &Warning)> {
+fn warnings(spec: &Event) -> impl Iterator<Item = (EventWork, &Boundary, &Warning)> {
     spec.start
         .warnings
         .iter()
         .enumerate()
-        .map(|(i, w)| (EventWork::StartWarning(i), w))
+        .map(move |(i, w)| (EventWork::StartWarning(i), &spec.start, w))
         .chain(spec.end.iter().flat_map(|b| {
             b.warnings
                 .iter()
                 .enumerate()
-                .map(|(i, w)| (EventWork::EndWarning(i), w))
+                .map(move |(i, w)| (EventWork::EndWarning(i), b, w))
         }))
 }
 fn same_action(a: &Boundary, b: &Boundary) -> bool {
-    a.at == b.at && a.command == b.command && a.politeness_minutes == b.politeness_minutes
+    a.command == b.command && a.politeness_minutes == b.politeness_minutes
 }
 fn schedule(trigger: &Trigger) -> Option<&Recurrence> {
     match trigger {
@@ -389,36 +389,32 @@ impl Entry {
         let same_start = old.spec.start.at == entry.spec.start.at;
         let same_pair = same_start
             && old.spec.end.as_ref().map(|b| &b.at) == entry.spec.end.as_ref().map(|b| &b.at);
-        let same_group = old.spec.replace_permanent == entry.spec.replace_permanent;
+        let retain_boundary =
+            same_pair && old.spec.replace_permanent == entry.spec.replace_permanent;
         if same_start {
             entry.last_check = old.last_check;
         }
         if same_pair {
             entry.window = old.window;
-            if same_group {
-                entry.held = old.held.clone();
-            }
+        }
+        if retain_boundary {
+            entry.held = old.held.clone();
         }
         // Each warning is an independent stream. Match occurrences one-to-one even when
         // inserting or reordering array members changes their public ordinal.
-        let mut prior_warnings: Vec<_> = warnings(&old.spec).collect();
+        let mut prior_warnings: Vec<_> = warnings(&old.spec)
+            .map(|(kind, _, warning)| (kind, warning))
+            .collect();
         let mut moved = BTreeMap::new();
         let mut replaced = Vec::new();
-        for (kind, warning) in warnings(&entry.spec) {
-            let same_side = |other: EventWork| {
-                matches!(
-                    (kind, other),
-                    (EventWork::StartWarning(_), EventWork::StartWarning(_))
-                        | (EventWork::EndWarning(_), EventWork::EndWarning(_))
-                )
-            };
+        for (kind, _, warning) in warnings(&entry.spec) {
             let index = prior_warnings
                 .iter()
                 .position(|(k, w)| *k == kind && *w == warning)
                 .or_else(|| {
-                    prior_warnings
-                        .iter()
-                        .position(|(k, w)| same_side(*k) && *w == warning)
+                    prior_warnings.iter().position(|(k, w)| {
+                        std::mem::discriminant(k) == std::mem::discriminant(&kind) && *w == warning
+                    })
                 });
             if let Some(index) = index {
                 let (old_kind, _) = prior_warnings.remove(index);
@@ -442,14 +438,12 @@ impl Entry {
         for work in &old.work {
             let retained = match work.kind {
                 EventWork::Start => {
-                    same_pair
-                        && same_group
+                    retain_boundary
                         && same_action(&old.spec.start, &entry.spec.start)
                         && (work.origin != EventOrigin::Recovery || entry.spec.restart_recovery)
                 }
                 EventWork::End => {
-                    same_pair
-                        && same_group
+                    retain_boundary
                         && old
                             .spec
                             .end
@@ -474,10 +468,10 @@ impl Entry {
     }
     fn opening(
         &self,
+        end: Option<&Recurrence>,
         now: i64,
         startup: bool,
     ) -> Result<Option<(i64, Option<i64>, EventOrigin)>, CalendarError> {
-        let end = self.spec.end.as_ref().and_then(|b| schedule(&b.at));
         match (schedule(&self.spec.start.at), end) {
             (None, _) => Ok(startup.then_some((now, None, EventOrigin::Startup))),
             (Some(start), Some(end)) if startup => {
@@ -508,7 +502,8 @@ impl Entry {
             issue: self.poll,
             ..Capture::default()
         };
-        capture.opening = capture.result(self.opening(now, startup));
+        let end = self.spec.end.as_ref().and_then(|b| schedule(&b.at));
+        capture.opening = capture.result(self.opening(end, now, startup));
         let active_end = capture
             .opening
             .and_then(|(_, end, _)| end)
@@ -518,32 +513,27 @@ impl Entry {
         } else if let Some(start) = schedule(&self.spec.start.at) {
             capture.wake(start, now);
         }
-        if let Some(w) = self.window.filter(|w| w.begun && now >= w.end)
-            && let Some(end) = self.spec.end.as_ref().and_then(|b| schedule(&b.at))
-        {
-            capture.end_due = capture.result(end.match_minute(now)) == Some(w.end);
+        if let Some(w) = self.window.filter(|w| w.begun && now >= w.end) {
+            capture.end_due =
+                end.and_then(|at| capture.result(at.match_minute(now))) == Some(w.end);
         }
-        for (kind, w) in warnings(&self.spec) {
+        for (kind, parent, w) in warnings(&self.spec) {
             capture.wake(&w.at, now);
             if let Some(second) = capture
                 .result(w.at.match_minute(now))
                 .filter(|due| self.warning_seen.get(&kind).is_none_or(|seen| due > seen))
             {
-                let boundary = match kind {
-                    EventWork::StartWarning(_) => Some((&self.spec.start, &self.start_route)),
-                    EventWork::EndWarning(_) => {
-                        self.spec.end.as_ref().map(|b| (b, &self.end_route))
-                    }
-                    _ => None,
-                }
-                .and_then(|(b, route)| {
-                    let due =
-                        capture.result(schedule(&b.at)?.next_after(second.saturating_sub(1)))?;
-                    Some(WarningBoundary {
+                let route = if matches!(kind, EventWork::StartWarning(_)) {
+                    &self.start_route
+                } else {
+                    &self.end_route
+                };
+                let boundary = schedule(&parent.at)
+                    .and_then(|at| capture.result(at.next_after(second.saturating_sub(1))))
+                    .map(|due| WarningBoundary {
                         due,
                         route: route.clone(),
-                    })
-                });
+                    });
                 capture.warnings.push(CapturedWarning {
                     kind,
                     nominal: second,
@@ -646,7 +636,7 @@ impl Entry {
                 self.boundary(EventWork::Start, start, origin, clock)
             }
         }
-        for (kind, _) in warnings(&self.spec) {
+        for (kind, _, _) in warnings(&self.spec) {
             let seen = self.warning_seen.entry(kind).or_insert(clock.wall_seconds);
             *seen = (*seen).max(clock.wall_seconds);
         }
@@ -1137,7 +1127,7 @@ impl EventScheduler {
         let Some(c) = self.calendar.as_mut() else {
             return false;
         };
-        if !c.valid_clock || t.generation != self.generation {
+        if !c.valid_clock {
             return false;
         }
         let Some((ei, wi)) = c.find(t) else {
