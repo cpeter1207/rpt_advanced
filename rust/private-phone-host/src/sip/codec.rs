@@ -396,3 +396,7 @@ impl AudioCodec {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "codec_tests.rs"]
+mod tests;
