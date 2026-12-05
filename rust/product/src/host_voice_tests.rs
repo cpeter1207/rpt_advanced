@@ -39,7 +39,7 @@ fn until(host: &mut Host, now: &mut RuntimeClock, condition: impl Fn(&Host) -> b
 }
 
 #[test]
-fn phone_ivr_recording_review_does_not_publish_until_send() {
+fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -211,7 +211,31 @@ fn phone_ivr_recording_review_does_not_publish_until_send() {
             matches!(host.voice.sessions[&key].stage, Stage::Menu)
                 && host.voice.sessions[&key].followup.is_none()
         });
-        assert_eq!(store.list(mailbox, unix_ms()).unwrap().len(), 1);
+        let messages = store.list(mailbox, unix_ms()).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].unread);
+
+        keypad(&mut host, &source, &mut now, "1#1#");
+        let inbox = |host: &Host| matches!(host.voice.sessions[&key].stage, Stage::Inbox);
+        until(&mut host, &mut now, inbox);
+        keypad(&mut host, &source, &mut now, "2#");
+        assert!(store.list(mailbox, unix_ms()).unwrap()[0].unread);
+
+        keypad(&mut host, &source, &mut now, "*0#1#");
+        until(&mut host, &mut now, inbox);
+        keypad(&mut host, &source, &mut now, "1#");
+        assert!(store.list(mailbox, unix_ms()).unwrap()[0].unread);
+        until(&mut host, &mut now, |_| {
+            !store.list(mailbox, unix_ms()).unwrap()[0].unread
+        });
+        keypad(&mut host, &source, &mut now, "3#");
+        until(&mut host, &mut now, |_| {
+            store.list(mailbox, unix_ms()).unwrap()[0].saved
+        });
+        assert_eq!(
+            store.list(mailbox, unix_ms()).unwrap()[0].id,
+            messages[0].id
+        );
         assert!(!reply.phone_media_allowed());
         assert!(host.fixture_stop(now.now_ms));
     });
