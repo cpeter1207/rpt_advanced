@@ -108,6 +108,19 @@ unsafe impl Send for SiteBackends {}
 unsafe impl Sync for SiteBackends {}
 
 impl SiteBackends {
+    /// Load the existing synthetic GPIO provider without discovering host devices.
+    #[cfg(test)]
+    pub(super) fn with_gpio_fixture(path: &Path) -> Result<Self, RuntimeError> {
+        let gpio = unsafe { Provider::open_symbol(path, b"rptadv_gpio_adapter_descriptor")? };
+        let backends = Self {
+            direct: true,
+            gpio: Some(gpio),
+            ..Default::default()
+        };
+        backends.validate_required(BTreeSet::from([SiteBackend::Cm119, SiteBackend::Parallel]))?;
+        Ok(backends)
+    }
+
     #[cfg(test)]
     pub(crate) fn load_scopes<'a>(
         scopes: impl IntoIterator<Item = &'a ResolvedSiteSettings>,

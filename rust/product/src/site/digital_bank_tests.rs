@@ -1,5 +1,6 @@
 //! Shared bank owner behavior with only the serial transport replaced.
 use super::*;
+use std::{fs, path::Path, process::Command};
 
 #[derive(Default)]
 struct Tty {
@@ -210,4 +211,87 @@ fn bank_layout_rejects_pin_aliases_and_exposes_only_supported_lines() {
         Bank::open(&SiteBackends::default(), &[], None),
         Err(ReadingQuality::Unavailable)
     ));
+}
+
+#[test]
+fn direct_banks_apply_wiring_and_safe_levels_through_the_native_fixture() {
+    let directory = std::env::temp_dir().join(format!("rptadv-direct-bank-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    struct RemoveFixture(std::path::PathBuf);
+    impl Drop for RemoveFixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let _cleanup = RemoveFixture(directory.clone());
+    let provider = directory.join("gpio-fixture.so");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/managed_station_fixture/gpio.c");
+    let mut compile = Command::new("cc");
+    compile.args([
+        "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+    ]);
+    if let Some(include) = std::env::var_os("URP_PRODUCT_INCLUDE") {
+        compile.arg("-I").arg(include);
+    }
+    let built = compile
+        .arg(source)
+        .arg("-o")
+        .arg(&provider)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let backends = SiteBackends::with_gpio_fixture(&provider).unwrap();
+    let output = |backend, device: &str, channel: &str| {
+        (
+            SiteEndpoint {
+                backend,
+                device: device.into(),
+                channel: channel.into(),
+            },
+            Direction::Output {
+                active_high: true,
+                startup_on: false,
+                safe_on: true,
+            },
+        )
+    };
+    let sound = output(SiteBackend::Cm119, "3-1", "1");
+    let incompatible = EquipmentDevice::SoundChipGpio {
+        wiring_profile: Some("nhrc".to_owned()),
+        clip_led_pin: None,
+    };
+    assert!(matches!(
+        Bank::open(&backends, std::slice::from_ref(&sound), Some(&incompatible)),
+        Err(ReadingQuality::Unavailable)
+    ));
+    let raw = output(SiteBackend::Parallel, "/dev/port", "2");
+    assert!(matches!(
+        Bank::open(&backends, std::slice::from_ref(&raw), None),
+        Err(ReadingQuality::Unavailable)
+    ));
+    let raw_options = EquipmentDevice::Parallel {
+        base_address: Some(888),
+    };
+    for (line, device) in [
+        (sound, None),
+        (output(SiteBackend::Parallel, "/dev/parport0", "2"), None),
+        (raw, Some(&raw_options)),
+    ] {
+        let mut opened = Bank::open(&backends, std::slice::from_ref(&line), device).unwrap();
+        assert_eq!(opened.levels, 0);
+        assert_eq!(
+            opened.perform(&line, Some(1.0)),
+            Ok(Outcome::Submitted { pwm: false })
+        );
+        assert_eq!(opened.levels, 1);
+        opened.perform(&line, Some(0.0)).unwrap();
+        assert_eq!(opened.levels, 0);
+        opened.close().unwrap();
+        assert_eq!(opened.levels, 1);
+    }
 }

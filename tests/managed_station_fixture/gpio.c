@@ -327,6 +327,7 @@ static const struct rptadv_gpio_adapter_descriptor GPIO = {
     .capability_name = "rptadv.cm119-hid-gpio",
     .device_probe = device_probe,
     .device_open = device_open,
+    .device_open_without_ptt = device_open,
     .device_publish_outputs = device_publish,
     .device_service = device_service,
     .device_get_inputs = device_inputs,
