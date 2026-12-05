@@ -43,13 +43,14 @@ impl Drop for OwnedChild {
 
 pub(crate) fn reap_process(child: &mut Child) {
     let _ = child.kill();
-    wait_until_reaped(&mut || child.wait().map(|_| ()))
+    let _ = retry_interrupted(|| child.wait());
 }
 
-fn wait_until_reaped(wait: &mut dyn FnMut() -> io::Result<()>) {
-    while let Err(error) = wait() {
-        if error.kind() != io::ErrorKind::Interrupted {
-            break;
+pub(crate) fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
     }
 }
@@ -163,18 +164,24 @@ impl ChildStream {
         }
         self.check_timeout()?;
         self.pump_input()?;
-        if !self.stdout_eof {
-            let stdout = self.stdout.as_mut().ok_or(MediaError::Io)?;
-            match stdout.read(output) {
-                Ok(0) => self.stdout_eof = true,
-                Ok(count) => return Ok(Some(count)),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let _ = self.try_wait()?;
-                    return Ok(None);
-                }
-                Err(error) => return Err(io_error(error)),
+        let result = if self.stdout_eof {
+            Ok(0)
+        } else {
+            self.stdout.as_mut().ok_or(MediaError::Io)?.read(output)
+        };
+        self.receive_stdout(result)
+    }
+
+    fn receive_stdout(&mut self, result: io::Result<usize>) -> Result<Option<usize>, MediaError> {
+        match result {
+            Ok(0) => self.stdout_eof = true,
+            Ok(count) => return Ok(Some(count)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let _ = self.try_wait()?;
+                return Ok(None);
             }
+            Err(error) => return Err(io_error(error)),
         }
         match self.try_wait()? {
             Some(status) if status.success() => Ok(Some(0)),

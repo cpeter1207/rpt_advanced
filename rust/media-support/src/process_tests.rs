@@ -437,7 +437,12 @@ fn pcm_reader_validates_requests_and_defers_errors_after_returned_samples() {
 fn wave_headers_can_be_split_at_every_byte_and_a_nonfinite_first_sample_fails() {
     let format = format_chunk(17);
     let data = f32::INFINITY.to_le_bytes();
-    let bytes = wave(&[(b"JUNK", &[1, 2, 3]), (b"fmt ", &format), (b"data", &data)]);
+    let bytes = wave(&[
+        (b"JUNK", &[]),
+        (b"JUNK", &[1, 2, 3]),
+        (b"fmt ", &format),
+        (b"data", &data),
+    ]);
     let mut header = WaveHeader::new();
     let (prefix, payload) = bytes.split_at(bytes.len() - data.len());
     for (index, byte) in prefix.iter().enumerate() {
@@ -457,17 +462,23 @@ fn wave_headers_can_be_split_at_every_byte_and_a_nonfinite_first_sample_fails() 
 #[test]
 fn child_cleanup_retries_interruption_and_step_poll_defers_it() {
     let mut waits = 0;
-    wait_until_reaped(&mut || {
+    retry_interrupted(|| {
         waits += 1;
         if waits < 3 {
             Err(io::Error::from(io::ErrorKind::Interrupted))
         } else {
             Ok(())
         }
-    });
+    })
+    .unwrap();
     assert_eq!(waits, 3);
 
-    wait_until_reaped(&mut || Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+    assert_eq!(
+        retry_interrupted(|| Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
 
     let mut polls = 0;
     assert_eq!(
@@ -547,6 +558,10 @@ fn stream_yields_output_before_exit_and_reports_failure_after_drain() {
     let mut command = Command::new("sh");
     command.args(["-c", "printf first; sleep 1; printf last"]);
     let mut stream = ChildStream::spawn(&config, &mut command, None, &|| false).unwrap();
+    assert_eq!(
+        stream.receive_stdout(Err(io::Error::from(io::ErrorKind::Interrupted))),
+        Ok(None),
+    );
     let mut bytes = [0; 16];
     assert_eq!(read_bytes(&mut stream, &mut bytes, &|| false).unwrap(), 5);
     assert_eq!(&bytes[..5], b"first");

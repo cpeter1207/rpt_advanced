@@ -2,7 +2,7 @@
 use crate::{
     Config, MediaError,
     abi::{RawStep, STEP_EOF, STEP_FORMAT_READY, STEP_SAMPLES},
-    process::{self, ReaperGuard, reap_process, set_nonblocking},
+    process::{self, ReaperGuard, reap_process, retry_interrupted, set_nonblocking},
 };
 use std::{
     borrow::Cow,
@@ -195,11 +195,8 @@ fn synthesize(
     let same = incompatible
         .as_ref()
         .is_some_and(|excluded| excluded == &stamp);
-    let selected = if same && !probe {
-        amy
-    } else {
-        requested.as_ref()
-    };
+    // A trial model is never recorded as an incompatible installed voice.
+    let selected = if same { amy } else { requested.as_ref() };
     let mut prepare = |model: &Path| {
         job.check(stopping, false)?;
         if worker.is_none() {
@@ -277,6 +274,14 @@ struct Worker {
 
 impl Worker {
     fn start(program: &Path, reaper: Option<crate::ChildReaper>) -> Result<Self, MediaError> {
+        Self::start_with_child_descriptor(program, reaper, claim_child_descriptor)
+    }
+
+    fn start_with_child_descriptor(
+        program: &Path,
+        reaper: Option<crate::ChildReaper>,
+        claim: impl FnOnce(u32) -> io::Result<OwnedFd>,
+    ) -> Result<Self, MediaError> {
         let guard = ReaperGuard::acquire(reaper);
         let mut command = Command::new(program);
         command
@@ -285,21 +290,11 @@ impl Worker {
             .stderr(Stdio::null());
         process::prepare_child_scheduler(&mut command);
         let mut child = command.spawn().map_err(process::io_error)?;
-        // SAFETY: the host reaper is excluded until an exact process descriptor is owned.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
-        if fd < 0 {
+        let Ok(fd) = claim(child.id()) else {
             reap_process(&mut child);
             return Err(MediaError::Io);
-        }
-        // SAFETY: successful pidfd_open returns a fresh owned file descriptor.
-        let process = PidFd {
-            fd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
-            reaper,
         };
-        if wait_pidfd(&process.fd, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT).is_err() {
-            reap_process(&mut child);
-            return Err(MediaError::Io);
-        }
+        let process = PidFd { fd, reaper };
         drop(guard);
         let input = child.stdin.take().ok_or(MediaError::Io)?;
         let output = child.stdout.take().ok_or(MediaError::Io)?;
@@ -422,8 +417,21 @@ impl Drop for PidFd {
     }
 }
 
+/// The caller suspends any other child reaper until the descriptor is validated.
+fn claim_child_descriptor(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open borrows the numeric pid and creates a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful pidfd_open returns a fresh owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    wait_pidfd(&fd, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)?;
+    Ok(fd)
+}
+
 fn wait_pidfd(fd: &OwnedFd, flags: libc::c_int) -> io::Result<()> {
-    loop {
+    retry_interrupted(|| {
         let mut status = MaybeUninit::<libc::siginfo_t>::zeroed();
         // SAFETY: waitid writes into local status storage, using the owned descriptor.
         if unsafe {
@@ -435,13 +443,11 @@ fn wait_pidfd(fd: &OwnedFd, flags: libc::c_int) -> io::Result<()> {
             )
         } == 0
         {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    })
 }
 
 enum Response {
@@ -508,7 +514,61 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn a_failed_worker_thread_leaves_the_session_unavailable() {
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+        let session = Session {
+            sender: Some(sender),
+            owner: None,
+            stopping: Arc::new(AtomicBool::new(false)),
+            program: "Cargo.toml".into(),
+            budget: Duration::from_secs(5),
+        };
+        assert!(matches!(
+            session.open(Path::new("voice.onnx"), "ready", 100, 0),
+            Err(MediaError::Io)
+        ));
+    }
+
+    #[test]
+    fn a_rejected_child_descriptor_reaps_under_one_host_guard() {
+        static DEPTH: AtomicUsize = AtomicUsize::new(0);
+        static MAX_DEPTH: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn acquire() {
+            let depth = DEPTH.fetch_add(1, Ordering::Relaxed) + 1;
+            MAX_DEPTH.fetch_max(depth, Ordering::Relaxed);
+        }
+        extern "C" fn release() {
+            DEPTH.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        assert_eq!(
+            claim_child_descriptor(u32::MAX).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            claim_child_descriptor(std::process::id())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let mut pid = None;
+        let result = Worker::start_with_child_descriptor(
+            Path::new("/bin/cat"),
+            Some(crate::ChildReaper { acquire, release }),
+            |child| {
+                pid = Some(child);
+                claim_child_descriptor(std::process::id())
+            },
+        );
+        assert!(matches!(result, Err(MediaError::Io)));
+        assert!(!Path::new("/proc").join(pid.unwrap().to_string()).exists());
+        assert_eq!(DEPTH.load(Ordering::Relaxed), 0);
+        assert_eq!(MAX_DEPTH.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn pipe_retries_transient_errors_and_observes_terminal_failures() {
@@ -544,19 +604,24 @@ mod tests {
             job.send(Response::Finished(Ok(())), &stopping),
             Err(MediaError::Cancelled),
         );
+        job.cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            job.send(Response::Finished(Ok(())), &stopping),
+            Err(MediaError::Cancelled),
+        );
         job.idle = true;
         assert_eq!(job.send(Response::Finished(Ok(())), &stopping), Ok(()));
-        job.cancelled.store(true, Ordering::Release);
         assert_eq!(job.check(&stopping, false), Err(MediaError::Cancelled));
         assert_eq!(job.check(&stopping, true), Ok(()));
-        assert_eq!(job.send(Response::Finished(Ok(())), &stopping), Ok(()));
         job.cancelled.store(false, Ordering::Release);
+        assert_eq!(job.send(Response::Finished(Ok(())), &stopping), Ok(()));
         job.deadline = Instant::now();
         assert_eq!(
             retry(&job, &stopping, || panic!("read after deadline")),
             Err(MediaError::TimedOut),
         );
         stopping.store(true, Ordering::Release);
+        assert_eq!(job.check(&stopping, true), Err(MediaError::Cancelled));
         assert_eq!(
             job.send(Response::Finished(Ok(())), &stopping),
             Err(MediaError::Cancelled),
@@ -629,7 +694,7 @@ for line in sys.stdin:
     with trace.open("a") as requests:
         print(model.name, os.getpid(), file=requests)
     if model.name == "fallback.onnx":
-        reply = struct.pack("<IIfI", 16000, 1, .25, 0)
+        reply = struct.pack("<IIfI", 16000, 1, .25, 0) if model.is_file() else struct.pack("<I", 0)
     elif text == "crash":
         sys.exit(1)
     elif text == "no frames":
@@ -737,7 +802,16 @@ for line in sys.stdin:
             fresh(&missing_worker, "voice.onnx", "incompatible"),
             (Err(MediaError::Unavailable), false, None)
         );
+        let mut resident = (None, None);
+        assert_eq!(
+            run(&program, "voice.onnx", "incompatible", &mut resident),
+            fallback
+        );
         fs::remove_file(&amy).unwrap();
+        assert_eq!(
+            run(&program, "voice.onnx", "incompatible", &mut resident),
+            (Err(MediaError::Unavailable), true, None)
+        );
         assert_eq!(
             fresh(&program, "voice.onnx", "incompatible"),
             (Err(MediaError::Unavailable), false, None)
