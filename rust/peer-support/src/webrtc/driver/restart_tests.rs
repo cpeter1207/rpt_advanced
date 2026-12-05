@@ -1,6 +1,6 @@
 use super::*;
 use crate::webrtc::{
-    self, CHANNEL_PROTOCOL, ChannelConfig, Direction, Reliability, SdpOffer, SeqNo,
+    self, CHANNEL_PROTOCOL, ChannelConfig, Direction, Reliability, SdpAnswer, SdpOffer, SeqNo,
 };
 
 #[test]
@@ -58,6 +58,34 @@ fn ice_restart_keeps_authenticated_channels_and_rtp_on_the_same_driver() {
             .await
             .expect("original ICE and both DCEP channels");
             let channel_ids = [caller.channels, answerer.channels];
+
+            for omit_fingerprint in [false, true] {
+                let (offer, pending) = caller.restart_offer().unwrap();
+                // A new peer has a different fingerprint from the authenticated association.
+                let (_, answer) = webrtc::accept_offer(Instant::now(), offer).unwrap();
+                let answer = if omit_fingerprint {
+                    let sdp = answer.to_sdp_string();
+                    let without_fingerprint = sdp
+                        .lines()
+                        .filter(|line| !line.starts_with("a=fingerprint:"))
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
+                    SdpAnswer::from_sdp_string(&format!("{without_fingerprint}\r\n")).unwrap()
+                } else {
+                    answer
+                };
+                assert_eq!(
+                    caller
+                        .accept_restart_answer(pending, answer)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert!(caller.connection_state().secure_connected());
+                assert_eq!(caller.channels, channel_ids[0]);
+                assert_eq!(caller.candidate(), old_caller);
+            }
+
             let payload = answerer.opus_payload(mid).unwrap();
             let frame = |sequence, timestamp| {
                 RtpWrite::new(
@@ -182,6 +210,21 @@ fn ice_restart_keeps_authenticated_channels_and_rtp_on_the_same_driver() {
             })
             .await
             .expect("both original channels and RTP operate on the new ICE pair");
+
+            let (offer, superseded) = caller.restart_offer().unwrap();
+            let answer = answerer.accept_restart_offer(&mut basis, offer).unwrap();
+            let _replacement = caller.restart_offer().unwrap();
+            assert_eq!(
+                caller
+                    .accept_restart_answer(superseded, answer)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            let state = caller.connection_state();
+            assert_eq!(state.ice, IceConnectionState::Disconnected);
+            assert!(!state.dtls_authenticated);
+            assert_eq!(caller.channels, [None; 2]);
         });
 }
 
@@ -279,6 +322,11 @@ fn driver_reports_consent_loss_before_returning_disconnected() {
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::NotConnected
+            );
+            assert!(
+                answerer
+                    .restart_offer()
+                    .is_err_and(|error| { error.kind() == io::ErrorKind::InvalidData })
             );
             drop(caller);
         });
