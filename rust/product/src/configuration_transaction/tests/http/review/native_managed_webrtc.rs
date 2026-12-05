@@ -845,6 +845,165 @@ async fn service(
     }
 }
 
+async fn request_talk(
+    talker: &mut Browser,
+    listener: &mut Browser,
+    request: Control,
+) -> (Coordinate, Coordinate) {
+    talker.send(ChannelKind::Control, &request.encode().unwrap());
+    let mut granted = None;
+    service(
+        talker,
+        listener,
+        Duration::from_secs(3),
+        |event| {
+            if let Event::ChannelData(data) = event
+                && let Some(Control::TalkGranted { grant, epoch }) = Control::decode(&data.data)
+            {
+                granted = Some((grant, epoch));
+                return true;
+            }
+            false
+        },
+        |_| false,
+    )
+    .await;
+    granted.expect("current station transport grants transceive")
+}
+
+/// Operate as a browser without access to its own outgoing RTP timestamps.
+async fn exercise_observed_talk(
+    talker: &mut Browser,
+    listener: &mut Browser,
+    voice: &mut TalkMedia,
+    monitor: &mut ListenerAudio,
+    ptt: &Path,
+) {
+    let idle = fs::read(ptt).unwrap();
+    let (grant, epoch) = request_talk(
+        talker,
+        listener,
+        Control::RequestObservedTalk {
+            ice_generation: Coordinate(1),
+        },
+    )
+    .await;
+    let first_stamp = Coordinate(u64::from(RTP_START) + voice.position);
+    let ssrc = voice.send(talker);
+    let mut first = None;
+    service(
+        talker,
+        listener,
+        Duration::from_secs(3),
+        |event| {
+            if let Event::ChannelData(data) = event
+                && let Some(Control::ObservedRtp {
+                    reference,
+                    received_at_ns,
+                }) = Control::decode(&data.data)
+            {
+                first = Some((reference, received_at_ns));
+                return true;
+            }
+            false
+        },
+        |_| false,
+    )
+    .await;
+    let (reference, first_arrival) = first.expect("receiver reports the first observed packet");
+    assert_eq!(reference.binding, talker.binding);
+    assert_eq!((reference.ssrc, reference.epoch), (*ssrc, epoch));
+    assert_eq!(reference.source_sample, first_stamp);
+    assert_eq!(reference.rtp_timestamp, first_stamp);
+    assert_eq!(
+        (
+            reference.time_basis,
+            reference.time_ns,
+            reference.uncertainty_ns
+        ),
+        (None, None, None)
+    );
+    assert_eq!(
+        fs::read(ptt).unwrap(),
+        idle,
+        "observation alone must not key"
+    );
+
+    let mut lease = Lease {
+        grant,
+        epoch,
+        sequence: Coordinate(0),
+        start: Coordinate(first_stamp.0 + u64::from(PACKET_FRAMES)),
+        end: Coordinate(first_stamp.0 + u64::from(PACKET_FRAMES) + OPUS_RATE as u64),
+    };
+    let mut heard = false;
+    let mut refreshed = false;
+    for frame in 0..24 {
+        if frame % 2 == 0 {
+            lease.sequence.0 += 1;
+            talker.send(ChannelKind::Timing, &lease.encode().unwrap());
+            service(
+                talker,
+                listener,
+                Duration::from_millis(3),
+                |_| false,
+                |event| {
+                    heard |= monitor.heard(event, TONE_HZ);
+                    false
+                },
+            )
+            .await;
+        }
+        voice.send(talker);
+        service(
+            talker,
+            listener,
+            PACKET_INTERVAL,
+            |event| {
+                if let Event::ChannelData(data) = event
+                    && let Some(Control::ObservedRtp {
+                        reference,
+                        received_at_ns,
+                    }) = Control::decode(&data.data)
+                {
+                    assert_eq!((reference.ssrc, reference.epoch), (*ssrc, epoch));
+                    assert!(reference.rtp_timestamp.0 > first_stamp.0);
+                    assert!(received_at_ns.0 > first_arrival.0);
+                    refreshed = true;
+                }
+                false
+            },
+            |event| {
+                heard |= monitor.heard(event, TONE_HZ);
+                false
+            },
+        )
+        .await;
+    }
+    assert!(
+        heard,
+        "the monitoring peer heard media admitted by its observed capture range"
+    );
+    assert!(
+        refreshed,
+        "the receiver refreshed the coordinate while the lease remained active"
+    );
+    assert_eq!(fs::read(ptt).unwrap().last(), Some(&b'1'));
+    talker.send(
+        ChannelKind::Control,
+        &Control::ReleaseTalk { grant, epoch }.encode().unwrap(),
+    );
+    service(
+        talker,
+        listener,
+        Duration::from_millis(180),
+        |_| false,
+        |_| false,
+    )
+    .await;
+    assert_eq!(fs::read(ptt).unwrap().get(idle.len()..), Some(&b"10"[..]));
+}
+
 async fn exercise_transceive(
     client: &Client<'_>,
     station: &str,
@@ -878,32 +1037,14 @@ async fn exercise_transceive(
     assert_eq!(idle_trace.last(), Some(&b'0'));
 
     let ssrc = voice.send(&mut talker);
-    talker.send(
-        ChannelKind::Control,
-        &Control::RequestTalk {
-            ice_generation: Coordinate(1),
-        }
-        .encode()
-        .unwrap(),
-    );
-    let mut granted = None;
-    service(
+    let (grant, epoch) = request_talk(
         &mut talker,
         &mut listener,
-        Duration::from_secs(3),
-        |event| {
-            if let Event::ChannelData(data) = event
-                && let Some(Control::TalkGranted { grant, epoch }) = Control::decode(&data.data)
-            {
-                granted = Some((grant, epoch));
-                return true;
-            }
-            false
+        Control::RequestTalk {
+            ice_generation: Coordinate(1),
         },
-        |_| false,
     )
     .await;
-    let (grant, epoch) = granted.expect("current station transport grants transceive");
     talker.send(
         ChannelKind::Control,
         &Control::Anchor {
@@ -1091,6 +1232,7 @@ async fn exercise_transceive(
         .await;
     }
     assert_eq!(fs::read(ptt).unwrap(), expired);
+    exercise_observed_talk(&mut talker, &mut listener, &mut voice, &mut listen_pcm, ptt).await;
 
     // Keep both sessions attached after the voice lease and play local public telemetry.
     let reply = operation(
