@@ -180,9 +180,7 @@ impl Drop for ProductRuntime {
             // A failed stop may still have callbacks into host state and provider code.
             // Retain both rather than unloading code under live callbacks.
             std::mem::forget(self.host.take());
-            if let Some(providers) = self.providers.take() {
-                std::mem::forget(providers);
-            }
+            std::mem::forget(self.providers.take());
         }
     }
 }
@@ -272,6 +270,36 @@ mod tests {
         assert_eq!(runtime.service_exit(), None);
         runtime.stop = reject;
         assert_eq!(runtime.stop(), Ok(()));
+    }
+
+    #[test]
+    fn dropping_each_live_runtime_attempts_stop_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static STOPS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn stop_once() -> i32 {
+            if STOPS.fetch_add(1, Ordering::Relaxed) == 0 {
+                return -1;
+            }
+            0
+        }
+
+        let runtime = || ProductRuntime {
+            service_request: None,
+            reload: reject,
+            reload_poll: reject,
+            stop: stop_once,
+            host: Some(HostServicesOwner::new(None).unwrap()),
+            providers: Some(Box::new(
+                crate::providers::ProviderSet::load_selected(None, |_| false).unwrap(),
+            )),
+            product_stopped: false,
+        };
+        drop(runtime());
+        assert_eq!(STOPS.load(Ordering::Relaxed), 1);
+        drop(runtime());
+        assert_eq!(STOPS.load(Ordering::Relaxed), 2);
     }
 
     #[cfg(target_os = "linux")]
