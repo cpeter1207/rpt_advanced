@@ -894,6 +894,7 @@ mod tests {
             json!([]),
             json!([null]),
             json!([{"action":"unknown"}]),
+            json!([{"action":"pause","enabled":true}]),
         ] {
             let port = json!({"mappings":{"":{},"not_an_object":false},
                 "macros":{"morning":{"actions":invalid,"unknown":true}}});
@@ -931,5 +932,21 @@ mod tests {
             CommandLanguage::resolve(&json!({"macros":{"":{}}}), &json!({})).err(),
             Some(LanguageError::Incomplete)
         );
+        assert_eq!(
+            CommandLanguage::resolve(&json!({"macros":{"missing":false}}), &json!({})).err(),
+            Some(LanguageError::Incomplete)
+        );
+        let accepted = CommandLanguage::resolve(
+            &site,
+            &json!({"macros":{"morning":{
+                "actions":[{"action":"pause","unknown":true}]
+            }}}),
+        )
+        .unwrap();
+        assert_eq!(
+            accepted.local[1]["macros"]["morning"]["actions"],
+            json!([{"action":"pause"}])
+        );
+        assert!(accepted.warnings.contains(&LanguageWarning::Unknown));
     }
 }

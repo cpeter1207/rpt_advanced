@@ -337,6 +337,14 @@ mod tests {
         let cases: &[(Value, &[&str])] = &[
             (json!({"action":"phone_attach"}), &["phone"]),
             (
+                json!({"action":"phone_dial","parameter":"15550100"}),
+                &["receiver", "management"],
+            ),
+            (
+                json!({"action":"disconnect_all","link_type":"echolink"}),
+                &["management"],
+            ),
+            (
                 json!({"action":"phone_session","operation":"retire"}),
                 &["phone"],
             ),

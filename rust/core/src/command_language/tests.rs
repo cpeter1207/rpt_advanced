@@ -620,6 +620,72 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
         requires_grant: false,
         authorization: None,
     };
+    for digits in ["*651", "*699717"] {
+        let match_ = lang.match_completed(digits).unwrap();
+        assert!(match_.mapping.radio());
+        assert_eq!(
+            match_.admit(&ctx, false, false, false).err(),
+            Some(ActionError::SourceOnly)
+        );
+        assert!(match_.admit(&ctx, false, true, false).is_ok());
+    }
+    let read = lang.match_completed("*70").unwrap();
+    assert!(!read.mapping.radio());
+    assert!(read.admit(&ctx, false, false, false).is_ok());
+
+    let pad = lang.match_completed("*82").unwrap();
+    assert!(matches!(
+        pad.admit(&ctx, false, true, false).unwrap().action,
+        Action::PadTest
+    ));
+    assert_eq!(
+        pad.admit(&ctx, false, true, true).err(),
+        Some(ActionError::SourceOnly)
+    );
+    let unlock = lang.match_completed("*8001234").unwrap();
+    assert!(unlock.admit(&ctx, false, true, false).is_ok());
+    for digits in ["*800", "*8001234", "*8011234"] {
+        assert_eq!(
+            lang.match_completed(digits)
+                .unwrap()
+                .admit(&ctx, false, true, true)
+                .err(),
+            Some(ActionError::SourceOnly)
+        );
+    }
+    assert!(
+        lang.match_completed("*801")
+            .unwrap()
+            .admit(&ctx, false, true, true)
+            .is_ok()
+    );
+    let maintenance = Mapping::prepare(
+        "maintenance",
+        &json!({
+            "action":"radio_maintenance","operation":"status","command":"D","protected":false
+        }),
+    )
+    .unwrap();
+    let request = Completed {
+        mapping: &maintenance,
+        parameter: "",
+    };
+    assert_eq!(
+        request.admit(&ctx, false, true, false).err(),
+        Some(ActionError::SourceOnly)
+    );
+    let mut maintenance_host = ctx.clone();
+    maintenance_host.source = CommandSource::Host;
+    assert!(request.admit(&maintenance_host, false, true, false).is_ok());
+    assert_eq!(
+        pad.admit(&maintenance_host, false, true, false).err(),
+        Some(ActionError::SourceOnly)
+    );
+    assert_eq!(
+        unlock.admit(&maintenance_host, false, true, false).err(),
+        Some(ActionError::SourceOnly)
+    );
+    drop(maintenance_host);
     {
         let revision = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let mut user = ctx.clone();
@@ -669,6 +735,8 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
         ResourceScope::Site("11111111-1111-4111-8111-111111111111".parse().unwrap());
     let connect = prepare_macro_action(&json!({"action":"connect","parameter":"1"})).unwrap();
     assert!(connect.admit(&without_port, true).is_err());
+    let pause = prepare_macro_action(&json!({"action":"pause"})).unwrap();
+    assert!(pause.admit(&without_port, false).is_ok());
     assert!(
         lang.match_completed("*31")
             .unwrap()
@@ -703,6 +771,8 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
         ParameterOrigin::Typed
     );
     let mut budget = MacroBudget::start(lang.clone(), admitted.context.clone(), 10);
+    assert_eq!(budget.context().owner, admitted.context.owner);
+    assert_eq!(budget.language().limits.max_actions, 2);
     assert!(budget.resume(true, 13).is_ok());
     assert_eq!(budget.resume(false, 13), Err(MacroOutcome::Cancelled));
     assert_eq!(budget.resume(true, 13), Err(MacroOutcome::Cancelled));
@@ -1311,6 +1381,33 @@ fn explicit_runtime_options_select_the_authored_link_and_fan_operations() {
         prepare_runtime_action(&invalid_digit).err(),
         Some(ActionError::Field("digit"))
     );
+}
+
+#[test]
+fn interface_commands_report_unsupported_operations_and_pin_values() {
+    for (body, field) in [
+        (
+            json!({"action":"radio_maintenance","operation":"unsupported"}),
+            "operation",
+        ),
+        (
+            json!({"action":"interface_control","operation":"unsupported"}),
+            "operation",
+        ),
+        (
+            json!({"action":"interface_control","operation":"write_pin","pin":{"domain":"unknown","pin":2},"state":"on"}),
+            "pin",
+        ),
+        (
+            json!({"action":"interface_control","operation":"write_pin","pin":{"domain":"parallel","pin":2},"state":"unknown"}),
+            "state",
+        ),
+    ] {
+        assert_eq!(
+            prepare_runtime_action(&body).err(),
+            Some(ActionError::Field(field))
+        );
+    }
 }
 
 #[test]
