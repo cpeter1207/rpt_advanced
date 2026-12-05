@@ -149,6 +149,11 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
         &format!("{port}radio/"),
         json!({"duplex_mode":"full"}),
     );
+    put(
+        &client,
+        &format!("{port}tx/signaling/"),
+        json!({"ptt":{"source":"radio_interface_gpio"}}),
+    );
     // The same synthetic mailbox and PIN used by the in-process incoming success fixture.
     edit(
         &client,
@@ -317,16 +322,28 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
                         && call["call_id"].is_string()
                 }) && client.get(&peers).body["_embedded"]["item"] == json!([]);
                 caller.digits("741#1234#");
-
+                let authenticated_privately = caller.during(true, || {
+                    live_status::wait_for(&client, &calls, |doc| {
+                        let call = &doc["_embedded"]["item"][0];
+                        call["phase"] == "authenticated" && call["attached"] == false
+                    })
+                });
+                assert!(
+                    authenticated_privately,
+                    "mailbox login must keep the caller private before Reverse Patch"
+                );
+                caller.digits("*3#");
+                let initially_muted = caller.during(true, || {
+                    live_status::wait_for(&client, &calls, |doc| {
+                        let call = &doc["_embedded"]["item"][0];
+                        call["attached"] == true
+                            && call["phase"] == "attached"
+                            && call["muted"] == true
+                            && call["active"] == false
+                    })
+                });
                 // The independent station tone must arrive while this caller is still muted.
                 let station_to_phone = caller.fresh_station_audio();
-                let initially_muted = live_status::wait_for(&client, &calls, |doc| {
-                    let call = &doc["_embedded"]["item"][0];
-                    call["attached"] == true
-                        && call["phase"] == "attached"
-                        && call["muted"] == true
-                        && call["active"] == false
-                });
                 assert!(
                     fs::read_to_string(&witness).unwrap().is_empty(),
                     "caller tone witness was already set"

@@ -17,6 +17,7 @@ CASES = (
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
     "standalone-managed-phone-dial",
+    "standalone-managed-phone-incoming",
 )
 PROVIDERS = (
     ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
