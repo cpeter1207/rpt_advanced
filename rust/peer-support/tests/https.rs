@@ -182,12 +182,13 @@ fn send_status(client: &mut Client, host: &str, other: &str) {
     send(client, request.as_bytes()).unwrap();
 }
 
-fn status_socket(mut client: Client) -> StatusSocket {
+fn status_upgrade(client: &mut Client) -> Option<String> {
     let mut line = String::new();
     client.read_line(&mut line).unwrap();
     assert_eq!(line.split_whitespace().nth(1), Some("101"));
     let mut found = false;
     let mut negotiated = false;
+    let mut extension = None;
     loop {
         line.clear();
         assert!(client.read_line(&mut line).unwrap() > 0);
@@ -203,8 +204,16 @@ fn status_socket(mut client: Client) -> StatusSocket {
             assert_eq!(value.trim(), "rptadv.status.v1");
             negotiated = true;
         }
+        if name.eq_ignore_ascii_case("sec-websocket-extensions") {
+            assert!(extension.replace(value.trim().to_owned()).is_none());
+        }
     }
     assert!(found && negotiated);
+    extension
+}
+
+fn status_socket(mut client: Client) -> StatusSocket {
+    assert!(status_upgrade(&mut client).is_none());
     let initial = client.buffer().to_vec();
     WebSocket::from_partially_read(client.into_inner(), initial, Role::Client, None)
 }
@@ -222,6 +231,70 @@ fn expect_close(client: &mut StatusSocket, expected: CloseCode) {
 
 fn meter(key: &str, value: Value) -> StatusMeter {
     StatusMeter::new(key.into(), Arc::new(value))
+}
+
+#[test]
+fn status_stream_negotiates_independent_compressed_frames_over_tls() {
+    use flate2::{Decompress, FlushDecompress};
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame, FrameSocket,
+        coding::{Control, Data, OpCode},
+    };
+
+    let pki = Pki::new();
+    let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
+    let mut conn = connect(
+        listener.local_addr(),
+        pki.client("backend", Some("cli")),
+        "localhost",
+    );
+    send_status(
+        &mut conn,
+        "localhost",
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits; server_max_window_bits=\"15\"\r\n",
+    );
+    let admitted = claim(&mut inbox);
+    let (_publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), None);
+    let page = |index, complete| {
+        json!({
+            "state_cursor":"20", "page_index":index, "complete":complete,
+            "ports": vec![json!({"name":"Repeater", "receiver":{"cos":false,"ctcss":false}}); 32],
+        })
+    };
+    let pages = vec![page(0, false), page(1, true)];
+    stream.set_snapshot_pages(pages.clone());
+    admitted.respond_status_stream(stream);
+    assert_eq!(
+        status_upgrade(&mut conn).as_deref(),
+        Some("permessage-deflate; server_no_context_takeover; server_max_window_bits=15")
+    );
+    let buffered = conn.buffer().to_vec();
+    let mut frames = FrameSocket::from_partially_read(conn.into_inner(), buffered);
+    for (index, expected) in pages.into_iter().enumerate() {
+        let frame = frames.read(Some(8 * 1024)).unwrap().unwrap();
+        let header = frame.header();
+        assert!(header.is_final && header.rsv1);
+        assert_eq!(header.opcode, OpCode::Data(Data::Text));
+        let mut compressed = frame.into_payload().to_vec();
+        assert!(compressed.len() < serde_json::to_vec(&expected).unwrap().len());
+        compressed.extend([0, 0, 255, 255]);
+        let mut decompress = Decompress::new(false);
+        let mut output = Vec::with_capacity(8 * 1024);
+        decompress
+            .decompress_vec(&compressed, &mut output, FlushDecompress::Sync)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap(),
+            json!({"type":"snapshot","boot_id":"boot","seq":(index+1).to_string(),"data":expected})
+        );
+    }
+    let mut ping = Frame::ping(&b"ping"[..]);
+    ping.header_mut().mask = Some([0x12, 0x34, 0x56, 0x78]);
+    frames.send(ping).unwrap();
+    let pong = frames.read(Some(125)).unwrap().unwrap();
+    assert!(!pong.header().rsv1);
+    assert_eq!(pong.header().opcode, OpCode::Control(Control::Pong));
+    assert_eq!(&pong.into_payload()[..], b"ping");
 }
 
 #[test]
