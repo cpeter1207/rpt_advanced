@@ -42,7 +42,7 @@ DIST_FILES += tests/managed_station_fixture/audio.c tests/managed_station_fixtur
 DIST_FILES += repeater-management.schema.json
 
 .PHONY: all rust-build standalone-build standalone-check standalone-install artifacts quality lint static-analysis docs dependency-boundary product-surface product-abi-check rust-quality rust-check rust-coverage loader-check loader-coverage check coverage install install-check integration dist distcheck platform-verify ci clean
-.PHONY: coverage-install-check coverage-integration
+.PHONY: coverage-install-check coverage-integration sip-adapter-check
 # The small loader must reflect directory overrides even when Rust DSOs are unchanged.
 .PHONY: build/app_rpt_advanced.so
 .PHONY: install-jitter-development jitter-ring-check radio-interlock-check
@@ -226,6 +226,11 @@ build/test_site_hwmon_abi: tests/test_site_hwmon_abi.c rust/hwmon-adapter/includ
 site-hwmon-check: build/test_site_hwmon_abi build/librptadv_hwmon_adapter.so.1
 	./build/test_site_hwmon_abi "$(CURDIR)/build/librptadv_hwmon_adapter.so.1"
 
+sip-adapter-check: build/librptadv_sip_adapter.so.2
+	@set -e; for fixture in registration calls outgoing; do \
+		$(TEST_ENV) PYTHONDONTWRITEBYTECODE=1 python3 -u "tests/test_sip_$$fixture.py" "$(abspath $<)"; \
+	done
+
 loader-check: build/test_loader
 	./build/test_loader
 
@@ -337,7 +342,7 @@ integration coverage-integration platform-verify: export RPT_ADVANCED_LIBDIR = $
 
 integration: install-check
 coverage-integration: coverage-install-check
-integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixture/libusbradioplus_asterisk.so.1 site-gpio-check site-hwmon-check
+integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixture/libusbradioplus_asterisk.so.1 site-gpio-check site-hwmon-check sip-adapter-check
 	install -m 0755 build/chan_rpt_fixture.so build/stage$(asteriskmoddir)/
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_rust_asterisk_lifecycle.py
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_asterisk_integration.py
