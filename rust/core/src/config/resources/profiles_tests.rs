@@ -481,7 +481,12 @@ fn phone_patch_uses_context_vad_and_independent_playout_timing() {
             "dtmf_inactivity_timeout_ms":4000
         }),
     );
-    let other_phone = section(3, port(SECOND), ResourceKind::PhonePatch, json!({}));
+    let other_phone = section(
+        3,
+        port(SECOND),
+        ResourceKind::PhonePatch,
+        json!({"provider":{"username":"operator\nname"}}),
+    );
     let phone_id = local_phone.0.id;
     let profiles = resolve(&[site_phone, local_phone, other_phone]).unwrap();
     let first = profiles
@@ -506,6 +511,7 @@ fn phone_patch_uses_context_vad_and_independent_playout_timing() {
         })
     );
     assert!(second.settings.provider.account_identity().is_none());
+    assert!(second.settings.provider.username.is_none());
     assert_eq!(
         first.settings.playout_destination,
         PhonePlayoutDestination::LocalAndLinks
@@ -858,6 +864,11 @@ fn ownership_allows_shared_iax_port_but_rejects_ambiguous_active_bindings() {
         ProtocolProfileProblem::DuplicateAllStarLinkNode
     );
     assert_eq!((error.other, error.resource), (first.0, duplicate.0));
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate AllStarLink node number")
+    );
 
     let first = echo(3, port(FIRST), 123456, "N0ABC", 5198);
     let duplicate = echo(4, port(SECOND), 123456, "N1ABC", 5200);
@@ -866,6 +877,11 @@ fn ownership_allows_shared_iax_port_but_rejects_ambiguous_active_bindings() {
         error.problem,
         ProtocolProfileProblem::DuplicateEchoLinkAccount
     );
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate EchoLink account identity")
+    );
     let shared = echo(4, port(SECOND), 654321, "N1ABC", 5199);
     let error = resolve(&[first.clone(), shared]).unwrap_err();
     assert_eq!(
@@ -873,6 +889,11 @@ fn ownership_allows_shared_iax_port_but_rejects_ambiguous_active_bindings() {
         ProtocolProfileProblem::EchoLinkEndpointConflict
     );
     assert!(!error.to_string().contains("5199"));
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting EchoLink transport endpoint")
+    );
     let separate = echo(4, port(SECOND), 654321, "N1ABC", 5200);
     resolve(&[first, separate]).unwrap();
 }
@@ -947,6 +968,31 @@ fn echo_directory_rejects_delimiters_introduced_by_host_normalization() {
         json!({"name":"Retained station"})
     );
     assert_echo_host_fallback(binding, &profiles, "directory_servers");
+}
+
+#[test]
+fn echo_directory_rejects_blank_entries_and_commas_without_discarding_siblings() {
+    for entry in ["  ", "first.example.net,second.example.net"] {
+        let (binding, profiles) = inherited_echo_hosts(json!({
+            "directory_servers":[entry], "aprs_server":"",
+            "timing":{"heartbeat_interval_ms":15000}, "rx":{"gain_db":-2}
+        }));
+        let settings = &profiles
+            .port(id(FIRST))
+            .unwrap()
+            .echolink
+            .as_ref()
+            .unwrap()
+            .settings;
+        assert_eq!(
+            settings.directory_servers,
+            ["primary.example.net", "backup.example.net"]
+        );
+        assert!(settings.aprs_server.is_empty());
+        assert_eq!(settings.heartbeat_interval_ms, 15000);
+        assert_eq!(settings.receive_gain_db, -2.0);
+        assert_echo_host_fallback(binding, &profiles, "directory_servers");
+    }
 }
 
 fn overlong_canonical_host() -> String {

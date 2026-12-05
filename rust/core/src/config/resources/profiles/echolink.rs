@@ -171,47 +171,57 @@ pub(super) fn resolve(
         warnings,
     );
     let mut normalized_text = BTreeMap::new();
-    for path in [
-        &["enabled"][..],
-        &["callsign"],
-        &["node_number"],
-        &["name"],
-        &["location"],
-        &["email"],
-        &["status_message"],
-        &["latitude"],
-        &["longitude"],
-        &["frequency_mhz"],
-        &["tone_hz"],
-        &["power_w"],
-        &["antenna_height_m"],
-        &["antenna_gain_db"],
-        &["antenna_direction_deg"],
-        &["timing", "heartbeat_interval_ms"],
-        &["timing", "heartbeat_timeout_ms"],
-        &["timing", "connect_timeout_ms"],
-        &["timing", "directory_timeout_ms"],
-        &["timing", "registration_refresh_ms"],
-        &["timing", "directory_refresh_ms"],
-        &["timing", "directory_retry_ms"],
-        &["timing", "directory_freshness_ms"],
-        &["rx", "gain_db"],
-        &["tx", "gain_db"],
-        &["announcement"],
-        &["telemetry"],
-        &["telemetry_dynamic"],
-        &["transport"],
-        &["bind_address"],
-        &["audio_port"],
-        &["allow"],
-        &["deny"],
-    ] {
-        let field = match path {
-            ["rx", _] => "receive_gain_db",
-            ["tx", _] => "transmit_gain_db",
-            [.., field] => *field,
-            [] => unreachable!("known field paths"),
-        };
+    const FLAT_FIELDS: &[&str] = &[
+        "enabled",
+        "callsign",
+        "node_number",
+        "name",
+        "location",
+        "email",
+        "status_message",
+        "latitude",
+        "longitude",
+        "frequency_mhz",
+        "tone_hz",
+        "power_w",
+        "antenna_height_m",
+        "antenna_gain_db",
+        "antenna_direction_deg",
+        "announcement",
+        "telemetry",
+        "telemetry_dynamic",
+        "transport",
+        "bind_address",
+        "audio_port",
+        "allow",
+        "deny",
+    ];
+    let nested_fields = [
+        (
+            "heartbeat_interval_ms",
+            &["timing", "heartbeat_interval_ms"][..],
+        ),
+        ("heartbeat_timeout_ms", &["timing", "heartbeat_timeout_ms"]),
+        ("connect_timeout_ms", &["timing", "connect_timeout_ms"]),
+        ("directory_timeout_ms", &["timing", "directory_timeout_ms"]),
+        (
+            "registration_refresh_ms",
+            &["timing", "registration_refresh_ms"],
+        ),
+        ("directory_refresh_ms", &["timing", "directory_refresh_ms"]),
+        ("directory_retry_ms", &["timing", "directory_retry_ms"]),
+        (
+            "directory_freshness_ms",
+            &["timing", "directory_freshness_ms"],
+        ),
+        ("receive_gain_db", &["rx", "gain_db"]),
+        ("transmit_gain_db", &["tx", "gain_db"]),
+    ];
+    let fields = FLAT_FIELDS
+        .iter()
+        .map(|field| (*field, std::slice::from_ref(field)))
+        .chain(nested_fields);
+    for (field, path) in fields {
         let relevant = match field {
             "bind_address" | "audio_port" => !is_proxy,
             _ => true,

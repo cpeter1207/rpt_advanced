@@ -49,12 +49,15 @@ fn private_identity_uses_complete_normalized_account_and_registry_owner() {
         &[(mailbox, PortKey::new("001"))],
     )
     .unwrap();
-    for complete in [true, false] {
+    for (complete, protocol) in [(true, "sip"), (true, "iax2"), (false, "sip")] {
         let docs = rows
             .iter()
             .map(|(b, body)| {
                 let mut envelope =
                     json!({"id":b.id.to_string(),"kind":b.kind.as_str(),"configuration":body});
+                if b.kind == ResourceKind::PhonePatch {
+                    envelope["configuration"]["provider"]["protocol"] = json!(protocol);
+                }
                 if b.kind == ResourceKind::Mailbox {
                     envelope["key"] = json!("001");
                     if !complete {
@@ -90,11 +93,51 @@ fn private_identity_uses_complete_normalized_account_and_registry_owner() {
                 json!(["N0TEST-R", 42, ["a.example", "b.example"]]),
             ),
             (3, Proxy, json!(["N0TEST-R", 42, "p.example", 8101])),
-            (4, Phone, json!(["sip", "s.example", 5060, "Exact"])),
+            (4, Phone, json!([protocol, "s.example", 5060, "Exact"])),
             (5, Pin, json!(["001"])),
         ] {
             assert_eq!(owners[&(id(n), slot)].affinity, Some(account));
         }
         assert_eq!(owners[&(id(3), Proxy)].parent, Some(id(2)));
     }
+}
+
+#[test]
+fn echo_directory_compatibility_requires_a_complete_matching_account() {
+    let id = "929e52be-6854-4c46-85f2-000000000002".parse().unwrap();
+    let official: Vec<_> = OFFICIAL_DIRECTORY_POOL.split(',').collect();
+    let owner = CredentialOwner {
+        binding: ResourceBinding {
+            id,
+            scope: ResourceScope::Site(id),
+            kind: ResourceKind::Echolink,
+        },
+        parent: None,
+        affinity: Some(json!(["N0TEST-R", 42, official])),
+    };
+    let previous = json!([
+        "N0TEST-R",
+        42,
+        ["servers.echolink.org", "backup.echolink.org"]
+    ]);
+    assert!(owner.matches_affinity(CredentialSlot::Directory, &previous));
+    assert!(!owner.matches_affinity(CredentialSlot::Proxy, &previous));
+    for invalid in [
+        json!(["N0TEST-R", 42]),
+        json!(["N0TEST-R", 42, ["directory.example.org"]]),
+        json!(["N0TEST-R", 42, "servers.echolink.org,backup.echolink.org"]),
+        json!([
+            "N0TEST-R",
+            43,
+            ["servers.echolink.org", "backup.echolink.org"]
+        ]),
+        json!([
+            "N1TEST-R",
+            42,
+            ["servers.echolink.org", "backup.echolink.org"]
+        ]),
+    ] {
+        assert!(!owner.matches_affinity(CredentialSlot::Directory, &invalid));
+    }
+    assert_eq!(format!("{owner:?}"), "CredentialOwner(..)");
 }
