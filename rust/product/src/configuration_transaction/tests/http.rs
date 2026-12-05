@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -415,20 +415,26 @@ impl Client<'_> {
             }
             c.arg("--header").arg(format!("{k}: {v}"));
         }
-        if let Some(v) = body {
-            c.arg("--header")
+        c.arg(format!("https://localhost:{}{path}", self.port));
+        let output = if let Some(body) = body {
+            let mut curl = c
+                .arg("--header")
                 .arg(if method == "PATCH" {
                     "Content-Type: application/json-patch+json"
                 } else {
                     "Content-Type: application/hal+json"
                 })
-                .arg("--data-binary")
-                .arg(v.to_string());
-        }
-        let output = c
-            .arg(format!("https://localhost:{}{path}", self.port))
-            .output()
-            .unwrap();
+                .args(["--data-binary", "@-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            serde_json::to_writer(curl.stdin.take().unwrap(), body).unwrap();
+            curl.wait_with_output().unwrap()
+        } else {
+            c.output().unwrap()
+        };
         assert!(output.status.success(), "curl transport failed");
         let boundary = output
             .stdout

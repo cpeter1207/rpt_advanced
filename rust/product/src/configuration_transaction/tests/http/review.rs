@@ -1017,11 +1017,23 @@ fn speech_voices(client: &Client<'_>) {
     let member = &start.headers["location"];
     let initial_tag = &start.headers["etag"];
     assert_eq!(start.body["ready"], false);
-    let chunk = |offset, data| json!([{"op":"test","path":"/offset","value":offset},{"op":"add","path":"/chunk","value":data}]);
+    let chunk = |offset, data: &str| json!([{"op":"test","path":"/offset","value":offset},{"op":"add","path":"/chunk","value":data}]);
     let mut wrong_path = chunk(0, "YWJj");
     wrong_path[1]["path"] = json!("/model");
     for invalid in [json!([]), wrong_path, chunk(0, "not-base64")] {
         assert_eq!(client.edit("PATCH", member, Some(&invalid)).code, 422);
+    }
+    // The last unpadded quartet at the encoded size limit decodes one byte
+    // beyond the chunk cap. Check both limits over the ordinary HAL endpoint.
+    let encoded_limit = (512 * 1024_usize).div_ceil(3) * 4;
+    for size in [encoded_limit, encoded_limit + 4] {
+        let oversized = "A".repeat(size);
+        assert_eq!(
+            client
+                .edit("PATCH", member, Some(&chunk(0, &oversized)))
+                .code,
+            413
+        );
     }
     assert_eq!(
         client.edit("PATCH", member, Some(&chunk(1, "YWJj"))).code,
