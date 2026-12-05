@@ -561,11 +561,21 @@ fn parrot_report_is_omitted_when_no_speech_model_is_configured() {
 
 #[test]
 fn config_failures_convert_to_the_runtime_error_boundary() {
-    let error = crate::config::NodeId::new("").unwrap_err();
-    assert_eq!(
-        RuntimeError::from(error.clone()),
-        RuntimeError::Config(error)
-    );
+    use crate::config::NodeId;
+
+    let maximum = "a".repeat(63);
+    for value in ["radio-a", maximum.as_str()] {
+        assert_eq!(NodeId::new(value).unwrap().as_str(), value);
+    }
+    let overlong = "a".repeat(64);
+    for value in ["", "radio a", "[radio]", overlong.as_str()] {
+        let error = NodeId::new(value).unwrap_err();
+        assert!(error.to_string().contains("invalid node identity"));
+        assert_eq!(
+            RuntimeError::from(error.clone()),
+            RuntimeError::Config(error)
+        );
+    }
 }
 
 #[test]

@@ -460,6 +460,19 @@ fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
     assert!(!display.contains("secret"));
     assert_eq!(finished.display_text(), None);
 
+    let unlabeled = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
+        .unwrap()
+        .with_display_text(" \n\t");
+    assert!(control.queue_prepared_status(unlabeled));
+    node.process_audio(false, false, &[], &mut audio);
+    let queued = control.take_telemetry_observation().unwrap();
+    let started = control.take_telemetry_observation().unwrap();
+    let finished = control.take_telemetry_observation().unwrap();
+    assert_eq!(queued.phase, TelemetryPhase::Queued);
+    assert_eq!(started.phase, TelemetryPhase::Started);
+    assert_eq!(started.display_text(), None);
+    assert_eq!(finished.phase, TelemetryPhase::Finished);
+
     let private = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
         .unwrap()
         .with_display_text("unpublished voice menu")

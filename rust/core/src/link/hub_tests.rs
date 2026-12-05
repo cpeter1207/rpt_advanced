@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn peer_identity_keeps_operator_aliases_separate_from_private_addresses() {
+    use crate::link::{IdentityError, PeerIdentity, ProtocolId};
+
+    assert!(PeerIdentity::matches_protocol(
+        "506315",
+        Some(ProtocolId::AllStarLink)
+    ));
+    assert!(PeerIdentity::matches_protocol(
+        "3009999",
+        Some(ProtocolId::EchoLink)
+    ));
+    for protocol in [ProtocolId::Phone, ProtocolId::WebRtc] {
+        assert!(!PeerIdentity::matches_protocol("506315", Some(protocol)));
+    }
+
+    let address = "abcdef12-3456-7890-abcd-ef1234567890";
+    let binding = uuid::Uuid::parse_str(address).unwrap();
+    let peer = PeerIdentity::mute_target(&format!("webrtc:{address}")).unwrap();
+    assert_eq!(peer.webrtc_binding(), Some(binding));
+    assert_eq!(peer.wire_identity(), address);
+    assert_eq!(peer.operator_alias(), None);
+    for invalid in [
+        "webrtc:invalid".into(),
+        format!("webrtc:{}", address.to_uppercase()),
+    ] {
+        assert_eq!(PeerIdentity::mute_target(&invalid), Err(IdentityError));
+    }
+}
+
+#[test]
 fn egress_wire_topology_is_bounded_without_truncating_local_status() {
     let mut hub = LinkManager::new("1000").unwrap();
     for node in 2000..3000 {

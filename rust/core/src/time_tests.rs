@@ -28,6 +28,12 @@ fn time_formatting_covers_clock_boundaries_and_readable_errors() {
 
     assert_eq!(TimeFormat::try_from(12), Ok(TimeFormat::TwelveHour));
     assert_eq!(TimeFormat::try_from(24), Ok(TimeFormat::TwentyFourHour));
+    assert_eq!(TimeFormat::TwelveHour.clock(0, 5).unwrap(), "12:05 AM");
+    assert_eq!(TimeFormat::TwentyFourHour.clock(0, 5).unwrap(), "00:05");
+    assert_eq!(
+        TimeFormat::TwentyFourHour.clock(24, 0),
+        Err(TimeAnnouncementError::InvalidTime)
+    );
     let format_error = TimeFormat::try_from(8).unwrap_err();
     assert_eq!(format_error.to_string(), "invalid time announcement format");
     let hour_error = TimeAnnouncement::format(-1, 0, TimeFormat::TwelveHour, &catalog).unwrap_err();

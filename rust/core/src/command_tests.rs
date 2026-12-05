@@ -149,6 +149,10 @@ fn validated_mappings_and_errors_preserve_operator_diagnostics() {
         CommandMapError::AmbiguousPrefix.to_string(),
         "ambiguous command prefix"
     );
+    assert_eq!(
+        CommandMapError::UnknownAction.to_string(),
+        "unknown command action"
+    );
 }
 
 fn mappings() -> Vec<CommandMapping> {

@@ -100,6 +100,7 @@ fn site_alarm_ack_reset_repeat() {
     assert_eq!(state.advance(0, &analog(15.0)), vec![AlarmEvent::Trip]);
     assert!(state.advance(99, &analog(15.0)).is_empty());
     assert_eq!(state.advance(100, &analog(15.0)), vec![AlarmEvent::Repeat]);
+    assert_eq!(AlarmEvent::Repeat.message_field(), "repeat_message");
     state.acknowledge();
     assert!(state.advance(200, &analog(15.0)).is_empty());
     assert!(state.reset().is_err());
