@@ -304,6 +304,9 @@ fn with_running_asl(operation: impl FnOnce(&ffi::rptadv_asl_admission_v1)) {
 #[test]
 fn product_descriptor_rejects_every_incompatible_prefix_and_missing_operation() {
     assert!(unsafe { Product::open(ptr::null()) }.is_none());
+    let unaligned = ptr::from_ref(&DESCRIPTOR).cast::<u8>().wrapping_add(1);
+    // SAFETY: the misaligned address is within the live fixture and must not be read.
+    assert!(unsafe { Product::open(unaligned.cast()) }.is_none());
     for field in 0..12 {
         let mut descriptor = DESCRIPTOR;
         match field {
@@ -421,6 +424,43 @@ fn lifecycle_retains_live_product_on_failed_stop_and_rolls_back_registration() {
     unsafe { ast_config_AST_CONFIG_DIR = directory.as_ptr() };
     assert_eq!(load_selected(&DESCRIPTOR), 1);
     std::fs::write(root.join("rpt_advanced.service.json"), "{}").unwrap();
+    START_RESULT.set(0);
+    crate::module::tests::fail_registration(0);
+    let wrong_version = ffi::rptadv_product_management_v1 {
+        abi_version: 2,
+        ..MANAGEMENT
+    };
+    let wrong_capability = ffi::rptadv_product_management_v1 {
+        capability: *b"rptadv.prod8\0\0\0\0",
+        ..MANAGEMENT
+    };
+    let missing_start = ffi::rptadv_product_management_v1 {
+        start: None,
+        ..MANAGEMENT
+    };
+    let module = ptr::dangling_mut::<c_void>();
+    let unaligned = ptr::from_ref(&MANAGEMENT).cast::<u8>().wrapping_add(1);
+    for (module, management) in [
+        (ptr::null_mut(), ptr::from_ref(&MANAGEMENT)),
+        (module, unaligned.cast()),
+        (module, ptr::from_ref(&wrong_version)),
+        (module, ptr::from_ref(&wrong_capability)),
+        (module, ptr::from_ref(&missing_start)),
+    ] {
+        // SAFETY: all inputs belong to the fixture and the invalid prefix must not be read.
+        let result = unsafe {
+            load(
+                module,
+                &DESCRIPTOR,
+                management,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        assert_eq!(result, 1);
+        assert!(STATE.lock().unwrap().is_none());
+    }
     START_RESULT.set(-1);
     assert_eq!(load_selected(&DESCRIPTOR), 1);
     START_RESULT.set(0);
@@ -560,6 +600,7 @@ fn real_echo_account_failures_preserve_the_running_lifecycle_owner() {
 
 #[test]
 fn managed_entry_rejects_null_and_short_groups_before_start() {
+    let _serial = crate::fixture::LIFECYCLE.lock().unwrap();
     let module = std::ptr::NonNull::<u8>::dangling().as_ptr().cast();
     #[repr(C, align(8))]
     struct Prefix(u32);

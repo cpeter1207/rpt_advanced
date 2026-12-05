@@ -353,6 +353,9 @@ fn native_remote_hangup_is_distinct_from_an_ended_transport() {
         assert_eq!(peer.ready(), Err(expected));
         assert_eq!(peer.read(|_| panic!("ended transport")), Err(expected));
     }
+    host(|state| state.ao2_lock_failed = true);
+    assert_eq!(peer.ready(), Err(Error::Hangup));
+    assert_eq!(peer.read(|_| panic!("ended transport")), Err(Error::Hangup));
 }
 
 #[unsafe(no_mangle)]
@@ -378,7 +381,7 @@ unsafe extern "C" fn __ao2_lock(
     _: std::ffi::c_int,
     _: *const std::ffi::c_char,
 ) -> std::ffi::c_int {
-    0
+    crate::fixture::host(|state| if state.ao2_lock_failed { -1 } else { 0 })
 }
 
 #[unsafe(no_mangle)]

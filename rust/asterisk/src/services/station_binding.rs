@@ -302,22 +302,38 @@ mod tests {
         let raw = Box::into_raw(Box::new(first)).cast();
         let host = super::super::descriptor();
         let null = ptr::null_mut();
+        let foreign = ptr::from_ref(host).cast_mut().cast();
         // SAFETY: the test owns the installed service table, dormant plan and serialized Asterisk radio.
         unsafe {
             let ops = &*host.station_binding;
+            let open = ops.open_prepared.unwrap();
+            let update = ops.stage_update.unwrap();
+            let finish = host.radio_update.unwrap();
             let mut radio = ptr::dangling_mut();
-            assert_ne!(ops.open_prepared.unwrap()(null, raw, 0, &mut radio), 0);
+            assert_eq!(open(null, raw, 0, &mut radio), -1);
             assert!(radio.is_null());
-            assert_eq!(ops.open_prepared.unwrap()(null, raw, 960, &mut radio), 0);
+            assert_eq!(open(foreign, raw, 960, &mut radio), -1);
+            assert!(radio.is_null());
+            crate::fixture::host(|state| state.failure = 4);
+            assert_eq!(open(null, raw, 960, &mut radio), -1);
+            assert!(radio.is_null());
+            crate::fixture::host(|state| {
+                assert_eq!(state.channels, 0);
+                state.failure = 0;
+            });
+            assert_eq!(open(null, raw, 960, &mut radio), 0);
+            assert_eq!(update(foreign, radio, raw), -1);
+            assert_eq!(finish(foreign, radio, 1), -1);
+            assert_eq!(finish(null, radio, 0), -1);
             for expected in [1, 2, 0, -7] {
                 STATUS.with(|status| status.set(expected));
-                assert_eq!(ops.stage_update.unwrap()(null, radio, raw), expected);
-                assert_eq!(host.radio_update.unwrap()(null, radio, 2), expected);
+                assert_eq!(update(null, radio, raw), expected);
+                assert_eq!(finish(null, radio, 2), expected);
             }
             ops.release_plan.unwrap()(null, raw);
             assert_eq!(RELEASES.with(Cell::get), 0);
             STATUS.with(|status| status.set(0));
-            assert_eq!(host.radio_update.unwrap()(null, radio, 1), 0);
+            assert_eq!(finish(null, radio, 1), 0);
             let operation = ffi::UrpRemoteOperation {
                 struct_size: size_of::<ffi::UrpRemoteOperation>() as u32,
                 abi_version: 1,
