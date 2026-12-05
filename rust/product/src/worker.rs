@@ -1214,13 +1214,16 @@ fn publish_transmit_keyed(status: Option<&RadioStatus>, keyed: Option<bool>, _ct
             if keyed.is_none() {
                 status.publish_transmit_policy(None);
             }
-            let detail = state as u32 | _ctcss.map_or(0, |value| 1 + u32::from(value)) << 2;
+            // The tone policy may stay enabled while idle. Report only an active request.
+            let ctcss_requested = keyed.zip(_ctcss).map(|(keyed, enabled)| keyed && enabled);
+            let detail =
+                state as u32 | ctcss_requested.map_or(0, |value| 1 + u32::from(value)) << 2;
             if status.tx_detail.swap(detail, Ordering::AcqRel) != detail {
                 status.record_radio_edge(
                     stamp,
                     crate::management::status::edges::RadioSignal::Transmit {
                         requested: keyed,
-                        ctcss_requested: _ctcss,
+                        ctcss_requested,
                     },
                 );
             }

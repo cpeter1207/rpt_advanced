@@ -167,6 +167,35 @@ fn transmit_callback_publishes_ptt_state_for_control_snapshot() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn transmit_status_reports_ctcss_only_while_ptt_is_requested() {
+    use crate::management::status::edges::RadioSignal;
+
+    let status = RadioStatus::default();
+    for (keyed, ctcss_policy, ctcss_requested) in [
+        (Some(false), Some(true), Some(false)),
+        (Some(true), Some(true), Some(true)),
+        (Some(true), Some(false), Some(false)),
+        (Some(false), Some(true), Some(false)),
+        (Some(true), None, None),
+        (None, Some(true), None),
+        (Some(false), Some(false), Some(false)),
+        (None, None, None),
+    ] {
+        super::publish_transmit_keyed(Some(&status), keyed, ctcss_policy);
+        assert_eq!(status.recent_transmit_request(0), keyed);
+        assert_eq!(
+            status.edges.pop().unwrap().signal,
+            RadioSignal::Transmit {
+                requested: keyed,
+                ctcss_requested,
+            }
+        );
+        assert!(status.edges.pop().is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn transmit_policy_edges_and_snapshots_share_checked_callback_state() {
     use crate::management::status::edges::RadioSignal;
     use rpt_advanced_core::controller::TransmitPolicyStatus;
