@@ -40,6 +40,224 @@ fn every_example_has_an_exact_typed_shape_and_persisted_source_policy() {
         );
     }
 }
+
+#[test]
+fn every_advertised_action_preserves_its_variant_fields_during_overlay() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../repeater-management.schema.json")).unwrap();
+    let definitions = &schema["$defs"];
+    let mut pending = vec![&definitions["controllerAction"]];
+    let mut checked = 0;
+    while let Some(variant) = pending.pop() {
+        if let Some(reference) = variant["$ref"].as_str() {
+            let name = reference.strip_prefix("#/$defs/").unwrap();
+            pending.push(definitions.get(name).unwrap());
+            continue;
+        }
+        if let Some(alternatives) = variant["oneOf"].as_array() {
+            pending.extend(alternatives);
+            continue;
+        }
+        let properties = variant["properties"].as_object().unwrap();
+        let action_schema = &properties["action"];
+        let actions = action_schema["enum"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(&action_schema["const"]));
+        let operation = variant["properties"]["operation"]["const"].as_str();
+        let target = variant["properties"]["target"]["const"].as_str();
+        let expected: std::collections::BTreeSet<_> = properties
+            .keys()
+            .map(String::as_str)
+            .filter(|field| !matches!(*field, "action" | "parameter"))
+            .collect();
+        for action in actions {
+            let action = action.as_str().unwrap();
+            let actual = shape::fields(action, operation, target).unwrap_or_else(|| {
+                panic!("missing overlay schema for {action} {operation:?} {target:?}")
+            });
+            assert_eq!(
+                actual
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected,
+                "{action} {operation:?} {target:?}"
+            );
+            if operation.is_some() {
+                assert!(shape::fields(action, Some("future_operation"), target).is_none());
+            }
+            checked += 1;
+        }
+        assert!(properties.keys().all(|field| shape::known_field(field)));
+    }
+    assert!(checked > 100);
+    assert_eq!(shape::fields("radio", None, None), Some(&[][..]));
+    assert!(shape::fields("rx_mute_toggle", None, Some("future_target")).is_none());
+    assert!(shape::fields("future_action", None, None).is_none());
+    assert!(!shape::known_field("future_field"));
+
+    let language = CommandLanguage::resolve(
+        &json!({"mappings":{"enter":{
+            "command":"A", "protected":false, "action":"enter_voice_menu", "future_field":true
+        }}}),
+        &json!({}),
+    )
+    .unwrap();
+    assert!(language.warnings.contains(&LanguageWarning::Unknown));
+    assert!(matches!(
+        language.match_completed("A").unwrap().decode(),
+        Ok(Action::VoiceMenu { exit: false })
+    ));
+    for action in ["enter_voice_menu", "exit_voice_menu"] {
+        assert_eq!(
+            prepare_macro_action(&json!({"action":action})).err(),
+            Some(ActionError::SourceOnly)
+        );
+    }
+}
+
+#[test]
+fn binding_discriminates_persisted_literals_from_source_parameters() {
+    let prepare = |fields: Value| {
+        let mut body = json!({"command":"A", "protected":true});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        Mapping::prepare("test", &body)
+    };
+    for (fields, field) in [
+        (json!({"action":"link_status", "command":"E"}), "command"),
+        (
+            json!({"action":"link_status", "binding_enabled":1}),
+            "binding_enabled",
+        ),
+        (
+            json!({"action":"link_status", "protected":null}),
+            "protected",
+        ),
+    ] {
+        assert_eq!(prepare(fields).err(), Some(ActionError::Field(field)));
+    }
+    for fields in [
+        json!({"action":"connect", "parameter":"123"}),
+        json!({"action":"unlock_administration", "code":"42"}),
+        json!({"action":"phone_session", "operation":"authenticate", "pin":"42"}),
+        json!({"action":"phone_session", "operation":"retire"}),
+        json!({"action":"pause_permanent_links", "link_type":"echolink"}),
+    ] {
+        assert_eq!(prepare(fields).err(), Some(ActionError::SourceOnly));
+    }
+    let pin = json!({
+        "action":"interface_control", "operation":"write_pin",
+        "pin":{"domain":"parallel", "pin":2}, "state":"on"
+    });
+    assert!(prepare(pin).is_ok());
+
+    for (action, accepted, rejected) in [
+        ("site_status", "12", ""),
+        ("message", "12", "/"),
+        ("set_echo_telemetry", "3", "4"),
+        ("unlock_administration", "42", ""),
+        ("lock_administration", "", "A"),
+    ] {
+        let mapping = prepare(json!({"action":action})).unwrap();
+        assert!(
+            Completed {
+                mapping: &mapping,
+                parameter: accepted
+            }
+            .decode()
+            .is_ok(),
+            "{action}"
+        );
+        assert_eq!(
+            Completed {
+                mapping: &mapping,
+                parameter: rejected
+            }
+            .decode()
+            .err(),
+            Some(ActionError::Parameter),
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn bare_voice_and_attach_bindings_do_not_capture_commands_with_extra_digits() {
+    let commands = CommandLanguage::standard();
+    for (digits, entry, exit, attach) in [
+        ("*87", true, false, false),
+        ("*88", false, true, false),
+        ("*3", false, false, true),
+        ("*879", false, false, false),
+        ("*889", false, false, false),
+        ("*312345", false, false, false),
+    ] {
+        let command = commands.match_completed(digits).unwrap();
+        assert_eq!(
+            (
+                command.voice_entry(),
+                command.voice_exit(),
+                command.phone_attach()
+            ),
+            (entry, exit, attach),
+            "{digits}"
+        );
+    }
+}
+
+#[test]
+fn invalid_nested_overrides_preserve_valid_pin_timing_and_radio_values() {
+    let site = json!({"mappings":{
+        "pulse":{
+            "action":"interface_control","operation":"write_pin","command":"A",
+            "protected":true,"pin":{"domain":"parallel","pin":2},"state":"pulse",
+            "timing":{"duration_ms":200}
+        },
+        "rig":{
+            "action":"radio","operation":"set","command":"B","protected":true,
+            "state":{"mode":"FM"}
+        }
+    }});
+    for (timing, warning) in [
+        (json!({"duration_ms":150}), "duration_ms"),
+        (json!("not a timing object"), "timing"),
+    ] {
+        let port = json!({"mappings":{
+            "pulse":{"pin":{"domain":"unknown","pin":10,"extra":true},"timing":timing,
+                     "binding_name":"  Fan test  "},
+            "rig":{"state":false,"binding_name":"Control\ncharacters"}
+        }});
+        let language = CommandLanguage::resolve(&site, &port).unwrap();
+        assert!(matches!(
+            language.match_completed("A").unwrap().decode(),
+            Ok(Action::Interface(InterfaceAction::Pulse(
+                Pin::Parallel(2),
+                2
+            )))
+        ));
+        let Action::Radio(RadioAction::Set(radio)) =
+            language.match_completed("B").unwrap().decode().unwrap()
+        else {
+            panic!("expected inherited radio mode");
+        };
+        assert_eq!(radio.mode, Some("FM"));
+        let accepted = &language.local[1]["mappings"];
+        assert_eq!(accepted["pulse"]["binding_name"], "Fan test");
+        assert!(accepted["rig"].get("binding_name").is_none());
+        for diagnostic in [
+            LanguageWarning::Invalid("pin"),
+            LanguageWarning::Invalid(warning),
+            LanguageWarning::Invalid("state"),
+            LanguageWarning::Invalid("binding_name"),
+            LanguageWarning::Unknown,
+        ] {
+            assert!(language.warnings.contains(&diagnostic), "{diagnostic:?}");
+        }
+    }
+}
 #[test]
 fn account_operation_selectors_require_authenticated_management() {
     let source = CommandSource::Management("operator".into());

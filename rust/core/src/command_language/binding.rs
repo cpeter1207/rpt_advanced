@@ -5,7 +5,7 @@ use super::{
     prepare_runtime_action, radio,
 };
 use crate::{command::LinkAction, remote_base_command::parse_remote_command};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// A validated complete command binding. The key remains independent of this spelling.
 #[derive(Clone)]
@@ -31,6 +31,14 @@ pub(super) enum Decoder {
     MutePhone,
     SendDigit(char),
 }
+
+/// Reject credentials and literal input reserved for the actual command source.
+pub(super) fn has_source_fields(action: &Map<String, Value>) -> bool {
+    action.contains_key("parameter")
+        || action.contains_key("code")
+        || action.get("pin").is_some_and(|pin| !pin.is_object())
+}
+
 impl Mapping {
     pub(super) fn active(&self) -> bool {
         self.binding_enabled && !self.command.is_empty()
@@ -65,10 +73,7 @@ impl Mapping {
             None => true,
         };
         obj.remove("binding_name");
-        if obj.contains_key("parameter")
-            || obj.contains_key("code")
-            || obj.get("pin").is_some_and(|p| !p.is_object())
-        {
+        if has_source_fields(&obj) {
             return Err(ActionError::SourceOnly);
         }
         let action = Value::Object(obj);

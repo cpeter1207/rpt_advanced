@@ -1,6 +1,7 @@
 //! Prepare immutable per-invoking-scope mappings and macro sequences after complete authoring edits.
 use super::{
-    Action, ActionError, Completed, Mapping, PreparedAction, binding::Decoder,
+    Action, ActionError, Completed, Mapping, PreparedAction,
+    binding::{Decoder, has_source_fields},
     prepare_macro_action, shape,
 };
 use serde_json::{Map, Value};
@@ -278,10 +279,7 @@ fn mapping_layer(
     incoming: &Obj,
     w: &mut Vec<LanguageWarning>,
 ) -> Result<(Obj, Obj), LanguageError> {
-    if incoming.contains_key("parameter")
-        || incoming.contains_key("code")
-        || incoming.get("pin").is_some_and(|v| !v.is_object())
-    {
+    if has_source_fields(incoming) {
         return Err(LanguageError::SourcePolicy);
     }
     let mut sparse = incoming.clone();

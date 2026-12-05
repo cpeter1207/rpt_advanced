@@ -64,7 +64,7 @@ pub(super) fn fields(
         "pause" => &["timing"],
         "unlock_administration" => &["code"],
         "lock_administration" => &["code"],
-        "start_pad_test" => &[],
+        "start_pad_test" | "enter_voice_menu" | "exit_voice_menu" => &[],
         "controller_query" => match operation {
             Some("nodes" | "configuration_path" | "status" | "help" | "link_status") => {
                 &["operation"]
