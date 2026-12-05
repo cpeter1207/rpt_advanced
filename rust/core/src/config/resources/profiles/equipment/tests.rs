@@ -563,6 +563,74 @@ fn shared_input_actions_and_alarm_overrides_run_only_for_their_authors() {
 }
 
 #[test]
+fn equipment_round_trips_named_interfaces_and_each_physical_pin_family() {
+    use ResourceKind::*;
+    let mut rows = vec![
+        (
+            10,
+            1,
+            Input,
+            "door",
+            json!({"enabled":true,"source":{
+                "type":"interface","node":"a","property":"/gpio/pins/1"
+            }}),
+        ),
+        (
+            11,
+            1,
+            Output,
+            "disabled-interface",
+            json!({"enabled":false,"source":{
+                "type":"interface","node":"a","property":"/gpio/pins/2"
+            }}),
+        ),
+        (
+            12,
+            1,
+            Sensor,
+            "temperature",
+            json!({"enabled":true,"source":{
+                "type":"iio","device":"probe","channel":"in_temp_input"
+            }}),
+        ),
+    ];
+    for (id, backend, pin) in [
+        (13, "radio_interface_gpio", "1"),
+        (14, "parallel", "2"),
+        (15, "serial", "RTS"),
+    ] {
+        rows.push((
+            id,
+            1,
+            Output,
+            backend,
+            json!({"enabled":true,"source":{
+                "type":backend,"device":"device","pin":pin
+            }}),
+        ));
+    }
+    let views = projected(&rows).unwrap();
+    let view = &views[0];
+    for (_, _, kind, key, settings) in rows {
+        let fields = &view.effective[&(kind, PortKey::new(key))].1;
+        assert_eq!(fields.get("source"), settings.get("source"), "{key}");
+    }
+    assert_eq!(
+        view.settings.inputs[0].interface.as_ref().unwrap().port,
+        identity(2)
+    );
+    assert!(
+        view.settings
+            .outputs
+            .iter()
+            .find(|output| output.name == "disabled-interface")
+            .unwrap()
+            .interface
+            .is_some()
+    );
+}
+
+#[test]
 fn inherited_fan_claims_only_its_declared_sink() {
     use ResourceKind::*;
     let site_output: Row = (

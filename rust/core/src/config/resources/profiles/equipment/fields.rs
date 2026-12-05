@@ -65,11 +65,13 @@ fn temperature_curve(v: &Value) -> Option<Value> {
     ))
 }
 
+const INTERFACE_NODE: Rule = Rule::Value(|value| value.as_str().map(Value::from));
+
 const SENSOR_SOURCE: Fields = &[
     ("type", Rule::Choice(&["hwmon", "iio", "interface"])),
     ("device", Rule::Value(device)),
     ("channel", Rule::Value(device)),
-    ("node", Rule::Value(|v| v.as_str().map(Value::from))),
+    ("node", INTERFACE_NODE),
     ("property", Rule::Value(property)),
 ];
 const INPUT_SOURCE: Fields = &[
@@ -86,7 +88,7 @@ const INPUT_SOURCE: Fields = &[
     ("device", Rule::Value(device)),
     ("line", Rule::Value(device)),
     ("pin", Rule::Value(device)),
-    ("node", Rule::Value(|v| v.as_str().map(Value::from))),
+    ("node", INTERFACE_NODE),
     ("property", Rule::Value(property)),
 ];
 const OUTPUT_SOURCE: Fields = &[
@@ -105,7 +107,7 @@ const OUTPUT_SOURCE: Fields = &[
     ("line", Rule::Value(device)),
     ("pin", Rule::Value(device)),
     ("channel", Rule::Value(device)),
-    ("node", Rule::Value(|v| v.as_str().map(Value::from))),
+    ("node", INTERFACE_NODE),
     ("property", Rule::Value(property)),
 ];
 const POINT: Fields = &[("low", Rule::Value(finite)), ("high", Rule::Value(finite))];

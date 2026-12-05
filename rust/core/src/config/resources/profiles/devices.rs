@@ -196,7 +196,7 @@ pub(super) fn canonical_pin(kind: &str, resource: ResourceKind, pin: &str) -> Op
     let number = pin.parse::<u32>().ok()?;
     let allowed = match kind {
         "gpiod" => true,
-        "sound_chip_gpio" => (1..=8).contains(&number),
+        "radio_interface_gpio" | "sound_chip_gpio" => (1..=8).contains(&number),
         "parallel" if input => matches!(number, 10 | 12 | 13 | 15),
         "parallel" => (2..=9).contains(&number),
         _ => false,
