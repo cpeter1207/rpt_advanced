@@ -24,6 +24,20 @@ fn keypad(host: &mut Host, source: &PhoneSource, now: &mut RuntimeClock, digits:
     }
 }
 
+fn radio_keypad(host: &mut Host, now: &mut RuntimeClock, digits: &str) {
+    for digit in digits.chars() {
+        now.now_ms += 1;
+        assert!(host.private_voice_rf_digit(
+            LOCAL,
+            DigitEvent::Digit {
+                digit,
+                now_ms: now.now_ms
+            },
+            *now,
+        ));
+    }
+}
+
 #[track_caller]
 fn until(host: &mut Host, now: &mut RuntimeClock, condition: impl Fn(&Host) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -304,6 +318,63 @@ fn phone_ivr_keeps_drafts_private_marks_playback_and_publishes_announcements() {
         host.pump_voice(now);
         assert!(!host.voice.sessions.contains_key(&rf));
         assert!(host.voice.sessions.contains_key(&key));
+
+        assert!(!host.private_voice_rf_digit(LOCAL, DigitEvent::Lost, now));
+        host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+        radio_keypad(&mut host, &mut now, "9");
+        assert!(host.private_voice_rf_digit(LOCAL, DigitEvent::Lost, now));
+        for attempt in 1..=3 {
+            radio_keypad(&mut host, &mut now, "100#4321#");
+            if attempt < 3 {
+                let session = &host.voice.sessions[&rf];
+                assert!(matches!(session.stage, Stage::Login));
+                assert_eq!(session.failures, attempt);
+            }
+        }
+        assert!(!host.voice.sessions.contains_key(&rf));
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap().len(), 1);
+
+        host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+        radio_keypad(&mut host, &mut now, "100#1234#2#100#");
+        until(&mut host, &mut now, |host| {
+            matches!(
+                host.voice.sessions[&rf].stage,
+                Stage::Record { started: true, .. }
+            )
+        });
+        struct RestoreCarrier(bool);
+        impl Drop for RestoreCarrier {
+            fn drop(&mut self) {
+                crate::fixture::REVIEW_CARRIER.store(self.0, Ordering::Release);
+            }
+        }
+        let _carrier = RestoreCarrier(crate::fixture::REVIEW_CARRIER.swap(true, Ordering::AcqRel));
+        until(
+            &mut host,
+            &mut now,
+            |host| matches!(&host.voice.sessions[&rf].stage, Stage::Record { frames, .. } if frames.len() >= 480),
+        );
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap().len(), 1);
+        crate::fixture::REVIEW_CARRIER.store(false, Ordering::Release);
+        now.now_ms += 1;
+        assert!(host.private_voice_rf_digit(LOCAL, DigitEvent::Unkey { now_ms: now.now_ms }, now));
+        until(&mut host, &mut now, |host| {
+            matches!(host.voice.sessions[&rf].stage, Stage::Menu)
+                && store.list(mailbox, unix_ms()).unwrap().len() == 2
+        });
+        let entries = store.list(mailbox, unix_ms()).unwrap();
+        let new = entries
+            .iter()
+            .find(|entry| entry.id != messages[0].id)
+            .unwrap();
+        assert!(new.unread);
+        let clip = store.audio(mailbox, new.id, unix_ms()).unwrap();
+        assert!(
+            !voice_storage::decode_clip(&clip, 48_000)
+                .unwrap()
+                .samples
+                .is_empty()
+        );
         assert!(host.fixture_stop(now.now_ms));
     });
     drop(store);
