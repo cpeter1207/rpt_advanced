@@ -219,6 +219,19 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        fixture::station::{self, LOCAL, SECOND_LOCAL, SITE},
+        host::{
+            Host,
+            tests::{clock, services},
+        },
+        media::text::tests::{SpeechFixture, preparer},
+    };
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+    use serde_json::json;
+    use std::time::Instant;
+
+    const OWNER: &str = "d9b08a5d-d8e7-4dc7-a429-fc1cb9081180";
 
     struct TestClip;
     impl PcmStreamReader for TestClip {
@@ -245,5 +258,173 @@ mod tests {
         assert_eq!(clip.render(&mut output), PcmRead::Samples(1));
         clock.store(3, Ordering::Release);
         assert_eq!(clip.render(&mut output), PcmRead::Samples(1));
+    }
+
+    #[test]
+    fn configured_notice_owners_and_port_overrides_retire_old_pending_work() {
+        let configuration = |interval, second_enabled| {
+            station::prepare(
+                &[
+                    (LOCAL, "primary", json!({})),
+                    (SECOND_LOCAL, "second", json!({"enabled":second_enabled})),
+                ],
+                &[
+                    (
+                        SITE,
+                        ResourceKind::Command,
+                        "",
+                        json!({"voice_menu":{"timing":{"unread_interval_ms":7_000}}}),
+                    ),
+                    (
+                        SECOND_LOCAL,
+                        ResourceKind::Command,
+                        "",
+                        json!({"voice_menu":{"timing":{"unread_interval_ms":interval}}}),
+                    ),
+                    (
+                        SITE,
+                        ResourceKind::Mailbox,
+                        "100",
+                        json!({"owner_account":OWNER,"first_name":"All","callsign":"N0TEST"}),
+                    ),
+                    (
+                        SITE,
+                        ResourceKind::Mailbox,
+                        "200",
+                        json!({"owner_account":"d9b08a5d-d8e7-4dc7-a429-fc1cb9081181","first_name":"Designated","callsign":"N1TEST","announcement_ports":[SECOND_LOCAL]}),
+                    ),
+                    (
+                        SITE,
+                        ResourceKind::Mailbox,
+                        "300",
+                        json!({"first_name":"Legacy","callsign":"N2TEST"}),
+                    ),
+                ],
+            )
+        };
+        let initial = configuration(8_000, true);
+        let site = ResourceScope::Site(SITE.parse().unwrap());
+        let inboxes = &initial.runtime().scopes[&site].mailboxes.effective;
+        let all = inboxes["100"].binding.id;
+        let designated = inboxes["200"].binding.id;
+        let local = LOCAL.parse().unwrap();
+        let second = SECOND_LOCAL.parse().unwrap();
+        let mut notices = Notices::default();
+        notices.refresh_schedule(initial.runtime(), 10);
+        assert_eq!(notices.ports.len(), 3);
+        assert_eq!(notices.ports[&(local, all)].next, 7_010);
+        assert_eq!(notices.ports[&(second, all)].next, 8_010);
+        let restricted = (second, designated);
+        assert_eq!(notices.ports[&restricted].callsign, "N1TEST");
+        let receipt = Receipt::default();
+        notices.ports.get_mut(&restricted).unwrap().pending = Some(receipt.clone());
+
+        notices.refresh_schedule(initial.runtime(), 20);
+        assert!(receipt.pending());
+        assert_eq!(notices.ports[&restricted].next, 8_010);
+        notices.refresh_schedule(configuration(9_000, true).runtime(), 30);
+        assert!(!receipt.pending());
+        assert_eq!(notices.ports[&restricted].next, 9_030);
+        notices.refresh_schedule(configuration(0, true).runtime(), 40);
+        assert_eq!(notices.ports.len(), 1);
+        notices.refresh_schedule(configuration(9_000, false).runtime(), 50);
+        assert_eq!(notices.ports.len(), 1);
+        assert_eq!(notices.ports[&(local, all)].next, 7_010);
+    }
+
+    #[test]
+    fn unread_store_watches_drive_the_station_notice_and_cancel_read_items() {
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = std::env::temp_dir().join(format!(
+            "rpt-unread-review-{}",
+            rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+        ));
+        let store = Arc::new(VoiceStore::open(directory.clone(), Default::default()).unwrap());
+        let configuration = station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::TelemetrySettings,
+                    "",
+                    json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Mailbox,
+                    "100",
+                    json!({"owner_account":OWNER,"first_name":"Radio","callsign":"N0TEST"}),
+                ),
+            ],
+        );
+        let port = LOCAL.parse().unwrap();
+        let scope = ResourceScope::Port(port);
+        let mailbox = configuration.runtime().scopes[&scope].mailboxes.effective["100"]
+            .binding
+            .id;
+        let every = configuration.runtime().scopes[&scope]
+            .policy
+            .unread_interval_ms;
+        let message = store
+            .deposit(mailbox, mailbox, 48_000, &[0.1; 960], unix_ms())
+            .unwrap();
+        let mut now = clock();
+        let mut host = Host::fixture_start(
+            configuration,
+            preparer(Arc::<SpeechFixture>::default()),
+            services(),
+            Instant::now(),
+            now,
+        )
+        .unwrap();
+        let (jobs, work) = mpsc::channel::<Job>();
+        let mut notices = Notices::default();
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        let refresh = work.try_recv().unwrap();
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        assert!(notices.watches.is_empty());
+        refresh();
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        assert_eq!(notices.watches[&mailbox].load(Ordering::Acquire), 1);
+        let key = (port, mailbox);
+        assert!(notices.ports[&key].pending.is_none());
+
+        now.now_ms += every;
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        let playback = notices.ports[&key]
+            .pending
+            .clone()
+            .expect("unread notice queued");
+        playback.complete();
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        assert_eq!(notices.ports[&key].next, now.now_ms + every);
+        assert!(notices.ports[&key].pending.is_none());
+
+        drop(work.try_recv().unwrap());
+        now.now_ms += every;
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        let playback = notices.ports[&key]
+            .pending
+            .clone()
+            .expect("next notice queued");
+        store.mark_played(mailbox, message.id, unix_ms()).unwrap();
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        assert!(!playback.pending());
+        assert!(notices.ports[&key].pending.is_none());
+        assert_eq!(notices.watches[&mailbox].load(Ordering::Acquire), 0);
+        drop(work);
+        now.now_ms += 1_000;
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        assert!(notices.ports[&key].pending.is_none());
+        assert!(host.fixture_stop(now.now_ms));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
