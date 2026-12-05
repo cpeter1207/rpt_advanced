@@ -740,7 +740,36 @@ mod tests {
             expires,
         );
         assert_eq!(observed(), [newer, second]);
-        receiver.reset().unwrap();
+        receiver.next_grant = 2;
+        receiver.last_timestamp_end = Some(1000);
+        receiver.writer_frame = Some(900);
+        receiver.waiting = Some(Pending {
+            rtp_start: 900,
+            skip: 1,
+            end: 100,
+            gap: 0,
+            spans: 1,
+            birth: now,
+        });
+        receiver.endpoint_changed();
+        assert!(receiver.writer_frame.is_none());
+        assert_eq!(receiver.waiting.as_ref().unwrap().skip, 1);
+
+        receiver
+            .restart(
+                WorkKey {
+                    ice_generation: 2,
+                    ..key
+                },
+                Arc::default(),
+            )
+            .unwrap();
+        assert_eq!(receiver.generation, 2);
+        assert_eq!(receiver.next_grant, 2);
+        assert_eq!(receiver.last_timestamp_end, Some(1000));
+        assert!(receiver.waiting.is_none());
+        assert!(receiver.source.is_none());
+        assert!(receiver.deadline().is_none());
         assert!(observed().is_empty());
     }
 }
