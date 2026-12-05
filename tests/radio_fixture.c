@@ -354,9 +354,11 @@ static void *clock_run(void *context) {
         if (device->media && device->file_blocks != 0 && device->media_receive_start == 0) {
             device->media_receive_start = device->ticks;
         }
+        // Half-duplex audio begins with scheduled telemetry after the receiver clears.
         bool ready = device->media     ? device->file_blocks != 0 && device->morse_blocks != 0
                      : device->network ? device->writes == 30
-                                       : device->writes >= 30 && !device->keyed;
+                                       : device->writes >= 30 && device->nonzero != 0 &&
+                                             device->keys != 0 && !device->keyed;
         if (ready && !device->ready_logged) {
             ast_log(LOG_NOTICE, "rpt_fixture ready %s\n", ast_channel_name(device->channel));
             device->ready_logged = true;

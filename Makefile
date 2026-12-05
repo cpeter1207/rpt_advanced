@@ -172,10 +172,13 @@ rust-coverage: | build
 		export LIBRARY_PATH="$$CARGO_TARGET_DIR/release:$$LIBRARY_PATH"; \
 		export LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH"; \
 		$(CARGO) test --locked --release --workspace --all-targets; \
-		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration; \
+		integration_status=0; \
+		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
+		if [ "$$integration_status" -ne 0 ]; then echo "Exporting partial coverage after integration failure" >&2; fi; \
 		python3 tests/export_rust_coverage.py $(CARGO) llvm-cov report --release \
 			--ignore-filename-regex '(/tests[/.]|_tests\.rs$$|/fixture\.rs$$|/build\.rs$$)' \
-			--json --output-path build/coverage/rust.json
+			--json --output-path build/coverage/rust.json; \
+		exit "$$integration_status"
 	python3 tests/test_rust_product_surface.py --coverage build/coverage/rust.json
 
 build/loader-coverage.o: $(LOADER) $(HEADERS) | build
