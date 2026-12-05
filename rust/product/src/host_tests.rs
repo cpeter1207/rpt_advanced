@@ -3624,6 +3624,59 @@ pub(crate) fn with_ingress_mute(
 
 #[cfg(target_os = "linux")]
 #[test]
+fn radio_status_overflow_reaches_stream_without_misattributing_edges() {
+    use crate::management::status::edges::{Payload, RadioEdge, RadioSignal};
+    use crate::worker::RadioStatus;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let owner = host.handoff_owner(LOCAL).unwrap();
+    let port = LOCAL.parse().unwrap();
+    let radio = RadioStatus::default();
+    let _ = host.status_edges.drain();
+
+    for at_ms in 0..=64 {
+        radio.edges.push(RadioEdge {
+            at_ms,
+            signal: RadioSignal::Transmit {
+                requested: Some(at_ms % 2 == 0),
+                ctcss_requested: None,
+            },
+        });
+    }
+    host.collect_radio_status(LOCAL, Some(owner), &radio);
+    let (lost, ready) = host.status_edges.drain();
+    assert!(lost, "a dropped callback edge requires snapshot recovery");
+    assert_eq!(ready.len(), 64);
+    for (index, edge) in ready.into_iter().enumerate() {
+        assert_eq!(
+            (edge.port, edge.generation, edge.at_ms),
+            (port, owner, index as u64)
+        );
+        assert!(matches!(
+            edge.payload,
+            Payload::Radio(RadioSignal::Transmit { requested: Some(value), .. })
+                if value == (index % 2 == 0)
+        ));
+    }
+
+    for (local, generation) in [(LOCAL, None), ("unregistered", Some(owner))] {
+        radio.edges.push(RadioEdge {
+            at_ms: 65,
+            signal: RadioSignal::Fault,
+        });
+        host.collect_radio_status(local, generation, &radio);
+        assert!(radio.edges.pop().is_none());
+    }
+    let (lost, ready) = host.status_edges.drain();
+    assert!(!lost && ready.is_empty());
+    assert!(host.fixture_stop(20));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn status_keeps_network_connect_and_disconnect_between_captures() {
     use crate::management::status::edges::Payload;
 
@@ -3641,7 +3694,9 @@ fn status_keeps_network_connect_and_disconnect_between_captures() {
     });
     assert!(host.peers[0].announced);
     let connection = host.peers[0].control.connection_generation();
+    host.peer_status_connected(LOCAL, connection, clock().now_ms);
     host.detach(LOCAL, "2000", clock().now_ms);
+    host.peer_status_connected(LOCAL, connection, clock().now_ms);
     let (lost, edges) = host.status_edges.drain();
     assert!(!lost);
     let observed: Vec<_> = edges
