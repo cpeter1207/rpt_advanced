@@ -225,6 +225,10 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
             for case in cases:
                 print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
+                if template:
+                    case_environment["LLVM_PROFILE_FILE"] = str(
+                        work / f"{case}-{Path(template).name}"
+                    )
                 if case == "equipment-inventory":
                     previous = environment.get("LD_LIBRARY_PATH")
                     case_environment["LD_LIBRARY_PATH"] = (
