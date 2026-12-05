@@ -268,9 +268,10 @@ fn partial_wave_leaves_an_independent_stream_free_to_finish() {
     );
     assert_eq!(held.step(&mut raw, &|| false), Ok(RawStep::default()));
     input.write_all(&bytes[split..]).unwrap();
-    drop(input);
     assert_eq!(next_pcm_step(&mut held, &mut output), Ok(sample_step(1)));
     assert_eq!(output, [0.75]);
+    input.write_all(&(-1.0_f32).to_le_bytes()).unwrap();
+    drop(input);
     assert_eq!(
         next_pcm_step(&mut held, &mut output).unwrap().kind,
         STEP_EOF
@@ -415,6 +416,10 @@ fn pcm_reader_validates_requests_and_defers_errors_after_returned_samples() {
         stream.step(&mut [], &|| false),
         Err(MediaError::InvalidRequest)
     );
+    assert_eq!(
+        stream.step(&mut [MaybeUninit::uninit()], &|| true),
+        Err(MediaError::Cancelled)
+    );
     let mut output = [0.0; 2];
     assert_eq!(
         next_pcm_step(&mut stream, &mut output).unwrap(),
@@ -424,6 +429,28 @@ fn pcm_reader_validates_requests_and_defers_errors_after_returned_samples() {
     assert_eq!(
         next_pcm_step(&mut stream, &mut output),
         Err(MediaError::InvalidOutput)
+    );
+}
+
+#[test]
+#[cfg(file_adapter)]
+fn wave_headers_can_be_split_at_every_byte_and_a_nonfinite_first_sample_fails() {
+    let format = format_chunk(17);
+    let data = f32::INFINITY.to_le_bytes();
+    let bytes = wave(&[(b"JUNK", &[1, 2, 3]), (b"fmt ", &format), (b"data", &data)]);
+    let mut header = WaveHeader::new();
+    let (prefix, payload) = bytes.split_at(bytes.len() - data.len());
+    for (index, byte) in prefix.iter().enumerate() {
+        let mut one = std::slice::from_ref(byte);
+        let expected = (index + 1 == prefix.len()).then_some((48_000, Some(4)));
+        assert_eq!(header.consume(&mut one), Ok(expected));
+        assert!(one.is_empty());
+    }
+    assert_eq!(payload, data);
+    let mut stream = pcm_stream(&bytes).unwrap();
+    assert_eq!(
+        next_pcm_step(&mut stream, &mut [0.0]),
+        Err(MediaError::InvalidOutput),
     );
 }
 
@@ -477,6 +504,34 @@ fn normal_scheduler_request_uses_other_at_zero_priority_and_propagates_errors() 
     assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     assert!(normal_scheduler().is_ok());
     assert_eq!(unsafe { libc::sched_getscheduler(0) }, libc::SCHED_OTHER);
+}
+
+#[test]
+#[cfg(all(speech_adapter, target_os = "linux"))]
+fn a_legacy_speech_child_inherits_the_warmup_threads_idle_policy() {
+    std::thread::spawn(|| {
+        let parameters = libc::sched_param { sched_priority: 0 };
+        assert_eq!(
+            unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &parameters) },
+            0,
+            "{}",
+            io::Error::last_os_error(),
+        );
+        let mut command = Command::new("python3");
+        command.args(["-c", "import os; print(os.sched_getscheduler(0))"]);
+        prepare_child_scheduler(&mut command);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .trim()
+                .parse::<i32>(),
+            Ok(libc::SCHED_IDLE),
+        );
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]

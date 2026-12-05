@@ -21,10 +21,7 @@ pub fn split(text: &str) -> Vec<&str> {
             continue;
         }
         let end = text.len() - following.len();
-        let sentence = text[start..end].trim();
-        if !sentence.is_empty() {
-            sentences.push(sentence);
-        }
+        sentences.push(text[start..end].trim());
         start = end;
     }
     let remainder = text[start..].trim();

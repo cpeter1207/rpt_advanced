@@ -511,6 +511,107 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn pipe_retries_transient_errors_and_observes_terminal_failures() {
+        let (output, _) = mpsc::sync_channel(1);
+        let mut job = Job {
+            model: "voice.onnx".into(),
+            text: "pipe test".into(),
+            speed: 100,
+            idle: false,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            output,
+        };
+        let stopping = AtomicBool::new(false);
+        let mut results = [
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Ok(4),
+        ]
+        .into_iter();
+        assert_eq!(retry(&job, &stopping, || results.next().unwrap()), Ok(4));
+        assert!(results.next().is_none());
+        for (failure, expected) in [
+            (io::ErrorKind::BrokenPipe, MediaError::ProcessFailed),
+            (io::ErrorKind::PermissionDenied, MediaError::Io),
+        ] {
+            assert_eq!(
+                retry(&job, &stopping, || Err(io::Error::from(failure))),
+                Err(expected),
+            );
+        }
+        assert_eq!(
+            job.send(Response::Finished(Ok(())), &stopping),
+            Err(MediaError::Cancelled),
+        );
+        job.idle = true;
+        assert_eq!(job.send(Response::Finished(Ok(())), &stopping), Ok(()));
+        job.cancelled.store(true, Ordering::Release);
+        assert_eq!(job.check(&stopping, false), Err(MediaError::Cancelled));
+        assert_eq!(job.check(&stopping, true), Ok(()));
+        assert_eq!(job.send(Response::Finished(Ok(())), &stopping), Ok(()));
+        job.cancelled.store(false, Ordering::Release);
+        job.deadline = Instant::now();
+        assert_eq!(
+            retry(&job, &stopping, || panic!("read after deadline")),
+            Err(MediaError::TimedOut),
+        );
+        stopping.store(true, Ordering::Release);
+        assert_eq!(
+            job.send(Response::Finished(Ok(())), &stopping),
+            Err(MediaError::Cancelled),
+        );
+    }
+
+    #[test]
+    fn stream_retains_partial_output_and_reports_a_lost_worker() {
+        let (output, input) = mpsc::sync_channel(2);
+        let mut stream = Stream {
+            input,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            gain: 0.5,
+            clip: Vec::new(),
+            position: 0,
+        };
+        let mut samples = [MaybeUninit::uninit(); 1];
+        assert_eq!(stream.step(&mut samples), Ok(RawStep::default()));
+        assert!(output.send(Response::Rate(16_000)).is_ok());
+        assert!(output.send(Response::Audio(vec![0.5, -0.25])).is_ok());
+        assert_eq!(
+            stream.step(&mut samples),
+            Ok(RawStep {
+                kind: STEP_FORMAT_READY,
+                sample_rate_hz: 16_000,
+                ..RawStep::default()
+            })
+        );
+        drop(output);
+        for expected in [0.25, -0.125] {
+            assert_eq!(
+                stream.step(&mut samples),
+                Ok(RawStep {
+                    kind: STEP_SAMPLES,
+                    samples: 1,
+                    ..RawStep::default()
+                })
+            );
+            // SAFETY: the successful step returned one sample.
+            assert_eq!(unsafe { samples[0].assume_init() }, expected);
+        }
+        assert_eq!(stream.step(&mut samples), Err(MediaError::ProcessFailed));
+    }
+
+    #[test]
+    fn selected_voice_path_survives_an_empty_installed_inventory() {
+        let existing = Path::new("Cargo.toml");
+        assert!(existing.is_file());
+        assert_eq!(installed_voice(existing).as_ref(), existing);
+        let missing = Path::new("rptadv-test-no-installed-voice.onnx");
+        assert!(!missing.is_file());
+        assert_eq!(installed_voice(missing).as_ref(), missing);
+    }
+
+    #[test]
     fn worker_distinguishes_model_rejection_from_transient_failure() {
         let directory =
             std::env::temp_dir().join(format!("rpt-sherpa-rejection-{}", std::process::id()));
@@ -531,6 +632,14 @@ for line in sys.stdin:
         reply = struct.pack("<IIfI", 16000, 1, .25, 0)
     elif text == "crash":
         sys.exit(1)
+    elif text == "no frames":
+        reply = struct.pack("<II", 16000, 0)
+    elif text == "oversized block":
+        reply = struct.pack("<II", 16000, 1025)
+    elif text == "nonfinite frame":
+        reply = struct.pack("<IIf", 16000, 1, float("nan"))
+    elif text == "overload":
+        reply = struct.pack("<IIf", 16000, 1, 1.125)
     elif model.is_file() and model.read_bytes() == b"repaired model":
         reply = struct.pack("<IIfI", 16000, 1, .5, 0)
     else:
@@ -610,16 +719,27 @@ for line in sys.stdin:
             fresh(&program, "voice.onnx", "crash"),
             (Err(MediaError::ProcessFailed), false, None)
         );
+        for malformed in [
+            "bad format",
+            "no frames",
+            "oversized block",
+            "nonfinite frame",
+            "overload",
+        ] {
+            assert_eq!(
+                fresh(&program, "voice.onnx", malformed),
+                (Err(MediaError::InvalidOutput), false, None),
+                "{malformed} must not be cached as a model failure"
+            );
+        }
+        let missing_worker = directory.join("missing-worker");
         assert_eq!(
-            fresh(&program, "voice.onnx", "bad format"),
-            (Err(MediaError::InvalidOutput), false, None)
+            fresh(&missing_worker, "voice.onnx", "incompatible"),
+            (Err(MediaError::Unavailable), false, None)
         );
+        fs::remove_file(&amy).unwrap();
         assert_eq!(
-            fresh(
-                &directory.join("missing-worker"),
-                "voice.onnx",
-                "incompatible"
-            ),
+            fresh(&program, "voice.onnx", "incompatible"),
             (Err(MediaError::Unavailable), false, None)
         );
         fs::remove_dir_all(&directory).unwrap();

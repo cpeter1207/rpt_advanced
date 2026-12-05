@@ -177,9 +177,9 @@ fn speech_with_a_valid_model_config_reports_unavailable_executable() {
     let directory =
         std::env::temp_dir().join(format!("rptadv-missing-piper-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
-    let model = directory.join("voice.onnx");
+    let model = directory.join("voice.voice");
     std::fs::write(
-        directory.join("voice.onnx.json"),
+        crate::model_config_path(&model),
         br#"{"audio":{"sample_rate":22050}}"#,
     )
     .unwrap();
@@ -507,6 +507,18 @@ fn step_stream_rejects_invalid_output_and_cancellation_arguments() {
     );
     assert_eq!(
         unsafe { step_stream(handle, &cancellation, output.as_mut_ptr(), 0, &mut result) },
+        -1
+    );
+    assert_eq!(
+        unsafe {
+            step_stream(
+                handle,
+                &cancellation,
+                output.as_mut_ptr(),
+                usize::MAX,
+                &mut result,
+            )
+        },
         -1
     );
     assert_eq!(
