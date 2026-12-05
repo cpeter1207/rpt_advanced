@@ -26,10 +26,15 @@ const SERIAL_PINS: [(u8, &str); 6] = [
 impl SignalBinding {
     /// Authored order of the selected serial modem line names.
     pub fn serial_pins(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.pins.iter().filter_map(move |pin| {
+        let pins = if self.source == SignalSource::Serial {
+            self.pins.as_slice()
+        } else {
+            &[]
+        };
+        pins.iter().filter_map(|pin| {
             SERIAL_PINS
                 .iter()
-                .find(|(number, _)| self.source == SignalSource::Serial && number == pin)
+                .find(|(number, _)| number == pin)
                 .map(|(_, name)| *name)
         })
     }
@@ -44,21 +49,6 @@ pub(super) enum Use {
 impl Use {
     fn output(self) -> bool {
         matches!(self, Self::Ptt | Self::Encoder)
-    }
-    fn allows(self, source: SignalSource) -> bool {
-        use SignalSource::*;
-        match self {
-            Self::Squelch => matches!(source, Dsp | SoundChipGpio | Parallel | Serial | KeyDown),
-            Self::Ptt => matches!(
-                source,
-                SoundChipGpio | Parallel | Serial | Hamlib | NoActuator
-            ),
-            Self::Decode => matches!(
-                source,
-                Dsp | SoundChipGpio | Parallel | Serial | External | Hamlib | Auto
-            ),
-            Self::Encoder => matches!(source, SoundChipGpio | Parallel | Serial),
-        }
     }
     pub(super) fn serial_pins(self, raw: &Value) -> Option<Vec<u8>> {
         let pins = raw
@@ -82,44 +72,48 @@ impl Use {
         (!pins.is_empty()).then_some(pins)
     }
     fn pins(self, source: SignalSource, raw: &Value, wiring: WiringProfile) -> Option<Vec<u8>> {
-        if source == SignalSource::Serial {
-            return self.serial_pins(raw);
-        }
-        let list = raw.as_array()?;
-        let parse = |v: &Value| match source {
-            SignalSource::Parallel => u8::try_from(v.as_u64()?).ok(),
-            SignalSource::SoundChipGpio => v
-                .as_u64()
-                .and_then(|n| u8::try_from(n).ok())
-                .or_else(|| v.as_str()?.parse().ok()),
-            _ => None,
-        };
-        let pins = list.iter().map(parse).collect::<Option<Vec<_>>>()?;
-        let valid = match source {
+        match source {
+            SignalSource::Serial => self.serial_pins(raw),
             SignalSource::Parallel => {
-                pins.iter().all(|n| {
+                let pins = raw
+                    .as_array()?
+                    .iter()
+                    .map(|v| u8::try_from(v.as_u64()?).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                let valid = pins.iter().all(|n| {
                     if self.output() {
                         (2..=9).contains(n)
                     } else {
                         [10, 12, 13, 15].contains(n)
                     }
-                }) && (self != Self::Encoder || pins.len() == 1)
+                }) && (self != Self::Encoder || pins.len() == 1);
+                valid.then_some(pins)
             }
             SignalSource::SoundChipGpio => {
+                let pins = raw
+                    .as_array()?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u8::try_from(n).ok())
+                            .or_else(|| v.as_str()?.parse().ok())
+                    })
+                    .collect::<Option<Vec<_>>>()?;
                 // These are the GPIO bits of the selected CM119 wiring profile.
                 // The standard COR and tone indications are HID buttons, without GPIO numbers.
                 let sph = wiring == WiringProfile::SphUsb;
-                match (self, pins.as_slice()) {
+                let valid = match (self, pins.as_slice()) {
                     (Self::Ptt, [n]) => *n == if sph { 4 } else { 3 },
                     (Self::Squelch, [3]) => sph,
                     (Self::Decode, [2]) => sph || wiring == WiringProfile::Custom,
                     (Self::Encoder, [n @ 1..=8]) => wiring.ordinary_mask() & (1 << (*n - 1)) != 0,
                     _ => false,
-                }
+                };
+                valid.then_some(pins)
             }
-            _ => false,
-        };
-        valid.then_some(pins)
+            // A sparse override can still carry pins for an inherited non-pin source.
+            _ => Some(Vec::new()),
+        }
     }
 }
 pub(super) fn resolve(
@@ -133,7 +127,8 @@ pub(super) fn resolve(
 ) -> Option<SignalBinding> {
     let mut selected = default.map(|source| SignalBinding {
         source,
-        pins: if source == SignalSource::Parallel && usage == Use::Ptt {
+        // Only Push-to-Talk can start with a parallel default.
+        pins: if source == SignalSource::Parallel {
             parallel_ptt(interface)
         } else {
             Vec::new()
@@ -150,10 +145,6 @@ pub(super) fn resolve(
         let Some(source) = src.or_else(|| old.map(|b| b.source)) else {
             continue;
         };
-        if !usage.allows(source) {
-            warn(w, owner, "source");
-            continue;
-        }
         if source == SignalSource::Serial
             && interface.serial.device.is_none()
             && !site.defer(owner, "device")
@@ -167,19 +158,12 @@ pub(super) fn resolve(
                 warn(w, owner, "source");
                 continue;
             }
-            let previous = same.and_then(|b| b.scancode);
-            let code = if let Some(value) = object.get("scancode") {
-                let next = value
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|n| (1..=0x2ff).contains(n));
-                if next.is_none() {
-                    warn(w, owner, "scancode");
-                }
-                next.or(previous)
-            } else {
-                previous
-            };
+            // Normalization already rejected codes outside the supported range.
+            let code = object
+                .get("scancode")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| same.and_then(|b| b.scancode));
             if code.is_none() && !site.defer(owner, "scancode") {
                 warn(w, owner, "scancode");
                 continue;
@@ -189,12 +173,7 @@ pub(super) fn resolve(
             None
         };
         let mut pins = if let Some(pin) = object.get("pin") {
-            if !matches!(
-                source,
-                SignalSource::Parallel | SignalSource::SoundChipGpio | SignalSource::Serial
-            ) {
-                Vec::new()
-            } else if let Some(pins) = usage.pins(source, pin, interface.gpio.wiring_profile) {
+            if let Some(pins) = usage.pins(source, pin, interface.gpio.wiring_profile) {
                 pins
             } else {
                 warn(w, owner, "pin");

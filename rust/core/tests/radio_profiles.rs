@@ -502,7 +502,13 @@ fn unavailable_serial_acquisition_falls_back_to_domain_correct_inherited_squelch
             assert_eq!(radio.signals.rx.on_delay_blocks, 2);
             assert_eq!(radio.signals.tx.settle_ms, 77);
             assert!(p.warnings().iter().any(|w| w.resource.id == id(4)));
-            assert!(p.warnings().iter().any(|w| w.resource.id == id(5)));
+            assert!(p.warnings().iter().any(|w| {
+                w.resource.id == id(5)
+                    && w.warning
+                        == rpt_advanced_core::config::resources::ResourceWarning::InvalidValue(
+                            "source",
+                        )
+            }));
         },
     );
 }
@@ -729,6 +735,104 @@ fn signal_bindings_ignore_unneeded_input_pins_and_require_owned_encoder_outputs(
             };
             assert_eq!(warning.resource.id, id(5));
             assert_eq!(warning.warning, ResourceWarning::InvalidValue("pin"));
+        },
+    );
+}
+
+#[test]
+fn non_sphusb_ptt_and_custom_tone_pins_preserve_dsp_inversion_rules() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::SignalSource};
+
+    for (wiring, tone_pin_available) in [("custom", true), ("dudeusb", false)] {
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({"gpio":{"wiring_profile":wiring}})),
+                ),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    Some(json!({
+                        "squelch":{"source":"dsp","inverted":true},
+                        "ctcss":{"source":"radio_interface_gpio","pin":[2],"enabled":true}
+                    })),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ptt":{"source":"radio_interface_gpio","pin":[3]}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let signals = &profiles.port(id(2)).unwrap().signals;
+                assert_eq!(signals.tx.ptt.source, SignalSource::SoundChipGpio);
+                assert_eq!(signals.tx.ptt.pins, [3]);
+                assert_eq!(signals.rx.squelch.binding.source, SignalSource::Dsp);
+                assert!(!signals.rx.squelch.binding.inverted);
+                assert!(signals.rx.ctcss.enabled);
+                let decoder = &signals.rx.ctcss.binding;
+                let mut expected_warnings = vec![ResourceWarning::InvalidValue("inverted")];
+                if tone_pin_available {
+                    assert_eq!(decoder.source, SignalSource::SoundChipGpio);
+                    assert_eq!(decoder.pins, [2]);
+                } else {
+                    assert_eq!(decoder.source, SignalSource::Dsp);
+                    assert!(decoder.pins.is_empty());
+                    expected_warnings.push(ResourceWarning::InvalidValue("pin"));
+                }
+                let actual = profiles
+                    .warnings()
+                    .iter()
+                    .map(|warning| {
+                        assert_eq!(warning.resource.id, id(4));
+                        warning.warning
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected_warnings);
+            },
+        );
+    }
+}
+
+#[test]
+fn site_serial_carrier_retains_named_pins_until_the_port_supplies_its_device() {
+    use rpt_advanced_core::config::resources::profiles::radio::SignalSource;
+
+    let device = "/dev/ttyUSB0";
+    with_port(
+        &[
+            (
+                false,
+                Kind::RxSignaling,
+                Some(json!({"squelch":{"source":"serial","pin":["DCD","CTS"],"inverted":true}})),
+            ),
+            (
+                true,
+                Kind::Interface,
+                Some(json!({"serial":{"device":device}})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            assert!(profiles.warnings().is_empty());
+            assert!(profiles.site_diagnostics().iter().any(|diagnostic| {
+                diagnostic.resource.id == id(3) && diagnostic.field == "device"
+            }));
+            let site = profiles.site();
+            let port = profiles.port(id(2)).unwrap();
+            assert!(site.interface.serial.device.is_none());
+            assert_eq!(port.interface.serial.device.as_deref(), Some(device));
+            for carrier in [
+                &site.signals.rx.squelch.binding,
+                &port.signals.rx.squelch.binding,
+            ] {
+                assert_eq!(carrier.source, SignalSource::Serial);
+                assert_eq!(carrier.serial_pins().collect::<Vec<_>>(), ["DCD", "CTS"]);
+                assert!(carrier.inverted);
+            }
         },
     );
 }
