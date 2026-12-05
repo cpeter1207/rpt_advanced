@@ -29,6 +29,7 @@ fn authenticated_review_regressions() {
         "single-port-mode",
         "legacy-multiport-mode",
         "schemas",
+        "speech-voices",
         "event-timezones",
         "message-sound-upload",
         "recorded-announcement-retention",
