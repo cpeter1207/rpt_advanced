@@ -28,6 +28,8 @@ cli = [
 actions = [
     {"operation": "get_mixer", "target": "receive"},
     {"operation": "read_eeprom"},
+    {"operation": "status"},
+    {"operation": "active_configuration"},
     {"operation": "set_test_tone", "enabled": True},
     {"operation": "set_ctcss_inhibit", "enabled": True},
     {"operation": "set_subaudible_override", "enabled": True},
@@ -85,6 +87,12 @@ def request(c, method, path, status, body=None, conditional=None):
 
 
 one, two = connect(), connect()
+for doc, view in zip(docs[2:4], ("status", "effective"), strict=True):
+    result = doc["receipt"]["outcomes"][0]["result"]
+    assert result == {"href": f"{api}/{view}/ports/{op_port}/"}
+    projected, _ = request(one, "GET", result["href"], 200)
+    assert projected["_links"]["self"]["href"] == result["href"]
+
 revision = request(one, "GET", api + "/status/active/", 200)[0]["active_revision"]
 collection = request(one, "GET", port, 200)[0]["_links"]["rpt:maintenance"]["href"]
 template = request(one, "GET", collection, 200)[0]["_links"]["rpt:lease"]["href"]

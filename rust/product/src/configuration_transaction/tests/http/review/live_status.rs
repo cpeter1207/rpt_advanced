@@ -73,6 +73,34 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
             [registration_id]["permanent_links_paused"]
             == true
     }));
+    let captured = client.get(&snapshot);
+    assert_eq!(captured.code, 200, "{}", captured.body);
+    let stream = client.get(
+        captured.body["_links"]["rpt:status-stream"]["href"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(stream.code, 426, "{}", stream.body);
+    let schema_href = "/api/v1/schemas/status-snapshot-response/";
+    for (response, subprotocol) in [(&captured, None), (&stream, Some("rptadv.status.v1"))] {
+        let href = response.body["_links"]["profile"]["href"].as_str().unwrap();
+        let profile = client.get(href);
+        assert_eq!(profile.code, 200, "{}", profile.body);
+        let selection = &profile.body["status_selection"];
+        assert_eq!(selection["default_scope"], "site");
+        assert_eq!(selection["meters_opt_in"], true);
+        assert_eq!(selection["subprotocol"].as_str(), subprotocol);
+        let links = &profile.body["_links"];
+        assert_eq!(
+            links["rpt:status-snapshot"]["href"],
+            "/api/v1/status/snapshot/"
+        );
+        assert_eq!(links["rpt:status-stream"]["href"], "/api/v1/status/stream/");
+        assert_eq!(links["describedby"]["href"], schema_href);
+    }
+    let schema = client.get(schema_href);
+    assert_eq!(schema.code, 200, "{}", schema.body);
+    assert_eq!(schema.body["properties"]["selection"]["type"], "object");
     assert_eq!(
         client.get(account_status).body["status"]["registration"]["permanent_links_paused"],
         true
