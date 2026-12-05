@@ -277,6 +277,7 @@ mod tests {
             serviced: None,
             observed: None,
         };
+        assert_eq!(PhysicalTransmit::from_word(unavailable.word(), 20), None);
         wire.request_id = 0;
         assert_eq!(read(&wire), unavailable);
         wire.request_id = 9;
