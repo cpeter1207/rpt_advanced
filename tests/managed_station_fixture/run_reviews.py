@@ -26,6 +26,7 @@ CASES = (
     "standalone-managed-phone-progress",
     TERMINAL_CASE,
     "standalone-managed-phone-incoming",
+    "standalone-managed-phone-prompt-clock",
 )
 PROVIDERS = (
     ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
