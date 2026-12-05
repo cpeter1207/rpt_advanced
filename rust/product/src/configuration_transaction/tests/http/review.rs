@@ -25,6 +25,7 @@ fn authenticated_review_regressions() {
         "audio",
         "equipment-devices",
         "account-profile",
+        "mailbox-plaintext-pin",
         "operation-contention",
         "single-port-mode",
         "legacy-multiport-mode",
