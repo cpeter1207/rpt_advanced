@@ -211,10 +211,10 @@ impl Route {
                 Target::AccessUser
                 | Target::AccessRole
                 | Target::AccessRoleGroup
-                | Target::SpeechVoice,
+                | Target::SpeechVoice
+                | Target::VoiceMessage,
             ) => MEMBER,
             (_, Target::ApiKey | Target::VoiceSession) => &["GET", "DELETE"],
-            (_, Target::VoiceMessage) => MEMBER,
             (_, Target::WebRtcSession) => &["GET", "PUT", "DELETE"],
             (Some(View::Effective | View::Status), _) => READ,
             (_, Target::Collection(kind))
@@ -735,6 +735,118 @@ mod tests {
         let route = &routes["/rig-control/options/"];
         assert_eq!(route.relation(), "rig-control-options");
         assert_eq!(route.methods, &["GET"]);
+    }
+
+    #[test]
+    fn private_owners_advertise_only_their_supported_routes_and_methods() {
+        let base = inventory();
+        let routes = inventory_with_voice(false, true, true, true);
+        for (path, methods) in [
+            ("/access/users/", &["GET", "POST"][..]),
+            ("/access/users/{username}/", MEMBER),
+            ("/access/api-keys/{request}/", &["GET", "DELETE"]),
+            ("/voice-messaging/announcements/", &["GET", "POST"]),
+            ("/voice-messaging/sessions/{session}/", &["GET", "DELETE"]),
+            (
+                "/voice-messaging/sessions/{session}/messages/{member}/",
+                MEMBER,
+            ),
+            (
+                "/voice-messaging/sessions/{session}/messages/{member}/audio/",
+                READ,
+            ),
+            (
+                "/voice-messaging/sessions/{session}/deposits/",
+                &["GET", "POST"],
+            ),
+            (
+                "/configuration/ports/{port}/rx/audio/preview/{request}/",
+                MEMBER,
+            ),
+        ] {
+            assert_eq!(routes[path].methods, methods, "{path}");
+            assert!(!base.contains_key(path));
+        }
+        let user = &routes["/access/users/{username}/"];
+        let maximum = format!("a{}", "0".repeat(31));
+        for name in ["operator_1-b", "_radio", &maximum] {
+            assert_eq!(
+                user.match_path(&format!("/access/users/{name}/"))
+                    .unwrap()
+                    .name,
+                Some(name)
+            );
+        }
+        let oversized = format!("{maximum}x");
+        for name in ["", "Radio", "1radio", "one two", "radio.extra", &oversized] {
+            assert!(user.match_path(&format!("/access/users/{name}/")).is_none());
+        }
+        let session = id(10);
+        let member = id(11);
+        let item = &routes["/voice-messaging/sessions/{session}/messages/{member}/"];
+        let path = format!("/voice-messaging/sessions/{session}/messages/{member}/");
+        let parsed = item.match_path(&path).unwrap();
+        assert_eq!(
+            (parsed.session, parsed.member),
+            (Some(session), Some(member))
+        );
+        assert!(item.match_path(path.trim_end_matches('/')).is_none());
+        assert!(item.match_path(&format!("{path}extra")).is_none());
+    }
+
+    #[test]
+    fn scoped_members_keep_inherited_order_and_reject_shadowed_ids() {
+        let site = id(1);
+        let port = id(2);
+        let site_scope = ResourceScope::Site(site);
+        let port_scope = ResourceScope::Port(port);
+        let kind = Kind::Input;
+        let input = |scope, sequence, name| {
+            (
+                ResourceBinding {
+                    id: id(sequence),
+                    scope,
+                    kind,
+                },
+                PortKey::new(name),
+            )
+        };
+        let registry = ResourceRegistry::with_members(
+            site,
+            &[(port, PortKey::new("local"))],
+            &[],
+            &[
+                input(site_scope, 10, "shared"),
+                input(site_scope, 11, "site-only"),
+                input(port_scope, 12, "shared"),
+                input(port_scope, 13, "port-only"),
+            ],
+        )
+        .unwrap();
+        let routes = inventory();
+        for view in [View::Configuration, View::Effective, View::Status] {
+            let inherited = view != View::Configuration;
+            let expected = if inherited {
+                vec![id(12), id(11), id(13)]
+            } else {
+                vec![id(12), id(13)]
+            };
+            assert_eq!(members(&registry, port_scope, kind, Some(view)), expected);
+            let route = &routes[&format!("/{}/ports/{{port}}/inputs/{{member}}/", view.segment())];
+            for (sequence, visible) in [(10, false), (11, inherited), (12, true), (13, true)] {
+                let params = Parameters {
+                    port: Some(port),
+                    member: Some(id(sequence)),
+                    ..Default::default()
+                };
+                assert_eq!(params.present(route, &registry), visible);
+                let foreign = Parameters {
+                    port: Some(id(3)),
+                    ..params
+                };
+                assert!(!foreign.present(route, &registry));
+            }
+        }
     }
 
     #[test]
