@@ -445,3 +445,19 @@ impl<'a> Page<'a> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::crc_table;
+
+    #[test]
+    fn generated_ogg_crc_table_matches_the_reference_checksum() {
+        // Run the compile-time table generator at runtime in the optimized test.
+        let generate = std::hint::black_box(crc_table as fn() -> [u32; 256]);
+        let table = generate();
+        let checksum = b"123456789".iter().fold(0u32, |crc, &byte| {
+            (crc << 8) ^ table[usize::from((crc >> 24) as u8 ^ byte)]
+        });
+        assert_eq!(checksum, 0x89a1_897f);
+    }
+}
