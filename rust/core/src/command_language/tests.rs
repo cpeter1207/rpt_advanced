@@ -1472,6 +1472,42 @@ fn invalid_radio_operation_keeps_the_inherited_binding() {
     );
     assert!(c.warnings.contains(&LanguageWarning::Invalid("operation")));
 }
+
+#[test]
+fn unknown_action_does_not_reinterpret_a_port_override() {
+    let site = json!({"mappings":{"receiver":{"action":"rx_mute_toggle","target":"port","command":"A","protected":false}}});
+    let port = json!({"mappings":{"receiver":{"action":"future","target":"phone","command":"B","protected":true}}});
+    let commands = CommandLanguage::resolve(&site, &port).unwrap();
+    assert!(commands.match_completed("A").is_none());
+    let mapping = commands.match_completed("B").unwrap();
+    assert!(mapping.mapping.protected);
+    assert!(matches!(
+        mapping.decode(),
+        Ok(Action::Mute(MuteTarget::Port))
+    ));
+    assert_eq!(
+        commands.local[1]["mappings"]["receiver"],
+        json!({"command":"B","protected":true})
+    );
+    assert!(
+        commands
+            .warnings
+            .contains(&LanguageWarning::Invalid("action"))
+    );
+}
+
+#[test]
+fn injected_lock_can_use_the_grant_but_cannot_submit_credentials() {
+    let port =
+        |digits| json!({"macros":{"lock":{"actions":[{"action":"execute_dtmf","digits":digits}]}}});
+    let site = json!({});
+    assert!(CommandLanguage::resolve(&site, &port("*801#")).is_ok());
+    assert!(matches!(
+        CommandLanguage::resolve(&site, &port("*8011234#")),
+        Err(LanguageError::SourcePolicy)
+    ));
+}
+
 #[test]
 fn injected_completed_calls_use_the_effective_static_call_graph() {
     let site = json!({"mappings":{"call":{"action":"call_macro","macro":"x","command":"A","protected":true}}});

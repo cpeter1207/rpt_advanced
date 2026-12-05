@@ -330,26 +330,28 @@ fn mapping_layer(
         ) => Some("operation"),
         _ => None,
     };
-    let changed = changed_action
-        || selector.is_some_and(|k| sparse.get(k).is_some_and(|v| Some(v) != parent.get(k)));
-    if changed {
+    let changed = if changed_action {
+        Some("action")
+    } else {
+        selector.filter(|k| sparse.get(*k).is_some_and(|v| Some(v) != parent.get(*k)))
+    };
+    if changed.is_some() {
         inherited.retain(|k, _| {
             MAPPING_METADATA.contains(&k.as_str()) || !changed_action && k == "action"
         });
     }
     let mut candidate = inherited.clone();
     merge(&mut candidate, &sparse);
-    if selected(&candidate).is_none() && changed && selected(parent).is_some() {
+    if let Some(discriminator) = changed
+        && selected(&candidate).is_none()
+        && selected(parent).is_some()
+    {
         // A bad discriminator cannot reinterpret dependent fields under the old variant.
         sparse.retain(|k, _| MAPPING_METADATA.contains(&k.as_str()));
         inherited = parent.clone();
         candidate = inherited.clone();
         merge(&mut candidate, &sparse);
-        w.push(LanguageWarning::Invalid(if changed_action {
-            "action"
-        } else {
-            selector.unwrap_or("action")
-        }));
+        w.push(LanguageWarning::Invalid(discriminator));
     }
     if let Some(fields) = selected(&candidate) {
         normalize_nested(

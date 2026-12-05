@@ -135,8 +135,12 @@ impl PreparedAction {
     /// Check trust provenance without inventing a live generation. Final admission
     /// rechecks this policy together with the actual owner, grant and generation.
     pub fn check_source(&self, source: &CommandSource) -> Result<(), ActionError> {
-        let phone =
-            matches!(source,CommandSource::Connection{reply:r,..} if r.phone_source().is_some());
+        let phone = match source {
+            CommandSource::Connection { reply, .. } if reply.phone_source().is_some() => {
+                Some(reply)
+            }
+            _ => None,
+        };
         let input = matches!(
             source,
             CommandSource::Receiver | CommandSource::Connection { .. }
@@ -148,11 +152,11 @@ impl PreparedAction {
             Action::ScopedLinks(..) | Action::PhoneHangup(_) => {
                 matches!(source, CommandSource::Management(_))
             }
-            Action::Host(HostAction::PhoneAuthenticate(..) | HostAction::PhoneRetire) => phone,
-            _ if matches!(source,CommandSource::Connection{reply:r,..} if r.phone_source().is_some() && !r.phone_authenticated()) => {
-                false
+            Action::Host(HostAction::PhoneAuthenticate(..) | HostAction::PhoneRetire) => {
+                phone.is_some()
             }
-            Action::Host(HostAction::PhoneGrammar(_)) => phone,
+            _ if phone.is_some_and(|reply| !reply.phone_authenticated()) => false,
+            Action::Host(HostAction::PhoneGrammar(_)) => phone.is_some(),
             Action::Host(
                 HostAction::Start
                 | HostAction::Stop
