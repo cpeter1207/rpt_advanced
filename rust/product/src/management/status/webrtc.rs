@@ -181,7 +181,13 @@ mod tests {
             observation: &WebRtcObservation,
         ) -> Vec<(RecordKey, Value)> {
             let mut records = Vec::new();
-            project(port, observation, stamp, None, |key, value| {
+            let clock = RuntimeClock {
+                now_ms: stamp.monotonic_ms,
+                wall_seconds: 1_800_000_000,
+                wall_subsecond_ms: 0,
+                civil: None,
+            };
+            project(port, observation, stamp, Some(clock), |key, value| {
                 records.push((key, value))
             });
             records
@@ -200,6 +206,36 @@ mod tests {
         );
         assert!(meter["media_correlation"]["anchor"]["uncertainty_ns"].is_null());
         assert_eq!(meter["entity"]["generation"], "2");
+
+        observed.transceive = true;
+        assert_eq!(project_records(port, &stamp, &observed), first);
+        observed.transceive = false;
+        let meter = observed.codec_input.unwrap();
+        for sample in [
+            Measurement {
+                quality: Quality::Fault,
+                ..meter
+            },
+            Measurement {
+                quality: Quality::Unavailable,
+                ..meter
+            },
+            Measurement {
+                valid_samples: 3200,
+                ..meter
+            },
+            Measurement {
+                valid_samples: 4200,
+                ..meter
+            },
+        ] {
+            observed.codec_input = Some(sample);
+            let records = project_records(port, &stamp, &observed);
+            let correlation = &records[1].1["media_correlation"];
+            assert_eq!(correlation["quality"], "unavailable");
+            assert!(correlation.get("window").is_none());
+        }
+        observed.codec_input = Some(meter);
 
         observed.anchor.as_mut().unwrap().epoch.0 = 4;
         observed.anchor.as_mut().unwrap().source_generation.0 = 8;

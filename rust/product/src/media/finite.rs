@@ -96,16 +96,15 @@ impl FiniteWriter {
             .div_ceil(48000)
     }
 
+    /// Offer a chunk while the caller is draining a nonempty filter tail.
     pub(super) fn offer_tail(&mut self, remaining: &mut u64) -> Result<(), MediaError> {
         let zeros = [0.0; 256];
         let count = (*remaining).min(zeros.len() as u64) as usize;
-        if count != 0 {
-            let accepted = self.producer.write(&zeros[..count]).map_err(|_| {
-                self.progress.undrainable.store(true, Ordering::Release);
-                MediaError::Io
-            })?;
-            *remaining -= accepted as u64;
-        }
+        let accepted = self.producer.write(&zeros[..count]).map_err(|_| {
+            self.progress.undrainable.store(true, Ordering::Release);
+            MediaError::Io
+        })?;
+        *remaining -= accepted as u64;
         Ok(())
     }
 

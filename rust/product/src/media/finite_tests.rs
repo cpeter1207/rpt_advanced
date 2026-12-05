@@ -44,3 +44,16 @@ fn finite_writer_publishes_only_real_duration_and_drains_source_rate_padding() {
     }
     assert_eq!(count, delay + 960);
 }
+
+#[test]
+fn cancelled_tail_preserves_real_duration_and_marks_the_unfinished_drain() {
+    let (producer, _ring) = InboundRing::open(22050, InboundPolicy::Media).unwrap();
+    let progress = Arc::new(SegmentProgress::default());
+    let mut writer = FiniteWriter::new(producer, Arc::clone(&progress), 22050).unwrap();
+    let delay = writer.delay();
+    writer.write(&[0.25; 441], &|| false).unwrap();
+
+    assert_eq!(writer.finish(&|| true), Err(MediaError::Cancelled));
+    assert_eq!(progress.budget.load(Ordering::Acquire), delay + 960);
+    assert!(progress.undrainable.load(Ordering::Acquire));
+}

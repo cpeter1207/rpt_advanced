@@ -69,5 +69,12 @@ mod tests {
             Some("Pacific/Apia")
         );
         assert!(resolve(None, db, Path::new("/nonexistent")).is_none());
+        for invalid in ["", ":", "Europe", "/usr/share/zoneinfo"] {
+            assert_eq!(
+                resolve(Some(OsStr::new(invalid)), db, Path::new("/unused")),
+                None,
+                "invalid zone {invalid:?}"
+            );
+        }
     }
 }

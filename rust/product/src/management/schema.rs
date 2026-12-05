@@ -1153,6 +1153,64 @@ mod tests {
     }
 
     #[test]
+    fn every_advertised_schema_has_resolvable_references() {
+        let routes =
+            rpt_advanced_core::management::routes::inventory_with_voice(true, true, true, true);
+        let mut descriptions = std::collections::BTreeMap::new();
+        for route in routes.values() {
+            descriptions
+                .entry(response_name(route))
+                .or_insert_with(|| response_document(route));
+            descriptions
+                .entry(name(route, false))
+                .or_insert_with(|| document(route, false));
+            if route.methods.contains(&"POST") {
+                descriptions
+                    .entry(name(route, true))
+                    .or_insert_with(|| document(route, true));
+            }
+        }
+        for (title, schema) in descriptions {
+            assert_eq!(schema["title"], title);
+            assert_eq!(
+                schema["$schema"],
+                "https://json-schema.org/draft/2020-12/schema"
+            );
+            assert_reference_closure(&schema, &schema);
+        }
+    }
+
+    #[test]
+    fn live_peer_and_call_schema_describe_different_rows() {
+        let routes = rpt_advanced_core::management::routes::inventory();
+        let rows = |target| {
+            let route = routes
+                .values()
+                .find(|route| route.target == target)
+                .unwrap();
+            response_document(route)["properties"]["_embedded"]["properties"]["item"]["items"]
+                .clone()
+        };
+        let peers = rows(Target::Peers);
+        assert!(peers["properties"].get("media_binding").is_some());
+        assert!(peers["properties"].get("phase").is_none());
+        assert_eq!(peers["oneOf"].as_array().unwrap().len(), 3);
+
+        let calls = rows(Target::Calls);
+        assert_eq!(
+            calls["properties"]["phase"]["enum"],
+            json!(["private", "authenticated", "attached"])
+        );
+        assert!(
+            calls["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("account"))
+        );
+        assert!(calls["properties"].get("media_binding").is_none());
+    }
+
+    #[test]
     fn advertised_command_schemas_resolve_nested_mapping_references() {
         let routes = rpt_advanced_core::management::routes::inventory();
         for scope in ["site", "ports/{port}"] {

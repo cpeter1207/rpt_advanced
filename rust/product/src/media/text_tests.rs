@@ -51,9 +51,10 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
             .to_str()
             .unwrap()
             .to_owned();
-        state.opened.lock().unwrap().push(text.clone());
         let active = state.active.fetch_add(1, Ordering::AcqRel) + 1;
         state.maximum.fetch_max(active, Ordering::AcqRel);
+        // Observers waiting for this publication can now count the live stream.
+        state.opened.lock().unwrap().push(text.clone());
         unsafe {
             *output = Box::into_raw(Box::new(StreamFixture {
                 state,
