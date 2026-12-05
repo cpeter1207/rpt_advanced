@@ -1183,7 +1183,7 @@ mod tests {
     #[test]
     fn per_port_grant_does_not_grant_site_or_other_radio_control() {
         let port = fresh().unwrap();
-        let authority = AccountAuthority {
+        let mut authority = AccountAuthority {
             id: fresh().unwrap(),
             username: "operator".into(),
             managed: true,
@@ -1198,6 +1198,10 @@ mod tests {
                     port: Some(port.to_string()),
                 },
                 Grant {
+                    permission: Permission::PortConfiguration,
+                    port: Some(port.to_string()),
+                },
+                Grant {
                     permission: Permission::AnnouncementManagement,
                     port: None,
                 },
@@ -1208,12 +1212,100 @@ mod tests {
         assert!(!authority.permits(Permission::RadioDtmf, Some(fresh().unwrap())));
         assert!(authority.permits(Permission::AnnouncementManagement, None));
         assert!(authority.permits(Permission::AnnouncementManagement, Some(port)));
-        let dtmf = json!({"action":{"action":"execute_dtmf"},"targets":[port.to_string()]});
+        let dtmf = json!({
+            "submitted": true,
+            "expected_active_revision": "current",
+            "action": {"action":"execute_dtmf","digits":"*70#"},
+            "targets": [port.to_string()],
+        });
         assert_eq!(operation_authority(&authority, &dtmf), Ok(()));
+        let mut mixed_ports = dtmf.clone();
+        mixed_ports["targets"] = json!([port.to_string(), fresh().unwrap().to_string()]);
+        assert_eq!(
+            operation_authority(&authority, &mixed_ports),
+            Err(Fault::Forbidden)
+        );
         let link = json!({"action":{"action":"connect"},"targets":[port.to_string()]});
         assert_eq!(
             operation_authority(&authority, &link),
             Err(Fault::Forbidden)
+        );
+
+        let apply = json!({
+            "submitted": true,
+            "action": {"action":"apply_configuration"},
+            "desired_etag": "\"current\"",
+        });
+        assert_eq!(
+            operation_authority(&authority, &apply),
+            Err(Fault::Forbidden)
+        );
+        authority.effective_grants.push(Grant {
+            permission: Permission::SiteAdministration,
+            port: None,
+        });
+        assert_eq!(operation_authority(&authority, &apply), Ok(()));
+        authority
+            .effective_grants
+            .retain(|grant| grant.permission != Permission::WebConsole);
+        assert_eq!(
+            operation_authority(&authority, &dtmf),
+            Err(Fault::Forbidden)
+        );
+    }
+
+    #[test]
+    fn managed_account_administration_reads_mailboxes_but_cannot_edit_store_credentials() {
+        use rpt_advanced_core::config::resources::candidate::ResourceKind::Mailbox;
+        let mut authority = AccountAuthority {
+            id: fresh().unwrap(),
+            username: "operator".into(),
+            managed: true,
+            enabled: true,
+            effective_grants: vec![Grant {
+                permission: Permission::WebConsole,
+                port: None,
+            }],
+        };
+        let member = Parameters {
+            member: Some(fresh().unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            route_authority(&authority, Target::Member(Mailbox), member, &Method::GET),
+            Err(Fault::Forbidden)
+        );
+        authority.effective_grants.push(Grant {
+            permission: Permission::AccountAdministration,
+            port: None,
+        });
+        for (target, params) in [
+            (Target::Collection(Mailbox), Parameters::default()),
+            (Target::Member(Mailbox), member),
+        ] {
+            assert_eq!(
+                route_authority(&authority, target, params, &Method::GET),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            route_authority(
+                &authority,
+                Target::Credentials(Mailbox),
+                member,
+                &Method::PATCH
+            ),
+            Err(Fault::Forbidden)
+        );
+        let owner = AccountAuthority {
+            id: fresh().unwrap(),
+            username: "owner".into(),
+            managed: false,
+            ..authority
+        };
+        assert_eq!(
+            route_authority(&owner, Target::Credentials(Mailbox), member, &Method::PATCH),
+            Ok(())
         );
     }
 
