@@ -78,6 +78,11 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
     );
     put(
         &client,
+        &format!("{port}tx/signaling/"),
+        json!({"ptt":{"source":"radio_interface_gpio"}}),
+    );
+    put(
+        &client,
         &format!("{SITE_PATH}protocol-defaults/echolink/"),
         json!({
             "enabled":true, "transport":"direct", "directory_servers":["127.0.0.3"],
