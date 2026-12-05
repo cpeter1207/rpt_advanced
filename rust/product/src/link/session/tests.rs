@@ -1541,6 +1541,10 @@ mod private_phone_fixture {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "registration_tests.rs"]
+mod registration;
+
+#[cfg(target_os = "linux")]
 pub(crate) fn private_phone_peer_on(local: &'static str) -> (PeerIo, Shared) {
     make_peer(8000, true, true, Some(local), false, true)
 }
