@@ -22,6 +22,7 @@ def run(binary):
     lease = ""
     version = ""
     revision_retired = False
+    fault = ""
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -86,7 +87,21 @@ def run(binary):
                         }
                     },
                 }
-                self.send_json(200 if path in docs else 404, docs.get(path, {}))
+                if path == "/tune/":
+                    template = docs[path]["_links"]["rpt:lease"]
+                    if fault == "untemplated":
+                        template["templated"] = False
+                    if fault == "ambiguous":
+                        template["href"] += "{lease}/"
+                omit_readback = path == lease and fault in (
+                    "missing_readback",
+                    "missing_both",
+                )
+                self.send_json(
+                    200 if path in docs else 404,
+                    docs.get(path, {}),
+                    validator=not omit_readback,
+                )
                 return
             if (
                 path.startswith("/tune/")
@@ -103,6 +118,8 @@ def run(binary):
                 }
                 owner, lease, version = self.connection, path, '"lease1"'
                 events.append("acquire")
+                self.send_json(200, {}, validator=fault != "missing_both")
+                return
             elif path == lease and method == "PUT":
                 assert self.headers.get("If-Match") == version
                 assert payload["configuration"] == {
@@ -110,8 +127,11 @@ def run(binary):
                     "expected_active_revision": REV,
                     "ttl_ms": 30000,
                 }
-                version = '"lease2"'
                 events.append("renew")
+                if fault == "renewal_denied":
+                    self.send_json(412, {})
+                    return
+                version = '"lease2"'
                 self.send_json(200, {}, validator=False)
                 renewed.set()
                 return
@@ -222,6 +242,71 @@ def run(binary):
                     b"operation did not complete successfully; lease release: HTTP 412"
                 ), rejected.stderr
                 assert events == ["acquire", "operation", "release"], events
+
+                revision_retired = False
+                for arguments, diagnostic in [
+                    (b"  \n", None),
+                    (b'{"action":"connect"}\n', b"expected radio_maintenance"),
+                    (b" " * 8193 + b"\n", b"invalid or oversized tuning input"),
+                ]:
+                    owner, lease, version = None, "", ""
+                    events.clear()
+                    result = subprocess.run(
+                        argv,
+                        input=arguments,
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if diagnostic:
+                        assert result.returncode and diagnostic in result.stderr, result
+                    else:
+                        assert result.returncode == 0, result
+                    assert events == ["acquire", "release"], events
+
+                for fault, diagnostic, expected in [
+                    ("untemplated", b"invalid maintenance lease template", []),
+                    ("ambiguous", b"invalid maintenance lease template", []),
+                    (
+                        "missing_readback",
+                        b"missing lease validator",
+                        ["acquire", "release"],
+                    ),
+                    ("missing_both", b"missing lease validator", ["acquire"]),
+                ]:
+                    owner, lease, version = None, "", ""
+                    events.clear()
+                    result = subprocess.run(
+                        argv,
+                        input=b"quit\n",
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    assert result.returncode and diagnostic in result.stderr, result
+                    assert events == expected, events
+
+                owner, lease, version = None, "", ""
+                events.clear()
+                fault = "renewal_denied"
+                with subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                ) as child:
+                    try:
+                        # Keep stdin open until the lease renewal itself fails.
+                        assert child.wait(timeout=10) != 0
+                        stdout, stderr = child.communicate(timeout=2)
+                        assert not stdout and stderr.rstrip().endswith(b": HTTP 412"), (
+                            stderr
+                        )
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+                assert events == ["acquire", "renew", "release"], events
             finally:
                 server.shutdown()
                 thread.join()

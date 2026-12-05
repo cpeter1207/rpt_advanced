@@ -7,7 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Read},
-    sync::mpsc::{RecvTimeoutError, sync_channel},
+    sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel},
     time::{Duration, Instant},
 };
 use url::Url;
@@ -15,6 +15,30 @@ use uuid::Uuid;
 
 const RENEW: Duration = Duration::from_secs(5);
 const LINE_LIMIT: usize = 8192;
+
+type TuningInput = std::result::Result<Vec<u8>, &'static str>;
+
+fn read_lines(mut input: impl BufRead, tx: SyncSender<TuningInput>) {
+    loop {
+        let mut bytes = Vec::new();
+        match input
+            .by_ref()
+            .take((LINE_LIMIT + 1) as u64)
+            .read_until(b'\n', &mut bytes)
+        {
+            Ok(0) => return,
+            Ok(_) if bytes.len() <= LINE_LIMIT => {
+                if tx.send(Ok(bytes)).is_err() {
+                    return;
+                }
+            }
+            _ => {
+                let _ = tx.send(Err("invalid or oversized tuning input"));
+                return;
+            }
+        }
+    }
+}
 
 struct Lease<'a> {
     client: &'a Client,
@@ -45,9 +69,9 @@ impl<'a> Lease<'a> {
         }
         let href =
             client.href(&pattern.replace("{lease}", &operation::request_id(None)?.to_string()))?;
-        let body = serde_json::to_vec(
-            &json!({"configuration":{"active":true,"expected_active_revision":revision,"ttl_ms":30000}}),
-        )?;
+        let body = json!({"configuration":{"active":true,"expected_active_revision":revision,"ttl_ms":30000}})
+            .to_string()
+            .into_bytes();
         let created = client.request("PUT", &href, Some(&body), Some(("If-None-Match", "*")))?;
         let etag = match client
             .get(&href)
@@ -102,10 +126,10 @@ impl<'a> Lease<'a> {
             return Err("expected radio_maintenance".into());
         }
         fields.insert("action".into(), "radio_maintenance".into());
-        let body = serde_json::to_vec(
-            &json!({"configuration":{"submitted":true,"targets":[self.port.to_string()],
-            "action":action,"expected_active_revision":self.revision,"maintenance_lease":self.href.path()}}),
-        )?;
+        let body = json!({"configuration":{"submitted":true,"targets":[self.port.to_string()],
+            "action":action,"expected_active_revision":self.revision,"maintenance_lease":self.href.path()}})
+            .to_string()
+            .into_bytes();
         let client = self.client;
         let (url, receipt) = operation::create(client, &body, None)?;
         let result = operation::wait_with(client, &url, receipt, || self.renew_due())?;
@@ -119,28 +143,7 @@ impl<'a> Lease<'a> {
         let (tx, rx) = sync_channel(1);
         std::thread::Builder::new()
             .name("tuning-input".into())
-            .spawn(move || {
-                let mut input = io::stdin().lock();
-                loop {
-                    let mut bytes = Vec::new();
-                    match input
-                        .by_ref()
-                        .take((LINE_LIMIT + 1) as u64)
-                        .read_until(b'\n', &mut bytes)
-                    {
-                        Ok(0) => break,
-                        Ok(_) if bytes.len() <= LINE_LIMIT => {
-                            if tx.send(Ok(bytes)).is_err() {
-                                break;
-                            }
-                        }
-                        _ => {
-                            let _ = tx.send(Err("invalid or oversized tuning input"));
-                            break;
-                        }
-                    }
-                }
-            })?;
+            .spawn(move || read_lines(io::stdin().lock(), tx))?;
         loop {
             self.renew_due()?;
             match rx.recv_timeout(self.renew_at.saturating_duration_since(Instant::now())) {
@@ -169,5 +172,19 @@ pub fn run(client: &Client, port: &str) -> Result<Reply> {
         (Ok(()), result) => result,
         (Err(e), Ok(_)) => Err(e),
         (Err(e), Err(cleanup)) => Err(format!("{e}; lease release: {cleanup}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_stops_when_the_tuning_session_has_exited() {
+        let mut input = io::Cursor::new(b"quit\nunused\n");
+        let (send, receive) = sync_channel(1);
+        drop(receive);
+        read_lines(&mut input, send);
+        assert_eq!(input.position(), 5);
     }
 }

@@ -40,10 +40,22 @@ pub fn wait(client: &Client, url: &Url, reply: Reply) -> Result<Reply> {
 pub(crate) fn wait_with(
     client: &Client,
     url: &Url,
-    mut reply: Reply,
+    reply: Reply,
     mut on_pending: impl FnMut() -> Result<()>,
 ) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(30);
+    wait_until(reply, deadline, || {
+        on_pending()?;
+        std::thread::sleep(Duration::from_millis(150));
+        client.get(url)
+    })
+}
+
+fn wait_until(
+    mut reply: Reply,
+    deadline: Instant,
+    mut next: impl FnMut() -> Result<Reply>,
+) -> Result<Reply> {
     loop {
         match reply.body["receipt"]["state"].as_str() {
             Some("completed") => return Ok(reply),
@@ -52,9 +64,7 @@ pub(crate) fn wait_with(
                 return Err("operation did not complete successfully".into());
             }
             Some("submitted") if Instant::now() < deadline => {
-                on_pending()?;
-                std::thread::sleep(Duration::from_millis(150));
-                reply = client.get(url)?;
+                reply = next()?;
             }
             Some("submitted") => return Err("operation still pending; inspect its receipt".into()),
             Some("draft") => return Err("operation is still a draft".into()),
@@ -129,4 +139,25 @@ pub fn recovery(
     }
     let body = Zeroizing::new(serde_json::to_vec(&json!({"configuration":configuration}))?);
     submit(client, &body, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_receipt_poll_preserves_the_submitted_operation() {
+        let reply = Reply {
+            body: json!({"receipt":{"state":"submitted"}}),
+            etag: None,
+            body_bytes: 0,
+        };
+        let result = wait_until(reply, Instant::now(), || {
+            panic!("an expired operation must not start another poll")
+        });
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "operation still pending; inspect its receipt"
+        );
+    }
 }

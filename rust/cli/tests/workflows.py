@@ -58,12 +58,17 @@ def run(binary):
     ambiguous = RECEIPT.replace(ID, "d109fb7c-343d-43e5-84cc-0b947f88d311")
     documents[ambiguous] = documents[lost]
     draft = RECEIPT.replace(ID, "8f8e6a2f-9adf-414e-a169-f0307a9d35ce")
+    denied = RECEIPT.replace(ID, "9a1cdcd2-8d8e-4e84-ada1-7ef528843e74")
+    broken = RECEIPT.replace(ID, "9cf0dda2-c936-47e4-b274-7129eae543b3")
 
     class Server(BaseHTTPRequestHandler):
         def dispatch(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
             requests.append((self.command, self.path, self.headers, body))
+            if self.command == "PUT" and self.path == denied:
+                self.send_error(403)
+                return
             if self.command == "PUT" and self.path == ambiguous:
                 self.send_error(503)
                 return
@@ -96,7 +101,7 @@ def run(binary):
                 ]
                 assert self.headers["If-Match"] == '"version"'
                 reply = {"receipt": {"state": "completed"}}
-            out = json.dumps(reply).encode()
+            out = b"{" if self.path == broken else json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(out)))
             self.send_header("Content-Type", "application/hal+json")
@@ -257,6 +262,127 @@ def run(binary):
                     result.stderr,
                 )
                 assert json.loads(result.stdout) == {"type": "object"}
+
+                def invoke(*args):
+                    return subprocess.run(
+                        cli + list(args),
+                        capture_output=True,
+                        timeout=8,
+                        check=False,
+                    )
+
+                start = len(requests)
+                result = invoke(
+                    "operation", "submit-draft", draft, "--if-match", '"stale"'
+                )
+                assert result.returncode and b"HTTP 412" in result.stderr
+                assert [request[:2] for request in requests[start:]] == [
+                    ("PATCH", draft)
+                ]
+
+                start = len(requests)
+                for tag in (
+                    '"',
+                    'W/"weak"',
+                    '"unclosed',
+                    '"white space"',
+                    '"nested"quote"',
+                ):
+                    result = invoke("delete", "/item/", "--if-match", tag)
+                    assert (
+                        result.returncode
+                        and b"expected a strong target ETag" in result.stderr
+                    )
+                result = invoke("delete", "/item/", "--if-match", '"version"', "-")
+                assert result.returncode and b"Usage:" in result.stderr
+                assert requests[start:] == [], (
+                    "invalid arguments must not start a write"
+                )
+
+                payload = tmp / "request.json"
+                intent = {
+                    "configuration": {
+                        "submitted": True,
+                        "action": {"action": "reload_configuration"},
+                    }
+                }
+                payload.write_text(json.dumps(intent), encoding="utf-8")
+                result = invoke("operation", "submit", str(payload), "--request", ID)
+                assert (
+                    result.returncode == 0
+                    and json.loads(result.stdout) == documents[RECEIPT]
+                )
+                sent = [r for r in requests[start:] if r[0] == "PUT"]
+                assert len(sent) == 1 and json.loads(sent[0][3]) == intent
+
+                for which in ("desired", "last_known_good"):
+                    result = invoke("restore", which, "--request", ID)
+                    assert result.returncode == 0, result.stderr
+                    mutation = next(r for r in reversed(requests) if r[0] == "PUT")
+                    config = json.loads(mutation[3])["configuration"]
+                    assert config["restore"] == which
+                    assert config["working_fingerprint"] == "f" * 64
+                start = len(requests)
+                result = invoke("restore", "unknown", "--request", ID)
+                assert (
+                    result.returncode and b"invalid restore selection" in result.stderr
+                )
+                assert all(r[0] == "GET" for r in requests[start:])
+
+                for verb in ("show", "wait"):
+                    result = invoke("operation", verb, RECEIPT)
+                    assert (
+                        result.returncode == 0
+                        and json.loads(result.stdout) == documents[RECEIPT]
+                    )
+                for state, diagnostic in [
+                    ("rejected", b"operation did not complete successfully"),
+                    ("indeterminate", b"operation did not complete successfully"),
+                    ("draft", b"operation is still a draft"),
+                    ("unexpected", b"invalid operation receipt"),
+                ]:
+                    documents[draft] = {"receipt": {"state": state}}
+                    result = invoke("operation", "wait", draft)
+                    assert result.returncode and diagnostic in result.stderr
+                    if state in ("rejected", "indeterminate"):
+                        assert json.loads(result.stdout) == documents[draft]
+                    else:
+                        assert not result.stdout
+                for href, diagnostic in [
+                    (denied, b"403"),
+                    (broken, b"EOF while parsing"),
+                ]:
+                    start = len(requests)
+                    result = invoke(
+                        "operation",
+                        "submit",
+                        str(payload),
+                        "--request",
+                        href.split("/")[-2],
+                    )
+                    assert (
+                        result.returncode
+                        and not result.stdout
+                        and diagnostic in result.stderr
+                    )
+                    assert [r[:2] for r in requests[start:] if r[1] == href] == [
+                        ("PUT", href)
+                    ]
+                for bad in [
+                    {"href": f"/receipts/{BOOT}/{{request}}/"},
+                    {
+                        "href": f"/receipts/{BOOT}/{{request}}/{{request}}/",
+                        "templated": True,
+                    },
+                ]:
+                    documents["/ops/"]["_links"]["rpt:request"] = bad
+                    start = len(requests)
+                    result = invoke("operation", "draft", "--request", ID)
+                    assert (
+                        result.returncode
+                        and b"invalid request template" in result.stderr
+                    )
+                    assert all(r[0] == "GET" for r in requests[start:])
             finally:
                 server.shutdown()
                 worker.join()

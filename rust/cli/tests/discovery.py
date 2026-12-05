@@ -15,7 +15,10 @@ ROOT = "/fixture/v2/"
 STATUS = "/fixture/current/observation/"
 RESPONSE = {
     "status": {"active_revision": "observed-revision"},
-    "_links": {"rpt:status-snapshot": {"href": SNAPSHOT}},
+    "_links": {
+        "rpt:status-snapshot": {"href": SNAPSHOT},
+        "rpt:active": {"href": "/fixture/current/active/"},
+    },
 }
 
 
@@ -29,6 +32,9 @@ def check(binary):
         documents = {
             ROOT: {"_links": {"rpt:status": {"href": STATUS}}},
             STATUS: RESPONSE,
+            "/fixture/current/active/": {"active_revision": "observed-revision"},
+            "/fixture/empty/": 204,
+            "/fixture/not-modified/": 304,
         }
 
         class Hal(BaseHTTPRequestHandler):
@@ -42,6 +48,10 @@ def check(binary):
                 ]
                 calls.append((self.path, common_name))
                 document = documents.get(self.path, 404)
+                if document == 204:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if isinstance(document, int):
                     self.send_error(document)
                     return
@@ -110,6 +120,78 @@ def check(binary):
                     calls,
                 )
                 assert json.loads(result.stdout) == RESPONSE
+                for args, expected, paths in [
+                    (["get"], documents[ROOT], [ROOT]),
+                    (["discover"], documents[ROOT]["_links"], [ROOT]),
+                    (["status"], RESPONSE, [ROOT, STATUS]),
+                    (
+                        ["status", "active"],
+                        documents["/fixture/current/active/"],
+                        [ROOT, STATUS, "/fixture/current/active/"],
+                    ),
+                    (
+                        ["status", "rpt:active"],
+                        documents["/fixture/current/active/"],
+                        [ROOT, STATUS, "/fixture/current/active/"],
+                    ),
+                    (["get", "/fixture/empty/"], None, ["/fixture/empty/"]),
+                ]:
+                    before = len(calls)
+                    result = subprocess.run(
+                        cli + args, capture_output=True, timeout=5, check=True
+                    )
+                    assert json.loads(result.stdout) == expected, args
+                    assert calls[before:] == [(path, "cli") for path in paths], args
+                before = list(calls)
+                for args, diagnostic in [
+                    ([], b"Usage:"),
+                    (["get", "one", "two"], b"Usage:"),
+                    (["discover", "one", "two"], b"Usage:"),
+                    (["status", "one", "two"], b"Usage:"),
+                    (
+                        ["operation", "show", "relative"],
+                        b"expected an origin-relative HAL link",
+                    ),
+                    (["get", "/fixture/#fragment"], b"invalid HAL origin or fragment"),
+                    (["get", r"/\127.0.0.2/"], b"invalid HAL origin or fragment"),
+                ]:
+                    result = subprocess.run(
+                        cli + args, capture_output=True, timeout=5, check=False
+                    )
+                    assert result.returncode and diagnostic in result.stderr, (
+                        args,
+                        result,
+                    )
+                    assert not result.stdout and calls == before, args
+                for endpoint, diagnostic in [
+                    ("http://localhost/", b"expected an HTTPS API root"),
+                    ("https://user@localhost/", b"expected an HTTPS API root"),
+                    ("https://:secret@localhost/", b"expected an HTTPS API root"),
+                    ("https://localhost/#fragment", b"expected an HTTPS API root"),
+                    ("https://localhost/?query", b"expected an HTTPS API root"),
+                    ("https://", b"empty host"),
+                ]:
+                    invalid_cli = cli.copy()
+                    invalid_cli[invalid_cli.index("--url") + 1] = endpoint
+                    result = subprocess.run(
+                        invalid_cli + ["get"],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    assert result.returncode and diagnostic in result.stderr, result
+                    assert not result.stdout and calls == before
+                result = subprocess.run(
+                    cli + ["get", "/fixture/not-modified/"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                assert result.returncode and b"HTTP 304" in result.stderr, result
+                assert not result.stdout and calls[-1] == (
+                    "/fixture/not-modified/",
+                    "cli",
+                )
                 check_snapshots(cli, calls, documents, ROOT, STATUS)
             finally:
                 server.shutdown()

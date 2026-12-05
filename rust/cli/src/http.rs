@@ -4,11 +4,13 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::Value;
 use std::{
     io::{self, Read},
-    net::ToSocketAddrs,
+    net::{SocketAddr, ToSocketAddrs},
     sync::Arc,
     time::Duration,
 };
 use url::Url;
+
+const BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Report the class without printing request paths, bodies or credential material.
 #[derive(Debug)]
@@ -34,13 +36,21 @@ impl std::error::Error for HttpStatus {}
 
 /// Read at most the client's transfer limit, including on bodies of unknown length.
 pub fn bounded(reader: impl Read) -> Result<Vec<u8>> {
-    const LIMIT: usize = 4 * 1024 * 1024;
     let mut data = Vec::new();
-    reader.take((LIMIT + 1) as u64).read_to_end(&mut data)?;
-    if data.len() > LIMIT {
+    reader
+        .take((BODY_LIMIT + 1) as u64)
+        .read_to_end(&mut data)?;
+    if data.len() > BODY_LIMIT {
         return Err("management body too large".into());
     }
     Ok(data)
+}
+
+fn require_loopback(addresses: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    if addresses.is_empty() || addresses.iter().any(|address| !address.ip().is_loopback()) {
+        return Err(io::Error::other("API endpoint must resolve to loopback"));
+    }
+    Ok(addresses)
 }
 
 /// One HAL representation and its target-specific strong validator.
@@ -60,8 +70,8 @@ pub struct Client {
 impl Client {
     pub fn new(endpoint: &str, ca: &str, cert: &str, key: &str) -> Result<Self> {
         let root = Url::parse(endpoint)?;
+        // The URL parser requires a host for the HTTPS scheme.
         if root.scheme() != "https"
-            || root.host().is_none()
             || !root.username().is_empty()
             || root.password().is_some()
             || root.fragment().is_some()
@@ -83,13 +93,7 @@ impl Client {
             .redirects(0)
             .timeout(Duration::from_secs(15))
             .tls_config(Arc::new(tls))
-            .resolver(|address: &str| {
-                let all: Vec<_> = address.to_socket_addrs()?.collect();
-                if all.is_empty() || all.iter().any(|v| !v.ip().is_loopback()) {
-                    return Err(io::Error::other("API endpoint must resolve to loopback"));
-                }
-                Ok(all)
-            })
+            .resolver(|address: &str| require_loopback(address.to_socket_addrs()?.collect()))
             .build();
         Ok(Self { agent, root })
     }
@@ -132,7 +136,14 @@ impl Client {
         let response = match response {
             Ok(r) if (200..300).contains(&r.status()) => r,
             Ok(r) | Err(ureq::Error::Status(_, r)) => {
-                return Err(HttpStatus(r.status()).into());
+                let status = r.status();
+                // Drain a bounded error response so an owned lease can still be released
+                // over the same connection. The status remains the reported diagnostic.
+                let _ = io::copy(
+                    &mut r.into_reader().take((BODY_LIMIT + 1) as u64),
+                    &mut io::sink(),
+                );
+                return Err(HttpStatus(status).into());
             }
             Err(ureq::Error::Transport(e)) => return Err(TransportFailure(e.kind()).into()),
         };
@@ -166,6 +177,40 @@ impl Client {
             None => Ok(self.root.clone()),
             Some(n) if n.starts_with('/') => self.href(n),
             Some(n) => self.follow(&self.get(&self.root)?.body, n),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_limit_accepts_exactly_four_mebibytes() {
+        let size = 4 * 1024 * 1024;
+        assert_eq!(
+            bounded(io::repeat(7).take(size)).unwrap().len(),
+            size as usize
+        );
+        assert_eq!(
+            bounded(io::repeat(7).take(size + 1))
+                .unwrap_err()
+                .to_string(),
+            "management body too large"
+        );
+    }
+
+    #[test]
+    fn resolver_rejects_empty_or_mixed_address_sets() {
+        let ipv4 = "127.0.0.1:8443".parse().unwrap();
+        let ipv6 = "[::1]:8443".parse().unwrap();
+        let nonlocal = "192.0.2.1:8443".parse().unwrap();
+        assert_eq!(require_loopback(vec![ipv4, ipv6]).unwrap(), [ipv4, ipv6]);
+        for invalid in [vec![], vec![nonlocal], vec![ipv4, nonlocal]] {
+            assert_eq!(
+                require_loopback(invalid).unwrap_err().to_string(),
+                "API endpoint must resolve to loopback"
+            );
         }
     }
 }

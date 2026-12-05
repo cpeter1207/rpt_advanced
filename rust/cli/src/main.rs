@@ -54,7 +54,7 @@ fn strong_tag(etag: &str) -> Result<&str> {
 
 fn execute(client: &Client, args: &[&str]) -> Result<Value> {
     let reply = match args {
-        ["discover", tail @ ..] | ["get", tail @ ..] if tail.len() <= 1 => {
+        ["discover" | "get", tail @ ..] if tail.len() <= 1 => {
             let r = client.get(&client.target(tail.first().copied())?)?;
             let doc = report(r);
             return Ok(if args[0] == "discover" {
