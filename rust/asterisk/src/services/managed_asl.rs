@@ -405,6 +405,43 @@ pub(super) fn bound_endpoint(port: NonZeroU16) -> bool {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn local_iax_listener_must_return_a_matching_pong_before_adoption() {
+        use std::net::{Ipv4Addr, UdpSocket};
+
+        for matching in [false, true] {
+            let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+            std::thread::scope(|scope| {
+                let responder = scope.spawn(|| {
+                    let mut poke = [0u8; 64];
+                    let (length, from) = listener.recv_from(&mut poke).unwrap();
+                    assert!(from.ip().is_loopback());
+                    assert_eq!(length, 12);
+                    assert_eq!(&poke[10..12], &[6, 30]);
+                    let request_call = u16::from_be_bytes([poke[0], poke[1]]) & 0x7fff;
+                    let response_call = if matching {
+                        request_call
+                    } else {
+                        request_call ^ 1
+                    };
+                    let mut pong = [0u8; 12];
+                    pong[..2].copy_from_slice(&0x8001u16.to_be_bytes());
+                    pong[2..4].copy_from_slice(&response_call.to_be_bytes());
+                    pong[4..8].copy_from_slice(&poke[4..8]);
+                    pong[10..12].copy_from_slice(&[6, 3]);
+                    assert_eq!(listener.send_to(&pong, from).unwrap(), pong.len());
+                });
+                assert_eq!(bound_endpoint(port), matching);
+                responder.join().unwrap();
+            });
+        }
+    }
+
     #[test]
     fn configured_playout_is_rejected_before_native_adoption_and_inherited_defaults_remain_dormant()
     {
