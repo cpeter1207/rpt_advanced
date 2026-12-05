@@ -293,6 +293,86 @@ fn effective_processing_readback_retains_inherited_and_role_specific_controls() 
 }
 
 #[test]
+fn enabling_an_inherited_stage_falls_back_from_an_incomplete_order() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    let site_order = json!(["multiband_limiter", "equalizer"]);
+    let fallback = json!([
+        "equalizer",
+        "expander",
+        "agc",
+        "deesser",
+        "compressor",
+        "multiband_limiter"
+    ]);
+    let corrected = json!(["multiband_limiter", "agc", "equalizer"]);
+    for (local_order, expected, warning_sources) in [
+        (None, &fallback, &[3][..]),
+        // Peak limiting stays after the reorderable stages. A multiband limiter may move.
+        (
+            Some(json!(["peak_limiter", "agc", "equalizer"])),
+            &fallback,
+            &[3, 4][..],
+        ),
+        (
+            Some(json!(["multiband_limiter", "agc", "agc", "equalizer"])),
+            &fallback,
+            &[3, 4][..],
+        ),
+        (Some(corrected.clone()), &corrected, &[][..]),
+    ] {
+        let mut local = json!({"agc":{"enabled":true}});
+        if let Some(order) = local_order {
+            local["stage_order"] = order;
+        }
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::PeerAudio,
+                    Some(json!({"stage_order":site_order,"multiband_limiter":{"enabled":true}})),
+                ),
+                (true, Kind::PeerAudio, Some(local)),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let site = profiles
+                    .site()
+                    .processing
+                    .link
+                    .as_ref()
+                    .unwrap()
+                    .public_fields();
+                assert_eq!(site["stage_order"], site_order);
+                assert_eq!(site["agc"]["enabled"], false);
+
+                let port = profiles.port(id(2)).unwrap();
+                let link = port.processing.link.as_ref().unwrap().public_fields();
+                assert_eq!(&link["stage_order"], expected);
+                assert_eq!(link["agc"]["enabled"], true);
+                assert_eq!(link["multiband_limiter"]["enabled"], true);
+                let mut sources = profiles
+                    .warnings()
+                    .iter()
+                    .map(|warning| {
+                        assert_eq!(
+                            warning.warning,
+                            ResourceWarning::InvalidValue("stage_order")
+                        );
+                        warning.resource.id
+                    })
+                    .collect::<Vec<_>>();
+                sources.sort_unstable();
+                assert_eq!(
+                    sources,
+                    warning_sources.iter().copied().map(id).collect::<Vec<_>>()
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn stage_fields_inherit_individually_and_provider_projection_preserves_roles_and_three_bands() {
     with_port(
         &[
