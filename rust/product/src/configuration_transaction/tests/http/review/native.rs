@@ -2855,16 +2855,40 @@ pub(super) fn standalone(scenario: &Scenario<'_>, phone: bool) {
     fs::write(&document, serde_json::to_vec(&service).unwrap()).unwrap();
     assert!(check().status.success());
     assert!(store.try_writer_lease().is_ok());
+    let diagnostics = scenario.client.pki.join("standalone.log");
     let mut process = Foreground(
         Command::new(&binary)
             .arg("--foreground")
             .arg(&document)
+            .stderr(fs::File::create(&diagnostics).unwrap())
             .spawn()
             .unwrap(),
     );
-    check_frontend_reload(scenario, address, &store, &mut process, phone, |process| {
-        process.signal("-HUP")
-    });
+    check_frontend_reload(
+        scenario,
+        address,
+        &store,
+        &mut process,
+        phone,
+        |process, client| {
+            let active = client.get("/api/v1/health/").body["status"]["active_revision"].clone();
+            let edit = store.try_edit().unwrap();
+            process.signal("-HUP");
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !fs::read_to_string(&diagnostics)
+                .unwrap()
+                .contains("working configuration reload rejected")
+            {
+                process.running(deadline);
+            }
+            drop(edit);
+            assert_eq!(
+                client.get("/api/v1/health/").body["status"]["active_revision"],
+                active
+            );
+            process.signal("-HUP");
+        },
+    );
     process.signal("-TERM");
     wait_stopped(&mut process);
     assert!(store.try_writer_lease().is_ok());
@@ -2902,7 +2926,7 @@ fn check_frontend_reload(
     store: &WorkingFiles,
     process: &mut Foreground,
     phone: bool,
-    reload: impl FnOnce(&mut Foreground),
+    reload: impl FnOnce(&mut Foreground, &Client<'_>),
 ) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(40)).is_err() {
@@ -2934,7 +2958,7 @@ fn check_frontend_reload(
     while client.get(STORAGE).body["storage"] != "external_edit" {
         process.running(deadline);
     }
-    reload(process);
+    reload(process, &client);
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         let status = client.get("/api/v1/health/").body;
@@ -3065,7 +3089,7 @@ pub(super) fn asterisk(scenario: &Scenario<'_>, phone: bool) {
         );
     }
     let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
-    check_frontend_reload(scenario, address, &store, &mut process, phone, |_| {
+    check_frontend_reload(scenario, address, &store, &mut process, phone, |_, _| {
         assert!(cli("module show like app_rpt_advanced").contains("Running"));
         cli("module reload app_rpt_advanced.so");
     });
