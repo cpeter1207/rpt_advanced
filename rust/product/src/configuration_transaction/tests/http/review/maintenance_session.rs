@@ -82,6 +82,7 @@ pub(super) fn exercise(client: &Client<'_>, resource: &str, counters: &Counters)
             (abi::URP_AST_COMMAND_SET_SUBAUDIBLE_OVERRIDE, 1),
             (100, 1),
             (101, 0),
+            (abi::URP_AST_COMMAND_GET_MIXER, 0),
             (100, 1),
             (101, 0),
             (100, 1),

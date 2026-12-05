@@ -36,6 +36,8 @@ actions = [
     {"operation": "set_ctcss_inhibit", "enabled": True},
     {"operation": "set_subaudible_override", "enabled": True},
     {"operation": "transmit", "keyed": True},
+    {"operation": "clear_manual"},
+    {"operation": "get_mixer", "target": "receive"},
 ]
 session = subprocess.run(
     cli + ["tune", port],
@@ -51,6 +53,9 @@ levels = [d["receipt"]["outcomes"][0]["result"]["level"] for d in docs[:3]]
 assert levels == [317, 442, 999]
 assert docs[3]["receipt"]["outcomes"][0]["result"]["words"] == [0] * 63 + [925]
 assert all(d["receipt"]["state"] == "completed" for d in docs[: len(actions)])
+cleared, read_after_clear = docs[len(actions) - 2 : len(actions)]
+assert cleared["receipt"]["outcomes"] == [{"target": op_port, "outcome": "admitted"}]
+assert read_after_clear["receipt"]["outcomes"][0]["result"]["level"] == 317
 ctx = ssl.create_default_context(cafile=str(keys / "backend.pem"))
 ctx.load_cert_chain(keys / "cli.pem", keys / "cli.key")
 
