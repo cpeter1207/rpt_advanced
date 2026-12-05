@@ -32,12 +32,12 @@ SITE_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$(SITE_
 INSTALL_LIBRARIES := $(LIBRARIES) $(STANDALONE_LIBRARIES) $(SITE_LIBRARIES)
 RUST_OUTPUT := $(abspath $(CARGO_TARGET_DIR))/release
 TEST_ENV = LIBRARY_PATH="$(RUST_OUTPUT):$$LIBRARY_PATH" LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH" RPT_ADVANCED_LIBDIR="$(CURDIR)/build"
-NATIVE_WEBRTC_TEST := tests/managed_station_fixture/run_webrtc.py
+NATIVE_REVIEW_TEST := tests/managed_station_fixture/run_reviews.py
 MANUALS := README.md QUALITY.md AGENTS.md WISHLIST.md COPYING $(wildcard doc/*.md doc/architecture/*.md doc/architecture/decisions/*.md)
 DIST_FILES := Makefile COPYING AGENTS.md Doxyfile .clang-format .gitignore .github/dependencies.json Cargo.toml Cargo.lock rust-toolchain.toml rust $(LOADER) $(wildcard tests/*.py) tests/radio_fixture.c tests/asterisk_station_fixture.c tests/test_loader.c tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c examples doc debian messages README.md QUALITY.md WISHLIST.md
 DIST_FILES += tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
 DIST_FILES += tests/managed_station_fixture/audio.c tests/managed_station_fixture/gpio.c \
-	$(NATIVE_WEBRTC_TEST)
+	$(NATIVE_REVIEW_TEST)
 DIST_FILES += repeater-management.schema.json
 
 .PHONY: all rust-build standalone-build standalone-check standalone-install artifacts quality lint static-analysis docs dependency-boundary product-surface product-abi-check rust-quality rust-check rust-coverage loader-check loader-coverage check coverage install install-check integration dist distcheck platform-verify ci clean
@@ -134,8 +134,8 @@ lint:
 	$(CARGO) fmt --manifest-path rust/sherpa-speech/Cargo.toml -- --check
 	clang-format --dry-run --Werror $(LOADER) $(HEADERS) tests/radio_fixture.c tests/asterisk_station_fixture.c tests/test_loader.c tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c
 	clang-format --dry-run --Werror tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
-	ruff check tests/*.py $(NATIVE_WEBRTC_TEST)
-	ruff format --check tests/*.py $(NATIVE_WEBRTC_TEST)
+	ruff check tests/*.py $(NATIVE_REVIEW_TEST)
+	ruff format --check tests/*.py $(NATIVE_REVIEW_TEST)
 
 static-analysis: dependency-boundary product-surface
 	# AST_MODULE_INFO is external declaration machinery, not a callable API.
@@ -341,7 +341,7 @@ integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixtu
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_rust_asterisk_lifecycle.py
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_asterisk_integration.py
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_link_integration.py
-	$(TEST_ENV) CC="$(CC)" python3 $(NATIVE_WEBRTC_TEST) \
+	$(TEST_ENV) CC="$(CC)" python3 $(NATIVE_REVIEW_TEST) \
 		"$(CURDIR)/build/rpt-advanced" --cargo "$(CARGO)" $(if $(filter coverage-integration,$@),--release)
 
 dist: | build

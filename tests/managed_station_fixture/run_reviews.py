@@ -1,4 +1,4 @@
-"""Run the native standalone WebRTC HAL reviews with in-process device substitutes."""
+"""Run native standalone HAL reviews with in-process device substitutes."""
 
 import argparse
 import json
@@ -16,6 +16,7 @@ REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receip
 CASES = (
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
+    "standalone-managed-phone-dial",
 )
 PROVIDERS = (
     ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
@@ -110,7 +111,7 @@ def collect_profiles(work: Path, destination: Path) -> int:
 def review(reviewer: Path, standalone: Path) -> int:
     # Use a parent the dropped user can always traverse.
     with tempfile.TemporaryDirectory(
-        prefix="rptadv-native-webrtc-", dir="/tmp"
+        prefix="rptadv-native-review-", dir="/tmp"
     ) as temporary:
         stage = Path(temporary)
         providers = stage / "providers"
@@ -134,8 +135,13 @@ def review(reviewer: Path, standalone: Path) -> int:
                 f"--regid={gid}",
                 "--clear-groups",
             ]
-            pki = SOURCES.parent.parent / "rust/peer-support/tests/https-pki.sh"
-            paths = [("-x", reviewer), ("-x", standalone), ("-r", pki)]
+            source = SOURCES.parent.parent
+            paths = [
+                ("-x", reviewer),
+                ("-x", standalone),
+                ("-r", source / "rust/peer-support/tests/https-pki.sh"),
+                ("-r", source / "tests/test_sip_registration.py"),
+            ]
             if adapters := os.environ.get("RPT_ADVANCED_LIBDIR"):
                 paths.append(("-x", Path(adapters)))
             for mode, path in paths:
@@ -143,7 +149,7 @@ def review(reviewer: Path, standalone: Path) -> int:
                     [*privilege, "test", mode, path], check=False
                 ).returncode:
                     raise PermissionError(
-                        f"native WebRTC reviewer UID {uid} cannot access {path}"
+                        f"native reviewer UID {uid} cannot access {path}"
                     )
         environment = os.environ.copy()
         environment.pop("RPTADV_HAL_TEST_CHILD", None)
@@ -174,24 +180,24 @@ def review(reviewer: Path, standalone: Path) -> int:
         if [
             line for line in inventory.stdout.splitlines() if line.endswith(": test")
         ] != [f"{REVIEW}: test"]:
-            raise RuntimeError(
-                f"expected one native WebRTC reviewer test: {inventory.stdout}"
-            )
+            raise RuntimeError(f"expected one native reviewer test: {inventory.stdout}")
         command.append("--nocapture")
         try:
             statuses = []
             for case in CASES:
-                print(f"Native WebRTC review {case}", flush=True)
+                print(f"Native standalone review {case}", flush=True)
                 environment["RPTADV_HAL_REVIEW_CASE"] = case
                 statuses.append(run_case(command, environment))
         finally:
             if template:
                 profiles = collect_profiles(work, Path(template).parent)
                 print(
-                    f"Collected {profiles} native WebRTC coverage profiles", flush=True
+                    f"Collected {profiles} native review coverage profiles", flush=True
                 )
         if template and not profiles:
-            raise RuntimeError("native WebRTC review produced no coverage profiles")
+            raise RuntimeError(
+                "native standalone reviews produced no coverage profiles"
+            )
         return int(any(statuses))
 
 
