@@ -281,7 +281,10 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
         put(
             &client,
             &format!("{port}telemetry/settings/"),
-            json!({"speech":{"voice":model,"level_db":-6}}),
+            json!({
+                "speech":{"voice":model,"level_db":-6},
+                "activity_indicator":{"mode":"disabled"}
+            }),
         );
     }
     if idle_rtp || test_progress || terminal {

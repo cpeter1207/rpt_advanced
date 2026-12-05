@@ -13,11 +13,13 @@ from contextlib import suppress
 from pathlib import Path
 
 REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
+TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
 CASES = (
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
     "standalone-managed-phone-dial",
     "standalone-managed-phone-progress",
+    TERMINAL_CASE,
     "standalone-managed-phone-incoming",
 )
 PROVIDERS = (
@@ -188,8 +190,13 @@ def review(reviewer: Path, standalone: Path) -> int:
             statuses = []
             for case in CASES:
                 print(f"Native standalone review {case}", flush=True)
-                environment["RPTADV_HAL_REVIEW_CASE"] = case
-                statuses.append(run_case(command, environment))
+                case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
+                if case == TERMINAL_CASE:
+                    worker = providers / "speech-worker"
+                    shutil.copyfile(SOURCES / "terminal_speech_worker.py", worker)
+                    worker.chmod(0o755)
+                    case_environment["RPTADV_SHERPA_WORKER"] = str(worker)
+                statuses.append(run_case(command, case_environment))
         finally:
             if template:
                 profiles = collect_profiles(work, Path(template).parent)
