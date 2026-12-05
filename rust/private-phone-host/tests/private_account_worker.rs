@@ -8,7 +8,7 @@ use rptadv_private_phone_host::{
     selection::{NativePaths, PhoneHost},
 };
 use std::{
-    net::UdpSocket,
+    net::{Ipv4Addr, Ipv6Addr, UdpSocket},
     path::PathBuf,
     sync::Arc,
     thread,
@@ -17,11 +17,31 @@ use std::{
 
 #[test]
 fn shared_account_worker_requires_regack_and_withdraws_the_exact_authenticated_socket() {
-    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    verify_registration(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+}
+
+#[test]
+fn shared_account_worker_registers_and_withdraws_native_ipv6_loopback() {
+    let server = match UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
+        Ok(server) => server,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AddrNotAvailable
+                || error.raw_os_error() == Some(libc::EAFNOSUPPORT) =>
+        {
+            eprintln!("IPv6 loopback is unavailable: {error}");
+            return;
+        }
+        Err(error) => panic!("IPv6 registrar bind failed: {error}"),
+    };
+    verify_registration(server);
+}
+
+fn verify_registration(server: UdpSocket) {
     server
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
     let remote = server.local_addr().unwrap();
+    let authority = remote.ip().to_string();
     let path = |var: &str, default: &str| {
         std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
     };
@@ -46,7 +66,7 @@ fn shared_account_worker_requires_regack_and_withdraws_the_exact_authenticated_s
             account_id: ACCOUNT,
             generation: 7,
             protocol: Protocol::Sip,
-            server: "127.0.0.1",
+            server: &authority,
             port: remote.port(),
             username: "desk",
             credential,
@@ -60,6 +80,7 @@ fn shared_account_worker_requires_regack_and_withdraws_the_exact_authenticated_s
     assert!(!owner.drive(ticket, false).unwrap());
     let mut input = [0; 8192];
     let (initial, source) = registrar::receive_register(&server, &mut input).unwrap();
+    assert_eq!(source.ip(), remote.ip());
     assert!(owner.observe(&PORT, &ACCOUNT, 7).is_err());
     server
         .send_to(registrar::response(&initial, 401, true).as_bytes(), source)
