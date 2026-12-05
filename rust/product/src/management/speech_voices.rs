@@ -563,6 +563,28 @@ mod tests {
             br#"{"audio":{"sample_rate":22050}}"#,
         )
         .unwrap();
+        for (relative, config) in [
+            (
+                "empty-map.onnx",
+                br#"{"audio":{"sample_rate":22050},"phoneme_id_map":{}}"#.as_slice(),
+            ),
+            (
+                "bad-rate.onnx",
+                br#"{"audio":{"sample_rate":7999},"phoneme_id_map":{"a":[0]}}"#.as_slice(),
+            ),
+            (
+                "missing-tokens.sherpa.onnx",
+                br#"{"audio":{"sample_rate":16000}}"#.as_slice(),
+            ),
+        ] {
+            let model = voices.join(relative);
+            fs::write(&model, b"model fixture").unwrap();
+            fs::write(model.with_extension("onnx.json"), config).unwrap();
+        }
+        let oversized = voices.join("oversized.onnx");
+        fs::write(&oversized, b"model fixture").unwrap();
+        let oversized_config = fs::File::create(oversized.with_extension("onnx.json")).unwrap();
+        oversized_config.set_len(METADATA_BYTES + 1).unwrap();
         let helper = root.join("flite-slt-helper");
         fs::write(&helper, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();

@@ -995,12 +995,38 @@ fn speech_voices(client: &Client<'_>) {
     let initial = client.get(catalogue);
     assert_eq!(initial.body["upload_supported"], true);
     let app = |name: &str| json!({"configuration":{"name":name,"bytes":6,"model_config":{"audio":{"sample_rate":16000}}}});
+    for (body, status) in [
+        (app(""), 422),
+        (
+            json!({"configuration":{"name":"Too large","bytes":268435457,"model_config":{"audio":{"sample_rate":16000}}}}),
+            413,
+        ),
+        (
+            json!({"configuration":{"name":"Bad rate","bytes":6,"model_config":{"audio":{"sample_rate":7999}}}}),
+            422,
+        ),
+    ] {
+        assert_eq!(
+            client.send("POST", catalogue, None, Some(&body)).code,
+            status
+        );
+    }
     let start = client.send("POST", catalogue, None, Some(&app("Example Sherpa voice")));
     assert_eq!(start.code, 201);
     let member = &start.headers["location"];
     let initial_tag = &start.headers["etag"];
     assert_eq!(start.body["ready"], false);
     let chunk = |offset, data| json!([{"op":"test","path":"/offset","value":offset},{"op":"add","path":"/chunk","value":data}]);
+    let mut wrong_path = chunk(0, "YWJj");
+    wrong_path[1]["path"] = json!("/model");
+    for invalid in [json!([]), wrong_path, chunk(0, "not-base64")] {
+        assert_eq!(client.edit("PATCH", member, Some(&invalid)).code, 422);
+    }
+    assert_eq!(
+        client.edit("PATCH", member, Some(&chunk(1, "YWJj"))).code,
+        412
+    );
+    assert_eq!(client.get(member).body["offset"], 0);
     let first = client.send(
         "PATCH",
         member,
@@ -1021,12 +1047,20 @@ fn speech_voices(client: &Client<'_>) {
             .code,
         412
     );
-    let last = client.edit("PATCH", member, Some(&chunk(3, "ZGVm")));
+    let last = client.edit(
+        "PUT",
+        member,
+        Some(&json!({"configuration":{"offset":3,"chunk":"ZGVm"}})),
+    );
     assert_eq!(last.code, 200);
     assert_eq!(last.body["ready"], true);
     assert_eq!(last.body["provider"], "sherpa");
     assert_eq!(last.body["offset"], 6);
     assert_eq!(last.body["sample_rate_hz"], 16000);
+    assert_eq!(
+        client.edit("PATCH", member, Some(&chunk(6, "YWJj"))).code,
+        409
+    );
     let model = last.body["model"].as_str().unwrap();
     assert_eq!(fs::read(model).unwrap(), b"abcdef");
     checked_schema(client, "/speech/voices/", catalogue);
