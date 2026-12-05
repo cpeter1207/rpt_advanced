@@ -346,8 +346,37 @@ impl Client<'_> {
         browser: Option<&str>,
         username: Option<&str>,
     ) -> RawReply {
+        self.send_raw_with_identity(method, path, cond, body, browser.is_some(), |c| {
+            if let Some(subject) = browser {
+                c.args([
+                    "--header",
+                    "Origin: https://console.local",
+                    "--header",
+                    "X-Rpt-Advanced-Oidc-Issuer: https://fixture.local/realms/test",
+                    "--header",
+                    &format!("X-Rpt-Advanced-Oidc-Subject: {subject}"),
+                ]);
+            }
+            if let Some(username) = username {
+                c.args([
+                    "--header",
+                    &format!("X-Rpt-Advanced-Linux-Username: {username}"),
+                ]);
+            }
+        })
+    }
+
+    fn send_raw_with_identity(
+        &self,
+        method: &str,
+        path: &str,
+        cond: Option<(&str, &str)>,
+        body: Option<&Value>,
+        proxy_certificate: bool,
+        identity: impl FnOnce(&mut Command),
+    ) -> RawReply {
         let mut c = Command::new("curl");
-        let certificate = if browser.is_some() { "nginx" } else { "cli" };
+        let certificate = if proxy_certificate { "nginx" } else { "cli" };
         c.args([
             "--silent",
             "--show-error",
@@ -369,22 +398,7 @@ impl Client<'_> {
         .arg(self.pki.join(format!("{certificate}.pem")))
         .arg("--key")
         .arg(self.pki.join(format!("{certificate}.key")));
-        if let Some(subject) = browser {
-            c.args([
-                "--header",
-                "Origin: https://console.local",
-                "--header",
-                "X-Rpt-Advanced-Oidc-Issuer: https://fixture.local/realms/test",
-                "--header",
-                &format!("X-Rpt-Advanced-Oidc-Subject: {subject}"),
-            ]);
-        }
-        if let Some(username) = username {
-            c.args([
-                "--header",
-                &format!("X-Rpt-Advanced-Linux-Username: {username}"),
-            ]);
-        }
+        identity(&mut c);
         if let Some(proxy) = self.proxy {
             c.args([
                 "--user",

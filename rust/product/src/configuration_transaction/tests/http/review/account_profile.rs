@@ -19,6 +19,7 @@ const GROUP: &str = "e81ebfe7-4608-4717-bdad-32a0bfd94f96";
 const USERS: &str = "/api/v1/access/users/";
 const USER: &str = "/api/v1/access/users/owner/";
 const GROUPS: &str = "/api/v1/access/role-groups/";
+const API_KEYS: &str = "/api/v1/access/api-keys/";
 const VOICE: &str = "/api/v1/voice-messaging/sessions/";
 const ANNOUNCEMENTS: &str = "/api/v1/voice-messaging/announcements/";
 const PIN: &str = "053247";
@@ -32,7 +33,10 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
             "username":"owner","managed":false,"account_id":OWNER,
             "roles":[],"role_groups":[],"enabled":true,"effective_grants":[
                 {"permission":"account_administration"},{"permission":"account_lifecycle"},
-                {"permission":"web_console"}
+                {"permission":"web_console"},{"permission":"site_administration"},
+                {"permission":"port_management"},{"permission":"port_configuration"},
+                {"permission":"link_control"},{"permission":"announcement_management"},
+                {"permission":"radio_dtmf"}
             ]
         }),
     )]);
@@ -61,7 +65,6 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
                     grants.push(json!({"permission":"web_console"}));
                 }
                 grants.push(json!({"permission":"voice_messaging"}));
-                grants.push(json!({"permission":"announcement_management"}));
             }
             row["revision"] = json!(version.to_string());
             json!({"result":row})
@@ -246,6 +249,65 @@ fn recorded_media(
     assert!(decoded.samples.iter().any(|value| value.abs() > 0.1));
 }
 
+fn machine_credentials(
+    send: &impl Fn(&str, &str, Option<&str>, Option<Value>) -> Reply,
+    client: &Client<'_>,
+    operator: &str,
+) {
+    let label = json!({"name":"Field diagnostics"});
+    assert_eq!(
+        client
+            .send_as_account(
+                "POST",
+                API_KEYS,
+                None,
+                Some(&label),
+                Some("console-incoming"),
+                Some(operator)
+            )
+            .code,
+        403
+    );
+    let initial = send("GET", API_KEYS, None, None);
+    assert_eq!(initial.body["_embedded"]["items"], json!([]));
+    let invalid = json!({"name":"", "unrecognized":true});
+    assert_eq!(send("POST", API_KEYS, None, Some(invalid)).code, 422);
+    let created = send("POST", API_KEYS, None, Some(label));
+    assert_eq!(created.code, 201, "API key creation");
+    assert_eq!(created.headers["cache-control"], "no-store, no-transform");
+    let path = &created.headers["location"];
+    let token = created.body["token"].as_str().unwrap();
+    assert!(token.starts_with("rptadv_"));
+    let credential = format!("Bearer {token}");
+    let authorize = |document| {
+        client.send_raw_with_identity(
+            "GET",
+            document,
+            Some(("Authorization", &credential)),
+            None,
+            true,
+            |command| {
+                command.args(["--header", "X-Rpt-Advanced-Oidc-Issuer: rptadv-machine-key"]);
+            },
+        )
+    };
+    let listed = send("GET", API_KEYS, None, None);
+    let items = listed.body["_embedded"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "Field diagnostics");
+    assert!(items[0].get("token").is_none());
+    assert!(send("GET", path, None, None).body.get("token").is_none());
+    assert_eq!(authorize("/api/v1/").code, 200);
+    for restricted in [API_KEYS, VOICE] {
+        assert_eq!(authorize(restricted).code, 403);
+    }
+    assert_eq!(send("DELETE", path, None, None).code, 204);
+    assert_eq!(send("GET", path, None, None).code, 404);
+    let revoked = authorize("/api/v1/");
+    assert_eq!(revoked.code, 401);
+    assert_eq!(revoked.headers["www-authenticate"], "Bearer");
+}
+
 pub(super) fn run(scenario: &mut Scenario<'_>) {
     let account_socket = scenario.fixture.0.join("acct.sock");
     let account_listener = UnixListener::bind(&account_socket).unwrap();
@@ -418,6 +480,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(added.body["role_groups"], json!([GROUP]));
         assert!(added.body.get("password").is_none());
         let other = format!("incoming+{}", added.body["account_id"].as_str().unwrap());
+        machine_credentials(&send, scenario.client, &other);
         assert_eq!(
             scenario
                 .client

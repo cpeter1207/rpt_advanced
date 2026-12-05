@@ -7,7 +7,10 @@ use rpt_advanced_core::management::{
 };
 use rptadv_peer_support::{
     https::{BrowserPrincipal, Method, Response, ServiceId, StatusCode},
-    working_files::immutable::{InstallError, artifact_sha256},
+    working_files::{
+        EditGuard,
+        immutable::{InstallError, artifact_sha256},
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +77,10 @@ struct KeyRoster {
 }
 
 impl KeyRoster {
+    fn read(guard: &EditGuard<'_>) -> Result<Self, Fault> {
+        Self::decode(guard.read_access_keys(LIMIT).map_err(|_| Fault::Storage)?)
+    }
+
     fn decode(bytes: Option<Vec<u8>>) -> Result<Self, Fault> {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
@@ -663,13 +670,14 @@ impl Access {
         use_keys: impl FnOnce(&KeyRoster) -> Result<T, Fault>,
     ) -> Result<T, Fault> {
         let mut keys = self.keys.lock().map_err(|_| Fault::Storage)?;
-        if keys.is_none() {
-            let edit = store.files.try_edit().map_err(|_| Fault::Unavailable)?;
-            *keys = Some(KeyRoster::decode(
-                edit.read_access_keys(LIMIT).map_err(|_| Fault::Storage)?,
-            )?);
-        }
-        use_keys(keys.as_ref().ok_or(Fault::Storage)?)
+        let roster = match &mut *keys {
+            Some(roster) => roster,
+            empty @ None => {
+                let edit = store.files.try_edit().map_err(|_| Fault::Unavailable)?;
+                empty.insert(KeyRoster::read(&edit)?)
+            }
+        };
+        use_keys(roster)
     }
 
     fn change_keys<T>(
@@ -680,8 +688,7 @@ impl Access {
         let mut cached = self.keys.lock().map_err(|_| Fault::Storage)?;
         let edit = store.files.try_edit().map_err(|_| Fault::Unavailable)?;
         store.check_writer(&edit, None)?;
-        let mut roster =
-            KeyRoster::decode(edit.read_access_keys(LIMIT).map_err(|_| Fault::Storage)?)?;
+        let mut roster = KeyRoster::read(&edit)?;
         let result = change(&mut roster)?;
         let bytes = serde_json::to_vec(&roster.items).map_err(|_| Fault::Storage)?;
         if let Err(error) = edit.replace_access_keys(roster.fingerprint.as_ref(), &bytes, LIMIT) {
@@ -1460,5 +1467,43 @@ mod tests {
         loaded.items.remove(&id).unwrap();
         let revoked = KeyRoster::decode(Some(serde_json::to_vec(&loaded.items).unwrap())).unwrap();
         assert_eq!(revoked.verify(&token), None);
+    }
+
+    #[test]
+    fn provisioned_account_authority_requires_an_absolute_socket_and_https_issuer() {
+        let provision = |account_socket: &str, issuer: &str| AccessProvisioning {
+            account_socket: account_socket.into(),
+            issuer: issuer.into(),
+        };
+        assert!(provision("/run/rptadv/account.sock", "https://login.example/realm").valid());
+        for (socket, issuer) in [
+            ("account.sock", "https://login.example"),
+            ("/run/rptadv/../account.sock", "https://login.example"),
+            ("/run/account.sock", "not a URL"),
+            ("/run/account.sock", "http://login.example"),
+            ("/run/account.sock", "https://operator@login.example"),
+            ("/run/account.sock", "https://:password@login.example"),
+            ("/run/account.sock", "https://login.example/?realm=local"),
+            ("/run/account.sock", "https://login.example/#realm"),
+        ] {
+            assert!(!provision(socket, issuer).valid(), "{socket} {issuer}");
+        }
+    }
+
+    #[test]
+    fn malformed_key_rosters_fail_closed() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let digest = "0".repeat(64);
+        assert!(KeyRoster::decode(None).unwrap().items.is_empty());
+        for bytes in [
+            b"not JSON".to_vec(),
+            serde_json::to_vec(&json!({(id):{"name":"one"}})).unwrap(),
+            serde_json::to_vec(&json!({"malformed":{"name":"one","digest":digest}})).unwrap(),
+            serde_json::to_vec(&json!({(id):{"name":"\t","digest":digest}})).unwrap(),
+            serde_json::to_vec(&json!({(id):{"name":"one","digest":"0"}})).unwrap(),
+            serde_json::to_vec(&json!({(id):{"name":"one","digest":"x".repeat(64)}})).unwrap(),
+        ] {
+            assert_eq!(KeyRoster::decode(Some(bytes)).err(), Some(Fault::Storage));
+        }
     }
 }
