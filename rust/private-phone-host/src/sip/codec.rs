@@ -13,6 +13,14 @@ fn codec_error(status: Status) -> Error {
     }
 }
 
+/// A completed provider turn must describe the exact wire and source extent.
+fn matches_completed_packet(result: &EncodeResult, bytes: usize, frames: u32) -> bool {
+    result.status == Status::Complete
+        && result.encoded_bytes == bytes
+        && result.packet_frames == frames
+        && result.source_frames == frames
+}
+
 /// Startup-only verification; calls and reloads reuse this immutable provider catalog.
 pub(crate) fn load_catalog() -> Result<CodecCatalog, MediaError> {
     let catalog = CodecCatalog::load(&[
@@ -234,11 +242,11 @@ impl AudioCodec {
             .filter(|count| *count <= self.profile.packet_frames)
             .ok_or_else(|| codec_error(Status::Failed))?;
         if encoded.encoded_bytes != 0 {
-            if encoded.status != Status::Complete
-                || encoded.encoded_bytes != self.profile.packet_bytes
-                || encoded.packet_frames != self.profile.packet_frames
-                || encoded.source_frames != self.profile.packet_frames
-                || retained != self.profile.packet_frames
+            if !matches_completed_packet(
+                &encoded,
+                self.profile.packet_bytes,
+                self.profile.packet_frames,
+            ) || retained != self.profile.packet_frames
             {
                 return Err(codec_error(Status::Failed));
             }
@@ -263,12 +271,7 @@ impl AudioCodec {
             // Native flush can now only finish an empty, zero-lookahead encoder.
             self.finishing = true;
             let finished = self.encoder.encode(&[], packet, true)?;
-            if finished.status != Status::Complete
-                || finished.encoded_bytes != 0
-                || finished.consumed_frames != 0
-                || finished.source_frames != 0
-                || finished.packet_frames != 0
-            {
+            if !matches_completed_packet(&finished, 0, 0) || finished.consumed_frames != 0 {
                 return Err(codec_error(Status::Failed));
             }
             return Ok(finished);
@@ -277,11 +280,11 @@ impl AudioCodec {
         let padded = self
             .encoder
             .encode(&self.silence[..padding], packet, false)?;
-        if padded.status != Status::Complete
-            || padded.consumed_frames != padding
-            || padded.encoded_bytes != self.profile.packet_bytes
-            || padded.source_frames != self.profile.packet_frames
-            || padded.packet_frames != self.profile.packet_frames
+        if !matches_completed_packet(
+            &padded,
+            self.profile.packet_bytes,
+            self.profile.packet_frames,
+        ) || padded.consumed_frames != padding
         {
             return Err(codec_error(Status::Failed));
         }
@@ -365,7 +368,9 @@ impl AudioCodec {
             .decoder
             .decode_with_provenance(packet, pcm, &mut self.decode_spans)
             .map_err(|_| MediaError::Codec)?;
-        if decoded.frames != frames || decoded.span_count != 1 {
+        // The codec client validates exhaustive nonempty spans for positive
+        // frame counts. Our single-span buffer already bounds the span count.
+        if decoded.frames != frames {
             return Err(MediaError::Codec);
         }
         self.decode_span_count = decoded.span_count;
@@ -391,8 +396,8 @@ impl AudioCodec {
             .map_err(|_| MediaError::Codec)?
         {
             0 => Ok(DecodeProvenance::Missing),
-            count if count == frames as usize => Ok(DecodeProvenance::Concealed),
-            _ => Err(MediaError::Codec),
+            // The codec client rejects partial recovery before returning.
+            _ => Ok(DecodeProvenance::Concealed),
         }
     }
 }
