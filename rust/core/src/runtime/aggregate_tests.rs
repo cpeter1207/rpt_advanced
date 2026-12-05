@@ -8408,3 +8408,350 @@ fn telemetry_enable_macro_changes_named_playback_on_the_invoking_port() {
     drop(handles);
     assert!(runtime.stop(0));
 }
+
+#[test]
+fn dispatch_operator_phone_dial_and_hangup_preserve_their_own_authority() {
+    use crate::{
+        command_language::{PhoneHangupTarget, prepare_runtime_action},
+        link::{PeerIdentity, PeerSignals},
+        runtime::{dtmf::DigitEvent, links::LinkEffect},
+        site::SiteCommand,
+    };
+    use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+
+    let mut runtime = command_runtime(json!({}), &[]);
+    let digest = Argon2::default()
+        .hash_password(b"1234", &SaltString::from_b64("c29tZXNhbHQ").unwrap())
+        .unwrap()
+        .to_string();
+    runtime.incoming(PORT, "2000", true).unwrap();
+    let peer = PeerSignals::new();
+    let reply = peer.reply_target();
+    let links = runtime.node(PORT).unwrap().links();
+    links.configure_admin(&digest, &digest, 100);
+    links
+        .attach_ingress(PeerIdentity::from_operator("2000").unwrap(), reply.clone())
+        .unwrap();
+
+    for digit in "*6805550100#".chars() {
+        assert!(
+            runtime
+                .digit(
+                    PORT,
+                    DigitEvent::Digit {
+                        digit,
+                        now_ms: 1000
+                    }
+                )
+                .is_none()
+        );
+    }
+    enter_mapping(&mut runtime, PORT, None, "*8001234#", 1001).unwrap();
+    let LinkEffect::PhoneDial(number, dial_permit) =
+        enter_mapping(&mut runtime, PORT, None, "*6805550100#", 1002).unwrap()
+    else {
+        panic!("unlocked RF dial");
+    };
+    assert_eq!(number.as_str(), "5550100");
+    assert!(dial_permit.rf_operator());
+    assert!(dial_permit.phone_reply().is_none());
+    assert!(dial_permit.current(Some(1100)));
+    assert!(!dial_permit.current(Some(1101)));
+
+    enter_mapping(&mut runtime, PORT, Some(&reply), "*8001234#", 1003).unwrap();
+    for digits in ["*6805550100#", "*681#"] {
+        assert!(matches!(
+            enter_mapping(&mut runtime, PORT, Some(&reply), digits, 1004),
+            Err(RuntimeError::Rejected)
+        ));
+    }
+    let LinkEffect::PhoneHangup(PhoneHangupTarget::UniqueOutgoing, hangup_permit) =
+        enter_mapping(&mut runtime, PORT, None, "*681#", 1005).unwrap()
+    else {
+        panic!("RF hangup targets the originating port's outgoing call");
+    };
+    assert!(hangup_permit.rf_operator());
+    assert!(hangup_permit.current(Some(1005)));
+    let LinkEffect::SiteCommand(SiteCommand::Inhibit(true), inhibit_permit) =
+        enter_mapping(&mut runtime, PORT, None, "*910#", 1005).unwrap()
+    else {
+        panic!("RF inhibit belongs to the same directly unlocked source");
+    };
+    assert!(inhibit_permit.rf_operator());
+    assert!(inhibit_permit.current(Some(1100)));
+    enter_mapping(&mut runtime, PORT, None, "*801#", 1006).unwrap();
+    assert!(!dial_permit.current(Some(1006)));
+    assert!(!hangup_permit.current(Some(1006)));
+    assert!(!inhibit_permit.current(Some(1006)));
+
+    let hangup =
+        prepare_runtime_action(&json!({"action":"phone_hangup","parameter":"all"})).unwrap();
+    let (owner, effect) = runtime
+        .management_action(PORT.parse().unwrap(), "operator", &hangup, clock())
+        .unwrap();
+    assert_eq!(owner, PORT);
+    let LinkEffect::PhoneHangup(PhoneHangupTarget::All, permit) = effect else {
+        panic!("typed hangup can address all calls on its port");
+    };
+    assert!(permit.current(Some(1006)));
+    assert!(!permit.rf_operator());
+    assert!(permit.phone_reply().is_none());
+
+    peer.end();
+    runtime.node(PORT).unwrap().links().ended("2000");
+    runtime.peer_detached(PORT, "2000", 1007);
+    assert!(runtime.stop(1007));
+    assert!(!permit.current(Some(1007)));
+}
+
+#[test]
+fn dispatch_reverse_phone_attachment_and_voice_menu_are_caller_private() {
+    use crate::{
+        command_language::{HostAction, prepare_runtime_action},
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+        phone_dtmf::PhoneDtmfAction,
+        runtime::{dtmf::DigitOutcome, links::LinkEffect},
+    };
+
+    let mut runtime = command_runtime(
+        json!({"mappings":{"query":{"command":"A","action":"controller_query","operation":"link_status","protected":false}}}),
+        &[],
+    );
+    let source = PhoneSource::new(
+        PhoneAccountId::new("voice").unwrap(),
+        1,
+        PhoneCallId::new([14; 16]).unwrap(),
+        1,
+        1,
+    )
+    .unwrap();
+    let caller = PeerSignals::for_reverse_phone(source.clone());
+    let reply = caller.reply_target();
+    let complete = |runtime: &mut Runtime, digits: &str, now_ms| {
+        let links = runtime.node(PORT).unwrap().links();
+        let mut completed = None;
+        for symbol in digits.chars() {
+            if let Some(outcome) = links.phone_digit(&source, symbol, now_ms, reply.clone()) {
+                assert!(completed.replace(outcome).is_none());
+            }
+        }
+        completed
+    };
+    assert!(complete(&mut runtime, "*3#", 1000).is_none());
+    assert!(caller.authenticate_phone());
+    let Some(DigitOutcome::Mapped(attach)) = complete(&mut runtime, "*3#", 1001) else {
+        panic!("authenticated caller attachment");
+    };
+    let at = |now_ms| RuntimeClock { now_ms, ..clock() };
+    let LinkEffect::PrivatePhoneControl(target, HostAction::PhoneGrammar(action), attach_permit) =
+        runtime.dispatch_mapping(PORT, attach, at(1001)).unwrap()
+    else {
+        panic!("bare transceive attaches this caller, without dialing a link");
+    };
+    assert_eq!(target, reply);
+    assert!(matches!(&*action, PhoneDtmfAction::Attach(None)));
+    assert_eq!(attach_permit.phone_reply(), Some(&reply));
+    assert!(!attach_permit.rf_operator());
+
+    let LinkEffect::VoiceMenu(false, rf_permit) =
+        enter_mapping(&mut runtime, PORT, None, "*87#", 1002).unwrap()
+    else {
+        panic!("RF voice menu belongs to the calling receiver");
+    };
+    assert!(rf_permit.rf_operator());
+    assert!(rf_permit.phone_reply().is_none());
+    let Some(DigitOutcome::Mapped(exit)) = complete(&mut runtime, "*88#", 1003) else {
+        panic!("caller exit binding");
+    };
+    let LinkEffect::VoiceMenu(true, exit_permit) =
+        runtime.dispatch_mapping(PORT, exit, at(1003)).unwrap()
+    else {
+        panic!("exact caller's voice menu exit");
+    };
+    assert_eq!(exit_permit.phone_reply(), Some(&reply));
+    assert!(!exit_permit.rf_operator());
+
+    let Some(DigitOutcome::Mapped(query)) = complete(&mut runtime, "A#", 1004) else {
+        panic!("caller's link status binding");
+    };
+    assert!(matches!(
+        runtime.dispatch_mapping(PORT, query, at(1004)).unwrap().into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, Some(target)), false) if target == reply
+    ));
+    assert!(matches!(
+        enter_mapping(&mut runtime, PORT, None, "A#", 1004)
+            .unwrap()
+            .into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, None), true)
+    ));
+
+    let direct = prepare_runtime_action(&json!({"action":"enter_voice_menu"})).unwrap();
+    assert!(matches!(
+        runtime.management_action(PORT.parse().unwrap(), "operator", &direct, clock()),
+        Err(RuntimeError::Rejected)
+    ));
+    caller.end();
+    assert!(!attach_permit.current(Some(1004)));
+    assert!(!exit_permit.current(Some(1004)));
+    assert!(rf_permit.current(Some(1004)));
+    assert!(runtime.stop(1004));
+}
+
+#[test]
+fn dispatch_link_rejection_cues_the_operator_without_dialing_or_forwarding() {
+    use crate::{
+        audio::PcmRead,
+        command_language::prepare_runtime_action,
+        link::{AdmissionError, PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+        runtime::{dtmf::DigitOutcome, links::LinkEffect},
+    };
+
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({"mappings":{"remote_digit":{"command":"A","action":"send_command_digit","digit":"D","protected":false}}}),
+        &[],
+        &CapturingMedia(messages.clone()),
+    );
+    assert!(matches!(
+        enter_mapping(&mut runtime, PORT, None, "*31000#", 1000),
+        Ok(LinkEffect::None)
+    ));
+    assert!(matches!(
+        enter_mapping(&mut runtime, PORT, None, "A3123456#", 1001),
+        Ok(LinkEffect::None)
+    ));
+    assert_eq!(
+        *messages.lock().unwrap(),
+        [
+            "Connection to node,1,0,0,0 rejected because it would create a link loop",
+            "Remote commands are not supported for node,3,1,2,3,4,5,6",
+        ]
+    );
+
+    let source = PhoneSource::new(
+        PhoneAccountId::new("voice").unwrap(),
+        1,
+        PhoneCallId::new([15; 16]).unwrap(),
+        1,
+        1,
+    )
+    .unwrap();
+    let caller = PeerSignals::for_reverse_phone(source.clone());
+    assert!(caller.authenticate_phone());
+    let reply = caller.reply_target();
+    let links = runtime.node(PORT).unwrap().links();
+    let input = "*31000#"
+        .chars()
+        .filter_map(|digit| links.phone_digit(&source, digit, 1002, reply.clone()))
+        .collect::<Vec<_>>();
+    let [DigitOutcome::Mapped(input)] = <[_; 1]>::try_from(input).unwrap() else {
+        panic!("one authenticated caller's self-connect command");
+    };
+    let LinkEffect::PrivatePhoneMedia(target, mut stream) = runtime
+        .dispatch_mapping(
+            PORT,
+            input,
+            RuntimeClock {
+                now_ms: 1002,
+                ..clock()
+            },
+        )
+        .unwrap()
+    else {
+        panic!("loop rejection goes back to the exact caller");
+    };
+    assert_eq!(target, reply);
+    let mut output = [0.0; 960];
+    assert_eq!(stream.render(&mut output), PcmRead::Samples(960));
+    assert!(output.iter().any(|sample| *sample != 0.0));
+    let status = messages.lock().unwrap().clone();
+    assert_eq!(status.len(), 3);
+    assert_eq!(status[0], status[2]);
+
+    let request = prepare_runtime_action(
+        &json!({"action":"send_command_digit","parameter":"3123456","digit":"D"}),
+    )
+    .unwrap();
+    assert!(matches!(
+        runtime.management_action(PORT.parse().unwrap(), "operator", &request, clock()),
+        Err(RuntimeError::Link(AdmissionError::UnsupportedRoute))
+    ));
+    assert_eq!(*messages.lock().unwrap(), status);
+    assert!(
+        runtime
+            .node(PORT)
+            .unwrap()
+            .links()
+            .manager()
+            .snapshot()
+            .is_empty()
+    );
+    assert!(runtime.next_link().is_none());
+    assert!(runtime.stop(1003));
+}
+
+#[test]
+fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
+    use crate::runtime::links::LinkEffect;
+
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({}),
+        &[
+            (
+                "macro",
+                "connect",
+                json!({"actions":[{"action":"connect","parameter":"00200"}]}),
+            ),
+            (
+                "macro",
+                "warning",
+                json!({"actions":[{"action":"call_macro","macro":"warning-speech"}]}),
+            ),
+            (
+                "macro",
+                "warning-speech",
+                json!({"actions":[{"action":"message","message":"{ scheduled-link-change }","destination":"local"}]}),
+            ),
+            (
+                "event",
+                "dawn",
+                json!({"start":{"at":"every day at 0:04 in UTC","macro":"connect","warnings":[{"at":"every day at 0:02 in UTC","macro":"warning"}]}}),
+            ),
+        ],
+        &CapturingMedia(messages.clone()),
+    );
+    let at = |s: i64| RuntimeClock {
+        wall_seconds: s,
+        now_ms: 1000 + ((s - 100) as u64) * 1000,
+        ..clock()
+    };
+    let forecasts = |runtime: &Runtime, seconds| {
+        runtime
+            .forecast_clock_speech(at(seconds))
+            .into_iter()
+            .map(|source| source.text)
+            .filter(|text| text.contains("Connecting"))
+            .collect::<Vec<_>>()
+    };
+    assert!(forecasts(&runtime, 119).is_empty());
+    let forecast = forecasts(&runtime, 120);
+    let [spoken] = forecast.as_slice() else {
+        panic!("one pending link-change warning");
+    };
+    assert!(spoken.contains("2 minutes"));
+    assert!(spoken.contains(&render::telemetry_speech("00200", &["00200"])));
+    assert_eq!(forecasts(&runtime, 120), forecast);
+    assert!(messages.lock().unwrap().is_empty());
+
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, at(120)).unwrap() else {
+        panic!("normal event admission still sees the warning exactly once");
+    };
+    receipt.settle(true);
+    assert_eq!(*messages.lock().unwrap(), forecast);
+    assert!(forecasts(&runtime, 120).is_empty());
+    assert!(runtime.advance_commands(PORT, at(121)).unwrap().is_none());
+    assert!(runtime.stop(at(122).now_ms));
+}
