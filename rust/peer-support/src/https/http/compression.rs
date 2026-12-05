@@ -106,15 +106,14 @@ pub(super) fn apply(mut response: Response<Vec<u8>>, gzip: bool) -> Response<Vec
         return response;
     }
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    let Ok(body) = encoder
+    let Some(body) = encoder
         .write_all(response.body())
         .and_then(|()| encoder.finish())
+        .ok()
+        .filter(|body| body.len() < response.body().len())
     else {
         return response;
     };
-    if body.len() >= response.body().len() {
-        return response;
-    }
     let (mut parts, _) = response.into_parts();
     if let Some(validator) = parts.headers.get_mut(header::ETAG)
         && let Ok(tag) = validator.to_str()
