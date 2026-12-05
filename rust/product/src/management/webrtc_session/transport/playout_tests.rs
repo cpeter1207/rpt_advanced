@@ -1,23 +1,29 @@
 //! Finite native Opus tails and resumed source coordinates on one negotiated track.
 
 use super::*;
-use crate::{host::webrtc::Endpoint, link::source_clock::SourceClock};
+use crate::{
+    fixture::station::{self, LOCAL},
+    host::webrtc::Endpoint,
+    lifecycle::tests::{fixture_engine, fixture_stop},
+    link::source_clock::SourceClock,
+    management::webrtc_session::CandidateKey,
+};
 use rpt_advanced_core::audio::{AudioSpan, LinkAudioQueue};
-use webrtc::{ChannelConfig, Reliability, channel::Control, opus::PACKET_FRAMES};
+use rpt_advanced_core::config::resources::candidate::ResourceKind;
+use serde_json::json;
+use std::{io::ErrorKind, net::UdpSocket as LoopbackSocket, thread};
+use webrtc::{
+    Candidate, ChannelConfig, Reliability, Rtc, SdpAnswer, SdpPendingOffer, channel::Control,
+    opus::PACKET_FRAMES,
+};
 
 const FRAMES: usize = PACKET_FRAMES as usize;
 
-async fn connected_audio() -> (UdpDriver, UdpDriver, Mid) {
+fn browser_audio_offer(direction: webrtc::Direction) -> (Rtc, Mid, SdpOffer, SdpPendingOffer) {
     let now = Instant::now();
     let mut browser = webrtc::transport(now);
     let mut change = browser.sdp_api();
-    let mid = change.add_media(
-        MediaKind::Audio,
-        webrtc::Direction::SendRecv,
-        None,
-        None,
-        None,
-    );
+    let mid = change.add_media(MediaKind::Audio, direction, None, None, None);
     change.add_channel_with_config(ChannelConfig {
         label: "control".into(),
         protocol: webrtc::CHANNEL_PROTOCOL.into(),
@@ -26,7 +32,12 @@ async fn connected_audio() -> (UdpDriver, UdpDriver, Mid) {
         negotiated: None,
     });
     let (offer, pending) = change.apply().unwrap();
-    let (station, answer) = webrtc::accept_offer(now, offer).unwrap();
+    (browser, mid, offer, pending)
+}
+
+async fn connected_audio() -> (UdpDriver, UdpDriver, Mid) {
+    let (mut browser, mid, offer, pending) = browser_audio_offer(webrtc::Direction::SendRecv);
+    let (station, answer) = webrtc::accept_offer(Instant::now(), offer).unwrap();
     browser.sdp_api().accept_answer(pending, answer).unwrap();
     let socket = || UdpSocket::bind(("127.0.0.1", 0));
     let mut browser = UdpDriver::new(browser, socket().await.unwrap()).unwrap();
@@ -49,6 +60,151 @@ async fn connected_audio() -> (UdpDriver, UdpDriver, Mid) {
     .await
     .expect("establish the authorized transport's anchor channel");
     (station, browser, mid)
+}
+
+fn pending_answer(sessions: &mut Sessions, key: WorkKey) -> (SdpAnswer, SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut receipt = || loop {
+        if let Some(receipt) = sessions.next_receipt() {
+            break receipt;
+        }
+        assert!(Instant::now() < deadline, "expected a session receipt");
+        thread::sleep(Duration::from_millis(2));
+    };
+    let Receipt::Answer { key: answer, sdp } = receipt() else {
+        panic!("expected the SDP answer before ICE candidates");
+    };
+    assert_eq!(answer, key);
+    let answer = SdpAnswer::from_sdp_string(std::str::from_utf8(sdp.expose_bytes()).unwrap())
+        .expect("browser accepts the native SDP syntax");
+    let Receipt::LocalCandidate {
+        key: candidate,
+        sequence: 0,
+        contents: Some(contents),
+    } = receipt()
+    else {
+        panic!("expected the first local ICE candidate");
+    };
+    assert_eq!(candidate, key);
+    let candidate =
+        Candidate::from_sdp_string(std::str::from_utf8(contents.expose_bytes()).unwrap())
+            .expect("native ICE candidate can be parsed");
+    assert!(candidate.addr().ip().is_loopback());
+    assert!(matches!(
+        receipt(),
+        Receipt::LocalCandidate { key: end, sequence: 1, contents: None } if end == key
+    ));
+    (answer, candidate.addr())
+}
+
+#[test]
+fn native_session_fences_old_ice_and_releases_the_same_socket() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let configuration = station::prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[(
+            LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    );
+    let engine = unsafe {
+        fixture_engine(
+            configuration,
+            crate::fixture::host_descriptor(),
+            crate::fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    struct StopFixture;
+    impl Drop for StopFixture {
+        fn drop(&mut self) {
+            let status = fixture_stop();
+            if !thread::panicking() {
+                assert_eq!(status, 0);
+            }
+        }
+    }
+    let _stop = StopFixture;
+    let active = engine.modular_observed();
+    let revision = active.active_revision.as_deref().unwrap();
+    let key = WorkKey {
+        session: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        port: LOCAL.parse().unwrap(),
+        ice_generation: 1,
+    };
+    let binding = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+    let epochs = Arc::new(AtomicU64::new(0));
+    let work = |key, offer: &SdpOffer| OfferWork {
+        key,
+        binding,
+        epochs: Arc::clone(&epochs),
+        direction: Direction::ReceiveOnly,
+        sdp: SecretBytes::new(offer.to_sdp_string().into_bytes()),
+    };
+    let owner = active.owners[&key.port];
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut sessions = Sessions::new(Arc::downgrade(&engine), "127.0.0.1".parse().unwrap(), None)
+        .expect("packaged native WebRTC providers");
+    let (mut browser, _, offer, pending) = browser_audio_offer(webrtc::Direction::RecvOnly);
+    assert_eq!(
+        sessions.offer(work(key, &offer), "inactive", owner, until),
+        Err(Fault::Unavailable)
+    );
+    sessions
+        .offer(work(key, &offer), revision, owner, until)
+        .unwrap();
+    assert_eq!(
+        sessions.offer(work(key, &offer), revision, owner, until),
+        Err(Fault::Conflict)
+    );
+    let (answer, address) = pending_answer(&mut sessions, key);
+    browser.sdp_api().accept_answer(pending, answer).unwrap();
+    assert_eq!(
+        LoopbackSocket::bind(address).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+
+    let mut restart = browser.sdp_api();
+    restart.ice_restart(true);
+    let (offer, pending) = restart.apply().unwrap();
+    let next = WorkKey {
+        ice_generation: 2,
+        ..key
+    };
+    sessions.restart(key, work(next, &offer), until).unwrap();
+    sessions.close(key);
+    assert_eq!(sessions.renew(key, until), Err(Fault::Gone));
+    assert_eq!(
+        sessions.candidate(CandidateWork {
+            key: CandidateKey {
+                offer: key,
+                sequence: 0
+            },
+            contents: None,
+        }),
+        Err(Fault::Gone)
+    );
+    let (answer, restarted_address) = pending_answer(&mut sessions, next);
+    browser.sdp_api().accept_answer(pending, answer).unwrap();
+    assert_eq!(restarted_address, address);
+
+    sessions.close(next);
+    assert_eq!(sessions.renew(next, until), Err(Fault::Gone));
+    assert!(sessions.next_receipt().is_none());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match LoopbackSocket::bind(address) {
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("closing the session must release its UDP socket: {error}"),
+        }
+    }
 }
 
 fn test_provider() -> OpusProvider {
