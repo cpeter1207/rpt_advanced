@@ -162,5 +162,11 @@ control software and CM119/PortAudio audio remain available.
 Rig control and audio selection are separate configuration concerns. A radio
 model that Hamlib controls but that lacks a usable configured audio source
 cannot become an operational remote base. The accepted model-name catalog must
-be validated against the installed Hamlib version. DTMF authentication and
+be validated against the installed Hamlib version. The console selects the
+device first and filters the catalog by transport. The adapter publishes model
+transport and display labels through optional versioned queries.
+Parallel control uses the public `parallel` backend with model `rbi-1`, `rtx`,
+or `16-channel`. The configured ppdev path feeds the existing parallel owner
+along with the model's reserved lines. A 16-channel memory selects its
+one-based array position minus one on the existing four-bit channel output. DTMF authentication and
 command-map rules are defined by ADR 0023.

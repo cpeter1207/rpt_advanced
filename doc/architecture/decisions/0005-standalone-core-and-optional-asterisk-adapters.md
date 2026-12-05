@@ -116,6 +116,13 @@ device fails closed. Logging uses `/var/log` with rotation when resources
 permit, or an external logging service otherwise. SSH/Linux accounts remain
 separate from REST/WebSocket administrative identities.
 
+Direct service-restart and host-reboot DTMF actions require the invoking
+source's current administration grant. Standalone opts into a versioned
+Product handoff, consumes at most one admitted intent, and releases its
+runtime and provider owners before exiting. systemd owns the restart and
+reboot. Its post-stop helper requests reboot only for the dedicated normal
+reboot exit status of an opted-in service.
+
 ## Consequences
 
 ### Shared product extraction (2026-10-09)

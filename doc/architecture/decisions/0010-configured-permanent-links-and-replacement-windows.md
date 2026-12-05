@@ -114,3 +114,33 @@ link policy and resumes only permanent retry intent; temporary links and
 retries are unchanged. `*813 <node>` can resume one permanent retry paused by
 `*806` without resuming other permanent routes. Scheduled `disconnect_all`
 retains its separate all-link behavior.
+
+## JSON management and restart recovery
+
+ADR 0045 defines the current JSON authoring and scheduler contract. To add a
+peer to a saved group from a port, conditionally extend its ordered
+`remote_node` list and activate the saved configuration. When the group comes
+from site defaults, use a port override of the same group key. The scheduler
+owns its connections and honors the configured order, pause state, and active
+replacement windows.
+
+A scheduled event can select multiple permanent-group keys. An adjacent
+handoff keeps only common groups held while the new start macro waits to
+begin. When it begins, the event holds all of its selected groups.
+
+An established outgoing temporary link uses the same outage retry and current
+policy checks as an outgoing permanent link. An explicit hangup from either
+end cancels temporary retry intent. A hangup from the remote peer puts
+permanent retry intent on hold for the current activation, preserving saved
+configuration. A later activation or operator reconnect may resume it.
+Incoming links stay passive. A first unsuccessful temporary dial reports
+failure.
+
+Managed controllers save manually established outgoing permanent peers and
+their modes in a versioned working-store record keyed by stable port identity.
+The serialized control owner supplies snapshots off the audio path. The
+scheduler worker synchronizes changed snapshots and normal shutdown flushes
+them. At startup the active port restores these peers through its current
+outgoing policy and retry owner. Group membership continues to come from
+accepted configuration. Temporary links, incoming connections, and scheduled
+group peers do not enter the manual record.

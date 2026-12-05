@@ -1,0 +1,107 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+fn scratch() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("rpt-voice-test-{}", next_id().unwrap()));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    root
+}
+
+#[test]
+fn stores_mono_bounded_vbr_and_round_trips_exact_duration() {
+    let input: Vec<_> = (0..7177)
+        .map(|i| {
+            if i < 2000 {
+                0.0
+            } else {
+                (i as f32 * 0.071).sin() * 0.4
+            }
+        })
+        .collect();
+    let encoded = encode_clip(16_000, &input).unwrap();
+    let mut sizes = std::collections::BTreeSet::new();
+    let mut offset = 0;
+    while offset < encoded.len() {
+        let page = Page::read(&encoded, &mut offset).unwrap();
+        if page.sequence > 1 {
+            assert!(page.sizes.iter().all(|&size| size > 0 && size <= 160));
+            sizes.extend(page.sizes.iter().copied());
+        }
+    }
+    assert!(sizes.len() > 1);
+    let decoded = decode_clip(&encoded, 22_000).unwrap();
+    assert_eq!(decoded.rate, 48_000);
+    assert_eq!(decoded.samples.len(), input.len() * 3);
+    assert!(
+        decoded
+            .samples
+            .iter()
+            .all(|s| s.is_finite() && s.abs() <= 1.0)
+    );
+    assert!(decoded.samples.iter().any(|s| s.abs() > 0.2));
+    assert!(decode_clip(&encoded, decoded.samples.len() - 1).is_err());
+    assert!(decode_clip(&encoded[..encoded.len() - 1], 22_000).is_err());
+}
+
+#[test]
+fn only_playback_completion_changes_unread_and_save_exempts_expiration() {
+    let root = scratch();
+    let limits = Limits {
+        retention_ms: Some(100),
+        ..Limits::default()
+    };
+    let owner = next_id().unwrap();
+    let sender = next_id().unwrap();
+    let store = VoiceStore::open(root.clone(), limits).unwrap();
+    let count = store.observe_unread(owner, 40).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert_eq!(store.maximum_recording_frames(), 120 * 48_000);
+    let retained = store.deposit(owner, sender, 8000, &[0.2; 240], 50).unwrap();
+    let expiring = store.deposit(owner, sender, 8000, &[0.4; 240], 50).unwrap();
+    assert_eq!(store.unread(owner, 60).unwrap(), 2);
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    assert_eq!(store.audio(sender, retained.id, 60), Err(Error::NotFound));
+    assert!(store.audio(owner, retained.id, 60).is_ok());
+    assert_eq!(store.unread(owner, 60).unwrap(), 2);
+    store.mark_played(owner, retained.id, 60).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    store.save(owner, retained.id, 60).unwrap();
+    assert_eq!(store.unread(owner, 60).unwrap(), 1);
+    drop(store);
+    let store = VoiceStore::open(root.clone(), limits).unwrap();
+    let count = store.observe_unread(owner, 90).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(store.unread(owner, 160).unwrap(), 0);
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    let remaining = store.list(owner, 160).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].saved && !remaining[0].unread);
+    assert_eq!(store.audio(owner, expiring.id, 160), Err(Error::NotFound));
+    store.delete(owner, retained.id, 160).unwrap();
+    assert!(store.list(owner, 161).unwrap().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_publish_and_full_quota_keep_existing_mail() {
+    let root = scratch();
+    let owner = next_id().unwrap();
+    let store = VoiceStore::open(
+        root.clone(),
+        Limits {
+            max_messages: 1,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let first = store.deposit(owner, owner, 48000, &[0.2; 960], 1).unwrap();
+    assert_eq!(
+        store.deposit(owner, owner, 48000, &[0.3; 960], 2),
+        Err(Error::Full)
+    );
+    fs::create_dir(root.join(".pending-index")).unwrap();
+    assert_eq!(store.delete(owner, first.id, 2), Err(Error::Storage));
+    assert!(store.audio(owner, first.id, 2).is_ok());
+    fs::remove_dir_all(root).unwrap();
+}

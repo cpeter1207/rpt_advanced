@@ -67,16 +67,7 @@ impl Drop for Resolver {
 }
 
 unsafe fn resolver<'a>(context: *mut c_void) -> Option<&'a Resolver> {
-    // Borrow only this immutable field: radio staging in other host callbacks is independent.
-    if context.is_null() {
-        return None;
-    }
-    unsafe {
-        &*std::ptr::addr_of!(
-            (*context.cast::<crate::host_services::StandaloneHostContext>()).resolver
-        )
-    }
-    .as_ref()
+    unsafe { crate::host_services::StandaloneHostContext::resolver_from_context(context) }
 }
 
 fn file_record(path: &str, remote: &str) -> Option<String> {
@@ -86,24 +77,7 @@ fn file_record(path: &str, remote: &str) -> Option<String> {
     let Ok(contents) = fs::read_to_string(path) else {
         return None;
     };
-    let mut extnodes = false;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            extnodes = &line[1..line.len() - 1] == "extnodes";
-            continue;
-        }
-        if !extnodes || line.is_empty() || line.starts_with([';', '#']) {
-            continue;
-        }
-        let Some((node, value)) = line.split_once('=') else {
-            continue;
-        };
-        if node.trim() == remote {
-            return Some(value.trim().to_owned());
-        }
-    }
-    None
+    rptadv_peer_support::allstarlink::directory_record(&contents, remote).map(str::to_owned)
 }
 
 /// Read the existing extnodes file format without interpreting directory policy.
@@ -339,12 +313,7 @@ mod tests {
         let mut resolver = *providers.resolver_descriptor().unwrap();
         resolver.resolve_addresses = Some(fake_addresses);
         resolver.resolve_srv = Some(selected_srv);
-        let owner = crate::host_services::HostServicesOwner::new(
-            Vec::new(),
-            None,
-            crate::secrets::SecretsFile::parse("").unwrap(),
-        )
-        .unwrap();
+        let owner = crate::host_services::HostServicesOwner::new(None).unwrap();
         let host = owner.descriptor();
         unsafe {
             (*host
@@ -437,12 +406,7 @@ mod tests {
     #[test]
     fn callbacks_forward_through_the_packaged_resolver() {
         let providers = Box::leak(Box::new(crate::providers::ProviderSet::load().unwrap()));
-        let owner = crate::host_services::HostServicesOwner::new(
-            Vec::new(),
-            Some(providers),
-            crate::secrets::SecretsFile::parse("").unwrap(),
-        )
-        .unwrap();
+        let owner = crate::host_services::HostServicesOwner::new(Some(providers)).unwrap();
         let host = owner.descriptor();
         let mut results = Vec::<String>::new();
         let context = ptr::from_mut(&mut results).cast();

@@ -1,0 +1,26 @@
+[Unit]
+Description=RPT Advanced Linux account and PAM service
+Before=rpt-advanced.service
+ConditionPathExists=/etc/rpt_advanced/accounts.env
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/libexec/rpt-advanced/service.py
+EnvironmentFile=/etc/rpt_advanced/accounts.env
+RuntimeDirectory=rpt-advanced-accounts
+RuntimeDirectoryMode=0755
+StateDirectory=rpt-advanced-accounts
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/etc /home /var/log -/var/mail
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

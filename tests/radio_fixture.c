@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file
  * @brief Test-only hardware-paced Asterisk radio; never installed on a node.
  */
@@ -31,8 +31,10 @@ struct fixture {
     unsigned int phase; /**< Receive window in a100-frame cycle;100 keeps local COR inactive. */
     unsigned int media_receive_start; /**< Begin media interruption after first file PCM. */
     unsigned int remote_blocks; /**< Nonzero transmit blocks while local reception is inactive. */
+    unsigned int echo_hz;       /**< Dominant wire marker in the current keyed output run. */
+    unsigned int echo_blocks;   /**< Consecutive matching 20 ms output blocks. */
     unsigned int file_blocks;   /**< Recognizable prepared-file blocks before reception. */
-    unsigned int morse_blocks;  /**< Negative Morse samples mixed with positive receive PCM. */
+    unsigned int morse_blocks;  /**< Morse tone observed while the receiver is keyed. */
     unsigned int ticks;         /**< Hardware-paced direct receive calls. */
     unsigned int writes;        /**< Transmit blocks received. */
     unsigned int nonzero;       /**< Blocks with nonzero output. */
@@ -50,10 +52,10 @@ static atomic_uint active;
 /** @brief Registered technology, declared before the allocator. */
 static struct ast_channel_tech technology;
 
-/** @brief Produce finite hardware-like ticks without using the controller's clock.
+/** @brief Produce hardware-like ticks without using the controller's clock.
  * @param context Owned device.
  * @return Null after stop or the test interval.
- * Duplex cases finish at an observed unkey; streaming media/network cases stay live.
+ * Duplex cases report the observed unkey and keep clocking until quiesced.
  * A stuck key never produces finite readiness; only callback-observed PTT edges count.
  */
 static void *clock_run(void *context);
@@ -178,20 +180,47 @@ static void receive_audio(struct fixture *device) {
     }
 }
 
+/** @brief Identify a dominant fixture tone at the actual radio output. */
+static unsigned int dominant_tone(const float *samples, const unsigned int *hz, size_t count) {
+    double energy = 0;
+    double sum = 0;
+    for (size_t i = 0; i < 960; ++i) {
+        energy += samples[i] * samples[i];
+        sum += samples[i];
+    }
+    /* The receiver's synthetic DC does not contribute energy to these tone bins. */
+    energy -= sum * sum / 960;
+    if (energy < 0.00096) {
+        return 0;
+    }
+    for (size_t k = 0; k < count; ++k) {
+        double coefficient = 2 * cos(2 * 3.14159265358979323846 * hz[k] / 48000);
+        double previous = 0, older = 0;
+        for (size_t i = 0; i < 960; ++i) {
+            double current = samples[i] + coefficient * previous - older;
+            older = previous;
+            previous = current;
+        }
+        double power = previous * previous + older * older - coefficient * previous * older;
+        if (2 * power > 0.65 * 960 * energy) {
+            return hz[k];
+        }
+    }
+    return 0;
+}
+
 /** @brief Inspect canonical PCM returned directly into the hardware buffer.
  * @param device Clock-owned fixture.
  */
 static void inspect_audio(struct fixture *device) {
     ++device->writes;
     const float *samples = device->audio;
-    bool file = false;
-    bool morse = false;
-    for (size_t i = 0; i < 960; ++i) {
-        file |= !device->carrier && fabsf(samples[i] - 2345.0F / 32768.0F) < 1.0F / 32768.0F;
-        morse |= device->carrier && samples[i] < 0;
+    if (device->media) {
+        const unsigned int media_tones[] = {1450, 800};
+        unsigned int tone = dominant_tone(samples, media_tones, 2);
+        device->file_blocks += !device->carrier && tone == media_tones[0];
+        device->morse_blocks += device->carrier && tone == media_tones[1];
     }
-    device->file_blocks += file;
-    device->morse_blocks += morse;
     for (size_t i = 0; i < 960; ++i) {
         if (samples[i]) {
             ++device->nonzero;
@@ -279,8 +308,11 @@ static int setoption(struct ast_channel *channel, int option, void *data, int si
 static void *clock_run(void *context) {
     struct fixture *device = context;
     const struct timespec interval = {.tv_nsec = 20000000};
-    for (unsigned int tick = 0;
-         tick < (device->network ? 2000U : 100U) && !atomic_load(&device->stop); ++tick) {
+    const bool duplex = !device->network && !device->media;
+    for (unsigned int tick = 0; !atomic_load(&device->stop); ++tick) {
+        if (!duplex && tick >= (device->network ? 2000U : 100U)) {
+            break;
+        }
         receive_audio(device);
         uint32_t keyed = 0;
         uint32_t ctcss_enabled = 0;
@@ -302,6 +334,19 @@ static void *clock_run(void *context) {
         }
         bool changed = observe_ptt(device, keyed != 0);
         inspect_audio(device);
+        if (device->phase == 100) {
+            const unsigned int echo_tones[] = {950, 1450};
+            unsigned int hz =
+                keyed && !device->carrier ? dominant_tone(device->audio, echo_tones, 2) : 0;
+            if (hz != device->echo_hz) {
+                device->echo_hz = hz;
+                device->echo_blocks = 0;
+            }
+            if (hz && ++device->echo_blocks == 4) {
+                ast_log(LOG_NOTICE, "rpt_fixture echo keyed marker=%u blocks=%u\n", hz,
+                        device->echo_blocks);
+            }
+        }
         if (changed && device->phase == 100) {
             ast_log(LOG_NOTICE, "rpt_fixture echo ptt=%u remote=%u\n", keyed,
                     device->remote_blocks);
@@ -309,15 +354,14 @@ static void *clock_run(void *context) {
         if (device->media && device->file_blocks != 0 && device->media_receive_start == 0) {
             device->media_receive_start = device->ticks;
         }
+        // Half-duplex audio begins with scheduled telemetry after the receiver clears.
         bool ready = device->media     ? device->file_blocks != 0 && device->morse_blocks != 0
                      : device->network ? device->writes == 30
-                                       : device->writes >= 30 && !device->keyed;
+                                       : device->writes >= 30 && device->nonzero != 0 &&
+                                             device->keys != 0 && !device->keyed;
         if (ready && !device->ready_logged) {
             ast_log(LOG_NOTICE, "rpt_fixture ready %s\n", ast_channel_name(device->channel));
             device->ready_logged = true;
-            if (!device->network && !device->media) {
-                break;
-            }
         }
         nanosleep(&interval, NULL);
     }

@@ -1,0 +1,10 @@
+# The Dex web listener accepts asserted identity only from the console proxy.
+add table inet rpt_advanced_oidc
+flush table inet rpt_advanced_oidc
+table inet rpt_advanced_oidc {
+    chain require_console_proxy {
+        type filter hook output priority filter; policy accept;
+        ip daddr 127.0.0.1 tcp dport 5556 meta skuid { "root", "rpt-console-proxy" } return
+        ip daddr 127.0.0.1 tcp dport 5556 reject
+    }
+}

@@ -119,3 +119,34 @@ fn failed_identifier_waits_one_interval_without_satisfying_lower_priorities() {
     assert_eq!(policy.select(&rules, 299, false, true), None);
     assert_eq!(policy.select(&rules, 300, false, true), Some(1));
 }
+
+#[test]
+fn telemetry_enable_clears_a_disabled_first_key_attempt_without_blocking_its_sibling() {
+    let rules = [
+        IdentifierRule::new(100, 1, true, false),
+        IdentifierRule::new(100, 2, true, false),
+    ];
+    let mut policy = IdentifierPolicy::new(&rules);
+    assert_eq!(policy.first_key(&rules, 100, 100), Some(0));
+    policy.set_enabled(0, false);
+    assert_eq!(policy.select(&rules, 100, false, true), None);
+    assert_eq!(policy.first_key(&rules, 100, 101), Some(1));
+    policy.complete(&rules, 1, 101);
+    policy.set_enabled(0, true);
+    assert_eq!(policy.select(&rules, 1000, false, true), None);
+    policy.activity();
+    assert_eq!(policy.first_key(&rules, 100, 1000), Some(0));
+}
+
+#[test]
+fn telemetry_enable_preserves_a_manual_ids_successful_cooldown() {
+    let rules = [IdentifierRule::new(100, 1, false, true)];
+    let mut policy = IdentifierPolicy::new(&rules);
+    policy.set_enabled(0, false);
+    assert_eq!(policy.select(&rules, 1000, false, true), None);
+    policy.complete(&rules, 0, 1000);
+    assert_eq!(policy.select(&rules, 1100, false, true), None);
+    policy.set_enabled(0, true);
+    assert_eq!(policy.select(&rules, 1099, false, true), None);
+    assert_eq!(policy.select(&rules, 1100, false, true), Some(0));
+}

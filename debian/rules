@@ -1,7 +1,8 @@
 #!/usr/bin/make -f
 
 DEB_HOST_MULTIARCH ?= $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
-PRIVATE_LIB_DIRS := $(CURDIR)/debian/librptadv-jitter-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-resolver-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-product2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-file-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-speech-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-control-asterisk-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-control-standalone-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced
+DEB_HOST_GNU_CPU ?= $(shell dpkg-architecture -qDEB_HOST_GNU_CPU)
+PRIVATE_LIB_DIRS := $(CURDIR)/debian/librptadv-jitter-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-resolver-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-product3/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-file-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-speech-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-control-asterisk-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-control-standalone-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced
 DH_OPTIONS :=
 
 ifneq (,$(filter standalone,$(DEB_BUILD_PROFILES)))
@@ -35,8 +36,15 @@ endif
 override_dh_missing:
 	dh_missing --fail-missing
 
+# Keep the prebuilt ONNX Runtime ELF bytes intact on both architectures.
+override_dh_dwz:
+	dh_dwz -X/sherpa/sherpa-runtime/libonnxruntime.so
+
+override_dh_strip:
+	dh_strip -X/sherpa/sherpa-runtime/libonnxruntime.so
+
 override_dh_shlibdeps:
-	dh_shlibdeps -l$(PRIVATE_LIB_DIRS)
+	dh_shlibdeps -l$(PRIVATE_LIB_DIRS):$(CURDIR)/debian/librptadv-speech-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced/sherpa/sherpa-runtime
 
 override_dh_auto_clean:
 	$(MAKE) clean

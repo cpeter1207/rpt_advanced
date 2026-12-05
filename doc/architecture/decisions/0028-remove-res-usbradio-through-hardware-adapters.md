@@ -133,10 +133,14 @@ was established when it was not. The adapter must not grant itself additional
 privileges or change system-wide scheduling policy to satisfy this preference.
 
 Offline media subprocesses must not inherit a real-time host-thread policy.
-Before executing Piper or FFmpeg, the media adapter resets the child to
-`SCHED_OTHER` at priority zero. If that reset fails, media preparation fails and
-the configured telemetry fallback applies; a CPU-heavy media child must never
-compete with audio callbacks at their real-time priority.
+Before executing foreground Piper or FFmpeg, the media adapter sets the child
+to SCHED_OTHER at priority zero. The dedicated Piper prewarm worker and its
+child use SCHED_IDLE at priority zero. If setting the required child policy
+fails, preparation fails and foreground telemetry can use its configured
+fallback. The controller suspends prewarm work for live radio, queued telemetry
+and operator activity. Prewarming starts from accepted settings and may import
+package-built PCM for a matching model and speed; the radio and control paths
+do not wait for these jobs.
 
 Any temporary scheduling change to the startup caller is restored before
 returning. Inability to restore a scheduling change that actually succeeded

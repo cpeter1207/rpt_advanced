@@ -7,7 +7,10 @@ use super::{
     worker::{DeviceWorker, Outcome, Reply},
 };
 use rpt_advanced_core::{
-    config::{ResolvedSiteSettings, SiteBackend, SiteEndpoint},
+    config::{
+        ResolvedSiteSettings, SiteBackend, SiteEndpoint,
+        resources::profiles::devices::{EquipmentDevice, EquipmentDevices},
+    },
     runtime::GenerationWork,
     site::{FanOutput, Observation, ReadingQuality, SiteObservations},
 };
@@ -43,11 +46,13 @@ pub struct PreparedAcquisition {
 }
 struct Replacement {
     bindings: BTreeMap<DeviceKey, Vec<Binding>>,
+    devices: EquipmentDevices,
     fresh: BTreeMap<DeviceKey, Device>,
     prepared: bool,
 }
 struct Device {
     key: DeviceKey,
+    options: Option<EquipmentDevice>,
     worker: DeviceWorker,
     bindings: Vec<Binding>,
     paused: bool,
@@ -66,6 +71,7 @@ impl Device {
         epoch: Instant,
     ) -> Result<Self, ReadingQuality> {
         Ok(Self {
+            options: backends.devices.get(&key).cloned(),
             key,
             worker: DeviceWorker::start(backends, physical(&bindings), epoch)?,
             bindings,
@@ -198,9 +204,10 @@ fn freshness<T: Clone>(reading: &Observation<T>, now_ms: u64, stale_ms: u64) -> 
     reading
 }
 
-/// Resolve external-device grouping only; CM119/parallel bindings reuse radio owners.
+/// Group non-radio-owned acquisition on the same physical device.
 fn bindings(
     settings: &BTreeMap<String, ResolvedSiteSettings>,
+    direct: bool,
 ) -> BTreeMap<(SiteBackend, String), Vec<Binding>> {
     let mut devices: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut add = |node: &str,
@@ -210,7 +217,7 @@ fn bindings(
                    interval_ms,
                    stale_ms,
                    value| {
-        if matches!(endpoint.backend, SiteBackend::Cm119 | SiteBackend::Parallel) {
+        if !direct && matches!(endpoint.backend, SiteBackend::Cm119 | SiteBackend::Parallel) {
             return;
         }
         devices
@@ -302,7 +309,7 @@ impl Acquisition {
         epoch: Instant,
         known: BTreeSet<DeviceKey>,
     ) -> Result<PreparedAcquisition, ReadingQuality> {
-        let mut bindings = bindings(settings);
+        let mut bindings = bindings(settings, backends.direct);
         let mut fresh = BTreeMap::new();
         let keys: Vec<_> = bindings
             .keys()
@@ -322,6 +329,7 @@ impl Acquisition {
             known,
             replacement: Replacement {
                 bindings,
+                devices: backends.devices.clone(),
                 fresh,
                 prepared: false,
             },
@@ -343,6 +351,7 @@ impl Acquisition {
         for device in &mut self.devices {
             let next = candidate.replacement.bindings.get(&device.key);
             if next.is_none_or(|next| physical(next) != physical(&device.bindings))
+                || candidate.replacement.devices.get(&device.key) != device.options.as_ref()
                 || device
                     .bindings
                     .iter()
@@ -369,7 +378,8 @@ impl Acquisition {
         }
         for device in self.devices.iter_mut().filter(|device| device.paused) {
             if let Some(bindings) = replacement.bindings.get(&device.key) {
-                assert!(device.worker.stage(physical(bindings)));
+                let options = replacement.devices.get(&device.key).cloned();
+                assert!(device.worker.stage_configured(physical(bindings), options));
             }
         }
         replacement.prepared = true;
@@ -393,7 +403,13 @@ impl Acquisition {
                 transfer(&device.bindings, &mut bindings);
                 if device.paused {
                     assert!(device.worker.commit());
+                    if device.worker.direct() {
+                        for binding in &mut bindings {
+                            binding.due_ms = 0;
+                        }
+                    }
                 }
+                device.options = replacement.devices.remove(&device.key);
                 device.bindings = bindings;
                 retained.push(device);
             } else {
@@ -447,7 +463,7 @@ impl Acquisition {
         backends: Arc<SiteBackends>,
         epoch: Instant,
     ) -> Result<Self, ReadingQuality> {
-        let devices = bindings(settings)
+        let devices = bindings(settings, backends.direct)
             .into_iter()
             .map(|(key, bindings)| Device::prepare(key, bindings, Arc::clone(&backends), epoch))
             .collect::<Result<_, ReadingQuality>>()?;

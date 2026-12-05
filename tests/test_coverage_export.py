@@ -103,7 +103,7 @@ class CoverageDecisionTests(unittest.TestCase):
     def test_partial_metadata_cannot_omit_a_reported_branch_span(self):
         value = decision_report(((1, 1), (3, 1), [(1, 1)]))
         value["data"][0]["files"][0]["branches"].append([2, 2, 2, 8, 1, 1, 0, 0, 4])
-        with self.assertRaisesRegex(ValueError, "function branch metadata"):
+        with self.assertRaisesRegex(ValueError, "1 file-only, 0 function-only"):
             self.validate(value)
 
     def test_another_same_run_object_can_supply_function_metadata(self):

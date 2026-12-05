@@ -79,6 +79,33 @@ fn remote_base_non_fm_allows_link_transmit_without_repeating_open_receive() {
 }
 
 #[test]
+fn transmit_programme_applies_one_gain_to_an_overloaded_mix() {
+    let (mut node, _control) = NodeController::new(
+        ControllerSettings {
+            full_duplex: true,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+
+    let mut local = [0.5, 0.75, -0.75, -0.5, 0.125];
+    let link = [0.625, 0.75, -0.75, -0.625, 0.125];
+    assert!(node.process_audio(true, true, &link, &mut local));
+    for (actual, mixed) in local.iter().zip([1.125, 1.5, -1.5, -1.125, 0.25]) {
+        assert!((actual - mixed * 0.6).abs() < 1e-6, "{local:?}");
+    }
+
+    // Clean programme stays bit-identical after the preceding overload releases.
+    node.process_audio(true, false, &[], &mut [0.0; 4_800]);
+    let mut low = [0.375, -0.3125];
+    node.process_audio(true, false, &[], &mut low);
+    assert_eq!(low, [0.375, -0.3125]);
+}
+
+#[test]
 fn incoming_text_interrupts_voice_telemetry_with_its_morse_fallback() {
     for peer_reply in [false, true] {
         let (mut node, mut control) = NodeController::new(
@@ -109,6 +136,7 @@ fn incoming_text_interrupts_voice_telemetry_with_its_morse_fallback() {
             &[],
             &mut output,
             ParrotOutput {
+                branches: None,
                 samples: &mut parrot,
                 active: &mut active,
                 replies: Some(&mut replies),
@@ -156,6 +184,7 @@ fn text_local_mix_callback_does_not_allocate_or_release_storage() {
         &[],
         &mut output,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut active,
             replies: None,
@@ -742,8 +771,8 @@ fn receive_defers_status_and_switches_identifiers_and_announcements_to_morse() {
                     _ => {
                         let reply = (source == 3).then(|| peer.reply_target());
                         assert!(control.queue_prepared_status(media(0.75, 100).reply_to(reply)));
-                        node.telemetry.poll_status();
-                        node.telemetry.start_status();
+                        node.telemetry.poll_status(node.now);
+                        node.telemetry.start_status(node.now);
                         telemetry::Source::Status
                     }
                 });
@@ -759,6 +788,7 @@ fn receive_defers_status_and_switches_identifiers_and_announcements_to_morse() {
                         &[],
                         &mut radio,
                         ParrotOutput {
+                            branches: None,
                             samples: &mut parrot,
                             active: &mut parrot_active,
                             replies: Some(&mut replies),
@@ -914,6 +944,7 @@ fn regenerate(
         &[],
         samples,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut active,
             replies: None,
@@ -1041,6 +1072,7 @@ fn regeneration_consumption_does_not_allocate_or_free_on_audio() {
         &[],
         &mut audio,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut active,
             replies: None,
@@ -1075,6 +1107,10 @@ fn peer_reply_completion_and_cancellation_never_allocate_or_free_on_audio() {
         let mut parrot = [0.0];
         let mut active = false;
         let mut replies = [PeerReplySample::default()];
+        let [mut station, mut voice, mut telemetry_input, mut telemetry] = [[f32::NAN]; 4];
+        let mut incoming_text = [0.0];
+        let mut regeneration = [f32::NAN];
+        let mut preserve_timing = false;
         AUDIO_ALLOCATIONS.with(|count| count.set(Some(0)));
         let keyed = node.process_audio_with_parrot(
             false,
@@ -1083,6 +1119,15 @@ fn peer_reply_completion_and_cancellation_never_allocate_or_free_on_audio() {
             &[],
             &mut radio,
             ParrotOutput {
+                branches: Some(LocalTransmitBranches {
+                    station_input: &mut station,
+                    voice: &mut voice,
+                    public_telemetry_input: &mut telemetry_input,
+                    public_telemetry: &mut telemetry,
+                    incoming_text: &mut incoming_text,
+                    regeneration: &mut regeneration,
+                    preserve_timing: &mut preserve_timing,
+                }),
                 samples: &mut parrot,
                 active: &mut active,
                 replies: Some(&mut replies),
@@ -1095,7 +1140,10 @@ fn peer_reply_completion_and_cancellation_never_allocate_or_free_on_audio() {
         assert!(!keyed);
         assert!(!node.ctcss_enabled());
         assert_eq!(radio, [0.0]);
+        assert_eq!((telemetry_input, telemetry), ([0.0], [0.0]));
+        assert_eq!((incoming_text, regeneration), ([0.0], [0.0]));
         assert_eq!(replies[0].sample, if ended { 0.0 } else { 0.4 });
+        assert!(!preserve_timing);
         assert_eq!(control.reclaim().count(), 1);
     }
 }
@@ -1124,6 +1172,7 @@ fn pending_peer_reply_stays_silent_and_ended_reply_is_reclaimed() {
     assert!(node.courtesy.ready(node.now));
     let pending = PreparedMedia::new_stream(Box::new(PendingMedia))
         .unwrap()
+        .with_command_response()
         .reply_to(Some(signal.reply_target()));
     assert!(control.queue_prepared_status(pending));
     let mut radio = [0.0];
@@ -1138,6 +1187,7 @@ fn pending_peer_reply_stays_silent_and_ended_reply_is_reclaimed() {
             &[],
             &mut radio,
             ParrotOutput {
+                branches: None,
                 samples: &mut parrot,
                 active: &mut active,
                 replies: Some(replies),
@@ -1159,6 +1209,276 @@ fn pending_peer_reply_stays_silent_and_ended_reply_is_reclaimed() {
     assert!(!process(&mut node, false, &mut replies));
     assert!(node.telemetry.active.is_none());
     assert_eq!(control.reclaim().count(), 1);
+}
+
+#[test]
+fn pending_unsolicited_status_does_not_key_on_audio_or_sample_free_ticks() {
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    assert!(
+        control.queue_prepared_status(PreparedMedia::new_stream(Box::new(PendingMedia)).unwrap())
+    );
+    node.now = samples(250);
+    assert!(!node.process_event(false, false));
+    let mut output = [0.0; 960];
+    assert!(!node.process_audio(false, false, &[], &mut output));
+    assert!(node.telemetry.active == Some(telemetry::Source::Status));
+    assert_eq!(output, [0.0; 960]);
+}
+
+#[test]
+fn local_command_reply_uses_working_tone_only_before_the_first_audio() {
+    struct Reply(Arc<AtomicBool>);
+    impl crate::audio::PcmStreamReader for Reply {
+        fn render(&mut self, output: &mut [f32]) -> crate::audio::PcmRead {
+            if self.0.load(Ordering::Acquire) {
+                output[0] = 0.25;
+                crate::audio::PcmRead::Samples(1)
+            } else {
+                crate::audio::PcmRead::Pending
+            }
+        }
+    }
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let reply = PreparedMedia::new_stream(Box::new(Reply(ready.clone()))).unwrap();
+    assert!(control.queue_prepared_status(reply.with_command_response()));
+    node.now = samples(250);
+    let mut before_tone = vec![0.0; samples(1_000) as usize];
+    assert!(node.process_audio(false, false, &[], &mut before_tone));
+    assert!(before_tone.iter().all(|sample| *sample == 0.0));
+
+    let mut rf = [0.0; 128];
+    let mut parrot = [0.0; 128];
+    let mut replies = [PeerReplySample::default(); 128];
+    let mut active = false;
+    assert!(node.process_audio_with_parrot(
+        false,
+        false,
+        false,
+        &[],
+        &mut rf,
+        ParrotOutput {
+            branches: None,
+            samples: &mut parrot,
+            active: &mut active,
+            replies: Some(&mut replies),
+            regeneration: None,
+            local_media: Default::default(),
+        }
+    ));
+    assert!(rf.iter().any(|sample| sample.abs() > 0.01));
+    assert!(rf.iter().all(|sample| sample.abs() < 0.07));
+    assert_eq!(parrot, [0.0; 128]);
+    assert!(!active);
+    assert!(
+        replies
+            .iter()
+            .all(|reply| reply.sample == 0.0 && reply.broadcast.is_none())
+    );
+
+    ready.store(true, Ordering::Release);
+    assert!(node.process_audio(false, false, &[], &mut rf));
+    assert_eq!(rf, [0.25; 128]);
+    assert!(node.working_since.is_none());
+}
+
+#[test]
+fn a_stalled_link_reply_uses_morse_then_releases_the_radio() {
+    use crate::audio::{MorseSwitch, PcmRead, PcmStreamReader};
+
+    struct Reply {
+        fallback: Arc<AtomicBool>,
+        playable: bool,
+    }
+
+    impl PcmStreamReader for Reply {
+        fn select_morse_fallback(&mut self) -> MorseSwitch {
+            self.fallback.store(true, Ordering::Release);
+            MorseSwitch::Selected
+        }
+
+        fn render(&mut self, output: &mut [f32]) -> PcmRead {
+            if self.playable && self.fallback.load(Ordering::Acquire) {
+                output[0] = 0.25;
+                PcmRead::FinalSamples(1)
+            } else {
+                PcmRead::Pending
+            }
+        }
+    }
+
+    for playable in [true, false] {
+        let (mut node, mut control) = NodeController::new(
+            ControllerSettings {
+                hang_ms: 0,
+                ..ControllerSettings::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        let fallback = Arc::new(AtomicBool::new(false));
+        let reply = PreparedMedia::new_stream(Box::new(Reply {
+            fallback: Arc::clone(&fallback),
+            playable,
+        }))
+        .unwrap();
+        let now = samples(250);
+        assert!(control.queue_prepared_status(reply.with_terminal_link_response(now)));
+        node.now = now;
+        let mut rf = vec![0.0; samples(1_001) as usize];
+        assert!(node.process_audio(false, false, &[], &mut rf));
+        assert!(rf.iter().any(|sample| sample.abs() > 0.01));
+        assert!(!fallback.load(Ordering::Acquire));
+
+        let mut rf = vec![0.0; samples(3_500) as usize];
+        assert!(!node.process_audio(false, false, &[], &mut rf));
+        assert!(fallback.load(Ordering::Acquire));
+        assert_eq!(rf.iter().any(|sample| sample.abs() > 0.1), playable);
+        assert!(!node.telemetry.status_pending());
+        assert!(node.working_since.is_none());
+
+        assert!(node.process_audio(false, true, &[], &mut [0.0; 128]));
+        assert!(!node.process_audio(false, false, &[], &mut [0.0; 128]));
+    }
+}
+
+#[test]
+fn terminal_link_confirmations_end_at_the_first_new_transmission() {
+    for playing in [false, true] {
+        for linked in [false, true] {
+            let (mut node, mut control) = NodeController::new(
+                ControllerSettings {
+                    hang_ms: 0,
+                    ..ControllerSettings::default()
+                },
+                vec![],
+                vec![],
+                CourtesySettings::default(),
+            )
+            .unwrap();
+            let reply = if playing {
+                PreparedMedia::new(
+                    Some(vec![0.25; samples(3_000) as usize]),
+                    "",
+                    MorseSettings::default(),
+                )
+                .unwrap()
+            } else {
+                PreparedMedia::new_stream(Box::new(PendingMedia)).unwrap()
+            };
+            node.now = samples(250);
+            assert!(control.queue_prepared_status(reply.with_terminal_link_response(node.now)));
+            let mut rf = vec![0.0; samples(1_001) as usize];
+            assert!(node.process_audio(false, false, &[], &mut rf));
+            assert!(rf.iter().any(|sample| sample.abs() > 0.01));
+
+            // A peer can begin its first transmission before the success reply has any PCM.
+            node.process_audio(!linked, linked, &[], &mut [0.0; 48]);
+            assert!(!node.telemetry.status_pending());
+            assert!(!node.telemetry.status_keys_before_audio(node.now));
+            assert!(!node.process_audio(false, false, &[], &mut rf));
+            assert!(rf.iter().all(|sample| *sample == 0.0));
+        }
+    }
+}
+
+#[test]
+fn a_link_confirmation_can_wait_for_the_original_dtmf_transmission_to_unkey() {
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    node.process_audio(true, false, &[], &mut [0.0; 48]);
+    let reply = PreparedMedia::new(Some(vec![0.25]), "", MorseSettings::default()).unwrap();
+    assert!(control.queue_prepared_status(reply.with_terminal_link_response(node.now)));
+    node.process_audio(true, false, &[], &mut [0.0; 48]);
+    assert!(node.telemetry.status_pending());
+    let mut rf = vec![0.0; samples(300) as usize];
+    node.process_audio(false, false, &[], &mut rf);
+    assert!(rf.iter().any(|sample| sample.abs() > 0.1));
+    assert!(!node.telemetry.status_pending());
+}
+
+#[test]
+fn operator_response_waiting_behind_unsolicited_media_cues_only_while_rf_is_idle() {
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    assert!(
+        control.queue_prepared_status(PreparedMedia::new_stream(Box::new(PendingMedia)).unwrap())
+    );
+    node.now = samples(250);
+    assert!(!node.process_audio(false, false, &[], &mut [0.0; 64]));
+    assert!(
+        control.queue_prepared_status(
+            PreparedMedia::new(Some(vec![0.25]), "", MorseSettings::default())
+                .unwrap()
+                .with_command_response()
+        )
+    );
+    let mut rf = vec![0.0; samples(1_000) as usize + 128];
+    assert!(node.process_audio(false, false, &[], &mut rf));
+    assert!(rf.iter().any(|sample| sample.abs() > 0.01));
+    assert!(!node.process_event(true, false));
+    assert!(node.working_since.is_none());
+}
+
+#[test]
+fn asynchronous_operator_work_obeys_the_radio_safety_gates_and_ownership() {
+    let (mut node, control) = NodeController::new(
+        ControllerSettings {
+            transmit_timeout_ms: 1_100,
+            ctcss_encode_on_input: true,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let first = control.begin_operator_work();
+    let second = control.begin_operator_work();
+    let mut audio = [0.0; 64];
+    assert!(node.process_audio(false, false, &[], &mut audio));
+    assert!(node.ctcss_enabled(), "working audio uses reply signaling");
+    drop(first);
+    assert!(node.process_audio(false, false, &[], &mut audio));
+    control.set_site_inhibit(true);
+    assert!(!node.process_audio(false, false, &[], &mut audio));
+    assert_eq!(audio, [0.0; 64]);
+    control.set_site_inhibit(false);
+    assert!(!node.process_audio(true, false, &[], &mut audio));
+    assert!(node.process_audio(false, false, &[], &mut audio));
+
+    let mut beyond_limit = vec![0.0; samples(1_200) as usize];
+    assert!(!node.process_audio(false, false, &[], &mut beyond_limit));
+    assert!(node.working_timed_out, "one expired command must not rekey");
+    assert!(node.working_since.is_none());
+    drop(second);
+    assert!(!node.telemetry.operator_work_pending());
+    assert!(!node.process_event(false, false));
+    assert!(!node.working_timed_out);
 }
 
 #[test]
@@ -1326,6 +1646,7 @@ fn parrot_output_size_mismatch_skips_sample_processing() {
         &[],
         &mut audio,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut active,
             replies: None,
@@ -1790,6 +2111,39 @@ fn queued_parrot() -> PreparedMedia {
 }
 
 #[test]
+fn parrot_epoch_rejects_delayed_preparation_and_rearms_after_unkey() {
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings {
+            parrot_enabled: true,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    node.observe_parrot_at_epoch(true, &[0.25], 0);
+    node.observe_parrot_at_epoch(false, &[], 0);
+    let prior = control.take_parrot_capture().unwrap();
+    assert!(control.queue_captured_parrot(&prior, queued_parrot()));
+
+    node.observe_parrot_at_epoch(true, &[0.875], 1);
+    node.observe_parrot_at_epoch(true, &[0.875], 2);
+    node.observe_parrot_at_epoch(true, &[0.875], 2);
+    node.observe_parrot_at_epoch(false, &[], 2);
+    assert_eq!(control.reclaim().count(), 1);
+    assert!(!control.queue_captured_parrot(&prior, queued_parrot()));
+    control.recycle_parrot_capture(prior);
+    assert!(control.take_parrot_capture().is_none());
+
+    node.observe_parrot_at_epoch(true, &[0.125], 2);
+    node.observe_parrot_at_epoch(false, &[], 2);
+    let fresh = control.take_parrot_capture().unwrap();
+    assert_eq!(fresh.samples(), &[0.125]);
+    assert!(control.queue_captured_parrot(&fresh, queued_parrot()));
+}
+
+#[test]
 fn receive_activity_discards_a_queued_parrot_before_playback() {
     let (mut node, mut control) = NodeController::new(
         ControllerSettings {
@@ -1813,6 +2167,7 @@ fn receive_activity_discards_a_queued_parrot_before_playback() {
         &[],
         &mut audio,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut parrot_active,
             replies: None,
@@ -1850,6 +2205,7 @@ fn receive_activity_interrupts_and_discards_active_parrot_audio() {
         &[],
         &mut audio,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut parrot_active,
             replies: None,
@@ -1867,6 +2223,7 @@ fn receive_activity_interrupts_and_discards_active_parrot_audio() {
         &[],
         &mut audio,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut parrot_active,
             replies: None,
@@ -1904,6 +2261,7 @@ fn disabling_parrot_interrupts_playback_at_the_next_audio_boundary() {
         &[],
         &mut rf,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut active,
             replies: None,
@@ -1921,6 +2279,7 @@ fn disabling_parrot_interrupts_playback_at_the_next_audio_boundary() {
         &[],
         &mut rf,
         ParrotOutput {
+            branches: None,
             samples: &mut parrot,
             active: &mut active,
             replies: None,
@@ -2256,14 +2615,15 @@ fn courtesy_latest_unkey_validates_identity_and_cancels_only_its_source() {
     });
     assert_eq!(planner.pop(), None);
     assert!(!planner.ready(u64::MAX));
+    let (mut trace, _) = observation::channel();
     let invalid = "x".repeat(64);
-    planner.schedule(&invalid, "selected", 0);
+    planner.schedule(&invalid, "selected", 0, 0, &mut trace);
     assert!(!planner.pending());
-    planner.schedule("", "", 2);
-    planner.schedule("direct", "selected", 3);
-    planner.schedule("other", "", 4);
-    planner.cancel(&invalid);
-    planner.cancel("direct");
+    planner.schedule("", "", 0, 2, &mut trace);
+    planner.schedule("direct", "selected", 0, 3, &mut trace);
+    planner.schedule("other", "", 0, 4, &mut trace);
+    planner.cancel(&invalid, 0, &mut trace);
+    planner.cancel("direct", 0, &mut trace);
     assert!(!planner.ready(1));
     assert!(!planner.ready(2));
     assert!(!planner.ready(3));
@@ -2271,11 +2631,11 @@ fn courtesy_latest_unkey_validates_identity_and_cancels_only_its_source() {
     assert_eq!(planner.pop(), Some(1));
     assert_eq!(planner.pop(), None);
     let maximum = "x".repeat(63);
-    planner.schedule(&maximum, "selected", 5);
+    planner.schedule(&maximum, "selected", 0, 5, &mut trace);
     assert_eq!(planner.pop(), Some(2));
     assert_eq!(planner.pop(), None);
-    planner.schedule(&maximum, "", 6);
-    planner.cancel(&maximum);
+    planner.schedule(&maximum, "", 0, 6, &mut trace);
+    planner.cancel(&maximum, 0, &mut trace);
     assert!(!planner.pending());
 }
 
@@ -2971,6 +3331,68 @@ fn kerchunk_does_not_interrupt_other_traffic_or_its_normal_release() {
 }
 
 #[test]
+fn due_receiver_courtesy_plays_while_polite_status_awaits_first_pcm() {
+    for already_audible in [true, false] {
+        let mut preparation = MessagePreparation::new(1);
+        let status = preparation
+            .register(0)
+            .unwrap()
+            .with_delivery(samples(5_000), PoliteDelivery::default());
+        let (mut node, mut control) = NodeController::new(
+            ControllerSettings {
+                full_duplex: true,
+                courtesy_delay_ms: 500,
+                hang_ms: 1_000,
+                telemetry_duck_db: 0,
+                ..ControllerSettings::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings {
+                receiver: Some(media(0.25, 1)),
+                ..CourtesySettings::default()
+            },
+        )
+        .unwrap();
+        assert!(node.process_audio(true, false, &[], &mut [0.0; 96]));
+        assert!(control.queue_prepared_status(status));
+        for _ in 0..23_999 {
+            let mut sample = [0.0];
+            assert!(node.process_audio(false, false, &[], &mut sample));
+            assert_eq!(sample, [0.0]);
+        }
+        let request = preparation.take_request().expect("status awaiting PCM");
+        if already_audible {
+            assert!(
+                preparation
+                    .complete(request.attempt, Ok(media(0.75, 2)))
+                    .is_ok()
+            );
+        }
+        let mut before_due = [0.0];
+        node.process_audio(false, false, &[], &mut before_due);
+        assert_eq!(before_due, [if already_audible { 0.75 } else { 0.0 }]);
+        let mut due = [0.0; 2];
+        assert!(node.process_audio(false, false, &[], &mut due));
+        if already_audible {
+            assert_eq!(due, [0.75, 0.25], "finish audible status before courtesy");
+        } else {
+            assert_eq!(due, [0.25, 0.0], "silent status must yield to due courtesy");
+            assert!(
+                preparation
+                    .complete(request.attempt, Ok(media(0.75, 2)))
+                    .is_ok()
+            );
+            let mut resumed = [0.0; 3];
+            node.process_audio(false, false, &[], &mut resumed);
+            assert_eq!(resumed, [0.75, 0.75, 0.0]);
+        }
+        assert_eq!(control.reclaim().count(), 1);
+        assert!(preparation.take_request().is_none());
+    }
+}
+
+#[test]
 fn local_courtesy_delay_cancellation_and_short_receive_suppression() {
     let settings = ControllerSettings {
         full_duplex: true,
@@ -2986,9 +3408,24 @@ fn local_courtesy_delay_cancellation_and_short_receive_suppression() {
     node.process_audio(true, false, &[], &mut [0.0; 48]);
     node.process_audio(false, false, &[], &mut [0.0; 96]);
     assert!(!node.courtesy.pending());
+    assert_eq!(
+        node.take_local_receive_release(),
+        Some(LocalReceiveRelease {
+            duration_samples: 48,
+            kerchunk: true,
+        })
+    );
+    assert_eq!(node.take_local_receive_release(), None);
     node.process_audio(true, false, &[], &mut [0.0; 49]);
     node.process_event(false, false);
     assert!(node.courtesy.pending());
+    assert_eq!(
+        node.take_local_receive_release(),
+        Some(LocalReceiveRelease {
+            duration_samples: 49,
+            kerchunk: false,
+        })
+    );
     node.process_event(true, false);
     assert!(!node.courtesy.pending());
     node.process_audio(true, false, &[], &mut [0.0; 49]);
@@ -3509,7 +3946,7 @@ fn first_key_does_not_play_an_expired_periodic_id_before_its_initial_id() {
     node.process_event(true, false);
     for (polite, expected) in [(None, Some(2)), (Some(60_000), None)] {
         node.ids[0].polite_maximum_wait_ms = polite;
-        assert_eq!(node.select_identifier(true, true, false), expected);
+        assert_eq!(node.select_identifier(true, true, false).1, expected);
     }
     let mut played = Vec::new();
     let mut previous = None;
@@ -3751,4 +4188,193 @@ fn empty_courtesy_override_falls_back_to_generic_media() {
     let mut output = [0.0];
     node.process_audio(false, false, &[], &mut output);
     assert_eq!(output, [0.4]);
+}
+
+#[test]
+fn nonselected_qualified_peer_resets_scheduler_continuous_idle_without_keying() {
+    let (mut node, _) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    node.process_audio_outputs(false, false, true, &[], &mut [0.0; 48], None);
+    assert!(node.activity().is_active());
+    node.process_audio(false, false, &[], &mut [0.0; 48]);
+    assert!(!node.activity().is_active());
+    assert_eq!(node.activity().last_sample(), Some(47));
+}
+
+#[test]
+fn transmit_branch_taps_report_public_audio_before_the_sum() {
+    let courtesy = CourtesySettings {
+        link: Some(media(0.125, 16)),
+        ..CourtesySettings::default()
+    };
+    let (mut node, _) = NodeController::new(
+        ControllerSettings {
+            full_duplex: true,
+            telemetry_duck_db: -6,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        courtesy,
+    )
+    .unwrap();
+    node.link_unkeyed("2000", "", false);
+    let mut opening = [0.0];
+    node.process_audio(false, false, &[], &mut opening);
+    assert_eq!(opening, [0.125]);
+
+    for replacement in [None, Some(0.0), Some(0.25)] {
+        let mut audio = [0.1875];
+        let mut voice = [f32::NAN];
+        let mut telemetry = [f32::NAN];
+        let mut telemetry_input = [f32::NAN];
+        let mut station = [0.0];
+        let mut incoming_text = [0.03125];
+        let mut regeneration = [f32::NAN];
+        let mut preserve_timing = false;
+        node.process_audio_with_parrot(
+            true,
+            true,
+            true,
+            &[0.0625],
+            &mut audio,
+            ParrotOutput {
+                samples: &mut [0.0],
+                active: &mut false,
+                replies: None,
+                regeneration: Some(&[replacement]),
+                local_media: crate::link::LocalMedia {
+                    samples: &[0.0625],
+                    active: true,
+                },
+                branches: Some(LocalTransmitBranches {
+                    station_input: &mut station,
+                    voice: &mut voice,
+                    public_telemetry_input: &mut telemetry_input,
+                    public_telemetry: &mut telemetry,
+                    incoming_text: &mut incoming_text,
+                    regeneration: &mut regeneration,
+                    preserve_timing: &mut preserve_timing,
+                }),
+            },
+        );
+        assert_eq!(telemetry_input, [0.125]);
+        assert!(preserve_timing);
+        if let Some(replacement) = replacement {
+            assert_eq!((audio, voice, telemetry), ([replacement], [0.0], [0.0]));
+            assert_eq!((incoming_text, regeneration), ([0.0], [replacement]));
+        } else {
+            assert_eq!((incoming_text, regeneration), ([0.03125], [0.0]));
+            assert_eq!(voice, [0.25]);
+            assert!(telemetry[0] > 0.124 && telemetry[0] < telemetry_input[0]);
+            assert_eq!(audio, [voice[0] + telemetry[0] + 0.0625]);
+        }
+    }
+}
+
+#[test]
+fn a_stalled_station_id_uses_morse_after_its_synthesis_budget() {
+    struct Stalled(bool);
+    impl crate::audio::PcmStreamReader for Stalled {
+        fn render(&mut self, out: &mut [f32]) -> crate::audio::PcmRead {
+            if self.0 {
+                out[0] = 0.25;
+                crate::audio::PcmRead::FinalSamples(1)
+            } else {
+                crate::audio::PcmRead::Pending
+            }
+        }
+        fn select_morse_fallback(&mut self) -> crate::audio::MorseSwitch {
+            self.0 = true;
+            crate::audio::MorseSwitch::Selected
+        }
+    }
+    let (mut node, _) = NodeController::new(
+        ControllerSettings::default(),
+        vec![Identifier {
+            media: PreparedMedia::new_stream(Box::new(Stalled(false))).unwrap(),
+            interval_ms: 1,
+            priority: 1,
+            first_key_only: false,
+            regardless_of_activity: true,
+            polite_maximum_wait_ms: None,
+        }],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut audio = vec![0.0; 48 + 96_000 + 1];
+    for frame in audio.chunks_mut(256) {
+        node.process_audio(false, false, &[], frame);
+    }
+    assert!(audio[..audio.len() - 1].iter().all(|sample| *sample == 0.0));
+    assert_eq!(audio[audio.len() - 1], 0.25);
+}
+
+#[test]
+fn operator_activity_selects_timed_tone_keyed_silence_or_no_transmit() {
+    use crate::config::{ActivityIndicatorMode, ActivityIndicatorSettings};
+
+    let interval = samples(100) as usize;
+    for mode in [
+        ActivityIndicatorMode::Tone,
+        ActivityIndicatorMode::Silent,
+        ActivityIndicatorMode::Disabled,
+    ] {
+        let (mut node, control) = NodeController::new(
+            ControllerSettings {
+                activity_indicator: ActivityIndicatorSettings {
+                    mode,
+                    frequency_hz: 1_200,
+                    interval_ms: 100,
+                },
+                ..ControllerSettings::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        let wait = control.begin_operator_work();
+        let mut audio = vec![0.0; interval];
+        for period in 0..3 {
+            assert_eq!(
+                node.process_audio(false, false, &[], &mut audio),
+                mode != ActivityIndicatorMode::Disabled
+            );
+            if mode == ActivityIndicatorMode::Tone && period > 0 {
+                let positive_crossings = audio
+                    .windows(2)
+                    .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+                    .count();
+                assert!(
+                    (70..=73).contains(&positive_crossings),
+                    "{positive_crossings}"
+                );
+                assert!(
+                    audio[samples(60) as usize..]
+                        .iter()
+                        .all(|sample| *sample == 0.0)
+                );
+            } else {
+                assert!(audio.iter().all(|sample| *sample == 0.0));
+            }
+        }
+        drop(wait);
+        assert!(!node.process_audio(false, false, &[], &mut audio));
+
+        let response = PreparedMedia::new(Some(vec![0.2; 128]), "", MorseSettings::default())
+            .unwrap()
+            .with_command_response();
+        let mut response_audio = [0.0; 192];
+        let mut control = control;
+        assert!(control.queue_prepared_status(response));
+        node.process_audio(false, false, &[], &mut response_audio);
+        assert!(response_audio.iter().any(|sample| sample.abs() > 0.1));
+    }
 }

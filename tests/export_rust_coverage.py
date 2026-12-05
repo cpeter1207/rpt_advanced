@@ -73,7 +73,14 @@ def branch_records(report):
                 available.add(span)
     # A hash-zero object can lack metadata supplied by another same-run object.
     if available != required:
-        raise ValueError("missing or inconsistent LLVM function branch metadata")
+        file_only = sorted(required - available)
+        function_only = sorted(available - required)
+        raise ValueError(
+            "missing or inconsistent LLVM function branch metadata "
+            f"({len(file_only)} file-only, {len(function_only)} function-only)\n"
+            f"File-only examples: {file_only[:5]}\n"
+            f"Function-only examples: {function_only[:5]}"
+        )
     return records
 
 
@@ -141,9 +148,10 @@ def main(command):
     """Run the ordinary report, then export every object with its exact profile."""
     output = Path(command[command.index("--output-path") + 1])
     completed = subprocess.run(
-        [*command, "--verbose"], capture_output=True, text=True, check=True
+        [*command, "--verbose"], capture_output=True, text=True, check=False
     )
     output.with_suffix(".commands.log").write_text(completed.stderr, encoding="utf-8")
+    completed.check_returncode()
     commands = object_commands(completed.stderr)
     original = json.loads(output.read_text(encoding="utf-8"))
     reports = (

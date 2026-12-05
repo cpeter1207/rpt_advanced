@@ -1,0 +1,318 @@
+//! Cache inputs from validated Fluent forms which need no runtime values.
+use super::{
+    CatalogLayer, Daypart, FluentArgs, MAX_MESSAGE_BYTES, Message, MessageCatalog,
+    projection::CompiledText,
+};
+use fluent_syntax::ast::{Entry, Expression, InlineExpression, Pattern, PatternElement};
+use std::collections::BTreeSet;
+
+#[path = "../../../media-support/src/sentences.rs"]
+mod sentences;
+
+impl MessageCatalog {
+    fn warmup_layers(&self) -> impl Iterator<Item = &CatalogLayer> {
+        self.overlays
+            .iter()
+            .rev()
+            .chain(std::iter::once(&self.english))
+            .flat_map(|layer| std::iter::once(layer).chain(layer.lower.iter().rev()))
+    }
+
+    fn warmup_pattern(&self, id: &str) -> Option<(&CatalogLayer, &Pattern<&str>)> {
+        self.warmup_layers().find_map(|layer| {
+            let message = layer.bundle.get_message(id)?;
+            Some((layer, message.get_attribute("tts")?.value()))
+        })
+    }
+
+    /// Resolve complete static TTS sentences in the preferred Fluent message.
+    pub(crate) fn experimental_static_tts(&self, id: &str) -> Vec<String> {
+        self.warmup_pattern(id)
+            .map(|(layer, pattern)| static_sentences(layer, pattern))
+            .unwrap_or_default()
+    }
+
+    /// Resolve complete static sentences in a checked inline speech expression.
+    pub(crate) fn experimental_static_fragment(&self, fragment: &CompiledText) -> Vec<String> {
+        self.warmup_layers()
+            .find_map(|layer| {
+                let pattern = fragment.pattern_for(layer.bundle.locales.first()?)?;
+                Some(static_sentences(layer, pattern))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Render a static effective speech form without substituting sample telemetry.
+    #[cfg(test)]
+    pub(crate) fn static_tts(&self, id: &str) -> Option<String> {
+        let (layer, pattern) = self.warmup_pattern(id)?;
+        let mut errors = Vec::new();
+        let text = layer
+            .bundle
+            .format_pattern(pattern, Some(&FluentArgs::new()), &mut errors);
+        (errors.is_empty() && text.len() <= MAX_MESSAGE_BYTES && !text.contains('\0'))
+            .then(|| text.into_owned())
+    }
+
+    /// Extract the fixed clock cue and independently resolved daypart sentences.
+    pub(crate) fn clock_warmup(&self) -> Vec<String> {
+        let Some((_, pattern)) = self.warmup_pattern("time-announcement") else {
+            return Vec::new();
+        };
+        let [
+            greeting,
+            PatternElement::TextElement { value },
+            time,
+            ending @ ..,
+        ] = pattern.elements.as_slice()
+        else {
+            return Vec::new();
+        };
+        let variable_is = |element: &PatternElement<&str>, name: &str| {
+            matches!(element, PatternElement::Placeable {
+                expression: Expression::Inline(InlineExpression::VariableReference { id })
+            } if id.name == name)
+        };
+        if !variable_is(greeting, "greeting_tts") || !variable_is(time, "time") {
+            return Vec::new();
+        }
+        let Some((punctuation, cue)) = value.split_once(char::is_whitespace) else {
+            return Vec::new();
+        };
+        if punctuation.is_empty() || !punctuation.chars().all(|c| matches!(c, '.' | '!' | '?')) {
+            return Vec::new();
+        }
+        let mut forms = Vec::new();
+        // The adapter only treats the stock cue as a separately reusable clock part.
+        let clock_ending = ending.is_empty()
+            || matches!(ending, [PatternElement::TextElement { value }] if value.trim() == ".");
+        if cue.trim() == "The time is" && clock_ending {
+            forms.push(cue.trim().to_owned());
+        }
+        forms.extend(
+            [Daypart::Morning, Daypart::Afternoon, Daypart::Evening]
+                .into_iter()
+                .filter_map(|daypart| self.format(&Message::Greeting { daypart }).ok())
+                .filter(|forms| !forms.tts.trim().is_empty())
+                .map(|forms| format!("{}{punctuation}", forms.tts)),
+        );
+        forms
+    }
+}
+
+// A missing runtime value is represented only while extracting cache candidates.
+const VARIABLE: &str = "RPTADVVARIABLE\u{fffc}";
+
+const MAX_DEPTH: usize = 16;
+const MAX_FORMS: usize = 64;
+const MAX_PATTERNS: usize = 512;
+
+struct StaticSpeech<'a> {
+    layer: &'a CatalogLayer,
+    arguments: FluentArgs<'a>,
+    trail: Vec<*const Pattern<&'a str>>,
+    remaining: usize,
+}
+
+impl<'a> StaticSpeech<'a> {
+    fn expand(&mut self, pattern: &'a Pattern<&'a str>) -> Vec<String> {
+        let key = std::ptr::from_ref(pattern);
+        if self.remaining == 0 || self.trail.len() == MAX_DEPTH || self.trail.contains(&key) {
+            return vec![VARIABLE.into()];
+        }
+        self.remaining -= 1;
+        self.trail.push(key);
+        let mut forms = vec![String::new()];
+        for element in &pattern.elements {
+            if let PatternElement::TextElement { value } = element {
+                for form in &mut forms {
+                    form.push_str(value);
+                }
+                continue;
+            }
+            // Fluent stays authoritative for argument-free selects, terms and formatting.
+            let isolated = Pattern {
+                elements: vec![element.clone()],
+            };
+            let mut errors = Vec::new();
+            let value =
+                self.layer
+                    .bundle
+                    .format_pattern(&isolated, Some(&self.arguments), &mut errors);
+            if errors.is_empty() {
+                for form in &mut forms {
+                    form.push_str(&value);
+                }
+            } else if let PatternElement::Placeable { expression } = element {
+                let choices = self.unresolved(expression);
+                forms = forms
+                    .iter()
+                    .flat_map(|prefix| choices.iter().map(|part| prefix.clone() + part))
+                    .take(MAX_FORMS)
+                    .collect();
+            }
+        }
+        self.trail.pop();
+        forms
+    }
+
+    fn unresolved(&mut self, expression: &'a Expression<&'a str>) -> Vec<String> {
+        let reference = match expression {
+            Expression::Select { variants, .. } => {
+                return variants
+                    .iter()
+                    .flat_map(|variant| self.expand(&variant.value))
+                    .take(MAX_FORMS)
+                    .collect();
+            }
+            Expression::Inline(InlineExpression::Placeable { expression }) => {
+                return self.unresolved(expression);
+            }
+            Expression::Inline(InlineExpression::MessageReference { id, attribute }) => {
+                self.layer.bundle.get_message(id.name).and_then(|message| {
+                    if let Some(attribute) = attribute {
+                        message
+                            .get_attribute(attribute.name)
+                            .map(|attr| attr.value())
+                    } else {
+                        message.value()
+                    }
+                })
+            }
+            Expression::Inline(InlineExpression::TermReference { id, attribute, .. }) => {
+                self.layer.resource.entries().find_map(|entry| {
+                    let Entry::Term(term) = entry else {
+                        return None;
+                    };
+                    if term.id.name != id.name {
+                        return None;
+                    }
+                    if let Some(attribute) = attribute {
+                        term.attributes
+                            .iter()
+                            .find(|attr| attr.id.name == attribute.name)
+                            .map(|attr| &attr.value)
+                    } else {
+                        Some(&term.value)
+                    }
+                })
+            }
+            _ => None,
+        };
+        if let Some(pattern) = reference {
+            self.expand(pattern)
+        } else {
+            vec![VARIABLE.into()]
+        }
+    }
+}
+
+fn static_sentences<'a>(layer: &'a CatalogLayer, pattern: &'a Pattern<&'a str>) -> Vec<String> {
+    let forms = StaticSpeech {
+        layer,
+        arguments: FluentArgs::new(),
+        trail: Vec::new(),
+        remaining: MAX_PATTERNS,
+    }
+    .expand(pattern);
+    let mut unique = BTreeSet::new();
+    forms
+        .iter()
+        .flat_map(|rendered| rendered.split(VARIABLE))
+        .flat_map(sentences::split)
+        .filter(|fragment| {
+            !fragment.contains('\0')
+                && fragment.len() <= MAX_MESSAGE_BYTES
+                && fragment.chars().any(char::is_alphanumeric)
+                && unique.insert(*fragment)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::ENGLISH;
+
+    #[test]
+    fn selects_effective_tts_without_inventing_arguments_for_other_forms() {
+        let english = format!(
+            "{ENGLISH}\ncustom-cached =\n    .text = Time {{ $time }}\n    .tts = Static clip\n    .morse = TIME {{ $time }}\n"
+        );
+        let catalog = MessageCatalog::from_sources("en-US", &english, None).unwrap();
+        assert_eq!(
+            catalog.static_tts("custom-cached").as_deref(),
+            Some("Static clip")
+        );
+        assert_eq!(catalog.static_tts("site-time"), None);
+        assert_eq!(catalog.static_tts("missing-id"), None);
+    }
+
+    #[test]
+    fn experimental_prewarm_keeps_complete_static_sentences_around_runtime_values() {
+        let english = format!(
+            "{ENGLISH}\n-cached-name = Repeater\ndynamic-warm =\n    .tts = Stay tuned. {{ $node }}. {{ -cached-name }} is ready!\ndynamic-select =\n    .tts = Before. {{ $state ->\n        [busy] Busy\n       *[idle] Idle\n    }}. After!\n"
+        );
+        let catalog = MessageCatalog::from_sources("en-US", &english, None).unwrap();
+        assert_eq!(
+            catalog.experimental_static_tts("dynamic-warm"),
+            ["Stay tuned.", "Repeater is ready!"]
+        );
+        assert_eq!(
+            catalog.experimental_static_tts("dynamic-select"),
+            ["Before.", "Busy.", "After!", "Idle."]
+        );
+        assert!(!catalog.experimental_static_tts("site-time").is_empty());
+        assert!(catalog.experimental_static_tts("missing-id").is_empty());
+    }
+
+    #[test]
+    fn warms_nested_selects_and_native_references_without_runtime_arguments() {
+        let english = format!(
+            "{ENGLISH}\n\
+             -greeting = Good Morning\n\
+             day-label =\n\
+             \x20   .name = {{ $day ->\n\
+             \x20       [one] Monday\n\
+             \x20      *[other] Tuesday\n\
+             \x20   }}\n\
+             forecast-clip =\n\
+             \x20   .tts = Before. {{ $mode ->\n\
+             \x20       [weekday] {{ day-label.name }}\n\
+             \x20      *[greeting] {{ -greeting }}\n\
+             \x20   }}. After!\n\
+             recursive-clip = {{ recursive-clip }}\n\
+             bounded-clip =\n\
+             \x20   .tts = Before {{ recursive-clip }} and after.\n"
+        );
+        let catalog = MessageCatalog::from_sources("en-US", &english, None).unwrap();
+        assert_eq!(
+            catalog.experimental_static_tts("forecast-clip"),
+            ["Before.", "Monday.", "After!", "Tuesday.", "Good Morning."]
+        );
+        assert_eq!(
+            catalog.experimental_static_tts("duration-unit"),
+            [
+                "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute",
+                "minutes", "second", "seconds",
+            ]
+        );
+        assert_eq!(
+            catalog.experimental_static_tts("bounded-clip"),
+            ["Before", "and after."]
+        );
+    }
+
+    #[test]
+    fn resolves_each_real_daypart_for_the_selected_port_language() {
+        let french = "\
+greeting-evening =\n    .tts = Bonsoir\n\
+greeting-afternoon =\n    .tts = Bonjour\n";
+        let catalog = MessageCatalog::from_sources("fr-FR", ENGLISH, Some(french)).unwrap();
+        assert_eq!(
+            catalog.clock_warmup(),
+            ["The time is", "Good Morning.", "Bonjour.", "Bonsoir."]
+        );
+    }
+}

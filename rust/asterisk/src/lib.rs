@@ -18,6 +18,9 @@ pub mod link;
 pub mod module;
 pub mod product;
 pub mod radio;
+/// Shared HTTPS registration and credential ownership for managed ASL accounts.
+#[path = "../../peer-support/frontend/registration/mod.rs"]
+pub mod registration;
 pub mod services;
 
 /// Failure at the external Asterisk boundary.
@@ -49,8 +52,10 @@ pub enum Error {
     Offer,
     /// No translator path is available.
     Translation,
-    /// Channel read returned no frame.
+    /// Channel terminated without a confirmed remote hangup.
     Hangup,
+    /// The linked peer explicitly ended its call.
+    RemoteHangup,
     /// Voice payload, format or bounded sample count is invalid.
     InvalidFrame,
     /// Asterisk rejected a PTT change.

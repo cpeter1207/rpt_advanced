@@ -92,6 +92,38 @@ fn disconnect_permanent_all_pauses_and_invalidates_inflight_retries() {
 }
 
 #[test]
+fn only_unexpected_outages_retry_automatically() {
+    for permanent in [false, true] {
+        let mut hub = LinkManager::new("1000").unwrap();
+        hub.attach_outgoing_member("2000", Mode::TRANSCEIVE, permanent, None)
+            .unwrap();
+        hub.end("2000");
+        hub.reclaim("2000", 10);
+        assert_eq!(hub.take_retry(10).unwrap().name(), "2000");
+
+        let mut hub = LinkManager::new("1000").unwrap();
+        hub.attach_outgoing_member("2000", Mode::TRANSCEIVE, permanent, None)
+            .unwrap();
+        hub.remote_hangup("2000");
+        hub.end("2000");
+        hub.reclaim("2000", 10);
+        assert!(hub.take_retry(u64::MAX).is_none());
+        assert!(!hub.member_unavailable("2000"));
+        let status = hub.snapshot();
+        assert_eq!(status.len(), usize::from(permanent));
+        if permanent {
+            assert!(status[0].paused);
+            assert!(hub.owns_permanent("2000"));
+        }
+        assert_eq!(
+            hub.resume_permanent_retry("2000", Mode::TRANSCEIVE, 20),
+            permanent,
+        );
+        assert_eq!(hub.take_retry(20).is_some(), permanent);
+    }
+}
+
+#[test]
 fn explicit_reconnect_resumes_only_a_matching_paused_permanent_retry() {
     let mut hub = LinkManager::new("1000").unwrap();
     hub.attach("2000", Mode::MONITOR, false).unwrap();

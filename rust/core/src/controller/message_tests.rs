@@ -47,7 +47,7 @@ fn composition_handoff_refreshes_attempt_and_keeps_receive_latched() {
     media.0.restart(false);
     assert_eq!(media.0.render(false, &mut audio), 0);
     let first = control.take_request().unwrap();
-    assert_eq!(first.content_index, 12);
+    assert_eq!(first.content_index, Some(12));
     assert_eq!(first.attempt.generation, 7);
     assert!(control.take_request().is_none());
     // Receive can end before control finishes; this attempt must still use Morse.
@@ -185,4 +185,39 @@ fn composition_handoff_stale_failure_cannot_fail_a_new_attempt() {
     );
     assert_eq!(media.select_morse_fallback(), MorseSwitch::Unavailable);
     assert_eq!(media.render(&mut [0.0]), PcmRead::Failed);
+}
+
+#[test]
+fn a_buffered_clock_restarts_before_its_first_frame_and_finishes_afterwards() {
+    let mut control = MessagePreparation::new(1);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut stream = control.register_clock();
+    control.update_clock(45);
+    stream.start();
+    let old = control.take_request().unwrap();
+    assert_eq!(old.content_index, None);
+    assert!(
+        control
+            .complete(old.attempt, Ok(prepared(0.25, &dropped)))
+            .is_ok()
+    );
+
+    control.update_clock(60);
+    let mut audio = [0.0];
+    assert_eq!(stream.render(&mut audio), PcmRead::Pending);
+    let current = control.take_request().unwrap();
+    assert_ne!(old.attempt, current.attempt);
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    assert!(
+        control
+            .complete(current.attempt, Ok(prepared(0.5, &dropped)))
+            .is_ok()
+    );
+    assert_eq!(stream.render(&mut audio), PcmRead::Samples(1));
+    assert_eq!(audio, [0.5]);
+
+    control.update_clock(120);
+    assert_eq!(stream.render(&mut audio), PcmRead::Samples(1));
+    assert_eq!(audio, [0.5]);
+    assert!(control.take_request().is_none());
 }

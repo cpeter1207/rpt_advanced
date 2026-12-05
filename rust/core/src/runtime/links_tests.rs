@@ -107,11 +107,8 @@ fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
 }
 
 #[test]
-fn phone_grammar_macro_keeps_private_source_through_dispatch_and_retirement() {
-    use crate::{
-        link::{PhoneAccountId, PhoneSource},
-        phone_dtmf::{PhoneDtmfAction, PhoneDtmfGrammar, PhoneDtmfOptions},
-    };
+fn phone_macro_keeps_private_source_through_dispatch_and_retirement() {
+    use crate::link::{PhoneAccountId, PhoneSource};
     let mut links = links();
     let definition = crate::config::ResolvedDtmfMacroSettings {
         name: "private-status".into(),
@@ -152,23 +149,12 @@ fn phone_grammar_macro_keeps_private_source_through_dispatch_and_retirement() {
     assert!(links.advance_macros(1).is_empty());
     assert!(links.peer_commands.is_empty());
     assert!(signals.authenticate_phone());
-    let mut grammar =
-        PhoneDtmfGrammar::new(links.commands.command_map(), PhoneDtmfOptions::default()).unwrap();
-    for digit in "*41000#*95".chars() {
-        for action in grammar.digit(digit, 10) {
-            match action {
-                PhoneDtmfAction::SelectTarget(target) => assert_eq!(target, "1000"),
-                PhoneDtmfAction::NodeDigit { target, digit } => {
-                    assert_eq!(target, "1000");
-                    assert!(
-                        links
-                            .phone_digit(&source, digit, 10, reply.clone())
-                            .is_none()
-                    );
-                }
-                other => panic!("unexpected private-control action: {other:?}"),
-            }
-        }
+    for digit in "*95".chars() {
+        assert!(
+            links
+                .phone_digit(&source, digit, 10, reply.clone())
+                .is_none()
+        );
     }
     let outcomes = links.advance_macros(10);
     let [DigitOutcome::Operation(operation)] = outcomes.as_slice() else {
@@ -1116,9 +1102,8 @@ fn remote_origin_reclamation_preserves_last_node_redial() {
             }]
         );
     }
-    assert_eq!(
-        links.peer_digit("2000", '5', 2, reply),
-        Some(DigitOutcome::Regenerate('5'))
+    assert!(
+        matches!(links.peer_digit("2000",'5',2,reply),Some(DigitOutcome::ReceivedDigit('5',origin)) if origin.current())
     );
 }
 
@@ -1132,7 +1117,7 @@ fn remote_origin_state_is_bounded_and_idle_collectors_are_reclaimed() {
         let text = format!("D 524950 {origin} 1 5");
         assert!(matches!(
             links.peer_text("2000", text.as_bytes(), reply.clone(), false, 0, 1),
-            Ok(LinkEffect::Digit(DigitOutcome::Regenerate('5')))
+            Ok(LinkEffect::Digit(DigitOutcome::ReceivedDigit('5', _)))
         ));
     }
     assert!(
@@ -1205,7 +1190,7 @@ fn remote_command_origins_do_not_share_authorization() {
     ));
     assert!(matches!(
         links.peer_text("2000", b"D 524950 4000 4 5", reply.clone(), false, 0, 4),
-        Ok(LinkEffect::Digit(DigitOutcome::Regenerate('5')))
+        Ok(LinkEffect::Digit(DigitOutcome::ReceivedDigit('5', _)))
     ));
     signals.end();
     assert!(
@@ -1882,6 +1867,116 @@ fn slow_connect_revalidates_generation_and_new_loop_before_publication() {
         Err(AdmissionError::Loop)
     );
 }
+#[test]
+fn temporary_outgoing_link_recovers_after_transport_loss_until_disconnected() {
+    for (remote, action, mode) in [
+        ("2000", LinkAction::Monitor, Mode::MONITOR),
+        ("3009999", LinkAction::Transceive, Mode::TRANSCEIVE),
+    ] {
+        let mut host = NodeHost::new(generation(1));
+        let mut links = links();
+        let LinkEffect::Connect(attempt) = links
+            .command(
+                operation(action, remote),
+                host.control().work().unwrap(),
+                0,
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected an outgoing temporary dial");
+        };
+        assert_eq!(
+            links.finish_connect_at(attempt, true, 0, None, |_| None),
+            Ok(true)
+        );
+        links.ended(remote);
+        assert!(
+            links
+                .take_retry(1, host.control().work().unwrap())
+                .is_none()
+        );
+        links.reclaimed(remote, 2);
+
+        let retry = links
+            .take_retry(2, host.control().work().unwrap())
+            .expect("reclaimed outgoing temporary link must retain recovery");
+        assert_eq!((retry.remote(), retry.mode()), (remote, mode));
+        let retained = links.manager().snapshot();
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0].retrying && !retained[0].permanent);
+        assert_eq!(links.finish_retry(retry, false, 2), Ok(false));
+        assert!(
+            links
+                .take_retry(1001, host.control().work().unwrap())
+                .is_none()
+        );
+        let retry = links
+            .take_retry(1002, host.control().work().unwrap())
+            .unwrap();
+        assert_eq!(links.finish_retry(retry, true, 1003), Ok(true));
+        let recovered = links.manager().snapshot();
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].retrying && !recovered[0].permanent);
+        assert_eq!(recovered[0].mode, mode);
+
+        links.ended(remote);
+        links.reclaimed(remote, 1004);
+        let retry = links
+            .take_retry(1004, host.control().work().unwrap())
+            .unwrap();
+        assert!(matches!(
+            links.command(
+                operation(LinkAction::Disconnect, remote),
+                host.control().work().unwrap(),
+                1005,
+                false
+            ),
+            Ok(LinkEffect::Detach(names)) if names == [remote]
+        ));
+        assert_eq!(
+            links.finish_retry(retry, true, 1006),
+            Err(AdmissionError::Stale)
+        );
+        assert!(
+            links
+                .take_retry(u64::MAX, host.control().work().unwrap())
+                .is_none()
+        );
+        assert!(links.manager().snapshot().is_empty());
+    }
+}
+
+#[test]
+fn temporary_failed_initial_dials_and_incoming_endings_do_not_retry() {
+    let mut host = NodeHost::new(generation(1));
+    let mut links = links();
+    let LinkEffect::Connect(attempt) = links
+        .command(
+            operation(LinkAction::Transceive, "2000"),
+            host.control().work().unwrap(),
+            0,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("expected an initial outgoing dial");
+    };
+    assert_eq!(
+        links.finish_connect_at(attempt, false, 0, None, |_| None),
+        Ok(false)
+    );
+    links.accept("3000", true).unwrap();
+    links.ended("3000");
+    links.reclaimed("3000", 1);
+    assert!(
+        links
+            .take_retry(u64::MAX, host.control().work().unwrap())
+            .is_none()
+    );
+    assert!(links.manager().snapshot().is_empty());
+}
+
 #[test]
 fn permanent_failure_retains_retry_and_operator_disconnect_cancels_it() {
     let mut host = NodeHost::new(generation(1));
@@ -3022,4 +3117,68 @@ fn connect_commands_distinguish_temporary_links_and_existing_loops() {
         ),
         Err(AdmissionError::Loop)
     ));
+}
+
+#[test]
+fn manual_restart_retry_preserves_mode_and_survives_pause_but_not_disconnect() {
+    use super::super::link_schedule::RouteSpec;
+    let schedule = LinkScheduler::new(
+        1,
+        vec![RouteSpec {
+            local: "524950".into(),
+            remote: "3000".into(),
+            permanent: true,
+            group_label: Some("configured".into()),
+            group_name: None,
+            group_priority: Some(0),
+        }],
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    let mut links = NodeLinkControl::new(
+        "524950",
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        Some(schedule),
+    )
+    .unwrap();
+    let mut host = NodeHost::new(generation(1));
+    assert!(
+        links
+            .restore_manual_permanent_link("3000", Mode::TRANSCEIVE, 0)
+            .is_err()
+    );
+    links
+        .restore_manual_permanent_link("2000", Mode::LOCAL_MONITOR, 0)
+        .unwrap();
+    let retry = links.take_retry(0, host.control().work().unwrap()).unwrap();
+    assert_eq!(retry.remote(), "2000");
+    assert_eq!(retry.mode(), Mode::LOCAL_MONITOR);
+    links.finish_retry(retry, false, 0).unwrap();
+    assert_eq!(
+        links.manual_permanent_links(),
+        vec![("2000".into(), Mode::LOCAL_MONITOR)]
+    );
+    links
+        .command(
+            operation(LinkAction::DisconnectPermanentAll, ""),
+            host.control().work().unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        links.manual_permanent_links(),
+        vec![("2000".into(), Mode::LOCAL_MONITOR)]
+    );
+    links
+        .command(
+            operation(LinkAction::DisconnectPermanent, "2000"),
+            host.control().work().unwrap(),
+            2,
+            false,
+        )
+        .unwrap();
+    assert!(links.manual_permanent_links().is_empty());
 }

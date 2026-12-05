@@ -53,15 +53,15 @@ impl Direction {
     pub fn same_io(self, other: Self) -> bool {
         self.output() == other.output() && self.active_high() == other.active_high()
     }
-    fn output(self) -> bool {
+    pub(in crate::site) fn output(self) -> bool {
         matches!(self, Self::Output { .. })
     }
-    fn active_high(self) -> bool {
+    pub(in crate::site) fn active_high(self) -> bool {
         match self {
             Self::Input { active_high } | Self::Output { active_high, .. } => active_high,
         }
     }
-    fn levels(self) -> (bool, bool) {
+    pub(in crate::site) fn levels(self) -> (bool, bool) {
         match self {
             Self::Input { .. } => (false, false),
             Self::Output {
@@ -316,4 +316,4 @@ impl Drop for Endpoint {
 
 #[cfg(test)]
 #[path = "endpoint_tests.rs"]
-mod tests;
+pub(crate) mod tests;

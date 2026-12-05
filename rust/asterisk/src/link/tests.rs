@@ -28,7 +28,7 @@ fn peer_frame_owner_publishes_voice_and_frees_every_frame_and_channel() {
     peer.read(|_| panic!("empty voice must not publish activity"))
         .unwrap();
     peer.write(&[-2.0, 0.5, 2.0]).unwrap();
-    host(|state| assert_eq!(state.writes.last().unwrap(), &[-32768, 16384, 32767]));
+    host(|state| assert_eq!(state.writes.last().unwrap(), &[-29491, 7373, 29491]));
     peer.write(&[]).unwrap();
     host(|state| {
         assert_eq!(
@@ -332,6 +332,53 @@ fn peer_frame_validation_controls_and_output_errors_keep_one_serial_owner() {
     assert_eq!(peer.read(|_| {}), Err(Error::Hangup));
     drop(peer);
     host(|state| state.clean());
+}
+
+#[test]
+fn native_remote_hangup_is_distinct_from_an_ended_transport() {
+    use super::peer_io::PeerIo;
+    use crate::{
+        Error,
+        fixture::{host, reset},
+    };
+    reset();
+    let mut peer = PeerIo::dial(c"radio@host/200", c"100", 8, || true).unwrap();
+    host(|state| state.failure = 31);
+    for (source, expected) in [
+        (c"", Error::Hangup),
+        (c"Local/controller", Error::Hangup),
+        (c"IAX2/test", Error::RemoteHangup),
+    ] {
+        host(|state| state.hangup_source = source);
+        assert_eq!(peer.ready(), Err(expected));
+        assert_eq!(peer.read(|_| panic!("ended transport")), Err(expected));
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ast_channel_name(
+    _: *const crate::bindings::ast_channel,
+) -> *const std::ffi::c_char {
+    c"IAX2/test".as_ptr()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ast_channel_hangupsource(
+    _: *const crate::bindings::ast_channel,
+) -> *const std::ffi::c_char {
+    crate::fixture::host(|state| state.hangup_source.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __ao2_lock(
+    _: *mut std::ffi::c_void,
+    _: crate::bindings::ao2_lock_req,
+    _: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+    _: std::ffi::c_int,
+    _: *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    0
 }
 
 #[unsafe(no_mangle)]

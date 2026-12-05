@@ -1,0 +1,957 @@
+//! Bounded, read-only status streaming on an authenticated upgraded connection.
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{SinkExt, StreamExt};
+use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::{HeaderMap, Method, StatusCode, Version, upgrade};
+use hyper_util::rt::TokioIo;
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Error, Message,
+        protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
+    },
+};
+
+mod compression;
+
+const PROTOCOL: &str = "rptadv.status.v1";
+const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// Highest status publication cadence in updates per second.
+pub const STATUS_MAX_HZ: u8 = 15;
+/// Supported meter publication cadences in updates per second.
+pub const STATUS_METER_RATES: [u8; 5] = [1, 2, 5, 10, STATUS_MAX_HZ];
+
+fn period(hz: u8) -> Duration {
+    Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(hz)))
+}
+
+const STATE_LIMIT: usize = 128;
+const DATA_BYTES: usize = super::http::RESPONSE_BYTES + 4096;
+const IDLE: Duration = Duration::from_secs(15);
+const WRITE_TIME: Duration = Duration::from_secs(2);
+const FINISH_TIME: Duration = Duration::from_millis(150);
+
+fn tokens(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(',').map(str::trim))
+}
+
+pub(super) struct Handshake {
+    pub(super) accept: HeaderValue,
+    pub(super) compression: Option<&'static str>,
+}
+
+/// Validate an upgrade independently of Product's selection and route authorization.
+pub(super) fn accept_key(
+    path: &str,
+    method: &Method,
+    version: Version,
+    headers: &HeaderMap,
+) -> Result<Option<Handshake>, StatusCode> {
+    let offered = headers.contains_key(header::UPGRADE)
+        || headers.contains_key(header::SEC_WEBSOCKET_KEY)
+        || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+        || headers.contains_key(header::SEC_WEBSOCKET_VERSION);
+    if method != Method::GET || !path.ends_with("/status/stream/") || !offered {
+        return Ok(None);
+    }
+    let bad = StatusCode::BAD_REQUEST;
+    if version != Version::HTTP_11
+        || !tokens(headers, header::CONNECTION).any(|v| v.eq_ignore_ascii_case("upgrade"))
+        || !super::http::single(headers, header::UPGRADE)?
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        || super::http::single(headers, header::SEC_WEBSOCKET_VERSION)?
+            .is_none_or(|v| v.as_bytes() != b"13")
+        || !tokens(headers, header::SEC_WEBSOCKET_PROTOCOL).any(|v| v == PROTOCOL)
+    {
+        return Err(bad);
+    }
+    let key = super::http::single(headers, header::SEC_WEBSOCKET_KEY)?.ok_or(bad)?;
+    if !STANDARD
+        .decode(key.as_bytes())
+        .is_ok_and(|bytes| bytes.len() == 16)
+    {
+        return Err(bad);
+    }
+    let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    digest.update(key.as_bytes());
+    digest.update(GUID);
+    let accept = HeaderValue::from_str(&STANDARD.encode(digest.finish())).map_err(|_| bad)?;
+    Ok(Some(Handshake {
+        accept,
+        compression: compression::offer(headers),
+    }))
+}
+
+pub(super) fn switch(
+    handshake: Handshake,
+) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut response = hyper::Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_ACCEPT, handshake.accept)
+        .header(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL)
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(extension) = handshake.compression {
+        response = response.header(header::SEC_WEBSOCKET_EXTENSIONS, extension);
+    }
+    response
+        .body(http_body_util::Full::default())
+        .expect("validated websocket response")
+}
+
+/// Reason a subscriber needs a new capture.
+#[derive(Clone, Copy)]
+pub enum StatusResyncReason {
+    /// A producer lost a state edge.
+    ProducerLoss,
+    /// A subscriber exhausted its reliable state lane.
+    StateOverflow,
+    /// A stream writer exceeded its deadline.
+    SlowReader,
+}
+impl StatusResyncReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProducerLoss => "producer_loss",
+            Self::StateOverflow => "state_overflow",
+            Self::SlowReader => "slow_reader",
+        }
+    }
+}
+
+/// One full meter observation and its stable, port-scoped wire identity.
+#[derive(Clone)]
+pub struct StatusMeter {
+    key: Arc<str>,
+    value: Arc<Value>,
+}
+
+impl StatusMeter {
+    /// Construct a reading identified by its scope, stage and signal.
+    pub fn new(key: String, value: Arc<Value>) -> Self {
+        Self {
+            key: key.into(),
+            value,
+        }
+    }
+}
+
+/// Compare delivered observations without treating sample positions as level changes.
+pub fn same_status_observation(previous: &Value, current: &Value) -> bool {
+    match (previous, current) {
+        (Value::Object(a), Value::Object(b)) => {
+            let meaningful = |key: &str| {
+                !matches!(
+                    key,
+                    "observed_at"
+                        | "monotonic_ms"
+                        | "receive_sample_monotonic_ms"
+                        | "valid_samples"
+                        | "first_sample"
+                        | "end_sample"
+                        | "first_rtp_timestamp"
+                        | "end_rtp_timestamp"
+                )
+            };
+            a.keys()
+                .filter(|key| meaningful(key))
+                .eq(b.keys().filter(|key| meaningful(key)))
+                && a.iter()
+                    .filter(|(key, _)| meaningful(key))
+                    .all(|(key, value)| same_status_observation(value, &b[key]))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_status_observation(a, b))
+        }
+        _ => previous == current,
+    }
+}
+
+/// Renew unchanged valid samples halfway to expiry, leaving room for stream pacing.
+fn meter_observation_due(previous: &Value, current: &Value) -> bool {
+    if !same_status_observation(previous, current) {
+        return true;
+    }
+    if current["quality"] != "valid" {
+        return false;
+    }
+    let Some(freshness_ms) = current["freshness_ms"].as_u64().filter(|&ms| ms > 0) else {
+        return false;
+    };
+    let monotonic_ms = |value: &Value| value["monotonic_ms"].as_str()?.parse::<u64>().ok();
+    monotonic_ms(previous)
+        .zip(monotonic_ms(current))
+        .is_some_and(|(last, next)| next.saturating_sub(last) >= freshness_ms.div_ceil(2))
+}
+
+#[derive(Clone)]
+struct MeterBatch {
+    records: Arc<[StatusMeter]>,
+    serial: u64,
+    offset: usize,
+}
+
+struct Inbox {
+    events: VecDeque<Arc<Value>>,
+    meters: Option<MeterBatch>,
+    meter_serial: u64,
+    sent_meters: BTreeMap<Arc<str>, Arc<Value>>,
+    superseded_meters: u64,
+    resync: Option<StatusResyncReason>,
+    publisher_alive: bool,
+    reader_alive: bool,
+}
+
+struct Lanes {
+    inbox: Mutex<Inbox>,
+    wake: Notify,
+}
+
+/// Per-subscriber publication handle. No socket work happens in its methods.
+pub struct StatusPublisher {
+    shared: Arc<Lanes>,
+    meters_enabled: bool,
+}
+
+impl StatusPublisher {
+    /// True if this subscriber still accepts observations.
+    pub fn is_open(&self) -> bool {
+        let inbox = self.shared.inbox.lock().expect("status stream");
+        inbox.reader_alive && inbox.resync.is_none()
+    }
+
+    /// Publish an ordered event. Product supplies envelope fields other than type, boot and seq.
+    pub fn event(&self, event: Arc<Value>) -> bool {
+        let accepted = {
+            let mut inbox = self.shared.inbox.lock().expect("status stream");
+            if !inbox.reader_alive || inbox.resync.is_some() {
+                return false;
+            }
+            if inbox.events.len() == STATE_LIMIT {
+                inbox.resync = Some(StatusResyncReason::StateOverflow);
+                false
+            } else if event.as_object().is_none_or(|fields| {
+                ["type", "boot_id", "seq"]
+                    .iter()
+                    .any(|key| fields.contains_key(*key))
+            }) {
+                inbox.resync = Some(StatusResyncReason::ProducerLoss);
+                false
+            } else {
+                inbox.events.push_back(event);
+                true
+            }
+        };
+        self.shared.wake.notify_one();
+        accepted
+    }
+
+    /// Start change detection from the observations in the initial snapshot.
+    pub fn seed_meters(&self, meters: impl IntoIterator<Item = StatusMeter>) {
+        self.shared.inbox.lock().expect("status stream").sent_meters =
+            meters.into_iter().map(|row| (row.key, row.value)).collect();
+    }
+
+    /// Compare the current capture to what this reader actually received. A newer
+    /// capture can supersede unsent values without losing changes in other meters.
+    pub fn meters(&self, meters: &[StatusMeter]) {
+        if !self.meters_enabled {
+            return;
+        }
+        let retired = {
+            let mut inbox = self.shared.inbox.lock().expect("status stream");
+            if !inbox.reader_alive || inbox.resync.is_some() {
+                return;
+            }
+            let keys = meters
+                .iter()
+                .map(|meter| &meter.key)
+                .collect::<BTreeSet<_>>();
+            inbox.sent_meters.retain(|key, _| keys.contains(key));
+            let changed = meters
+                .iter()
+                .filter(|row| {
+                    inbox
+                        .sent_meters
+                        .get(&row.key)
+                        .is_none_or(|value| meter_observation_due(value, &row.value))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if changed.is_empty() && inbox.meters.is_none() {
+                return;
+            }
+            inbox.meter_serial = inbox.meter_serial.saturating_add(1);
+            let batch = (!changed.is_empty()).then_some(MeterBatch {
+                records: changed.into(),
+                serial: inbox.meter_serial,
+                offset: 0,
+            });
+            let retired = std::mem::replace(&mut inbox.meters, batch);
+            if retired.is_some() {
+                inbox.superseded_meters = inbox.superseded_meters.saturating_add(1);
+            }
+            retired
+        };
+        drop(retired);
+        self.shared.wake.notify_one();
+    }
+
+    /// Retire pending old-epoch meters with the Product state transition that invalidates them.
+    pub fn invalidate_meters(&self) {
+        let retired = self
+            .shared
+            .inbox
+            .lock()
+            .expect("status stream")
+            .meters
+            .take();
+        drop(retired);
+    }
+
+    /// Report a state gap without waiting for the subscriber.
+    pub fn resync(&self, reason: StatusResyncReason) {
+        self.shared
+            .inbox
+            .lock()
+            .expect("status stream")
+            .resync
+            .get_or_insert(reason);
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Drop for StatusPublisher {
+    fn drop(&mut self) {
+        self.shared
+            .inbox
+            .lock()
+            .expect("status stream")
+            .publisher_alive = false;
+        self.shared.wake.notify_one();
+    }
+}
+
+/// Snapshot pages and ordered publications for one admitted status WebSocket.
+pub struct StatusStream {
+    shared: Arc<Lanes>,
+    boot_id: String,
+    pages: VecDeque<Value>,
+    interval: Option<Duration>,
+    meter_due: Instant,
+    update_due: Instant,
+    events_in_update: usize,
+    meter_in_update: bool,
+}
+
+enum Outgoing {
+    Snapshot(Value),
+    Event(Arc<Value>),
+    Meters(MeterBatch, u64),
+    Resync(StatusResyncReason),
+    Closed,
+}
+
+impl StatusStream {
+    /// Allocate one pair. A missing meter rate disables the meter lane.
+    pub fn new(
+        boot_id: String,
+        snapshot_pages: Vec<Value>,
+        meter_hz: Option<u8>,
+    ) -> (StatusPublisher, Self) {
+        let shared = Arc::new(Lanes {
+            inbox: Mutex::new(Inbox {
+                events: VecDeque::with_capacity(STATE_LIMIT),
+                meters: None,
+                meter_serial: 0,
+                sent_meters: BTreeMap::new(),
+                superseded_meters: 0,
+                resync: None,
+                publisher_alive: true,
+                reader_alive: true,
+            }),
+            wake: Notify::new(),
+        });
+        let interval = meter_hz
+            .filter(|hz| STATUS_METER_RATES.contains(hz))
+            .map(period);
+        (
+            StatusPublisher {
+                shared: shared.clone(),
+                meters_enabled: interval.is_some(),
+            },
+            Self {
+                boot_id,
+                shared,
+                pages: snapshot_pages.into(),
+                interval,
+                meter_due: Instant::now(),
+                update_due: Instant::now(),
+                events_in_update: 0,
+                meter_in_update: false,
+            },
+        )
+    }
+
+    /// Complete the initial capture outside the publisher's state boundary.
+    pub fn set_snapshot_pages(&mut self, snapshot_pages: Vec<Value>) {
+        self.pages = snapshot_pages.into();
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        let inbox = self.shared.inbox.lock().expect("status stream");
+        !self.pages.is_empty() && inbox.publisher_alive && inbox.resync.is_none()
+    }
+
+    async fn next(&mut self, first: bool) -> Outgoing {
+        // A gap during the opening handshake can interrupt later pages, but the
+        // first frame still identifies the captured cut established by 101.
+        if first && let Some(page) = self.pages.pop_front() {
+            return Outgoing::Snapshot(page);
+        }
+        loop {
+            let wake_at = {
+                let mut inbox = self.shared.inbox.lock().expect("status stream");
+                if let Some(reason) = inbox.resync {
+                    return Outgoing::Resync(reason);
+                }
+                if !inbox.publisher_alive {
+                    return Outgoing::Closed;
+                }
+                if let Some(page) = self.pages.pop_front() {
+                    return Outgoing::Snapshot(page);
+                }
+                let now = Instant::now();
+                // The rate caps publication batches. Keep all ordered state edges
+                // within a batch even when several edges have the same deadline.
+                let meter_ready = inbox.meters.is_some() && now >= self.meter_due;
+                if !self.meter_in_update
+                    && self.events_in_update == 0
+                    && now >= self.update_due
+                    && (!inbox.events.is_empty() || meter_ready)
+                {
+                    self.update_due = now + period(STATUS_MAX_HZ);
+                    self.events_in_update = inbox.events.len();
+                    self.meter_in_update = meter_ready;
+                }
+                if self.events_in_update != 0 {
+                    self.events_in_update -= 1;
+                    return Outgoing::Event(inbox.events.pop_front().expect("admitted event"));
+                }
+                if self.meter_in_update {
+                    if inbox.events.is_empty()
+                        && let Some(batch) = inbox.meters.as_ref()
+                    {
+                        return Outgoing::Meters(batch.clone(), inbox.superseded_meters);
+                    }
+                    self.meter_in_update = false;
+                }
+                if inbox.events.is_empty() {
+                    inbox
+                        .meters
+                        .as_ref()
+                        .map(|_| self.meter_due.max(self.update_due))
+                } else {
+                    Some(self.update_due)
+                }
+            };
+            tokio::select! {
+                _ = self.shared.wake.notified() => {}
+                _ = async { if let Some(due) = wake_at { sleep_until(due).await } else { std::future::pending::<()>().await } } => {}
+            }
+        }
+    }
+
+    // A newer batch, loss, or state edge can arrive while this chunk is encoded.
+    // Check the slot again before attempting any write, without waiting under the lock.
+    fn admit_meter_chunk(&mut self, batch: &MeterBatch, count: usize) -> bool {
+        let mut inbox = self.shared.inbox.lock().expect("status stream");
+        if inbox.resync.is_some() || !inbox.events.is_empty() || !inbox.publisher_alive {
+            return false;
+        }
+        let Some(current) = inbox
+            .meters
+            .as_mut()
+            .filter(|current| current.serial == batch.serial && current.offset == batch.offset)
+        else {
+            return false;
+        };
+        if count != 0 {
+            if current.offset == 0 {
+                self.meter_due = Instant::now() + self.interval.expect("meter rate selected");
+            }
+            current.offset += count;
+            if current.offset == current.records.len() {
+                inbox.meters = None;
+                self.meter_in_update = false;
+            }
+            for row in &batch.records[batch.offset..batch.offset + count] {
+                inbox
+                    .sent_meters
+                    .insert(Arc::clone(&row.key), Arc::clone(&row.value));
+            }
+        }
+        true
+    }
+}
+
+impl Drop for StatusStream {
+    fn drop(&mut self) {
+        let (events, meters) = {
+            let mut inbox = self.shared.inbox.lock().expect("status stream");
+            inbox.reader_alive = false;
+            (std::mem::take(&mut inbox.events), inbox.meters.take())
+        };
+        drop((events, meters));
+    }
+}
+
+#[derive(Serialize)]
+struct Envelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    boot_id: &'a str,
+    seq: String,
+    #[serde(flatten)]
+    payload: Payload<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Payload<'a> {
+    Snapshot { data: &'a Value },
+    Event(&'a Map<String, Value>),
+    MeterCount { superseded_meters: String },
+    Resync { reason: &'static str },
+}
+
+struct BoundedFrame {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedFrame {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    fn message(self) -> Option<Message> {
+        Some(Message::text(String::from_utf8(self.bytes).ok()?))
+    }
+}
+impl Write for BoundedFrame {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl MeterBatch {
+    fn encode(&self, boot_id: &str, seq: u64, superseded: u64) -> Option<(Message, usize)> {
+        let mut frame = BoundedFrame::new(super::http::RESPONSE_BYTES - 2);
+        serde_json::to_writer(
+            &mut frame,
+            &Envelope {
+                kind: "meters",
+                boot_id,
+                seq: seq.to_string(),
+                payload: Payload::MeterCount {
+                    superseded_meters: superseded.to_string(),
+                },
+            },
+        )
+        .ok()?;
+        // Append the data array to the generated object. Each item is individually serialized
+        // and either retained whole or left for the next bounded message.
+        debug_assert_eq!(frame.bytes.last(), Some(&b'}'));
+        frame.bytes.pop();
+        frame.write_all(br#","data":["#).ok()?;
+        let mut count = 0;
+        for record in &self.records[self.offset..] {
+            let mark = frame.bytes.len();
+            if (count != 0 && frame.write_all(b",").is_err())
+                || serde_json::to_writer(&mut frame, record.value.as_ref()).is_err()
+            {
+                frame.bytes.truncate(mark);
+                break;
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        frame.limit += 2;
+        frame.write_all(b"]}").ok()?;
+        Some((frame.message()?, count))
+    }
+}
+
+impl Outgoing {
+    fn encode(&self, boot_id: &str, seq: u64) -> Option<(Message, usize)> {
+        let (kind, payload) = match self {
+            Self::Snapshot(data) => ("snapshot", Payload::Snapshot { data }),
+            Self::Event(event) => ("event", Payload::Event(event.as_object()?)),
+            Self::Meters(batch, superseded) => return batch.encode(boot_id, seq, *superseded),
+            Self::Resync(reason) => (
+                "resync_required",
+                Payload::Resync {
+                    reason: reason.as_str(),
+                },
+            ),
+            Self::Closed => return None,
+        };
+        let mut encoded = BoundedFrame::new(DATA_BYTES);
+        serde_json::to_writer(
+            &mut encoded,
+            &Envelope {
+                kind,
+                boot_id,
+                seq: seq.to_string(),
+                payload,
+            },
+        )
+        .ok()?;
+        Some((encoded.message()?, 0))
+    }
+}
+
+type Socket = WebSocketStream<TokioIo<upgrade::Upgraded>>;
+
+async fn close(socket: &mut Socket, code: CloseCode, reason: &'static str) {
+    let _ = timeout(
+        FINISH_TIME,
+        socket.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
+}
+
+/// Keep the socket and subscription on the exact TLS listener connection owner.
+pub(super) async fn run(
+    upgraded: upgrade::OnUpgrade,
+    mut stream: StatusStream,
+    compressed: bool,
+    mut authorized: impl FnMut() -> bool,
+    mut stop: watch::Receiver<bool>,
+) {
+    let Ok(Ok(upgraded)) = timeout(WRITE_TIME, upgraded).await else {
+        return;
+    };
+    let config = WebSocketConfig::default()
+        .read_buffer_size(4096)
+        .write_buffer_size(0)
+        .max_write_buffer_size(DATA_BYTES + 2048)
+        .max_message_size(Some(1024))
+        .max_frame_size(Some(1024));
+    let mut socket =
+        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
+    let mut encoder = compressed.then(compression::Encoder::new);
+    let mut policy = tokio::time::interval(Duration::from_secs(1));
+    let mut idle = Instant::now() + IDLE;
+    let mut awaiting_pong = None;
+    let mut ping_nonce = 0u64;
+    let mut seq = 1u64;
+    loop {
+        tokio::select! {
+            biased;
+            _ = async { let _ = stop.wait_for(|stopping| *stopping).await; } => {
+                close(&mut socket, CloseCode::Away, "shutdown").await;
+                break;
+            }
+            _ = policy.tick() => {
+                if !authorized() {
+                    close(&mut socket, CloseCode::Policy, "authorization_expired").await;
+                    break;
+                }
+            }
+            _ = sleep_until(idle) => {
+                if awaiting_pong.is_some() {
+                    close(&mut socket, CloseCode::Away, "heartbeat_timeout").await;
+                    break;
+                }
+                ping_nonce = ping_nonce.wrapping_add(1);
+                let payload = ping_nonce.to_be_bytes().to_vec();
+                if !matches!(timeout(WRITE_TIME, socket.send(Message::Ping(payload.clone().into()))).await, Ok(Ok(()))) {
+                    close(&mut socket, CloseCode::Again, "slow_reader").await;
+                    break;
+                }
+                awaiting_pong = Some(payload);
+                idle = Instant::now() + IDLE;
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(_))) => {
+                        // Reading Ping queues the required Pong in tungstenite.
+                        if !matches!(timeout(WRITE_TIME, socket.flush()).await, Ok(Ok(()))) {
+                            close(&mut socket, CloseCode::Again, "slow_reader").await;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(payload))) => {
+                        if awaiting_pong.as_deref() == Some(payload.as_ref()) {
+                            awaiting_pong = None;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        let _ = timeout(FINISH_TIME, socket.flush()).await;
+                        break;
+                    }
+                    Some(Ok(_)) | Some(Err(Error::Capacity(_))) => {
+                        close(&mut socket, CloseCode::Policy, "application_frames_forbidden").await;
+                        break;
+                    }
+                    Some(Err(Error::Protocol(_))) => {
+                        close(&mut socket, CloseCode::Protocol, "invalid_frame").await;
+                        break;
+                    }
+                    Some(Err(_)) | None => break,
+                }
+                if awaiting_pong.is_none() {
+                    idle = Instant::now() + IDLE;
+                }
+            }
+            outgoing = stream.next(seq == 1) => {
+                if matches!(outgoing, Outgoing::Closed) {
+                    close(&mut socket, CloseCode::Away, "publisher_stopped").await;
+                    break;
+                }
+                let encoded = outgoing.encode(&stream.boot_id, seq);
+                if !authorized() {
+                    close(&mut socket, CloseCode::Policy, "authorization_expired").await;
+                    break;
+                }
+                if let Outgoing::Meters(batch, _) = &outgoing
+                    && !stream.admit_meter_chunk(batch, encoded.as_ref().map_or(0, |(_, count)| *count))
+                {
+                    continue;
+                }
+                let (message, resync) = match encoded {
+                    Some((message, _)) => {
+                        let reason = match outgoing {
+                            Outgoing::Resync(reason) => Some(reason),
+                            _ => None,
+                        };
+                        (message, reason)
+                    }
+                    None => {
+                        let reason = StatusResyncReason::ProducerLoss;
+                        let (message, _) = Outgoing::Resync(reason).encode(&stream.boot_id, seq)
+                            .expect("bounded resync envelope");
+                        (message, Some(reason))
+                    }
+                };
+                let message = match &mut encoder {
+                    Some(encoder) => encoder.encode(message),
+                    None => message,
+                };
+                if !matches!(timeout(WRITE_TIME, socket.send(message)).await, Ok(Ok(()))) {
+                    close(&mut socket, CloseCode::Again, StatusResyncReason::SlowReader.as_str()).await;
+                    break;
+                }
+                if let Some(reason) = resync {
+                    close(&mut socket, CloseCode::Again, reason.as_str()).await;
+                    break;
+                }
+                seq = seq.saturating_add(1);
+                if awaiting_pong.is_none() {
+                    idle = Instant::now() + IDLE;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn websocket_compression_is_negotiated_only_for_supported_offers() {
+        let mut headers = HeaderMap::new();
+        assert!(compression::offer(&headers).is_none());
+        headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, HeaderValue::from_static(
+            "permessage-deflate; server_max_window_bits=10, permessage-deflate; client_max_window_bits",
+        ));
+        assert_eq!(
+            compression::offer(&headers),
+            Some("permessage-deflate; server_no_context_takeover")
+        );
+        headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, HeaderValue::from_static(
+            "permessage-deflate; unknown, permessage-deflate; client_max_window_bits=8; client_max_window_bits",
+        ));
+        assert!(compression::offer(&headers).is_none());
+    }
+
+    #[test]
+    fn websocket_compression_produces_independently_decodable_frames() {
+        use flate2::{Decompress, FlushDecompress};
+        let input = "status meter JSON ".repeat(256);
+        let mut compressor = compression::Encoder::new();
+        for _ in 0..2 {
+            let Message::Frame(frame) = compressor.encode(Message::text(input.clone())) else {
+                panic!("expected a compressed text frame");
+            };
+            assert!(frame.header().rsv1);
+            let mut bytes = frame.into_payload().to_vec();
+            assert!(bytes.len() < input.len() / 2);
+            bytes.extend_from_slice(&[0, 0, 255, 255]);
+            let mut output = Vec::with_capacity(input.len() + 1);
+            Decompress::new(false)
+                .decompress_vec(&bytes, &mut output, FlushDecompress::Sync)
+                .unwrap();
+            assert_eq!(output, input.as_bytes());
+        }
+        assert!(matches!(
+            compressor.encode(Message::Ping(b"ping".to_vec().into())),
+            Message::Ping(_)
+        ));
+    }
+
+    fn reading(key: &str, value: Value) -> StatusMeter {
+        StatusMeter::new(key.into(), Arc::new(value))
+    }
+
+    #[tokio::test]
+    async fn silent_meter_does_not_publish_for_a_timestamp_change() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        publisher.seed_meters([reading(
+            "rx",
+            json!({"peak_dbfs":null,"monotonic_ms":"1","signal_state":"silence"}),
+        )]);
+        publisher.meters(&[reading(
+            "rx",
+            json!({"peak_dbfs":null,"monotonic_ms":"2","signal_state":"silence"}),
+        )]);
+        assert!(
+            timeout(Duration::from_millis(10), stream.next(false))
+                .await
+                .is_err()
+        );
+        publisher.meters(&[reading(
+            "rx",
+            json!({"peak_dbfs":-21,"monotonic_ms":"3","signal_state":"audio"}),
+        )]);
+        let Outgoing::Meters(batch, _) = stream.next(false).await else {
+            panic!("missing changed level");
+        };
+        assert!(stream.admit_meter_chunk(&batch, 1));
+        publisher.meters(&[reading(
+            "rx",
+            json!({"peak_dbfs":-21,"monotonic_ms":"4","signal_state":"audio"}),
+        )]);
+        assert!(
+            timeout(Duration::from_millis(75), stream.next(false))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_meter_renews_fresh_observation_before_expiry() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        let silence = |timestamp: &str| {
+            reading(
+                "rx",
+                json!({
+                    "peak_dbfs": null, "monotonic_ms": timestamp, "freshness_ms": 500,
+                    "quality": "valid", "signal_state": "silence"
+                }),
+            )
+        };
+        publisher.seed_meters([silence("100")]);
+        publisher.meters(&[silence("349")]);
+        assert!(
+            timeout(Duration::from_millis(10), stream.next(false))
+                .await
+                .is_err()
+        );
+
+        let current = silence("350");
+        publisher.meters(std::slice::from_ref(&current));
+        let Outgoing::Meters(batch, _) = timeout(Duration::from_millis(100), stream.next(false))
+            .await
+            .expect("unchanged meter needs a fresh observation")
+        else {
+            panic!("expected a meter update");
+        };
+        assert_eq!(batch.records[0].value, current.value);
+        assert!(stream.admit_meter_chunk(&batch, 1));
+
+        publisher.meters(&[current]);
+        assert!(
+            timeout(Duration::from_millis(75), stream.next(false))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_batch_retires_pending_measurements() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        publisher.meters(&[reading("old", json!({"signal":"old"}))]);
+        let Outgoing::Meters(old, _) = stream.next(false).await else {
+            panic!("expected a pending measurement");
+        };
+        publisher.meters(&[]);
+        assert!(!stream.admit_meter_chunk(&old, 1));
+
+        publisher.meters(&[reading("current", json!({"signal":"current"}))]);
+        let Outgoing::Meters(current, superseded) = stream.next(false).await else {
+            panic!("expected current measurement");
+        };
+        assert_eq!(current.records[0].value["signal"], "current");
+        assert_eq!(superseded, 1);
+        assert!(stream.admit_meter_chunk(&current, 1));
+    }
+
+    #[tokio::test]
+    async fn state_and_invalidation_can_preempt_the_next_meter_chunk() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        publisher.meters(&[
+            reading("a", json!({"signal":"a"})),
+            reading("b", json!({"signal":"b"})),
+        ]);
+        let Outgoing::Meters(first, 0) = stream.next(false).await else {
+            panic!("expected an initial meter chunk");
+        };
+        assert_eq!(first.offset, 0);
+        assert!(stream.admit_meter_chunk(&first, 1));
+        let Outgoing::Meters(second, 0) = stream.next(false).await else {
+            panic!("remaining chunks share their initial measurement interval");
+        };
+        assert_eq!(second.offset, 1);
+        assert!(publisher.event(Arc::new(json!({"kind":"graph.removed"}))));
+        assert!(!stream.admit_meter_chunk(&second, 1));
+        assert!(matches!(stream.next(false).await, Outgoing::Event(_)));
+        publisher.invalidate_meters();
+        assert!(!stream.admit_meter_chunk(&second, 1));
+    }
+}

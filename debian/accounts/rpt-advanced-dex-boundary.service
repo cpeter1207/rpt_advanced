@@ -1,0 +1,8 @@
+[Unit]
+Description=Restrict local RPT Advanced Dex identity assertions
+Documentation=man:nft(8)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /usr/share/rpt-advanced/accounts/dex-boundary.nft
+RemainAfterExit=yes

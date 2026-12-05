@@ -22,3 +22,13 @@ before placing a repeater in service.
 
 Developer references: [quality checks](QUALITY.md), [testing](doc/testing.md),
 and [architecture](doc/architecture/README.md).
+
+## License
+
+The project source is available under the [GNU General Public License version
+2](COPYING), or any later version at your option. Distributions of builds
+that incorporate Apache-2.0 code use the GPLv3 option for the combined work.
+Third-party code, independently shipped codec backends, and voice assets
+retain the terms and notices identified in [Debian
+copyright](debian/copyright). The release provides the matching project
+source and build instructions.

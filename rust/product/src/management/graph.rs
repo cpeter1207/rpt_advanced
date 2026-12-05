@@ -1,0 +1,732 @@
+//! A disposable edit to the verified registry; the guarded transaction owns publication.
+use super::Fault;
+use crate::configuration_manifest::LoadedPublicManifest;
+use rpt_advanced_core::config::resources::{
+    PortKey,
+    candidate::{
+        CandidateProblem, CapturedResource, ModularCandidate, ResourceBinding as Binding,
+        ResourceId as Id, ResourceKind as Kind, ResourceScope as Scope,
+    },
+    manifest::{ContentHash, ObjectReference, PublicManifest},
+};
+use rptadv_peer_support::working_files::{immutable::artifact_sha256, transaction::new_identity};
+use serde_json::{Map, Value, json};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+
+pub(crate) fn fresh() -> Result<Id, Fault> {
+    new_identity()
+        .map_err(|_| Fault::Storage)?
+        .to_string()
+        .parse()
+        .map_err(|_| Fault::Storage)
+}
+
+struct Row<'a> {
+    binding: Binding,
+    reference: Option<ObjectReference>,
+    envelope: Option<Cow<'a, [u8]>>,
+}
+
+/// Internal staging bytes never cross the public representation boundary.
+pub(crate) struct Graph<'a> {
+    site: Id,
+    ports: Vec<(Id, PortKey)>,
+    members: Vec<(Id, PortKey)>,
+    rows: BTreeMap<Id, Row<'a>>,
+}
+
+impl<'a> Graph<'a> {
+    pub fn selected(loaded: &'a LoadedPublicManifest) -> Self {
+        let manifest = loaded.manifest();
+        let registry = manifest.registry();
+        let bytes: BTreeMap<_, _> = loaded.verified_objects().collect();
+        let rows = registry
+            .bindings()
+            .map(|b| {
+                (
+                    b.id,
+                    Row {
+                        binding: b,
+                        reference: manifest.reference(b.id).cloned(),
+                        envelope: bytes.get(&b.id).copied().map(Cow::Borrowed),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            site: registry.site_id(),
+            ports: registry
+                .port_keys()
+                .map(|(k, id)| (id, k.clone()))
+                .collect(),
+            members: registry
+                .members()
+                .iter()
+                .map(|(b, k)| (b.id, k.clone()))
+                .collect(),
+            rows,
+        }
+    }
+
+    pub fn import(
+        draft: &'a crate::configuration_transaction::import::ReloadDraft,
+        old: &'a LoadedPublicManifest,
+    ) -> Result<Self, Fault> {
+        let registry = draft.registry();
+        let manifest = old.manifest();
+        let mut rows = BTreeMap::new();
+        for b in registry.bindings() {
+            let bytes = draft.envelope(b.id);
+            if let Some(bytes) = bytes
+                && !crate::configuration_private::public_input_envelope(b, bytes)
+            {
+                return Err(Fault::Invalid);
+            }
+            let (reference, envelope) = match bytes {
+                None => (None, None),
+                Some(bytes) => {
+                    let hash = ContentHash::from_bytes(artifact_sha256(bytes));
+                    match manifest.reference(b.id).filter(|r| r.sha256() == &hash) {
+                        Some(r) => (Some(r.clone()), Some(Cow::Borrowed(bytes))),
+                        None => (
+                            Some(ObjectReference::new(
+                                fresh()?.to_string().parse().map_err(|_| Fault::Storage)?,
+                                hash,
+                            )),
+                            Some(Cow::Owned(bytes.to_vec())),
+                        ),
+                    }
+                }
+            };
+            rows.insert(
+                b.id,
+                Row {
+                    binding: b,
+                    reference,
+                    envelope,
+                },
+            );
+        }
+        Ok(Self {
+            site: registry.site_id(),
+            ports: registry
+                .port_keys()
+                .map(|(k, id)| (id, k.clone()))
+                .collect(),
+            members: registry
+                .members()
+                .iter()
+                .map(|(b, k)| (b.id, k.clone()))
+                .collect(),
+            rows,
+        })
+    }
+
+    pub fn members(&self, scope: Scope, kind: Kind) -> Vec<Id> {
+        if kind == Kind::Metadata {
+            return self.ports.iter().map(|(id, _)| *id).collect();
+        }
+        if kind.is_named() {
+            return self
+                .members
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| {
+                    self.rows[id].binding.scope == scope && self.rows[id].binding.kind == kind
+                })
+                .collect();
+        }
+        self.slot(scope, kind).map(|b| b.id).into_iter().collect()
+    }
+
+    fn slot(&self, scope: Scope, kind: Kind) -> Option<Binding> {
+        self.rows
+            .values()
+            .map(|row| row.binding)
+            .find(|b| b.scope == scope && b.kind == kind)
+    }
+
+    fn insert(&mut self, binding: Binding) -> Result<Binding, Fault> {
+        if self.rows.contains_key(&binding.id) {
+            return Err(Fault::Conflict);
+        }
+        self.rows.insert(
+            binding.id,
+            Row {
+                binding,
+                reference: None,
+                envelope: None,
+            },
+        );
+        Ok(binding)
+    }
+
+    pub fn ensure_section(&mut self, scope: Scope, kind: Kind) -> Result<Binding, Fault> {
+        if let Some(binding) = self.slot(scope, kind) {
+            return Ok(binding);
+        }
+        self.insert(Binding {
+            id: fresh()?,
+            scope,
+            kind,
+        })
+    }
+
+    pub fn create(
+        &mut self,
+        scope: Scope,
+        kind: Kind,
+        key: Option<PortKey>,
+    ) -> Result<Binding, Fault> {
+        if matches!(scope, Scope::Port(_)) && kind.is_shared_equipment() {
+            return Err(Fault::Conflict);
+        }
+        if kind == Kind::Metadata {
+            let key = key.ok_or(Fault::Invalid)?;
+            if self.ports.iter().any(|(_, existing)| *existing == key) {
+                return Err(Fault::Conflict);
+            }
+            let id = fresh()?;
+            let scope = Scope::Port(id);
+            let binding = self.insert(Binding { id, scope, kind })?;
+            self.ports.push((id, key));
+            for ordinary in
+                Kind::catalog().filter(|k| *k != Kind::Metadata && !k.has_optional_presence())
+            {
+                self.ensure_section(scope, ordinary)?;
+            }
+            return Ok(binding);
+        }
+        if kind.is_named() {
+            let key = key.ok_or(Fault::Invalid)?;
+            if self.members.iter().any(|(id, k)| {
+                *k == key
+                    && self.rows[id].binding.kind == kind
+                    && self.rows[id].binding.scope == scope
+            }) {
+                return Err(Fault::Conflict);
+            }
+            let binding = self.insert(Binding {
+                id: fresh()?,
+                scope,
+                kind,
+            })?;
+            self.members.push((binding.id, key));
+            return Ok(binding);
+        }
+        if key.is_some() || self.slot(scope, kind).is_some() {
+            return Err(Fault::Conflict);
+        }
+        let binding = self.ensure_section(scope, kind)?;
+        if kind == Kind::Echolink {
+            let proxy = self.ensure_section(scope, Kind::EcholinkProxy)?;
+            self.replace(proxy, Map::new())?;
+        }
+        Ok(binding)
+    }
+
+    /// Seed the selected portable radio settings within the new port's creation transaction.
+    pub(super) fn seed_port(
+        &mut self,
+        scope: Scope,
+        profile: super::factory_defaults::PortProfile,
+    ) -> Result<(), Fault> {
+        for (kind, fields) in profile.sections() {
+            let binding = self.ensure_section(scope, kind)?;
+            self.replace(binding, fields)?;
+        }
+        Ok(())
+    }
+
+    /// Keep a legacy multiport site enabled when its port count stops implying the mode.
+    pub fn preserve_legacy_multiport(
+        &mut self,
+        previous: &LoadedPublicManifest,
+    ) -> Result<(), Fault> {
+        if self.ports.len() > 1 || previous.manifest().registry().port_keys().nth(1).is_none() {
+            return Ok(());
+        }
+        let original = previous
+            .verified_objects()
+            .find_map(|(id, bytes)| (id == self.site).then_some(bytes))
+            .ok_or(Fault::Storage)?;
+        let original = rptadv_json::decode_value(original).map_err(|_| Fault::Storage)?;
+        if original["configuration"].get("multiport").is_some() {
+            return Ok(());
+        }
+
+        let row = self.rows.get(&self.site).ok_or(Fault::Storage)?;
+        let mut updated = rptadv_json::decode_value(row.envelope.as_deref().ok_or(Fault::Storage)?)
+            .map_err(|_| Fault::Invalid)?;
+        let fields = updated["configuration"]
+            .as_object_mut()
+            .ok_or(Fault::Invalid)?;
+        if !fields.contains_key("multiport") {
+            fields.insert("multiport".into(), json!(true));
+            self.replace(row.binding, std::mem::take(fields))?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_member(&mut self, binding: Binding, new_key: PortKey) -> Result<(), Fault> {
+        if self.members.iter().any(|(id, key)| {
+            *id != binding.id
+                && *key == new_key
+                && self.rows[id].binding.scope == binding.scope
+                && self.rows[id].binding.kind == binding.kind
+        }) {
+            return Err(Fault::Conflict);
+        }
+        let entry = self
+            .members
+            .iter_mut()
+            .find(|(id, _)| *id == binding.id)
+            .ok_or(Fault::Missing)?;
+        entry.1 = new_key;
+        Ok(())
+    }
+
+    pub fn set_members(&mut self, scope: Scope, kind: Kind, requested: &[Id]) -> Result<(), Fault> {
+        let existing = self.members(scope, kind);
+        let allowed: BTreeSet<_> = existing.iter().copied().collect();
+        let kept: BTreeSet<_> = requested.iter().copied().collect();
+        if kept.len() != requested.len() || !kept.is_subset(&allowed) {
+            return Err(Fault::Conflict);
+        }
+        let removed: BTreeSet<_> = allowed.difference(&kept).copied().collect();
+        let retire_parent = kind == Kind::Echolink && !removed.is_empty();
+        self.rows.retain(|id,row|{
+            let removed_with_port=matches!(row.binding.scope,Scope::Port(owner) if kind==Kind::Metadata && removed.contains(&owner));
+            let removed_with_account=retire_parent && row.binding.scope==scope && row.binding.kind==Kind::EcholinkProxy;
+            !(removed.contains(id) || removed_with_port || removed_with_account)
+        });
+        self.members.retain(|(id, _)| self.rows.contains_key(id));
+        if kind == Kind::Metadata {
+            let mut keys: BTreeMap<_, _> = self.ports.drain(..).collect();
+            self.ports = requested
+                .iter()
+                .map(|id| (*id, keys.remove(id).expect("validated port")))
+                .collect();
+        } else if kind.is_named() {
+            let mut keys: BTreeMap<_, _> = self
+                .members
+                .iter()
+                .filter(|(id, _)| allowed.contains(id))
+                .cloned()
+                .collect();
+            let mut order = requested.iter();
+            for entry in self
+                .members
+                .iter_mut()
+                .filter(|(id, _)| allowed.contains(id))
+            {
+                let id = *order.next().expect("validated collection order");
+                *entry = (id, keys.remove(&id).expect("validated named member"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn replace(&mut self, binding: Binding, fields: Map<String, Value>) -> Result<(), Fault> {
+        let mut envelope = if binding.kind == Kind::Event {
+            Value::Object(fields)
+        } else {
+            json!({"configuration":fields})
+        };
+        envelope["id"] = json!(binding.id.to_string());
+        envelope["kind"] = json!(binding.kind.as_str());
+        let key = if binding.kind == Kind::Metadata {
+            self.ports.iter()
+        } else {
+            self.members.iter()
+        }
+        .find(|(id, _)| *id == binding.id)
+        .map(|(_, key)| key.as_str());
+        if let Some(key) = key {
+            envelope["key"] = json!(key);
+        }
+        let bytes = serde_json::to_vec(&envelope).map_err(|_| Fault::Invalid)?;
+        let row = self.rows.get_mut(&binding.id).ok_or(Fault::Missing)?;
+        if row.envelope.as_deref() != Some(&bytes) {
+            let hash = ContentHash::from_bytes(artifact_sha256(&bytes));
+            row.reference = Some(ObjectReference::new(
+                fresh()?.to_string().parse().map_err(|_| Fault::Storage)?,
+                hash,
+            ));
+            row.envelope = Some(Cow::Owned(bytes));
+        }
+        Ok(())
+    }
+
+    /// Preserve the exact legacy 2742 member during the expressly provisioned
+    /// node 524950 cutover. All other mailbox associations use account creation.
+    pub(super) fn migrate_asl3_mailbox(&mut self, owner: Id) -> Result<Option<Id>, Fault> {
+        let mut legacy = None;
+        for (id, key) in &self.members {
+            let row = &self.rows[id];
+            if row.binding.kind != Kind::Mailbox {
+                continue;
+            }
+            let mut data =
+                rptadv_json::decode_value(row.envelope.as_deref().ok_or(Fault::Storage)?)
+                    .map_err(|_| Fault::Storage)?;
+            let fields = data
+                .get_mut("configuration")
+                .and_then(Value::as_object_mut)
+                .ok_or(Fault::Storage)?;
+            let account = fields.get("owner_account").and_then(Value::as_str);
+            if key.as_str() != "2742" {
+                if account == Some(owner.to_string().as_str()) {
+                    return Err(Fault::Conflict);
+                }
+                continue;
+            }
+            if legacy.is_some() {
+                return Err(Fault::Conflict);
+            }
+            let result = if row.binding.scope == Scope::Site(self.site)
+                && account == Some(owner.to_string().as_str())
+            {
+                None
+            } else {
+                if account.is_some() {
+                    return Err(Fault::Conflict);
+                }
+                fields.insert("owner_account".into(), json!(owner.to_string()));
+                Some((row.binding, std::mem::take(fields)))
+            };
+            legacy = Some(result);
+        }
+        let Some((mut binding, fields)) = legacy.ok_or(Fault::Missing)? else {
+            return Ok(None);
+        };
+        binding.scope = Scope::Site(self.site);
+        self.rows
+            .get_mut(&binding.id)
+            .ok_or(Fault::Storage)?
+            .binding = binding;
+        self.replace(binding, fields)?;
+        Ok(Some(binding.id))
+    }
+
+    /// Move pre-rename physical selectors into their new persisted vocabulary.
+    pub fn migrate_radio_interface(&mut self) -> Result<bool, Fault> {
+        let mut changes = Vec::new();
+        for row in self.rows.values().filter(|row| {
+            matches!(
+                row.binding.kind,
+                Kind::Interface
+                    | Kind::RxSignaling
+                    | Kind::TxSignaling
+                    | Kind::Sensor
+                    | Kind::Input
+                    | Kind::Output
+            )
+        }) {
+            let Some(envelope) = row.envelope.as_deref() else {
+                continue;
+            };
+            let mut bytes = rptadv_json::decode_value(envelope).map_err(|_| Fault::Storage)?;
+            let fields = bytes
+                .get_mut("configuration")
+                .and_then(Value::as_object_mut)
+                .ok_or(Fault::Storage)?;
+            if rename_radio_selectors(row.binding.kind, fields) {
+                changes.push((row.binding, std::mem::take(fields)));
+            }
+        }
+        let changed = !changes.is_empty();
+        for (binding, fields) in changes {
+            self.replace(binding, fields)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn manifest(&self, revision: Id) -> Result<PublicManifest, Fault> {
+        let name = revision.to_string();
+        PublicManifest::with_members(
+            name.parse().map_err(|_| Fault::Invalid)?,
+            name.parse().map_err(|_| Fault::Invalid)?,
+            self.site,
+            &self.ports,
+            self.rows.values().map(|r| (r.binding, r.reference.clone())),
+            &self.members,
+        )
+        .map_err(|_| Fault::Conflict)
+    }
+
+    pub fn assemble<'m>(
+        &self,
+        manifest: &'m PublicManifest,
+    ) -> Result<ModularCandidate<'m>, Fault> {
+        let captures = self
+            .rows
+            .values()
+            .filter_map(|r| {
+                Some(CapturedResource {
+                    binding: r.binding,
+                    json: r.envelope.as_deref()?,
+                })
+            })
+            .collect::<Vec<_>>();
+        ModularCandidate::assemble(manifest.registry(), &captures).map_err(|error| {
+            match error.problem {
+                CandidateProblem::MultiplePortsDisabled => Fault::Conflict,
+                _ => Fault::Invalid,
+            }
+        })
+    }
+
+    pub fn changed(&self) -> Vec<(Id, &[u8])> {
+        self.rows
+            .iter()
+            .filter_map(|(id, r)| match &r.envelope {
+                Some(Cow::Owned(bytes)) => Some((*id, bytes.as_slice())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn rename_radio_selectors(kind: Kind, fields: &mut Map<String, Value>) -> bool {
+    let paths: &[(&str, &str, &str)] = match kind {
+        Kind::Interface => &[("/audio/backend", "sound_chip", "radio_interface")],
+        Kind::RxSignaling => &[
+            ("/squelch/source", "sound_chip_gpio", "radio_interface_gpio"),
+            ("/ctcss/source", "sound_chip_gpio", "radio_interface_gpio"),
+        ],
+        Kind::TxSignaling => &[
+            ("/ptt/source", "sound_chip_gpio", "radio_interface_gpio"),
+            (
+                "/ctcss/output/source",
+                "sound_chip_gpio",
+                "radio_interface_gpio",
+            ),
+            (
+                "/dcs/output/source",
+                "sound_chip_gpio",
+                "radio_interface_gpio",
+            ),
+        ],
+        Kind::Input | Kind::Output | Kind::Sensor => {
+            &[("/source/type", "sound_chip_gpio", "radio_interface_gpio")]
+        }
+        _ => return false,
+    };
+    let mut value = Value::Object(std::mem::take(fields));
+    let mut changed = false;
+    for &(path, from, to) in paths {
+        if let Some(field) = value.pointer_mut(path)
+            && field.as_str() == Some(from)
+        {
+            *field = json!(to);
+            changed = true;
+        }
+    }
+    *fields = value
+        .as_object_mut()
+        .map(std::mem::take)
+        .expect("configuration object");
+    changed
+}
+
+#[cfg(test)]
+mod radio_interface_migration {
+    use super::*;
+
+    #[test]
+    fn cutover_keeps_the_mailbox_id_and_moves_its_scope_only_once() {
+        let id = |tail| {
+            format!("00000000-0000-4000-8000-{tail:012}")
+                .parse::<Id>()
+                .unwrap()
+        };
+        let site = id(1);
+        let port = id(2);
+        let member = id(3);
+        let account = id(4);
+        let binding = Binding {
+            id: member,
+            scope: Scope::Port(port),
+            kind: Kind::Mailbox,
+        };
+        let mut graph = Graph {
+            site,
+            ports: vec![(port, PortKey::new("radio"))],
+            members: vec![(member, PortKey::new("2742"))],
+            rows: BTreeMap::from([(
+                member,
+                Row {
+                    binding,
+                    reference: None,
+                    envelope: Some(Cow::Owned(
+                        serde_json::to_vec(&json!({
+                            "id": member.to_string(), "kind": "mailbox", "key": "2742",
+                            "configuration": {"first_name": "Operator", "callsign": "N0CALL"}
+                        }))
+                        .unwrap(),
+                    )),
+                },
+            )]),
+        };
+        assert_eq!(graph.migrate_asl3_mailbox(account).unwrap(), Some(member));
+        assert_eq!(graph.migrate_asl3_mailbox(account).unwrap(), None);
+        assert_eq!(
+            graph.migrate_asl3_mailbox(id(5)).err(),
+            Some(Fault::Conflict)
+        );
+        assert!(graph.members(Scope::Port(port), Kind::Mailbox).is_empty());
+        assert_eq!(
+            graph.members(Scope::Site(site), Kind::Mailbox),
+            vec![member]
+        );
+        let changed = graph.changed();
+        assert_eq!(changed.len(), 1);
+        let migrated = rptadv_json::decode_value(changed[0].1).unwrap();
+        assert_eq!(migrated["key"], "2742");
+        assert_eq!(migrated["configuration"]["callsign"], "N0CALL");
+        assert_eq!(
+            migrated["configuration"]["owner_account"],
+            account.to_string()
+        );
+        assert!(migrated["configuration"].get("pin").is_none());
+    }
+
+    #[test]
+    fn radio_interface_migration_leaves_empty_registered_sections_unmaterialized() {
+        let site: Id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let id: Id = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::from([(
+                id,
+                Row {
+                    binding: Binding {
+                        id,
+                        scope: Scope::Site(site),
+                        kind: Kind::RxSignaling,
+                    },
+                    reference: None,
+                    envelope: None,
+                },
+            )]),
+        };
+        assert!(!graph.migrate_radio_interface().unwrap());
+        assert!(graph.changed().is_empty());
+        assert!(graph.rows.contains_key(&id));
+    }
+
+    #[test]
+    fn migrates_only_the_physical_schema_fields_once() {
+        for (kind, mut fields, desired) in [
+            (
+                Kind::Interface,
+                json!({"audio":{"backend":"sound_chip","device_identifier":"sound_chip"},"serial":{"device":"sound_chip"}}),
+                json!({"audio":{"backend":"radio_interface","device_identifier":"sound_chip"},"serial":{"device":"sound_chip"}}),
+            ),
+            (
+                Kind::RxSignaling,
+                json!({"squelch":{"source":"sound_chip_gpio","pin":[1],"inverted":true},"ctcss":{"source":"dsp"}}),
+                json!({"squelch":{"source":"radio_interface_gpio","pin":[1],"inverted":true},"ctcss":{"source":"dsp"}}),
+            ),
+            (
+                Kind::TxSignaling,
+                json!({"ptt":{"source":"sound_chip_gpio"},"ctcss":{"output":{"source":"sound_chip_gpio"}},"dcs":{"output":{"source":"parallel"}}}),
+                json!({"ptt":{"source":"radio_interface_gpio"},"ctcss":{"output":{"source":"radio_interface_gpio"}},"dcs":{"output":{"source":"parallel"}}}),
+            ),
+            (
+                Kind::Output,
+                json!({"source":{"type":"sound_chip_gpio","device":"sound_chip_gpio"}}),
+                json!({"source":{"type":"radio_interface_gpio","device":"sound_chip_gpio"}}),
+            ),
+        ] {
+            assert!(rename_radio_selectors(
+                kind,
+                fields.as_object_mut().unwrap()
+            ));
+            assert_eq!(fields, desired);
+            assert!(!rename_radio_selectors(
+                kind,
+                fields.as_object_mut().unwrap()
+            ));
+        }
+        let mut announcement = json!({"content":"sound_chip_gpio"});
+        assert!(!rename_radio_selectors(
+            Kind::Announcement,
+            announcement.as_object_mut().unwrap()
+        ));
+        assert_eq!(announcement["content"], "sound_chip_gpio");
+    }
+}
+
+#[cfg(test)]
+mod factory_profile_tests {
+    use super::super::factory_defaults::PortProfile;
+    use super::*;
+
+    #[test]
+    fn first_port_profiles_resolve_without_a_copied_identity_or_output() {
+        use rpt_advanced_core::config::resources::profiles::radio::{DuplexMode, SignalSource};
+
+        let site = fresh().unwrap();
+        let owner = Scope::Site(site);
+        for (profile, duplex, hang_ms, settle_ms) in [
+            (PortProfile::Simplex, DuplexMode::Half, 0, 0),
+            (PortProfile::Repeater, DuplexMode::Full, 5_000, 0),
+            (PortProfile::Sa818Simplex, DuplexMode::Half, 0, 750),
+        ] {
+            let mut graph = Graph {
+                site,
+                ports: Vec::new(),
+                members: Vec::new(),
+                rows: BTreeMap::new(),
+            };
+            let metadata = graph
+                .insert(Binding {
+                    id: site,
+                    scope: owner,
+                    kind: Kind::Metadata,
+                })
+                .unwrap();
+            graph
+                .replace(
+                    metadata,
+                    json!({"name":"Repeater","inherit_from":null})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+            let port = graph
+                .create(owner, Kind::Metadata, Some(PortKey::new("radio")))
+                .unwrap();
+            graph
+                .replace(
+                    port,
+                    json!({"name":"Radio","inherit_from":"site"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+            graph.seed_port(port.scope, profile).unwrap();
+            let manifest = graph.manifest(fresh().unwrap()).unwrap();
+            let candidate = graph.assemble(&manifest).unwrap();
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let effective = profiles.port(port.id).unwrap();
+            assert_eq!(effective.general.duplex_mode, duplex);
+            assert_eq!(effective.signals.tx.hang_ms, hang_ms);
+            assert_eq!(effective.signals.tx.settle_ms, settle_ms);
+            assert_eq!(effective.signals.tx.ptt.source, SignalSource::NoActuator);
+            assert!(effective.metadata.callsign.is_empty());
+            assert!(graph.slot(port.scope, Kind::Allstarlink).is_none());
+            assert!(graph.slot(port.scope, Kind::Echolink).is_none());
+            assert!(graph.slot(port.scope, Kind::PhonePatch).is_none());
+        }
+    }
+}

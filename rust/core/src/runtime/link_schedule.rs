@@ -1,7 +1,10 @@
 //! Generation/nonce-checked configuration-owned permanent and replacement links.
 
 use super::scheduler::SchedulerError;
-use crate::schedule::{CivilTime, ScheduledWindow};
+use crate::{
+    link::{PeerIdentity, ProtocolId},
+    schedule::{CivilTime, ScheduledWindow},
+};
 
 /// One exact directed route owned by configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +71,13 @@ struct Route {
     issued: bool,
     desired: bool,
     paused: bool,
+    event_held: bool,
     pending: Option<u64>,
+}
+impl Route {
+    fn wanted(&self) -> bool {
+        self.desired && !self.event_held
+    }
 }
 /// Stable calendar occurrence, independent of a captured monotonic deadline estimate.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +188,10 @@ fn duplicate_routes_overlap(routes: &[RouteSpec], windows: &[ReplacementSpec]) -
 }
 
 impl LinkScheduler {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Whether final link publication must refresh civil-time window policy.
     pub fn requires_civil_time(&self) -> bool {
         !self.windows.is_empty()
@@ -320,6 +333,7 @@ impl LinkScheduler {
                     desired: spec.permanent,
                     issued: old.is_some_and(|old| old.issued),
                     paused: old.is_some_and(|old| old.paused),
+                    event_held: old.is_some_and(|old| old.event_held),
                     spec,
                     pending: None,
                 }
@@ -333,6 +347,41 @@ impl LinkScheduler {
         })
     }
 
+    /// Apply the active event group replacements on the existing route/hold owner.
+    pub(super) fn event_groups(
+        &mut self,
+        generation: u64,
+        local: &str,
+        held: &std::collections::BTreeSet<&str>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        for route in self
+            .routes
+            .iter_mut()
+            .filter(|r| r.spec.local == local && r.spec.permanent)
+        {
+            let hold = route
+                .spec
+                .group_label
+                .as_deref()
+                .is_some_and(|group| held.contains(group));
+            if route.event_held != hold {
+                route.event_held = hold;
+                route.pending = None;
+            }
+        }
+        true
+    }
+    pub(super) fn held_group(&self, reservation: &LinkReservation) -> Option<&str> {
+        let route = &self.routes[reservation.index];
+        route
+            .event_held
+            .then_some(route.spec.group_label.as_deref())
+            .flatten()
+    }
+
     /// Current immutable endpoint declarations, useful for building a reload candidate.
     pub fn route_specs(&self) -> Vec<RouteSpec> {
         self.routes.iter().map(|route| route.spec.clone()).collect()
@@ -341,14 +390,21 @@ impl LinkScheduler {
     pub(super) fn desired_routes(&self) -> impl Iterator<Item = &RouteSpec> {
         self.routes
             .iter()
-            .filter(|route| route.desired && !route.paused)
+            .filter(|route| route.wanted() && !route.paused)
             .map(|route| &route.spec)
     }
-    /// Whether a direct peer is managed as a member of any permanent group.
-    pub fn is_group_member(&self, remote: &str) -> bool {
-        self.routes
-            .iter()
-            .any(|route| route.spec.remote == remote && route.spec.group_label.is_some())
+    /// The declared route owner retains its own hold, selection and recovery policy.
+    pub(super) fn owns_target(&self, remote: &str) -> bool {
+        self.routes.iter().any(|r| r.spec.remote == remote)
+    }
+    /// Group telemetry replaces automatic member notices. An operator pause
+    /// still acknowledges each connected node that was actually disconnected.
+    pub(super) fn suppresses_member_notice(&self, remote: &str, connected: bool) -> bool {
+        self.routes.iter().any(|route| {
+            route.spec.remote == remote
+                && route.spec.group_label.is_some()
+                && (connected || !route.paused)
+        })
     }
     /// Current immutable window declarations.
     pub fn window_specs(&self) -> Vec<ReplacementSpec> {
@@ -497,17 +553,34 @@ impl LinkScheduler {
 
     /// Reserve withdrawals first. Pending withdrawal must settle before any new attachment.
     pub fn next_operation(&mut self) -> Option<LinkReservation> {
+        self.next_operation_with_members(|_, _| false)
+    }
+
+    pub(super) fn next_operation_with_members(
+        &mut self,
+        attached_member: impl Fn(&str, &str) -> bool,
+    ) -> Option<LinkReservation> {
+        let withdraw = |route: &Route| {
+            !route.wanted()
+                && (route.issued
+                    || route.event_held
+                        && route
+                            .spec
+                            .group_label
+                            .as_deref()
+                            .is_some_and(|group| attached_member(&route.spec.remote, group)))
+        };
         let withdrawal_pending = self
             .routes
             .iter()
-            .any(|route| !route.paused && route.issued && !route.desired);
+            .any(|route| !route.paused && withdraw(route));
         let selected = self.routes.iter().enumerate().find(|(_, route)| {
             !route.paused
                 && route.pending.is_none()
                 && if withdrawal_pending {
-                    route.issued && !route.desired
+                    withdraw(route)
                 } else {
-                    !route.issued && route.desired
+                    !route.issued && route.wanted()
                 }
         });
         let (index, _) = selected?;
@@ -537,7 +610,7 @@ impl LinkScheduler {
         self.reserved(reservation)
             && self.routes.get(reservation.index).is_some_and(|route| {
                 // Pausing clears the nonce, so `reserved` already excludes paused work.
-                route.desired == (reservation.action == LinkTransition::Attach)
+                route.wanted() == (reservation.action == LinkTransition::Attach)
             })
     }
     /// Settle exactly one reservation; stale completion cannot consume a replacement token.
@@ -555,30 +628,38 @@ impl LinkScheduler {
     }
     /// Operator disconnect-all pauses configured work and invalidates in-flight reservations.
     pub fn pause(&mut self, local: &str) {
-        for route in self
-            .routes
-            .iter_mut()
-            .filter(|route| route.spec.local == local)
-        {
+        self.pause_filtered(local, None);
+    }
+    pub(super) fn pause_filtered(&mut self, local: &str, protocol: Option<ProtocolId>) {
+        for route in self.routes.iter_mut().filter(|route| {
+            route.spec.local == local
+                && PeerIdentity::matches_protocol(&route.spec.remote, protocol)
+        }) {
             route.paused = true;
             route.pending = None;
         }
     }
     /// Operator reconnect resumes intent; the next tick revalidates windows before dialing.
     pub fn resume(&mut self, local: &str) {
-        for route in self
-            .routes
-            .iter_mut()
-            .filter(|route| route.spec.local == local)
-        {
+        self.resume_filtered(local, None);
+    }
+    pub(super) fn resume_filtered(&mut self, local: &str, protocol: Option<ProtocolId>) {
+        for route in self.routes.iter_mut().filter(|route| {
+            route.spec.local == local
+                && PeerIdentity::matches_protocol(&route.spec.remote, protocol)
+        }) {
             route.paused = false;
         }
     }
     /// Withdraw obsolete retained intent before an operator resumes automatic recovery.
-    pub(super) fn withdraw_undesired(&mut self) -> Vec<String> {
+    pub(super) fn withdraw_undesired(&mut self, protocol: Option<ProtocolId>) -> Vec<String> {
         self.routes
             .iter_mut()
-            .filter(|route| !route.desired && route.issued)
+            .filter(|route| {
+                !route.wanted()
+                    && route.issued
+                    && PeerIdentity::matches_protocol(&route.spec.remote, protocol)
+            })
             .map(|route| {
                 route.issued = false;
                 route.pending = None;

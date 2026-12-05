@@ -128,6 +128,114 @@ time-announcement =
     .tts = { $greeting_tts }. The time is { $time }.
     .morse = { $time }
 
+# The renderer supplies distinct written and spoken clock components. The join
+# argument keeps the locale's component order when the controller assembles PCM.
+clock-twelve-hour =
+    .text = { $clock }
+    .tts = { $hour }{ $join }{ $exact_hour ->
+        [yes] o'clock
+       *[no] { $minute }{ $include_seconds ->
+            [yes] { $join }and{ $join }{ $second }{ $join }{ $second_number ->
+                [1] second
+               *[other] seconds
+            }
+           *[no] { "" }
+        }
+    }{ $join }{ $period ->
+        [am] AM
+       *[pm] PM
+    }
+    .morse = { $clock }
+
+clock-twenty-four-hour =
+    .text = { $clock }
+    .tts = { $hour }{ $join }{ $exact_hour ->
+        [yes] hundred{ $join }hours
+       *[no] { $minute }{ $include_seconds ->
+            [yes] { $join }and{ $join }{ $second }{ $join }{ $second_number ->
+                [1] second
+               *[other] seconds
+            }
+           *[no] { "" }
+        }
+    }
+    .morse = { $clock }
+
+clock-padded =
+    .text = { $number }
+    .tts = oh{ $join }{ $number ->
+        [0] oh
+       *[other] { clock-cardinal.tts }
+    }
+    .morse = { $number }
+
+clock-cardinal =
+    .text = { $number }
+    .tts = { $number ->
+        [0] zero
+        [1] one
+        [2] two
+        [3] three
+        [4] four
+        [5] five
+        [6] six
+        [7] seven
+        [8] eight
+        [9] nine
+        [10] ten
+        [11] eleven
+        [12] twelve
+        [13] thirteen
+        [14] fourteen
+        [15] fifteen
+        [16] sixteen
+        [17] seventeen
+        [18] eighteen
+        [19] nineteen
+        [20] twenty
+        [21] twenty-one
+        [22] twenty-two
+        [23] twenty-three
+        [24] twenty-four
+        [25] twenty-five
+        [26] twenty-six
+        [27] twenty-seven
+        [28] twenty-eight
+        [29] twenty-nine
+        [30] thirty
+        [31] thirty-one
+        [32] thirty-two
+        [33] thirty-three
+        [34] thirty-four
+        [35] thirty-five
+        [36] thirty-six
+        [37] thirty-seven
+        [38] thirty-eight
+        [39] thirty-nine
+        [40] forty
+        [41] forty-one
+        [42] forty-two
+        [43] forty-three
+        [44] forty-four
+        [45] forty-five
+        [46] forty-six
+        [47] forty-seven
+        [48] forty-eight
+        [49] forty-nine
+        [50] fifty
+        [51] fifty-one
+        [52] fifty-two
+        [53] fifty-three
+        [54] fifty-four
+        [55] fifty-five
+        [56] fifty-six
+        [57] fifty-seven
+        [58] fifty-eight
+        [59] fifty-nine
+       *[other] { $number }
+    }
+    .morse = { $number }
+
 binding-node =
     .text = { $node }
     .tts = node,{ $digits }
@@ -633,17 +741,106 @@ dtmf-macro-stopped =
 
 phone-authentication =
     .text = { $state ->
-        [login] Enter mailbox number and PIN
-        [authenticated] Mailbox authenticated. Protected commands still require node unlock
-       *[retry] Login unsuccessful. Try again
+        [login] Enter mailbox number followed by pound
+        [password] Enter password followed by pound
+        [authenticated] Mailbox authenticated
+        [unavailable] Requested operation is unavailable
+        [failed] Command failed
+       *[retry] Login unsuccessful. Enter your mailbox number followed by pound
         }
     .tts = { $state ->
-        [login] Enter your mailbox number and PIN
-        [authenticated] Mailbox authenticated. Protected commands still require node unlock
-       *[retry] Login unsuccessful. Try again
+        [login] Enter your mailbox number followed by pound
+        [password] Enter your passcode followed by pound
+        [authenticated] Mailbox authenticated
+        [unavailable] Requested operation is unavailable
+        [failed] Command failed
+       *[retry] Login unsuccessful. Enter your mailbox number followed by pound
         }
     .morse = { $state ->
-        [login] MAILBOX AND PIN
-        [authenticated] LOGIN OK UNLOCK SEPARATE
-       *[retry] LOGIN FAILED RETRY
+        [login] MAILBOX POUND
+        [password] PASSWORD POUND
+        [authenticated] LOGIN OK
+        [unavailable] OPERATION UNAVAILABLE
+        [failed] COMMAND FAILED
+       *[retry] LOGIN FAILED MAILBOX POUND
         }
+
+operation-result =
+    .text = { operation-result.tts }
+    .tts = { $result ->
+        [unavailable] Requested operation is unavailable
+        [muted] Muted
+        [unmuted] Unmuted
+        [failed] Command failed
+       *[completed] Command completed
+        }
+    .morse = { $result ->
+        [unavailable] OPERATION UNAVAILABLE
+        [muted] MUTED
+        [unmuted] UNMUTED
+        [failed] COMMAND FAILED
+       *[completed] COMMAND COMPLETE
+        }
+
+phone-dial-failure =
+    .text = { phone-dial-failure.tts }
+    .tts = { $reason ->
+        [busy] The line is busy.
+        [unanswered] The call was not answered.
+        [declined] The call was declined.
+       *[failed] The call could not be completed.
+        }
+    .morse = CALL FAILED
+
+voice-menu =
+    .text = { voice-menu.tts }
+    .tts = { $state ->
+        [mailbox] Enter your mailbox number followed by { $terminator }.
+        [pin] Enter your passcode followed by { $terminator }. { voice-menu-back.tts }
+        [retry] Login unsuccessful. Enter your mailbox number followed by { $terminator }.
+        [menu] { $voice ->
+                [shown] Messages 1. Leave a message 2.
+               *[hidden] { "" }
+            } { $phone ->
+                [shown] Reverse patch 3.
+               *[hidden] { "" }
+            } { $announcement ->
+                [shown] Announcements 4.
+               *[hidden] { "" }
+            } End choices with { $terminator }.
+        [folders] Enter 1 for Inbox or 2 for Saved. { voice-menu-back.tts }
+        [inbox] Enter 1 to play, 2 to skip, 3 to save, or 4 to delete. { voice-menu-back.tts }
+        [empty] No more messages. { voice-menu-back.tts }
+        [destination] Enter the recipient mailbox number followed by { $terminator }. { voice-menu-back.tts }
+        [record-rf] Key up to record. Unkey to finish. { voice-menu-back.tts }
+        [record-phone] Record your message after the beep. Press { $terminator } to finish. { voice-menu-back.tts }
+        [review] Recording ready. Enter 1 to play, 2 to rerecord, or 3 to { $review_action ->
+                [send] send
+               *[save] save
+            }. { voice-menu-back.tts }
+        [saved] Saved.
+        [full] Message storage is full.
+        [interval] Enter the interval in minutes followed by { $terminator }. { voice-menu-back.tts }
+        [announcement] For a new announcement enter 0. To browse existing announcements enter 1. { voice-menu-back.tts }
+       *[unavailable] Requested operation is unavailable.
+        }
+    .morse = { voice-menu.tts }
+
+voice-menu-back =
+    .text = { voice-menu-back.tts }
+    .tts = To go back, enter { $back } zero followed by { $terminator }.
+    .morse = { voice-menu-back.tts }
+
+voice-unread =
+    .text = { voice-unread.tts }
+    .tts = { $count ->
+        [one] { $callsign } has one new message.
+       *[other] { $callsign } has { $count } new messages.
+        }
+    .morse = { voice-unread.tts }
+
+
+voice-announcement-choice =
+    .text = { voice-announcement-choice.tts }
+    .tts = { $name }. 1 next. 2 interval. 3 replace recording. { voice-menu-back.tts }
+    .morse = { voice-announcement-choice.tts }

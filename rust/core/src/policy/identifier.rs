@@ -5,6 +5,7 @@ struct IdentifierState {
     satisfied_ms: u64,
     retry_after_ms: u64,
     activity: bool,
+    enabled: bool,
     first_key_pending: bool,
 }
 
@@ -48,18 +49,37 @@ impl IdentifierPolicy {
     #[must_use]
     pub fn new(rules: &[IdentifierRule]) -> Self {
         Self {
-            states: vec![IdentifierState::default(); rules.len()],
+            states: vec![
+                IdentifierState {
+                    enabled: true,
+                    ..IdentifierState::default()
+                };
+                rules.len()
+            ],
             next_first_key: 0,
             first_key_completed: false,
             first_key_completed_ms: 0,
         }
     }
 
-    /// Record conversation activity for every rule.
+    pub(crate) fn set_enabled(&mut self, index: usize, enabled: bool) {
+        let state = &mut self.states[index];
+        state.enabled = enabled;
+        if !enabled {
+            state.first_key_pending = false;
+            state.activity = false;
+        }
+    }
+
+    pub(crate) fn enabled(&self, index: usize) -> bool {
+        self.states[index].enabled
+    }
+
+    /// Record conversation activity for eligible rules.
     pub fn activity(&mut self) {
         self.first_key_completed = false;
         for state in &mut self.states {
-            state.activity = true;
+            state.activity = state.enabled;
         }
     }
 
@@ -79,7 +99,8 @@ impl IdentifierPolicy {
         let selected = (self.next_first_key..rules.len())
             .chain(0..self.next_first_key)
             .find(|&index| {
-                rules[index].first_key_only
+                self.states[index].enabled
+                    && rules[index].first_key_only
                     && idle_ms >= rules[index].interval_ms
                     && now_ms.saturating_sub(self.first_key_completed_ms)
                         >= rules[index].interval_ms
@@ -121,7 +142,8 @@ impl IdentifierPolicy {
                 now_ms - state.satisfied_ms >= rule.interval_ms
                     && (rule.regardless_of_activity || state.activity)
             };
-            if due
+            if state.enabled
+                && due
                 && eligible(index)
                 && now_ms >= state.retry_after_ms
                 && selected.is_none_or(|current| rule.priority > rules[current].priority)
@@ -145,13 +167,14 @@ impl IdentifierPolicy {
             return;
         };
         for (index, (rule, state)) in rules.iter().zip(&mut self.states).enumerate() {
-            if index == selected || rule.priority < selected_rule.priority {
+            if index == selected || (state.enabled && rule.priority < selected_rule.priority) {
                 if state.first_key_pending || selected_rule.first_key_only {
                     self.first_key_completed = true;
                     self.first_key_completed_ms = now_ms;
                 }
                 *state = IdentifierState {
                     satisfied_ms: now_ms,
+                    enabled: state.enabled,
                     ..IdentifierState::default()
                 };
             }
