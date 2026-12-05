@@ -10,9 +10,44 @@ pub(super) struct Observation {
     elapsed: std::time::Duration,
     admitted_mask: u32,
     invited_mask: u32,
+    offers: BTreeMap<String, String>,
 }
 
 impl Observation {
+    pub(super) fn service_late_packet(
+        &self,
+        socket: &UdpSocket,
+        contact: SocketAddr,
+        message: &str,
+    ) -> bool {
+        let Some(offer) = self.offers.get(registrar::header(message, "Call-ID")) else {
+            return false;
+        };
+        if message.starts_with("INVITE ") {
+            assert_eq!(message.lines().next(), offer.lines().next());
+            for header in ["Via", "CSeq"] {
+                assert_eq!(
+                    registrar::header(message, header),
+                    registrar::header(offer, header)
+                );
+            }
+            socket
+                .send_to(registrar::response(offer, 486, false).as_bytes(), contact)
+                .unwrap();
+        } else {
+            assert!(message.starts_with("ACK "));
+            let sequence = registrar::header(offer, "CSeq")
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert_eq!(
+                registrar::header(message, "CSeq"),
+                format!("{sequence} ACK")
+            );
+        }
+        true
+    }
+
     pub(super) fn verify(self) {
         let Self {
             admitted,
@@ -22,6 +57,7 @@ impl Observation {
             elapsed,
             admitted_mask,
             invited_mask,
+            ..
         } = self;
         // Bits refer only to the 17 fixed synthetic ordinals generated below.
         eprintln!("PHONE_PENDING_ORDINALS admitted={admitted_mask:05x} invited={invited_mask:05x}");
@@ -181,5 +217,6 @@ pub(super) fn exercise(
         elapsed: start.elapsed(),
         admitted_mask,
         invited_mask,
+        offers,
     }
 }

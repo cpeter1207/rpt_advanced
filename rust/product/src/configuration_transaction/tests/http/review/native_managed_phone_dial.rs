@@ -183,7 +183,12 @@ fn exercise_dialog(
     [ack, station_pcm, phone_pcm, command_isolated, media_retired]
 }
 
-fn withdraw(socket: &UdpSocket, contact: SocketAddr, invite: Option<&Invite>) {
+fn withdraw(
+    socket: &UdpSocket,
+    contact: SocketAddr,
+    invite: Option<&Invite>,
+    pending: Option<&attempts::Observation>,
+) {
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut wire = [0; 8192];
     loop {
@@ -199,6 +204,9 @@ fn withdraw(socket: &UdpSocket, contact: SocketAddr, invite: Option<&Invite>) {
                 .send_to(registrar::response(&request, 200, false).as_bytes(), source)
                 .unwrap();
             return;
+        }
+        if pending.is_some_and(|attempts| attempts.service_late_packet(socket, source, &request)) {
+            continue;
         }
         let same_transaction =
             invite.is_some_and(|i| registrar::header(&request, "Call-ID") == i.call_id);
@@ -506,7 +514,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
     }));
 
     process.signal("-TERM");
-    withdraw(&socket, contact, invite.as_ref());
+    withdraw(&socket, contact, invite.as_ref(), pending_result.as_ref());
     wait_stopped(&mut process);
     assert!(
         WorkingFiles::open(&scenario.fixture.0)
