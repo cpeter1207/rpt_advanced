@@ -1787,6 +1787,17 @@ impl<R: Runtime> Coordinator<R> {
         let rel = &path[self.api.mount.len()..];
         let media = openapi::media(route);
         let send_error = |fault| error_response(&self.api, rel, &route.profile, fault, Some(route));
+        let worker_unavailable = |request: AdmittedRequest| {
+            let relative = &request.target.path()[self.api.mount.len()..];
+            let reply = error_response(
+                &self.api,
+                relative,
+                &route.profile,
+                Fault::Unavailable,
+                Some(route),
+            );
+            request.respond(reply);
+        };
         let machine = req.api_credential().is_some();
         let status_upgrade = req.is_status_upgrade();
         let mut browser_permissions = None;
@@ -1848,20 +1859,12 @@ impl<R: Runtime> Coordinator<R> {
                 .submit(req)
             {
                 let (TrySendError::Full(req) | TrySendError::Disconnected(req)) = *error;
-                let relative = &req.target.path()[self.api.mount.len()..];
-                let reply = error_response(
-                    &self.api,
-                    relative,
-                    &route.profile,
-                    Fault::Unavailable,
-                    Some(route),
-                );
-                req.respond(reply);
+                worker_unavailable(req);
             }
             return;
         }
         if route.target.is_access() && req.method == Method::GET {
-            let reply = if req.is_status_upgrade() || !accepts(&req.headers, media) {
+            let reply = if status_upgrade || !accepts(&req.headers, media) {
                 send_error(Fault::Accept)
             } else {
                 self.access
@@ -1891,19 +1894,11 @@ impl<R: Runtime> Coordinator<R> {
                 .expect("running status projection")
                 .try_send(req)
             {
-                let rel = &req.target.path()[self.api.mount.len()..];
-                let reply = error_response(
-                    &self.api,
-                    rel,
-                    &route.profile,
-                    Fault::Unavailable,
-                    Some(route),
-                );
-                req.respond(reply);
+                worker_unavailable(req);
             }
             return;
         }
-        if req.is_status_upgrade() {
+        if status_upgrade {
             let reply = send_error(Fault::Malformed);
             req.respond(reply);
             return;
