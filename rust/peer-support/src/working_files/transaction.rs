@@ -291,8 +291,12 @@ impl EditGuard<'_> {
 
     /// Bounded read of a protected current pointer. Only ENOENT means absent.
     pub fn read_state(&self, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
+        self.read_root_record("state.json", limit)
+    }
+
+    fn read_root_record(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
         self.check_lock()?;
-        let bytes = self.read_leaf(&self.store.root, Path::new("state.json"), limit)?;
+        let bytes = self.read_leaf(&self.store.root, Path::new(name), limit)?;
         self.check_lock()?;
         Ok(bytes)
     }
@@ -353,10 +357,7 @@ impl EditGuard<'_> {
 
     /// Read the offline maintenance reservation, if present, on this protected root.
     pub fn read_maintenance(&self, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
-        self.check_lock()?;
-        let bytes = self.read_leaf(&self.store.root, Path::new("maintenance.json"), limit)?;
-        self.check_lock()?;
-        Ok(bytes)
+        self.read_root_record("maintenance.json", limit)
     }
 
     /// Reserve or finish the exact maintenance request under the stopped writer's lease.
@@ -396,10 +397,7 @@ impl EditGuard<'_> {
 
     /// Read the bounded management operation ledger under the same protected root and edit lock.
     pub fn read_operations(&self, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
-        self.check_lock()?;
-        let bytes = self.read_leaf(&self.store.root, Path::new("operations.json"), limit)?;
-        self.check_lock()?;
-        Ok(bytes)
+        self.read_root_record("operations.json", limit)
     }
 
     /// Publish frozen execution intent or observed outcomes using guarded root-record CAS.
@@ -432,10 +430,7 @@ impl EditGuard<'_> {
 
     /// Read the manually selected permanent links under the protected store edit guard.
     pub fn read_permanent_links(&self, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
-        self.check_lock()?;
-        let bytes = self.read_leaf(&self.store.root, Path::new("permanent-links.json"), limit)?;
-        self.check_lock()?;
-        Ok(bytes)
+        self.read_root_record("permanent-links.json", limit)
     }
 
     /// Replace exactly the observed link-state record under the active writer lifetime.
@@ -458,10 +453,7 @@ impl EditGuard<'_> {
 
     /// Read the API key digests under the store edit guard. No recoverable secret is stored.
     pub fn read_access_keys(&self, limit: u64) -> Result<Option<Vec<u8>>, CaptureError> {
-        self.check_lock()?;
-        let bytes = self.read_leaf(&self.store.root, Path::new("access-keys.json"), limit)?;
-        self.check_lock()?;
-        Ok(bytes)
+        self.read_root_record("access-keys.json", limit)
     }
 
     /// Compare-and-swap the complete API key roster and synchronize the store directory.
@@ -677,8 +669,136 @@ fn publish(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Fixture, directory};
+    use super::super::tests::{Fixture, directory, write};
     use super::*;
+
+    #[test]
+    fn access_key_roster_requires_a_bounded_compare_and_swap() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let guard = store.try_edit().unwrap();
+        let first = b"first roster";
+        let updated = b"updated roster";
+        assert_eq!(guard.read_access_keys(64), Ok(None));
+        assert_eq!(
+            guard.replace_access_keys(None, first, 1),
+            Err(InstallError::Limits)
+        );
+        assert_eq!(guard.read_access_keys(64), Ok(None));
+        guard.replace_access_keys(None, first, 64).unwrap();
+        assert_eq!(guard.read_access_keys(1), Err(CaptureError::Limits));
+        assert_eq!(
+            guard.replace_access_keys(None, updated, 64),
+            Err(InstallError::Conflict)
+        );
+        assert_eq!(guard.read_access_keys(64), Ok(Some(first.to_vec())));
+        guard
+            .replace_access_keys(Some(&artifact_sha256(first)), updated, 64)
+            .unwrap();
+        drop(guard);
+        assert_eq!(
+            fixture.open().try_edit().unwrap().read_access_keys(64),
+            Ok(Some(updated.to_vec()))
+        );
+    }
+
+    #[test]
+    fn operation_ledger_reports_an_unexpected_post_publish_record() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let guard = store.try_edit().unwrap();
+        let intended = b"prepared operation";
+        let unexpected = b"external operation";
+        assert_eq!(
+            guard.replace_operations_checked(None, intended, 64, || {
+                assert_eq!(guard.read_operations(64), Ok(Some(intended.to_vec())));
+                write(&fixture.root.join("operations.json"), unexpected);
+                Ok(())
+            }),
+            Err(InstallError::DurabilityUnknown)
+        );
+        assert_eq!(guard.read_operations(64), Ok(Some(unexpected.to_vec())));
+        guard
+            .replace_operations(Some(&artifact_sha256(unexpected)), intended, 64)
+            .unwrap();
+        assert_eq!(guard.read_operations(64), Ok(Some(intended.to_vec())));
+    }
+
+    #[test]
+    fn retired_working_directory_is_pruned_only_when_empty() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let guard = store.try_edit().unwrap();
+        let retired = CapturePath::new("ports/retired", FileRequirement::Required).unwrap();
+        let parent = fixture.root.join("working/ports");
+        guard.prune_directory(&retired).unwrap();
+        assert!(!parent.exists());
+
+        let leaf = parent.join("retired");
+        directory(&parent);
+        directory(&leaf);
+        let untracked = leaf.join("untracked.json");
+        write(&untracked, b"operator contents");
+        assert_eq!(guard.prune_directory(&retired), Err(InstallError::Conflict));
+        assert_eq!(std::fs::read(&untracked).unwrap(), b"operator contents");
+        std::fs::remove_file(&untracked).unwrap();
+        guard.prune_directory(&retired).unwrap();
+        guard.prune_directory(&retired).unwrap();
+        assert!(!leaf.exists());
+        write(&leaf, b"unexpected file");
+        assert_eq!(
+            guard.prune_directory(&retired),
+            Err(InstallError::Store(CaptureError::UnsafeFile))
+        );
+        assert_eq!(std::fs::read(leaf).unwrap(), b"unexpected file");
+    }
+
+    #[test]
+    fn working_file_reconciliation_never_materializes_a_journal_or_missing_parent() {
+        let fixture = Fixture::new();
+        directory(&fixture.root.join("journals"));
+        let store = fixture.open();
+        let guard = store.try_edit().unwrap();
+        let target = ImmutableTarget::journal(Uuid::nil()).unwrap();
+        let limits = ArtifactLimits {
+            max_path_bytes: 128,
+            max_file_bytes: 64,
+        };
+        let installed = guard.install_immutable(&target, b"{}", limits).unwrap();
+        let journal = guard
+            .read_immutable(&target, installed.sha256(), limits)
+            .unwrap();
+        let path =
+            CapturePath::new("ports/retired/settings.json", FileRequirement::Required).unwrap();
+        assert_eq!(
+            guard.reconcile_file(&path, None, Some(&journal), 64),
+            Err(InstallError::InvalidTarget)
+        );
+        assert_eq!(guard.reconcile_file(&path, None, None, 64), Ok(()));
+        assert!(!fixture.root.join("working/ports").exists());
+    }
+
+    #[test]
+    fn exclusive_publish_preserves_a_concurrent_record_and_retires_its_stage() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let root = readable(&store.root).unwrap();
+        let leaf = Path::new("operations.json");
+        let mut scratch = stage(&root, b"staged record").unwrap();
+        let name = fixture.root.join(scratch.name.as_str());
+        write(&fixture.root.join(leaf), b"independently published record");
+        assert_eq!(
+            publish(&mut scratch, &root, &root, leaf, true),
+            Err(InstallError::Conflict)
+        );
+        drop(scratch);
+        assert!(!name.exists());
+        assert_eq!(
+            std::fs::read(fixture.root.join(leaf)).unwrap(),
+            b"independently published record"
+        );
+    }
+
     #[test]
     fn interrupted_layout_requires_the_original_marker_and_service_owned_parents() {
         for stop in [1, 3] {
