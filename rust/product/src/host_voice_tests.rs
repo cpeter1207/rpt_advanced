@@ -54,6 +54,15 @@ fn until(host: &mut Host, now: &mut RuntimeClock, condition: impl Fn(&Host) -> b
 
 #[test]
 fn phone_ivr_keeps_drafts_private_marks_playback_and_publishes_announcements() {
+    exercise_phone_ivr(false);
+}
+
+#[test]
+fn phone_ivr_edits_only_port_announcements_and_preserves_audio_on_interval_change() {
+    exercise_phone_ivr(true);
+}
+
+fn exercise_phone_ivr(edit_existing: bool) {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -101,29 +110,55 @@ fn phone_ivr_keeps_drafts_private_marks_playback_and_publishes_announcements() {
             }
         }
         let _stop = Stop(&shutdown);
-        let configuration = station::prepare(
-            &[(LOCAL, "1000", json!({}))],
-            &[
+        let mut rows = vec![
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
+            (
+                LOCAL,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+            ),
+            (
+                SITE,
+                ResourceKind::Mailbox,
+                "100",
+                json!({"first_name":"Radio","callsign":"N0TEST","owner_account":OWNER}),
+            ),
+        ];
+        if edit_existing {
+            rows.extend([
                 (
                     LOCAL,
-                    ResourceKind::Interface,
-                    "",
-                    json!({"audio":{"device_identifier":"usb"}}),
+                    ResourceKind::Announcement,
+                    "first",
+                    json!({
+                        "name":"First notice","enabled":false,"content":"First notice"
+                    }),
                 ),
                 (
                     LOCAL,
-                    ResourceKind::TelemetrySettings,
-                    "",
-                    json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+                    ResourceKind::Announcement,
+                    "second",
+                    json!({
+                        "enabled":false,"content":"Second notice"
+                    }),
                 ),
                 (
                     SITE,
-                    ResourceKind::Mailbox,
-                    "100",
-                    json!({"first_name":"Radio","callsign":"N0TEST","owner_account":OWNER}),
+                    ResourceKind::Announcement,
+                    "site-only",
+                    json!({
+                        "enabled":false,"content":"Site announcement"
+                    }),
                 ),
-            ],
-        );
+            ]);
+        }
+        let configuration = station::prepare(&[(LOCAL, "1000", json!({}))], &rows);
         let port: ResourceId = LOCAL.parse().unwrap();
         let scope = ResourceScope::Port(port);
         let mailbox = configuration.runtime().scopes[&scope].mailboxes.effective["100"]
@@ -275,6 +310,63 @@ fn phone_ivr_keeps_drafts_private_marks_playback_and_publishes_announcements() {
             Permission::AnnouncementManagement
         ));
         keypad(&mut host, &source, &mut now, "4#1#");
+        if edit_existing {
+            let choices: Vec<_> = host
+                .voice_announcements(port)
+                .map(|(id, name)| (id, name.to_owned()))
+                .collect();
+            assert_eq!(
+                choices.len(),
+                2,
+                "site-only announcements are outside this port's menu"
+            );
+            let first = choices[0].0;
+            let second = choices[1].0;
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::AnnouncementChoice(0)
+            ));
+            keypad(&mut host, &source, &mut now, "1#1#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::AnnouncementChoice(0)
+            ));
+            keypad(&mut host, &source, &mut now, "2#*0#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::AnnouncementChoice(0)
+            ));
+            keypad(&mut host, &source, &mut now, "2#11#");
+            until(&mut host, &mut now, |host| {
+                matches!(host.voice.sessions[&key].stage, Stage::Menu)
+            });
+            let (owner, target, member, minutes, audio) = announcements.try_recv().unwrap();
+            assert_eq!(owner.to_string(), OWNER);
+            assert_eq!((target, member, minutes), (scope, Some(first), 11));
+            assert!(
+                audio.is_empty(),
+                "changing the interval must retain the stored audio"
+            );
+
+            keypad(&mut host, &source, &mut now, "4#1#1#3#7#");
+            until(&mut host, &mut now, ready);
+            capture(&mut host, &mut now, 0.4, 1);
+            keypad(&mut host, &source, &mut now, "3#");
+            until(&mut host, &mut now, |host| {
+                matches!(host.voice.sessions[&key].stage, Stage::Menu)
+            });
+            let (owner, target, member, minutes, audio) = announcements.try_recv().unwrap();
+            assert_eq!(owner.to_string(), OWNER);
+            assert_eq!((target, member, minutes), (scope, Some(second), 7));
+            assert!(
+                voice_storage::decode_clip(&audio, 48_000)
+                    .unwrap()
+                    .samples
+                    .iter()
+                    .any(|sample| sample.abs() > 0.1)
+            );
+            keypad(&mut host, &source, &mut now, "4#");
+        }
         assert!(matches!(
             host.voice.sessions[&key].stage,
             Stage::Announcement
