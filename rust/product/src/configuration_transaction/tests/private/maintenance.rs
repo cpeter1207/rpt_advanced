@@ -2,6 +2,89 @@
 use super::*;
 use crate::configuration_transaction::maintenance::{Maintenance, MaintenanceError};
 
+#[test]
+fn maintenance_descriptor_inspects_the_store_and_releases_borrowed_output() {
+    use crate::abi;
+    use rpt_advanced_core::config::resources::manifest::ContentHash;
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        fn rptadv_product_store_maintenance_descriptor_v1()
+        -> *const abi::rptadv_store_maintenance_v1;
+    }
+    unsafe extern "C" fn copy(context: *mut c_void, bytes: *const c_char, length: usize) {
+        // The caller lends its output buffer and the descriptor lends one readable span.
+        let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes.cast(), length) });
+    }
+
+    // The public getter returns an immutable table while the linked Product is loaded.
+    let descriptor = unsafe { rptadv_product_store_maintenance_descriptor_v1().as_ref() }.unwrap();
+    assert_eq!(
+        descriptor.struct_size as usize,
+        size_of::<abi::rptadv_store_maintenance_v1>()
+    );
+    assert_eq!(descriptor.abi_version, 1);
+    assert_eq!(&descriptor.capability, b"rptadv.store1\0\0\0");
+    let run = descriptor.run.unwrap();
+
+    const INSPECT: u32 = 1;
+    let (fixture, owner) = Fixture::new();
+    let request = serde_json::to_vec(&json!({"store_root":&fixture.0,"store_uuid":STORE})).unwrap();
+    let inspect = || {
+        let mut bytes = Vec::<u8>::new();
+        let status = unsafe {
+            run(
+                INSPECT,
+                request.as_ptr().cast(),
+                request.len(),
+                Some(copy),
+                (&mut bytes as *mut Vec<u8>).cast(),
+            )
+        };
+        assert_eq!(status, 0);
+        rptadv_json::decode_value(&bytes).unwrap()
+    };
+    let unselected = inspect();
+    assert_eq!(unselected["status"], "unselected");
+    assert_eq!(unselected["maintenance"]["status"], "none");
+    assert!(unselected.get("state_sha256").is_none());
+    let state = {
+        let guard = owner.try_edit().unwrap();
+        assert!(guard.read_state(LIMITS.max_file_bytes).unwrap().is_none());
+        first(&Transaction::new(&guard, LIMITS));
+        guard.read_state(LIMITS.max_file_bytes).unwrap().unwrap()
+    };
+    let selected = inspect();
+    assert_eq!(selected["status"], "complete");
+    assert_eq!(selected["maintenance"]["status"], "none");
+    assert_eq!(selected["required_key_ids"], json!([]));
+    let state_sha256: ContentHash = selected["state_sha256"].as_str().unwrap().parse().unwrap();
+    assert_eq!(state_sha256, hash(&state));
+    let _: ContentHash = selected["working_sha256"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // The same descriptor also supports a caller that only needs the result code.
+    let status = unsafe {
+        run(
+            INSPECT,
+            request.as_ptr().cast(),
+            request.len(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, 0);
+    let guard = owner.try_edit().unwrap();
+    assert_eq!(
+        guard.read_state(LIMITS.max_file_bytes).unwrap(),
+        Some(state)
+    );
+}
+
 const TEST: &str = "configuration_transaction::tests::private::maintenance::retained_rotation_and_backup_use_real_keys_and_atomic_selectors";
 #[test]
 fn retained_rotation_and_backup_use_real_keys_and_atomic_selectors() {
