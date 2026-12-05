@@ -251,3 +251,108 @@ fn site_resources_are_never_projected_on_a_radio_port() {
             .is_none()
     );
 }
+
+#[test]
+fn registration_observer_discards_an_account_observation_returned_after_replacement() {
+    use crate::{abi, management::AdoptionOutcome};
+    use std::{
+        ffi::c_void,
+        sync::{
+            Mutex,
+            mpsc::{self, Receiver, Sender},
+        },
+    };
+
+    type Pause = (Sender<()>, Receiver<()>);
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+    unsafe extern "C" fn observe(
+        context: *mut c_void,
+        identity: *const abi::rptadv_asl_identity_v1,
+        state: *mut u32,
+    ) -> i32 {
+        // Let the native fixture read the incumbent before pausing its result.
+        let result = unsafe { (fixture::asl::PROVIDER.observe.unwrap())(context, identity, state) };
+        let pause = PAUSE.lock().ok().and_then(|mut pause| pause.take());
+        if let Some((entered, resume)) = pause
+            && (result != 0
+                || entered.send(()).is_err()
+                || resume.recv_timeout(Duration::from_secs(15)).is_err())
+        {
+            return -1;
+        }
+        result
+    }
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(lifecycle::fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = |wire| {
+        fixture::station::prepare(
+            &[(LOCAL, "radio", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    Kind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (
+                    LOCAL,
+                    Kind::Allstarlink,
+                    "",
+                    json!({"node_number":wire,"iax":{"registration_url":""}}),
+                ),
+            ],
+        )
+    };
+    let mut provider = unsafe { ptr::from_ref(&fixture::asl::PROVIDER).read() };
+    provider.observe = Some(observe);
+    let mut table = unsafe { fixture::host_descriptor().read() };
+    table.asl_provider = Box::leak(Box::new(provider));
+    let engine = unsafe {
+        lifecycle::fixture_engine(
+            configuration(1000),
+            Box::leak(Box::new(table)),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    engine.refresh_domain(None, true);
+    let incumbent = engine.modular_observed().domain;
+    let (owner, registration) = incumbent.registrations.iter().next().unwrap();
+    assert!(registration.registered);
+    let generation = registration.generation;
+
+    let (entered, observed) = mpsc::channel();
+    let (release, suspended) = mpsc::channel();
+    assert!(
+        PAUSE
+            .lock()
+            .unwrap()
+            .replace((entered, suspended))
+            .is_none()
+    );
+    let replacement = std::thread::scope(|scope| {
+        let delayed = scope.spawn(|| engine.refresh_domain(None, true));
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            lifecycle::reload(&engine, configuration(1001)),
+            Ok(AdoptionOutcome::Confirmed)
+        ));
+        engine.refresh_domain(None, true);
+        let replacement = engine.modular_observed().domain;
+        release.send(()).unwrap();
+        delayed.join().unwrap();
+        replacement
+    });
+
+    let after = engine.modular_observed().domain;
+    assert_eq!(lifecycle::fixture_stop(), 0);
+    let current = &replacement.registrations[owner];
+    assert!(current.registered);
+    assert_ne!(current.generation, generation);
+    assert!(Arc::ptr_eq(&after, &replacement));
+}
