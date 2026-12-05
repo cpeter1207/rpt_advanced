@@ -1,5 +1,5 @@
 //! Real, hardware-independent USBRadioPlus peer-role preparation.
-use rptadv_product::configuration_radio::RadioPreparationApi;
+use rptadv_product::configuration_radio::{PreparationError, RadioPreparationApi};
 
 #[test]
 fn absent_roles_compare_after_dropping_the_original_api_and_can_construct_distinct_live_peers() {
@@ -20,12 +20,16 @@ fn absent_roles_compare_after_dropping_the_original_api_and_can_construct_distin
 }
 
 #[test]
-fn refuses_a_loaded_product_without_the_required_preparation_capability() {
-    // This fixture is the maintained image's separate, previously released product SONAME.
-    if let Some(path) = std::env::var_os("RPT_TEST_PRIOR_URP") {
-        // SAFETY: the fixture supplies the separately verified prior release.
-        assert!(unsafe { RadioPreparationApi::open_at(std::path::Path::new(&path)) }.is_err());
-    }
+fn refuses_a_loaded_provider_without_the_required_preparation_capability() {
+    let radio_abi = std::path::Path::new("librptadvradio.so.5");
+    // SAFETY: this is the installed native radio SDK. It does not export the
+    // USBRadioPlus preparation getters and loading it does not acquire a radio.
+    let _loaded =
+        unsafe { libloading::Library::new(radio_abi) }.expect("installed native radio ABI");
+    assert!(matches!(
+        unsafe { RadioPreparationApi::open_at(radio_abi) },
+        Err(PreparationError::Unavailable)
+    ));
 }
 
 use rpt_advanced_core::config::resources::{
