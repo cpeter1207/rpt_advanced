@@ -203,3 +203,156 @@ fn audio_retry_is_identical_and_source_retirement_keeps_admitted_digits() {
     assert!(header.marker);
     assert_eq!(body, &[11, 12, 0, 160]);
 }
+
+#[tokio::test]
+async fn negotiated_udp_audio_preserves_receipt_floor_and_restarts_dtmf_on_answer() {
+    use std::{net::UdpSocket, time::Duration};
+    use webrtc_util::marshal::Marshal;
+
+    let peer = || UdpSocket::bind("127.0.0.1:0").unwrap();
+    let early = peer();
+    let answered = peer();
+    let description = |peer: &UdpSocket, payload| {
+        let port = peer.local_addr().unwrap().port();
+        MediaDescription::parse(&sdp(
+            &format!("m=audio {port} RTP/AVP 0 {payload}"),
+            &format!("a=rtpmap:{payload} telephone-event/8000\r\na=fmtp:{payload} 0-15\r\n"),
+        ))
+        .unwrap()
+    };
+    let mut endpoint = RtpEndpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        description(&early, 110),
+        7,
+        1,
+    )
+    .await
+    .unwrap();
+    let local = endpoint.local_addr().unwrap();
+    let inspect = |payload: &[u8]| {
+        assert_eq!(payload, &[0x80; 160]);
+        Ok(160)
+    };
+    let mut output = [0; 160];
+    assert!(
+        endpoint
+            .try_receive(&mut output, &inspect)
+            .unwrap()
+            .is_none()
+    );
+    let floor = endpoint.receipt_floor;
+
+    let send = |peer: &UdpSocket, header: rtp::header::Header, payload: &[u8]| {
+        let mut wire = header.marshal().unwrap().to_vec();
+        wire.extend_from_slice(payload);
+        assert_eq!(peer.send_to(&wire, local).unwrap(), wire.len());
+    };
+    let first = rtp::header::Header {
+        version: 2,
+        ssrc: 41,
+        sequence_number: 3,
+        timestamp: 160,
+        padding: true,
+        ..Default::default()
+    };
+    let mut voice = [0x80; 164];
+    voice[160..].copy_from_slice(&[0, 0, 0, 4]);
+    send(&early, first.clone(), &voice);
+    let queued = endpoint.try_receive(&mut output, &inspect).unwrap();
+    assert_eq!(
+        endpoint.receipt_floor, floor,
+        "queued media cannot gain a later receipt floor"
+    );
+    let (event, received) = match queued {
+        Some(record) => record,
+        None => admitted(&mut endpoint, &mut output, &inspect).await,
+    };
+    assert_eq!(received, floor);
+    assert!(matches!(
+        event,
+        RtpEvent::Audio {
+            sequence: 3,
+            timestamp: 160,
+            ssrc: 41,
+            length: 160,
+            span: 160
+        }
+    ));
+    assert_eq!(output, [0x80; 160]);
+
+    let first_digit = rtp::header::Header {
+        padding: false,
+        sequence_number: 4,
+        timestamp: 320,
+        payload_type: 110,
+        ..first
+    };
+    for (sequence, marker, flags, duration, expectation) in [
+        (4, true, 12, 160_u16, Some(false)),
+        (5, false, 12, 320, None),
+        (6, false, 0x8c, 320, Some(true)),
+        (7, false, 0x8c, 320, None),
+    ] {
+        let [high, low] = duration.to_be_bytes();
+        send(
+            &early,
+            rtp::header::Header {
+                sequence_number: sequence,
+                marker,
+                ..first_digit.clone()
+            },
+            &[11, flags, high, low],
+        );
+        let event = admitted(&mut endpoint, &mut output, &inspect).await.0;
+        match (event, expectation) {
+            (RtpEvent::Digit { digit: b'#', ended }, Some(expected)) => assert_eq!(ended, expected),
+            (RtpEvent::None, None) => {}
+            _ => panic!("unexpected negotiated telephone event"),
+        }
+    }
+    send(&early, first_digit.clone(), &[11, 0x8c, 1, 64]);
+    let mut endpoint = endpoint
+        .select_answer(description(&answered, 112))
+        .await
+        .unwrap();
+    assert_eq!(endpoint.local_addr().unwrap(), local);
+    assert!(
+        endpoint
+            .try_receive(&mut output, &inspect)
+            .unwrap()
+            .is_none()
+    );
+    send(
+        &answered,
+        rtp::header::Header {
+            payload_type: 112,
+            ssrc: 99,
+            ..first_digit
+        },
+        &[11, 0x8c, 1, 64],
+    );
+    assert!(matches!(
+        admitted(&mut endpoint, &mut output, &inspect).await.0,
+        RtpEvent::Digit {
+            digit: b'#',
+            ended: true
+        }
+    ));
+
+    async fn admitted(
+        endpoint: &mut RtpEndpoint,
+        output: &mut [u8],
+        inspect: &impl Fn(&[u8]) -> Result<u32, MediaError>,
+    ) -> (RtpEvent, Instant) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                endpoint.socket.readable().await.unwrap();
+                if let Some(record) = endpoint.try_receive(output, inspect).unwrap() {
+                    return record;
+                }
+            }
+        })
+        .await
+        .expect("valid loopback RTP did not reach the negotiating endpoint")
+    }
+}
