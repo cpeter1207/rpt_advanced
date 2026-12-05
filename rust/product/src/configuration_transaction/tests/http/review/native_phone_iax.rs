@@ -1,4 +1,4 @@
-//! This opt-in product fixture uses Asterisk as the remote dynamic IAX peer.
+//! This product fixture uses Asterisk as the remote dynamic IAX peer.
 use super::*;
 use std::{
     io::{BufRead, BufReader, Write},

@@ -36,6 +36,9 @@ CASES = (
     "standalone-managed-phone-mix-minus",
     "native-private-mailbox-access",
     "equipment-inventory",
+    "native-private-auto-attach",
+    "native-private-managed-iax",
+    "native-private-inband",
 )
 PROVIDERS = (
     ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
