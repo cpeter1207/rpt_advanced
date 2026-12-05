@@ -226,7 +226,7 @@ mod tests {
             scope,
             kind: ResourceKind::Metadata,
         };
-        let members: Vec<_> = bodies
+        let mut members: Vec<_> = bodies
             .iter()
             .enumerate()
             .map(|(index, _)| {
@@ -240,6 +240,14 @@ mod tests {
                 )
             })
             .collect();
+        members.push((
+            ResourceBinding {
+                id: id(1000),
+                scope,
+                kind: ResourceKind::Input,
+            },
+            PortKey::new("unrelated-input"),
+        ));
         let registry = ResourceRegistry::with_members(id(1), &[], &[], &members).unwrap();
         let site = serde_json::to_vec(&json!({
             "id": metadata.id.to_string(), "kind": metadata.kind.as_str(),
@@ -283,6 +291,7 @@ mod tests {
             ("parallel", ResourceKind::Output, "03", Some("3")),
             ("sound_chip_gpio", ResourceKind::Output, "9", None),
             ("gpiod", ResourceKind::Output, "invalid", None),
+            ("unknown", ResourceKind::Input, "1", None),
             ("serial", ResourceKind::Input, "cts", Some("CTS")),
             ("serial", ResourceKind::Input, "RTS", None),
             ("serial", ResourceKind::Output, "rts", Some("RTS")),
