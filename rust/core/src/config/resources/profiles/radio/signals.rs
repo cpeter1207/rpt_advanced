@@ -298,6 +298,21 @@ impl RxSignals {
     }
 }
 impl TxSignals {
+    pub(super) fn external_outputs(&self) -> impl Iterator<Item = &SignalBinding> {
+        [
+            (self.ctcss.enabled, self.ctcss.source, &self.ctcss.output),
+            (self.dcs.enabled, self.dcs.source, &self.dcs.output),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, encoder, binding)| {
+            if enabled && encoder == SignalSource::External {
+                binding.as_ref()
+            } else {
+                None
+            }
+        })
+    }
+
     fn read(
         v: &Inputs<'_>,
         default_ptt: SignalSource,

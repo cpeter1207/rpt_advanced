@@ -59,24 +59,25 @@ impl ResolvedRadioProfiles {
                 }
             }
             for output in scope.outputs.iter_mut().filter(|pin| pin.enabled) {
-                if let Some(endpoint) = &output.endpoint
-                    && let Some(interface) = self.borrow_pin(
+                let borrowed = if let Some(endpoint) = &output.endpoint {
+                    self.borrow_pin(
                         endpoint,
                         Some(output.startup_on == output.active_high),
                         devices,
                         &owners,
                         &same_device,
                     )?
-                {
-                    if !written.insert((interface.port, interface.property.clone())) {
-                        return Err(EquipmentPinConflict);
-                    }
-                    output.endpoint = None;
-                    output.interface = Some(interface);
-                } else if let Some(interface) = &output.interface
+                } else {
+                    None
+                };
+                if let Some(interface) = borrowed.as_ref().or(output.interface.as_ref())
                     && !written.insert((interface.port, interface.property.clone()))
                 {
                     return Err(EquipmentPinConflict);
+                }
+                if let Some(interface) = borrowed {
+                    output.endpoint = None;
+                    output.interface = Some(interface);
                 }
             }
         }
@@ -121,11 +122,15 @@ impl ResolvedRadioProfiles {
             .channel
             .parse::<u8>()
             .map_err(|_| EquipmentPinConflict)?;
+        let tx = &profile.settings.signals.tx;
+        let encoder_uses_pin = |source| {
+            tx.external_outputs()
+                .any(|binding| binding.source == source && binding.pins.contains(&index))
+        };
         let section = match endpoint.backend {
             SiteBackend::Cm119 => {
                 let gpio = &mut profile.settings.interface.gpio;
                 let rx = &profile.settings.signals.rx;
-                let tx = &profile.settings.signals.tx;
                 let uses = |b: &SignalBinding| {
                     b.source == SignalSource::SoundChipGpio && b.pins.contains(&index)
                 };
@@ -137,12 +142,7 @@ impl ResolvedRadioProfiles {
                     || rx.squelch.enabled && uses(&rx.squelch.binding)
                     || rx.ctcss.enabled && uses(&rx.ctcss.binding)
                     || uses(&tx.ptt)
-                    || tx.ctcss.enabled
-                        && tx.ctcss.source == SignalSource::External
-                        && tx.ctcss.output.as_ref().is_some_and(uses)
-                    || tx.dcs.enabled
-                        && tx.dcs.source == SignalSource::External
-                        && tx.dcs.output.as_ref().is_some_and(uses)
+                    || encoder_uses_pin(SignalSource::SoundChipGpio)
                 {
                     return Err(EquipmentPinConflict);
                 }
@@ -167,17 +167,7 @@ impl ResolvedRadioProfiles {
                     {
                         return Err(EquipmentPinConflict);
                     }
-                    let tx = &profile.settings.signals.tx;
-                    let uses = |b: &SignalBinding| {
-                        b.source == SignalSource::Parallel && b.pins.contains(&index)
-                    };
-                    if tx.ctcss.enabled
-                        && tx.ctcss.source == SignalSource::External
-                        && tx.ctcss.output.as_ref().is_some_and(uses)
-                        || tx.dcs.enabled
-                            && tx.dcs.source == SignalSource::External
-                            && tx.dcs.output.as_ref().is_some_and(uses)
-                    {
+                    if encoder_uses_pin(SignalSource::Parallel) {
                         return Err(EquipmentPinConflict);
                     }
                     *slot = if high {

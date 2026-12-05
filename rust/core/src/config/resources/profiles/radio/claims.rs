@@ -152,16 +152,7 @@ pub(super) fn apply(
         }
     }
     // The provider has one output interlock per active remote encoder.
-    let tx = &s.tx;
-    let external = [
-        (tx.ctcss.enabled, tx.ctcss.source, &tx.ctcss.output),
-        (tx.dcs.enabled, tx.dcs.source, &tx.dcs.output),
-    ];
-    for (enabled, source, output) in external {
-        if !enabled || source != SignalSource::External {
-            continue;
-        }
-        let Some(binding) = output else { continue };
+    for binding in s.tx.external_outputs() {
         if binding.source == SignalSource::Serial {
             if binding.pins.is_empty()
                 || s.tx.ptt.source == SignalSource::Serial
@@ -270,26 +261,10 @@ pub(super) fn reserve(
             claim("parallel_base_address", &port.base_address.to_string())?;
         }
     }
-    let encoder_serial = [
-        (
-            signals.tx.ctcss.enabled,
-            signals.tx.ctcss.source,
-            &signals.tx.ctcss.output,
-        ),
-        (
-            signals.tx.dcs.enabled,
-            signals.tx.dcs.source,
-            &signals.tx.dcs.output,
-        ),
-    ]
-    .iter()
-    .any(|(enabled, source, output)| {
-        *enabled
-            && *source == SignalSource::External
-            && output
-                .as_ref()
-                .is_some_and(|b| b.source == SignalSource::Serial)
-    });
+    let encoder_serial = signals
+        .tx
+        .external_outputs()
+        .any(|binding| binding.source == SignalSource::Serial);
     let serial = encoder_serial
         || signals.tx.ptt.source == SignalSource::Serial
         || signals.rx.squelch.enabled && signals.rx.squelch.binding.source == SignalSource::Serial
