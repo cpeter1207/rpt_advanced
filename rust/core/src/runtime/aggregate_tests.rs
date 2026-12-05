@@ -145,7 +145,8 @@ fn phone_recording_prompt_plays_its_ready_tone_after_speech() {
 }
 
 #[test]
-fn phone_diagnostics_cannot_succeed_in_the_radio_telemetry_queue() {
+fn phone_diagnostics_prepare_only_for_the_current_authenticated_call() {
+    use crate::audio::PcmRead;
     use crate::link::{PhoneAccountId, PhoneSource};
     let messages = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -166,8 +167,12 @@ fn phone_diagnostics_cannot_succeed_in_the_radio_telemetry_queue() {
     )
     .unwrap();
     let signals = crate::link::PeerSignals::for_phone(source);
-    assert!(signals.authenticate_phone());
     let reply = signals.reply_target();
+    assert!(matches!(
+        runtime.prepare_phone_link_event(PORT, "2000", true, None, &reply),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(signals.authenticate_phone());
     let before = messages.lock().unwrap().clone();
     assert!(matches!(
         runtime.prepare_phone_status(
@@ -192,10 +197,55 @@ fn phone_diagnostics_cannot_succeed_in_the_radio_telemetry_queue() {
         Err(RuntimeError::Rejected)
     );
     assert_eq!(
-        runtime.queue_status(PORT, LinkAction::Status, None, clock(), Some(reply)),
+        runtime.queue_status(PORT, LinkAction::Status, None, clock(), Some(reply.clone())),
         Err(RuntimeError::Rejected)
     );
     assert_eq!(*messages.lock().unwrap(), before);
+
+    let mut status = runtime
+        .prepare_phone_status(PORT, LinkAction::Status, None, clock(), &reply)
+        .unwrap();
+    let mut samples = [0.0; 32];
+    assert_eq!(status.render(&mut samples), PcmRead::Samples(32));
+    assert_eq!(samples, [0.25; 32]);
+    runtime
+        .prepare_phone_status(PORT, LinkAction::Time, None, clock(), &reply)
+        .unwrap()
+        .cancel();
+    let without_civil = RuntimeClock {
+        civil: None,
+        ..clock()
+    };
+    assert!(matches!(
+        runtime.prepare_phone_status(PORT, LinkAction::Time, None, without_civil, &reply),
+        Err(RuntimeError::Clock)
+    ));
+    for connected in [true, false] {
+        let mut notice = runtime
+            .prepare_phone_link_event(PORT, "2000", connected, None, &reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(notice.render(&mut samples), PcmRead::Samples(32));
+    }
+    assert!(matches!(
+        runtime.prepare_phone_link_event(PORT, "not-a-link", true, Some("N0TEST"), &reply),
+        Err(RuntimeError::Rejected)
+    ));
+    let spoken = messages.lock().unwrap();
+    assert_eq!(
+        &spoken[before.len()..],
+        &[
+            "No links",
+            "node,2,0,0,0 connected",
+            "node,2,0,0,0 disconnected"
+        ]
+    );
+    drop(spoken);
+    signals.end();
+    assert!(matches!(
+        runtime.prepare_phone_status(PORT, LinkAction::Status, None, clock(), &reply),
+        Err(RuntimeError::Rejected)
+    ));
     assert!(runtime.stop(0));
 }
 

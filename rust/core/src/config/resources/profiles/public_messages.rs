@@ -1002,6 +1002,18 @@ mod tests {
             json!({"text":"Bulletin local"})
         );
         assert_eq!(scoped.local[&id(12)]["locales"]["fr"], json!({}));
+        assert_eq!(
+            scoped
+                .source("bulletin", &["locales", "fr", "text"])
+                .map(|b| b.id),
+            Some(id(11))
+        );
+        assert!(
+            scoped
+                .source("bulletin", &["locales", "fr", "tts"])
+                .is_none()
+        );
+        assert!(scoped.source("bulletin", &[]).is_none());
         assert!(
             scoped
                 .warnings
