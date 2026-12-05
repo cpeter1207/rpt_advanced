@@ -16,6 +16,287 @@ use std::{
 mod support;
 
 #[test]
+fn admission_barrier_retries_a_full_control_owner_and_preserves_fifo() {
+    use rptadv_peer_support::control::{Descriptor, Task};
+    use std::{cell::Cell, ffi::c_void};
+
+    thread_local! { static FULL_ONCE: Cell<bool> = const { Cell::new(false) }; }
+    fn standalone() -> Descriptor {
+        let pointer = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
+        unsafe { *pointer.cast::<Descriptor>() }
+    }
+    unsafe extern "C" fn submit(context: *mut c_void, task: Task) -> std::ffi::c_int {
+        if FULL_ONCE.replace(false) {
+            return 2;
+        }
+        unsafe { standalone().submit.unwrap()(context, task) }
+    }
+
+    let fixture = support::Fixture::new("network");
+    let provider = unsafe { Provider::load(&fixture.0, &abi::RuntimeConfig::default()) }.unwrap();
+    let backend = Descriptor {
+        submit: Some(submit),
+        ..standalone()
+    };
+    let control = Arc::new(unsafe { Client::open(&backend, "echo-admission-fifo", 8) }.unwrap());
+    let accounts = Accounts::new(provider, Arc::clone(&control), |_| {});
+    let (done, accepted) = mpsc::channel();
+    assert!(
+        control
+            .submit(done, |signal| signal.send(()).unwrap())
+            .is_ok()
+    );
+    FULL_ONCE.set(true);
+    assert_eq!(accounts.drain_admissions(), Ok(()));
+    assert_eq!(accepted.try_recv(), Ok(()));
+    control.stop_and_drain().unwrap();
+    assert_eq!(accounts.drain_admissions(), Err(Error::Control));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_exchange_requires_a_current_receipt_before_reporting_success() {
+    use rptadv_peer_support::echolink::{Exchange, JitterTiming};
+    use std::{
+        ffi::c_void,
+        mem::{discriminant, size_of},
+        num::NonZeroU64,
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Receipt {
+        size: u32,
+        version: u32,
+        attempt: u64,
+        generation: u64,
+        outcome: u32,
+        reserved: u32,
+    }
+
+    let fixture = support::Fixture::new("managed");
+    let library = unsafe { libloading::Library::new(&fixture.0) }.unwrap();
+    let reply = unsafe {
+        library.get::<unsafe extern "C" fn(abi::Status, *const c_void)>(b"fixture_exchange_reply\0")
+    }
+    .unwrap();
+    let count =
+        unsafe { library.get::<unsafe extern "C" fn() -> usize>(b"fixture_accounts\0") }.unwrap();
+    let provider = unsafe { Provider::load(&fixture.0, &abi::RuntimeConfig::default()) }.unwrap();
+    let backend = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
+    let control =
+        Arc::new(unsafe { Client::open(backend.cast(), "echo-direct-jitter", 8) }.unwrap());
+    let owner = Accounts::new(provider, control, |_| {});
+    let span = |value: &'static [u8]| abi::ByteSpan {
+        data: value.as_ptr(),
+        length: value.len(),
+    };
+    let account_config = |local, node_number| abi::AccountConfig {
+        enabled: 1,
+        local_node: span(local),
+        node_number,
+        ..Default::default()
+    };
+    let config = account_config(b"1000", 1000);
+    let jitter = JitterTiming {
+        minimum_ms: 20,
+        initial_ms: 40,
+        maximum_ms: 80,
+    };
+    let prepare = |config: &abi::AccountConfig, jitter| unsafe {
+        owner.prepare_direct(config, span(b"test-password"), [7; 16], jitter)
+    };
+    let disabled = abi::AccountConfig {
+        enabled: 0,
+        ..account_config(b"1000", 1000)
+    };
+    let proxy = abi::AccountConfig {
+        transport: abi::TransportConfig {
+            kind: 1,
+            ..Default::default()
+        },
+        ..account_config(b"1000", 1000)
+    };
+    assert!(matches!(prepare(&disabled, jitter), Err(Error::Contract)));
+    assert!(matches!(prepare(&proxy, jitter), Err(Error::Contract)));
+    let invalid = JitterTiming {
+        minimum_ms: 60,
+        ..jitter
+    };
+    assert!(matches!(
+        prepare(&config, invalid),
+        Err(Error::Status(abi::Status::Invalid))
+    ));
+    assert_eq!(
+        unsafe { count() },
+        0,
+        "rejected preparation retained an account"
+    );
+
+    let live = prepare(&config, jitter).unwrap();
+    let candidate = prepare(&account_config(b"1000", 2000), jitter).unwrap();
+    let other = prepare(&account_config(b"3000", 3000), jitter).unwrap();
+    let refused = prepare(&account_config(b"1000", 42), jitter).unwrap();
+    assert_eq!(live.station(), "07070707-0707-0707-0707-070707070707");
+    unsafe { live.activate() }.unwrap();
+    let initial = live.account().observe().unwrap();
+    assert_eq!(initial.node_number, 1000);
+    let attempt = NonZeroU64::new(19).unwrap();
+    let generation = NonZeroU64::new(initial.generation).unwrap();
+    let exchange = |prepared: &rptadv_peer_support::echolink::host::DirectEntry| {
+        live.account()
+            .exchange(prepared.account(), attempt, generation)
+    };
+    assert!(matches!(exchange(&live), Exchange::Refused));
+    assert!(matches!(exchange(&other), Exchange::Refused));
+    assert!(matches!(exchange(&refused), Exchange::Refused));
+    let legacy_fixture = support::Fixture::new("network");
+    let legacy =
+        unsafe { Provider::load(&legacy_fixture.0, &abi::RuntimeConfig::default()) }.unwrap();
+    let legacy = unsafe {
+        legacy.prepare(
+            &config,
+            &abi::AccountSecrets {
+                struct_size: size_of::<abi::AccountSecrets>() as u32,
+                abi_version: 1,
+                directory_password: span(b"test-password"),
+                proxy_password: abi::ByteSpan::default(),
+            },
+        )
+    }
+    .unwrap();
+    assert_eq!(legacy.stage_jitter(jitter), Err(Error::Contract));
+    assert!(matches!(
+        legacy.exchange(live.account(), attempt, generation),
+        Exchange::Refused
+    ));
+    assert!(matches!(
+        live.account().exchange(&legacy, attempt, generation),
+        Exchange::Refused
+    ));
+
+    let empty = Receipt {
+        size: size_of::<Receipt>() as u32,
+        version: 1,
+        attempt: 0,
+        generation: 0,
+        outcome: 0,
+        reserved: 0,
+    };
+    let pending = Receipt {
+        attempt: attempt.get(),
+        generation: generation.get(),
+        outcome: 1,
+        ..empty
+    };
+    use abi::Status;
+    for (description, status, receipt, expected) in [
+        ("queue full", Status::Full, empty, Exchange::Pending),
+        ("invalid request", Status::Invalid, empty, Exchange::Refused),
+        (
+            "unsupported request",
+            Status::Unsupported,
+            empty,
+            Exchange::Refused,
+        ),
+        ("closed owner", Status::Closed, empty, Exchange::Refused),
+        (
+            "unknown completion",
+            Status::Failed,
+            empty,
+            Exchange::Uncertain,
+        ),
+        (
+            "accepted attempt",
+            Status::Pending,
+            pending,
+            Exchange::Pending,
+        ),
+        (
+            "incomplete receipt",
+            Status::Pending,
+            Receipt { size: 0, ..pending },
+            Exchange::Uncertain,
+        ),
+        (
+            "foreign version",
+            Status::Pending,
+            Receipt {
+                version: 0,
+                ..pending
+            },
+            Exchange::Uncertain,
+        ),
+        (
+            "reserved field",
+            Status::Pending,
+            Receipt {
+                reserved: 1,
+                ..pending
+            },
+            Exchange::Uncertain,
+        ),
+        (
+            "wrong attempt",
+            Status::Pending,
+            Receipt {
+                attempt: 1,
+                ..pending
+            },
+            Exchange::Uncertain,
+        ),
+        (
+            "wrong generation",
+            Status::Pending,
+            Receipt {
+                generation: generation.get() + 1,
+                ..pending
+            },
+            Exchange::Uncertain,
+        ),
+        (
+            "contradictory result",
+            Status::Ok,
+            pending,
+            Exchange::Uncertain,
+        ),
+        (
+            "only outcome supplied",
+            Status::Pending,
+            Receipt {
+                outcome: 1,
+                ..empty
+            },
+            Exchange::Uncertain,
+        ),
+        (
+            "only generation supplied",
+            Status::Pending,
+            Receipt {
+                generation: generation.get(),
+                ..empty
+            },
+            Exchange::Uncertain,
+        ),
+    ] {
+        unsafe { reply(status, std::ptr::from_ref(&receipt).cast()) };
+        assert_eq!(
+            discriminant(&exchange(&candidate)),
+            discriminant(&expected),
+            "{description}"
+        );
+        assert_eq!(
+            live.account().observe().unwrap().node_number,
+            initial.node_number
+        );
+    }
+    assert!(matches!(exchange(&candidate), Exchange::Applied));
+    assert_eq!(live.account().observe().unwrap().node_number, 2000);
+    live.stop().unwrap();
+    owner.drain_admissions().unwrap();
+}
+
+#[test]
 fn account_failures_are_logged_off_callback_once_and_old_generations_are_ignored() {
     let fixture = support::Fixture::new("network");
     let library = unsafe { libloading::Library::new(&fixture.0) }.unwrap();

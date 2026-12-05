@@ -171,5 +171,7 @@ mod tests {
         full.stage = Some(stage);
         full.exchange = None;
         assert!(unsafe { Operations::open(&full.legacy) }.is_err());
+        full.stage = None;
+        assert!(unsafe { Operations::open(&full.legacy) }.unwrap().is_none());
     }
 }

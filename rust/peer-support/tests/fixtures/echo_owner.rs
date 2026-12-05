@@ -436,7 +436,18 @@ pub extern "C" fn fixture_peers() -> usize {
 struct Timing { minimum: u32, initial: u32, maximum: u32 }
 #[cfg(managed)]
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Receipt { size: u32, version: u32, attempt: u64, generation: u64, outcome: u32, reserved: u32 }
+#[cfg(managed)]
+static EXCHANGE_REPLY: std::sync::Mutex<Option<(abi::Status, Receipt)>> = std::sync::Mutex::new(None);
+#[cfg(managed)]
+/// Return one controlled receipt without mutating either native owner.
+/// The caller supplies a complete readable Receipt for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fixture_exchange_reply(status: abi::Status, receipt: *const c_void) {
+    let receipt = unsafe { receipt.cast::<Receipt>().read() };
+    *EXCHANGE_REPLY.lock().unwrap() = Some((status, receipt));
+}
 #[cfg(managed)]
 unsafe extern "C" fn stage(_: *mut abi::Account, timing: *const Timing) -> abi::Status {
     let value = unsafe { &*timing };
@@ -444,6 +455,10 @@ unsafe extern "C" fn stage(_: *mut abi::Account, timing: *const Timing) -> abi::
 }
 #[cfg(managed)]
 unsafe extern "C" fn swap(target: *mut abi::Account, candidate: *mut abi::Account, attempt: u64, output: *mut Receipt) -> abi::Status {
+    if let Some((status, receipt)) = EXCHANGE_REPLY.lock().unwrap().take() {
+        unsafe { output.write(receipt) };
+        return status;
+    }
     let status = unsafe { apply(target, candidate) };
     let receipt = unsafe { &mut *output };
     receipt.attempt = attempt;
