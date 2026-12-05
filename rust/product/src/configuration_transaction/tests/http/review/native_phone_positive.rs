@@ -303,6 +303,7 @@ fn explicit_attachment(
 pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
     let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     fixture::REVIEW_CARRIER.store(false, Ordering::Release);
+    let case = std::env::var(CASE);
     let (document, address) = provisioning(scenario);
     let mut managed = Running::start(&serde_json::to_vec(&document).unwrap());
     let client = Client {
@@ -311,6 +312,17 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         proxy: None,
     };
     client.ready();
+    if matches!(
+        case.as_deref(),
+        Ok("native-private-authorized" | "native-private-retained-vad")
+    ) {
+        edit(
+            &client,
+            "PATCH",
+            SITE_PATH,
+            json!([{"op":"replace","path":"/configuration/multiport","value":true}]),
+        );
+    }
     let path = edit(
         &client,
         "POST",
@@ -350,7 +362,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
     .headers["location"]
         .clone();
     assert!(!client.get(&mailbox).body.to_string().contains(pin));
-    let access = std::env::var(CASE).as_deref() == Ok("native-private-mailbox-access");
+    let access = case.as_deref() == Ok("native-private-mailbox-access");
     if access {
         for number in ["0741", "7410"] {
             edit(
@@ -364,7 +376,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
             );
         }
     }
-    if std::env::var(CASE).as_deref() == Ok("native-private-managed-iax") {
+    if case.as_deref() == Ok("native-private-managed-iax") {
         super::phone_iax::positive_iax(
             &client,
             &path,
@@ -415,7 +427,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
     });
     wait_until(|| output.value.load(Ordering::Acquire) == 0);
     let mut auto_attach = None;
-    let receipt = if std::env::var(CASE).as_deref() == Ok("native-private-auto-attach") {
+    let receipt = if case.as_deref() == Ok("native-private-auto-attach") {
         auto_attach = Some(explicit_attachment(
             &client, &path, &socket, contact, &output,
         ));
@@ -425,7 +437,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
     } else {
         let keys = output.keyed.load(Ordering::Acquire);
         let audible = output.audible.load(Ordering::Acquire);
-        let inband = std::env::var(CASE).as_deref() == Ok("native-private-inband");
+        let inband = case.as_deref() == Ok("native-private-inband");
         let mut caller = Caller::connect(&socket, contact, 1, !inband);
         assert!(caller.receive_private_audio() > 0);
         caller.digits("741#0000#");
@@ -509,7 +521,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
                     fixture::PHONE_ROUTE_INSTALLS.load(Ordering::Acquire),
                 ]
             };
-            if std::env::var(CASE).as_deref() == Ok("native-private-retained-vad") {
+            if case.as_deref() == Ok("native-private-retained-vad") {
                 caller.during(false, || {
                     edit(
                         &client,
@@ -656,11 +668,16 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
             wait_until(|| output.value.load(Ordering::Acquire) == 0);
             eprintln!("starting negotiated PCMU-only managed dialog");
             let mut second = Caller::connect(&socket, contact, 2, false);
+            assert!(second.receive_private_audio() > 0);
             second.digits("741#1234#");
+            second.digits("*3#");
             second.digits("*99#");
             let second_before = output.audible.load(Ordering::Acquire);
             second.audio(18, false);
-            assert!(output.audible.load(Ordering::Acquire) > second_before);
+            assert!(
+                output.audible.load(Ordering::Acquire) > second_before,
+                "the second authenticated in-band dialog never delivered audio to RF"
+            );
             second
         };
         thread::scope(|scope| {
