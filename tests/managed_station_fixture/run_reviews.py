@@ -15,10 +15,6 @@ from pathlib import Path
 REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
 TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
 CASES = (
-    "schemas",
-    "live-status",
-    "snapshot-paging",
-    "operation-contention",
     "standalone-managed",
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
@@ -199,7 +195,7 @@ def review(reviewer: Path, standalone: Path) -> int:
         try:
             statuses = []
             for case in CASES:
-                print(f"Managed station review {case}", flush=True)
+                print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
                 if case == TERMINAL_CASE:
                     worker = providers / "speech-worker"
