@@ -348,10 +348,11 @@ fn prepare(v: &Value, persisted: bool) -> Result<PreparedAction> {
                 }
                 link(LinkAction::SiteStatus, Some(s))?
             }
-            "set_echo_telemetry" => link(
-                LinkAction::EchoTelemetry,
-                Some(["0", "1", "2", "3"][f.choice("mode", &["off", "on", "follow", "demand"])?]),
-            )?,
+            "set_echo_telemetry" => Action::Link(Command {
+                action: LinkAction::EchoTelemetry,
+                node: ["0", "1", "2", "3"][f.choice("mode", &["off", "on", "follow", "demand"])?]
+                    .into(),
+            }),
             "restart_controller" | "reboot_system" => {
                 if p.is_some() {
                     return Err(ActionError::Parameter);

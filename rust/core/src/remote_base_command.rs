@@ -358,50 +358,57 @@ impl ArgumentDecoder {
             Self::Invoke => Some(C::Invoke(selector(rest)?)),
             Self::GetSetting => Some(C::GetSetting(selector(rest)?)),
             Self::SetSetting => {
-                let [setting, sign, digits, places] = parts(rest)?;
-                let value = DecimalValue {
-                    negative: match sign {
-                        "0" => false,
-                        "1" => true,
-                        _ => return None,
-                    },
-                    magnitude: number(digits)?,
-                    decimal_places: number(places)?,
-                };
-                value.at_decimal_places(value.decimal_places)?;
-                Some(C::SetSetting {
-                    selector: selector(setting)?,
-                    value,
-                })
+                let (selector, value) = setting_argument(rest)?;
+                Some(C::SetSetting { selector, value })
             }
             Self::StartScan => Some(C::StartScan(selector(rest)?)),
             Self::Memory => Some(C::Memory(selector(rest)?)),
             Self::Recall => Some(C::Recall(selector(rest)?)),
             Self::Frequency => {
-                let [whole, fraction, offset] = parts(rest)?;
-                if !(1..=5).contains(&fraction.len()) {
-                    return None;
-                }
-                let hertz = number::<u64>(whole)?.checked_mul(1_000_000)?.checked_add(
-                    number::<u64>(fraction)?.checked_mul(10_u64.pow(6 - fraction.len() as u32))?,
-                )?;
-                if hertz == 0 {
-                    return None;
-                }
-                Some(C::Frequency {
-                    hertz,
-                    offset: match offset {
-                        "1" => RemoteOffset::Minus,
-                        "2" => RemoteOffset::Simplex,
-                        "3" => RemoteOffset::Plus,
-                        _ => return None,
-                    },
-                })
+                let (hertz, offset) = frequency_argument(rest)?;
+                Some(C::Frequency { hertz, offset })
             }
             Self::ReceiveTone => tone(rest, false),
             Self::TransmitTone => tone(rest, true),
         }
     }
+}
+
+/// Decode the common keypad frequency and offset operands in native units.
+pub(crate) fn frequency_argument(rest: &str) -> Option<(u64, RemoteOffset)> {
+    let [whole, fraction, offset] = parts(rest)?;
+    if !(1..=5).contains(&fraction.len()) {
+        return None;
+    }
+    let hertz = number::<u64>(whole)?.checked_mul(1_000_000)?.checked_add(
+        number::<u64>(fraction)?.checked_mul(10_u64.pow(6 - fraction.len() as u32))?,
+    )?;
+    if hertz == 0 {
+        return None;
+    }
+    let offset = match offset {
+        "1" => RemoteOffset::Minus,
+        "2" => RemoteOffset::Simplex,
+        "3" => RemoteOffset::Plus,
+        _ => return None,
+    };
+    Some((hertz, offset))
+}
+
+/// Decode the common keypad selector and exact signed decimal setting operand.
+pub(crate) fn setting_argument(rest: &str) -> Option<(u32, DecimalValue)> {
+    let [setting, sign, digits, places] = parts(rest)?;
+    let value = DecimalValue {
+        negative: match sign {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        },
+        magnitude: number(digits)?,
+        decimal_places: number(places)?,
+    };
+    value.at_decimal_places(value.decimal_places)?;
+    Some((selector(setting)?, value))
 }
 
 fn tone(rest: &str, encode: bool) -> Option<RemoteCommand> {

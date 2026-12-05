@@ -85,17 +85,14 @@ pub struct CommandLanguage {
 fn checked_uint(
     v: Option<&Value>,
     key: &'static str,
-    current: u64,
     max: u64,
     w: &mut Vec<LanguageWarning>,
-) -> u64 {
-    let Some(v) = v else { return current };
-    v.as_u64()
-        .filter(|n| (1..=max).contains(n))
-        .unwrap_or_else(|| {
-            w.push(LanguageWarning::Invalid(key));
-            current
-        })
+) -> Option<u64> {
+    let n = v?.as_u64().filter(|n| (1..=max).contains(n));
+    if n.is_none() {
+        w.push(LanguageWarning::Invalid(key));
+    }
+    n
 }
 fn object<'a>(
     v: Option<&'a Value>,
@@ -744,25 +741,17 @@ impl CommandLanguage {
                 w.push(LanguageWarning::Invalid("terminator"));
             }
         }
-        for (key, current, max) in [
-            ("maximum_digits", self.maximum_digits as u64, 4096),
-            (
-                "inactivity_timeout_ms",
-                self.inactivity_timeout_ms,
-                u64::MAX,
-            ),
+        for (key, max) in [
+            ("maximum_digits", 4096),
+            ("inactivity_timeout_ms", u64::MAX),
         ] {
-            let before = w.len();
-            let n = checked_uint(o.get(key), key, current, max, w);
-            if key == "maximum_digits" {
-                self.maximum_digits = n as usize
-            } else {
-                self.inactivity_timeout_ms = n;
-            }
-            if let Some(v) = o.get(key)
-                && w.len() == before
-            {
-                local.insert(key.into(), v.clone());
+            if let Some(n) = checked_uint(o.get(key), key, max, w) {
+                if key == "maximum_digits" {
+                    self.maximum_digits = n as usize;
+                } else {
+                    self.inactivity_timeout_ms = n;
+                }
+                local.insert(key.into(), Value::from(n));
             }
         }
         if let Some(l) = object(o.get("macro_limits"), "macro_limits", w) {
@@ -772,10 +761,9 @@ impl CommandLanguage {
                 ("max_actions", &mut self.limits.max_actions, 4096),
                 ("max_depth", &mut self.limits.max_depth, 32),
             ] {
-                let before = w.len();
-                *current = checked_uint(l.get(k), k, *current as u64, max, w) as usize;
-                if l.contains_key(k) && before == w.len() {
-                    clean.insert(k.into(), Value::from(*current));
+                if let Some(n) = checked_uint(l.get(k), k, max, w) {
+                    *current = n as usize;
+                    clean.insert(k.into(), Value::from(n));
                 }
             }
             if let Some(t) = object(l.get("timing"), "timing", w) {
@@ -784,10 +772,9 @@ impl CommandLanguage {
                     ("pause_ms", &mut self.limits.pause_ms),
                     ("max_duration_ms", &mut self.limits.max_duration_ms),
                 ] {
-                    let before = w.len();
-                    *current = checked_uint(t.get(k), k, *current, 120000, w);
-                    if t.contains_key(k) && before == w.len() {
-                        timing.insert(k.into(), Value::from(*current));
+                    if let Some(n) = checked_uint(t.get(k), k, 120000, w) {
+                        *current = n;
+                        timing.insert(k.into(), Value::from(n));
                     }
                 }
                 w.extend(

@@ -297,3 +297,81 @@ impl MacroBudget {
         Err(*self.stopped.get_or_insert(reason))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        command_language::prepare_runtime_action,
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+    };
+    use serde_json::{Value, json};
+
+    #[test]
+    fn typed_actions_use_their_actual_ingress_and_phone_phase() {
+        let id = PhoneCallId::new([8; 16]).unwrap();
+        let call = PeerSignals::for_phone(
+            PhoneSource::new(PhoneAccountId::new("example").unwrap(), 1, id, 2, 3).unwrap(),
+        );
+        let phone = CommandSource::Connection {
+            reply: call.reply_target(),
+            origin: id.to_string(),
+        };
+        let attach = prepare_runtime_action(&json!({"action":"phone_attach"})).unwrap();
+        let authenticate = prepare_runtime_action(&json!({
+            "action":"phone_session","operation":"authenticate","mailbox":"42","pin":"0000"
+        }))
+        .unwrap();
+        assert!(authenticate.check_source(&phone).is_ok());
+        assert_eq!(attach.check_source(&phone), Err(ActionError::SourceOnly));
+        assert!(call.authenticate_phone());
+
+        let sources = [
+            ("receiver", CommandSource::Receiver),
+            ("phone", phone),
+            ("host", CommandSource::Host),
+            ("provider", CommandSource::Provider),
+            ("management", CommandSource::Management("operator".into())),
+            ("scheduler", CommandSource::Scheduler),
+        ];
+        let cases: &[(Value, &[&str])] = &[
+            (json!({"action":"phone_attach"}), &["phone"]),
+            (
+                json!({"action":"phone_session","operation":"retire"}),
+                &["phone"],
+            ),
+            (
+                json!({"action":"controller_lifecycle","operation":"stop"}),
+                &["host"],
+            ),
+            (
+                json!({"action":"controller_admission","operation":"admit_incoming"}),
+                &["provider"],
+            ),
+            (
+                json!({"action":"controller_input","operation":"dtmf","digits":"A"}),
+                &["receiver", "phone"],
+            ),
+            (json!({"action":"start_pad_test"}), &["receiver"]),
+            (
+                json!({"action":"lock_administration"}),
+                &["receiver", "phone"],
+            ),
+            (
+                json!({"action":"radio_maintenance","operation":"status"}),
+                &["host", "management"],
+            ),
+        ];
+        for (body, allowed) in cases {
+            let action = prepare_runtime_action(body).unwrap();
+            for (label, source) in &sources {
+                assert_eq!(
+                    action.check_source(source).is_ok(),
+                    allowed.contains(label),
+                    "{} from {label}",
+                    body["action"]
+                );
+            }
+        }
+    }
+}

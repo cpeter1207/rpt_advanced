@@ -707,7 +707,7 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
     assert_eq!(budget.resume(false, 13), Err(MacroOutcome::Cancelled));
     assert_eq!(budget.resume(true, 13), Err(MacroOutcome::Cancelled));
     drop(budget);
-    for fail in 0..4 {
+    for fail in 0..5 {
         let mut budget = MacroBudget::start(lang.clone(), admitted.context.clone(), 10);
         budget.enter_child(false).unwrap();
         budget.charge(&Action::ExecuteDtmf("12".into())).unwrap();
@@ -715,6 +715,7 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
             0 => budget.enter_child(false),
             1 => budget.charge(&Action::ExecuteDtmf("3".into())),
             2 => budget.resume(true, 14),
+            3 => budget.resume(true, 9),
             _ => {
                 budget.charge(&Action::Pause(None)).unwrap();
                 budget.charge(&Action::Pause(None))
@@ -725,6 +726,12 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
     let mut budget = MacroBudget::start(lang.clone(), admitted.context.clone(), 10);
     budget.enter_child(false).unwrap();
     assert_eq!(budget.finish_frame(), None);
+    assert_eq!(budget.finish_frame(), Some(MacroOutcome::Completed));
+    assert_eq!(
+        budget.charge(&Action::Pause(None)),
+        Err(MacroOutcome::Completed)
+    );
+    assert_eq!(budget.enter_child(false), Err(MacroOutcome::Completed));
     assert_eq!(budget.finish_frame(), Some(MacroOutcome::Completed));
     ctx.source = CommandSource::Scheduler;
     assert!(matched.admit(&ctx, true, true, true).is_err());
@@ -744,6 +751,12 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
         reply: phone.reply_target(),
         origin: PhoneCallId::new([3; 16]).unwrap().to_string(),
     };
+    let mut old_call = ctx.clone();
+    if let CommandSource::Connection { origin, .. } = &mut old_call.source {
+        *origin = PhoneCallId::new([2; 16]).unwrap().to_string();
+    }
+    assert_eq!(old_call.recheck(false), Err(ActionError::SourceOnly));
+    drop(old_call);
     assert!(mute.admit(&ctx, false, true, false).is_err());
     assert!(phone.authenticate_phone());
     assert!(matches!(
@@ -1239,6 +1252,25 @@ fn configured_radio_settings_preserve_enum_values_and_accept_clearing_scan_prior
     assert_eq!(
         prepare_runtime_action(&setting(json!([]))).err(),
         Some(ActionError::Field("value"))
+    );
+    let boolean = prepare_runtime_action(&setting(json!(true))).unwrap();
+    assert!(matches!(
+        boolean.action,
+        Action::Radio(RadioAction::Setting(
+            7,
+            CapabilityValue::Boolean(true),
+            None
+        ))
+    ));
+    let units = Mapping::prepare("setting_units", &json!({"action":"radio","operation":"set_setting","units":"Hz","command":"D","protected":false})).unwrap();
+    let invoked = Completed {
+        mapping: &units,
+        parameter: "7*0*100*0",
+    }
+    .decode()
+    .unwrap();
+    assert!(
+        matches!(invoked, Action::Radio(RadioAction::ConstrainedSetting {selector:7, value:None, units:Some(units),..}) if units == "Hz")
     );
     let priority = prepare_runtime_action(
         &json!({"action":"radio","operation":"set_scan_priority","selector":null}),

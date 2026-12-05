@@ -5,6 +5,7 @@ use super::{
 };
 use crate::remote_base_command::{
     ArgumentDecoder as D, CatalogKind, DecimalValue, RemoteCommand as C, RemoteOffset,
+    frequency_argument, setting_argument,
 };
 use serde_json::Value;
 
@@ -299,14 +300,12 @@ pub(super) fn typed(f: &mut Fields<'_>) -> Result<RadioAction> {
 }
 /// Select a parameter decoder only for operations with an audited DTMF grammar.
 #[derive(Clone)]
-pub(super) struct RadioDecoder {
-    operation: D,
-    fixed: RadioConstraint,
-}
-#[derive(Clone)]
-enum RadioConstraint {
-    None,
-    Frequency(Option<u64>, Option<RemoteOffset>),
+pub(super) enum RadioDecoder {
+    Standard(D),
+    Frequency {
+        hertz: Option<u64>,
+        offset: Option<RemoteOffset>,
+    },
     Setting {
         selector: Option<u32>,
         value: Option<CapabilityValue>,
@@ -315,24 +314,24 @@ enum RadioConstraint {
 }
 impl RadioDecoder {
     pub(super) fn decode(&self, tail: &str) -> Option<RadioAction> {
-        let command = self.operation.decode(tail)?;
-        let valid = match (&self.fixed, command) {
-            (RadioConstraint::None, _) => true,
-            (RadioConstraint::Frequency(hz, dir), C::Frequency { hertz, offset }) => {
-                hz.is_none_or(|v| v == hertz) && dir.is_none_or(|v| v == offset)
+        match self {
+            Self::Standard(operation) => operation.decode(tail).map(RadioAction::Command),
+            Self::Frequency { hertz, offset } => {
+                let (received_hz, received_offset) = frequency_argument(tail)?;
+                (hertz.is_none_or(|v| v == received_hz)
+                    && offset.is_none_or(|v| v == received_offset))
+                .then_some(RadioAction::Command(C::Frequency {
+                    hertz: received_hz,
+                    offset: received_offset,
+                }))
             }
-            (
-                RadioConstraint::Setting {
-                    selector: fixed,
-                    value,
-                    units,
-                },
-                C::SetSetting {
-                    selector,
-                    value: raw,
-                },
-            ) => {
-                if fixed.is_some_and(|id| id != selector) {
+            Self::Setting {
+                selector: configured,
+                value,
+                units,
+            } => {
+                let (selector, raw) = setting_argument(tail)?;
+                if configured.is_some_and(|id| id != selector) {
                     return None;
                 }
                 if let (Some(CapabilityValue::Number(n)), None) = (value, units) {
@@ -349,28 +348,28 @@ impl RadioDecoder {
                         units: units.clone(),
                     });
                 }
-                true
+                Some(RadioAction::Command(C::SetSetting {
+                    selector,
+                    value: raw,
+                }))
             }
-            _ => false,
-        };
-        valid.then_some(RadioAction::Command(command))
+        }
     }
 }
 pub(super) fn decoder(f: &mut Fields<'_>) -> Result<RadioDecoder> {
-    let mut fixed = RadioConstraint::None;
     let operation = match f.text("operation")? {
         "recall_memory" => D::Recall,
         "set_frequency" => {
-            fixed = RadioConstraint::Frequency(
-                f.take("frequency_mhz")
+            return Ok(RadioDecoder::Frequency {
+                hertz: f
+                    .take("frequency_mhz")
                     .map(|_| {
                         f.scaled("frequency_mhz", 6, 1, u64::MAX.into())
                             .map(|n| n as u64)
                     })
                     .transpose()?,
-                f.take("offset_direction").map(|_| offset(f)).transpose()?,
-            );
-            D::Frequency
+                offset: f.take("offset_direction").map(|_| offset(f)).transpose()?,
+            });
         }
         "set_tone" => {
             if f.choice("direction", &["rx", "tx"])? == 0 {
@@ -381,15 +380,14 @@ pub(super) fn decoder(f: &mut Fields<'_>) -> Result<RadioDecoder> {
         }
         "get_setting" => D::GetSetting,
         "set_setting" => {
-            fixed = RadioConstraint::Setting {
+            return Ok(RadioDecoder::Setting {
                 selector: f
                     .take("selector")
                     .map(|_| selector(f, "selector"))
                     .transpose()?,
                 value: f.take("value").map(|_| setting_value(f)).transpose()?,
                 units: setting_units(f)?,
-            };
-            D::SetSetting
+            });
         }
         "start_scan" => D::StartScan,
         "get_memory" => D::Memory,
@@ -405,5 +403,5 @@ pub(super) fn decoder(f: &mut Fields<'_>) -> Result<RadioDecoder> {
         "invoke" => D::Invoke,
         _ => return Err(ActionError::Field("operation")),
     };
-    Ok(RadioDecoder { operation, fixed })
+    Ok(RadioDecoder::Standard(operation))
 }

@@ -67,10 +67,9 @@ fn site_alarm_transition_and_unknown() {
         assert!(state.advance(50, &sample(None)).is_empty());
         assert!(state.advance(100, &sample(Some(trip))).is_empty());
         assert!(state.advance(199, &sample(Some(trip))).is_empty());
-        assert_eq!(
-            state.advance(200, &sample(Some(trip))),
-            vec![AlarmEvent::Trip]
-        );
+        let tripped = state.advance(200, &sample(Some(trip)));
+        assert_eq!(tripped, [AlarmEvent::Trip]);
+        assert_eq!(tripped[0].message_field(), "trip_message");
         assert!(state.advance(300, &sample(None)).is_empty());
         assert!(state.snapshot().active);
         assert!(state.advance(400, &sample(Some(clear))).is_empty());

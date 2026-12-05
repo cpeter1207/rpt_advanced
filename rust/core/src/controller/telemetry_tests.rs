@@ -442,7 +442,7 @@ fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
         CourtesySettings::default(),
     )
     .unwrap();
-    let text = format!("Connected to {}secret", "界".repeat(100));
+    let text = format!("Connected from {}secret", "界".repeat(100));
     let media = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
         .unwrap()
         .with_display_text(&text);
@@ -455,8 +455,8 @@ fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
     assert_eq!(queued.display_text(), None);
     assert_eq!(started.phase, TelemetryPhase::Started);
     let display = started.display_text().unwrap();
-    assert!(display.starts_with("Connected to 界"));
-    assert!(display.len() <= 160);
+    assert!(display.starts_with("Connected from 界"));
+    assert_eq!(display.len(), 159);
     assert!(!display.contains("secret"));
     assert_eq!(finished.display_text(), None);
 
