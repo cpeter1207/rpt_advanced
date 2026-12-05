@@ -500,140 +500,21 @@ mod tests {
     }
     #[test]
     fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog() {
-        use super::test_phone_group::registrar::{header, receive_register, response};
-        use std::{io::ErrorKind, net::UdpSocket};
-
         let product = phone_product();
         let mut host = HostServicesOwner::new(None).unwrap();
         host.install_private(&product);
         let table = host.descriptor();
-        // The descriptor belongs to the live HostServicesOwner for this entire case.
-        let provider = unsafe { table.phone_provider.as_ref() }.unwrap();
-        let begin = provider.begin.unwrap();
-        let poll = provider.poll.unwrap();
-        let cancel = provider.cancel.unwrap();
         let peer_info = table.peer_info.unwrap();
-        let peer_destroy = table.peer_destroy.unwrap();
-        let mut outcome = None;
+        // SAFETY: both callback tables belong to the live frontend through confirmed shutdown.
         unsafe {
-            super::test_phone_group::while_registered(
+            super::test_phone_group::originate_and_release(
                 table.context,
                 table.phone_provider.cast(),
-                |server, registered| {
-                    let authority = server.local_addr().unwrap();
-                    let media = UdpSocket::bind("127.0.0.1:0").unwrap();
-                    outcome = Some(std::thread::scope(|scope| {
-                        let peer = scope.spawn(|| {
-                        let mut wire = [0; 8192];
-                        let (invite, source) = match receive_register(server, &mut wire) {
-                            Ok(received) => received,
-                            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return None,
-                            Err(error) => panic!("registrar did not receive a valid INVITE: {error}"),
-                        };
-                        assert!(invite.starts_with("INVITE "));
-                        assert_eq!(source, registered);
-                        let uri = invite.split_whitespace().nth(1).unwrap();
-                        let (scheme, address) = uri.split_once(':').unwrap();
-                        assert!(scheme.eq_ignore_ascii_case("sip"));
-                        let (user, host) = address.split_once('@').unwrap();
-                        assert_eq!(host.parse::<std::net::SocketAddr>().unwrap(), authority);
-                        // Decode the user exactly once. A literal pound is invalid on the wire.
-                        let mut decoded = Vec::new();
-                        let mut wire_user = user.bytes();
-                        while let Some(byte) = wire_user.next() {
-                            if byte == b'%' {
-                                let mut hex = || char::from(wire_user.next().unwrap()).to_digit(16).unwrap() as u8;
-                                decoded.push((hex() << 4) | hex());
-                            } else {
-                                assert!(byte.is_ascii_digit() || byte == b'*');
-                                decoded.push(byte);
-                            }
-                        }
-                        assert_eq!(decoded, b"18*52#");
-                        let dialog = header(&invite, "Call-ID").to_owned();
-                        let answer = format!("v=0\r\no=test 1 1 IN IP4 127.0.0.1\r\ns=private\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n", media.local_addr().unwrap().port());
-                        let reply = response(&invite, 200, false).replace("Content-Length: 0\r\n\r\n",
-                            &format!("Contact: <sip:recipient@{authority}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()));
-                        server.send_to(reply.as_bytes(), source).unwrap();
-                        let (ack, from) = receive_register(server, &mut wire).unwrap();
-                        assert!(ack.starts_with("ACK "));
-                        assert_eq!(header(&ack, "Call-ID"), dialog);
-                        assert_eq!(from, registered);
-                        let (bye, from) = receive_register(server, &mut wire).unwrap();
-                        assert!(bye.starts_with("BYE "));
-                        assert_eq!(header(&bye, "Call-ID"), dialog);
-                        assert_eq!(from, registered);
-                        server.send_to(response(&bye, 200, false).as_bytes(), from).unwrap();
-                        Some(())
-                    });
-                        let mut call = std::ptr::null_mut();
-                        let target = b"18*52#";
-                        let dial = abi::rptadv_peer_bytes_v1 {
-                            data: target.as_ptr(),
-                            length: target.len(),
-                        };
-                        let mut pending = std::ptr::null_mut();
-                        let mut status = begin(
-                            table.context,
-                            [1u8; 16].as_ptr(),
-                            [2u8; 16].as_ptr(),
-                            7,
-                            dial,
-                            160,
-                            &mut pending,
-                        );
-                        if status == 0 {
-                            assert!(!pending.is_null());
-                            let deadline =
-                                std::time::Instant::now() + std::time::Duration::from_secs(35);
-                            loop {
-                                status =
-                                    poll(table.context, pending, std::ptr::null_mut(), &mut call);
-                                if status != 1 || std::time::Instant::now() >= deadline {
-                                    break;
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(5));
-                            }
-                            cancel(table.context, pending);
-                        }
-                        let metadata = (!call.is_null()).then(|| {
-                            let mut info: abi::rptadv_peer_info_v1 = std::mem::zeroed();
-                            info.struct_size = size_of::<abi::rptadv_peer_info_v1>() as u32;
-                            info.abi_version = 1;
-                            let result = peer_info(table.context, call, &mut info);
-                            peer_destroy(table.context, call);
-                            (result, info.account_generation, info.qso_generation)
-                        });
-                        (status, metadata, peer.join())
-                    }));
-                },
-            );
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-        while !host.private_stopped() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "standalone phone owner did not join"
-            );
-            std::thread::yield_now();
-        }
-        eprintln!("standalone SIP account withdrawn and frontend joined");
-        let (status, metadata, dialog) = outcome.unwrap();
-        let dialog = dialog.unwrap();
-        assert_eq!(
-            status,
-            0,
-            "registered standalone SIP originate returned {status}; wire dialog {}",
-            dialog.is_some()
-        );
-        assert!(
-            dialog.is_some(),
-            "registrar did not settle the same SIP dialog"
-        );
-        assert!(
-            metadata.is_some_and(|(result, account, qso)| result == 0 && account == 7 && qso != 0),
-            "standalone SIP call did not expose the expected ABI1 metadata"
-        );
+                |peer, info| peer_info(table.context, peer, info.cast()),
+                table.peer_destroy.unwrap(),
+                || host.private_stopped(),
+            )
+        };
     }
 }
 

@@ -739,6 +739,39 @@ fn frontend_phone_group_authenticates_and_withdraws_the_actual_sip_socket() {
 }
 
 #[test]
+fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog() {
+    let mut host = crate::services::HostServicesOwner::new();
+    host.install_private(&DESCRIPTOR);
+    let table = host.descriptor();
+    let peer_info = table.peer_info.unwrap();
+    let mut media = None;
+    // SAFETY: both callback tables belong to the live frontend through confirmed shutdown.
+    unsafe {
+        test_phone_group::originate_and_release(
+            table.context,
+            table.phone_provider.cast(),
+            |peer, info| {
+                let ready = table.peer_ready.unwrap();
+                // The peer transfers after ACK submission. The next native observation confirms readiness.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                let established = loop {
+                    let state = ready(table.context, peer);
+                    if state != 0 || std::time::Instant::now() >= deadline {
+                        break state;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
+                media = Some((table.peer_rate.unwrap()(table.context, peer), established));
+                peer_info(table.context, peer, info.cast())
+            },
+            table.peer_destroy.unwrap(),
+            || host.private_stopped(),
+        )
+    };
+    assert_eq!(media, Some((8000, 1)));
+}
+
+#[test]
 fn managed_asterisk_prepares_and_cancels_an_asl_account_before_opening_a_listener() {
     thread_local! { static STAGE: Cell<(bool,bool)> = const {Cell::new((false,false))}; }
     unsafe extern "C" fn authorize(
