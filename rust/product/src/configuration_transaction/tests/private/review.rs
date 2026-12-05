@@ -7,6 +7,12 @@ use rptadv_peer_support::{
 };
 
 fn rejected_public_object(declared_kind: &str, declared_id: &str, config: Value) {
+    let supplied =
+        json!({"id":declared_id,"kind":declared_kind,"configuration":config}).to_string();
+    rejected_public_bytes(&supplied);
+}
+
+fn rejected_public_bytes(supplied: &str) {
     let (fixture, store) = Fixture::new();
     let guard = store.try_edit().unwrap();
     let tx = Transaction::new(&guard, LIMITS);
@@ -18,8 +24,6 @@ fn rejected_public_object(declared_kind: &str, declared_id: &str, config: Value)
         scope: ResourceScope::Site(site),
         kind: ResourceKind::Allstarlink,
     };
-    let supplied =
-        json!({"id":declared_id,"kind":declared_kind,"configuration":config}).to_string();
     let manifest = PublicManifest::new(
         "public".parse().unwrap(),
         "public".parse().unwrap(),
@@ -73,6 +77,15 @@ fn review_container_rejected_before_any_public_install() {
 fn review_declared_identity_checked_before_any_public_install() {
     rejected_public_object("phone-patch", INSTANCE, json!({"credentials":"fixture"}));
     rejected_public_object("allstarlink", RECREATED, json!({}));
+}
+
+#[test]
+fn malformed_registered_objects_never_install_any_part_of_the_batch() {
+    let missing = json!({"id":INSTANCE,"kind":"allstarlink"}).to_string();
+    let wrong_type = json!({"id":INSTANCE,"kind":"allstarlink","configuration":[]}).to_string();
+    for supplied in ["{\"configuration\":", "[]", &missing, &wrong_type] {
+        rejected_public_bytes(supplied);
+    }
 }
 
 /// Raw authoring warnings are value-free. Only the normalized profile enters immutable storage.

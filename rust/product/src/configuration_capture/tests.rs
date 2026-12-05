@@ -313,6 +313,19 @@ fn registered_metadata_is_required_and_optional_paths_count_toward_limits() {
         RegisteredCaptureError::Capture(CaptureError::Limits)
     );
     fs::remove_file(fixture.file(PORT_METADATA)).unwrap();
+    let short_path = CaptureLimits {
+        max_path_bytes: PORT_METADATA.len() - 1,
+        ..LIMITS
+    };
+    let over_limit = capture_registered(&guard, &registry, short_path).unwrap_err();
+    assert_eq!(
+        over_limit,
+        RegisteredCaptureError::Capture(CaptureError::Limits)
+    );
+    assert_eq!(
+        over_limit.to_string(),
+        "working-file capture limit exceeded"
+    );
     assert_eq!(
         capture_registered(&guard, &registry, LIMITS).unwrap_err(),
         RegisteredCaptureError::Capture(CaptureError::Missing)

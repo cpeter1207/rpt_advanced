@@ -1172,6 +1172,29 @@ fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
         );
     }
     assert!(fixture.0.join("manifests/gc-selected.json").exists());
+
+    assert_eq!(command(2, &request, None).unwrap(), resumed);
+    let terminal_receipt = command(1, &request, None).unwrap()["maintenance"].clone();
+    assert_eq!(terminal_receipt["status"], "completed");
+    {
+        let owner = WorkingFiles::open(&fixture.0).unwrap();
+        let guard = owner.try_edit().unwrap();
+        super::super::maintenance::fix1_orphan(&guard, "after-gc");
+    }
+    assert_eq!(
+        command(2, &request, None),
+        Err(MaintenanceError::Conflict),
+        "a completed request must recheck its recorded survivor inventory"
+    );
+    assert_eq!(
+        command(1, &request, None).unwrap()["maintenance"],
+        terminal_receipt,
+    );
+    assert_eq!(
+        fs::read(fixture.0.join(format!("objects/{SITE}/after-gc.json"))).unwrap(),
+        prepared("after-gc").1,
+    );
+    assert!(fixture.0.join("manifests/after-gc.json").exists());
 }
 
 #[test]
