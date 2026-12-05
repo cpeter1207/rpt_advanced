@@ -63,6 +63,7 @@ fn phone_ivr_edits_only_port_announcements_and_preserves_audio_on_interval_chang
 }
 
 fn exercise_phone_ivr(edit_existing: bool) {
+    const MAX_MESSAGES: usize = 3;
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -70,7 +71,16 @@ fn exercise_phone_ivr(edit_existing: bool) {
         "rpt-ivr-review-{}",
         rptadv_peer_support::working_files::transaction::new_identity().unwrap()
     ));
-    let store = Arc::new(VoiceStore::open(directory.join("voice"), Default::default()).unwrap());
+    let store = Arc::new(
+        VoiceStore::open(
+            directory.join("voice"),
+            voice_storage::Limits {
+                max_messages: MAX_MESSAGES,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     let socket = directory.join("accounts");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -467,6 +477,54 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 .samples
                 .is_empty()
         );
+
+        store
+            .deposit(mailbox, mailbox, 48_000, &[0.1; 960], unix_ms())
+            .unwrap();
+        let full = store.list(mailbox, unix_ms()).unwrap();
+        assert_eq!(full.len(), MAX_MESSAGES);
+        keypad(&mut host, &source, &mut now, "2#100#");
+        until(&mut host, &mut now, ready);
+        capture(&mut host, &mut now, 0.45, MAX_MESSAGES);
+        keypad(&mut host, &source, &mut now, "3#");
+        until(&mut host, &mut now, |host| {
+            let session = &host.voice.sessions[&key];
+            matches!(session.stage, Stage::Menu) && session.followup.is_some()
+        });
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap(), full);
+
+        keypad(&mut host, &source, &mut now, "1#1#");
+        until(&mut host, &mut now, inbox);
+        let session = &host.voice.sessions[&key];
+        assert_eq!(session.inbox.len(), 2);
+        let removed = session.inbox[session.index].id;
+        keypad(&mut host, &source, &mut now, "4#");
+        until(&mut host, &mut now, inbox);
+        let retained: Vec<_> = full
+            .into_iter()
+            .filter(|entry| entry.id != removed)
+            .collect();
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap(), retained);
+        let session = &host.voice.sessions[&key];
+        assert_eq!(session.inbox.len(), 1);
+        assert!(session.inbox[session.index].unread);
+
+        keypad(&mut host, &source, &mut now, "*0#*0#2#100#");
+        until(&mut host, &mut now, ready);
+        capture(&mut host, &mut now, 0.5, MAX_MESSAGES - 1);
+        keypad(&mut host, &source, &mut now, "3#");
+        until(&mut host, &mut now, |host| {
+            matches!(host.voice.sessions[&key].stage, Stage::Menu)
+                && store.list(mailbox, unix_ms()).unwrap().len() == MAX_MESSAGES
+        });
+        let final_inbox = store.list(mailbox, unix_ms()).unwrap();
+        assert!(retained.iter().all(|entry| final_inbox.contains(entry)));
+        assert!(
+            final_inbox
+                .iter()
+                .any(|entry| entry.unread && !retained.contains(entry))
+        );
+        assert!(!reply.phone_media_allowed());
         assert!(host.fixture_stop(now.now_ms));
     });
     drop(store);
