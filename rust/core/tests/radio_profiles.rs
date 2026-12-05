@@ -508,6 +508,232 @@ fn unavailable_serial_acquisition_falls_back_to_domain_correct_inherited_squelch
 }
 
 #[test]
+fn emphasis_accepts_the_maximum_corner_and_inherits_after_an_invalid_override() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    for (corner, accepted) in [(500.0, true), (501.0, false), (0.0, false)] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::RxAudio,
+                    Some(json!({"deemphasis":{"corner_hz":250.0}})),
+                ),
+                (
+                    false,
+                    Kind::TxAudio,
+                    Some(json!({"preemphasis":{"corner_hz":290.0}})),
+                ),
+                (
+                    true,
+                    Kind::RxAudio,
+                    Some(json!({"deemphasis":{"enabled":true,"corner_hz":corner}})),
+                ),
+                (
+                    true,
+                    Kind::TxAudio,
+                    Some(json!({"preemphasis":{"enabled":true,"corner_hz":corner}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let radio = profiles.port(id(2)).unwrap();
+                assert!(radio.rx_audio.deemphasis.enabled);
+                assert!(radio.tx_audio.preemphasis.enabled);
+                assert_eq!(
+                    radio.rx_audio.deemphasis.corner_hz,
+                    if accepted { corner } else { 250.0 }
+                );
+                assert_eq!(
+                    radio.tx_audio.preemphasis.corner_hz,
+                    if accepted { corner } else { 290.0 }
+                );
+                let affected = profiles
+                    .warnings()
+                    .iter()
+                    .map(|warning| {
+                        assert_eq!(warning.warning, ResourceWarning::InvalidValue("corner_hz"));
+                        warning.resource.id
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(affected, if accepted { vec![] } else { vec![id(5), id(6)] });
+            },
+        );
+    }
+}
+
+#[test]
+fn keyboard_squelch_resolves_inherited_scancodes_with_a_known_device() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::SignalSource};
+
+    let keyboard = Some("/dev/input/by-id/fixture-cos-event-kbd");
+    for (device, inherited, authored, expected, warning) in [
+        (keyboard, Some(33), None, Some(33), None),
+        (keyboard, Some(33), Some(0x2ff), Some(0x2ff), None),
+        (
+            keyboard,
+            Some(33),
+            Some(0x300),
+            Some(33),
+            Some((5, "scancode")),
+        ),
+        (None, Some(33), None, None, Some((4, "source"))),
+        (keyboard, None, None, None, Some((4, "scancode"))),
+    ] {
+        let mut site = json!({"squelch":{"source":"key_down"}});
+        if let Some(code) = inherited {
+            site["squelch"]["scancode"] = json!(code);
+        }
+        let mut local = json!({"squelch":{"level":640}});
+        if let Some(code) = authored {
+            local["squelch"]["scancode"] = json!(code);
+        }
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Interface,
+                    device.map(|device| json!({"keyboard":{"device":device}})),
+                ),
+                (false, Kind::RxSignaling, Some(site)),
+                (true, Kind::RxSignaling, Some(local)),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let radio = profiles.port(id(2)).unwrap();
+                assert_eq!(radio.interface.keyboard_device.as_deref(), device);
+                let carrier = &radio.signals.rx.squelch;
+                assert_eq!(carrier.level, 640);
+                assert_eq!(carrier.binding.scancode, expected);
+                assert!(carrier.binding.pins.is_empty());
+                assert_eq!(
+                    carrier.binding.source,
+                    if expected.is_some() {
+                        SignalSource::KeyDown
+                    } else {
+                        SignalSource::Dsp
+                    }
+                );
+                let warnings = profiles
+                    .warnings()
+                    .iter()
+                    .map(|warning| (warning.resource.id, warning.warning))
+                    .collect::<Vec<_>>();
+                let expected_warnings = warning
+                    .into_iter()
+                    .map(|(owner, field)| (id(owner), ResourceWarning::InvalidValue(field)))
+                    .collect::<Vec<_>>();
+                assert_eq!(warnings, expected_warnings);
+            },
+        );
+    }
+}
+
+#[test]
+fn sphusb_retains_reserved_signal_pins_after_invalid_port_overrides() {
+    use rpt_advanced_core::config::resources::{
+        ResourceWarning,
+        profiles::radio::{GpioMode, SignalSource},
+    };
+
+    with_port(
+        &[
+            (
+                false,
+                Kind::Interface,
+                Some(json!({"gpio":{"wiring_profile":"sphusb"}})),
+            ),
+            (
+                false,
+                Kind::RxSignaling,
+                Some(json!({
+                    "squelch":{"source":"radio_interface_gpio","pin":[3]},
+                    "ctcss":{"source":"radio_interface_gpio","pin":[2],"enabled":true}
+                })),
+            ),
+            (
+                false,
+                Kind::TxSignaling,
+                Some(json!({
+                    "ptt":{"source":"radio_interface_gpio","pin":["4"]},
+                    "ctcss":{"enabled":true,"source":"external","output":{"source":"radio_interface_gpio","pin":[1],"inverted":true}}
+                })),
+            ),
+            (
+                true,
+                Kind::RxSignaling,
+                Some(json!({"squelch":{"source":"parallel","pin":[1]},"ctcss":{"pin":[6]}})),
+            ),
+            (true, Kind::TxSignaling, Some(json!({"ptt":{"pin":[3]}}))),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let radio = profiles.port(id(2)).unwrap();
+            let encoder = radio.signals.tx.ctcss.output.as_ref().unwrap();
+            for (binding, pin) in [
+                (&radio.signals.rx.squelch.binding, 3),
+                (&radio.signals.rx.ctcss.binding, 2),
+                (&radio.signals.tx.ptt, 4),
+                (encoder, 1),
+            ] {
+                assert_eq!(binding.source, SignalSource::SoundChipGpio);
+                assert_eq!(binding.pins, [pin]);
+                assert!(binding.serial_pins().next().is_none());
+            }
+            assert_eq!(radio.interface.gpio.pins[0], GpioMode::High);
+            let invalid = profiles
+                .warnings()
+                .iter()
+                .map(|warning| {
+                    assert_eq!(warning.warning, ResourceWarning::InvalidValue("pin"));
+                    warning.resource.id
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(invalid, [id(6), id(6), id(7)]);
+        },
+    );
+}
+
+#[test]
+fn signal_bindings_ignore_unneeded_input_pins_and_require_owned_encoder_outputs() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::SignalSource};
+
+    with_port(
+        &[
+            (
+                false,
+                Kind::RxSignaling,
+                Some(json!({"ctcss":{"source":"external","enabled":true}})),
+            ),
+            (true, Kind::RxSignaling, Some(json!({"ctcss":{"pin":[2]}}))),
+            (
+                true,
+                Kind::TxSignaling,
+                Some(json!({
+                    "ctcss":{"source":"external","output":{"source":"parallel"}},
+                    "dcs":{"output":{"inverted":true}}
+                })),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let radio = profiles.port(id(2)).unwrap();
+            assert!(radio.signals.rx.ctcss.enabled);
+            let decoder = &radio.signals.rx.ctcss.binding;
+            assert_eq!(decoder.source, SignalSource::External);
+            assert!(decoder.pins.is_empty());
+            assert!(radio.signals.tx.ctcss.output.is_none());
+            assert!(radio.signals.tx.dcs.output.is_none());
+            let [warning] = profiles.warnings() else {
+                panic!("only the incomplete parallel output should warn");
+            };
+            assert_eq!(warning.resource.id, id(5));
+            assert_eq!(warning.warning, ResourceWarning::InvalidValue("pin"));
+        },
+    );
+}
+
+#[test]
 fn enabled_ports_cannot_claim_the_same_exact_sound_card() {
     assert_shared_interface_conflict(
         json!({"audio":{"device_identifier":"shared ; serial"}}),
