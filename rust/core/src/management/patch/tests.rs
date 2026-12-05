@@ -357,6 +357,102 @@ fn explicit_secrets_in_parent_replacements_are_extracted_but_omission_preserves(
 }
 
 #[test]
+fn draft_operand_placeholders_follow_sequential_parent_edits() {
+    let base = json!({"configuration":{"enabled":true}});
+    let staged = stage_draft_patch(
+        &base,
+        br#"[
+            {"op":"add","path":"/configuration/proxy","value":{}},
+            {"op":"replace","path":"/configuration/proxy/password","value":"first"},
+            {"op":"remove","path":"/configuration/proxy"},
+            {"op":"replace","path":"/configuration","value":{"proxy":{},"enabled":false}},
+            {"op":"replace","path":"/configuration/proxy/password","value":"last"}
+        ]"#,
+        &ACCOUNT,
+        LIMITS,
+    )
+    .unwrap();
+    assert_eq!(
+        staged.authoring,
+        json!({"configuration":{"proxy":{},"enabled":false}})
+    );
+    let [direct, nested] = staged.private_edits.as_slice() else {
+        panic!("expected one removal and one replacement");
+    };
+    assert_eq!((direct.slot, nested.slot), (0, 1));
+    assert!(matches!(direct.change, PrivateChange::Remove));
+    let PrivateChange::Set(value) = &nested.change else {
+        panic!("expected the later explicit value");
+    };
+    assert_eq!(value.as_json(), br#""last""#);
+    assert_eq!(base, json!({"configuration":{"enabled":true}}));
+
+    let missing = stage_draft_patch(
+        &base,
+        br#"[
+            {"op":"replace","path":"/configuration","value":{"enabled":false}},
+            {"op":"replace","path":"/configuration/proxy/password","value":"not-installed"}
+        ]"#,
+        &ACCOUNT,
+        LIMITS,
+    )
+    .unwrap_err();
+    assert_eq!(missing, error(PatchErrorKind::Path, 1));
+    assert_eq!(missing.to_string(), "JSON Patch Path at operation 1");
+    assert_eq!(
+        account(&base, "[]").unwrap_err().to_string(),
+        "JSON Patch Authoring"
+    );
+}
+
+#[test]
+fn profile_uses_the_same_array_policy_for_replacement_and_patch() {
+    fn public_proxy(path: &Pointer, value: &BorrowedValue<'_>) -> bool {
+        path.as_str() == "/configuration/proxy"
+            && public_value(value, LIMITS).is_ok_and(|value| !contains_member(&value, "password"))
+    }
+
+    let base = json!({"configuration":{"proxy":{},"enabled":true}});
+    let body = br#"{"configuration":{"proxy":[{"label":"test"}]}}"#;
+    let staged = stage_profile_replacement(body, &ACCOUNT, LIMITS, Some(public_proxy)).unwrap();
+    assert_eq!(
+        staged.authoring,
+        json!({"configuration":{"proxy":[{"label":"test"}]}})
+    );
+    assert!(staged.private_edits.is_empty());
+    assert_eq!(
+        stage_replacement(body, &ACCOUNT, LIMITS).unwrap_err(),
+        PatchError {
+            kind: PatchErrorKind::Forbidden,
+            operation: None
+        }
+    );
+
+    let patch = br#"[
+        {"op":"replace","path":"/configuration/proxy","value":[{"label":"test"}]},
+        {"op":"test","path":"/configuration/proxy/0/label","value":"test"},
+        {"op":"copy","from":"/configuration/enabled","path":"/configuration/proxy/-"},
+        {"op":"remove","path":"/configuration/proxy/0"},
+        {"op":"replace","path":"/configuration/proxy","value":{"label":"restored"}}
+    ]"#;
+    let staged = stage_profile_patch(&base, patch, &ACCOUNT, LIMITS, public_proxy).unwrap();
+    assert_eq!(
+        staged.authoring,
+        json!({"configuration":{"proxy":{"label":"restored"},"enabled":true}})
+    );
+    assert!(staged.private_edits.is_empty());
+    let invalid = br#"[
+        {"op":"replace","path":"/configuration/proxy","value":[]},
+        {"op":"add","path":"/configuration/proxy/-","value":{"password":null}}
+    ]"#;
+    assert_eq!(
+        stage_profile_patch(&base, invalid, &ACCOUNT, LIMITS, public_proxy).unwrap_err(),
+        error(PatchErrorKind::Forbidden, 1)
+    );
+    assert_eq!(base, json!({"configuration":{"proxy":{},"enabled":true}}));
+}
+
+#[test]
 fn enforces_request_operation_pointer_numeric_and_intermediate_stage_limits() {
     let base = json!({"x":[1]});
     for (body, limits, operation) in [

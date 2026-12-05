@@ -232,52 +232,34 @@ fn patch_slots(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut policy = Paths::parse(policy).map_err(request_error)?;
-    policy.allow_array = allow_array;
+    let policy = Paths::parse(policy, allow_array).map_err(request_error)?;
     policy
         .validate_authoring(authoring, replace_operands)
         .map_err(request_error)?;
     check_stage(authoring, limits).map_err(request_error)?;
     let mut stage = authoring.clone();
-    policy.seed_slots(&mut stage);
+    for slot in &policy.secret_slots {
+        seed_placeholder(&mut stage, slot);
+    }
     check_stage(&stage, limits).map_err(request_error)?;
     let mut edits = vec![None; policy.secret_slots.len()];
     for (index, op) in operations.into_iter().enumerate() {
-        if replace_operands
-            && matches!(
-                op.action,
-                Action::Add(_) | Action::Replace(_) | Action::Remove
-            )
-        {
+        let mut reseed = Vec::new();
+        let installs_parent = matches!(op.action, Action::Add(_) | Action::Replace(_));
+        if replace_operands && (installs_parent || matches!(op.action, Action::Remove)) {
             for (i, slot) in policy.secret_slots.iter().enumerate() {
                 if *slot != &*op.path && slot.starts_with(&op.path) {
                     edits[i] = Some(PendingEdit::Remove);
+                    if installs_parent {
+                        reseed.push(*slot);
+                    }
                 }
             }
         }
-        let enclosed =
-            if replace_operands && matches!(op.action, Action::Add(_) | Action::Replace(_)) {
-                policy
-                    .secret_slots
-                    .iter()
-                    .filter(|slot| **slot != &*op.path && slot.starts_with(&op.path))
-                    .copied()
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
         op.apply(&mut stage, &policy, limits, &mut edits)
             .map(|()| {
-                for slot in enclosed {
-                    let (parent, name) = slot.split_back().expect("validated operand");
-                    if let Some(fields) = stage
-                        .pointer_mut(parent.as_str())
-                        .and_then(Value::as_object_mut)
-                    {
-                        fields
-                            .entry(name.decoded().into_owned())
-                            .or_insert(Value::Null);
-                    }
+                for slot in reseed {
+                    seed_placeholder(&mut stage, slot);
                 }
             })
             .and_then(|()| check_stage(&stage, limits))
@@ -314,8 +296,7 @@ pub fn stage_profile_replacement(
         return Err(error(PatchErrorKind::Limit));
     }
     let value = rptadv_json::decode_borrowed(input).map_err(|_| error(PatchErrorKind::Syntax))?;
-    let mut paths = Paths::parse(policy).map_err(error)?;
-    paths.allow_array = allow_array;
+    let paths = Paths::parse(policy, allow_array).map_err(error)?;
     let mut edits = vec![None; paths.secret_slots.len()];
     let stage = paths
         .project(&value, Pointer::root(), limits, &mut edits)
@@ -324,15 +305,23 @@ pub fn stage_profile_replacement(
     Ok(finish(stage, &paths, edits))
 }
 
+fn seed_placeholder(stage: &mut Value, slot: &Pointer) {
+    let (parent, name) = slot.split_back().expect("validated secret member");
+    if let Some(Value::Object(fields)) = stage.pointer_mut(parent.as_str()) {
+        fields
+            .entry(name.decoded().into_owned())
+            .or_insert(Value::Null);
+    }
+}
+
 fn finish(
     mut stage: Value,
     policy: &Paths<'_>,
     edits: Vec<Option<PendingEdit<'_>>>,
 ) -> StagedPatch {
     for slot in &policy.secret_slots {
-        if let Some((parent, name)) = slot.split_back()
-            && let Some(Value::Object(fields)) = stage.pointer_mut(parent.as_str())
-        {
+        let (parent, name) = slot.split_back().expect("validated secret member");
+        if let Some(Value::Object(fields)) = stage.pointer_mut(parent.as_str()) {
             fields.remove(name.decoded().as_ref());
         }
     }
@@ -369,7 +358,10 @@ struct Paths<'a> {
 }
 
 impl<'a> Paths<'a> {
-    fn parse(policy: &PatchPolicy<'a>) -> Result<Self, PatchErrorKind> {
+    fn parse(
+        policy: &PatchPolicy<'a>,
+        allow_array: Option<IgnoreMalformed>,
+    ) -> Result<Self, PatchErrorKind> {
         let parse = |paths: &'a [&'a str]| {
             paths
                 .iter()
@@ -377,7 +369,7 @@ impl<'a> Paths<'a> {
                 .collect::<Result<Vec<_>, _>>()
         };
         let paths = Self {
-            allow_array: None,
+            allow_array,
             writable: parse(policy.writable)?,
             server_owned: parse(policy.server_owned)?,
             secret_slots: parse(policy.secret_slots)?,
@@ -433,18 +425,6 @@ impl<'a> Paths<'a> {
                     self.authoring_fields(child, &child_path)
                 })
         })
-    }
-
-    fn seed_slots(&self, stage: &mut Value) {
-        for path in &self.secret_slots {
-            let (parent, name) = path.split_back().expect("validated secret member");
-            if let Some(fields) = stage
-                .pointer_mut(parent.as_str())
-                .and_then(Value::as_object_mut)
-            {
-                fields.insert(name.decoded().into_owned(), Value::Null);
-            }
-        }
     }
 
     fn writable_at(&self, path: &Pointer) -> bool {
