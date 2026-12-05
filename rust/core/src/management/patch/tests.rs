@@ -65,6 +65,7 @@ fn allows_root_operations_and_object_keys_that_resemble_array_indices() {
     let patched = stage(
         &json!({"old": 1}),
         r#"[
+        {"op":"move","from":"","path":""},
         {"op":"replace","path":"","value":{"01":1,"-":2,"":3}},
         {"op":"test","path":"","value":{"":3,"-":2,"01":1}},
         {"op":"move","from":"/01","path":"/010"},
@@ -219,6 +220,8 @@ fn scopes_paths_and_checks_server_owned_fields_inside_replacements() {
         r#"{"op":"test","path":"/_links","value":null}"#,
         r#"{"op":"test","path":"/configuration/id","value":null}"#,
         r#"{"op":"add","path":"/configuration/id","value":7}"#,
+        r#"{"op":"remove","path":"/configuration/id"}"#,
+        r#"{"op":"remove","path":"/configuration"}"#,
         r#"{"op":"replace","path":"","value":{"configuration":{},"meta":null}}"#,
         r#"{"op":"add","path":"/configuration","value":{"id":null}}"#,
         r#"{"op":"replace","path":"","value":{"rogue":null}}"#,
@@ -523,6 +526,100 @@ fn enforces_request_operation_pointer_numeric_and_intermediate_stage_limits() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn trusted_policy_rejects_ambiguous_or_unwritable_authoring() {
+    let base = json!({"configuration":{"proxy":{}}});
+    for slots in [
+        &[""][..],
+        &["/unrelated/password"],
+        &["/configuration/id"],
+        &["/configuration/proxy/password", "/configuration/proxy"],
+        &["/configuration/~2"],
+    ] {
+        let policy = PatchPolicy {
+            secret_slots: slots,
+            ..ACCOUNT
+        };
+        assert_eq!(
+            stage_patch(&base, b"[]", &policy, LIMITS).unwrap_err().kind,
+            PatchErrorKind::Authoring
+        );
+    }
+    let array_authoring = json!({"rows":[{}]});
+    for (server_owned, secret_slots) in [
+        (&["/rows/0/id"][..], &[][..]),
+        (&[][..], &["/rows/0/password"][..]),
+    ] {
+        let policy = PatchPolicy {
+            server_owned,
+            secret_slots,
+            ..PUBLIC
+        };
+        assert_eq!(
+            stage_patch(&array_authoring, b"[]", &policy, LIMITS)
+                .unwrap_err()
+                .kind,
+            PatchErrorKind::Authoring
+        );
+    }
+    for authoring in [
+        json!({"configuration":{"proxy":{}},"unrelated":false}),
+        json!({"configuration":{"proxy":{},"id":null}}),
+        json!({"configuration":{"proxy":false}}),
+        json!(null),
+    ] {
+        assert_eq!(
+            account(&authoring, "[]").unwrap_err().kind,
+            PatchErrorKind::Authoring
+        );
+    }
+}
+
+#[test]
+fn validates_replacement_and_writer_bounds_without_leaking_private_values() {
+    use std::io::{ErrorKind, Write};
+
+    assert_eq!(
+        stage_replacement(
+            b"{}",
+            &PUBLIC,
+            PatchLimits {
+                request_bytes: 1,
+                ..LIMITS
+            }
+        )
+        .unwrap_err()
+        .kind,
+        PatchErrorKind::Limit
+    );
+    assert_eq!(
+        stage_patch(
+            &json!({"level":121}),
+            b"[]",
+            &PUBLIC,
+            PatchLimits {
+                number_bytes: 2,
+                ..LIMITS
+            }
+        )
+        .unwrap_err()
+        .kind,
+        PatchErrorKind::Limit
+    );
+    let token = rptadv_json::decode_borrowed(br#""discard-me""#).unwrap();
+    for private in [
+        PrivateValue::from_token(&token),
+        PrivateValue::from_string("discard-me").unwrap(),
+    ] {
+        assert_eq!(private.as_json(), br#""discard-me""#);
+        assert_eq!(format!("{private:?}"), "PrivateValue(..)");
+    }
+    let mut writer = ByteBudget(2);
+    writer.write_all(b"xx").unwrap();
+    writer.flush().unwrap();
+    assert_eq!(writer.write(b"x").unwrap_err().kind(), ErrorKind::WriteZero);
 }
 
 #[test]

@@ -676,13 +676,7 @@ impl<'a> Operation<'a> {
 }
 
 fn string_token(value: &BorrowedValue<'_>) -> Result<String, PatchErrorKind> {
-    if value.raw().starts_with('"')
-        && let Value::String(text) = decode_scalar(value)?
-    {
-        Ok(text)
-    } else {
-        Err(PatchErrorKind::Syntax)
-    }
+    serde_json::from_str(value.raw()).map_err(|_| PatchErrorKind::Syntax)
 }
 
 fn parse_pointer(
