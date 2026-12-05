@@ -274,6 +274,55 @@ mod tests {
         assert_eq!(runtime.stop(), Ok(()));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_drains_a_retained_start_failure_and_honors_active_service_exit() {
+        use crate::foreground::ForegroundError;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static STOPS: AtomicUsize = AtomicUsize::new(0);
+        static POLLS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn stop_after_retry() -> i32 {
+            if STOPS.fetch_add(1, Ordering::Relaxed) == 0 {
+                return -1;
+            }
+            0
+        }
+
+        extern "C" fn request_restart() -> u32 {
+            POLLS.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+
+        let stop = AtomicBool::new(false);
+        let reload = AtomicBool::new(false);
+        for started in [false, true] {
+            STOPS.store(0, Ordering::Relaxed);
+            POLLS.store(0, Ordering::Relaxed);
+            let runtime = ProductRuntime {
+                service_request: Some(request_restart),
+                reload: reject,
+                reload_poll: reject,
+                stop: stop_after_retry,
+                host: Some(HostServicesOwner::new(None).unwrap()),
+                providers: None,
+                product_stopped: false,
+            };
+            let result = crate::foreground::supervise(runtime, started, &stop, &reload);
+            if started {
+                assert_eq!(result.unwrap(), 75.into());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ForegroundError::Runtime(RuntimeError::Start))
+                ));
+            }
+            assert_eq!(STOPS.load(Ordering::Relaxed), 2);
+            assert_eq!(POLLS.load(Ordering::Relaxed), usize::from(started));
+        }
+    }
+
     unsafe extern "C" fn allow_registration_fixture(
         _: *const abi::rptadv_incoming_peer_v1,
         _: *mut c_void,

@@ -50,18 +50,29 @@ pub fn run_managed(path: &Path) -> Result<std::process::ExitCode, ForegroundErro
     let provisioning = rptadv_peer_support::working_files::read_service_provisioning(path)
         .map_err(|e| ForegroundError::Configuration(e.to_string()))?;
     install_signal_handlers()?;
-    let (mut runtime, started) = crate::runtime::ProductRuntime::start_management(&provisioning)
+    let (runtime, started) = crate::runtime::ProductRuntime::start_management(&provisioning)
         .map_err(ForegroundError::Runtime)?;
-    let mut exit = std::process::ExitCode::SUCCESS;
-    if started {
+    supervise(runtime, started, &STOP, &RELOAD)
+}
+
+/// Process the active runtime and drain retained owners before reporting the exit.
+#[cfg(target_os = "linux")]
+pub(crate) fn supervise(
+    mut runtime: crate::runtime::ProductRuntime,
+    started: bool,
+    stop: &AtomicBool,
+    reload: &AtomicBool,
+) -> Result<std::process::ExitCode, ForegroundError> {
+    let result = if started {
         eprintln!("rpt-advanced management service started");
+        let mut exit = std::process::ExitCode::SUCCESS;
         let mut pending = false;
-        while !STOP.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Acquire) {
             if let Some(requested) = runtime.service_exit() {
                 exit = requested;
                 break;
             }
-            if pending || RELOAD.swap(false, Ordering::AcqRel) {
+            if pending || reload.swap(false, Ordering::AcqRel) {
                 match runtime.working_reload(pending) {
                     Ok(next) => pending = next,
                     Err(error) => {
@@ -72,19 +83,18 @@ pub fn run_managed(path: &Path) -> Result<std::process::ExitCode, ForegroundErro
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-    // The product may have accepted callbacks before an unconfirmed startup
-    // failure. DSO/context ownership survives each unsuccessful drain attempt.
-    while runtime.stop().is_err() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if started {
         Ok(exit)
     } else {
         Err(ForegroundError::Runtime(
             crate::runtime::RuntimeError::Start,
         ))
+    };
+    // The product may have accepted callbacks before an unconfirmed startup
+    // failure. DSO/context ownership survives each unsuccessful drain attempt.
+    while runtime.stop().is_err() {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    result
 }
 
 #[cfg(target_os = "linux")]
