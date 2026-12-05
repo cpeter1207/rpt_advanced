@@ -31,6 +31,8 @@ impl std::fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+type ServiceRequestReader = unsafe extern "C" fn() -> u32;
+
 /// Running product and host context. Product stop precedes host/provider release.
 pub struct ProductRuntime {
     reload: unsafe extern "C" fn() -> i32,
@@ -39,7 +41,19 @@ pub struct ProductRuntime {
     host: Option<HostServicesOwner>,
     providers: Option<Box<crate::providers::ProviderSet>>,
     product_stopped: bool,
-    service_request: Option<unsafe extern "C" fn() -> u32>,
+    service_request: Option<ServiceRequestReader>,
+}
+
+/// Enable ingress only after a confirmed startup. A partial failure still owns its callbacks.
+fn complete_start(
+    status: i32,
+    ready: impl FnOnce() -> Option<ServiceRequestReader>,
+) -> Result<(bool, Option<ServiceRequestReader>), RuntimeError> {
+    match status {
+        0 => Ok((true, ready())),
+        -2 => Ok((false, None)),
+        _ => Err(RuntimeError::Start),
+    }
 }
 
 impl ProductRuntime {
@@ -89,20 +103,16 @@ impl ProductRuntime {
                 provisioning.len(),
             )
         };
-        if !matches!(status, 0 | -2) {
-            return Err(RuntimeError::Start);
-        }
-        if status == 0 {
+        let (started, service_request) = complete_start(status, || {
             host.open_asl();
-        }
-        let service_request = if status == 0
-            && std::env::var_os("RPT_ADVANCED_SERVICE_ACTIONS").as_deref()
+            if std::env::var_os("RPT_ADVANCED_SERVICE_ACTIONS").as_deref()
                 == Some(std::ffi::OsStr::new("1"))
-        {
-            providers.service_request_reader()
-        } else {
-            None
-        };
+            {
+                providers.service_request_reader()
+            } else {
+                None
+            }
+        })?;
         Ok((
             Self {
                 service_request,
@@ -113,7 +123,7 @@ impl ProductRuntime {
                 providers: Some(providers),
                 product_stopped: false,
             },
-            status == 0,
+            started,
         ))
     }
 
@@ -225,6 +235,35 @@ mod tests {
         ] {
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    #[test]
+    fn only_confirmed_startup_enables_ingress_and_retains_the_service_reader() {
+        use std::cell::Cell;
+
+        extern "C" fn request() -> u32 {
+            1
+        }
+
+        let ready_calls = Cell::new(0);
+        let ready = || -> Option<ServiceRequestReader> {
+            ready_calls.set(ready_calls.get() + 1);
+            Some(request)
+        };
+        let (started, reader) = complete_start(-2, ready).unwrap();
+        assert!(!started);
+        assert!(reader.is_none());
+        assert!(matches!(
+            complete_start(-1, ready),
+            Err(RuntimeError::Start)
+        ));
+        assert_eq!(ready_calls.get(), 0);
+
+        let (started, reader) = complete_start(0, ready).unwrap();
+        assert!(started);
+        // SAFETY: the retained reader is the test callback, which takes no arguments.
+        assert_eq!(unsafe { reader.unwrap()() }, 1);
+        assert_eq!(ready_calls.get(), 1);
     }
 
     #[test]
