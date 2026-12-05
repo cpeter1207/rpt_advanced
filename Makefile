@@ -347,7 +347,8 @@ integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixtu
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_rust_asterisk_lifecycle.py
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_asterisk_integration.py
 	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_link_integration.py
-	$(TEST_ENV) CC="$(CC)" python3 $(NATIVE_REVIEW_TEST) \
+	$(TEST_ENV) CC="$(CC)" RPTADV_TEST_OPERATOR_CLI="$(RUST_OUTPUT)/rpt-advanced-cli" \
+		python3 $(NATIVE_REVIEW_TEST) \
 		"$(CURDIR)/build/rpt-advanced" --cargo "$(CARGO)" $(if $(filter coverage-integration,$@),--release)
 
 dist: | build

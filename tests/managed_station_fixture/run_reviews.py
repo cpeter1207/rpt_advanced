@@ -15,6 +15,7 @@ from pathlib import Path
 REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
 MANAGED_CASE = "standalone-managed"
 TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
+MAINTENANCE_CASE = "native-maintenance-session"
 CASES = (
     MANAGED_CASE,
     "standalone-managed-asl-activation",
@@ -136,6 +137,7 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
         build_providers(providers)
         work = stage / "work"
         work.mkdir(mode=0o700)
+        cli = os.environ.get("RPTADV_TEST_OPERATOR_CLI")
         privilege = []
         if os.geteuid() == 0:
             checkout = SOURCES.parent.parent.stat()
@@ -160,6 +162,8 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
             ]
             if adapters := os.environ.get("RPT_ADVANCED_LIBDIR"):
                 paths.append(("-x", Path(adapters)))
+            if cli and not isolated_echo:
+                paths.append(("-x", Path(cli)))
             for mode, path in paths:
                 if subprocess.run(
                     [*privilege, "test", mode, path], check=False
@@ -201,6 +205,8 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
         try:
             statuses = []
             cases = ("standalone-managed-direct-echo",) if isolated_echo else CASES
+            if cli and not isolated_echo:
+                cases += (MAINTENANCE_CASE,)
             for case in cases:
                 print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}

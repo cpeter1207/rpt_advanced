@@ -66,11 +66,22 @@ def request(c, method, path, status, body=None, conditional=None):
         )
     if conditional:
         headers[conditional[0]] = conditional[1]
-    c.request(method, path, json.dumps(body) if body is not None else None, headers)
-    out = c.getresponse()
-    doc = json.loads(out.read())
-    assert out.status == status, (method, path, status, out.status, doc)
-    return doc, out.getheader("ETag")
+    deadline = time.monotonic() + 3
+    operation = method == "PUT" and path.startswith(api + "/operations/")
+    while True:
+        c.request(method, path, json.dumps(body) if body is not None else None, headers)
+        out = c.getresponse()
+        doc = json.loads(out.read())
+        if out.status == status:
+            return doc, out.getheader("ETag")
+        # A busy writer can defer an operation. Its request identity makes this replay safe.
+        assert (
+            operation
+            and out.status == 503
+            and doc.get("error") == "unavailable"
+            and time.monotonic() < deadline
+        ), (method, path, status, out.status, doc)
+        time.sleep(0.02)
 
 
 one, two = connect(), connect()
