@@ -98,20 +98,20 @@ impl Notices {
             }) {
                 let key = (port, mailbox.binding.id);
                 keys.insert(key);
-                let slot = self.ports.entry(key).or_insert_with(|| Notice {
+                let notice = || Notice {
                     callsign: mailbox.callsign.clone(),
                     every,
                     next: now.saturating_add(every),
                     pending: None,
-                });
-                if slot.every != every || slot.callsign != mailbox.callsign {
-                    *slot = Notice {
-                        callsign: mailbox.callsign.clone(),
-                        every,
-                        next: now.saturating_add(every),
-                        pending: None,
-                    };
-                }
+                };
+                self.ports
+                    .entry(key)
+                    .and_modify(|slot| {
+                        if slot.every != every || slot.callsign != mailbox.callsign {
+                            *slot = notice();
+                        }
+                    })
+                    .or_insert_with(notice);
             }
         }
         self.ports.retain(|key, _| keys.contains(key));
@@ -233,23 +233,35 @@ mod tests {
 
     const OWNER: &str = "d9b08a5d-d8e7-4dc7-a429-fc1cb9081180";
 
-    struct TestClip;
+    struct TestClip(mpsc::Sender<&'static str>);
     impl PcmStreamReader for TestClip {
+        fn start(&mut self) {
+            self.0.send("start").unwrap();
+        }
         fn render(&mut self, output: &mut [f32]) -> PcmRead {
             output[0] = 0.1;
             PcmRead::Samples(1)
+        }
+        fn select_morse_fallback(&mut self) -> MorseSwitch {
+            self.0.send("fallback").unwrap();
+            MorseSwitch::Selected
+        }
+        fn cancel(&mut self) {
+            self.0.send("cancel").unwrap();
         }
     }
 
     #[test]
     fn an_unread_count_change_retires_unplayed_audio_including_a_zero_count() {
         let clock = Arc::new(AtomicUsize::new(2));
+        let (events, observed) = mpsc::channel();
         let mut clip = CurrentCount {
-            source: Box::new(TestClip),
+            source: Box::new(TestClip(events)),
             clock: clock.clone(),
             count: 2,
             started: false,
         };
+        clip.start();
         clock.store(0, Ordering::Release);
         let mut output = [0.0];
         assert_eq!(clip.render(&mut output), PcmRead::Failed);
@@ -258,6 +270,12 @@ mod tests {
         assert_eq!(clip.render(&mut output), PcmRead::Samples(1));
         clock.store(3, Ordering::Release);
         assert_eq!(clip.render(&mut output), PcmRead::Samples(1));
+        assert_eq!(clip.select_morse_fallback(), MorseSwitch::Selected);
+        clip.cancel();
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            ["start", "fallback", "cancel"]
+        );
     }
 
     #[test]
@@ -330,6 +348,12 @@ mod tests {
         notices.refresh_schedule(configuration(9_000, false).runtime(), 50);
         assert_eq!(notices.ports.len(), 1);
         assert_eq!(notices.ports[&(local, all)].next, 7_010);
+        let mut unfinished = Arc::clone(initial.runtime());
+        drop(initial);
+        let unfinished = Arc::get_mut(&mut unfinished).unwrap();
+        unfinished.scopes.remove(&site);
+        notices.refresh_schedule(unfinished, 60);
+        assert!(notices.ports.is_empty());
     }
 
     #[test]
@@ -389,16 +413,19 @@ mod tests {
         let mut notices = Notices::default();
         notices.pump(&mut host.runtime, &store, &jobs, now);
         let refresh = work.try_recv().unwrap();
+        let key = (port, mailbox);
+        now.now_ms += every;
         notices.pump(&mut host.runtime, &store, &jobs, now);
         assert!(notices.watches.is_empty());
+        assert!(notices.ports[&key].pending.is_none());
+        let pending = Receipt::default();
+        notices.ports.get_mut(&key).unwrap().pending = Some(pending.clone());
+        notices.pump(&mut host.runtime, &store, &jobs, now);
+        assert!(pending.pending());
+        pending.cancel();
         refresh();
         notices.pump(&mut host.runtime, &store, &jobs, now);
         assert_eq!(notices.watches[&mailbox].load(Ordering::Acquire), 1);
-        let key = (port, mailbox);
-        assert!(notices.ports[&key].pending.is_none());
-
-        now.now_ms += every;
-        notices.pump(&mut host.runtime, &store, &jobs, now);
         let playback = notices.ports[&key]
             .pending
             .clone()
