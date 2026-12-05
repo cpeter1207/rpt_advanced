@@ -7,7 +7,10 @@ struct Tty {
     output: u32,
     input: u32,
     fail: bool,
+    wrong_output: bool,
+    fail_close: bool,
     closed: bool,
+    quarantined: bool,
 }
 
 unsafe extern "C" fn service(
@@ -24,7 +27,7 @@ unsafe extern "C" fn service(
     tty.output = active ^ tty.idle;
     unsafe {
         input.write(tty.input);
-        output.write(tty.output);
+        output.write(tty.output ^ u32::from(tty.wrong_output));
     }
     0
 }
@@ -32,8 +35,16 @@ unsafe extern "C" fn service(
 unsafe extern "C" fn close(context: *mut abi::rptadv_gpio_serial_device) -> i32 {
     // SAFETY: the test supplies a live unique tty.
     let tty = unsafe { &mut *context.cast::<Tty>() };
+    if tty.fail_close {
+        return -1;
+    }
     tty.closed = true;
     0
+}
+
+unsafe extern "C" fn quarantine(context: *mut abi::rptadv_gpio_serial_device) {
+    // SAFETY: the test retains the tty while the bank reports failed close ownership.
+    unsafe { (*context.cast::<Tty>()).quarantined = true };
 }
 
 fn line(name: &str, direction: Direction) -> Binding {
@@ -45,6 +56,28 @@ fn line(name: &str, direction: Direction) -> Binding {
         },
         direction,
     )
+}
+
+fn tty_bank(tty: &mut Tty, layout: Layout) -> Bank {
+    Bank {
+        driver: Driver::Serial(
+            abi::rptadv_gpio_serial_api {
+                struct_size: size_of::<abi::rptadv_gpio_serial_api>() as u32,
+                abi_version: 1,
+                capability_name: c"rptadv.serial-modem1".as_ptr(),
+                open: None,
+                service: None,
+                close: Some(close),
+                service_outputs: Some(service),
+                open_retiring: None,
+                quarantine: Some(quarantine),
+            },
+            std::ptr::from_mut(tty).cast(),
+            layout.safe,
+        ),
+        layout,
+        levels: layout.startup,
+    }
 }
 
 #[test]
@@ -69,25 +102,7 @@ fn different_lines_share_one_byte_and_a_failed_write_does_not_replace_confirmed_
         input: 1,
         ..Default::default()
     });
-    let mut bank = Bank {
-        driver: Driver::Serial(
-            abi::rptadv_gpio_serial_api {
-                struct_size: size_of::<abi::rptadv_gpio_serial_api>() as u32,
-                abi_version: 1,
-                capability_name: c"rptadv.serial-modem1".as_ptr(),
-                open: None,
-                service: None,
-                close: Some(close),
-                service_outputs: Some(service),
-                open_retiring: None,
-                quarantine: None,
-            },
-            std::ptr::from_mut(tty.as_mut()).cast(),
-            layout.safe,
-        ),
-        layout,
-        levels: layout.startup,
-    };
+    let mut bank = tty_bank(&mut tty, layout);
     bank.perform(&dtr, Some(1.0)).unwrap();
     assert_eq!(tty.output, 3);
     bank.perform(&rts, Some(1.0)).unwrap();
@@ -97,17 +112,40 @@ fn different_lines_share_one_byte_and_a_failed_write_does_not_replace_confirmed_
         Ok(Outcome::Reading(Sample::Digital(true)))
     );
     assert_eq!(tty.output, 2, "sampling an input preserves both outputs");
+    assert_eq!(
+        bank.perform(&cts, Some(0.0)),
+        Err(ReadingQuality::Unavailable)
+    );
+    assert_eq!(
+        bank.perform(&dtr, Some(f64::NAN)),
+        Err(ReadingQuality::Unavailable)
+    );
+    tty.wrong_output = true;
+    assert_eq!(bank.perform(&dtr, Some(0.0)), Err(ReadingQuality::Fault));
+    assert_eq!(bank.levels, 2);
+    tty.wrong_output = false;
     tty.fail = true;
     assert_eq!(bank.perform(&dtr, Some(0.0)), Err(ReadingQuality::Fault));
+    assert_eq!(bank.close(), Err(ReadingQuality::Fault));
     tty.fail = false;
     bank.perform(&rts, Some(0.0)).unwrap();
     assert_eq!(
         tty.output, 3,
         "a later successful write still preserves DTR"
     );
-    bank.close().unwrap();
+    tty.fail_close = true;
+    assert_eq!(bank.close(), Err(ReadingQuality::Fault));
     assert_eq!(tty.output, 1);
+    assert!(!tty.closed);
+    tty.fail_close = false;
+    bank.close().unwrap();
+    drop(bank);
     assert!(tty.closed);
+    assert!(!tty.quarantined);
+
+    tty.fail_close = true;
+    drop(tty_bank(&mut tty, layout));
+    assert!(tty.quarantined);
 }
 
 #[test]
@@ -130,4 +168,46 @@ fn direct_pin_masks_cannot_turn_an_input_into_an_output() {
     };
     assert_eq!(pin(&pp, false), Ok(0x40));
     assert_eq!(pin(&pp, true), Err(ReadingQuality::Unavailable));
+}
+
+#[test]
+fn bank_layout_rejects_pin_aliases_and_exposes_only_supported_lines() {
+    let line = |backend, channel: &str, direction| {
+        (
+            SiteEndpoint {
+                backend,
+                device: "fixture".into(),
+                channel: channel.into(),
+            },
+            direction,
+        )
+    };
+    let output = Direction::Output {
+        active_high: true,
+        startup_on: true,
+        safe_on: false,
+    };
+    let input = Direction::Input { active_high: true };
+    let one = line(SiteBackend::Cm119, "1", output);
+    let duplicate = line(SiteBackend::Cm119, "01", output);
+    let crossed = line(SiteBackend::Cm119, "1", input);
+    let unsupported = line(SiteBackend::Cm119, "3", output);
+    let valid = Layout::build(std::slice::from_ref(&one), 1).unwrap();
+    assert_eq!((valid.outputs, valid.startup, valid.safe), (1, 1, 0));
+    assert!(matches!(
+        Layout::build(&[one.clone(), duplicate], 1),
+        Err(ReadingQuality::Fault)
+    ));
+    assert!(matches!(
+        Layout::build(&[one, crossed], 1),
+        Err(ReadingQuality::Fault)
+    ));
+    assert!(matches!(
+        Layout::build(&[unsupported], 1),
+        Err(ReadingQuality::Unavailable)
+    ));
+    assert!(matches!(
+        Bank::open(&SiteBackends::default(), &[], None),
+        Err(ReadingQuality::Unavailable)
+    ));
 }

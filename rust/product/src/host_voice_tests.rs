@@ -39,7 +39,7 @@ fn until(host: &mut Host, now: &mut RuntimeClock, condition: impl Fn(&Host) -> b
 }
 
 #[test]
-fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
+fn phone_ivr_keeps_drafts_private_marks_playback_and_publishes_announcements() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -72,7 +72,8 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
                 peer.write_all(
                     &serde_json::to_vec(&json!({"result":{
                         "account_id":OWNER, "username":"operator", "managed":true, "enabled":true,
-                        "effective_grants":[{"permission":"voice_messaging"}]
+                        "effective_grants":[{"permission":"voice_messaging"},
+                            {"permission":"announcement_management","port":LOCAL}]
                     }}))
                     .unwrap(),
                 )
@@ -131,6 +132,15 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
         )
         .unwrap();
         host.install_voice_services(Arc::clone(&store), Some(Arc::new(access)));
+        let (published, announcements) = mpsc::channel();
+        host.install_voice_announcement_publisher(Arc::new(
+            move |owner, scope, member, minutes, audio| {
+                published
+                    .send((owner, scope, member, minutes, audio))
+                    .unwrap();
+                Ok(())
+            },
+        ));
 
         let (phone, state) = private_phone_peer_on(LOCAL);
         state.lock().unwrap().continuous_async = true;
@@ -176,7 +186,7 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
         );
         until(&mut host, &mut now, ready);
         assert!(!reply.phone_media_allowed());
-        let capture = |host: &mut Host, now: &mut RuntimeClock, level| {
+        let capture = |host: &mut Host, now: &mut RuntimeClock, level, delivered| {
             state
                 .lock()
                 .unwrap()
@@ -185,9 +195,9 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
             until(host, now, |_| state.lock().unwrap().input.is_empty());
             keypad(host, &source, now, "#");
             assert!(review(host));
-            assert!(store.list(mailbox, unix_ms()).unwrap().is_empty());
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap().len(), delivered);
         };
-        capture(&mut host, &mut now, 0.15);
+        capture(&mut host, &mut now, 0.15, 0);
         keypad(&mut host, &source, &mut now, "1#");
         assert!(host.voice.sessions[&key].followup.is_some());
         until(&mut host, &mut now, |host| {
@@ -196,7 +206,7 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
         keypad(&mut host, &source, &mut now, "2#");
         assert!(!ready(&host));
         until(&mut host, &mut now, ready);
-        capture(&mut host, &mut now, 0.25);
+        capture(&mut host, &mut now, 0.25, 0);
         keypad(&mut host, &source, &mut now, "*0#");
         assert!(matches!(
             host.voice.sessions[&key].stage,
@@ -205,7 +215,7 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
         assert!(store.list(mailbox, unix_ms()).unwrap().is_empty());
         keypad(&mut host, &source, &mut now, "100#");
         until(&mut host, &mut now, ready);
-        capture(&mut host, &mut now, 0.35);
+        capture(&mut host, &mut now, 0.35, 0);
         keypad(&mut host, &source, &mut now, "3#");
         until(&mut host, &mut now, |host| {
             matches!(host.voice.sessions[&key].stage, Stage::Menu)
@@ -239,8 +249,39 @@ fn phone_ivr_keeps_drafts_private_and_marks_messages_after_playback() {
         assert!(!reply.phone_media_allowed());
         until(&mut host, &mut now, |host| {
             let phone = &host.voice.sessions[&key];
-            phone.prompt.is_none() && phone.followup.is_none()
+            inbox(host) && phone.prompt.is_none() && phone.followup.is_none()
         });
+
+        keypad(&mut host, &source, &mut now, "*0#");
+        assert!(matches!(host.voice.sessions[&key].stage, Stage::Folders));
+        keypad(&mut host, &source, &mut now, "*0#");
+        assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
+        assert!(host.voice_permitted(
+            &host.voice.sessions[&key],
+            Permission::AnnouncementManagement
+        ));
+        keypad(&mut host, &source, &mut now, "4#1#");
+        assert!(matches!(
+            host.voice.sessions[&key].stage,
+            Stage::Announcement
+        ));
+        keypad(&mut host, &source, &mut now, "0#15#");
+        until(&mut host, &mut now, ready);
+        capture(&mut host, &mut now, 0.4, 1);
+        assert!(matches!(
+            announcements.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        keypad(&mut host, &source, &mut now, "3#");
+        until(&mut host, &mut now, |host| {
+            matches!(host.voice.sessions[&key].stage, Stage::Menu)
+        });
+        let (owner, target, edit, minutes, audio) = announcements.try_recv().unwrap();
+        assert_eq!(owner.to_string(), OWNER);
+        assert_eq!((target, edit, minutes), (scope, None, 15));
+        let decoded = voice_storage::decode_clip(&audio, 48_000).unwrap();
+        assert!(decoded.samples.iter().any(|sample| sample.abs() > 0.1));
+        assert!(!reply.phone_media_allowed());
 
         let idle_ms = host.runtime.modular_configuration().unwrap().scopes[&scope]
             .policy
