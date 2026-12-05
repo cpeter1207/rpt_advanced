@@ -20,7 +20,9 @@ fn clock(wall: i64, now: u64) -> RuntimeClock {
     }
 }
 fn calendar(s: &str) -> Trigger {
-    Trigger::Calendar(Arc::new(Recurrence::compile(s, Some("UTC")).unwrap()))
+    Trigger::Calendar(Arc::new(
+        Recurrence::compile(s, Some("UTC")).unwrap_or_else(|error| panic!("{s}: {error:?}")),
+    ))
 }
 fn spec(n: u8, number: Option<i128>, start: &str, end: Option<&str>, p: u64) -> Event {
     let binding = |i, kind| ResourceBinding {
@@ -209,13 +211,17 @@ fn rollback_before_recovered_window_suspends_queued_start() {
     let mut s = scheduler(vec![e]);
     s.activate(clock(80, 0), idle()).unwrap();
     let t = s.offer().unwrap();
+    s.observe(clock(-60, 1000), idle()).unwrap();
+    assert!(s.offer().is_none());
+    s.observe(clock(60, 2000), idle()).unwrap();
+    assert_eq!(s.offer().unwrap(), t);
     assert!(s.admission(&t, MacroAdmission::Queued));
     assert_eq!(
-        s.begin_at(&t, clock(-60, 1000), idle()).unwrap(),
+        s.begin_at(&t, clock(-60, 3000), idle()).unwrap(),
         BeginDecision::Wait
     );
     assert_eq!(
-        s.begin_at(&t, clock(60, 2000), idle()).unwrap(),
+        s.begin_at(&t, clock(60, 4000), idle()).unwrap(),
         BeginDecision::Begin
     );
 }
@@ -443,6 +449,10 @@ fn distinct_startup_subsecond_and_invalid_wall_capture_do_not_mix_batches() {
         s.begin_at(&t, clock(-1, 201), idle()),
         Err(SchedulerError::Clock)
     );
+    assert!(
+        !s.begin(&t),
+        "an invalid clock cannot start an admitted macro"
+    );
     assert_eq!(
         s.begin_at(&t, clock(1, 500), idle()),
         Ok(BeginDecision::Begin)
@@ -540,6 +550,7 @@ fn review_r1_optional_cache_limit_cannot_starve_startup() {
     ]);
     s.activate(clock(FEB9_NOON, 0), idle()).unwrap();
     assert_eq!(finish(&mut s).event, id(3));
+    s.observe(clock(FEB9_NOON + 1, 1000), idle()).unwrap();
     assert!(s.offer().is_none());
     assert_eq!(
         s.calendar_issues().collect::<Vec<_>>(),
@@ -845,6 +856,15 @@ fn adjacent_events_keep_only_shared_replacement_groups_held() {
     schedule.activate(clock(-180, 0), idle()).unwrap();
     schedule.observe(clock(0, 180_000), idle()).unwrap();
     assert_eq!(finish(&mut schedule).event, id(2));
+    assert!(!schedule.apply_group_holds("other station", &mut links));
+    assert!(!schedule.apply_owned_group_holds(
+        "station",
+        "station",
+        Some(ResourceScope::Port(id(5))),
+        1,
+        &mut links,
+    ));
+    assert_eq!(available(&links), ["3000", "3001", "3002"]);
     assert!(schedule.apply_group_holds("station", &mut links));
     assert_eq!(available(&links), ["3002"]);
 
@@ -899,6 +919,7 @@ fn calendar_observation_keeps_last_unobserved_minute_gap() {
 fn forecasts_the_occurrence_without_reserving_or_consuming_it() {
     let mut calendar = scheduler(vec![spec(2, None, MID, None, 0)]);
     calendar.activate(clock(-60, 0), idle()).unwrap();
+    assert!(calendar.forecast_events(clock(-1, 59_000)).is_empty());
     let upcoming = clock(0, 60_000);
     let forecasts = calendar.forecast_events(upcoming);
     assert_eq!(forecasts.len(), 1);
@@ -911,4 +932,251 @@ fn forecasts_the_occurrence_without_reserving_or_consuming_it() {
     assert_eq!(actual.command, forecasts[0].command);
     assert_eq!(actual.kind, forecasts[0].kind);
     assert_ne!(actual, forecasts[0]);
+}
+
+#[test]
+fn calendar_startup_uses_only_the_first_start_inside_a_valid_pair() {
+    for (start, end, now, expected) in [
+        (
+            "on 1970-01-01 at 00:02",
+            "on 1970-01-01 at 00:03",
+            100,
+            None,
+        ),
+        (
+            "on 1970-01-01 at 00:02",
+            "on 1970-01-01 at 00:01",
+            130,
+            None,
+        ),
+        (MID, MID, 5, Some(0)),
+        ("every day at 00:00, 00:02", MID, 125, Some(0)),
+    ] {
+        let mut event = spec(2, None, start, Some(end), 0);
+        event.restart_recovery = true;
+        let mut s = scheduler(vec![event]);
+        s.activate(clock(now, 1000), idle()).unwrap();
+        assert_eq!(
+            s.offer().map(|ticket| (ticket.origin, ticket.nominal)),
+            expected.map(|second| (EventOrigin::Recovery, second)),
+            "{start} → {end}, observed at {now}"
+        );
+    }
+}
+
+#[test]
+fn pending_end_survives_warning_edits_but_retires_when_its_action_or_pair_changes() {
+    for change in ["warning", "macro", "politeness", "start", "group"] {
+        let mut event = spec(2, None, MID, Some("every day at 00:05"), 0);
+        event.replace_permanent = vec![(
+            ResourceBinding {
+                id: id(90),
+                scope: scope(),
+                kind: ResourceKind::PermanentGroup,
+            },
+            PortKey::new("net"),
+        )];
+        let mut prior = scheduler(vec![event.clone()]);
+        prior.activate(clock(-120, 0), idle()).unwrap();
+        prior.observe(clock(0, 120_000), idle()).unwrap();
+        assert_eq!(finish(&mut prior).kind, EventWork::Start);
+        prior.observe(clock(300, 420_000), idle()).unwrap();
+        let end = prior.offer().unwrap();
+        assert_eq!(end.kind, EventWork::End);
+        assert!(prior.admission(&end, MacroAdmission::Queued));
+        match change {
+            "warning" => add_warning(&mut event, "every day at 23:00"),
+            "macro" => {
+                event.end.as_mut().unwrap().command = spec(3, None, MID, None, 0).start.command;
+            }
+            "politeness" => event.end.as_mut().unwrap().politeness_minutes = 1,
+            "start" => event.start.at = calendar("every day at 00:01"),
+            "group" => event.replace_permanent.clear(),
+            _ => unreachable!(),
+        }
+        let mut next = EventScheduler::from_events(2, scope(), vec![event], Some(&prior)).unwrap();
+        assert_eq!(
+            next.begin_at(&end, clock(301, 421_000), idle()),
+            Ok(BeginDecision::Retired)
+        );
+        if change == "warning" {
+            let retained = next.rebind(&end).expect("unchanged end");
+            assert_eq!(
+                next.begin_at(&retained, clock(301, 421_000), idle()),
+                Ok(BeginDecision::Begin)
+            );
+            assert!(next.terminate(&retained, MacroOutcome::Completed));
+        } else {
+            assert!(next.rebind(&end).is_none(), "{change} must retire the end");
+        }
+        assert!(next.offer().is_none());
+        assert!(next.calendar.as_ref().unwrap().events[0].held.is_empty());
+    }
+}
+
+#[test]
+fn an_observed_end_gates_the_next_start_but_a_missed_end_releases_its_hold() {
+    let mut event = spec(
+        2,
+        None,
+        "every day at 00:00, 00:02",
+        Some("every day at 00:01"),
+        0,
+    );
+    event.replace_permanent = vec![(
+        ResourceBinding {
+            id: id(90),
+            scope: scope(),
+            kind: ResourceKind::PermanentGroup,
+        },
+        PortKey::new("net"),
+    )];
+    for end_observed in [true, false] {
+        let mut s = scheduler(vec![event.clone()]);
+        s.activate(clock(62, 0), idle()).unwrap();
+        s.observe(clock(120, 58_000), idle()).unwrap();
+        assert_eq!(finish(&mut s).kind, EventWork::Start);
+        let closing = if end_observed {
+            s.observe(clock(86_460, 86_398_000), idle()).unwrap();
+            let end = s.offer().unwrap();
+            assert_eq!(end.kind, EventWork::End);
+            assert!(s.admission(&end, MacroAdmission::Queued));
+            Some(end)
+        } else {
+            None
+        };
+        s.observe(clock(86_520, 86_458_000), idle()).unwrap();
+        assert_eq!(s.offer().is_none(), end_observed);
+        let held = &s.calendar.as_ref().unwrap().events[0].held;
+        assert_eq!(held.contains(&86_460), end_observed);
+        if let Some(end) = closing {
+            assert!(s.terminate(&end, MacroOutcome::Completed));
+        }
+        let opening = finish(&mut s);
+        assert_eq!((opening.kind, opening.nominal), (EventWork::Start, 86_520));
+    }
+}
+
+#[test]
+fn a_repeat_warning_keeps_the_queued_occurrence_and_reports_its_terminal() {
+    let mut event = spec(2, None, "every day at 00:01", None, 0);
+    add_warning(&mut event, MID);
+    let mut s = scheduler(vec![event]);
+    s.activate(clock(0, 0), idle()).unwrap();
+    let warning = s.offer().unwrap();
+    assert_eq!(warning.kind, EventWork::StartWarning(0));
+    assert!(!s.terminate(&warning, MacroOutcome::Limit));
+    assert!(s.admission(&warning, MacroAdmission::Queued));
+    assert!(s.forecast_events(clock(86_400, 86_400_000)).is_empty());
+    s.observe(clock(86_400, 86_400_000), idle()).unwrap();
+    assert!(s.offer().is_none());
+    assert!(s.terminate(&warning, MacroOutcome::Limit));
+    let (_, issue, terminals) = s.observed_events().next().unwrap();
+    assert!(issue.is_none());
+    assert_eq!(
+        serde_json::to_value(terminals).unwrap(),
+        serde_json::json!({
+            "last_warning": {
+                "boundary": "start",
+                "result": {
+                    "nominal_wall_seconds": 0,
+                    "observed_wall_seconds": 0,
+                    "outcome": "limit"
+                }
+            }
+        })
+    );
+    assert!(s.offer().is_none());
+}
+
+#[test]
+fn another_calendar_run_or_modified_offer_cannot_settle_a_live_reservation() {
+    use crate::runtime::link_schedule::LinkScheduler;
+
+    let mut event = spec(2, None, MID, None, 0);
+    let mut s = scheduler(vec![event.clone()]);
+    let mut same_owner_new_run = scheduler(vec![event.clone()]);
+    for run in [&mut s, &mut same_owner_new_run] {
+        run.activate(clock(0, 0), idle()).unwrap();
+    }
+    let ticket = s.offer().unwrap();
+    let foreign = same_owner_new_run.offer().unwrap();
+    let wrong_owner = ResourceScope::Port(id(5));
+    event.owner = wrong_owner;
+    assert!(matches!(
+        EventScheduler::from_events(1, scope(), vec![event], None),
+        Err(SchedulerError::Invalid)
+    ));
+    let e = spec(2, None, MID, None, 0);
+    assert!(matches!(
+        EventScheduler::from_events(1, scope(), vec![e.clone(), e], None),
+        Err(SchedulerError::Invalid)
+    ));
+    let wrong_generation = EventTicket {
+        generation: 2,
+        ..ticket.clone()
+    };
+    let modified = [
+        foreign,
+        EventTicket {
+            owner: wrong_owner,
+            ..ticket.clone()
+        },
+        EventTicket {
+            event: id(3),
+            ..ticket.clone()
+        },
+        EventTicket {
+            observed: clock(0, 1),
+            ..ticket.clone()
+        },
+        EventTicket {
+            origin: EventOrigin::Startup,
+            ..ticket.clone()
+        },
+        EventTicket {
+            nominal: 60,
+            ..ticket.clone()
+        },
+        EventTicket {
+            nominal_subsecond_ms: 1,
+            ..ticket.clone()
+        },
+        EventTicket {
+            kind: EventWork::End,
+            ..ticket.clone()
+        },
+        EventTicket {
+            command: spec(3, None, MID, None, 0).start.command,
+            ..ticket.clone()
+        },
+    ];
+    for changed in &modified {
+        assert!(!s.admission(changed, MacroAdmission::Queued));
+    }
+    assert!(!s.admission(&wrong_generation, MacroAdmission::Queued));
+    assert!(s.admission(&ticket, MacroAdmission::Queued));
+    assert!(!s.terminate(&wrong_generation, MacroOutcome::Rejected));
+    for stale in modified {
+        assert!(!s.terminate(&stale, MacroOutcome::Rejected));
+        assert!(s.rebind(&stale).is_none());
+    }
+    let mut non_calendar = EventScheduler::new(1, vec![], None).unwrap();
+    let mut routes = LinkScheduler::new(1, vec![], vec![], None).unwrap();
+    assert!(non_calendar.forecast_events(clock(0, 0)).is_empty());
+    non_calendar.bind_warning_routes(|_| panic!("no calendar to bind"));
+    assert!(!non_calendar.apply_group_holds("station", &mut routes));
+    assert!(!non_calendar.begin(&ticket));
+    assert!(!non_calendar.terminate(&ticket, MacroOutcome::Rejected));
+    assert!(matches!(
+        EventScheduler::from_events(2, scope(), vec![], Some(&non_calendar)),
+        Err(SchedulerError::Invalid)
+    ));
+    s.retain_calendar_progress(&non_calendar);
+    non_calendar.retain_calendar_progress(&s);
+    assert_eq!(
+        s.begin_at(&ticket, clock(0, 1), idle()),
+        Ok(BeginDecision::Begin)
+    );
+    assert!(s.terminate(&ticket, MacroOutcome::Completed));
 }
