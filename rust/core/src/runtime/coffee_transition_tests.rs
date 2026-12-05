@@ -116,6 +116,58 @@ fn accept_effect(
 }
 
 #[test]
+fn scheduled_replacement_cancels_retry_only_group_member_without_detach() {
+    use crate::{command_language::prepare_runtime_action, link::AdmissionError};
+
+    let before = at(9, 29, 59, 0);
+    let mut rt = station_fixture::start(
+        replacement_configuration(),
+        &Media,
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        before,
+    )
+    .unwrap();
+    let port = PORT.parse().unwrap();
+    let manual =
+        prepare_runtime_action(&json!({"action":"connect_permanent","parameter":"506315"}))
+            .unwrap();
+    assert!(matches!(
+        rt.management_action(port, "operator", &manual, before),
+        Err(RuntimeError::Link(AdmissionError::Loop))
+    ));
+
+    rt.tick_links(before);
+    assert!(rt.advance_commands(PORT, before).unwrap().is_none());
+    let Some((_, LinkEffect::Connect(member))) = rt.next_link() else {
+        panic!("scheduler owns the configured member dial");
+    };
+    assert_eq!(member.remote(), "506315");
+    assert_eq!(rt.finish_connect(PORT, member, false, before), Ok(false));
+    let peers = rt.node(PORT).unwrap().links().manager().snapshot();
+    assert_eq!(peers.len(), 1);
+    assert!(peers[0].permanent && peers[0].retrying);
+
+    let start = at(9, 30, 0, 0);
+    rt.tick_links(start);
+    let Some((LinkEffect::Connect(net), receipt)) = rt.advance_commands(PORT, start).unwrap()
+    else {
+        panic!("scheduled net starts");
+    };
+    assert_eq!(net.remote(), "51018");
+    receipt.settle(true);
+    assert_eq!(rt.finish_connect(PORT, net, true, start), Ok(true));
+    assert!(matches!(rt.next_link(), Some((owner, LinkEffect::None)) if owner == PORT));
+    assert!(rt.next_link().is_none());
+    let links = rt.node(PORT).unwrap().links();
+    assert!(!links.manager().owns_permanent("506315"));
+    assert!(links.manager().reaches("51018", false));
+    links.ended("51018");
+    rt.peer_detached(PORT, "51018", start.now_ms);
+    assert!(rt.stop(start.now_ms));
+}
+
+#[test]
 fn adjacent_events_replace_one_permanent_route_across_peer_audio_generations() {
     let mut runs = Vec::new();
     for answer_delay_ms in [0, 40] {

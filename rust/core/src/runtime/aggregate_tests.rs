@@ -7644,6 +7644,79 @@ fn registered_receiver_holds_symbols_until_its_verified_target_selection_complet
 }
 
 #[test]
+fn registered_receiver_replay_expiration_keeps_status_local() {
+    use crate::{
+        link::AdmissionError,
+        runtime::{
+            dtmf::{DigitEvent, DigitOutcome},
+            links::LinkEffect,
+        },
+    };
+
+    let mut runtime = command_runtime(json!({"inactivity_timeout_ms":17}), &[]);
+    let LinkEffect::VerifyCommandTarget(request) =
+        enter_mapping(&mut runtime, PORT, None, "*43000#", 1000).unwrap()
+    else {
+        panic!("receiver command mode selection request");
+    };
+    let links = runtime.node(PORT).unwrap().links();
+    let ticket = links.begin_command_selection(&request, 1001).unwrap();
+    for digit in "*70".chars() {
+        assert!(
+            runtime
+                .digit(
+                    PORT,
+                    DigitEvent::Digit {
+                        digit,
+                        now_ms: 1002
+                    }
+                )
+                .is_none()
+        );
+    }
+    let unkey_at = 1019;
+    assert!(
+        runtime
+            .digit(PORT, DigitEvent::Unkey { now_ms: unkey_at })
+            .is_none()
+    );
+    let links = runtime.node(PORT).unwrap().links();
+    let held = links.finish_command_selection(&request, &ticket).unwrap();
+    let [status @ .., unkey] = held.as_slice() else {
+        panic!("held command and unkey");
+    };
+    assert_eq!(status.len(), 3);
+    assert_eq!(unkey.event, DigitEvent::Unkey { now_ms: unkey_at });
+    let now = RuntimeClock {
+        now_ms: 1022,
+        ..clock()
+    };
+    assert!(matches!(
+        runtime.command(PORT, request.clone(), now, false),
+        Err(RuntimeError::Link(AdmissionError::Denied))
+    ));
+    let links = runtime.node(PORT).unwrap().links();
+    for input in status {
+        assert!(links.expire_command_input(&request, 1002).is_none());
+        assert!(links.replay_command_input(&request, input).is_none());
+    }
+    assert!(links.expire_command_input(&request, unkey_at - 1).is_none());
+    let Some(DigitOutcome::Mapped(mapping)) = links.expire_command_input(&request, unkey_at) else {
+        panic!("the held command expires at receipt time before replaying unkey");
+    };
+    assert!(matches!(
+        runtime
+            .dispatch_mapping(PORT, mapping, now)
+            .unwrap()
+            .into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, None), true)
+    ));
+    let links = runtime.node(PORT).unwrap().links();
+    assert!(links.replay_command_input(&request, unkey).is_none());
+    assert!(runtime.stop(now.now_ms));
+}
+
+#[test]
 fn registered_peer_replay_expires_status_and_completes_radio_command_on_unkey() {
     use crate::{
         link::{AdmissionError, PeerIdentity, PeerSignals},
