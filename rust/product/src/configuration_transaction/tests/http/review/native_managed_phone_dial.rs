@@ -268,6 +268,14 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
         &format!("{port}tx/signaling/"),
         json!({"ptt":{"source":"radio_interface_gpio"}}),
     );
+    if test_progress {
+        // Measure SIP progress without the independent command activity cue.
+        put(
+            &client,
+            &format!("{port}telemetry/settings/"),
+            json!({"activity_indicator":{"mode":"disabled"}}),
+        );
+    }
     let voice = terminal.then(|| progress::terminal::voice(&scenario.fixture.0));
     if let Some(model) = &voice {
         put(

@@ -17,6 +17,7 @@ CASES = (
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
     "standalone-managed-phone-dial",
+    "standalone-managed-phone-progress",
     "standalone-managed-phone-incoming",
 )
 PROVIDERS = (
