@@ -807,6 +807,36 @@ fn invalid_live_bounds_leave_native_state_and_pending_release_unchanged() {
 }
 
 #[test]
+fn unchanged_and_rejected_live_delays_preserve_buffered_media() {
+    let mut jitter = Jitter::new(config());
+    let update = descriptor().set_delays.unwrap();
+    assert_eq!(jitter.put(1000, 160, 0, &[7]), 0);
+    assert_eq!(jitter.put(1160, 160, 20, &[8]), 0);
+
+    native_calls::fail_margin();
+    assert_eq!(unsafe { update(jitter.0, 320, 480, 4000) }, 0);
+    assert_eq!(unsafe { update(jitter.0, 160, 240, 320) }, -1);
+    assert_eq!(jitter.observe().queued_packets, 2);
+    assert_eq!(jitter.get(59, 480).0.kind, abi::RPTADV_JITTER_NOT_DUE);
+    let (first, payload) = jitter.get(60, 160);
+    assert_eq!(first.kind, abi::RPTADV_JITTER_PACKET);
+    assert_eq!(first.timestamp, 1000);
+    assert_eq!(payload, [7]);
+    jitter.advance(60);
+    let (second, payload) = jitter.get(80, 160);
+    assert_eq!(second.kind, abi::RPTADV_JITTER_PACKET);
+    assert_eq!(second.timestamp, 1160);
+    assert_eq!(payload, [8]);
+    jitter.advance(80);
+
+    assert_eq!(unsafe { descriptor().reset.unwrap()(jitter.0) }, 0);
+    assert_eq!(jitter.put(2000, 160, 100, &[9]), 0);
+    assert_eq!(jitter.get(159, 160).0.kind, abi::RPTADV_JITTER_NOT_DUE);
+    assert_eq!(jitter.get(160, 160).1, [9]);
+    jitter.advance(160);
+}
+
+#[test]
 fn live_ceiling_accounts_for_an_insertion_already_returned_to_the_owner() {
     let mut jitter = Jitter::new(config());
     assert_eq!(jitter.put(0, 160, 0, &[19]), 0);

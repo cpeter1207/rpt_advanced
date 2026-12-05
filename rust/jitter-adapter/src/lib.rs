@@ -150,7 +150,7 @@ impl Context {
             // SAFETY: this exclusive owner retains the native buffer. SET_MARGIN
             // copies one bounded signed sample count without taking ownership.
             if unsafe {
-                abi::jitter_buffer_ctl(
+                native_calls::jitter_buffer_ctl(
                     self.native.as_ptr(),
                     abi::JITTER_BUFFER_SET_MARGIN as i32,
                     ptr::from_mut(&mut margin).cast(),
