@@ -10,12 +10,37 @@ use crate::config::{
 /// Packaged Amy Low voice and recovery default for unavailable legacy voices.
 pub const DEFAULT_SPEECH_VOICE: &str = "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx";
 
-const FAMILIES: [(ResourceKind, &str); 4] = [
-    (ResourceKind::Identifier, "identifiers"),
-    (ResourceKind::Announcement, "announcements"),
-    (ResourceKind::Tail, "tails"),
-    (ResourceKind::Courtesy, "courtesies"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Identifier,
+    Announcement,
+    Tail,
+    Courtesy,
+}
+
+const FAMILIES: [(ResourceKind, Family); 4] = [
+    (ResourceKind::Identifier, Family::Identifier),
+    (ResourceKind::Announcement, Family::Announcement),
+    (ResourceKind::Tail, Family::Tail),
+    (ResourceKind::Courtesy, Family::Courtesy),
 ];
+
+impl Family {
+    fn for_kind(kind: ResourceKind) -> Option<Self> {
+        FAMILIES
+            .into_iter()
+            .find_map(|(candidate, family)| (candidate == kind).then_some(family))
+    }
+
+    fn recipe_group(self) -> &'static str {
+        match self {
+            Self::Identifier => "identifiers",
+            Self::Announcement => "announcements",
+            Self::Tail => "tails",
+            Self::Courtesy => "courtesies",
+        }
+    }
+}
 type MemberKey = (ResourceKind, String);
 type Members = BTreeMap<MemberKey, (ResourceBinding, Object)>;
 const SCALARS: Fields = &[
@@ -117,17 +142,17 @@ const COURTESY: Fields = &[
     ),
 ];
 
-fn common(family: &str, key: &str) -> bool {
+fn common(family: Family, key: &str) -> bool {
     matches!(
         key,
         "name" | "file" | "file_contents" | "speech" | "morse" | "bindings"
-    ) || (matches!(family, "identifiers" | "tails")
+    ) || (matches!(family, Family::Identifier | Family::Tail)
         && matches!(key, "content" | "dtmf_id" | "polite"))
-        || (matches!(family, "courtesies" | "tails") && key == "tone")
+        || (matches!(family, Family::Courtesy | Family::Tail) && key == "tone")
 }
 fn normalize_entry(
     binding: ResourceBinding,
-    family: &str,
+    family: Family,
     body: &Object,
     warnings: &mut Vec<CandidateWarning>,
 ) -> Result<Object, PublicMessageError> {
@@ -137,7 +162,7 @@ fn normalize_entry(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect::<Object>();
     let mut enabled = None;
-    if family == "identifiers"
+    if family == Family::Identifier
         && let Some(polite) = shared.get_mut("polite").and_then(Value::as_object_mut)
     {
         if let Some(v) = polite.remove("enabled") {
@@ -156,7 +181,7 @@ fn normalize_entry(
             normalize::warn(warnings, binding, "maximum_wait_ms");
         }
     }
-    if family == "courtesies" {
+    if family == Family::Courtesy {
         for k in ["speech", "morse", "tone"] {
             if shared
                 .get_mut(k)
@@ -181,11 +206,10 @@ fn normalize_entry(
             .insert("enabled".into(), v.into());
     }
     let schema = match family {
-        "identifiers" => ID,
-        "announcements" => ANNOUNCEMENT,
-        "tails" => TAIL,
-        "courtesies" => COURTESY,
-        _ => unreachable!(),
+        Family::Identifier => ID,
+        Family::Announcement => ANNOUNCEMENT,
+        Family::Tail => TAIL,
+        Family::Courtesy => COURTESY,
     };
     fields.extend(normalize::normalize_fields(
         binding,
@@ -327,8 +351,7 @@ impl ModularCandidate<'_> {
                 .iter()
                 .filter(|(b, _)| b.scope == owner)
             {
-                let Some((_, family)) = FAMILIES.iter().find(|(kind, _)| *kind == binding.kind)
-                else {
+                let Some(family) = Family::for_kind(binding.kind) else {
                     continue;
                 };
                 let name = name.as_str();
@@ -485,11 +508,7 @@ impl ScopedTelemetry {
             .filter_map(|recipe| recipe.settings_for(None).dtmf_id.clone())
             .collect::<BTreeSet<_>>();
         for ((kind, name), (binding, fields)) in &mut result.members {
-            let family = FAMILIES
-                .iter()
-                .find(|(k, _)| k == kind)
-                .expect("typed telemetry member")
-                .1;
+            let family = Family::for_kind(*kind).expect("typed telemetry member");
             let binding = *binding;
             let error = PublicMessageError::Definition(binding);
             let mut config = settings(name, fields, &self.speech, &self.morse);
@@ -504,7 +523,11 @@ impl ScopedTelemetry {
             };
             let interval_ms = timing(
                 "interval_ms",
-                if family == "identifiers" { 600_000 } else { 0 },
+                if family == Family::Identifier {
+                    600_000
+                } else {
+                    0
+                },
             );
             let delay_ms = timing("delay_ms", 0);
             let assigned = |k: &str| {
@@ -517,7 +540,7 @@ impl ScopedTelemetry {
             let mut canon = Object::new();
             let canonical_renderers = json!({"speech":{"model":config.speech_defaults.voice,"timing":{"speed":speech_speed_name(config.speech_defaults.speed_percent)}},"morse":{"frequency_hz":config.morse_defaults.frequency_hz,"timing":{"speed_wpm":config.morse_defaults.speed_wpm}}});
             merge(&mut canon, canonical_renderers.as_object().unwrap());
-            if family != "courtesies" {
+            if family != Family::Courtesy {
                 canon.insert(
                     "enabled".into(),
                     fields
@@ -529,7 +552,7 @@ impl ScopedTelemetry {
                 canon["speech"]["level_db"] = config.speech_defaults.level_db.into();
                 canon["morse"]["level_db"] = config.morse_defaults.level_db.into();
             }
-            if matches!(family, "identifiers" | "tails") {
+            if matches!(family, Family::Identifier | Family::Tail) {
                 merge(&mut canon,json!({"playback":{"repeat":config.playback.repeat_during_playback,"destination":destination_name(config.playback.destination)},"polite":{"timing":{"maximum_wait_ms":config.delivery.maximum_wait_ms},"expiry":match config.delivery.expiry{PoliteExpiry::Skip=>"skip",PoliteExpiry::Morse=>"morse"},"busy":match config.delivery.busy{PoliteBusy::Skip=>"skip",PoliteBusy::Wait=>"wait"}}}).as_object().unwrap());
             }
             let speech_text = config
@@ -553,7 +576,7 @@ impl ScopedTelemetry {
                 return Err(error);
             }
             match family {
-                "identifiers" => {
+                Family::Identifier => {
                     let flag = |k| fields.get(k).and_then(Value::as_bool).unwrap_or(false);
                     let priority = fields.get("priority").and_then(Value::as_u64).unwrap_or(0);
                     let first_key_only = flag("first_key_only");
@@ -591,7 +614,7 @@ impl ScopedTelemetry {
                         },
                     );
                 }
-                "tails" => {
+                Family::Tail => {
                     if let Some(tone) = &config.media.tone {
                         canon.insert("tone".into(), json!({"level_db":tone.level_db}));
                     }
@@ -608,7 +631,7 @@ impl ScopedTelemetry {
                         },
                     );
                 }
-                "announcements" => {
+                Family::Announcement => {
                     canon.insert("timing".into(), json!({"interval_ms":interval_ms}));
                     result.announcements.insert(
                         name.clone(),
@@ -626,7 +649,7 @@ impl ScopedTelemetry {
                         },
                     );
                 }
-                "courtesies" => {
+                Family::Courtesy => {
                     let input = assigned("input");
                     if input.is_empty() {
                         return Err(error);
@@ -682,7 +705,6 @@ impl ScopedTelemetry {
                         },
                     );
                 }
-                _ => unreachable!(),
             }
             let source = match payload(fields, binding)? {
                 Some(Payload::Content)
@@ -718,7 +740,7 @@ impl ScopedTelemetry {
                 _ => None,
             };
             if let Some(source) = source {
-                let requirement = if family == "identifiers" {
+                let requirement = if family == Family::Identifier {
                     MorseRequirement::Required
                 } else {
                     MorseRequirement::Optional
@@ -736,7 +758,9 @@ impl ScopedTelemetry {
                 if requires_deadline(&recipe) {
                     return Err(error);
                 }
-                result.recipes.insert((family, name.clone()), recipe);
+                result
+                    .recipes
+                    .insert((family.recipe_group(), name.clone()), recipe);
             } else if config.dtmf_id.is_some() {
                 return Err(error);
             }
@@ -889,8 +913,8 @@ mod tests {
                 .is_none()
         );
         assert!(ResourceKind::from_wire("telemetry").is_none());
-        for (kind, dir) in FAMILIES {
-            let path = format!("site/telemetry/{dir}/{}.json", id(12));
+        for (kind, family) in FAMILIES {
+            let path = format!("site/telemetry/{}/{}.json", family.recipe_group(), id(12));
             assert_eq!(
                 crate::config::resources::catalog::relative_path(b(12, site, kind)),
                 path
@@ -1195,6 +1219,25 @@ mod tests {
             route(false, "first", "link", ""),
             route(true, "second", "link", "")
         ]));
+        for invalid in [String::new(), "8".repeat(64)] {
+            let mut child = route(true, "link", "link", "");
+            child.3["remote_node"] = invalid.into();
+            candidate_fixture(
+                vec![route(false, "link", "link", "3000001"), child],
+                |c, scope| {
+                    let (settings, _, prepared) = prepare_fixture(c, scope).unwrap();
+                    assert_eq!(prepared.courtesies["link"].remote_node, "3000001");
+                    let owner = settings
+                        .member_source(Courtesy, "link", &["remote_node"])
+                        .unwrap();
+                    assert_ne!(owner.scope, scope);
+                    assert!(settings.warnings.iter().any(|warning| {
+                        warning.resource.scope == scope
+                            && warning.warning == ResourceWarning::InvalidValue("remote_node")
+                    }));
+                },
+            );
+        }
     }
     #[test]
     fn round_one_only_deadline_capable_callers_can_use_remaining_time() {
@@ -1320,14 +1363,30 @@ mod tests {
     #[test]
     fn round_one_id_wait_range_preserves_sparse_effective_and_source() {
         let max = u64::MAX / 48;
-        for (child, expected, owner) in [(max, max, true), (max + 1, max - 1, false)] {
-            let id = |v| json!({"polite":{"enabled":true,"timing":{"maximum_wait_ms":v}}});
+        for (child, expected, owner, enabled, warning) in [
+            (max, max, true, Some(json!(true)), None),
+            (
+                max + 1,
+                max - 1,
+                false,
+                Some(json!(true)),
+                Some("maximum_wait_ms"),
+            ),
+            (4800, 4800, true, None, None),
+            (4801, 4801, true, Some(json!("yes")), Some("enabled")),
+        ] {
+            let id = |v| json!({"polite":{"timing":{"maximum_wait_ms":v}}});
             let mut site = id(max - 1);
+            site["polite"]["enabled"] = true.into();
             site["content"] = "Ready".into();
+            let mut local = id(child);
+            if let Some(enabled) = enabled {
+                local["polite"]["enabled"] = enabled;
+            }
             candidate_fixture(
                 vec![
                     (false, ResourceKind::Identifier, "auto", site),
-                    (true, ResourceKind::Identifier, "auto", id(child)),
+                    (true, ResourceKind::Identifier, "auto", local),
                 ],
                 |c, scope| {
                     let (settings, _, prepared) = prepare_fixture(c, scope).unwrap();
@@ -1357,7 +1416,18 @@ mod tests {
                             == scope,
                         owner
                     );
-                    assert_eq!(settings.warnings.is_empty(), owner);
+                    assert!(prepared.identifiers["auto"].polite);
+                    assert_eq!(
+                        settings
+                            .warnings
+                            .iter()
+                            .map(|warning| warning.warning)
+                            .collect::<Vec<_>>(),
+                        warning
+                            .into_iter()
+                            .map(ResourceWarning::InvalidValue)
+                            .collect::<Vec<_>>()
+                    );
                 },
             );
         }
@@ -1504,7 +1574,7 @@ mod tests {
                             Some(*binding)
                         );
                         assert!(settings.member_source(kind, "clip", &[site_file]).is_none());
-                        let recipe = &result.recipes[&(family, "clip".into())];
+                        let recipe = &result.recipes[&(family.recipe_group(), "clip".into())];
                         let program = recipe
                             .prepare(&messages.catalog, &attempt_without_deadline())
                             .unwrap();
@@ -1512,6 +1582,10 @@ mod tests {
                         assert!(source.has_file());
                         assert_eq!(source.upload.is_some(), port_file == "file_contents");
                         assert_eq!(source.file.is_some(), port_file == "file");
+                        assert_eq!(
+                            result.uploaded_sounds().count(),
+                            usize::from(port_file == "file_contents")
+                        );
                         assert_eq!(program.morse[0].text, "CLIP");
                     },
                 );
@@ -1660,5 +1734,156 @@ mod tests {
                     .is_err()
             );
         });
+    }
+
+    #[test]
+    fn tail_tone_clear_and_courtesy_gain_keep_scoped_timing_and_renderer_provenance() {
+        use crate::capture::Fixture;
+        use crate::station_fixture::{PORT, SITE};
+        use ResourceKind::{Courtesy, Tail, TelemetrySettings};
+
+        let fixture = Fixture::new(
+            &[(PORT, "ridge")],
+            &[
+                (
+                    SITE,
+                    TelemetrySettings,
+                    "",
+                    json!({
+                        "speech":{"voice":"site.onnx","timing":{"speed":"slow"},"level_db":-14},
+                        "morse":{"frequency_hz":745,"timing":{"speed_wpm":27},"level_db":-18}
+                    }),
+                ),
+                (
+                    SITE,
+                    Tail,
+                    "release",
+                    json!({"tone":{"sequence":"440/20","level_db":-12},
+                           "timing":{"interval_ms":15000,"delay_ms":100}}),
+                ),
+                (
+                    PORT,
+                    Tail,
+                    "release",
+                    json!({"tone":{"sequence":""},"timing":{"delay_ms":220}}),
+                ),
+                (
+                    SITE,
+                    Courtesy,
+                    "link",
+                    json!({"input":"link","level_db":-23,"speech":{"text":"Link clear.","level_db":-4},
+                           "morse":{"text":"LINK","level_db":-5},
+                           "tone":{"sequence":"660/20","level_db":-6}}),
+                ),
+            ],
+        );
+        let candidate = fixture.candidate();
+        let site = ResourceScope::Site(fixture.registry.site_id());
+        let port = ResourceScope::Port(PORT.parse().unwrap());
+        let site_settings = fixture.registry.binding(site, TelemetrySettings).unwrap();
+        let (_, site_messages, before) = prepare_fixture(&candidate, site).unwrap();
+        let tail_key = ("tails", "release".into());
+        let original = before.recipes[&tail_key]
+            .prepare(&site_messages.catalog, &attempt_without_deadline())
+            .unwrap();
+        assert_eq!(original.primary[0].tone.as_ref().unwrap().level_db, -12);
+
+        let (settings, messages, after) = prepare_fixture(&candidate, port).unwrap();
+        assert!(!after.recipes.contains_key(&tail_key));
+        let release = &after.tails["release"];
+        assert_eq!((release.interval_ms, release.delay_ms), (15000, 220));
+        assert!(release.message.media.tone.is_none());
+        for path in [
+            &["speech", "model"][..],
+            &["speech", "timing", "speed"],
+            &["morse", "frequency_hz"],
+            &["morse", "timing", "speed_wpm"],
+            &["speech", "level_db"],
+            &["morse", "level_db"],
+        ] {
+            assert_eq!(
+                settings.member_source(Tail, "release", path),
+                Some(site_settings)
+            );
+        }
+        assert_eq!(
+            settings
+                .member_source(Tail, "release", &["timing", "delay_ms"])
+                .unwrap()
+                .scope,
+            port
+        );
+        for field in ["speech", "morse"] {
+            assert!(
+                settings
+                    .member_source(Courtesy, "link", &[field, "level_db"])
+                    .is_none()
+            );
+        }
+        let (owner, local) = &after.members[&(Courtesy, "link".into())];
+        assert_eq!(local["level_db"], -23);
+        assert_eq!(
+            settings
+                .warnings
+                .iter()
+                .filter(|warning| {
+                    warning.resource == *owner && warning.warning == ResourceWarning::UnknownField
+                })
+                .count(),
+            3
+        );
+        let courtesy = &after.courtesies["link"];
+        assert_eq!(courtesy.speech_model, "site.onnx");
+        assert_eq!(
+            (courtesy.morse_frequency_hz, courtesy.morse_speed_wpm),
+            (745, 27)
+        );
+        let program = after.recipes[&("courtesies", "link".into())]
+            .prepare(&messages.catalog, &attempt_without_deadline())
+            .unwrap();
+        let source = &program.primary[0];
+        assert_eq!(source.provider_gain_db, -23);
+        assert_eq!(source.speech.as_ref().unwrap().level_db, 0);
+        assert_eq!(source.tone.as_ref().unwrap().level_db, -23);
+        assert_eq!(program.morse[0].level_db, -23);
+    }
+
+    #[test]
+    fn telemetry_admission_checks_real_scope_member_keys_and_courtesy_input() {
+        use ResourceKind::{Courtesy, Tail};
+        const LONG_KEY: &str = "1234567812345678123456781234567812345678123456781234567812345678";
+        for name in ["", LONG_KEY, "local release", "link:release"] {
+            candidate_fixture(
+                vec![(true, Tail, name, json!({"tone":{"sequence":"440/20"}}))],
+                |candidate, port| {
+                    let binding = candidate.registry().members()[0].0;
+                    assert_eq!(
+                        candidate.telemetry_profile(port).err(),
+                        Some(PublicMessageError::Definition(binding))
+                    );
+                },
+            );
+        }
+        candidate_fixture(
+            vec![(
+                true,
+                Courtesy,
+                "unassigned",
+                json!({"tone":{"sequence":"440/20"}}),
+            )],
+            |candidate, port| {
+                assert_eq!(
+                    candidate
+                        .telemetry_profile(ResourceScope::Site(port.id()))
+                        .err(),
+                    Some(PublicMessageError::MissingScope)
+                );
+                let binding = candidate.registry().members()[0].0;
+                assert_eq!(
+                    prepare_fixture(candidate, port).err(),
+                    Some(PublicMessageError::Definition(binding))
+                );
+            },
+        );
     }
 }
