@@ -335,6 +335,124 @@ fn projected(rows: &[Row]) -> Result<Vec<ScopedEquipment>, EquipmentError> {
 fn gpio(line: &str) -> Value {
     json!({"enabled":true,"source":{"type":"gpiod","device":"gpiochip0","line":line}})
 }
+
+#[test]
+fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
+    let views = projected(&[
+        (10, 1, ResourceKind::Input, "door", gpio("1")),
+        (
+            11,
+            2,
+            ResourceKind::Input,
+            "door",
+            json!({"source":{"pin":"2"}}),
+        ),
+        (
+            12,
+            2,
+            ResourceKind::Input,
+            "local",
+            json!({"enabled":true,"source":{"type":"interface","property":"/gpio/pins/1"}}),
+        ),
+    ])
+    .unwrap();
+    let door = (ResourceKind::Input, PortKey::new("door"));
+    assert_eq!(views[0].effective[&door].1["source"]["line"], "1");
+    assert!(views[1].effective[&door].1["source"].get("line").is_none());
+    assert_eq!(views[1].effective[&door].1["source"]["pin"], "2");
+    assert_eq!(views[2].effective[&door].1["source"]["line"], "1");
+    let (binding, _) = &views[1].effective[&door];
+    assert_eq!(binding.id, identity(11));
+    let local = views[1]
+        .settings
+        .inputs
+        .iter()
+        .find(|input| input.name == "local")
+        .unwrap();
+    let observed = local.interface.as_ref().unwrap();
+    assert_eq!(observed.port, identity(2));
+    assert_eq!(observed.key.as_str(), "a");
+    assert!(
+        matches!(projected(&[(13, 1, ResourceKind::Input, "unbound", json!({"enabled":true,"source":{"type":"interface","property":"/gpio/pins/1"}}))]), Err(EquipmentError::Relationship(resource)) if resource.id==identity(13))
+    );
+}
+
+#[test]
+fn authored_stale_thresholds_below_the_poll_period_restore_the_inherited_value() {
+    let views = projected(&[
+        (10, 1, ResourceKind::Sensor, "default", json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"temp1_input"},"timing":{"poll_interval_ms":1000,"stale_after_ms":250}})),
+        (11, 1, ResourceKind::Sensor, "shared", json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"temp2_input"},"timing":{"stale_after_ms":6000}})),
+        (12, 2, ResourceKind::Sensor, "shared", json!({"timing":{"stale_after_ms":200}})),
+    ]).unwrap();
+    let default = views[0]
+        .settings
+        .sensors
+        .iter()
+        .find(|sensor| sensor.name == "default")
+        .unwrap();
+    let inherited = views[1]
+        .settings
+        .sensors
+        .iter()
+        .find(|sensor| sensor.name == "shared")
+        .unwrap();
+    assert_eq!(default.stale_after_ms, 5_000);
+    assert_eq!(inherited.stale_after_ms, 6_000);
+    assert!(
+        views[1].local[&identity(12)]["timing"]
+            .get("stale_after_ms")
+            .is_none()
+    );
+    let provenance = views[1]
+        .source(
+            ResourceKind::Sensor,
+            &PortKey::new("shared"),
+            &["timing", "stale_after_ms"],
+        )
+        .unwrap();
+    assert_eq!(provenance.id, identity(11));
+}
+
+#[test]
+fn interface_value_projections_preserve_type_polarity_and_observation_quality() {
+    let voltage = Observation {
+        value: Some(2.5),
+        observed_at_ms: Some(11),
+        quality: ReadingQuality::Valid,
+    };
+    let signal = InterfaceObservation::Number(voltage.clone());
+    assert_eq!(signal.sensor(), voltage);
+    assert_eq!(
+        signal.input(true),
+        Observation {
+            value: None,
+            observed_at_ms: None,
+            quality: ReadingQuality::Unavailable
+        }
+    );
+    let signal = InterfaceObservation::Boolean(Observation {
+        value: Some(true),
+        observed_at_ms: Some(12),
+        quality: ReadingQuality::Valid,
+    });
+    assert_eq!(
+        signal.input(true),
+        Observation {
+            value: Some(true),
+            observed_at_ms: Some(12),
+            quality: ReadingQuality::Valid
+        }
+    );
+    assert_eq!(
+        signal.input(false),
+        Observation {
+            value: Some(false),
+            observed_at_ms: Some(12),
+            quality: ReadingQuality::Valid
+        }
+    );
+}
+
 #[test]
 fn inherited_fan_claims_only_its_declared_sink() {
     use ResourceKind::*;
