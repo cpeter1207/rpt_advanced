@@ -21,6 +21,7 @@ def run(binary):
     owner = None
     lease = ""
     version = ""
+    revision_retired = False
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -129,11 +130,16 @@ def run(binary):
                 }
                 assert self.headers["If-None-Match"] == "*"
                 events.append("operation")
-                self.send_json(200, {"receipt": {"state": "completed", "outcomes": []}})
+                state = "rejected" if revision_retired else "completed"
+                self.send_json(200, {"receipt": {"state": state, "outcomes": []}})
                 return
             elif path == lease and method == "DELETE":
                 assert self.headers["If-Match"] == version
                 events.append("release")
+                if revision_retired:
+                    self.send_json(412, {})
+                    self.close_connection = True
+                    return
             else:
                 self.send_json(400, {})
                 return
@@ -170,6 +176,7 @@ def run(binary):
                     "tune",
                     "/port/",
                 ]
+                mixer = b'{"operation":"get_mixer","target":"receive"}\n'
                 with subprocess.Popen(
                     argv,
                     stdin=subprocess.PIPE,
@@ -181,7 +188,7 @@ def run(binary):
                             "idle tuning input must retain the same connection and renew its lease"
                         )
                         stdout, stderr = child.communicate(
-                            b'{"operation":"get_mixer","target":"receive"}\nquit\n',
+                            mixer + b"quit\n",
                             timeout=10,
                         )
                         assert child.returncode == 0, (stdout, stderr)
@@ -201,6 +208,20 @@ def run(binary):
                 )
                 assert duplicate.returncode != 0
                 assert events == ["acquire", "release"], events
+
+                # A retired revision invalidates the operation and lease validator.
+                owner, lease, version = None, "", ""
+                events.clear()
+                revision_retired = True
+                rejected = subprocess.run(
+                    argv, input=mixer, capture_output=True, timeout=10, check=False
+                )
+                assert rejected.returncode != 0, rejected
+                assert json.loads(rejected.stdout)["receipt"]["state"] == "rejected"
+                assert rejected.stderr.rstrip().endswith(
+                    b"operation did not complete successfully; lease release: HTTP 412"
+                ), rejected.stderr
+                assert events == ["acquire", "operation", "release"], events
             finally:
                 server.shutdown()
                 thread.join()
