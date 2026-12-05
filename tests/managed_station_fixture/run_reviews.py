@@ -34,6 +34,7 @@ CASES = (
     "standalone-managed-phone-login-timers",
     "standalone-managed-phone-login-barge",
     "standalone-managed-phone-mix-minus",
+    "native-private-mailbox-access",
 )
 PROVIDERS = (
     ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
@@ -180,6 +181,16 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
             RPTADV_TEST_STATION_EDGE=str(providers),
             RPTADV_TEST_STANDALONE_BIN=str(standalone),
         )
+        adapters = Path(environment.get("RPT_ADVANCED_LIBDIR", standalone.parent))
+        environment.setdefault(
+            "RPTADV_SIP_TEST_PROVIDER", str(adapters / "librptadv_sip_adapter.so.2")
+        )
+        environment.setdefault(
+            "RPTADV_JITTER_TEST_PROVIDER",
+            str(adapters / "librptadv_jitter_adapter.so.1"),
+        )
+        environment.setdefault("RPTADV_IAX_TEST_PROVIDER", "librptadviax2.so.2")
+        environment.setdefault("RPTADV_G711_TEST_PROVIDER", "librptadv_codec_g711.so.1")
         template = environment.get("LLVM_PROFILE_FILE")
         if template:
             environment["LLVM_PROFILE_FILE"] = str(work / Path(template).name)
