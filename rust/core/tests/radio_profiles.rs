@@ -1595,3 +1595,69 @@ fn equipment_cannot_reassign_an_active_external_encoder_output() {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+#[test]
+fn site_equipment_borrows_raw_parallel_io_only_at_the_claimed_address() {
+    use rpt_advanced_core::config::{
+        OutputSettings, ResolvedSiteSettings, SiteBackend, SiteEndpoint,
+        resources::profiles::devices::EquipmentDevice,
+    };
+    use std::collections::BTreeMap;
+
+    let owner = ResourceScope::Site(id(1));
+    with_port(
+        &[
+            (
+                true,
+                Kind::Interface,
+                Some(json!({"parallel":{"device":"","base_address":888}})),
+            ),
+            (
+                true,
+                Kind::TxSignaling,
+                Some(json!({"ptt":{"source":"parallel","pin":[3]}})),
+            ),
+        ],
+        |candidate| {
+            for (base_address, borrowed) in [(888, true), (632, false)] {
+                let mut radio = candidate.resolve_radio_profiles().unwrap();
+                let devices = BTreeMap::from([(
+                    (SiteBackend::Parallel, "/dev/port".into()),
+                    EquipmentDevice::Parallel {
+                        base_address: Some(base_address),
+                    },
+                )]);
+                let mut acquisition = BTreeMap::from([(
+                    owner,
+                    ResolvedSiteSettings {
+                        outputs: vec![OutputSettings {
+                            name: "relay".into(),
+                            enabled: true,
+                            endpoint: Some(SiteEndpoint {
+                                backend: SiteBackend::Parallel,
+                                device: "/dev/port".into(),
+                                channel: "4".into(),
+                            }),
+                            interface: None,
+                            active_high: true,
+                            startup_on: true,
+                            safe_on: false,
+                            pulse_ms: 100,
+                        }],
+                        ..ResolvedSiteSettings::default()
+                    },
+                )]);
+                radio
+                    .borrow_equipment_pins(&mut acquisition, &devices, |a, b| a == b)
+                    .unwrap();
+                let relay = &acquisition[&owner].outputs[0];
+                assert_eq!(relay.endpoint.is_none(), borrowed);
+                assert_eq!(
+                    relay.interface.as_ref().map(|p| p.property.as_str()),
+                    borrowed.then_some("/parallel/pins/4")
+                );
+            }
+        },
+    );
+}
