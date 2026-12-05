@@ -5635,6 +5635,190 @@ fn command_runtime(
     command_runtime_media(PORT, settings, definitions, &Media)
 }
 
+#[test]
+fn private_menu_accepts_only_exact_exit_and_caller_attachment() {
+    use crate::link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource};
+
+    let mut runtime = command_runtime(
+        json!({"mappings": {
+            "exit_voice_menu": {"command":"B", "action":"exit_voice_menu", "protected":false},
+            "transceive": {"command":"C", "action":"connect", "protected":false}
+        }}),
+        &[],
+    );
+    let caller = PeerSignals::for_phone(
+        PhoneSource::new(
+            PhoneAccountId::new("voice").unwrap(),
+            1,
+            PhoneCallId::new([12; 16]).unwrap(),
+            1,
+            1,
+        )
+        .unwrap(),
+    );
+    assert!(caller.authenticate_phone());
+    let reply = caller.reply_target();
+    for (digits, source, expected) in [
+        ("B", None, Some(true)),
+        ("B", Some(&reply), Some(true)),
+        ("B9", Some(&reply), None),
+        ("C", None, None),
+        ("C", Some(&reply), Some(false)),
+        ("C2000", Some(&reply), None),
+        ("*99", None, None),
+        ("*70", Some(&reply), None),
+        ("D123456", Some(&reply), None),
+    ] {
+        assert_eq!(
+            runtime.voice_menu_command(PORT, digits, source, 1),
+            expected,
+            "{digits}"
+        );
+    }
+    assert_eq!(
+        runtime.voice_menu_command(SECOND, "B", Some(&reply), 1),
+        None
+    );
+    assert!(runtime.stop(1));
+}
+
+#[test]
+fn protected_menu_exit_checks_the_callers_own_unexpired_unlock() {
+    use crate::{
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+        runtime::dtmf::DigitOutcome,
+    };
+    use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+
+    let mut runtime = command_runtime(
+        json!({"mappings": {
+            "exit_voice_menu": {"command":"B", "action":"exit_voice_menu", "protected":true}
+        }}),
+        &[],
+    );
+    let digest = Argon2::default()
+        .hash_password(b"1234", &SaltString::from_b64("c29tZXNhbHQ").unwrap())
+        .unwrap()
+        .to_string();
+    runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .configure_admin(&digest, &digest, 20);
+    let source = PhoneSource::new(
+        PhoneAccountId::new("voice").unwrap(),
+        1,
+        PhoneCallId::new([13; 16]).unwrap(),
+        1,
+        1,
+    )
+    .unwrap();
+    let caller = PeerSignals::for_phone(source.clone());
+    assert!(caller.authenticate_phone());
+    let reply = caller.reply_target();
+    assert_eq!(runtime.voice_menu_command(PORT, "B", Some(&reply), 1), None);
+    let mut completed = None;
+    for digit in "*8001234#".chars() {
+        completed =
+            runtime
+                .node(PORT)
+                .unwrap()
+                .links()
+                .phone_digit(&source, digit, 10, reply.clone());
+    }
+    let Some(DigitOutcome::Mapped(unlock)) = completed else {
+        panic!("completed unlock from authenticated call");
+    };
+    runtime
+        .dispatch_mapping(
+            PORT,
+            unlock,
+            RuntimeClock {
+                now_ms: 10,
+                ..clock()
+            },
+        )
+        .unwrap();
+    assert_eq!(runtime.voice_menu_command(PORT, "B", None, 29), None);
+    assert_eq!(
+        runtime.voice_menu_command(PORT, "B", Some(&reply), 29),
+        Some(true)
+    );
+    assert_eq!(
+        runtime.voice_menu_command(PORT, "B", Some(&reply), 30),
+        None
+    );
+    assert!(runtime.stop(30));
+}
+
+#[test]
+fn management_equipment_invocations_recheck_the_site_generation() {
+    use crate::{
+        command_language::{Action, CommandSource, Invocation, InvocationContext, ParameterOrigin},
+        config::resources::candidate::ResourceScope,
+        site::SiteCommand,
+    };
+
+    let mut runtime = command_runtime(json!({}), &[]);
+    let generation = runtime.site_work(SITE).expect("active site generation");
+    let scope = ResourceScope::Site(SITE.parse().unwrap());
+    let acknowledge = || Action::Site(SiteCommand::AlarmAcknowledge("rack".into()));
+    let invoke = |owner, generation, source, action| Invocation {
+        context: InvocationContext {
+            owner,
+            generation,
+            source,
+            requires_grant: false,
+            authorization: None,
+        },
+        action,
+        parameter: None,
+        origin: ParameterOrigin::Typed,
+    };
+    let manager = || CommandSource::Management("operator".into());
+    let (target, effect) = runtime
+        .management_invocation(
+            invoke(scope, generation.clone(), manager(), acknowledge()),
+            clock(),
+        )
+        .unwrap();
+    assert_eq!(target, SITE);
+    let links::LinkEffect::SiteCommand(SiteCommand::AlarmAcknowledge(name), permit) = effect else {
+        panic!("site alarm acknowledgement");
+    };
+    assert_eq!(name, "rack");
+    assert!(permit.current(Some(clock().now_ms)));
+    assert!(!permit.rf_operator());
+
+    for (source, action) in [
+        (CommandSource::Host, acknowledge()),
+        (manager(), Action::PadTest),
+    ] {
+        assert!(matches!(
+            runtime
+                .management_invocation(invoke(scope, generation.clone(), source, action), clock()),
+            Err(RuntimeError::Rejected)
+        ));
+    }
+    let unknown_site = ResourceScope::Site(SECOND.parse().unwrap());
+    assert!(matches!(
+        runtime.management_invocation(
+            invoke(unknown_site, generation.clone(), manager(), acknowledge()),
+            clock()
+        ),
+        Err(RuntimeError::MissingNode)
+    ));
+    let wrong_generation = runtime.node(PORT).unwrap().command_work().unwrap();
+    assert!(matches!(
+        runtime.management_invocation(
+            invoke(scope, wrong_generation, manager(), acknowledge()),
+            clock()
+        ),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(runtime.stop(0));
+}
+
 fn command_runtime_media(
     local: &str,
     settings: serde_json::Value,
