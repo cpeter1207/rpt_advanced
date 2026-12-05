@@ -803,8 +803,12 @@ fn replacing_a_peer_quiesces_only_the_retired_connection() {
             body: Arc::from("one copy per connection"),
         },
     );
-    pump_until(&mut host, |_| {
-        old.lock().unwrap().drops == 1
+    pump_until(&mut host, |host| {
+        // Chat can reach the worker before the host acknowledges the ingress redirect.
+        host.peers
+            .iter()
+            .any(|peer| peer.control.connection_generation() == current && peer.announced)
+            && old.lock().unwrap().drops == 1
             && replacement
                 .lock()
                 .unwrap()
