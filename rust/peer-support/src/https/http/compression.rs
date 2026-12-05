@@ -106,10 +106,10 @@ pub(super) fn apply(mut response: Response<Vec<u8>>, gzip: bool) -> Response<Vec
         return response;
     }
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    if encoder.write_all(response.body()).is_err() {
-        return response;
-    }
-    let Ok(body) = encoder.finish() else {
+    let Ok(body) = encoder
+        .write_all(response.body())
+        .and_then(|()| encoder.finish())
+    else {
         return response;
     };
     if body.len() >= response.body().len() {
@@ -180,6 +180,7 @@ mod tests {
             (&["*", "gzip;q=NaN"], false),
             (&["gzip;q=1.1"], false),
             (&["GZIP ; q=0", "gzip"], true),
+            (&["gzip", "gzip;q=0"], true),
         ] {
             let mut headers = HeaderMap::new();
             for line in lines {
@@ -210,6 +211,17 @@ mod tests {
             assert_eq!(untouched.headers()[extra], value);
             assert!(!untouched.headers().contains_key(header::VARY));
         }
+        let text = b"Controller status is available.\n".repeat(20);
+        let non_json = apply(
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(text.clone())
+                .unwrap(),
+            true,
+        );
+        assert_eq!(non_json.body(), &text);
+        assert!(!non_json.headers().contains_key(header::CONTENT_ENCODING));
+        assert!(!non_json.headers().contains_key(header::VARY));
         let short = apply(make().body(b"[]".to_vec()).unwrap(), true);
         assert!(!short.headers().contains_key(header::VARY));
         let plain = apply(make().body(json.clone()).unwrap(), false);
@@ -217,14 +229,53 @@ mod tests {
         assert!(!plain.headers().contains_key(header::CONTENT_ENCODING));
         assert_eq!(plain.body(), &json);
 
-        for tag in ["W/\"opaque\"", "\"opaque-gzip\"", "\"\""] {
+        let zipped = apply(make().body(json.clone()).unwrap(), true);
+        assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+        assert!(!zipped.headers().contains_key(header::ETAG));
+        for tag in [
+            HeaderValue::from_static("W/\"opaque\""),
+            HeaderValue::from_static("\"opaque-gzip\""),
+            HeaderValue::from_static("\"\""),
+            HeaderValue::from_bytes(b"\"opaque-\x80-gzip\"").unwrap(),
+        ] {
             let zipped = apply(
-                make().header(header::ETAG, tag).body(json.clone()).unwrap(),
+                make()
+                    .header(header::ETAG, tag.clone())
+                    .body(json.clone())
+                    .unwrap(),
                 true,
             );
             assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
             assert_eq!(zipped.headers()[header::ETAG], tag);
             assert_eq!(canonical_validators(&zipped.headers()[header::ETAG]), tag);
         }
+    }
+
+    #[test]
+    fn keeps_identity_when_gzip_would_expand_json() {
+        // A short JSON string with varied UTF-8 sequences and no repeated words.
+        let mut state = 0xa17e93cd_u32;
+        let label: String = (0..104)
+            .map(|index| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let (start, end) = [
+                    (0x21, 0x7f),
+                    (0x80, 0x800),
+                    (0x800, 0xd800),
+                    (0x10000, 0x110000),
+                ][index % 4];
+                char::from_u32(start + state % (end - start)).unwrap()
+            })
+            .collect();
+        let body = serde_json::to_vec(&label).unwrap();
+        assert_eq!(body.len(), 262);
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .unwrap();
+        let result = apply(response, true);
+        assert_eq!(result.body(), &body);
+        assert_eq!(result.headers()[header::VARY], "Accept-Encoding");
+        assert!(!result.headers().contains_key(header::CONTENT_ENCODING));
     }
 }
