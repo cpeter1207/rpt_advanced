@@ -123,3 +123,130 @@ fn ledger_rejects_inconsistent_stored_receipts_and_query_results() {
     replace(vec![row.clone(), row]);
     assert!(Ledger::read(&guard, boot).err() == Some(Fault::Storage));
 }
+
+#[test]
+fn receipt_index_reads_each_boot_scoped_record_in_stable_order() {
+    let (_root, store) = Store::new();
+    let guard = store.try_edit().unwrap();
+    let boot = BOOT.parse().unwrap();
+    let past = PAST.parse().unwrap();
+    let request = REQUEST.parse().unwrap();
+    let time = now().unwrap();
+    let api = Api::new("/review/v1").unwrap();
+
+    let result_href = format!("/review/v1/status/ports/{TARGET}/");
+    let mut historical = receipt(PAST, REQUEST, Phase::Completed, time);
+    historical["configuration"] = json!({
+        "submitted": true,
+        "expected_active_revision": "r1",
+        "targets": [TARGET],
+        "action": {"action": "controller_query", "operation": "status"}
+    });
+    historical["outcomes"][TARGET] = json!("admitted");
+    historical["results"][TARGET] = json!({"href": result_href});
+
+    let additional = (0..21)
+        .map(|number| format!("f7100000-0000-4000-8000-{number:012x}"))
+        .collect::<Vec<_>>();
+    let mut rows = vec![historical];
+    rows.extend(
+        additional
+            .iter()
+            .rev()
+            .map(|id| receipt(BOOT, id, Phase::Draft, time)),
+    );
+    rows.push(receipt(BOOT, REQUEST, Phase::Draft, time));
+    let bytes = serde_json::to_vec(&json!({"format_version": 2, "requests": rows})).unwrap();
+    guard.replace_operations(None, &bytes, MAX_BYTES).unwrap();
+
+    let ledger = Ledger::read(&guard, boot).unwrap();
+    let index = ledger.index(&api, boot);
+    let expected = std::iter::once(REQUEST)
+        .chain(additional.iter().map(String::as_str))
+        .map(|id| json!({"href": format!("/review/v1/operations/{BOOT}/{id}/")}))
+        .chain(std::iter::once(
+            json!({"href": format!("/review/v1/operations/{PAST}/{REQUEST}/")}),
+        ))
+        .collect::<Vec<_>>();
+    assert_eq!(index["boot_id"], BOOT);
+    assert_eq!(index["_links"]["item"], json!(expected));
+    assert_eq!(
+        index["_links"]["rpt:request"],
+        json!({"href": format!("/review/v1/operations/{BOOT}/{{request}}/"), "templated": true})
+    );
+
+    let (route, _) = api.lookup("/review/v1/operations/").unwrap();
+    assert_eq!(
+        super::super::pagination(None, route, &Method::GET),
+        Ok(None)
+    );
+    assert_eq!(
+        super::super::pagination(Some("offset=0&limit=1"), route, &Method::GET),
+        Err(Fault::Malformed)
+    );
+
+    let draft = ledger.document(&api, boot, request).unwrap();
+    assert_eq!(draft["receipt"], json!({"state": "draft", "outcomes": []}));
+    assert_eq!(draft["configuration"], json!({"submitted": false}));
+    let readback = ledger.document(&api, past, request).unwrap();
+    assert_eq!(readback["_links"]["up"]["href"], "/review/v1/operations/");
+    assert_eq!(
+        readback["_links"]["self"]["href"],
+        format!("/review/v1/operations/{PAST}/{REQUEST}/")
+    );
+    assert_eq!(
+        readback["receipt"],
+        json!({
+            "state": "completed",
+            "outcomes": [{"target": TARGET, "outcome": "admitted", "result": {"href": result_href}}]
+        })
+    );
+    assert_eq!(
+        ledger.document(&api, past, TARGET.parse().unwrap()).err(),
+        Some(Fault::Missing)
+    );
+    assert_eq!(guard.read_operations(MAX_BYTES).unwrap(), Some(bytes));
+}
+
+#[test]
+fn ordinary_draft_validation_keeps_canonical_unique_targets_and_bounded_metadata() {
+    let targets = (0..64)
+        .map(|number| format!("f7200000-0000-4000-8000-{number:012x}"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        validate(
+            &json!({
+                "submitted": false,
+                "targets": targets,
+                "expected_active_revision": "é".repeat(128)
+            }),
+            "fixture",
+            false
+        ),
+        Ok(())
+    );
+
+    let mut too_many = targets;
+    too_many.push(TARGET.into());
+    for body in [
+        json!({"submitted": "false"}),
+        json!({"targets": {}}),
+        json!({"targets": [TARGET, TARGET]}),
+        json!({"targets": [TARGET.to_ascii_uppercase()]}),
+        json!({"targets": too_many}),
+        json!({"expected_active_revision": ""}),
+        json!({"expected_active_revision": "é".repeat(129)}),
+        json!({"desired_etag": null}),
+        json!({"working_fingerprint": "unfinished"}),
+    ] {
+        assert_eq!(
+            validate(&body, "fixture", false),
+            Err(Fault::Invalid),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        validate(&json!({"submitted": true}), "fixture", true),
+        Err(Fault::Invalid)
+    );
+}

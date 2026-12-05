@@ -775,6 +775,30 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
         "hal-alternate",
         json!({"content":"Station unavailable"}),
     );
+    let roster = client.get(&messages);
+    assert_eq!(roster.code, 200, "{}", roster.body);
+    let members = roster.body["configuration"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let duplicate = json!({"key":"hal-note","configuration":{"content":"Conflicting message"}});
+    let rejected = client.edit("POST", &messages, Some(&duplicate));
+    assert_eq!(rejected.code, 409, "{}", rejected.body);
+    let foreign = port.rsplit_terminator('/').next().unwrap();
+    for requested in [
+        json!([members[0], members[0]]),
+        json!([members[0], foreign]),
+    ] {
+        let patch = json!([{"op":"replace","path":"/configuration/members","value":requested}]);
+        let rejected = client.edit("PATCH", &messages, Some(&patch));
+        assert_eq!(rejected.code, 409, "{}", rejected.body);
+    }
+    let unchanged = client.get(&messages);
+    assert_eq!(unchanged.code, 200, "{}", unchanged.body);
+    assert_eq!(unchanged.headers["etag"], roster.headers["etag"]);
+    assert_eq!(
+        unchanged.body["configuration"],
+        roster.body["configuration"]
+    );
+
     let collection = effective(&format!("{port}telemetry/messages/"));
     let canonical = client.get(&collection);
     assert_eq!(canonical.code, 200, "{}", canonical.body);

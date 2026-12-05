@@ -73,6 +73,29 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
             [registration_id]["permanent_links_paused"]
             == true
     }));
+    for href in [&port_status, &snapshot] {
+        let rejected = client.send("GET", href, Some(("Accept", "text/html")), None);
+        assert_eq!(rejected.code, 406, "{href}: {}", rejected.body);
+        assert_eq!(rejected.body["error"], "not_acceptable");
+    }
+    let read_only = client.send("DELETE", &snapshot, None, None);
+    assert_eq!(read_only.code, 405, "{}", read_only.body);
+    assert_eq!(read_only.headers["allow"], "GET");
+    assert_eq!(read_only.body["error"], "method_not_allowed");
+
+    let peers = station_doc.body["_links"]["rpt:peers"]["href"]
+        .as_str()
+        .unwrap();
+    for href in [
+        format!("{port_status}?limit=1"),
+        format!("{peers}?limit=unbounded"),
+        format!("{peers}?offset=0&offset=1"),
+    ] {
+        let rejected = client.get(&href);
+        assert_eq!(rejected.code, 400, "{href}: {}", rejected.body);
+        assert_eq!(rejected.body["error"], "malformed");
+    }
+
     let captured = client.get(&snapshot);
     assert_eq!(captured.code, 200, "{}", captured.body);
     let stream = client.get(
