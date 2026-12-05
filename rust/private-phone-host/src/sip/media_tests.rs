@@ -339,6 +339,51 @@ async fn negotiated_udp_audio_preserves_receipt_floor_and_restarts_dtmf_on_answe
         }
     ));
 
+    answered
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let receive = || {
+        use webrtc_util::marshal::Unmarshal;
+        let mut packet = [0; 2048];
+        let (length, origin) = answered.recv_from(&mut packet).unwrap();
+        assert_eq!(origin, local);
+        let mut data = &packet[..length];
+        let header = rtp::header::Header::unmarshal(&mut data).unwrap();
+        (header, data.to_vec())
+    };
+    let epoch = endpoint.retire_audio().unwrap();
+    endpoint.socket.writable().await.unwrap();
+    let audio = TimedAudio {
+        payload: &[0x80; 160],
+        marker: true,
+        timestamp: 960,
+        deadline_ms: endpoint.elapsed_ms() + 200,
+        epoch,
+    };
+    assert_eq!(endpoint.try_send_audio(audio), Ok(SendStatus::Sent));
+    let (header, audio_payload) = receive();
+    assert_eq!(
+        (header.payload_type, header.timestamp, header.ssrc),
+        (0, 960, 7)
+    );
+    assert!(header.marker);
+    assert_eq!(audio_payload, audio.payload);
+
+    assert_eq!(endpoint.send_digit(b'A'), 0);
+    endpoint.socket.writable().await.unwrap();
+    endpoint.poll_digit().unwrap();
+    let (digit, digits) = receive();
+    assert_eq!((digit.payload_type, digit.ssrc), (112, 7));
+    assert_eq!(
+        digit.sequence_number,
+        header.sequence_number.wrapping_add(1)
+    );
+    assert!(digit.marker);
+    assert_eq!(digits, [12, 12, 0, 160]);
+
+    assert_ne!(endpoint.retire_audio().unwrap(), epoch);
+    assert_eq!(endpoint.try_send_audio(audio), Ok(SendStatus::Expired));
+
     async fn admitted(
         endpoint: &mut RtpEndpoint,
         output: &mut [u8],
