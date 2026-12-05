@@ -1011,6 +1011,221 @@ fn strict_native_units_bounds_and_variant_fields_survive_exact_json_decoding() {
 }
 
 #[test]
+fn radio_state_distinguishes_clearing_an_override_from_omitting_it() {
+    let parse = |state| {
+        let prepared = prepare_runtime_action(&json!({
+            "action":"radio", "operation":"set", "state":state
+        }))?;
+        match prepared.action {
+            Action::Radio(RadioAction::Set(state)) => Ok(state),
+            _ => panic!("expected prepared operating state"),
+        }
+    };
+    let selected = parse(json!({
+        "channel":15, "power_mw":10000, "tx_frequency_mhz":445.975,
+        "encode":{"source":"dsp", "control_source":"hamlib", "dcs":{"bits":511,"inverted":true}},
+        "decode":{"dcs":{"inverted":false}}
+    }))
+    .unwrap();
+    assert_eq!(selected.power_mw, Some(Some(10000)));
+    assert_eq!(selected.channel, Some(Some(15)));
+    assert_eq!(selected.tx_hz, Some(Some(445_975_000)));
+    let encode = selected.encode.unwrap();
+    assert_eq!(encode.source, Some("dsp"));
+    assert_eq!(encode.control_source, Some(Some("hamlib")));
+    assert_eq!(encode.dcs, Some(511));
+    assert_eq!(encode.inverted, Some(true));
+    let decode = selected.decode.unwrap();
+    assert_eq!(decode.control_source, None);
+    assert_eq!(decode.dcs, None);
+    assert_eq!(decode.inverted, Some(false));
+
+    let cleared = parse(json!({
+        "channel":null, "power_mw":null, "tx_frequency_mhz":null,
+        "encode":{"control_source":null}
+    }))
+    .unwrap();
+    assert_eq!(cleared.power_mw, Some(None));
+    assert_eq!(cleared.channel, Some(None));
+    assert_eq!(cleared.tx_hz, Some(None));
+    assert_eq!(cleared.encode.unwrap().control_source, Some(None));
+
+    let untouched = parse(json!({"mode":"FM"})).unwrap();
+    assert_eq!(untouched.power_mw, None);
+    assert_eq!(untouched.channel, None);
+    assert_eq!(untouched.tx_hz, None);
+    assert!(untouched.encode.is_none());
+
+    for (state, error) in [
+        (json!({}), ActionError::Field("state")),
+        (json!([]), ActionError::Field("state")),
+        (json!({"channel":16}), ActionError::Field("channel")),
+        (json!({"power_mw":"10000"}), ActionError::Field("power_mw")),
+        (
+            json!({"tx_frequency_mhz":0}),
+            ActionError::Field("tx_frequency_mhz"),
+        ),
+        (
+            json!({"encode":{"control_source":"unknown"}}),
+            ActionError::Field("control_source"),
+        ),
+        (
+            json!({"encode":{"dcs":{"bits":512}}}),
+            ActionError::Field("bits"),
+        ),
+        (
+            json!({"decode":{"dcs":{"inverted":5}}}),
+            ActionError::Field("inverted"),
+        ),
+        (json!({"decode":{"dcs":{"unknown":5}}}), ActionError::Extra),
+    ] {
+        assert_eq!(parse(state).err(), Some(error));
+    }
+}
+
+#[test]
+fn action_errors_report_field_names_without_echoing_operands() {
+    let errors = [
+        (
+            json!({"action":"set_fan","name":"","duty":"auto"}),
+            ActionError::Field("name"),
+        ),
+        (
+            json!({"action":"set_fan","name":"x".repeat(64),"duty":"auto"}),
+            ActionError::Field("name"),
+        ),
+        (
+            json!({"action":"set_fan","name":"fan:1","duty":"auto"}),
+            ActionError::Field("name"),
+        ),
+        (
+            json!({"action":"set_fan","name":"fan 1","duty":"auto"}),
+            ActionError::Field("name"),
+        ),
+        (
+            json!({"action":"execute_dtmf","digits":""}),
+            ActionError::Field("digits"),
+        ),
+        (
+            json!({"action":"execute_dtmf","digits":"1".repeat(4097)}),
+            ActionError::Field("digits"),
+        ),
+        (
+            json!({"action":"execute_dtmf","digits":"1?"}),
+            ActionError::Field("digits"),
+        ),
+        (
+            json!({"action":"phone_dial","parameter":""}),
+            ActionError::Parameter,
+        ),
+        (
+            json!({"action":"phone_dial","parameter":"1".repeat(65)}),
+            ActionError::Parameter,
+        ),
+        (
+            json!({"action":"phone_dial","parameter":"+1-555-0100"}),
+            ActionError::Parameter,
+        ),
+        (
+            json!({"action":"phone_session","operation":"authenticate","mailbox":"","pin":"0000"}),
+            ActionError::Invalid,
+        ),
+        (
+            json!({"action":"phone_session","operation":"authenticate","mailbox":"10","pin":"abc0"}),
+            ActionError::Invalid,
+        ),
+        (
+            json!({"action":"phone_session","operation":"authenticate","mailbox":"10","pin":"00"}),
+            ActionError::Invalid,
+        ),
+        (
+            json!({"action":"site_status","selector":"0"}),
+            ActionError::Field("selector"),
+        ),
+        (
+            json!({"action":"enter_voice_menu","parameter":"1"}),
+            ActionError::Parameter,
+        ),
+        (
+            json!({"action":"call_macro","macro":""}),
+            ActionError::Field("macro"),
+        ),
+        (
+            json!({"action":"call_macro","macro":"x".repeat(64)}),
+            ActionError::Field("macro"),
+        ),
+        (
+            json!({"action":"call_macro","macro":"status","parameter":"1"}),
+            ActionError::Parameter,
+        ),
+        (
+            json!({"action":"message","message":"x".repeat(65537),"destination":"local"}),
+            ActionError::Field("message"),
+        ),
+        (
+            json!({"action":"set_telemetry_enabled","kind":"tail","name":"","enabled":true}),
+            ActionError::Field("name"),
+        ),
+        (
+            json!({"action":"set_telemetry_enabled","kind":"tail","name":"tail:1","enabled":true}),
+            ActionError::Field("name"),
+        ),
+        (
+            json!({"action":"set_telemetry_enabled","kind":"tail","name":"tail 1","enabled":true}),
+            ActionError::Field("name"),
+        ),
+        (
+            json!({"action":"rx_mute_toggle","target":"unknown"}),
+            ActionError::Field("target"),
+        ),
+        (
+            json!({"action":"unlock_administration","code":"0000","parameter":"0000"}),
+            ActionError::Parameter,
+        ),
+        (
+            json!({"action":"unlock_administration"}),
+            ActionError::Parameter,
+        ),
+        (
+            json!({"action":"lock_administration","code":"abcd"}),
+            ActionError::Parameter,
+        ),
+    ];
+    for (request, expected) in errors {
+        assert_eq!(prepare_runtime_action(&request).err(), Some(expected));
+    }
+    for action in [
+        "controller_query",
+        "controller_management",
+        "controller_lifecycle",
+        "controller_admission",
+        "phone_session",
+    ] {
+        let request = json!({"action":action,"operation":"unknown"});
+        assert_eq!(
+            prepare_runtime_action(&request).err(),
+            Some(ActionError::Field("operation"))
+        );
+    }
+    for action in ["radio_host_query", "controller_input", "unknown"] {
+        let request = json!({"action":action,"operation":"unknown"});
+        assert_eq!(
+            prepare_runtime_action(&request).err(),
+            Some(ActionError::Invalid)
+        );
+    }
+    for request in [
+        json!({"action":"lock_administration","code":"0000"}),
+        json!({"action":"lock_administration","parameter":"0000"}),
+    ] {
+        assert_eq!(
+            prepare_macro_action(&request).err(),
+            Some(ActionError::SourceOnly)
+        );
+    }
+}
+
+#[test]
 fn unknown_nested_fields_and_invalid_radio_overrides_keep_independent_state_leaves() {
     let site = json!({"mappings":{"rig":{"action":"radio","operation":"set","command":"A","protected":true,"state":{"mode":"FM","rx_frequency_mhz":146.52,"encode":{"enabled":true,"ctcss":{"frequency_hz":100.0}}}}}});
     let port = json!({"mappings":{"rig":{"state":{"mode":"future","offset_mhz":-0.6,"encode":{"unrecognized":"omitted","enabled":false,"ctcss":{"frequency_hz":"bad","mystery":8}}}}},"macros":{"m":{"actions":[{"action":"pause","timing":{"extra":"ignored","duration_ms":200}}]}}});

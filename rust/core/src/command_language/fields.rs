@@ -22,6 +22,22 @@ impl<'a> Fields<'a> {
     pub fn get(&mut self, key: &'static str) -> Result<&'a Value> {
         self.take(key).ok_or(ActionError::Field(key))
     }
+    /// Preserve an omitted field separately from an explicit request to clear it.
+    pub fn nullable<T>(
+        &mut self,
+        key: &'static str,
+        decode: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<Option<T>>> {
+        self.take(key)
+            .map(|value| {
+                if value.is_null() {
+                    Ok(None)
+                } else {
+                    decode(self).map(Some)
+                }
+            })
+            .transpose()
+    }
     pub fn text(&mut self, key: &'static str) -> Result<&'a str> {
         self.get(key)?.as_str().ok_or(ActionError::Field(key))
     }

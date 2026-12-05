@@ -105,11 +105,9 @@ fn choice(
 fn signal(v: &Value) -> Result<OperatingSignal> {
     let mut f = Fields::new(v)?;
     let source = choice(&mut f, "source", SOURCES)?;
-    let control_source = match f.take("control_source") {
-        Some(Value::Null) => Some(None),
-        Some(_) => Some(choice(&mut f, "control_source", SOURCES)?),
-        None => None,
-    };
+    let control_source = f.nullable("control_source", |f| {
+        f.choice("control_source", SOURCES).map(|i| SOURCES[i])
+    })?;
     let enabled = f.take("enabled").map(|_| f.flag("enabled")).transpose()?;
     let ctcss = f
         .take("ctcss")
@@ -175,30 +173,14 @@ pub(super) fn operating(v: &Value) -> Result<OperatingState> {
     ] {
         *out = f.take(k).map(|_| f.flag(k)).transpose()?;
     }
-    if let Some(v) = f.take("power_mw") {
-        s.power_mw = Some(
-            (!v.is_null())
-                .then(|| f.uint("power_mw", 0, u32::MAX.into()).map(|n| n as u32))
-                .transpose()?,
-        );
-    }
-    if let Some(v) = f.take("channel") {
-        s.channel = Some(
-            (!v.is_null())
-                .then(|| f.uint("channel", 0, 15).map(|n| n as u8))
-                .transpose()?,
-        );
-    }
-    if let Some(v) = f.take("tx_frequency_mhz") {
-        s.tx_hz = Some(
-            (!v.is_null())
-                .then(|| {
-                    f.scaled("tx_frequency_mhz", 6, 1, u64::MAX.into())
-                        .map(|n| n as u64)
-                })
-                .transpose()?,
-        );
-    }
+    s.power_mw = f.nullable("power_mw", |f| {
+        f.uint("power_mw", 0, u32::MAX.into()).map(|n| n as u32)
+    })?;
+    s.channel = f.nullable("channel", |f| f.uint("channel", 0, 15).map(|n| n as u8))?;
+    s.tx_hz = f.nullable("tx_frequency_mhz", |f| {
+        f.scaled("tx_frequency_mhz", 6, 1, u64::MAX.into())
+            .map(|n| n as u64)
+    })?;
     for (k, out, min) in [
         ("rx_frequency_mhz", &mut s.rx_hz, 1),
         ("bandwidth_mhz", &mut s.bandwidth_hz, 0),
