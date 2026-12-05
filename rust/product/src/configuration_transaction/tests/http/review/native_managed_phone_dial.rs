@@ -263,6 +263,11 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
         &format!("{port}radio/"),
         json!({"duplex_mode":"full"}),
     );
+    put(
+        &client,
+        &format!("{port}tx/signaling/"),
+        json!({"ptt":{"source":"radio_interface_gpio"}}),
+    );
     let voice = terminal.then(|| progress::terminal::voice(&scenario.fixture.0));
     if let Some(model) = &voice {
         put(
