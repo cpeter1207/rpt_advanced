@@ -105,3 +105,40 @@ fn failed_publish_and_full_quota_keep_existing_mail() {
     assert!(store.audio(owner, first.id, 2).is_ok());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn startup_reclaims_interrupted_writes_only_after_the_previous_writer_exits() {
+    let root = scratch();
+    let limits = Limits::default();
+    let owner = next_id().unwrap();
+    let store = VoiceStore::open(root.clone(), limits).unwrap();
+    let message = store
+        .deposit(owner, owner, 48_000, &[0.25; 960], 10)
+        .unwrap();
+    let audio = store.audio(owner, message.id, 10).unwrap();
+
+    let pending_index = root.join(".pending-index");
+    let pending_audio = root.join(format!("{PENDING_PREFIX}{}", next_id().unwrap()));
+    let orphan = root.join(format!("{}.opus", next_id().unwrap()));
+    let announcement = root.join(format!("announcement-{}.opus", next_id().unwrap()));
+    fs::write(&pending_index, b"{").unwrap();
+    fs::write(&pending_audio, &audio).unwrap();
+    fs::write(&orphan, &audio).unwrap();
+    fs::write(&announcement, &audio).unwrap();
+
+    let interrupted = [&pending_index, &pending_audio, &orphan];
+    assert!(matches!(
+        VoiceStore::open(root.clone(), limits),
+        Err(Error::Unavailable)
+    ));
+    assert!(interrupted.iter().all(|path| path.is_file()));
+    drop(store);
+
+    let recovered = VoiceStore::open(root.clone(), limits).unwrap();
+    assert!(interrupted.iter().all(|path| !path.exists()));
+    assert_eq!(recovered.list(owner, 11).unwrap(), [message.clone()]);
+    assert_eq!(recovered.audio(owner, message.id, 11).unwrap(), audio);
+    assert_eq!(fs::read(announcement).unwrap(), audio);
+    drop(recovered);
+    fs::remove_dir_all(root).unwrap();
+}
