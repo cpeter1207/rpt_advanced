@@ -537,6 +537,88 @@ fn echo_status_reports_provider_metadata_from_the_peer_owner() {
 }
 
 #[test]
+fn echo_policy_reload_retains_qso_and_credential_rotation_retires_it() {
+    use crate::management::native::AccountCredentials;
+    use rpt_advanced_core::config::{
+        EchoLinkAnnouncement, resources::profiles::credentials::CredentialSlot,
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = echo_host();
+    let binding = host.echo.observations().next().unwrap();
+    let (station, account, label) = binding;
+    let slot = CredentialSlot::Directory;
+    let version = host
+        .radio_preparation
+        .credentials
+        .as_deref()
+        .unwrap()
+        .version(account, slot)
+        .unwrap();
+
+    let (echo, state) = crate::link::session::tests::source_peer_on(LOCAL);
+    state.lock().unwrap().continuous_async = true;
+    host.incoming_peer(echo, "192.0.2.2", clock()).unwrap();
+    let peer_ready = |host: &mut Host| {
+        named_peer_ready(host, "3002000")
+            && host
+                .runtime
+                .status(clock().now_ms)
+                .iter()
+                .all(|(_, status)| status.retiring.is_none())
+    };
+    pump_until(&mut host, peer_ready);
+    let connection = host.peers[0].control.connection_generation();
+    let mut profile = echo_profile();
+    profile["announcement"] = json!("off");
+    let candidate = || {
+        configuration(
+            "usb",
+            &[
+                (Kind::Echolink, "", profile.clone()),
+                (
+                    Kind::TelemetrySettings,
+                    "",
+                    json!({"morse":{"timing":{"speed_wpm":100}}}),
+                ),
+            ],
+        )
+    };
+    let credentials = AccountCredentials::fixture(&[(account, slot, version, b"fixture")]);
+    host.fixture_reload_with_credentials(candidate(), clock(), None, credentials)
+        .unwrap();
+    let updated = host.runtime.modular_configuration().unwrap();
+    let (_, port) = updated
+        .protocols
+        .ports()
+        .find(|(id, _)| *id == station)
+        .unwrap();
+    assert_eq!(
+        port.echolink.as_ref().unwrap().settings.announcement,
+        EchoLinkAnnouncement::Off
+    );
+    assert_eq!(host.echo.observations().next(), Some(binding));
+    pump_until(&mut host, peer_ready);
+    assert_eq!(host.peers[0].control.connection_generation(), connection);
+    assert_eq!(state.lock().unwrap().drops, 0);
+
+    let rotated = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".parse().unwrap();
+    let credentials = AccountCredentials::fixture(&[(account, slot, rotated, b"rotated")]);
+    host.fixture_reload_with_credentials(candidate(), clock(), None, credentials)
+        .unwrap();
+    pump_until(&mut host, |host| {
+        host.peers.is_empty() && state.lock().unwrap().drops == 1
+    });
+    let (next_station, next_account, next_label) = host.echo.observations().next().unwrap();
+    assert_eq!((next_station, next_account), (station, account));
+    assert_ne!(next_label, label);
+    assert!(host.echo.accepts(LOCAL));
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn echo_ring_policy_survives_prepared_generation() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
