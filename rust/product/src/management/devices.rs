@@ -278,24 +278,31 @@ fn gpio_chips(root: &Path) -> Vec<Device> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpt_advanced_core::config::{OutputSettings, SiteEndpoint};
+    use rpt_advanced_core::config::{InputSettings, OutputSettings, SiteEndpoint};
 
-    #[test]
-    fn device_aliases_keep_one_owner_without_allowing_two_names_to_drive_the_same_bit() {
-        let scope = ResourceScope::Site("00000000-0000-4000-8000-000000000001".parse().unwrap());
-        let output = |name: &str, path: &str, channel: &str| OutputSettings {
+    const SITE_ID: &str = "00000000-0000-4000-8000-000000000001";
+    const PORT_ID: &str = "00000000-0000-4000-8000-000000000002";
+
+    fn output(name: &str, endpoint: SiteEndpoint) -> OutputSettings {
+        OutputSettings {
             name: name.into(),
             enabled: true,
-            endpoint: Some(SiteEndpoint {
-                backend: SiteBackend::Parallel,
-                device: path.into(),
-                channel: channel.into(),
-            }),
+            endpoint: Some(endpoint),
             interface: None,
             active_high: true,
             startup_on: false,
             safe_on: false,
             pulse_ms: 100,
+        }
+    }
+
+    #[test]
+    fn device_aliases_keep_one_owner_without_allowing_two_names_to_drive_the_same_bit() {
+        let scope = ResourceScope::Site(SITE_ID.parse().unwrap());
+        let endpoint = |device: &str, channel: &str| SiteEndpoint {
+            backend: SiteBackend::Parallel,
+            device: device.into(),
+            channel: channel.into(),
         };
         let by_id = "/dev/parallel/by-path/panel";
         let canonical = "/dev/parport3";
@@ -307,7 +314,10 @@ mod tests {
         let mut settings = BTreeMap::from([(
             scope,
             ResolvedSiteSettings {
-                outputs: vec![output("Aux", canonical, "4"), output("Light", by_id, "5")],
+                outputs: vec![
+                    output("Aux", endpoint(canonical, "4")),
+                    output("Light", endpoint(by_id, "5")),
+                ],
                 ..Default::default()
             },
         )]);
@@ -320,9 +330,102 @@ mod tests {
             .get_mut(&scope)
             .unwrap()
             .outputs
-            .push(output("Other", canonical, "4"));
+            .push(output("Other", endpoint(canonical, "4")));
         assert!(matches!(
             coalesce_aliases(&mut settings, &config, alias),
+            Err(super::super::Fault::Conflict)
+        ));
+    }
+
+    #[test]
+    fn shared_input_aliases_conflict_only_with_a_writer_on_the_same_gpio_line() {
+        let site = ResourceScope::Site(SITE_ID.parse().unwrap());
+        let port = ResourceScope::Port(PORT_ID.parse().unwrap());
+        let configured = "/dev/gpiochip2";
+        let alternate = "/dev/panel/gpio";
+        let identify = |device: &str| [configured, alternate].contains(&device).then_some(18);
+        let endpoint = |device: &str, channel: &str| SiteEndpoint {
+            backend: SiteBackend::Gpiod,
+            device: device.into(),
+            channel: channel.into(),
+        };
+        let input = |name: &str, device: &str| InputSettings {
+            name: name.into(),
+            enabled: true,
+            endpoint: Some(endpoint(device, "5")),
+            interface: None,
+            active_high: true,
+            debounce_ms: 20,
+            dtmf_id: None,
+            on_active: Vec::new(),
+            on_inactive: Vec::new(),
+        };
+        let mut settings = BTreeMap::from([
+            (
+                site,
+                ResolvedSiteSettings {
+                    inputs: vec![input("Front switch", configured)],
+                    ..Default::default()
+                },
+            ),
+            (
+                port,
+                ResolvedSiteSettings {
+                    inputs: vec![input("Remote switch", alternate)],
+                    outputs: vec![output("Lamp", endpoint(alternate, "6"))],
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let config = BTreeMap::from([
+            (
+                (SiteBackend::Gpiod, configured.into()),
+                EquipmentDevice::Gpiod,
+            ),
+            (
+                (SiteBackend::Gpiod, alternate.into()),
+                EquipmentDevice::Gpiod,
+            ),
+        ]);
+
+        coalesce_aliases(&mut settings, &config, identify).unwrap();
+        let port_settings = settings.get_mut(&port).unwrap();
+        assert_eq!(
+            port_settings.inputs[0].endpoint.as_ref().unwrap(),
+            &endpoint(configured, "5")
+        );
+        assert_eq!(
+            port_settings.outputs[0].endpoint.as_ref().unwrap(),
+            &endpoint(configured, "6")
+        );
+        port_settings
+            .outputs
+            .push(output("Overlapping lamp", endpoint(alternate, "5")));
+        assert!(matches!(
+            coalesce_aliases(&mut settings, &config, identify),
+            Err(super::super::Fault::Conflict)
+        ));
+    }
+
+    #[test]
+    fn different_settings_for_aliases_of_a_parallel_port_conflict_before_binding() {
+        let config = BTreeMap::from([
+            (
+                (SiteBackend::Parallel, "/dev/parport0".into()),
+                EquipmentDevice::Parallel {
+                    base_address: Some(0x378),
+                },
+            ),
+            (
+                (SiteBackend::Parallel, "/dev/parallel/by-path/panel".into()),
+                EquipmentDevice::Parallel {
+                    base_address: Some(0x278),
+                },
+            ),
+        ]);
+
+        assert!(matches!(
+            coalesce_aliases(&mut BTreeMap::new(), &config, |_| Some(19)),
             Err(super::super::Fault::Conflict)
         ));
     }

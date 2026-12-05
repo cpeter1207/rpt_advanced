@@ -3583,6 +3583,26 @@ fn live_vad_policy_updates_ring_reserve_without_reopening_the_radio() {
     assert!(host.fixture_stop(20));
 }
 
+#[test]
+fn replayed_peer_digits_require_current_receipt_provenance() {
+    use rpt_advanced_core::link::PeerSignals;
+
+    let signals = PeerSignals::new();
+    let origin = signals.reply_target().regeneration_origin().unwrap();
+    let digit = || LinkEffect::Digit(DigitOutcome::ReceivedDigit('5', origin.clone()));
+
+    assert!(matches!(
+        received_effect(digit(), Some(origin.clone())),
+        LinkEffect::Digit(DigitOutcome::ReceivedDigit('5', retained)) if retained == origin
+    ));
+    assert!(matches!(received_effect(digit(), None), LinkEffect::None));
+    signals.end();
+    assert!(matches!(
+        received_effect(digit(), Some(origin.clone())),
+        LinkEffect::None
+    ));
+}
+
 // Install an actual registered command owner on the native host used by the media race.
 pub(crate) fn with_ingress_mute(
     run: impl FnOnce(

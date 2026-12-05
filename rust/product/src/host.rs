@@ -272,10 +272,16 @@ impl Device {
         }
         let maximum = settings.receive_maximum.max(settings.transmit_maximum);
         #[cfg(target_os = "linux")]
-        let radio = match (previous, &lease.binding.active, &lease.binding.next) {
-            (true, Some(plan), _) | (false, _, Some(plan)) => plan.open_radio(maximum),
-            (_, None, None) => return false,
-            _ => return false,
+        let radio = {
+            let plan = if previous {
+                &lease.binding.active
+            } else {
+                &lease.binding.next
+            };
+            let Some(plan) = plan else {
+                return false;
+            };
+            plan.open_radio(maximum)
         };
         #[cfg(not(target_os = "linux"))]
         let radio = {
