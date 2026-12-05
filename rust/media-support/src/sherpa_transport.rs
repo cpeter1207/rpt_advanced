@@ -519,14 +519,20 @@ mod tests {
         fs::write(
             &program,
             r#"#!/usr/bin/env python3
-import json, pathlib, struct, sys
+import json, os, pathlib, struct, sys
+trace = pathlib.Path(__file__).with_name("requests")
 for line in sys.stdin:
     request = json.loads(line)
+    model = pathlib.Path(request["model"])
     text = request["text"]
-    if pathlib.Path(request["model"]).name == "fallback.onnx":
+    with trace.open("a") as requests:
+        print(model.name, os.getpid(), file=requests)
+    if model.name == "fallback.onnx":
         reply = struct.pack("<IIfI", 16000, 1, .25, 0)
     elif text == "crash":
         sys.exit(1)
+    elif model.is_file() and model.read_bytes() == b"repaired model":
+        reply = struct.pack("<IIfI", 16000, 1, .5, 0)
     else:
         reply = struct.pack("<I", 0 if text == "incompatible" else 1)
     sys.stdout.buffer.write(reply)
@@ -538,55 +544,83 @@ for line in sys.stdin:
         let stopping = AtomicBool::new(false);
         let amy = directory.join("fallback.onnx");
         fs::write(&amy, []).unwrap();
-        let run = |program: &Path, model: &str, text: &str| {
-            let (output, response) = mpsc::sync_channel(3);
-            let job = Job {
-                model: directory.join(model),
-                text: text.into(),
-                speed: 100,
-                idle: false,
-                deadline: Instant::now() + Duration::from_secs(5),
-                cancelled: Arc::new(AtomicBool::new(false)),
-                output,
+        let voice = directory.join("voice.onnx");
+        let sidecar = voice.with_extension("onnx.json");
+        fs::write(&voice, b"original").unwrap();
+        fs::write(&sidecar, b"{}").unwrap();
+        let run =
+            |program: &Path,
+             model: &str,
+             text: &str,
+             (worker, incompatible): &mut (Option<Worker>, Option<VoiceStamp>)| {
+                let (output, response) = mpsc::sync_channel(3);
+                let job = Job {
+                    model: directory.join(model),
+                    text: text.into(),
+                    speed: 100,
+                    idle: false,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    output,
+                };
+                let result = synthesize(&job, worker, incompatible, program, &amy, None, &stopping);
+                let audio = response.try_iter().find_map(|reply| match reply {
+                    Response::Audio(samples) => Some(samples),
+                    _ => None,
+                });
+                (result, incompatible.is_some(), audio)
             };
-            let mut incompatible = None;
-            let result = synthesize(
-                &job,
-                &mut None,
-                &mut incompatible,
-                program,
-                &amy,
-                None,
-                &stopping,
-            );
-            let audio = response
-                .try_iter()
-                .any(|reply| matches!(reply, Response::Audio(samples) if samples == [0.25]));
-            (result, incompatible.is_some(), audio)
-        };
+        let mut resident = (None, None);
+        let mut request_voice = || run(&program, "voice.onnx", "incompatible", &mut resident);
+        let fallback = (Ok(()), true, Some(vec![0.25]));
+        assert_eq!(request_voice(), fallback);
+        assert_eq!(request_voice(), fallback);
+        fs::write(&sidecar, br#"{"audio":{"sample_rate":16000}}"#).unwrap();
+        assert_eq!(request_voice(), fallback);
+        fs::write(&voice, b"repaired model").unwrap();
+        let (result, _, audio) = request_voice();
+        assert_eq!((result, audio), (Ok(()), Some(vec![0.5])));
+        drop(resident);
+
+        let trace = fs::read_to_string(directory.join("requests")).unwrap();
+        let (models, pids): (Vec<_>, Vec<_>) = trace
+            .lines()
+            .map(|line| line.split_once(' ').unwrap())
+            .unzip();
         assert_eq!(
-            run(&program, "voice.part.onnx", "incompatible"),
-            (Err(MediaError::Unavailable), false, false)
+            models,
+            [
+                "voice.onnx",
+                "fallback.onnx",
+                "fallback.onnx",
+                "voice.onnx",
+                "fallback.onnx",
+                "voice.onnx"
+            ]
+        );
+        assert_eq!(pids[1], pids[2], "cached fallback replaced a live worker");
+
+        fs::write(&voice, b"original").unwrap();
+        let fresh = |program, model, text| run(program, model, text, &mut (None, None));
+        assert_eq!(
+            fresh(&program, "voice.part.onnx", "incompatible"),
+            (Err(MediaError::Unavailable), false, None)
         );
         assert_eq!(
-            run(&program, "voice.onnx", "incompatible"),
-            (Ok(()), true, true)
+            fresh(&program, "voice.onnx", "crash"),
+            (Err(MediaError::ProcessFailed), false, None)
         );
         assert_eq!(
-            run(&program, "voice.onnx", "crash"),
-            (Err(MediaError::ProcessFailed), false, false)
+            fresh(&program, "voice.onnx", "bad format"),
+            (Err(MediaError::InvalidOutput), false, None)
         );
         assert_eq!(
-            run(&program, "voice.onnx", "bad format"),
-            (Err(MediaError::InvalidOutput), false, false)
-        );
-        assert_eq!(
-            run(
+            fresh(
                 &directory.join("missing-worker"),
                 "voice.onnx",
                 "incompatible"
             ),
-            (Err(MediaError::Unavailable), false, false)
+            (Err(MediaError::Unavailable), false, None)
         );
         fs::remove_dir_all(&directory).unwrap();
     }
