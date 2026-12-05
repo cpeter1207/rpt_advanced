@@ -240,11 +240,7 @@ impl Completed<'_> {
         );
         if matches!(source,CommandSource::Connection{reply:r,..} if r.ended() || r.phone_source().is_some() && !r.phone_authenticated())
             || self.mapping.phone_only && !phone
-            || !radio_enabled
-                && matches!(
-                    self.mapping.decoder,
-                    Decoder::Radio(_) | Decoder::Fixed(Action::Radio(_))
-                )
+            || !radio_enabled && self.mapping.radio()
             || matches!(self.mapping.decoder, Decoder::Fixed(Action::PadTest))
                 && (injected || !matches!(source, CommandSource::Receiver))
             || matches!(self.mapping.decoder, Decoder::Administration(_))
@@ -281,5 +277,107 @@ impl Completed<'_> {
             parameter: Some(self.parameter.into()),
             origin: super::ParameterOrigin::Dtmf,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn decode(mapping: &Mapping, parameter: &str) -> Result<Action> {
+        Completed { mapping, parameter }.decode()
+    }
+
+    #[test]
+    fn mappings_reject_invalid_metadata_and_source_owned_operations() {
+        for (body, error) in [
+            (json!([]), ActionError::Invalid),
+            (
+                json!({"action":"announce_time","command":"é","protected":false}),
+                ActionError::Field("command"),
+            ),
+            (
+                json!({"action":"announce_time","command":"A".repeat(64),"protected":false}),
+                ActionError::Field("command"),
+            ),
+            (
+                json!({"action":"announce_time","command":"A","protected":"no"}),
+                ActionError::Field("protected"),
+            ),
+            (
+                json!({"action":"announce_time","command":"A","protected":false,"binding_enabled":0}),
+                ActionError::Field("binding_enabled"),
+            ),
+            (
+                json!({"action":"actual_receiver_unkey","command":"A","protected":false}),
+                ActionError::SourceOnly,
+            ),
+            (
+                json!({"action":"disconnect_all","link_type":"allstarlink","command":"A","protected":true}),
+                ActionError::SourceOnly,
+            ),
+            (
+                json!({"action":"radio","operation":"set_frequency","timing":{},"command":"A","protected":true}),
+                ActionError::Field("frequency_mhz"),
+            ),
+        ] {
+            assert_eq!(Mapping::prepare("example", &body).err(), Some(error));
+        }
+    }
+
+    #[test]
+    fn each_keypad_binding_interprets_only_its_own_parameter() {
+        let language = super::super::CommandLanguage::resolve(&json!({}), &json!({"mappings":{
+            "remote_digit":{"action":"send_command_digit","digit":"D","command":"A","protected":true},
+            "recorded_message":{"action":"message","command":"B","protected":false},
+            "site_reading":{"action":"site_status","command":"C","protected":false},
+            "peer_mute":{"action":"rx_mute_toggle","target":"peer","command":"D","protected":true},
+        }})).unwrap();
+        let mappings = &language.mappings;
+        assert!(
+            matches!(decode(&mappings["remote_digit"], "506315"), Ok(Action::SendCommandDigit(node, digit)) if node.as_str() == "506315" && *digit == 'D')
+        );
+        assert_eq!(
+            decode(&mappings["remote_digit"], "").err(),
+            Some(ActionError::Parameter)
+        );
+        for (binding, action) in [
+            ("recorded_message", LinkAction::Message),
+            ("site_reading", LinkAction::SiteStatus),
+        ] {
+            assert!(
+                matches!(decode(&mappings[binding], "12"), Ok(Action::Link(command)) if command.action == action && command.node.as_str() == "12")
+            );
+            for invalid in ["", "001", "A1"] {
+                assert_eq!(
+                    decode(&mappings[binding], invalid).err(),
+                    Some(ActionError::Parameter)
+                );
+            }
+        }
+        assert!(
+            matches!(decode(&mappings["peer_mute"], "3009999"), Ok(Action::Mute(MuteTarget::Peer(node))) if node.as_str() == "3009999")
+        );
+        assert_eq!(
+            decode(&mappings["peer_mute"], "300ABCD").err(),
+            Some(ActionError::Parameter)
+        );
+        assert!(
+            matches!(decode(&mappings["rx_mute_toggle"], "2742"), Ok(Action::Mute(MuteTarget::PhonePatch(Some(caller)))) if caller.as_str() == "2742")
+        );
+        assert!(matches!(
+            decode(&mappings["admin_lock"], ""),
+            Ok(Action::Administration(false, None))
+        ));
+        assert!(
+            matches!(decode(&mappings["admin_unlock"], "0123"), Ok(Action::Administration(true, Some(code))) if code.as_str() == "0123")
+        );
+        for invalid in ["", "12A", "1".repeat(64).as_str()] {
+            assert_eq!(
+                decode(&mappings["admin_unlock"], invalid).err(),
+                Some(ActionError::Parameter)
+            );
+        }
     }
 }

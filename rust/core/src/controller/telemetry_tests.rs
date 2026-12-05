@@ -462,7 +462,7 @@ fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
 
     let unlabeled = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
         .unwrap()
-        .with_display_text(" \n\t");
+        .with_display_text(std::hint::black_box(" \n\t"));
     assert!(control.queue_prepared_status(unlabeled));
     node.process_audio(false, false, &[], &mut audio);
     let queued = control.take_telemetry_observation().unwrap();
@@ -480,4 +480,27 @@ fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
     assert!(control.queue_prepared_status(private));
     node.process_audio(false, false, &[], &mut audio);
     assert!(control.take_telemetry_observation().is_none());
+}
+
+#[test]
+fn playback_observation_overflow_coalesces_loss_and_ignores_repeated_start() {
+    use super::super::TelemetryPhase;
+
+    let (mut trace, mut observations) = observation::channel();
+    let mut ticket = trace.queue(0, "status", "local", None);
+    trace.started(&mut ticket, 1, None);
+    trace.started(&mut ticket, 2, None);
+    assert_eq!(observations.pop().unwrap().phase, TelemetryPhase::Queued);
+    assert_eq!(observations.pop().unwrap().phase, TelemetryPhase::Started);
+    assert!(observations.pop().is_none());
+    assert!(!observations.lost());
+
+    for sample in 3..=132 {
+        trace.queue(sample, "status", "local", None);
+    }
+    assert!(observations.lost());
+    assert!(!observations.lost());
+    let retained: Vec<_> = std::iter::from_fn(|| observations.pop()).collect();
+    assert_eq!(retained.len(), 128);
+    assert_eq!(retained.last().unwrap().sample_position, 130);
 }

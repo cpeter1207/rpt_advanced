@@ -528,7 +528,8 @@ fn partial_radio_arguments_and_mapped_fixed_state_never_replace_authored_values(
     let lang=CommandLanguage::resolve(&json!({}),&json!({"mappings":{
         "frequency":{"command":"A","protected":false,"action":"radio","operation":"set_frequency","offset_direction":"minus"},
         "setting":{"command":"B","protected":false,"action":"radio","operation":"set_setting","selector":7},
-        "tone":{"command":"C","protected":false,"action":"radio","operation":"set_tone","direction":"tx","frequency_hz":100.0}
+        "tone":{"command":"C","protected":false,"action":"radio","operation":"set_tone","direction":"tx","frequency_hz":100.0},
+        "fixed_frequency":{"command":"D","protected":false,"action":"radio","operation":"set_frequency","frequency_mhz":146.52}
     }})).unwrap();
     assert!(matches!(
         lang.match_completed("A146*52*1").unwrap().decode(),
@@ -543,6 +544,8 @@ fn partial_radio_arguments_and_mapped_fixed_state_never_replace_authored_values(
     assert!(lang.match_completed("B7*0*12*0").unwrap().decode().is_ok());
     assert!(lang.match_completed("B1*0*12*0").unwrap().decode().is_err());
     assert!(lang.match_completed("C100*0").unwrap().decode().is_err());
+    assert!(lang.match_completed("D146*52*3").unwrap().decode().is_ok());
+    assert!(lang.match_completed("D146*53*3").unwrap().decode().is_err());
 }
 #[test]
 fn stale_and_invalid_fields_are_absent_from_sparse_projection() {
@@ -1226,6 +1229,59 @@ fn action_errors_report_field_names_without_echoing_operands() {
 }
 
 #[test]
+fn configured_radio_settings_preserve_enum_values_and_accept_clearing_scan_priority() {
+    let setting =
+        |value| json!({"action":"radio","operation":"set_setting","selector":7,"value":value});
+    let text = prepare_runtime_action(&setting(json!("narrow"))).unwrap();
+    assert!(
+        matches!(text.action, Action::Radio(RadioAction::Setting(7, CapabilityValue::Text(value), None)) if value == "narrow")
+    );
+    assert_eq!(
+        prepare_runtime_action(&setting(json!([]))).err(),
+        Some(ActionError::Field("value"))
+    );
+    let priority = prepare_runtime_action(
+        &json!({"action":"radio","operation":"set_scan_priority","selector":null}),
+    )
+    .unwrap();
+    assert!(matches!(
+        priority.action,
+        Action::Radio(RadioAction::Command(RemoteCommand::Priority(None)))
+    ));
+    let invalid = json!({"action":"radio","operation":"unknown"});
+    assert_eq!(
+        prepare_runtime_action(&invalid).err(),
+        Some(ActionError::Field("operation"))
+    );
+    let incomplete = json!({"action":"radio","operation":"status","command":"D","protected":false});
+    assert_eq!(
+        Mapping::prepare("status", &incomplete).err(),
+        Some(ActionError::Field("detail"))
+    );
+}
+
+#[test]
+fn explicit_runtime_options_select_the_authored_link_and_fan_operations() {
+    let echo =
+        prepare_runtime_action(&json!({"action":"set_echo_telemetry","mode":"follow"})).unwrap();
+    assert!(
+        matches!(echo.action, Action::Link(command) if command.action == LinkAction::EchoTelemetry && command.node.as_str() == "2")
+    );
+    let fan =
+        prepare_runtime_action(&json!({"action":"set_fan","name":"rack","duty":"auto"})).unwrap();
+    assert!(
+        matches!(fan.action, Action::Site(crate::site::SiteCommand::Fan {name, duty: None}) if name == "rack")
+    );
+    let lock = prepare_macro_action(&json!({"action":"lock_administration"})).unwrap();
+    assert!(matches!(lock.action, Action::Administration(false, None)));
+    let invalid_digit = json!({"action":"feed_dtmf_symbol","digit":"AB"});
+    assert_eq!(
+        prepare_runtime_action(&invalid_digit).err(),
+        Some(ActionError::Field("digit"))
+    );
+}
+
+#[test]
 fn unknown_nested_fields_and_invalid_radio_overrides_keep_independent_state_leaves() {
     let site = json!({"mappings":{"rig":{"action":"radio","operation":"set","command":"A","protected":true,"state":{"mode":"FM","rx_frequency_mhz":146.52,"encode":{"enabled":true,"ctcss":{"frequency_hz":100.0}}}}}});
     let port = json!({"mappings":{"rig":{"state":{"mode":"future","offset_mhz":-0.6,"encode":{"unrecognized":"omitted","enabled":false,"ctcss":{"frequency_hz":"bad","mystery":8}}}}},"macros":{"m":{"actions":[{"action":"pause","timing":{"extra":"ignored","duration_ms":200}}]}}});
@@ -1520,6 +1576,7 @@ fn additional_factory_commands_respect_the_authored_terminator() {
     let port = json!({});
     let language = CommandLanguage::resolve(&site, &port).unwrap();
     assert_eq!(language.terminator, '7');
+    assert_eq!(language.voice_terminator(), '#');
     for key in additional {
         assert!(!language.mappings[key].binding_enabled);
     }

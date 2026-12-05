@@ -830,3 +830,119 @@ impl CommandLanguage {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn invalid_port_settings_preserve_site_limits_and_only_project_accepted_values() {
+        let site = json!({
+            "maximum_digits":24,"inactivity_timeout_ms":1700,
+            "macro_limits":{"max_symbols":30,"max_actions":20,"max_depth":4,
+                "timing":{"pause_ms":400,"max_duration_ms":6000}}
+        });
+        let port = json!({
+            "maximum_digits":0,"inactivity_timeout_ms":-1,"terminator":"##",
+            "macro_limits":{"max_depth":33,"unknown":true,
+                "timing":{"pause_ms":0,"max_duration_ms":7500,"unknown":true}},
+            "unknown":true,
+        });
+        let language = CommandLanguage::resolve(&site, &port).unwrap();
+        assert_eq!(language.terminator, '#');
+        assert_eq!(language.voice_terminator(), '#');
+        assert_eq!(language.maximum_digits, 24);
+        assert_eq!(language.inactivity_timeout_ms, 1700);
+        assert_eq!(
+            language.limits,
+            MacroLimits {
+                max_symbols: 30,
+                max_actions: 20,
+                max_depth: 4,
+                pause_ms: 400,
+                max_duration_ms: 7500,
+            }
+        );
+        assert_eq!(language.local[0], site);
+        assert_eq!(
+            language.local[1],
+            json!({"macro_limits":{"timing":{"max_duration_ms":7500}}})
+        );
+        for key in [
+            "terminator",
+            "maximum_digits",
+            "inactivity_timeout_ms",
+            "max_depth",
+            "pause_ms",
+        ] {
+            assert!(
+                language.warnings.contains(&LanguageWarning::Invalid(key)),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            language
+                .warnings
+                .iter()
+                .filter(|w| **w == LanguageWarning::Unknown)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn malformed_macro_overrides_keep_the_site_macro_and_its_fixed_message_binding() {
+        let site = json!({
+            "mappings":{
+                "time_message":{"command":"A","protected":false,"action":"message",
+                    "message":"{ site-time }","destination":"local"},
+                "read_message":{"command":"B","protected":false,"action":"message"},
+            },
+            "macros":{"morning":{"actions":[{"action":"pause","timing":{"duration_ms":100}}]}}
+        });
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!([]),
+            json!([null]),
+            json!([{"action":"unknown"}]),
+        ] {
+            let port = json!({"mappings":{"":{},"not_an_object":false},
+                "macros":{"morning":{"actions":invalid,"unknown":true}}});
+            let language = CommandLanguage::resolve(&site, &port).unwrap();
+            assert_eq!(
+                language.mapping_messages().collect::<Vec<_>>(),
+                ["{ site-time }"]
+            );
+            assert!(matches!(
+                language.macros["morning"][0].action,
+                Action::Pause(Some(100))
+            ));
+            assert_eq!(
+                language.local[1],
+                json!({"mappings":{},"macros":{"morning":{}}})
+            );
+            assert!(
+                language
+                    .warnings
+                    .contains(&LanguageWarning::Invalid("actions"))
+            );
+            assert!(
+                language
+                    .warnings
+                    .contains(&LanguageWarning::Invalid("mappings"))
+            );
+            assert!(language.warnings.contains(&LanguageWarning::Unknown));
+        }
+        let missing = json!({"mappings":{"run":{"command":"A","protected":false,"action":"call_macro","macro":"morning"}}});
+        assert_eq!(
+            CommandLanguage::resolve(&missing, &json!({})).err(),
+            Some(LanguageError::MissingMacro)
+        );
+        assert_eq!(
+            CommandLanguage::resolve(&json!({"macros":{"":{}}}), &json!({})).err(),
+            Some(LanguageError::Incomplete)
+        );
+    }
+}
