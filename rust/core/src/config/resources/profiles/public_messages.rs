@@ -877,6 +877,19 @@ mod tests {
                 Some("notice"),
                 json!({"locales":{"fr":{"text":"LONG { $node-name }"}}}),
             ),
+            (
+                b(11, site, ResourceKind::Message),
+                Some("bulletin"),
+                json!({"locales":{"en-US":{"text":"Local bulletin","tts":"English bulletin","morse":"NEWS"},
+                                  "fr":{"text":"Bulletin local"}},
+                       "morse":{"frequency_hz":720,"timing":{"speed_wpm":22}},
+                       "polite":{"busy":"wait","expiry":"morse"}}),
+            ),
+            (
+                b(12, port, ResourceKind::Message),
+                Some("bulletin"),
+                json!({"locales":{"fr":{"text":"{ missing-part.text }","tts":"{ missing-part.tts }"}}}),
+            ),
         ];
         let members = rows
             .iter()
@@ -978,5 +991,69 @@ mod tests {
                 .get("en-US")
                 .is_some()
         );
+        let bulletin = scoped
+            .catalog
+            .format_named("bulletin", &BTreeMap::new())
+            .unwrap();
+        assert_eq!(bulletin.text, "Bulletin local");
+        assert_eq!(bulletin.tts, "English bulletin");
+        assert_eq!(
+            scoped.effective["bulletin"].1["locales"]["fr"],
+            json!({"text":"Bulletin local"})
+        );
+        assert_eq!(scoped.local[&id(12)]["locales"]["fr"], json!({}));
+        assert!(
+            scoped
+                .warnings
+                .iter()
+                .any(|warning| warning.resource.id == id(12))
+        );
+        let settings = &scoped.definitions["bulletin"];
+        assert_eq!(settings.morse_defaults.frequency_hz, 720);
+        assert_eq!(settings.morse_defaults.speed_wpm, 22);
+        assert!(matches!(settings.delivery.busy, PoliteBusy::Wait));
+        assert!(matches!(settings.delivery.expiry, PoliteExpiry::Morse));
+    }
+
+    #[test]
+    fn optional_message_fields_warn_but_required_content_cannot_be_ambiguous() {
+        let id: ResourceId = "929e52be-6854-4c46-85f2-000000000013".parse().unwrap();
+        let binding = ResourceBinding {
+            id,
+            scope: ResourceScope::Site(id),
+            kind: ResourceKind::Message,
+        };
+        for invalid in [
+            json!({"bindings":{"invalid alias":"sensor:temperature"}}),
+            json!({"bindings":{"node-name":"sensor:temperature"}}),
+            json!({"locales":{"en-US":{"text":42}}}),
+            json!({"locales":{"EN-us":{"text":"one"},"en-US":{"text":"two"}}}),
+        ] {
+            assert_eq!(
+                normalized(binding, invalid.as_object().unwrap(), &mut Vec::new()),
+                Err(PublicMessageError::Definition(binding))
+            );
+        }
+
+        let mut warnings = Vec::new();
+        let optional = json!({"bindings":{"readout":"sensor:temperature","missing":"unknown:temperature"},
+            "locales":{"en-US":{"text":"English"},"fr":{"text":42,"custom":"ignored"},"de":7,"bad locale":{}}});
+        let accepted = normalized(binding, optional.as_object().unwrap(), &mut warnings).unwrap();
+        assert_eq!(
+            accepted["bindings"],
+            json!({"readout":"sensor:temperature"})
+        );
+        assert_eq!(
+            accepted["locales"],
+            json!({"en-US":{"text":"English"},"fr":{}})
+        );
+        assert_eq!(warnings.len(), 5);
+        assert!(warnings.iter().all(|warning| warning.resource == binding));
+
+        let mut warnings = Vec::new();
+        let malformed = json!({"bindings":[],"locales":true});
+        let accepted = normalized(binding, malformed.as_object().unwrap(), &mut warnings).unwrap();
+        assert!(accepted.is_empty());
+        assert_eq!(warnings.len(), 2);
     }
 }
