@@ -365,6 +365,8 @@ fn manual_identifier_and_tail_success_satisfy_their_automatic_opportunity() {
 
 #[test]
 fn site_manual_command_publishes_inhibit_without_waiting_for_poll() {
+    use crate::site::{SiteCommand, SiteError};
+
     let mut runtime = station_fixture::start(
         station_fixture::configuration(
             &[(PORT, "1000")],
@@ -381,18 +383,32 @@ fn site_manual_command_publishes_inhibit_without_waiting_for_poll() {
         clock(),
     )
     .unwrap();
+    let site = runtime.equipment_work(SITE).unwrap();
+    let port = runtime.equipment_work(PORT).unwrap();
+    assert!(site.is_current() && port.is_current());
+    assert!(!site.same_owner(&port));
+    drop((site, port));
+    assert!(runtime.equipment_work(SECOND).is_none());
+    assert_eq!(
+        runtime.equipment_command(SITE, SiteCommand::Inhibit(true), 0),
+        Err(SiteError::Unavailable)
+    );
+    assert_eq!(
+        runtime.equipment_command(SECOND, SiteCommand::Inhibit(true), 0),
+        Err(SiteError::UnknownName)
+    );
+    assert!(
+        runtime
+            .advance_equipment(SITE, 0, &Default::default(), &Default::default())
+            .is_empty()
+    );
     let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
     let mut actual = Vec::new();
     for inhibit in [true, false] {
         runtime
-            .node(PORT)
-            .unwrap()
-            .site_command(crate::site::SiteCommand::Inhibit(inhibit), 0)
+            .equipment_command(PORT, SiteCommand::Inhibit(inhibit), 0)
             .unwrap();
-        runtime
-            .node(PORT)
-            .unwrap()
-            .advance_site(0, &Default::default(), &Default::default());
+        runtime.advance_equipment(PORT, 0, &Default::default(), &Default::default());
         let mut guard = tx.acquire().unwrap();
         let mut audio = [0.25; 48];
         actual.push(
