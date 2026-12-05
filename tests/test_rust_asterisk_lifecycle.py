@@ -42,6 +42,7 @@ def main() -> None:
             "[modules]\nautoload=no\nload=app_rpt_advanced.so\n", encoding="utf-8"
         )
         store = WorkingStore(root)
+        store.verify_maintenance_recovery()
         logfile = root / "console.log"
 
         def cli(command: str) -> str:

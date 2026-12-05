@@ -2,6 +2,7 @@
 """Managed configuration of one isolated Asterisk integration process."""
 
 import base64
+import fcntl
 import http.client
 import json
 import os
@@ -136,9 +137,9 @@ class WorkingStore:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
         document = json.loads(Path("examples/rpt_advanced.service.json").read_bytes())
-        store_id = str(uuid.uuid4())
+        self.store_id = str(uuid.uuid4())
         document.update(
-            store_uuid=store_id,
+            store_uuid=self.store_id,
             store_path=str(store),
             listen=f"127.0.0.1:{self.port}",
             authorities=[f"localhost:{self.port}"],
@@ -147,7 +148,7 @@ class WorkingStore:
         service.write_text(json.dumps(document), encoding="utf-8")
         service.chmod(0o600)
         subprocess.run(
-            ["build/rpt-advanced-store", "init", store, store_id, "service-key-1"],
+            ["build/rpt-advanced-store", "init", store, self.store_id, "service-key-1"],
             env=self.environment,
             check=True,
             stdout=subprocess.PIPE,
@@ -157,6 +158,48 @@ class WorkingStore:
         self.context.set_alpn_protocols(["http/1.1"])
         self.ports = {}
         self.ready_offset = 0
+
+    def verify_maintenance_recovery(self):
+        """Exercise the staged CLI against this store and a fresh recovery destination."""
+        source = self.directory / "store"
+        backup = self.directory / "backup"
+        restored = self.directory / "restored"
+        for path in (backup, restored):
+            path.mkdir(mode=0o700)
+
+        def run(operation, root, *args, expected=0):
+            result = subprocess.run(
+                ["build/rpt-advanced-store", operation, root, self.store_id, *args],
+                env=self.environment,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert result.returncode == expected and not result.stderr, result
+            return json.loads(result.stdout)
+
+        # The running controller holds an exclusive flock on the store directory.
+        lease = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = run("inspect", source)
+            assert before["status"] == "complete"
+            blocked = run("gc", source, before["state_sha256"], expected=1)
+            assert blocked == {"status": "failed", "error": "conflict"}, blocked
+            copied = run("backup", source, backup)
+            assert copied["status"] == "complete"
+            assert copied["state_sha256"] == before["state_sha256"]
+            assert run("inspect", source) == before
+        finally:
+            os.close(lease)
+
+        restore_args = (backup, "service-key-1", "none", "empty")
+        receipt = run("restore", restored, *restore_args)
+        assert receipt["status"] == "complete" and receipt["activation"] == "pending"
+        recovered = run("inspect", restored)
+        assert recovered["working_sha256"] == before["working_sha256"]
+        assert run("restore", restored, *restore_args) == receipt
 
     def request(self, method, path, body=None, guard=None):
         connection = http.client.HTTPSConnection(
