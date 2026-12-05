@@ -550,6 +550,56 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(added.body["role_groups"], json!([GROUP]));
         assert!(added.body.get("password").is_none());
         let other = format!("incoming+{}", added.body["account_id"].as_str().unwrap());
+        let owner_root = send("GET", "/api/v1/", None, None);
+        let get_as_incoming = |path: &str| {
+            scenario.client.send_as_account(
+                "GET",
+                path,
+                None,
+                None,
+                Some("console-incoming"),
+                Some(&other),
+            )
+        };
+        let incoming_root = get_as_incoming("/api/v1/");
+        assert_eq!((owner_root.code, incoming_root.code), (200, 200));
+        assert_eq!(
+            owner_root.body["permissions"],
+            json!({
+                "account_lifecycle":true, "port_management":true,
+                "system_administration":false, "issue_api_keys":true
+            })
+        );
+        assert_eq!(
+            incoming_root.body["permissions"],
+            json!({
+                "account_lifecycle":false, "port_management":false,
+                "system_administration":false, "issue_api_keys":false
+            })
+        );
+        for (relation, target) in [
+            ("rpt:access-users", USERS),
+            ("rpt:access-roles", ROLES),
+            ("rpt:access-role-groups", GROUPS),
+            ("rpt:api-keys", API_KEYS),
+        ] {
+            assert_eq!(owner_root.body["_links"][relation]["href"], target);
+            assert!(incoming_root.body["_links"].get(relation).is_none());
+        }
+        assert_eq!(
+            incoming_root.body["_links"]["rpt:status"]["href"],
+            "/api/v1/status/"
+        );
+        let help = incoming_root.body["_links"]["help"]["href"]
+            .as_str()
+            .unwrap();
+        let docs = get_as_incoming(help);
+        assert_eq!(docs.code, 200);
+        assert_eq!(docs.body["title"], "Repeater controller management");
+        assert_eq!(
+            docs.body["_links"]["describedby"]["href"],
+            "/api/v1/openapi.json"
+        );
         machine_credentials(&send, scenario.client, &other);
         assert_eq!(
             scenario
