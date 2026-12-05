@@ -2,8 +2,9 @@
 use super::*;
 use crate::{
     management::access::{Access, AccessProvisioning},
-    voice_storage::VoiceStore,
+    voice_storage::{VoiceStore, decode_clip},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rpt_advanced_core::config::{
     resources::profiles::credentials::CredentialSlot, verify_mailbox_pin,
 };
@@ -19,6 +20,7 @@ const USERS: &str = "/api/v1/access/users/";
 const USER: &str = "/api/v1/access/users/owner/";
 const GROUPS: &str = "/api/v1/access/role-groups/";
 const VOICE: &str = "/api/v1/voice-messaging/sessions/";
+const ANNOUNCEMENTS: &str = "/api/v1/voice-messaging/announcements/";
 const PIN: &str = "053247";
 const NEW_PIN: &str = "067824";
 
@@ -59,6 +61,7 @@ fn broker(listener: UnixListener, stop: &AtomicBool) {
                     grants.push(json!({"permission":"web_console"}));
                 }
                 grants.push(json!({"permission":"voice_messaging"}));
+                grants.push(json!({"permission":"announcement_management"}));
             }
             row["revision"] = json!(version.to_string());
             json!({"result":row})
@@ -131,6 +134,118 @@ fn credential(fixture: &Fixture, id: ResourceId, expected_pin: &str) -> Vec<u8> 
     bytes.to_vec()
 }
 
+fn recording(rate: u32) -> String {
+    let bytes: Vec<_> = (0..rate / 10)
+        .flat_map(|frame| {
+            let phase = std::f64::consts::TAU * 440.0 * f64::from(frame) / f64::from(rate);
+            ((phase.sin() * 8_000.0) as i16).to_le_bytes()
+        })
+        .collect();
+    STANDARD.encode(bytes)
+}
+
+fn recorded_media(
+    send: &impl Fn(&str, &str, Option<&str>, Option<Value>) -> Reply,
+    client: &Client<'_>,
+    browser: &str,
+    session: &str,
+    voice_root: &Path,
+) {
+    let mailbox = send("GET", session, None, None);
+    let deposits = mailbox.body["_links"]["rpt:voice-deposits"]["href"]
+        .as_str()
+        .unwrap();
+    assert_eq!(send("GET", deposits, None, None).code, 200);
+    let deposit = json!({"number":"2743","pcm_s16le_8000":recording(8_000)});
+    let mut invalid = deposit.clone();
+    invalid["pcm_s16le_8000"] = json!("");
+    assert_eq!(send("POST", deposits, None, Some(invalid)).code, 422);
+    let mut missing = deposit.clone();
+    missing["number"] = json!("9999");
+    assert_eq!(send("POST", deposits, None, Some(missing)).code, 404);
+    assert_eq!(send("POST", deposits, None, Some(deposit)).code, 201);
+    assert_eq!(send("GET", VOICE, None, None).body["unread_count"], 1);
+
+    let mailbox = send("GET", session, None, None);
+    let [message] = mailbox.body["_embedded"]["items"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one stored recording");
+    };
+    assert_eq!(message["unread"], true);
+    assert_eq!(message["saved"], false);
+    let member = message["_links"]["self"]["href"].as_str().unwrap();
+    let audio = message["_links"]["rpt:voice-audio"]["href"]
+        .as_str()
+        .unwrap();
+    let clip = client.send_raw_as_account(
+        "GET",
+        audio,
+        None,
+        None,
+        Some("console-owner"),
+        Some(browser),
+    );
+    assert_eq!(clip.code, 200);
+    assert_eq!(clip.headers["content-type"], "audio/ogg");
+    assert_eq!(clip.headers["cache-control"], "no-store");
+    let decoded = decode_clip(&clip.body, 48_000).unwrap();
+    assert!(decoded.samples.iter().any(|value| value.abs() > 0.1));
+
+    let current = send("GET", member, None, None);
+    let tag = &current.headers["etag"];
+    let edit = json!([
+        {"op":"test","path":"/unread","value":true},
+        {"op":"replace","path":"/unread","value":false},
+        {"op":"add","path":"/saved","value":true}
+    ]);
+    assert_eq!(send("PATCH", member, None, Some(edit.clone())).code, 428);
+    let conflict = json!([{"op":"test","path":"/unread","value":false}]);
+    assert_eq!(send("PATCH", member, Some(tag), Some(conflict)).code, 409);
+    let saved = send("PATCH", member, Some(tag), Some(edit));
+    assert_eq!(saved.code, 200);
+    assert_eq!(saved.body["unread"], false);
+    assert_eq!(saved.body["saved"], true);
+    assert_eq!(send("GET", VOICE, None, None).body["unread_count"], 0);
+    assert_eq!(send("DELETE", member, Some(tag), None).code, 412);
+    let saved_tag = &saved.headers["etag"];
+    let invalid = json!({"unread":true,"saved":true});
+    assert_eq!(
+        send("PUT", member, Some(saved_tag), Some(invalid)).code,
+        422
+    );
+    let unchanged = json!({"unread":false,"saved":true});
+    assert_eq!(
+        send("PUT", member, Some(saved_tag), Some(unchanged)).code,
+        200
+    );
+    assert_eq!(send("DELETE", member, Some(saved_tag), None).code, 204);
+    assert_eq!(send("GET", member, None, None).code, 404);
+
+    assert_eq!(send("GET", ANNOUNCEMENTS, None, None).code, 200);
+    let mut announcement = json!({"minutes":0,"pcm_s16le_48000":recording(48_000)});
+    assert_eq!(
+        send("POST", ANNOUNCEMENTS, None, Some(announcement.clone())).code,
+        422
+    );
+    announcement["minutes"] = json!(15);
+    let published = send("POST", ANNOUNCEMENTS, None, Some(announcement));
+    assert_eq!(published.code, 201, "{}", published.body);
+    let path = published.body["_links"]["rpt:announcement"]["href"]
+        .as_str()
+        .unwrap();
+    let stored = client.get(path);
+    assert_eq!(stored.code, 200);
+    let config = &stored.body["configuration"];
+    assert_eq!(config["timing"]["interval_ms"], 900_000);
+    let file = Path::new(config["file"].as_str().unwrap());
+    assert_eq!(file.parent(), Some(voice_root));
+    let decoded = decode_clip(&fs::read(file).unwrap(), 48_000).unwrap();
+    assert!(decoded.samples.iter().any(|value| value.abs() > 0.1));
+}
+
 pub(super) fn run(scenario: &mut Scenario<'_>) {
     let account_socket = scenario.fixture.0.join("acct.sock");
     let account_listener = UnixListener::bind(&account_socket).unwrap();
@@ -140,16 +255,18 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         "issuer":"https://fixture.local/realms/test"
     }))
     .unwrap();
+    let store = scenario.fixture.managed_store().unwrap();
+    let voice_root = store.voice_root();
+    let voice = VoiceStore::open(voice_root.clone(), Default::default()).unwrap();
+    let _cleanup = RemoveVoiceRoot(voice_root.clone());
     let app = Coordinator::for_service_with_access(
-        scenario.fixture.managed_store().unwrap(),
+        store,
         KeyId::new("example").unwrap(),
         Arc::new(RuntimeFixture::default()),
         Arc::new(inputs()),
         None,
         Some(Arc::new(Access::new(config))),
-        Some(Arc::new(
-            VoiceStore::open(scenario.fixture.0.join("voice-fixture"), Default::default()).unwrap(),
-        )),
+        Some(Arc::new(voice)),
     )
     .unwrap();
     let stop = AtomicBool::new(false);
@@ -275,6 +392,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(reopened.code, 201);
         let session = &reopened.headers["location"];
         assert_eq!(send("GET", session, None, None).body["number"], "2743");
+        recorded_media(&send, scenario.client, &browser, session, &voice_root);
 
         let duplicate = send(
             "POST",

@@ -282,6 +282,11 @@ struct Reply {
     headers: BTreeMap<String, String>,
     body: Value,
 }
+struct RawReply {
+    code: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
 impl Client<'_> {
     fn send(
         &self,
@@ -313,6 +318,34 @@ impl Client<'_> {
         browser: Option<&str>,
         username: Option<&str>,
     ) -> Reply {
+        let RawReply {
+            code,
+            headers,
+            body,
+        } = self.send_raw_as_account(method, path, cond, body, browser, username);
+        Reply {
+            code,
+            headers,
+            body: if code == 204 {
+                assert!(body.is_empty());
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap_or_else(|_| {
+                    panic!("expected JSON for {method} {path}, got status {code}")
+                })
+            },
+        }
+    }
+
+    fn send_raw_as_account(
+        &self,
+        method: &str,
+        path: &str,
+        cond: Option<(&str, &str)>,
+        body: Option<&Value>,
+        browser: Option<&str>,
+        username: Option<&str>,
+    ) -> RawReply {
         let mut c = Command::new("curl");
         let certificate = if browser.is_some() { "nginx" } else { "cli" };
         c.args([
@@ -383,9 +416,14 @@ impl Client<'_> {
             .output()
             .unwrap();
         assert!(output.status.success(), "curl transport failed");
-        let raw = String::from_utf8(output.stdout).unwrap();
-        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
-        let mut lines = headers.lines();
+        let boundary = output
+            .stdout
+            .windows(4)
+            .position(|chunk| chunk == b"\r\n\r\n")
+            .unwrap();
+        let mut lines = std::str::from_utf8(&output.stdout[..boundary])
+            .unwrap()
+            .lines();
         let code = lines
             .next()
             .unwrap()
@@ -400,17 +438,10 @@ impl Client<'_> {
                 (k.to_lowercase(), v.trim().into())
             })
             .collect();
-        Reply {
+        RawReply {
             code,
             headers,
-            body: if code == 204 {
-                assert!(body.is_empty());
-                Value::Null
-            } else {
-                serde_json::from_str(body).unwrap_or_else(|_| {
-                    panic!("expected JSON for {method} {path}, got status {code}")
-                })
-            },
+            body: output.stdout[boundary + 4..].to_vec(),
         }
     }
     fn get(&self, path: &str) -> Reply {

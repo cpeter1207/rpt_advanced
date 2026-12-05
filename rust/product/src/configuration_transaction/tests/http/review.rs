@@ -864,15 +864,16 @@ fn message_sound_upload(client: &Client<'_>, runtime: &RuntimeFixture) {
     }
 }
 
+struct RemoveVoiceRoot(std::path::PathBuf);
+impl Drop for RemoveVoiceRoot {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
 fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
     let store = scenario.fixture.managed_store().unwrap();
     let root = store.voice_root();
-    struct RemoveVoiceRoot(std::path::PathBuf);
-    impl Drop for RemoveVoiceRoot {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
     let _cleanup = RemoveVoiceRoot(root.clone());
     let _voice = crate::voice_storage::VoiceStore::open(root.clone(), Default::default()).unwrap();
     let managed = root.join("announcement-79519814-cc32-41c7-93f7-8326ba426edd.opus");
