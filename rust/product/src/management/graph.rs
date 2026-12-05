@@ -17,11 +17,7 @@ use std::{
 };
 
 pub(crate) fn fresh() -> Result<Id, Fault> {
-    new_identity()
-        .map_err(|_| Fault::Storage)?
-        .to_string()
-        .parse()
-        .map_err(|_| Fault::Storage)
+    new_identity().map(Id::from).map_err(|_| Fault::Storage)
 }
 
 struct Row<'a> {
@@ -92,10 +88,7 @@ impl<'a> Graph<'a> {
                     match manifest.reference(b.id).filter(|r| r.sha256() == &hash) {
                         Some(r) => (Some(r.clone()), Some(Cow::Borrowed(bytes))),
                         None => (
-                            Some(ObjectReference::new(
-                                fresh()?.to_string().parse().map_err(|_| Fault::Storage)?,
-                                hash,
-                            )),
+                            Some(ObjectReference::new(fresh()?.uuid().into(), hash)),
                             Some(Cow::Owned(bytes.to_vec())),
                         ),
                     }
@@ -352,10 +345,7 @@ impl<'a> Graph<'a> {
         let row = self.rows.get_mut(&binding.id).ok_or(Fault::Missing)?;
         if row.envelope.as_deref() != Some(&bytes) {
             let hash = ContentHash::from_bytes(artifact_sha256(&bytes));
-            row.reference = Some(ObjectReference::new(
-                fresh()?.to_string().parse().map_err(|_| Fault::Storage)?,
-                hash,
-            ));
+            row.reference = Some(ObjectReference::new(fresh()?.uuid().into(), hash));
             row.envelope = Some(Cow::Owned(bytes));
         }
         Ok(())

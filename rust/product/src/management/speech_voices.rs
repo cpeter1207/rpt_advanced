@@ -82,12 +82,15 @@ impl Voice {
         if upload.offset > metadata.bytes || upload.ready && upload.offset != metadata.bytes {
             return Err(Fault::Storage);
         }
-        let id = upload.id.to_string();
+        let id = Id::from(upload.id);
         Ok(Self {
-            id: id.parse().map_err(|_| Fault::Storage)?,
+            id,
             provider: SHERPA,
             name: metadata.name,
-            model: root.join(VOICE_DIRECTORY).join(id).join(VOICE_MODEL),
+            model: root
+                .join(VOICE_DIRECTORY)
+                .join(id.to_string())
+                .join(VOICE_MODEL),
             sample_rate_hz: metadata.sample_rate_hz,
             upload: Some((upload.offset, metadata.bytes, upload.ready)),
         })
@@ -533,6 +536,40 @@ impl<R: Runtime> Backend<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_upload_reports_only_consistent_committed_sizes() {
+        let id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+        let metadata = br#"{"name":"Example","bytes":8,"sample_rate_hz":16000}"#;
+        let root = Path::new("/fixture");
+        let upload = |metadata: &[u8], offset, ready| VoiceUpload {
+            id,
+            metadata: metadata.to_vec(),
+            offset,
+            ready,
+        };
+        for (offset, ready) in [(9, false), (7, true), (9, true)] {
+            assert!(matches!(
+                Voice::from_upload(root, upload(metadata, offset, ready)),
+                Err(Fault::Storage)
+            ));
+        }
+        assert!(matches!(
+            Voice::from_upload(root, upload(b"[]", 0, false)),
+            Err(Fault::Storage)
+        ));
+        for (offset, ready) in [(7, false), (8, false), (8, true)] {
+            let voice = Voice::from_upload(root, upload(metadata, offset, ready)).unwrap();
+            assert_eq!(voice.id.uuid(), id);
+            assert_eq!(voice.upload, Some((offset, 8, ready)));
+            assert_eq!(
+                voice.model,
+                root.join(VOICE_DIRECTORY)
+                    .join(id.to_string())
+                    .join(VOICE_MODEL)
+            );
+        }
+    }
 
     #[test]
     fn speech_catalog_lists_sherpa_and_helpers_without_piper() {

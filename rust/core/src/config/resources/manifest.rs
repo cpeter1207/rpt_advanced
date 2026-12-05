@@ -99,6 +99,12 @@ component_type!(
     ObjectVersion, "version"
 );
 
+impl From<uuid::Uuid> for ObjectVersion {
+    fn from(value: uuid::Uuid) -> Self {
+        Self(value.to_string())
+    }
+}
+
 /// SHA-256 content hash represented as exact digest bytes.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ContentHash([u8; 32]);

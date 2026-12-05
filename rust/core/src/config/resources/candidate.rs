@@ -20,6 +20,12 @@ impl ResourceId {
     }
 }
 
+impl From<Uuid> for ResourceId {
+    fn from(value: Uuid) -> Self {
+        Self(value)
+    }
+}
+
 impl FromStr for ResourceId {
     type Err = InvalidResourceId;
 
