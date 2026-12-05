@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 /// Immutable recipes and selectors retained with their controller/media generation.
 #[derive(Default)]
 pub(super) struct MessageRecipes {
-    prefix_length: usize,
     pub items: Vec<MessageRecipe>,
     pub selectors: BTreeMap<String, usize>,
     pub names: BTreeMap<String, usize>,
@@ -52,7 +51,6 @@ impl MessageRecipes {
         result.register_site(
             &scope.equipment,
             scope.messages.renderer_defaults().clone(),
-            0,
             section,
             &scope.messages.catalog,
         );
@@ -63,7 +61,6 @@ impl MessageRecipes {
         &mut self,
         equipment: &crate::config::resources::profiles::equipment::ScopedEquipment,
         defaults: ResolvedMessageSettings,
-        site_prefix: usize,
         section: &str,
         catalog: &MessageCatalog,
     ) {
@@ -99,7 +96,7 @@ impl MessageRecipes {
             let Some(selector) = selector else {
                 continue;
             };
-            if site_prefix + selector.len() > 127 {
+            if selector.len() > 127 {
                 self.warnings.push(crate::config::ConfigWarning::new(
                     0,
                     section,
@@ -149,7 +146,7 @@ impl MessageRecipes {
     ) -> Result<usize, super::RuntimeError> {
         let index = self.items.len();
         if let Some(selector) = selector {
-            if self.prefix_length + selector.len() > 127 {
+            if selector.len() > 127 {
                 self.warnings.push(crate::config::ConfigWarning::new(
                     0,
                     section,

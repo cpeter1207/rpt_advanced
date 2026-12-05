@@ -53,12 +53,21 @@ fn runtime_preparation_rejects_speech_expansion_beyond_the_telemetry_bound() {
     let mut values = snapshot();
     values.callsign = format!("{}A", "A1".repeat(31));
     assert_eq!(values.callsign.len(), 63);
-    assert_eq!(
-        recipe
-            .prepare(&MessageCatalog::load("en-US").unwrap(), &values)
-            .err(),
-        Some(CompositionError::Preparation)
+    let speech = registered_recipe(
+        "{ voice-report }",
+        &[(
+            "voice-report",
+            json!({"speech":{"text":"ID { $node-callsign }"},"morse":{"text":"ID"}}),
+        )],
     );
+    let catalog = MessageCatalog::load("en-US").unwrap();
+    for composition in [&recipe, &speech] {
+        assert!(composition.prepare(&catalog, &snapshot()).is_ok());
+        assert_eq!(
+            composition.prepare(&catalog, &values).err(),
+            Some(CompositionError::Preparation)
+        );
+    }
 }
 
 #[test]
@@ -71,6 +80,28 @@ fn composition_catalog_contract_requires_a_usable_complete_morse_form() {
             morse: invalid,
         };
         assert!(spoken_source(forms, recipe.settings_for(None)).is_err());
+    }
+}
+
+#[test]
+fn rendered_message_bounds_apply_separately_to_display_and_spoken_forms() {
+    let recipe = recipe("Bounded report.");
+    for (text, tts) in [
+        ("x".repeat(128), "Short".into()),
+        ("Short".into(), "A\0B".into()),
+    ] {
+        assert_eq!(
+            spoken_source(
+                MessageForms {
+                    text,
+                    tts,
+                    morse: "REPORT".into()
+                },
+                recipe.settings_for(None)
+            )
+            .err(),
+            Some(CompositionError::TooLarge)
+        );
     }
 }
 
@@ -184,6 +215,33 @@ fn optional_compositions_never_emit_a_partial_morse_substitute() {
         assert!(p.primary.iter().any(|s| s.file.is_some()));
         assert!(p.morse.is_empty());
     }
+    let mut voice = messages.renderer_defaults().clone();
+    voice.media.speech = Some(SpeechSource {
+        text: "Spoken update.".into(),
+        model: "local.onnx".into(),
+        speed_percent: 100,
+        level_db: 0,
+    });
+    let speech_only = Composition::compile_public(
+        voice,
+        &PublicMessageSource::Media {
+            speech: Some(NativePattern::parse("Spoken update.").unwrap()),
+            morse: None,
+        },
+        Arc::new(BTreeMap::new()),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &messages.catalog,
+        MorseRequirement::Optional,
+    )
+    .unwrap()
+    .prepare(&messages.catalog, &snapshot())
+    .unwrap();
+    assert_eq!(
+        speech_only.primary[0].speech.as_ref().unwrap().text,
+        "Spoken update."
+    );
+    assert!(speech_only.morse.is_empty());
     let recipe = registered_recipe(
         "Before. { attention } After.",
         &[("attention", json!({"tone":{"sequence":"500/10"}}))],
@@ -391,14 +449,9 @@ fn composition_media_and_attention_preserve_order_and_fallback() {
             ("recording", json!({"file":"id.wav","morse":{"text":"E"}})),
         ],
     );
-    let program = recipe
-        .prepare(&MessageCatalog::load("en-US").unwrap(), &snapshot())
-        .unwrap();
-    assert!(
-        recipe
-            .validate_catalog(&MessageCatalog::load("en-US").unwrap())
-            .is_ok()
-    );
+    let catalog = MessageCatalog::load("en-US").unwrap();
+    let program = recipe.prepare(&catalog, &snapshot()).unwrap();
+    assert!(recipe.validate_catalog(&catalog).is_ok());
     assert_eq!(program.primary.len(), 3);
     assert!(program.primary[0].tone.is_some());
     assert_eq!(
@@ -408,6 +461,10 @@ fn composition_media_and_attention_preserve_order_and_fallback() {
     assert_eq!(program.primary[2], program.primary[0]);
     assert_eq!(program.morse.len(), 1);
     assert_eq!(program.morse[0].text, "E");
+    assert_eq!(
+        recipe.prepare_text(&catalog, &snapshot()),
+        Err(CompositionError::Preparation)
+    );
     let mut settings = recipe.settings_for(None).clone();
     settings.speech_defaults.voice.clear();
     let source = spoken_source(
@@ -467,6 +524,9 @@ fn flat_identity_arguments_use_the_immutable_peer_and_explicit_port() {
     .unwrap();
     let mut observed = snapshot();
     observed.port.allstarlink_number = Some("987".into());
+    observed.port.allstarlink_callsign = Some("K1ABC".into());
+    observed.port.echolink_number = Some("567".into());
+    observed.port.echolink_callsign = Some("K2ABC".into());
     observed.port.name = "Home".into();
     assert!(
         observed
@@ -477,12 +537,16 @@ fn flat_identity_arguments_use_the_immutable_peer_and_explicit_port() {
         kind: "connected".into(),
         peer_protocol: Some("echolink".into()),
         peer_number: Some("001".into()),
-        peer_callsign: None,
+        peer_callsign: Some("K3ABC".into()),
     });
     for (source, expected, spoken) in [
         (NodeName, "Home", "Home"),
         (AllstarlinkNumber, "987", "9,8,7"),
+        (AllstarlinkCallsign, "K1ABC", "K,1,A,B,C"),
+        (EcholinkNumber, "567", "5,6,7"),
+        (EcholinkCallsign, "K2ABC", "K,2,A,B,C"),
         (PeerNumber, "001", "0,0,1"),
+        (PeerCallsign, "K3ABC", "K,3,A,B,C"),
         (PeerProtocol, "echolink", "echolink"),
         (EventKind, "connected", "connected"),
     ] {
@@ -497,6 +561,7 @@ fn flat_identity_arguments_use_the_immutable_peer_and_explicit_port() {
             }))
         );
     }
+    observed.event.as_mut().unwrap().peer_callsign = None;
     assert!(
         observed
             .binding(&BindingSource::Identity(PeerCallsign), &catalog)
@@ -660,6 +725,19 @@ fn real_argument_fallback_resolves_the_installed_forms_own_normal_binding() {
     settings.bindings = bindings["no-links"].clone();
     settings.message_id = Some("no-links".into());
     let mut at_playback = snapshot();
+    let saved_node = std::mem::take(&mut at_playback.node);
+    at_playback.port.name = "Ridge".into();
+    assert_eq!(
+        message_forms(
+            &settings,
+            &TextValues::Playback(&at_playback, false),
+            &catalog
+        )
+        .unwrap()
+        .text,
+        "long Ridge"
+    );
+    at_playback.node = saved_node;
     at_playback.port.name = "z".repeat(126);
     let formatted = message_forms(
         &settings,
@@ -919,5 +997,331 @@ fn scheduled_greeting_and_day_bindings_use_the_captured_civil_time_and_catalog()
             };
             assert_eq!(forms.text, wanted);
         }
+    }
+}
+
+#[test]
+fn site_queries_keep_their_selector_bounds_and_render_readings_in_the_selected_voice() {
+    use crate::config::resources::candidate::ResourceScope;
+    use crate::station_fixture::{PORT, configuration};
+
+    let too_long = "9".repeat(128);
+    let domain = configuration(
+        &[(PORT, "ridge")],
+        &[
+            (PORT, ResourceKind::Input, "door", json!({"dtmf_id":"1"})),
+            (
+                PORT,
+                ResourceKind::Input,
+                "oversized",
+                json!({"dtmf_id":too_long}),
+            ),
+            (
+                PORT,
+                ResourceKind::Sensor,
+                "cabinet",
+                json!({
+                    "label": "Cabinet", "dtmf_id": "2", "precision": 1, "unit": "celsius",
+                    "enabled": true, "source": {"type":"hwmon","device":"board","channel":"temp1_input"}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Alarm,
+                "heat",
+                json!({
+                    "source": "cabinet", "condition": "above", "trip_value": 30,
+                    "clear_value": 29, "trip_message": "Cabinet is hot."
+                }),
+            ),
+        ],
+    );
+    let scope = &domain.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
+    let recipes = MessageRecipes::modular(scope, "ridge").unwrap();
+    assert_eq!(
+        recipes
+            .site_selectors
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["1", "2"]
+    );
+    assert_eq!(recipes.warnings.len(), 1);
+    assert!(
+        recipes
+            .alarm_messages
+            .contains_key(&("heat".into(), "trip_message"))
+    );
+    let input = &recipes.items[recipes.site_selectors["1"]];
+    let meter = &recipes.items[recipes.site_selectors["2"]];
+    assert!(input.playback().is_none());
+    let mut values = snapshot();
+    values.inputs.insert(
+        "door".into(),
+        Observation {
+            quality: ReadingQuality::Valid,
+            observed_at_ms: Some(10),
+            value: Some(MessageArgument::Number(0.0)),
+        },
+    );
+    values.sensors.insert(
+        "cabinet".into(),
+        Observation {
+            quality: ReadingQuality::Valid,
+            observed_at_ms: Some(11),
+            value: Some(MessageArgument::Number(22.375)),
+        },
+    );
+    let report = |recipe: &MessageRecipe, catalog: &MessageCatalog| {
+        recipe.prepare(catalog, &values).unwrap().primary[0]
+            .speech
+            .as_ref()
+            .unwrap()
+            .text
+            .clone()
+    };
+    let en = &scope.messages.catalog;
+    assert_eq!(report(input, en), "door is inactive.");
+    assert_eq!(
+        report(&recipes.items[recipes.site_unavailable], en),
+        "The requested site reading is unavailable."
+    );
+    assert_eq!(
+        report(meter, en),
+        "Cabinet is \u{2062}22.4\u{2069} degrees Celsius."
+    );
+    let fr = MessageCatalog::from_sources(
+        "fr",
+        include_str!("../../../../messages/en-US.ftl"),
+        Some("site-meter-report =\n    .tts = { $label } mesure { $value }{ $unit }.\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        report(meter, &fr),
+        "Cabinet mesure \u{2066}22.4\u{2069} degrees Celsius."
+    );
+    values.inputs.clear();
+    assert_eq!(
+        input.prepare(en, &values).unwrap().primary[0]
+            .speech
+            .as_ref()
+            .unwrap()
+            .text,
+        "door is unavailable."
+    );
+}
+
+#[test]
+fn message_admission_keeps_unique_selectors_and_preserves_oversized_recipes_by_index() {
+    let make = || MessageRecipe::Composition(Box::new(recipe("Telemetry.")));
+    let mut recipes = MessageRecipes::default();
+    assert_eq!(
+        recipes
+            .register(make(), Some("1".repeat(127)), "station")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        recipes
+            .register(make(), Some("1".repeat(128)), "station")
+            .unwrap(),
+        1
+    );
+    assert_eq!(recipes.warnings.len(), 1);
+    assert_eq!(recipes.selectors.len(), 1);
+    assert!(recipes.items[1].playback().is_some());
+    assert!(
+        recipes
+            .register(make(), Some("1".repeat(127)), "station")
+            .is_err()
+    );
+    assert_eq!(recipes.items.len(), 2);
+}
+
+#[test]
+fn status_labels_use_the_current_equipment_clock_link_and_port_cut() {
+    use crate::config::resources::candidate::ResourceScope;
+    use crate::site::{SensorSnapshot, SiteSnapshot};
+    use crate::station_fixture::{PORT, configuration};
+
+    let domain = configuration(
+        &[(PORT, "ridge")],
+        &[
+            (
+                PORT,
+                ResourceKind::Metadata,
+                "",
+                json!({"callsign":"K1RST"}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "panel",
+                json!({
+                    "content": "Reading { $reading }, input { $input }. { $node-callsign } at { $time-with-seconds }: { $link-status }.",
+                    "bindings": { "reading": "sensor:cabinet", "input": "input:door" }
+                }),
+            ),
+        ],
+    );
+    let scope = &domain.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
+    let label = &scope.messages.recipes["panel"];
+    let capture = snapshot();
+    let clock = super::super::RuntimeClock {
+        now_ms: 50,
+        wall_seconds: 1_792_329_909,
+        wall_subsecond_ms: 0,
+        civil: Some((capture.civil, capture.civil_second)),
+    };
+    let mut site = SiteSnapshot {
+        sensors: BTreeMap::from([(
+            "cabinet".into(),
+            SensorSnapshot {
+                current: Observation {
+                    value: Some(12.5),
+                    observed_at_ms: Some(11),
+                    quality: ReadingQuality::Valid,
+                },
+                smoothed: None,
+                minimum: None,
+                maximum: None,
+            },
+        )]),
+        inputs: BTreeMap::from([(
+            "door".into(),
+            Observation {
+                value: Some(true),
+                observed_at_ms: Some(12),
+                quality: ReadingQuality::Valid,
+            },
+        )]),
+        ..SiteSnapshot::default()
+    };
+    let display = label
+        .status_label(scope, &site, clock, Some("ridge"), None, || {
+            Ok(forms("Linked"))
+        })
+        .unwrap();
+    for expected in ["Reading 12.5, input 1.", "K1RST", ":25:09", "Linked"] {
+        assert!(display.contains(expected), "{display}");
+    }
+    assert!(
+        label
+            .status_label(scope, &site, clock, Some("ridge"), None, || Err(
+                CompositionError::Preparation
+            ))
+            .is_none()
+    );
+    assert!(
+        label
+            .status_label(
+                scope,
+                &site,
+                super::super::RuntimeClock {
+                    civil: None,
+                    ..clock
+                },
+                Some("ridge"),
+                None,
+                || Ok(forms("Linked"))
+            )
+            .is_none()
+    );
+    site.inputs.get_mut("door").unwrap().quality = ReadingQuality::Stale;
+    assert!(
+        label
+            .status_label(scope, &site, clock, Some("ridge"), None, || Ok(forms(
+                "Linked"
+            )))
+            .is_none()
+    );
+}
+
+#[test]
+fn localized_and_inline_clock_messages_prewarm_usable_configured_fragments() {
+    use crate::config::resources::candidate::ResourceScope;
+    use crate::station_fixture::{PORT, configuration};
+
+    let domain = configuration(
+        &[(PORT, "ridge")],
+        &[
+            (PORT, ResourceKind::Metadata, "", json!({"name":"Hilltop"})),
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"station.onnx"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "stable",
+                json!({
+                    "locales":{"en-US":{"text":"From { $node-name }.","tts":"From { $node-name }.","morse":"FROM RIDGE"}}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "clock",
+                json!({
+                    "locales":{"en-US":{"text":"From { $node-name } at { $time }.","tts":"From { $node-name } at { $time }.","morse":"TIME"}}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "inline-clock",
+                json!({"content":"Time { $time }."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "media-clock",
+                json!({
+                    "speech":{"text":"Time { $time }."}, "morse":{"text":"TIME"}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "silent",
+                json!({
+                    "content":"Quiet configuration.", "speech":{"model":""}
+                }),
+            ),
+        ],
+    );
+    let scope = &domain.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
+    for name in ["clock", "inline-clock", "media-clock"] {
+        assert!(scope.messages.recipes[name].uses_clock(), "{name}");
+    }
+    assert!(!scope.messages.recipes["stable"].uses_clock());
+    let text_only = scope
+        .messages
+        .compile_inline("{ stable }", MorseRequirement::TextOnly)
+        .unwrap();
+    let mut current = snapshot();
+    current.port.name = "Hilltop".into();
+    assert_eq!(
+        text_only
+            .prepare_text(&scope.messages.catalog, &current)
+            .unwrap()[0]
+            .text,
+        "From Hilltop."
+    );
+    let prepared = domain.speech_prewarm();
+    assert!(
+        !prepared
+            .iter()
+            .any(|request| request.text.contains("Quiet configuration"))
+    );
+    for text in ["From \u{2066}Hilltop\u{2069}.", "\u{2066}Hilltop\u{2069}"] {
+        assert!(
+            prepared.iter().any(|request| {
+                request.model == std::path::Path::new("station.onnx") && request.text == text
+            }),
+            "{text}"
+        );
     }
 }
