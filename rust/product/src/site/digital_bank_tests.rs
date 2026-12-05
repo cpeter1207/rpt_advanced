@@ -144,6 +144,11 @@ fn different_lines_share_one_byte_and_a_failed_write_does_not_replace_confirmed_
     assert!(tty.closed);
     assert!(!tty.quarantined);
 
+    tty.closed = false;
+    drop(tty_bank(&mut tty, layout));
+    assert!(tty.closed);
+    assert!(!tty.quarantined);
+
     tty.fail_close = true;
     drop(tty_bank(&mut tty, layout));
     assert!(tty.quarantined);
@@ -293,5 +298,34 @@ fn direct_banks_apply_wiring_and_safe_levels_through_the_native_fixture() {
         assert_eq!(opened.levels, 0);
         opened.close().unwrap();
         assert_eq!(opened.levels, 1);
+    }
+
+    for (backend, device, channel, profile) in [
+        (SiteBackend::Cm119, "3-1", "1", Some("sphusb")),
+        (SiteBackend::Cm119, "3-1", "1", Some("custom")),
+        (SiteBackend::Parallel, "/dev/parport0", "10", None),
+    ] {
+        let input = (
+            SiteEndpoint {
+                backend,
+                device: device.into(),
+                channel: channel.into(),
+            },
+            Direction::Input { active_high: false },
+        );
+        let configured = profile.map(|name| EquipmentDevice::SoundChipGpio {
+            wiring_profile: Some(name.to_owned()),
+            clip_led_pin: None,
+        });
+        let bindings = std::slice::from_ref(&input);
+        let mut bank = Bank::open(&backends, bindings, configured.as_ref()).unwrap();
+        assert_eq!(bank.layout.outputs, 0);
+        assert_eq!(
+            bank.perform(&input, None),
+            Ok(Outcome::Reading(Sample::Digital(true)))
+        );
+        assert_eq!(bank.levels, 0);
+        // Exercise fallback release without changing any owned output line.
+        drop(bank);
     }
 }
