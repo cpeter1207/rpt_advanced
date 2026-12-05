@@ -271,6 +271,29 @@ mod tests {
 
         let read =
             |wire: &abi::UrpRadioFeedback| unsafe { PhysicalTransmit::read(wire, 20).unwrap() };
+        let unavailable = PhysicalTransmit {
+            at_ms: 20,
+            rendered: None,
+            serviced: None,
+            observed: None,
+        };
+        wire.request_id = 0;
+        assert_eq!(read(&wire), unavailable);
+        wire.request_id = 9;
+        wire.flags &= !abi::URP_RADIO_FEEDBACK_REQUEST_VALID;
+        assert_eq!(read(&wire), unavailable);
+        wire.flags |= abi::URP_RADIO_FEEDBACK_REQUEST_VALID;
+
+        wire.flags &= !abi::URP_RADIO_FEEDBACK_SERVICE_VALID;
+        let feedback = read(&wire);
+        assert_eq!(feedback.rendered, Some(true));
+        assert_eq!(feedback.serviced, None);
+        assert_eq!(feedback.observed, Some(false));
+        assert_eq!(
+            PhysicalTransmit::from_word(feedback.word(), 20),
+            Some(feedback)
+        );
+        wire.flags |= abi::URP_RADIO_FEEDBACK_SERVICE_VALID;
         wire.service_generation = 4;
         let feedback = read(&wire);
         assert_eq!(feedback.rendered, Some(true));
