@@ -123,7 +123,7 @@ def collect_profiles(work: Path, destination: Path) -> int:
     return len(profiles)
 
 
-def review(reviewer: Path, standalone: Path) -> int:
+def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> int:
     # Use a parent the dropped user can always traverse.
     with tempfile.TemporaryDirectory(
         prefix="rptadv-native-review-", dir="/tmp"
@@ -199,7 +199,8 @@ def review(reviewer: Path, standalone: Path) -> int:
         command.append("--nocapture")
         try:
             statuses = []
-            for case in CASES:
+            cases = ("standalone-managed-direct-echo",) if isolated_echo else CASES
+            for case in cases:
                 print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
                 if case == MANAGED_CASE:
@@ -235,11 +236,23 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reviewer-binary", type=Path, help="use an already compiled reviewer"
     )
+    parser.add_argument(
+        "--isolated-echo",
+        action="store_true",
+        help=(
+            "run the managed EchoLink review in a supplied loopback-only network namespace; "
+            "requires RPTADV_TEST_PARENT_NETNS and RPTADV_TEST_ECHO_PROVIDER"
+        ),
+    )
     arguments = parser.parse_args()
     signal.signal(signal.SIGTERM, terminate)
     reviewer = arguments.reviewer_binary or cargo_reviewer(
         arguments.cargo, arguments.release
     )
     raise SystemExit(
-        review(reviewer.resolve(strict=True), arguments.standalone.resolve(strict=True))
+        review(
+            reviewer.resolve(strict=True),
+            arguments.standalone.resolve(strict=True),
+            isolated_echo=arguments.isolated_echo,
+        )
     )
