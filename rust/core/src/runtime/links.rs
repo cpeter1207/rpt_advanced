@@ -1152,6 +1152,20 @@ impl NodeLinkControl {
         }
         outcome
     }
+    fn source_remote_unkey(
+        origin: &str,
+        reply: &PeerReply,
+        commands: &mut DtmfCommands,
+        now_ms: u64,
+    ) -> Option<DigitOutcome> {
+        let event = DigitEvent::Unkey { now_ms };
+        if commands.hold_selection_input(event, None) || !commands.remote_collecting() {
+            return None;
+        }
+        commands
+            .feed(event)
+            .map(|outcome| Self::source_outcome(outcome, origin, reply.clone()))
+    }
     /// Reclaim ended connections and expired idle collectors at each control boundary.
     fn retain_peer_commands(&mut self, now_ms: u64) {
         self.peer_commands
@@ -1205,14 +1219,7 @@ impl NodeLinkControl {
             .iter_mut()
             .filter(|(_, source, _)| source == &reply)
             .filter_map(|(origin, reply, commands)| {
-                if commands.hold_selection_input(DigitEvent::Unkey { now_ms }, None)
-                    || !commands.remote_collecting()
-                {
-                    return None;
-                }
-                commands
-                    .feed(DigitEvent::Unkey { now_ms })
-                    .map(|outcome| Self::source_outcome(outcome, origin, reply.clone()))
+                Self::source_remote_unkey(origin, reply, commands, now_ms)
             })
             .collect()
     }
@@ -1302,13 +1309,8 @@ impl NodeLinkControl {
                     input.regeneration.clone(),
                 )
             }
-            (Some(origin), Some(reply), event @ DigitEvent::Unkey { .. }) => {
-                let c = self.selection_source(op)?;
-                if c.hold_selection_input(event, None) || !c.remote_collecting() {
-                    return None;
-                }
-                c.feed(event)
-                    .map(|o| Self::source_outcome(o, origin, reply.clone()))
+            (Some(origin), Some(reply), DigitEvent::Unkey { now_ms }) => {
+                Self::source_remote_unkey(origin, reply, self.selection_source(op)?, now_ms)
             }
             (None, None, event) => self.digit(event),
             _ => None,

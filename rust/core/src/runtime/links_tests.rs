@@ -1537,11 +1537,13 @@ fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
     for (digit, at) in [('5', 2), ('6', 3)] {
         assert!(links.peer_digit("2000", digit, at, reply.clone()).is_none());
     }
+    assert!(links.peer_remote_unkey(4, reply.clone()).is_empty());
     assert!(links.command_selection_current(&request, &ticket, 4));
     let held = links.finish_command_selection(&request, &ticket).unwrap();
-    let [first, second] = held.as_slice() else {
-        panic!("two held symbols")
+    let [first, second, unkey] = held.as_slice() else {
+        panic!("two held symbols and an unkey")
     };
+    assert_eq!(unkey.event, DigitEvent::Unkey { now_ms: 4 });
     let mut host = NodeHost::new(generation(1));
     assert!(matches!(
         links.command(request.clone(), host.control().work().unwrap(), 4, true),
@@ -1563,6 +1565,8 @@ fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
         )
         .unwrap();
     assert!(links.replay_command_input(&request, second).is_none());
+    assert!(links.replay_command_input(&request, unkey).is_none());
+    assert!(links.expire_command_input(&request, 5).is_none());
 }
 
 #[test]

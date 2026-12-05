@@ -7644,6 +7644,103 @@ fn registered_receiver_holds_symbols_until_its_verified_target_selection_complet
 }
 
 #[test]
+fn registered_peer_replay_expires_status_and_completes_radio_command_on_unkey() {
+    use crate::{
+        link::{AdmissionError, PeerIdentity, PeerSignals},
+        remote_base_command::{RemoteCommand, RemoteCommandConfiguration, RemoteDtmfAccess},
+        runtime::{
+            dtmf::{DigitEvent, DigitOutcome},
+            links::LinkEffect,
+        },
+    };
+
+    let mut runtime = command_runtime_media_settings(
+        PORT,
+        false,
+        Some(RemoteCommandConfiguration {
+            prefix: "6".into(),
+            access: RemoteDtmfAccess::Open,
+        }),
+        json!({"inactivity_timeout_ms":17,"mappings":{
+            "check":{"command":"A","action":"radio","operation":"status","detail":"short","protected":false}
+        }}),
+        &[],
+        &Media,
+    );
+    runtime.incoming(PORT, "2000", true).unwrap();
+    let reply = PeerSignals::new().reply_target();
+    runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .attach_ingress(PeerIdentity::from_operator("2000").unwrap(), reply.clone())
+        .unwrap();
+    let LinkEffect::VerifyCommandTarget(request) =
+        enter_mapping(&mut runtime, PORT, Some(&reply), "*43000#", 1000).unwrap()
+    else {
+        panic!("peer command mode selection request");
+    };
+    let links = runtime.node(PORT).unwrap().links();
+    let ticket = links.begin_command_selection(&request, 1001).unwrap();
+    for digit in "*70".chars() {
+        assert!(
+            links
+                .peer_digit("2000", digit, 1002, reply.clone())
+                .is_none()
+        );
+    }
+    assert!(links.peer_remote_unkey(1003, reply.clone()).is_empty());
+    assert!(links.peer_digit("2000", 'A', 1020, reply.clone()).is_none());
+    assert!(links.peer_remote_unkey(1021, reply.clone()).is_empty());
+    let held = links.finish_command_selection(&request, &ticket).unwrap();
+    assert_eq!(held.len(), 6);
+    let at = |now_ms| RuntimeClock { now_ms, ..clock() };
+    assert!(matches!(
+        runtime.command(PORT, request.clone(), at(1022), false),
+        Err(RuntimeError::Link(AdmissionError::Denied))
+    ));
+
+    let mut effects = Vec::new();
+    for input in &held {
+        let now_ms = match input.event {
+            DigitEvent::Digit { now_ms, .. } | DigitEvent::Unkey { now_ms } => now_ms,
+            DigitEvent::Lost => panic!("only received symbols and unkeys can be replayed"),
+        };
+        let links = runtime.node(PORT).unwrap().links();
+        for outcome in [
+            links.expire_command_input(&request, now_ms),
+            links.replay_command_input(&request, input),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let DigitOutcome::Mapped(mapping) = outcome else {
+                panic!("unverified selection must keep commands on the original collector");
+            };
+            effects.push((
+                now_ms,
+                runtime.dispatch_mapping(PORT, mapping, at(1022)).unwrap(),
+            ));
+        }
+    }
+    let [
+        (1020, LinkEffect::Telemetry(LinkAction::Status, Some(status))),
+        (1021, LinkEffect::RemoteBase(radio)),
+    ] = effects.as_slice()
+    else {
+        panic!("expected receipt-time status expiry followed by radio status on unkey");
+    };
+    assert_eq!(status, &reply);
+    assert_eq!(radio.reply.as_ref(), Some(&reply));
+    assert_eq!(radio.remote, Some(RemoteCommand::Status { long: false }));
+    let links = runtime.node(PORT).unwrap().links();
+    links.retire_source(&reply);
+    links.ended("2000");
+    runtime.peer_detached(PORT, "2000", 1022);
+    assert!(runtime.stop(1022));
+}
+
+#[test]
 fn registered_numeric_alias_waits_for_requester_then_fans_out_only_to_configured_audience() {
     use crate::{
         audio::LinkAudioQueue,
