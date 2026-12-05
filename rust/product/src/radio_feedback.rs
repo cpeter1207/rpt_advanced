@@ -211,8 +211,7 @@ impl PhysicalReceive {
 mod tests {
     use super::*;
 
-    #[test]
-    fn electrical_ptt_disagrees_from_successful_service_and_expires() {
+    fn transmit_feedback() -> abi::UrpRadioFeedback {
         let mut wire: abi::UrpRadioFeedback = unsafe { std::mem::zeroed() };
         wire.struct_size = offset_of!(abi::UrpRadioFeedback, programme_buffering) as u32;
         wire.abi_version = abi::URP_RADIO_FEEDBACK_ABI_VERSION;
@@ -228,6 +227,12 @@ mod tests {
             | abi::URP_RADIO_FEEDBACK_ACQUISITION_VALID;
         wire.rendered_ptt = 1;
         wire.serviced_ptt = 1;
+        wire
+    }
+
+    #[test]
+    fn electrical_ptt_disagrees_from_successful_service_and_expires() {
+        let mut wire = transmit_feedback();
         let read =
             |wire: &abi::UrpRadioFeedback| unsafe { PhysicalTransmit::read(wire, 20).unwrap() };
         let first = read(&wire);
@@ -250,6 +255,42 @@ mod tests {
         assert_eq!(read(&wire).observed, None);
         wire.struct_size -= 1;
         assert!(unsafe { PhysicalTransmit::read(&wire, 20) }.is_none());
+    }
+
+    #[test]
+    fn transmit_observation_preserves_valid_stages_when_one_provider_fact_is_missing() {
+        let mut wire = transmit_feedback();
+        // SAFETY: the callback may have no feedback record or lend this initialized SDK record.
+        assert!(unsafe { PhysicalTransmit::read(ptr::null(), 20) }.is_none());
+        wire.abi_version += 1;
+        assert!(unsafe { PhysicalTransmit::read(&wire, 20) }.is_none());
+        wire.abi_version = abi::URP_RADIO_FEEDBACK_ABI_VERSION;
+        wire.generation_id = 0;
+        assert!(unsafe { PhysicalTransmit::read(&wire, 20) }.is_none());
+        wire.generation_id = 5;
+
+        let read =
+            |wire: &abi::UrpRadioFeedback| unsafe { PhysicalTransmit::read(wire, 20).unwrap() };
+        wire.service_generation = 4;
+        let feedback = read(&wire);
+        assert_eq!(feedback.rendered, Some(true));
+        assert_eq!(feedback.serviced, None);
+        assert_eq!(feedback.observed, Some(false));
+        wire.service_generation = 5;
+        wire.service_request_id = 8;
+        assert_eq!(read(&wire).serviced, None);
+        wire.service_request_id = 9;
+
+        wire.flags &= !abi::URP_RADIO_FEEDBACK_ACQUISITION_VALID;
+        let feedback = read(&wire);
+        assert_eq!(feedback.serviced, Some(true));
+        assert_eq!(feedback.observed, None);
+        wire.flags |= abi::URP_RADIO_FEEDBACK_ACQUISITION_VALID;
+        wire.readback_generation = 4;
+        assert_eq!(read(&wire).observed, None);
+        wire.readback_generation = 5;
+        wire.observed_ptt = 2;
+        assert_eq!(read(&wire).observed, None);
     }
 
     #[test]
@@ -325,6 +366,16 @@ mod tests {
                 rms: 0.0
             }
         );
+        wire.receive_input_peak = f32::NAN;
+        wire.receive_input_rms = 0.0;
+        assert!(
+            PhysicalStatus::from_status(&wire, 101)
+                .unwrap()
+                .rx
+                .unwrap()
+                .input
+                .is_none()
+        );
     }
 
     #[test]
@@ -340,5 +391,7 @@ mod tests {
         assert!(sampled.carrier_detected && sampled.subaudible_detected);
         assert_eq!(sampled.ctcss_decode_index, Some(13));
         assert!(!sampled.qualified && !sampled.dcs_valid);
+        wire.ctcss_decode_index = -2;
+        assert!(PhysicalReceive::from_status(&wire, 51).is_none());
     }
 }
