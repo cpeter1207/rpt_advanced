@@ -588,6 +588,8 @@ def test_separate_rust_test_source_is_not_production_coverage() -> None:
     assert is_test_source("/workspace/rust/control-standalone-adapter/src/tests.rs")
     assert is_test_source("/workspace/rust/core/src/runtime/aggregate_tests.rs")
     assert is_test_source("/workspace/rust/asterisk/src/fixture.rs")
+    assert is_test_source("/workspace/rust/product/src/fixture/asl.rs")
+    assert not is_test_source("/workspace/rust/product/src/services.rs")
     assert not is_test_source("/workspace/rust/core/src/runtime/aggregate.rs")
 
 
@@ -622,10 +624,12 @@ def test_standalone_binary_uses_the_configured_cargo_target_directory(
 
 def is_test_source(filename: str) -> bool:
     """Identify separately compiled Rust test sources outside production coverage."""
-    path = filename.replace("\\", "/")
+    path = "/" + filename.replace("\\", "/").lstrip("/")
     name = path.rsplit("/", 1)[-1]
     return (
         "/tests/" in path
+        # The product's cfg(test) fixture module owns these submodules.
+        or "/rust/product/src/fixture/" in path
         or name in {"fixture.rs", "tests.rs"}
         or name.endswith("_tests.rs")
     )
