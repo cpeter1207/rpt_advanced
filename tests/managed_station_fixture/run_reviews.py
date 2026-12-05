@@ -18,6 +18,7 @@ TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
 CASES = (
     MANAGED_CASE,
     "standalone-managed-asl-activation",
+    "standalone-managed-asl-originate",
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
     "standalone-managed-phone-dial",
