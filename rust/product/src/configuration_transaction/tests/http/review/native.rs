@@ -2892,6 +2892,67 @@ pub(super) fn standalone(scenario: &Scenario<'_>, phone: bool) {
     process.signal("-TERM");
     wait_stopped(&mut process);
     assert!(store.try_writer_lease().is_ok());
+
+    if !phone {
+        use crate::management::graph::{Graph, fresh};
+
+        let readback = || {
+            ["state.json", "working/site/rx/audio.json"]
+                .map(|path| fs::read(scenario.fixture.0.join(path)).unwrap())
+        };
+        let original = {
+            let edit = store.try_edit().unwrap();
+            let tx = Transaction::new(&edit, LIMITS);
+            let selected = tx.inspect().unwrap();
+            let mut graph = Graph::selected(&selected.desired);
+            let audio = graph
+                .ensure_section(
+                    ResourceScope::Site(SITE.parse().unwrap()),
+                    ResourceKind::RxAudio,
+                )
+                .unwrap();
+            graph
+                .replace(
+                    audio,
+                    json!({"input_gain_db":4,"future_gain_hint":"retained-fixture-input"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+            let manifest = graph.manifest(fresh().unwrap()).unwrap();
+            tx.commit(
+                Admission::Save {
+                    state: selected.digest,
+                },
+                &tx.inventory().unwrap(),
+                &manifest,
+                &graph.changed(),
+                fresh().unwrap(),
+            )
+            .unwrap();
+            tx.reconcile().unwrap();
+            tx.record_activation(&tx.inspect().unwrap(), Activation::Confirmed)
+                .unwrap();
+            readback()
+        };
+        let reviewed = check();
+        let diagnostics = String::from_utf8_lossy(&reviewed.stderr);
+        assert!(reviewed.status.success(), "{diagnostics}");
+        assert_eq!(
+            String::from_utf8_lossy(&reviewed.stdout).trim(),
+            "configuration valid"
+        );
+        assert!(
+            diagnostics.lines().any(|line| {
+                line.starts_with("warning: Resource(") && line.contains("warning: UnknownField")
+            }),
+            "{diagnostics}"
+        );
+        assert!(!diagnostics.contains("future_gain_hint"));
+        assert!(!diagnostics.contains("retained-fixture-input"));
+        assert_eq!(readback(), original);
+    }
 }
 
 fn reject_foreground(binary: &std::ffi::OsStr, document: &std::path::Path, expected: &str) {
