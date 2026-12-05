@@ -873,3 +873,99 @@ impl Host {
         self.phone_status = current;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rptadv_peer_support::webrtc::{channel::Coordinate, reports::SenderRate};
+
+    #[test]
+    fn retained_peer_rows_report_retry_state_without_a_live_media_owner() {
+        let peer = PeerIdentity::parse(ProtocolId::EchoLink, "9999").unwrap();
+        let mut logical = LinkStatus {
+            name: "9999".into(),
+            mode: Mode::MONITOR,
+            local_only: false,
+            permanent: true,
+            ended: false,
+            retrying: true,
+            paused: false,
+            due_ms: Some(15_000),
+            topology_blocked: false,
+        };
+        let rx = Receive {
+            muted: false,
+            active: false,
+        };
+        let retry = peer_value(&peer, rx, Some(&logical), None);
+        assert_eq!(
+            (retry.kind, retry.state, retry.mode),
+            ("echolink", "retrying", Some("monitor"))
+        );
+        assert_eq!(retry.direction, Some("outgoing"));
+        assert_eq!(retry.permanent, Some(true));
+        assert!(retry.connection.is_none() && retry.media.is_none());
+        assert_eq!(peer_id(&peer).as_deref(), Some("echolink:9999"));
+
+        logical.paused = true;
+        logical.mode = Mode::LOCAL_MONITOR;
+        let paused = peer_value(&peer, rx, Some(&logical), None);
+        assert_eq!(
+            (paused.state, paused.mode),
+            ("paused", Some("local-monitor"))
+        );
+        logical.paused = false;
+        logical.retrying = false;
+        logical.ended = true;
+        let ended = peer_value(&peer, rx, Some(&logical), None);
+        assert_eq!(ended.state, "disconnected");
+        assert!(ended.direction.is_none());
+    }
+
+    #[test]
+    fn webrtc_peer_only_exposes_clock_telemetry_when_observed() {
+        let binding: Id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+        let mut observation = WebRtcObservation {
+            binding,
+            connection_generation: u64::MAX,
+            transceive: false,
+            graph_generation: 4,
+            anchor: None,
+            codec_input: None,
+            decoded: None,
+            ingress: None,
+            sender_rate: None,
+            receiver_quality: Vec::new(),
+        };
+        let rx = Receive {
+            muted: false,
+            active: false,
+        };
+        let listening = webrtc_peer(&observation, rx, None);
+        assert_eq!(listening.mode, Some("listen"));
+        assert!(listening.media.is_none());
+        assert!(listening.transmit_keyed.is_none());
+
+        observation.transceive = true;
+        observation.sender_rate = Some(SenderRate {
+            ssrc: 3,
+            rtp_ticks: Coordinate(960),
+            sender_elapsed_ns: Coordinate(20_000_000),
+            receiver_elapsed_ns: Coordinate(20_000_000),
+        });
+        let transceiver = webrtc_peer(&observation, rx, Some(false));
+        let published = serde_json::to_value(transceiver).unwrap();
+        assert_eq!(published["mode"], "transceive");
+        assert_eq!(published["transmit_keyed"], false);
+        assert_eq!(published["connection_generation"], u64::MAX.to_string());
+        assert_eq!(published["media_binding"], binding.to_string());
+        assert_eq!(
+            published["media"]["sender_relative_clock"]["rtp_ticks"],
+            "960"
+        );
+        assert_eq!(
+            published["media"]["receiver_quality_origin"],
+            "authenticated_peer_report"
+        );
+    }
+}
