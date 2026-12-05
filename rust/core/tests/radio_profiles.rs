@@ -194,6 +194,105 @@ fn peer_audio_is_independent_and_distinguishes_neutral_shipped_and_disabled_role
 }
 
 #[test]
+fn effective_processing_readback_retains_inherited_and_role_specific_controls() {
+    let inherited = json!({
+        "stage_order": ["deesser", "equalizer", "expander", "agc"],
+        "equalizer": {
+            "enabled": true,
+            "low": {"gain_db": 3.0, "frequency_hz": 420.0, "slope": 0.8},
+            "mid": {"gain_db": -2.0, "frequency_hz": 1100.0, "width_octaves": 1.5},
+            "high": {"gain_db": -3.0, "frequency_hz": 2400.0, "slope": 0.6}
+        },
+        "agc": {
+            "enabled": true, "target_lufs": -21.0, "max_gain_db": 8.0,
+            "max_attenuation_db": 12.0, "activity_threshold_dbfs": -48.0,
+            "activity_hysteresis_db": 4.0, "deadband_db": 1.5,
+            "timing": {"loudness_window_ms": 800.0, "gain_increase_db_per_second": 3.0,
+                "gain_decrease_db_per_second": 9.0, "hold_ms": 600.0}
+        },
+        "expander": {
+            "enabled": true, "threshold_dbfs": -52.0, "ratio": 2.0,
+            "max_attenuation_db": 13.0, "timing": {"attack_ms": 12.0, "release_ms": 180.0},
+            "sidechain": {"highpass_hz": 600.0, "lowpass_hz": 1800.0}
+        },
+        "deesser": {
+            "enabled": true, "frequency_hz": 4400.0, "width_octaves": 1.2,
+            "threshold_dbfs": -20.0, "ratio": 4.0, "max_reduction_db": 6.0,
+            "timing": {"attack_ms": 3.0, "release_ms": 75.0}
+        },
+        "peak_limiter": {
+            "enabled": true, "ceiling_dbfs": -2.0, "oversample": 2,
+            "timing": {"lookahead_ms": 6.0, "attack_ms": 1.5, "release_ms": 120.0}
+        }
+    });
+    let rx_bandpass = json!({"enabled":true,"highpass_hz":300.0,"lowpass_hz":3000.0});
+    let tx_bandpass = json!({"enabled":true,"highpass_hz":250.0,"lowpass_hz":2600.0});
+    with_port(
+        &[
+            (false, Kind::PeerAudio, Some(inherited.clone())),
+            (
+                true,
+                Kind::PeerAudio,
+                Some(
+                    json!({"equalizer":{"mid":{"gain_db":-4.0}},"agc":{"timing":{"hold_ms":750.0}},
+                    "expander":{"sidechain":{"lowpass_hz":2100.0}},"peak_limiter":{"ceiling_dbfs":-3.0}}),
+                ),
+            ),
+            (
+                true,
+                Kind::RxAudio,
+                Some(
+                    json!({"processing":{"bandpass":rx_bandpass,"rnnoise":{"enabled":true},
+                    "ctcss_filter":{"mode":"notch","notch_width_hz":10.0}}}),
+                ),
+            ),
+            (
+                true,
+                Kind::TxAudio,
+                Some(json!({"processing":{"bandpass":tx_bandpass}})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            assert!(profiles.warnings().is_empty());
+            let site = profiles
+                .site()
+                .processing
+                .link
+                .as_ref()
+                .unwrap()
+                .public_fields();
+            let roles = &profiles.port(id(2)).unwrap().processing;
+            let link = roles.link.as_ref().unwrap().public_fields();
+            let mut expected = inherited.clone();
+            for (section, values) in inherited.as_object().unwrap() {
+                assert_eq!(&site[section], values, "site {section}");
+            }
+            expected["equalizer"]["mid"]["gain_db"] = json!(-4.0);
+            expected["agc"]["timing"]["hold_ms"] = json!(750.0);
+            expected["expander"]["sidechain"]["lowpass_hz"] = json!(2100.0);
+            expected["peak_limiter"]["ceiling_dbfs"] = json!(-3.0);
+            for (section, values) in expected.as_object().unwrap() {
+                assert_eq!(&link[section], values, "port {section}");
+            }
+
+            let rx = roles.local.as_ref().unwrap().public_fields();
+            let tx = roles.voice_telemetry.as_ref().unwrap().public_fields();
+            assert_eq!(rx["bandpass"], rx_bandpass);
+            assert_eq!(tx["bandpass"], tx_bandpass);
+            assert_eq!(rx["ctcss_filter"]["mode"], "notch");
+            assert_eq!(rx["ctcss_filter"]["notch_width_hz"], 10.0);
+            assert_eq!(rx["rnnoise"]["enabled"], true);
+            assert!(link.get("bandpass").is_none());
+            for readback in [&link, &tx] {
+                assert!(readback.get("rnnoise").is_none());
+                assert!(readback.get("ctcss_filter").is_none());
+            }
+        },
+    );
+}
+
+#[test]
 fn stage_fields_inherit_individually_and_provider_projection_preserves_roles_and_three_bands() {
     with_port(
         &[
