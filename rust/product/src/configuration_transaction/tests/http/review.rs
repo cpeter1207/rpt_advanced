@@ -1,6 +1,7 @@
 //! Actual store and mTLS regressions for mutable dependencies and typed response contracts.
 use super::*;
 mod account_profile;
+mod equipment_inventory;
 mod live_status;
 mod maintenance;
 mod native;
@@ -1565,6 +1566,7 @@ pub(super) fn run(
         "echo" => scenario.serve(inputs(), echo),
         "audio" => scenario.serve(inputs(), |c, _| audio(c)),
         "equipment-devices" => scenario.serve(inputs(), |c, _| equipment_devices(c)),
+        "equipment-inventory" => scenario.serve(inputs(), |c, _| equipment_inventory::read(c)),
         "account-profile" => account_profile::run(&mut scenario),
         "operation-contention" => operation_contention(&mut scenario),
         "single-port-mode" => scenario.serve(inputs(), |client, _| single_port_mode(client)),

@@ -35,6 +35,7 @@ CASES = (
     "standalone-managed-phone-login-barge",
     "standalone-managed-phone-mix-minus",
     "native-private-mailbox-access",
+    "equipment-inventory",
 )
 PROVIDERS = (
     ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
@@ -221,6 +222,13 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
             for case in cases:
                 print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
+                if case == "equipment-inventory":
+                    previous = environment.get("LD_LIBRARY_PATH")
+                    case_environment["LD_LIBRARY_PATH"] = (
+                        os.pathsep.join((str(providers), previous))
+                        if previous
+                        else str(providers)
+                    )
                 if case == MANAGED_CASE:
                     case_environment["RPT_ADVANCED_SERVICE_ACTIONS"] = "1"
                 if case == TERMINAL_CASE:
