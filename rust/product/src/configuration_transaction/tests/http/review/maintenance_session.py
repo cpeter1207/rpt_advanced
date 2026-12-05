@@ -98,6 +98,42 @@ collection = request(one, "GET", port, 200)[0]["_links"]["rpt:maintenance"]["hre
 template = request(one, "GET", collection, 200)[0]["_links"]["rpt:lease"]["href"]
 op = request(one, "GET", api + "/operations/", 200)[0]["_links"]["rpt:request"]["href"]
 create = ("If-None-Match", "*")
+
+# Check request admission against an unused lease before any synthetic radio operation.
+lease = template.replace("{lease}", str(uuid.uuid4()))
+configuration = {"active": True, "expected_active_revision": revision}
+body = {"configuration": configuration}
+request(one, "PUT", lease, 412, body, ("If-None-Match", '"previous"'))
+for override, status in (
+    ({"ttl_ms": 0}, 422),
+    ({"ttl_ms": 60001}, 422),
+    ({"ttl_ms": "30000"}, 422),
+    ({"active": False}, 422),
+    ({"expected_active_revision": "previous"}, 409),
+):
+    request(one, "PUT", lease, status, {"configuration": configuration | override}, create)
+request(one, "GET", lease, 404)
+created, _ = request(one, "PUT", lease, 201, body, create)
+assert created["configuration"] == configuration | {"ttl_ms": 30000}
+assert created["meta"]["version"] == 1
+current, tag = request(one, "GET", lease, 200)
+assert tag is not None
+request(one, "PUT", lease, 412, body, create)
+contender = template.replace("{lease}", str(uuid.uuid4()))
+request(one, "PUT", contender, 409, body, create)
+request(
+    one,
+    "PATCH",
+    lease,
+    409,
+    [{"op": "test", "path": "/configuration/ttl_ms", "value": 29999}],
+    ("If-Match", tag),
+)
+assert request(one, "GET", lease, 200) == (current, tag)
+cancelled, _ = request(one, "DELETE", lease, 200, conditional=("If-Match", tag))
+assert cancelled["configuration"] == configuration | {"active": False, "ttl_ms": 30000}
+assert request(one, "GET", collection, 200)[0]["_links"]["item"] == []
+
 for ending in ("expiry", "disconnect", "inactive", "disable"):
     lease = template.replace("{lease}", str(uuid.uuid4()))
     cfg = {

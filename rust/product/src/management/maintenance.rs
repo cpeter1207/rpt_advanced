@@ -95,10 +95,10 @@ impl QueryResult {
             Self::Eeprom { words } => words.len() == 64,
             Self::Message { text } => !text.is_empty() && text.len() <= 4096,
             Self::View { href } => {
-                let Some(path) = href.strip_prefix('/') else {
-                    return false;
-                };
-                let Some(path) = path.strip_suffix('/') else {
+                let Some(path) = href
+                    .strip_prefix('/')
+                    .and_then(|path| path.strip_suffix('/'))
+                else {
                     return false;
                 };
                 let mut parts = path.rsplit('/');
@@ -318,5 +318,50 @@ impl<R: Runtime> Backend<R> {
             },
             document(&book.0[&key]),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PORT: &str = "f8000000-0000-4000-8000-000000000001";
+    const OTHER_PORT: &str = "f8000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn typed_maintenance_results_keep_the_native_and_message_bounds() {
+        let port = PORT.parse().unwrap();
+        for (value, valid) in [
+            (json!({"level": 999}), true),
+            (json!({"level": 1000}), false),
+            (json!({"words": vec![0_u16; 63]}), false),
+            (json!({"words": vec![65_535_u16; 64]}), true),
+            (json!({"words": vec![0_u16; 65]}), false),
+            (json!({"text": ""}), false),
+            (json!({"text": "é".repeat(2048)}), true),
+            (json!({"text": "é".repeat(2049)}), false),
+        ] {
+            let result: QueryResult = serde_json::from_value(value).unwrap();
+            assert_eq!(result.valid(port), valid);
+        }
+    }
+
+    #[test]
+    fn query_results_only_reference_the_expected_service_view_and_port() {
+        let port = PORT.parse().unwrap();
+        for (href, valid) in [
+            (format!("/api-v1/public_1/status/ports/{PORT}/"), true),
+            (format!("/effective/ports/{PORT}/"), true),
+            (format!("api/v1/status/ports/{PORT}/"), false),
+            (format!("/api/v1/status/ports/{PORT}"), false),
+            (format!("/api/v1/status/ports/{OTHER_PORT}/"), false),
+            (format!("/api/v1/status/site/{PORT}/"), false),
+            (format!("/api/v1/health/ports/{PORT}/"), false),
+            (format!("/api//v1/effective/ports/{PORT}/"), false),
+            (format!("/api.example/v1/effective/ports/{PORT}/"), false),
+        ] {
+            let result: QueryResult = serde_json::from_value(json!({"href": href})).unwrap();
+            assert_eq!(result.valid(port), valid, "{href}");
+        }
     }
 }
