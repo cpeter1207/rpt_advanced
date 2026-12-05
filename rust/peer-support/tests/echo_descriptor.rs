@@ -43,11 +43,12 @@ fn echo_copies_only_the_validated_host_pcm_sink_prefix() {
         count
     }
 
-    assert!(
-        unsafe { abi::PcmSink::from_host_prefix(ptr::null()) }
-            .unwrap()
-            .is_none()
+    // Keep the foreign record checks on the runtime path in optimized tests.
+    let copy_prefix = std::hint::black_box(
+        abi::PcmSink::from_host_prefix
+            as unsafe fn(*const c_void) -> Result<Option<abi::PcmSink>, abi::Status>,
     );
+    assert!(unsafe { copy_prefix(ptr::null()) }.unwrap().is_none());
     let mut transferred = 0usize;
     let mut sink = HostSink {
         prefix: abi::PcmSink {
@@ -59,8 +60,7 @@ fn echo_copies_only_the_validated_host_pcm_sink_prefix() {
         },
         credit: 32,
     };
-    let read =
-        |sink: &HostSink| unsafe { abi::PcmSink::from_host_prefix(ptr::from_ref(sink).cast()) };
+    let read = |sink: &HostSink| unsafe { copy_prefix(ptr::from_ref(sink).cast()) };
     assert!(matches!(read(&sink), Err(abi::Status::Invalid)));
     sink.prefix.struct_size = size_of::<HostSink>() as u32;
     sink.prefix.abi_version = 2;
