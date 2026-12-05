@@ -2821,49 +2821,39 @@ pub(super) fn standalone(scenario: &Scenario<'_>, phone: bool) {
         std::env::var_os("RPTADV_TEST_STANDALONE_BIN").expect("actual built foreground binary");
     let (service, address) = provisioning(scenario);
     let document = scenario.client.pki.join("service.json");
-    fs::write(&document, b"[station]").unwrap();
-    fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
     let check = || {
         Command::new(&binary)
             .arg("--check-config")
             .arg(&document)
-            .status()
+            .output()
             .unwrap()
     };
-    assert!(!check().success());
     let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
     if !phone {
-        let mut rejected = Foreground(
-            Command::new(&binary)
-                .arg("--foreground")
-                .arg(&document)
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let status = loop {
-            if let Some(status) = rejected.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "foreground did not reject controller INI"
-            );
-            thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(status.code(), Some(1));
-        let mut diagnostic = String::new();
-        std::io::Read::read_to_string(&mut rejected.0.stderr.take().unwrap(), &mut diagnostic)
-            .unwrap();
+        let missing = check();
+        assert_eq!(missing.status.code(), Some(1));
         assert!(
-            diagnostic.contains("standalone product startup failed"),
-            "{diagnostic}"
+            String::from_utf8_lossy(&missing.stderr)
+                .contains("required working-file entry is missing")
         );
+        reject_foreground(&binary, &document, "required working-file entry is missing");
+        fs::write(&document, [0xff]).unwrap();
+        fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
+        let invalid = check();
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains("service provisioning is not UTF-8")
+        );
+    }
+    fs::write(&document, b"[station]").unwrap();
+    fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!check().status.success());
+    if !phone {
+        reject_foreground(&binary, &document, "standalone product startup failed");
         assert!(store.try_writer_lease().is_ok());
     }
     fs::write(&document, serde_json::to_vec(&service).unwrap()).unwrap();
-    assert!(check().success());
+    assert!(check().status.success());
     assert!(store.try_writer_lease().is_ok());
     let mut process = Foreground(
         Command::new(&binary)
@@ -2878,6 +2868,32 @@ pub(super) fn standalone(scenario: &Scenario<'_>, phone: bool) {
     process.signal("-TERM");
     wait_stopped(&mut process);
     assert!(store.try_writer_lease().is_ok());
+}
+
+fn reject_foreground(binary: &std::ffi::OsStr, document: &std::path::Path, expected: &str) {
+    let mut process = Foreground(
+        Command::new(binary)
+            .arg("--foreground")
+            .arg(document)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "foreground did not reject {expected}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(1));
+    let mut diagnostic = String::new();
+    std::io::Read::read_to_string(&mut process.0.stderr.take().unwrap(), &mut diagnostic).unwrap();
+    assert!(diagnostic.contains(expected), "{diagnostic}");
 }
 
 fn check_frontend_reload(
