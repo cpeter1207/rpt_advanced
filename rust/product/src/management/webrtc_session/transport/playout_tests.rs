@@ -207,7 +207,7 @@ fn native_session_fences_old_ice_and_releases_the_same_socket() {
     }
 }
 
-fn test_provider() -> OpusProvider {
+pub(super) fn test_provider() -> OpusProvider {
     match std::env::var_os("RPTADV_TEST_WEBRTC_OPUS") {
         Some(path) => OpusProvider::load_from(Path::new(&path)),
         None => OpusProvider::load(),

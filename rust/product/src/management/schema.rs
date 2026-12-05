@@ -1211,6 +1211,35 @@ mod tests {
     }
 
     #[test]
+    fn json_patch_schema_requires_the_exact_operands_for_each_operation() {
+        let schema = patch();
+        assert_eq!(schema["maxItems"], 512);
+        let operations = schema["items"]["oneOf"].as_array().unwrap();
+        assert_eq!(operations.len(), 6);
+        for (operation, operand) in [
+            ("add", Some("value")),
+            ("replace", Some("value")),
+            ("test", Some("value")),
+            ("remove", None),
+            ("move", Some("from")),
+            ("copy", Some("from")),
+        ] {
+            let declared = operations
+                .iter()
+                .find(|variant| variant["properties"]["op"]["const"] == operation)
+                .unwrap();
+            let required: Vec<_> = ["op", "path"].into_iter().chain(operand).collect();
+            assert_eq!(declared["required"], json!(required), "{operation}");
+            let properties = declared["properties"].as_object().unwrap();
+            assert_eq!(properties.len(), required.len());
+            assert_eq!(properties["path"]["pattern"], "^(|/.*)$");
+            if operand == Some("from") {
+                assert_eq!(properties["from"], properties["path"]);
+            }
+        }
+    }
+
+    #[test]
     fn advertised_command_schemas_resolve_nested_mapping_references() {
         let routes = rpt_advanced_core::management::routes::inventory();
         for scope in ["site", "ports/{port}"] {

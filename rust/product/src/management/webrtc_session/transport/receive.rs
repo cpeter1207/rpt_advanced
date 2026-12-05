@@ -603,3 +603,144 @@ impl Receiver {
             .min(u128::from(u64::MAX)) as u64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::quality::{Measurement, Quantity};
+
+    #[test]
+    fn observations_follow_the_exact_capture_lease_and_latest_window() {
+        let key = WorkKey {
+            session: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            port: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            ice_generation: 1,
+        };
+        let binding: Id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+        let observation = Arc::new(Mutex::new(WebRtcObservation {
+            binding,
+            connection_generation: key.ice_generation,
+            transceive: true,
+            graph_generation: 4,
+            anchor: None,
+            codec_input: None,
+            decoded: None,
+            ingress: None,
+            sender_rate: None,
+            receiver_quality: Vec::new(),
+        }));
+        let jitter = unsafe {
+            JitterProvider::load(&Path::new(env!("RPT_ADVANCED_LIBDIR")).join(JITTER_LIBRARY_NAME))
+        }
+        .unwrap();
+        let mut receiver = Receiver::new(
+            &super::super::playout_tests::test_provider(),
+            &jitter,
+            key,
+            binding,
+            observation.clone(),
+            Arc::default(),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let record = ReceiverQuality {
+            binding: binding.to_string(),
+            epoch: Coordinate(2),
+            source_generation: Coordinate(1),
+            clock_epoch: Coordinate(2),
+            start: Coordinate(100),
+            end: Coordinate(200),
+            rate_hz: CLOCK_HZ,
+            timestamp: None,
+            measurement: Measurement::Snr {
+                db: 15.0,
+                uncertainty_db: None,
+            },
+        };
+        let observed = || observation.lock().unwrap().receiver_quality.clone();
+        receiver.receiver_quality(record.clone(), now);
+        let mut gate = ReceiveGate::new(2, 2, KEY_LIFETIME);
+        let expires = now + KEY_LIFETIME;
+        assert!(
+            gate.update(
+                now,
+                Lease {
+                    grant: Coordinate(2),
+                    epoch: Coordinate(2),
+                    sequence: Coordinate(1),
+                    start: Coordinate(100),
+                    end: Coordinate(1000),
+                }
+                .with_local_expiry(expires)
+                .unwrap()
+            )
+        );
+        receiver.talk = Some(Talk {
+            id: 2,
+            start_deadline: now + INITIAL_KEY_WAIT,
+            observed: true,
+            watermark: None,
+            gate,
+            reference: None,
+            next_rtp: None,
+            last_observation: None,
+        });
+        receiver.receiver_quality(record.clone(), now);
+        receiver.talk.as_mut().unwrap().reference = Some(Reference {
+            binding: binding.to_string(),
+            ssrc: 33,
+            epoch: Coordinate(2),
+            source_generation: Coordinate(1),
+            source_sample: Coordinate(100),
+            rtp_timestamp: Coordinate(100),
+            time_basis: None,
+            time_ns: None,
+            uncertainty_ns: None,
+        });
+        receiver.receiver_quality(record.clone(), now);
+        assert!(observed().is_empty());
+
+        receiver.source = Some((Ssrc::from(33), 100));
+        for invalid in [
+            ReceiverQuality {
+                rate_hz: 8000,
+                ..record.clone()
+            },
+            ReceiverQuality {
+                source_generation: Coordinate(2),
+                ..record.clone()
+            },
+            ReceiverQuality {
+                start: Coordinate(99),
+                ..record.clone()
+            },
+        ] {
+            receiver.receiver_quality(invalid, now);
+        }
+        assert!(observed().is_empty());
+        receiver.receiver_quality(record.clone(), now);
+        let newer = ReceiverQuality {
+            end: Coordinate(300),
+            ..record.clone()
+        };
+        receiver.receiver_quality(newer.clone(), now);
+        receiver.receiver_quality(record.clone(), now);
+        let second = ReceiverQuality {
+            measurement: Measurement::Unavailable {
+                quantity: Quantity::Rssi,
+            },
+            ..record.clone()
+        };
+        receiver.receiver_quality(second.clone(), now);
+        receiver.receiver_quality(
+            ReceiverQuality {
+                end: Coordinate(400),
+                ..record
+            },
+            expires,
+        );
+        assert_eq!(observed(), [newer, second]);
+        receiver.reset().unwrap();
+        assert!(observed().is_empty());
+    }
+}
