@@ -370,6 +370,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_attached_peer_keeps_its_last_accepted_playout_delay_on_refusal() {
+        unsafe extern "C" fn set_delays(_: *mut c_void, _: u32, initial: u32, _: u32) -> i32 {
+            if initial == 70 { -1 } else { 0 }
+        }
+
+        let authority = Authority {
+            station: [1; 16],
+            account: [2; 16],
+            wire: NonZeroU64::new(716701).unwrap(),
+            port: NonZeroU16::new(4569).unwrap(),
+            generation: NonZeroU64::MIN,
+        };
+        let initial = Delays::new(20, 40, 100).unwrap();
+        let accepted = Delays::new(20, 50, 100).unwrap();
+        let rejected = Delays::new(20, 70, 100).unwrap();
+        let rows = |delays| {
+            Rows::from([(
+                authority.station,
+                Row {
+                    authority,
+                    delays,
+                    codecs: PeerCodecOrders::new(),
+                    registration: None,
+                    worker: None,
+                },
+            )])
+        };
+        let (owner, control) = crate::iax::playout::Owner::new(set_delays);
+        let step = || {
+            // SAFETY: the fixture setter does not access the opaque peer pointer.
+            unsafe { owner.step(ptr::null_mut()) }
+        };
+        let id = NonZeroU64::MIN;
+        let mut registry = PeerRegistry::default();
+        registry.entries.insert(
+            id,
+            Entry {
+                authority,
+                delays: initial,
+                phase: Attachment::Attached,
+                control,
+                queued: None,
+            },
+        );
+        registry.fence(&BTreeSet::from([authority.station]));
+
+        assert_eq!(registry.adjust(&rows(accepted), false), Ok(false));
+        assert_eq!(registry.adjust(&rows(accepted), false), Ok(false));
+        assert_eq!(registry.entries[&id].delays, initial);
+        step();
+        assert_eq!(registry.adjust(&rows(accepted), false), Ok(true));
+        assert_eq!(registry.entries[&id].delays, accepted);
+
+        for (reversing, target, expected) in [
+            (false, rejected, Err(())),
+            (true, rejected, Err(())),
+            (true, accepted, Ok(true)),
+        ] {
+            assert_eq!(registry.adjust(&rows(rejected), false), Ok(false));
+            step();
+            assert_eq!(registry.adjust(&rows(target), reversing), expected);
+            assert_eq!(registry.entries[&id].delays, accepted);
+            assert!(registry.entries[&id].queued.is_none());
+        }
+    }
+
+    #[test]
     fn withdrawing_one_peer_under_a_retained_authority_waits_for_wrapper_destruction() {
         unsafe extern "C" fn setter(_: *mut c_void, _: u32, _: u32, _: u32) -> i32 {
             0
