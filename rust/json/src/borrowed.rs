@@ -137,6 +137,7 @@ mod tests {
     #[test]
     fn checks_surrogate_pairs_without_decoding_borrowed_strings() {
         for (token, expected) in [
+            (r#""\u0041""#, Some("A")),
             (r#""\uD83D\uDE00""#, Some("😀")),
             (r#""\\uD83D\\uDE00""#, Some(r"\uD83D\uDE00")),
             (r#""synthetic-marker\uDE00""#, None),

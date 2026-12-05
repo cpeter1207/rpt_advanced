@@ -143,3 +143,51 @@ impl<'de, K: Deserialize<'de> + Ord> Visitor<'de> for RawObjectVisitor<K> {
         Ok(RawObject(fields))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_original_multiline_error_locations() {
+        for (input, expected) in [
+            (
+                b"[\n  {\"x\": 1,\n   \"x\": 2}\n]".as_slice(),
+                DecodeError { line: 3, column: 6 },
+            ),
+            (
+                b"{\n \"x\": }".as_slice(),
+                DecodeError { line: 2, column: 7 },
+            ),
+        ] {
+            assert_eq!(decode_value(input).unwrap_err(), expected);
+            assert_eq!(decode_borrowed(input).err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn both_decoders_bound_nested_objects_and_arrays() {
+        for (open, close) in [("{\"x\":", "}"), ("[", "]")] {
+            let nested = |depth| format!("{}null{}", open.repeat(depth), close.repeat(depth));
+            let allowed = nested(MAX_CONTAINER_DEPTH);
+            assert!(decode_value(allowed.as_bytes()).is_ok());
+            assert!(decode_borrowed(allowed.as_bytes()).is_ok());
+
+            let too_deep = nested(MAX_CONTAINER_DEPTH + 1);
+            let expected = DecodeError {
+                line: 1,
+                column: open.len() * MAX_CONTAINER_DEPTH + 1,
+            };
+            assert_eq!(decode_value(too_deep.as_bytes()).unwrap_err(), expected);
+            assert_eq!(decode_borrowed(too_deep.as_bytes()).err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn raw_object_decoder_explains_an_incorrect_token_type() {
+        let error = serde_json::from_str::<RawObject<'_, String>>("[]")
+            .err()
+            .expect("a raw map must reject a sequence");
+        assert!(error.to_string().contains("expected a JSON object"));
+    }
+}
