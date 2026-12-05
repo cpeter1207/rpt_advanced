@@ -1177,3 +1177,7 @@ impl RtpEgress {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;

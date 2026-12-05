@@ -1,0 +1,205 @@
+//! Exercise the wire descriptions accepted before a private SIP media socket opens.
+use super::*;
+
+fn sdp(media: &str, attributes: &str) -> Vec<u8> {
+    format!(
+        "v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=loopback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n{media}\r\n{attributes}"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_mixed_answer_preserves_directional_payloads_and_receive_only_native_digits() {
+    let description = sdp(
+        "m=audio 9000 RTP/AVP 110 118",
+        "a=rtpmap:110 pCmU/8000\r\na=rtpmap:118 telephone-event/16000/1\r\na=fmtp:118 0,1-7,8-15\r\n",
+    );
+    let answer = MediaDescription::parse_answer(&description).unwrap();
+    assert_eq!(answer.remote, "127.0.0.1:9000".parse().unwrap());
+    assert_eq!(answer.codec, AudioProfile::Mulaw);
+    assert_eq!((answer.receive_payload, answer.send_payload), (0, 110));
+    assert_eq!(
+        answer.telephone_events,
+        [
+            None,
+            Some(TelephoneEvent {
+                receive_payload: 102,
+                send_payload: 118,
+                clock_rate_hz: 16000,
+            })
+        ]
+    );
+    assert_eq!(answer.transmit_event(), None);
+    assert_eq!(answer.digit_capabilities(), 512);
+
+    let offer = MediaDescription::parse(&description).unwrap();
+    assert_eq!((offer.receive_payload, offer.send_payload), (110, 110));
+    assert_eq!(offer.telephone_events, [None, None]);
+    assert_eq!(offer.digit_capabilities(), 64);
+}
+
+#[test]
+fn an_incoming_packet_time_ceiling_selects_a_compatible_codec() {
+    for (limit, codec, payload, packet_time) in [
+        ("20.5", AudioProfile::Mulaw, 0, 20),
+        ("30.0", AudioProfile::Ilbc30, 107, 30),
+    ] {
+        let offer = sdp(
+            "m=audio 9000 RTP/AVP 130 126 107 0 115",
+            &format!(
+                "a=rtpmap:126 unknown/8000\r\na=rtpmap:107 iLBC/8000/1\r\na=fmtp:107 mode=20; extension=1\r\na=rtpmap:115 telephone-event/8000/1\r\na=fmtp:115 0-15\r\na=ptime:10.00\r\na=maxptime:{limit}\r\n",
+            ),
+        );
+        let accepted = MediaDescription::parse(&offer).unwrap();
+        assert_eq!(accepted.codec, codec);
+        assert_eq!(accepted.receive_payload, payload);
+        assert_eq!(
+            accepted.transmit_event(),
+            Some(TelephoneEvent::symmetric(115, 8000))
+        );
+        let reply = accepted.answer("[::1]:9010".parse().unwrap(), 7).unwrap();
+        let reply = std::str::from_utf8(&reply).unwrap();
+        assert!(reply.contains("c=IN IP6 ::1\r\n"));
+        assert!(reply.contains(&format!("m=audio 9010 RTP/AVP {payload} 115\r\n")));
+        assert!(reply.contains(&format!("a=ptime:{packet_time}\r\n")));
+        assert_eq!(reply.contains("a=fmtp:107 mode=30\r\n"), packet_time == 30);
+    }
+}
+
+#[test]
+fn a_peer_cannot_redefine_an_offered_audio_or_event_payload() {
+    for (formats, attributes) in [
+        ("0", "a=rtpmap:0 PCMA/8000\r\n"),
+        ("96 0", "a=rtpmap:96 PCMU/8000\r\n"),
+        ("101 0", "a=rtpmap:101 telephone-event/16000\r\n"),
+        (
+            "110 111 0",
+            "a=rtpmap:110 telephone-event/8000\r\na=rtpmap:111 telephone-event/8000\r\n",
+        ),
+        (
+            "0 110",
+            "a=rtpmap:110 telephone-event/8000\r\na=fmtp:110 0-14\r\n",
+        ),
+    ] {
+        let description = sdp(&format!("m=audio 9000 RTP/AVP {formats}"), attributes);
+        assert_eq!(
+            MediaDescription::parse_answer(&description),
+            Err(MediaError::UnsupportedDescription),
+            "{formats} {attributes}"
+        );
+    }
+}
+
+#[test]
+fn an_incoming_partial_keypad_falls_back_to_audio_digits() {
+    for range in ["0-14", "15-0", "0-9,A-D"] {
+        let description = sdp(
+            "m=audio 9000 RTP/AVP 0 110",
+            &format!("a=rtpmap:110 telephone-event/8000\r\na=fmtp:110 {range}\r\n"),
+        );
+        let accepted = MediaDescription::parse(&description).unwrap();
+        assert_eq!(accepted.telephone_events, [None, None], "{range}");
+        assert_eq!(accepted.digit_capabilities(), 64);
+    }
+}
+
+#[test]
+fn a_private_dialog_refuses_unsupported_media_and_invalid_packet_time() {
+    for (media, attributes) in [
+        ("m=audio 9000 RTP/SAVP 0", ""),
+        ("m=audio 9000/2 RTP/AVP 0", ""),
+        ("m=audio 9000 RTP/AVP 0", "a=ice-ufrag:synthetic\r\n"),
+        ("m=audio 9000 RTP/AVP 0", "a=sendonly\r\n"),
+        ("m=audio 9000 RTP/AVP 0", "a=maxptime:19.999\r\n"),
+        ("m=audio 9000 RTP/AVP 0", "a=maxptime:30.bad\r\n"),
+        ("m=audio 9000 RTP/AVP 0", "a=ptime:0.0\r\n"),
+    ] {
+        assert_eq!(
+            MediaDescription::parse(&sdp(media, attributes)),
+            Err(MediaError::UnsupportedDescription),
+            "{media} {attributes}"
+        );
+    }
+}
+
+#[test]
+fn audio_retry_is_identical_and_source_retirement_keeps_admitted_digits() {
+    use std::io::ErrorKind;
+    use webrtc_util::marshal::Unmarshal;
+
+    let mut egress = RtpEgress {
+        header: rtp::header::Header {
+            version: 2,
+            sequence_number: u16::MAX,
+            ssrc: 77,
+            ..Default::default()
+        },
+        wire: vec![0; 172].into_boxed_slice(),
+        pending: None,
+        epoch: 1,
+        digit: None,
+    };
+    let audio = TimedAudio {
+        payload: &[0xff; 160],
+        marker: true,
+        timestamp: 1000,
+        deadline_ms: 180,
+        epoch: 1,
+    };
+    let mut first_wire = Vec::new();
+    assert_eq!(
+        egress.send(audio, 100, |wire| {
+            first_wire.extend_from_slice(wire);
+            Err(ErrorKind::WouldBlock.into())
+        }),
+        Ok(SendStatus::WouldBlock)
+    );
+    let changed = TimedAudio {
+        payload: &[0x88; 160],
+        ..audio
+    };
+    assert_eq!(
+        egress.send(changed, 101, |_| panic!("changed retry reached socket")),
+        Err(MediaError::InvalidPacket)
+    );
+    assert_eq!(
+        egress.send(audio, 101, |wire| {
+            assert_eq!(wire, first_wire.as_slice());
+            Ok(wire.len())
+        }),
+        Ok(SendStatus::Sent)
+    );
+    let next = TimedAudio {
+        timestamp: 1160,
+        ..audio
+    };
+    assert_eq!(
+        egress.send(next, 102, |_| Err(ErrorKind::WouldBlock.into())),
+        Ok(SendStatus::WouldBlock)
+    );
+    assert_eq!(egress.begin_digit(b'#', 115, 8000, 103), 0);
+    assert_eq!(egress.begin_digit(b'1', 115, 8000, 104), 1);
+    egress
+        .poll_digit(104, |_| panic!("digit overtook retained audio"))
+        .unwrap();
+    assert_eq!(egress.retire(), Ok(2));
+    assert_eq!(
+        egress.send(next, 105, |_| panic!("retired source reached socket")),
+        Ok(SendStatus::Expired)
+    );
+    let mut digit_wire = Vec::new();
+    egress
+        .poll_digit(105, |wire| {
+            digit_wire.extend_from_slice(wire);
+            Ok(wire.len())
+        })
+        .unwrap();
+    let mut body = digit_wire.as_slice();
+    let header = rtp::header::Header::unmarshal(&mut body).unwrap();
+    assert_eq!(header.sequence_number, 0);
+    assert_eq!(header.ssrc, 77);
+    assert_eq!(header.payload_type, 115);
+    assert_eq!(header.timestamp, 824);
+    assert!(header.marker);
+    assert_eq!(body, &[11, 12, 0, 160]);
+}
