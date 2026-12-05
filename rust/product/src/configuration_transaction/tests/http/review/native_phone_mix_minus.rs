@@ -160,6 +160,7 @@ impl Caller<'_> {
         &mut self,
         b: &mut Self,
         rf_witness: &Path,
+        attach_reverse_patch: impl FnOnce(&mut Self),
     ) -> bool {
         self.during(true, || b.audible_greeting());
         let (shared, private) = observe(self, b, None, Some(CALLER_B));
@@ -172,10 +173,8 @@ impl Caller<'_> {
             && rf_quiet_before_login;
 
         self.during(true, || {
-            b.drain_private_prompt(Duration::from_secs(20));
-            b.digits("741#");
-            b.drain_private_prompt(Duration::from_secs(20));
-            b.digits("1234#");
+            b.digits("741#1234#");
+            attach_reverse_patch(b);
             assert!(
                 b.fresh_station_audio(),
                 "authenticated muted caller must receive station programme after its private prompt"

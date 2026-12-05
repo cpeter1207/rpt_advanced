@@ -27,6 +27,9 @@ CASES = (
     TERMINAL_CASE,
     "standalone-managed-phone-incoming",
     "standalone-managed-phone-prompt-clock",
+    "standalone-managed-phone-login-timers",
+    "standalone-managed-phone-login-barge",
+    "standalone-managed-phone-mix-minus",
 )
 PROVIDERS = (
     ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),

@@ -905,6 +905,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
                 | "standalone-managed-phone-idle-rtp"
                 | "standalone-managed-phone-rtp-handover"
                 | "standalone-managed-phone-login-timers"
+                | "standalone-managed-phone-login-barge"
                 | "standalone-managed-phone-mix-minus")
         ) {
             child.env(

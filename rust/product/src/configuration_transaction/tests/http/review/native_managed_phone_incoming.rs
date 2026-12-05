@@ -120,6 +120,31 @@ fn withdraw(socket: &UdpSocket, contact: SocketAddr, second_dialog: bool) {
     }
 }
 
+fn attach_authenticated_caller(caller: &mut Caller, client: &Client<'_>, calls: &str) {
+    let has_call = |phase: &str, attached: bool| {
+        live_status::wait_for(client, calls, |document| {
+            document["_embedded"]["item"]
+                .as_array()
+                .is_some_and(|items| {
+                    items.iter().any(|call| {
+                        call["phase"] == phase
+                            && call["attached"] == attached
+                            && (!attached || call["muted"] == true)
+                    })
+                })
+        })
+    };
+    assert!(
+        caller.during(true, || has_call("authenticated", false)),
+        "mailbox login must stay private until Reverse Patch is selected"
+    );
+    caller.digits("*3#");
+    assert!(
+        caller.during(true, || has_call("attached", true)),
+        "Reverse Patch must attach the authenticated caller while muted"
+    );
+}
+
 pub(in super::super) fn run(scenario: &Scenario<'_>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
@@ -198,6 +223,8 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
     let case = std::env::var(super::CASE);
     let barge = case.as_deref() == Ok("standalone-managed-phone-login-barge");
     let mix_minus = case.as_deref() == Ok("standalone-managed-phone-mix-minus");
+    let status = port.replacen("/configuration/", "/status/", 1);
+    let call_status = format!("{status}calls/?limit=2");
     let checked = catch_unwind(AssertUnwindSafe(|| {
         assert_eq!(enabled.code, 202, "incoming SIP radio activation");
         managed_asl::confirmed(
@@ -213,6 +240,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
             let (unrelated_ready, _) = with_keepalives(&socket, contact, || {
                 other.audible_greeting();
                 other.digits("741#1234#");
+                attach_authenticated_caller(&mut other, &client, &call_status);
                 other.fresh_station_audio()
             });
             assert!(
@@ -235,9 +263,10 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
                         .expect("isolated station programme witness"),
                 );
                 let (proved, _) = with_keepalives(&socket, contact, || {
-                    other.two_caller_mix_minus(&mut caller, &witness)
+                    other.two_caller_mix_minus(&mut caller, &witness, |caller| {
+                        attach_authenticated_caller(caller, &client, &call_status)
+                    })
                 });
-                let status = port.replacen("/configuration/", "/status/", 1);
                 let page_one = format!("{status}calls/?offset=0&limit=1");
                 let paged = live_status::wait_for(&client, &page_one, |doc| {
                     doc["_links"]["next"]["href"].is_string()
@@ -296,6 +325,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
         if case.as_deref() == Ok("standalone-managed-phone-login-timers") {
             let ((retry_ms, attached), _) = with_keepalives(&socket, contact, || {
                 let retry_ms = caller.wait_before_login();
+                attach_authenticated_caller(&mut caller, &client, &call_status);
                 caller.digits("*99#");
                 assert!(fs::read_to_string(&witness).unwrap().is_empty());
                 caller.audio(65, false);
@@ -306,7 +336,6 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
             return Evidence::LoginTimers { retry_ms, attached };
         }
         let account_status = account.headers["location"].replacen("/configuration/", "/status/", 1);
-        let status = port.replacen("/configuration/", "/status/", 1);
         let calls = format!("{status}calls/?limit=1");
         let peers = format!("{status}peers/?limit=1");
         let ((station_to_phone, phone_to_station, registered, private, attached), options_answered) =
@@ -434,9 +463,10 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
             eprintln!(
                 "PRIVATE_LOGIN_TIMERS mailbox_timer={mailbox_timer} attached_after_pin_prompt={attached} retry_ms={retry_ms:?} bye_200=true withdrawal_200=true foreground_joined=true writer_released=true"
             );
+            assert!(mailbox_timer, "mailbox timer must begin after its prompt");
             assert!(
-                mailbox_timer && attached,
-                "login timers must begin after the respective private prompts"
+                attached,
+                "caller must be heard after delayed PIN entry and attachment"
             );
         }
         Evidence::MixMinus {

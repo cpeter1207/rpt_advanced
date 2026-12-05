@@ -132,7 +132,7 @@ fn credential(fixture: &Fixture, id: ResourceId, expected_pin: &str) -> Vec<u8> 
 }
 
 pub(super) fn run(scenario: &mut Scenario<'_>) {
-    let account_socket = scenario.fixture.0.join("account-fixture.sock");
+    let account_socket = scenario.fixture.0.join("acct.sock");
     let account_listener = UnixListener::bind(&account_socket).unwrap();
     account_listener.set_nonblocking(true).unwrap();
     let config: AccessProvisioning = serde_json::from_value(json!({
