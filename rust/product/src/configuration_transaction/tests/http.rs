@@ -764,6 +764,71 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
     write(&scans, json!({}));
     let messages = format!("{site}telemetry/messages/");
     let msg = create(&messages, "hal-note", json!({"content":"Station ready"}));
+    let alternate = create(
+        &messages,
+        "hal-alternate",
+        json!({"content":"Station unavailable"}),
+    );
+    let collection = effective(&format!("{port}telemetry/messages/"));
+    let canonical = client.get(&collection);
+    assert_eq!(canonical.code, 200, "{}", canonical.body);
+    let members = canonical.body["effective"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for authored in [&msg, &alternate] {
+        assert!(members.contains(&json!(authored.rsplit_terminator('/').next().unwrap())));
+    }
+    let first_url = format!("{collection}?offset=0&limit=1");
+    let first = client.get(&first_url);
+    assert_eq!(first.code, 200, "{}", first.body);
+    let next_url = first.body["_links"]["next"]["href"].as_str().unwrap();
+    assert_eq!(next_url, format!("{collection}?offset=1&limit=1"));
+    let second = client.get(next_url);
+    assert_eq!(second.code, 200, "{}", second.body);
+    assert!(first.body["_links"].get("prev").is_none());
+    assert!(second.body["_links"].get("next").is_none());
+    assert_eq!(second.body["_links"]["prev"]["href"], first_url);
+    for (page, url, id) in [
+        (&first, first_url.as_str(), &members[0]),
+        (&second, next_url, &members[1]),
+    ] {
+        let href = format!("{collection}{}/", id.as_str().unwrap());
+        assert_eq!(page.body["_links"]["canonical"]["href"], collection);
+        assert_eq!(page.body["_links"]["self"]["href"], url);
+        assert_eq!(
+            page.body["effective"]["members"],
+            canonical.body["effective"]["members"]
+        );
+        assert_eq!(
+            page.body["_embedded"]["item"],
+            json!([{"id":id,"_links":{"self":{"href":href}}}])
+        );
+    }
+    let href = first.body["_embedded"]["item"][0]["_links"]["self"]["href"]
+        .as_str()
+        .unwrap();
+    let inherited = client.get(href);
+    assert_eq!(inherited.code, 200, "{}", inherited.body);
+    let source = inherited.body["_links"]["rpt:source"]["href"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        source,
+        format!("{messages}{}/", members[0].as_str().unwrap())
+    );
+    let authored = client.get(source);
+    assert_eq!(authored.code, 200, "{}", authored.body);
+    assert!(authored.body["configuration"]["content"].is_string());
+    assert_eq!(
+        inherited.body["effective"]["content"],
+        authored.body["configuration"]["content"]
+    );
+    let curie = inherited.body["_links"]["curies"][0]["href"]
+        .as_str()
+        .unwrap();
+    let relation = client.get(&curie.replace("{rel}", "source"));
+    assert_eq!(relation.code, 200, "{}", relation.body);
+    assert_eq!(relation.body["relation"], "source");
+
     let tails = format!("{port}telemetry/tails/");
     let tail = create(&tails, "current", json!({"content":"{ hal-note }"}));
     assert_eq!(
@@ -776,6 +841,7 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
     write(&msg, json!({"content":"Station available"}));
     remove(&tail);
     remove(&msg);
+    remove(&alternate);
     let groups = format!("{port}permanent-groups/");
     let group = create(
         &groups,
