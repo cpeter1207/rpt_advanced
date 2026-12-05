@@ -95,4 +95,43 @@ mod tests {
             ConfigError("product configuration inspection failed".into())
         );
     }
+
+    #[test]
+    fn inspection_preserves_bounded_utf8_diagnostics_and_rejects_invalid_records() {
+        let mut output = Inspection::default();
+        let context = std::ptr::from_mut(&mut output).cast();
+        let warning = "unsupported setting";
+        // SAFETY: the output and warning bytes remain live across the synchronous callbacks.
+        unsafe {
+            copy_diagnostic(context, warning.as_ptr().cast(), warning.len());
+            copy_diagnostic(context, std::ptr::null(), 0);
+        }
+        let output = finish_inspection(output, 0).unwrap();
+        assert_eq!(output.diagnostics, [warning, ""]);
+        let error = finish_inspection(
+            Inspection {
+                diagnostics: vec![warning.into()],
+                ..Inspection::default()
+            },
+            -1,
+        )
+        .unwrap_err();
+        assert_eq!(error, ConfigError(warning.into()));
+
+        let invalid_utf8 = [0xff_u8];
+        for (pointer, length) in [
+            (std::ptr::null(), 1),
+            (warning.as_ptr().cast(), isize::MAX as usize + 1),
+            (invalid_utf8.as_ptr().cast(), invalid_utf8.len()),
+        ] {
+            let mut output = Inspection::default();
+            // SAFETY: the null and oversized records must be rejected before a
+            // read; the invalid UTF-8 record has a live one-byte span.
+            unsafe { copy_diagnostic(std::ptr::from_mut(&mut output).cast(), pointer, length) };
+            assert_eq!(
+                finish_inspection(output, 0).unwrap_err(),
+                ConfigError("product configuration inspection failed".into())
+            );
+        }
+    }
 }

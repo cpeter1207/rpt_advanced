@@ -206,6 +206,30 @@ mod tests {
     }
 
     #[test]
+    fn runtime_errors_report_the_failed_lifecycle_phase() {
+        use crate::providers::ProviderError;
+
+        for (error, message) in [
+            (
+                RuntimeError::InvalidDescriptor,
+                "product lifecycle descriptor is incomplete",
+            ),
+            (RuntimeError::Start, "standalone product startup failed"),
+            (
+                RuntimeError::Reload,
+                "standalone configuration reload failed",
+            ),
+            (RuntimeError::Stop, "standalone product shutdown failed"),
+            (
+                RuntimeError::Provider(ProviderError::Load("fixture-provider.so.1")),
+                "cannot load required provider fixture-provider.so.1",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
     fn managed_reload_keeps_pending_receipt_and_stop_retries_keep_host() {
         let mut runtime = ProductRuntime {
             service_request: None,
