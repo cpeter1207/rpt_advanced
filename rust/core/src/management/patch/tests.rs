@@ -67,6 +67,7 @@ fn allows_root_operations_and_object_keys_that_resemble_array_indices() {
         r#"[
         {"op":"move","from":"","path":""},
         {"op":"replace","path":"","value":{"01":1,"-":2,"":3}},
+        {"op":"move","from":"/01","path":"/01"},
         {"op":"test","path":"","value":{"":3,"-":2,"01":1}},
         {"op":"move","from":"/01","path":"/010"},
         {"op":"copy","from":"/-","path":"/-"},
@@ -222,6 +223,7 @@ fn scopes_paths_and_checks_server_owned_fields_inside_replacements() {
         r#"{"op":"add","path":"/configuration/id","value":7}"#,
         r#"{"op":"remove","path":"/configuration/id"}"#,
         r#"{"op":"remove","path":"/configuration"}"#,
+        r#"{"op":"remove","path":"/unrelated"}"#,
         r#"{"op":"replace","path":"","value":{"configuration":{},"meta":null}}"#,
         r#"{"op":"add","path":"/configuration","value":{"id":null}}"#,
         r#"{"op":"replace","path":"","value":{"rogue":null}}"#,
@@ -433,6 +435,7 @@ fn profile_uses_the_same_array_policy_for_replacement_and_patch() {
 
     let patch = br#"[
         {"op":"replace","path":"/configuration/proxy","value":[{"label":"test"}]},
+        {"op":"test","path":"/configuration/enabled","value":true},
         {"op":"test","path":"/configuration/proxy/0/label","value":"test"},
         {"op":"copy","from":"/configuration/enabled","path":"/configuration/proxy/-"},
         {"op":"remove","path":"/configuration/proxy/0"},
@@ -451,6 +454,24 @@ fn profile_uses_the_same_array_policy_for_replacement_and_patch() {
     assert_eq!(
         stage_profile_patch(&base, invalid, &ACCOUNT, LIMITS, public_proxy).unwrap_err(),
         error(PatchErrorKind::Forbidden, 1)
+    );
+    let reserved = br#"[
+        {"op":"replace","path":"/configuration/proxy","value":[{}]},
+        {"op":"add","path":"/configuration/proxy/0/password","value":null}
+    ]"#;
+    assert_eq!(
+        stage_profile_patch(&base, reserved, &ACCOUNT, LIMITS, public_proxy).unwrap_err(),
+        error(PatchErrorKind::Forbidden, 1)
+    );
+    let server_owned = PatchPolicy {
+        server_owned: &["/configuration/proxy/revision"],
+        ..PUBLIC
+    };
+    assert_eq!(
+        stage_replacement(body, &server_owned, LIMITS)
+            .unwrap_err()
+            .kind,
+        PatchErrorKind::Forbidden
     );
     assert_eq!(base, json!({"configuration":{"proxy":{},"enabled":true}}));
 }
@@ -566,6 +587,7 @@ fn trusted_policy_rejects_ambiguous_or_unwritable_authoring() {
     }
     for authoring in [
         json!({"configuration":{"proxy":{}},"unrelated":false}),
+        json!({"configuration":{"proxy":{}},"unrelated":{}}),
         json!({"configuration":{"proxy":{},"id":null}}),
         json!({"configuration":{"proxy":false}}),
         json!(null),

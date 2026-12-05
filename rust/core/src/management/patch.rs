@@ -576,7 +576,7 @@ fn has_array_ancestor(mut doc: &Value, path: &Pointer) -> bool {
             .as_object()
             .and_then(|fields| fields.get(token.decoded().as_ref()))
         else {
-            return false;
+            break;
         };
         doc = child;
     }
