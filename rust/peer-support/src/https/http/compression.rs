@@ -18,21 +18,25 @@ pub(super) fn accepts_gzip(headers: &HeaderMap) -> bool {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
     {
-        let mut parts = coding.trim().split(';');
-        let name = parts.next().unwrap_or_default();
-        let enabled = match parts.next() {
-            Some(value) => value
+        let (name, weight) = coding
+            .split_once(';')
+            .map_or((coding, None), |(name, weight)| (name, Some(weight)));
+        let name = name.trim();
+        let preference = if name.eq_ignore_ascii_case("gzip") {
+            &mut gzip
+        } else if name == "*" {
+            &mut any
+        } else {
+            continue;
+        };
+        let enabled = weight.is_none_or(|value| {
+            value
                 .trim()
                 .strip_prefix("q=")
                 .and_then(|q| q.parse::<f32>().ok())
-                .is_some_and(|quality| quality > 0.0 && quality <= 1.0 && parts.next().is_none()),
-            None => true,
-        };
-        if name.trim().eq_ignore_ascii_case("gzip") {
-            gzip = Some(gzip.unwrap_or(false) || enabled);
-        } else if name.trim() == "*" {
-            any = Some(any.unwrap_or(false) || enabled);
-        }
+                .is_some_and(|quality| quality > 0.0 && quality <= 1.0)
+        });
+        *preference = Some(preference.unwrap_or(false) || enabled);
     }
     gzip.or(any).unwrap_or(false)
 }
@@ -54,18 +58,17 @@ pub(super) fn canonical_validators(value: &HeaderValue) -> HeaderValue {
 
 /// Translate this server's gzip-specific strong validator to its logical identity.
 pub fn canonical_validator(tag: &str) -> Cow<'_, str> {
+    quoted_digest(tag, GZIP_TAG)
+        .map(|digest| Cow::Owned(format!("\"{digest}\"")))
+        .unwrap_or(Cow::Borrowed(tag))
+}
+
+fn quoted_digest<'a>(tag: &'a str, suffix: &str) -> Option<&'a str> {
     let digest = tag
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
-        .and_then(|value| value.strip_suffix(GZIP_TAG));
-    match digest {
-        Some(digest)
-            if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            Cow::Owned(format!("\"{digest}\""))
-        }
-        _ => Cow::Borrowed(tag),
-    }
+        .and_then(|value| value.strip_suffix(suffix))?;
+    (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(digest)
 }
 
 pub(super) fn no_transform(headers: &HeaderMap) -> bool {
@@ -115,11 +118,7 @@ pub(super) fn apply(mut response: Response<Vec<u8>>, gzip: bool) -> Response<Vec
     let (mut parts, _) = response.into_parts();
     if let Some(validator) = parts.headers.get_mut(header::ETAG)
         && let Ok(tag) = validator.to_str()
-        && let Some(tag) = tag
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-        && tag.len() == 64
-        && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && let Some(tag) = quoted_digest(tag, "")
     {
         *validator =
             HeaderValue::from_str(&format!("\"{tag}{GZIP_TAG}\"")).expect("encoded digest");
@@ -169,5 +168,63 @@ mod tests {
             .read_to_end(&mut body)
             .unwrap();
         assert_eq!(data, body);
+    }
+
+    #[test]
+    fn explicit_coding_preferences_take_precedence_across_header_lines() {
+        for (lines, enabled) in [
+            (&["br, identity"][..], false),
+            (&["*;q=0.4"], true),
+            (&["*;q=0"], false),
+            (&["*", "gzip;q=0.7;extra"], false),
+            (&["*", "gzip;q=NaN"], false),
+            (&["gzip;q=1.1"], false),
+            (&["GZIP ; q=0", "gzip"], true),
+        ] {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_str(line).unwrap(),
+                );
+            }
+            assert_eq!(accepts_gzip(&headers), enabled, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn response_encoding_respects_existing_policy_and_preserves_unrelated_validators() {
+        let json = serde_json::to_vec(&"controller status ".repeat(40)).unwrap();
+        let make =
+            || Response::builder().header(header::CONTENT_TYPE, "application/json; charset=utf-8");
+        for (extra, value) in [
+            (header::CACHE_CONTROL, "public, NO-TRANSFORM"),
+            (header::CONTENT_ENCODING, "br"),
+        ] {
+            let response = make()
+                .header(extra.clone(), value)
+                .body(json.clone())
+                .unwrap();
+            let untouched = apply(response, true);
+            assert_eq!(untouched.body(), &json);
+            assert_eq!(untouched.headers()[extra], value);
+            assert!(!untouched.headers().contains_key(header::VARY));
+        }
+        let short = apply(make().body(b"[]".to_vec()).unwrap(), true);
+        assert!(!short.headers().contains_key(header::VARY));
+        let plain = apply(make().body(json.clone()).unwrap(), false);
+        assert_eq!(plain.headers()[header::VARY], "Accept-Encoding");
+        assert!(!plain.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(plain.body(), &json);
+
+        for tag in ["W/\"opaque\"", "\"opaque-gzip\"", "\"\""] {
+            let zipped = apply(
+                make().header(header::ETAG, tag).body(json.clone()).unwrap(),
+                true,
+            );
+            assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+            assert_eq!(zipped.headers()[header::ETAG], tag);
+            assert_eq!(canonical_validators(&zipped.headers()[header::ETAG]), tag);
+        }
     }
 }
