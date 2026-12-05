@@ -400,37 +400,6 @@ impl TextValues<'_> {
         source: &'a BindingSource,
         catalog: &MessageCatalog,
     ) -> Result<BoundValue<'a>, CompositionError> {
-        if let BindingSource::Sensor(name) | BindingSource::Input(name) = source {
-            let sensor = matches!(source, BindingSource::Sensor(_));
-            let value = match self {
-                Self::Playback(values, _) => (if sensor {
-                    &values.sensors
-                } else {
-                    &values.inputs
-                })
-                .get(name)
-                .and_then(observed)
-                .cloned(),
-                Self::Status { site, .. } if sensor => site
-                    .sensors
-                    .get(name)
-                    .and_then(|s| observed(&s.current))
-                    .copied()
-                    .map(MessageArgument::Number),
-                Self::Status { site, .. } => site
-                    .inputs
-                    .get(name)
-                    .and_then(observed)
-                    .map(|&v| MessageArgument::Number(f64::from(v))),
-                Self::Configured { .. } => None,
-            }
-            .filter(|value| !matches!(value, MessageArgument::Number(n) if !n.is_finite()));
-            return match (self, value) {
-                (_, Some(value)) => Ok(BoundValue::Available(value)),
-                (Self::Playback(_, _), None) => Ok(BoundValue::Unavailable(name)),
-                (_, None) => Err(CompositionError::Preparation),
-            };
-        }
         let (node, callsign, port, event) = match self {
             Self::Playback(v, _) => (
                 Some(v.node.as_str()),
@@ -466,7 +435,37 @@ impl TextValues<'_> {
             }
         };
         let mut forms = match source {
-            BindingSource::Sensor(_) | BindingSource::Input(_) => unreachable!(),
+            BindingSource::Sensor(name) | BindingSource::Input(name) => {
+                let sensor = matches!(source, BindingSource::Sensor(_));
+                let value = match self {
+                    Self::Playback(values, _) => (if sensor {
+                        &values.sensors
+                    } else {
+                        &values.inputs
+                    })
+                    .get(name)
+                    .and_then(observed)
+                    .cloned(),
+                    Self::Status { site, .. } if sensor => site
+                        .sensors
+                        .get(name)
+                        .and_then(|s| observed(&s.current))
+                        .copied()
+                        .map(MessageArgument::Number),
+                    Self::Status { site, .. } => site
+                        .inputs
+                        .get(name)
+                        .and_then(observed)
+                        .map(|&v| MessageArgument::Number(f64::from(v))),
+                    Self::Configured { .. } => None,
+                }
+                .filter(|value| !matches!(value, MessageArgument::Number(n) if !n.is_finite()));
+                return match (self, value) {
+                    (_, Some(value)) => Ok(BoundValue::Available(value)),
+                    (Self::Playback(_, _), None) => Ok(BoundValue::Unavailable(name)),
+                    (_, None) => Err(CompositionError::Preparation),
+                };
+            }
             BindingSource::TimeRemaining => {
                 let Self::Playback(values, _) = self else {
                     return Err(CompositionError::Preparation);
@@ -775,27 +774,23 @@ fn spoken_source(
 
 impl Composition {
     pub(crate) fn uses_clock(&self) -> bool {
-        fn clock(bindings: &BTreeMap<String, BindingSource>) -> bool {
-            bindings
+        let clock = |binding: &BindingSource| matches!(binding, BindingSource::Time);
+        self.segments().iter().any(|segment| match segment {
+            Segment::Message(owner) => self
+                .settings_for(owner.as_deref())
+                .bindings
                 .values()
-                .any(|binding| matches!(binding, BindingSource::Time))
-        }
-
-        for segment in self.segments() {
-            match segment {
-                Segment::Message(owner) if clock(&self.settings_for(owner.as_deref()).bindings) => {
-                    return true;
-                }
-                Segment::Fluent { text, .. }
-                | Segment::FluentMedia {
-                    speech: Some(text), ..
-                } if clock(&text.bindings) || clock(&text.inherited_bindings) => {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
+                .any(clock),
+            Segment::Fluent { text, .. }
+            | Segment::FluentMedia {
+                speech: Some(text), ..
+            } => text
+                .bindings
+                .values()
+                .chain(text.inherited_bindings.values())
+                .any(clock),
+            Segment::FluentMedia { speech: None, .. } => false,
+        })
     }
 
     /// Resolve static text and configured bindings with the same renderer as playout.
@@ -824,9 +819,10 @@ impl Composition {
             }
             let (mut texts, resolved, bindings) = match segment {
                 Segment::Message(_) => {
-                    let Some(id) = settings.message_id.as_deref() else {
-                        continue;
-                    };
+                    let id = settings
+                        .message_id
+                        .as_deref()
+                        .expect("compiled catalog segment has a message ID");
                     (
                         catalog.experimental_static_tts(id),
                         message_forms(settings, &values, catalog),

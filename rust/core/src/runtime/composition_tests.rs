@@ -88,6 +88,7 @@ fn rendered_message_bounds_apply_separately_to_display_and_spoken_forms() {
     let recipe = recipe("Bounded report.");
     for (text, tts) in [
         ("x".repeat(128), "Short".into()),
+        ("Short".into(), "x".repeat(128)),
         ("Short".into(), "A\0B".into()),
     ] {
         assert_eq!(
@@ -182,6 +183,11 @@ fn composition_value_forms_and_invalid_observations() {
             BoundValue::Unavailable("meter")
         );
     }
+    values.callsign.clear();
+    assert_eq!(
+        TextValues::Playback(&values, true).binding(&BindingSource::Callsign, &catalog),
+        Ok(BoundValue::Available(MessageArgument::Forms(forms(""))))
+    );
 }
 
 #[test]
@@ -1235,12 +1241,24 @@ fn status_labels_use_the_current_equipment_clock_link_and_port_cut() {
             )))
             .is_none()
     );
+    let status = TextValues::Status {
+        site: &site,
+        clock,
+        scope,
+        node_key: Some("ridge"),
+        port: None,
+        links: &|| Ok(forms("Linked")),
+    };
+    assert_eq!(
+        status.binding(&BindingSource::TimeRemaining, &scope.messages.catalog),
+        Err(CompositionError::Preparation)
+    );
 }
 
 #[test]
 fn localized_and_inline_clock_messages_prewarm_usable_configured_fragments() {
     use crate::config::resources::candidate::ResourceScope;
-    use crate::station_fixture::{PORT, configuration};
+    use crate::station_fixture::{PORT, SITE, configuration};
 
     let domain = configuration(
         &[(PORT, "ridge")],
@@ -1290,13 +1308,67 @@ fn localized_and_inline_clock_messages_prewarm_usable_configured_fragments() {
                     "content":"Quiet configuration.", "speech":{"model":""}
                 }),
             ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "tone",
+                json!({"tone":{"sequence":"500/10"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "fixed-media",
+                json!({
+                    "speech":{"text":"Fixed announcement."}, "morse":{"text":"FIXED"}
+                }),
+            ),
+            (
+                SITE,
+                ResourceKind::Message,
+                "lower-clock",
+                json!({
+                    "locales":{"en-US":{"text":"Clock","tts":"At { $time }","morse":"TIME"}}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "lower-clock",
+                json!({
+                    "locales":{"en-US":{"text":"Ready","tts":"Ready","morse":"RDY"}}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "inherited-clock",
+                json!({
+                    "content":"Report { lower-clock.tts }."
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "inherited-media-clock",
+                json!({
+                    "speech":{"text":"Report { lower-clock.tts }."}, "morse":{"text":"REPORT"}
+                }),
+            ),
         ],
     );
     let scope = &domain.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
-    for name in ["clock", "inline-clock", "media-clock"] {
+    for name in [
+        "clock",
+        "inline-clock",
+        "media-clock",
+        "inherited-clock",
+        "inherited-media-clock",
+    ] {
         assert!(scope.messages.recipes[name].uses_clock(), "{name}");
     }
-    assert!(!scope.messages.recipes["stable"].uses_clock());
+    for name in ["stable", "silent", "tone", "fixed-media", "lower-clock"] {
+        assert!(!scope.messages.recipes[name].uses_clock(), "{name}");
+    }
     let text_only = scope
         .messages
         .compile_inline("{ stable }", MorseRequirement::TextOnly)
@@ -1324,4 +1396,81 @@ fn localized_and_inline_clock_messages_prewarm_usable_configured_fragments() {
             "{text}"
         );
     }
+    let port = domain.protocols.port(PORT.parse().unwrap()).unwrap();
+    let identity = MessagePortIdentity::from(port);
+    let configured = TextValues::Configured {
+        node_key: port.key.as_str(),
+        callsign: "",
+        port: &identity,
+    };
+    for missing in [
+        BindingSource::Sensor("cabinet".into()),
+        BindingSource::LinkStatus,
+        BindingSource::Callsign,
+    ] {
+        assert_eq!(
+            configured.binding(&missing, &scope.messages.catalog),
+            Err(CompositionError::Preparation)
+        );
+    }
+}
+
+#[test]
+fn modular_admission_rejects_duplicate_selectors_in_an_assembled_scope() {
+    use crate::config::resources::candidate::ResourceScope;
+    use crate::station_fixture::{PORT, configuration};
+
+    let mut domain = configuration(
+        &[(PORT, "ridge")],
+        &[(
+            PORT,
+            ResourceKind::Message,
+            "first",
+            json!({"content":"First.","dtmf_id":"1"}),
+        )],
+    );
+    let domain = Arc::get_mut(&mut domain).unwrap();
+    let scope = domain
+        .scopes
+        .get_mut(&ResourceScope::Port(PORT.parse().unwrap()))
+        .unwrap();
+    let messages = Arc::get_mut(&mut scope.messages).unwrap();
+    let replacement = messages.recipes["first"].clone();
+    messages.recipes.insert("replacement".into(), replacement);
+    assert!(MessageRecipes::modular(scope, "ridge").is_err());
+}
+
+#[test]
+fn media_rejects_a_morse_reference_missing_from_the_playback_catalog() {
+    let (_, messages, _) = projected_telemetry(&[
+        (
+            ResourceKind::Message,
+            "cue",
+            json!({
+                "locales":{"en-US":{"text":"Ready","tts":"Ready","morse":"READY"}}
+            }),
+        ),
+        (
+            ResourceKind::Message,
+            "recording",
+            json!({
+                "file":"recording.wav", "morse":{"text":"{ cue.morse }"}
+            }),
+        ),
+    ])
+    .unwrap();
+    let recording = &messages.recipes["recording"];
+    assert_eq!(
+        recording
+            .prepare(&messages.catalog, &snapshot())
+            .unwrap()
+            .morse[0]
+            .text,
+        "READY"
+    );
+    let (_, other_catalog, _) = projected_telemetry(&[]).unwrap();
+    assert_eq!(
+        recording.prepare(&other_catalog.catalog, &snapshot()).err(),
+        Some(CompositionError::Preparation)
+    );
 }
