@@ -1285,7 +1285,7 @@ impl NodeLinkControl {
         input: &super::dtmf::HeldDigit,
     ) -> Option<DigitOutcome> {
         match (&op.origin, &op.reply, input.event) {
-            (Some(origin), Some(reply), DigitEvent::Digit { digit, now_ms }) if !reply.ended() => {
+            (Some(origin), Some(reply), DigitEvent::Digit { digit, now_ms }) => {
                 // A relayed D origin can differ from its direct ingress. Recheck the actual connection.
                 let peer = self.command_peer(reply)?;
                 if !peer

@@ -79,6 +79,8 @@ fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
             panic!("expected a pending private call command")
         };
         assert!(attempt.current_at(2));
+        assert_eq!(attempt.phone_reply(), Some(&reply));
+        assert!(!attempt.local_receiver());
         if permanent {
             assert_eq!(
                 links.finish_connect_at(attempt, false, 3, None, |_| None),
@@ -88,6 +90,7 @@ fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
                 .take_retry(10_000, host.control().work().unwrap())
                 .unwrap();
             assert!(retry.current_at(10_000));
+            assert_eq!(retry.phone_reply(), Some(&reply));
             links.retire_source(&reply);
             assert!(!retry.current_at(10_001));
             assert_eq!(
@@ -104,6 +107,101 @@ fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
         }
         assert!(links.manager().snapshot().is_empty());
     }
+}
+
+#[test]
+fn private_ingress_and_mute_keep_two_callers_separate() {
+    use crate::{
+        command_language::{CommandSource, MuteTarget},
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+    };
+
+    let mut links = links();
+    let first_id = PhoneCallId::new([21; 16]).unwrap();
+    let second_id = PhoneCallId::new([22; 16]).unwrap();
+    let phone = |call| {
+        let source =
+            PhoneSource::new(PhoneAccountId::new("voice").unwrap(), 1, call, 1, 1).unwrap();
+        let signals = PeerSignals::for_reverse_phone(source.clone());
+        let identity =
+            PeerIdentity::parse(ProtocolId::Phone, &source.call_id().to_string()).unwrap();
+        (source, signals, identity)
+    };
+    let (first_source, first, first_identity) = phone(first_id);
+    let (_, second, second_identity) = phone(second_id);
+    let first_reply = first.reply_target();
+    let second_reply = second.reply_target();
+    let caller = CommandSource::Connection {
+        origin: first_id.to_string(),
+        reply: first_reply.clone(),
+    };
+    assert_eq!(
+        links.attach_ingress(first_identity.clone(), first_reply.clone()),
+        Err(AdmissionError::Denied)
+    );
+    assert_eq!(
+        links.toggle_ingress(&MuteTarget::PhonePatch(None), &caller),
+        Err(AdmissionError::Denied)
+    );
+    assert!(first.authenticate_phone() && second.authenticate_phone());
+    assert_eq!(
+        links.attach_ingress(first_identity.clone(), second_reply.clone()),
+        Err(AdmissionError::Denied)
+    );
+    links
+        .attach_ingress(first_identity.clone(), first_reply.clone())
+        .unwrap();
+    links
+        .attach_ingress(first_identity.clone(), first_reply.clone())
+        .unwrap();
+    links
+        .attach_ingress(second_identity, second_reply.clone())
+        .unwrap();
+    assert_eq!(links.command_peer(&first_reply), Some(&first_identity));
+
+    assert_eq!(
+        links.toggle_ingress(&MuteTarget::PhonePatch(None), &CommandSource::Receiver),
+        Err(AdmissionError::Denied)
+    );
+    let other = MuteTarget::PhonePatch(Some(second_id.to_string().into()));
+    assert_eq!(
+        links.toggle_ingress(&other, &caller),
+        Err(AdmissionError::Denied)
+    );
+    assert!(first_reply.rx_muted() && second_reply.rx_muted());
+    let own = MuteTarget::PhonePatch(Some(first_id.to_string().into()));
+    links.toggle_ingress(&own, &caller).unwrap();
+    assert!(!first_reply.rx_muted());
+    assert!(second_reply.rx_muted());
+    links
+        .toggle_ingress(&own, &CommandSource::Receiver)
+        .unwrap();
+    assert!(first_reply.rx_muted());
+
+    assert!(
+        links
+            .phone_digit(&first_source, '*', 1, first_reply.clone())
+            .is_none()
+    );
+    assert!(links.phone_input_active(&first_reply));
+    first.end();
+    assert!(
+        links
+            .expire_connection_digits(&first_reply, 10_000)
+            .is_empty()
+    );
+    assert_eq!(
+        links.attach_ingress(first_identity, first_reply),
+        Err(AdmissionError::Stale)
+    );
+    assert!(links.close().is_empty());
+    assert_eq!(
+        links.attach_ingress(
+            PeerIdentity::parse(ProtocolId::Phone, &second_id.to_string()).unwrap(),
+            second_reply
+        ),
+        Err(AdmissionError::Stale)
+    );
 }
 
 #[test]
@@ -1416,6 +1514,55 @@ fn peer_remote_selection_and_disconnect_use_the_exact_collector() {
             .iter()
             .any(|(_, source, _)| source == &second)
     );
+}
+
+#[test]
+fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
+    use crate::link::PeerSignals;
+
+    let mut links = links();
+    links.accept("2000", true).unwrap();
+    links.accept("3000", true).unwrap();
+    let signal = PeerSignals::new();
+    let reply = signal.reply_target();
+    links
+        .attach_ingress(PeerIdentity::from_operator("2000").unwrap(), reply.clone())
+        .unwrap();
+    assert!(links.peer_digit("2000", '*', 0, reply.clone()).is_none());
+
+    let mut request = operation(LinkAction::Command, "3000");
+    request.origin = Some("2000".into());
+    request.reply = Some(reply.clone());
+    let ticket = links.begin_command_selection(&request, 1).unwrap();
+    for (digit, at) in [('5', 2), ('6', 3)] {
+        assert!(links.peer_digit("2000", digit, at, reply.clone()).is_none());
+    }
+    assert!(links.command_selection_current(&request, &ticket, 4));
+    let held = links.finish_command_selection(&request, &ticket).unwrap();
+    let [first, second] = held.as_slice() else {
+        panic!("two held symbols")
+    };
+    let mut host = NodeHost::new(generation(1));
+    assert!(matches!(
+        links.command(request.clone(), host.control().work().unwrap(), 4, true),
+        Ok(LinkEffect::SelectedRemote)
+    ));
+    let Some(DigitOutcome::Operation(forward)) = links.replay_command_input(&request, first) else {
+        panic!("selected peer receives the first symbol");
+    };
+    assert_eq!(forward.command.node, "3000");
+    assert_eq!(forward.digit, Some('5'));
+    assert_eq!(forward.reply.as_ref(), Some(&reply));
+
+    signal.end();
+    let replacement = PeerSignals::new();
+    links
+        .attach_ingress(
+            PeerIdentity::from_operator("2000").unwrap(),
+            replacement.reply_target(),
+        )
+        .unwrap();
+    assert!(links.replay_command_input(&request, second).is_none());
 }
 
 #[test]
@@ -3138,23 +3285,35 @@ fn manual_restart_retry_preserves_mode_and_survives_pause_but_not_disconnect() {
     .unwrap();
     let mut links = NodeLinkControl::new(
         "524950",
-        AccessPolicy::new("", "").unwrap(),
+        AccessPolicy::new("", "4000").unwrap(),
         DtmfCommandMap::standard(),
         Some(schedule),
     )
     .unwrap();
     let mut host = NodeHost::new(generation(1));
-    assert!(
-        links
-            .restore_manual_permanent_link("3000", Mode::TRANSCEIVE, 0)
-            .is_err()
-    );
+    for (target, mode, reason) in [
+        ("30000001", Mode::TRANSCEIVE, AdmissionError::Invalid),
+        ("2000", Mode::LISTEN, AdmissionError::Invalid),
+        ("4000", Mode::TRANSCEIVE, AdmissionError::Denied),
+        ("524950", Mode::TRANSCEIVE, AdmissionError::Loop),
+        ("3000", Mode::TRANSCEIVE, AdmissionError::Loop),
+    ] {
+        assert_eq!(
+            links.restore_manual_permanent_link(target, mode, 0),
+            Err(reason)
+        );
+    }
+    assert!(links.manual_permanent_links().is_empty());
     links
         .restore_manual_permanent_link("2000", Mode::LOCAL_MONITOR, 0)
+        .unwrap();
+    links
+        .restore_manual_permanent_link("2000", Mode::TRANSCEIVE, 0)
         .unwrap();
     let retry = links.take_retry(0, host.control().work().unwrap()).unwrap();
     assert_eq!(retry.remote(), "2000");
     assert_eq!(retry.mode(), Mode::LOCAL_MONITOR);
+    assert!(retry.phone_reply().is_none());
     links.finish_retry(retry, false, 0).unwrap();
     assert_eq!(
         links.manual_permanent_links(),
@@ -3168,6 +3327,8 @@ fn manual_restart_retry_preserves_mode_and_survives_pause_but_not_disconnect() {
             false,
         )
         .unwrap();
+    assert!(links.permanent_links_paused(ProtocolId::AllStarLink));
+    assert!(!links.permanent_links_paused(ProtocolId::Phone));
     assert_eq!(
         links.manual_permanent_links(),
         vec![("2000".into(), Mode::LOCAL_MONITOR)]
@@ -3181,4 +3342,9 @@ fn manual_restart_retry_preserves_mode_and_survives_pause_but_not_disconnect() {
         )
         .unwrap();
     assert!(links.manual_permanent_links().is_empty());
+    assert!(links.close().is_empty());
+    assert_eq!(
+        links.restore_manual_permanent_link("6000", Mode::TRANSCEIVE, 3),
+        Err(AdmissionError::Denied)
+    );
 }

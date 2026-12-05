@@ -5998,6 +5998,8 @@ fn registered_dtmf_completion_reaches_the_actual_link_owner() {
             panic!("domain dial")
         };
         assert_eq!(attempt.remote(), "00123");
+        assert!(attempt.local_receiver());
+        assert!(attempt.phone_reply().is_none());
         runtime.node(PORT).unwrap().links().cancel_connect(attempt);
         assert!(runtime.digit(PORT, boundary).is_none());
     }
@@ -7560,6 +7562,85 @@ fn registered_non_ingress_selection_preserves_the_receivers_own_target() {
     runtime.node(PORT).unwrap().links().ended("2000");
     runtime.peer_detached(PORT, "2000", clock().now_ms);
     assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
+fn registered_receiver_holds_symbols_until_its_verified_target_selection_completes() {
+    use crate::runtime::{
+        dtmf::{DigitEvent, DigitOutcome},
+        links::LinkEffect,
+    };
+
+    let mut runtime = command_runtime(json!({}), &[]);
+    runtime.incoming(PORT, "2000", true).unwrap();
+    let LinkEffect::VerifyCommandTarget(own) =
+        enter_mapping(&mut runtime, PORT, None, "*41000#", 1000).unwrap()
+    else {
+        panic!("receiver command mode selection request");
+    };
+    assert!(
+        runtime
+            .node(PORT)
+            .unwrap()
+            .links()
+            .begin_command_selection(&own, 1000)
+            .is_none()
+    );
+    let LinkEffect::VerifyCommandTarget(request) =
+        enter_mapping(&mut runtime, PORT, None, "*42000#", 1001).unwrap()
+    else {
+        panic!("receiver request for the connected peer");
+    };
+    let ticket = runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .begin_command_selection(&request, 1001)
+        .unwrap();
+    let events = [
+        DigitEvent::Digit {
+            digit: '5',
+            now_ms: 1002,
+        },
+        DigitEvent::Unkey { now_ms: 1003 },
+    ];
+    for event in events {
+        assert!(runtime.digit(PORT, event).is_none());
+    }
+    let links = runtime.node(PORT).unwrap().links();
+    assert!(links.command_selection_current(&request, &ticket, 1004));
+    assert!(
+        links
+            .finish_command_selection(&request, &Arc::new(()))
+            .is_none()
+    );
+    let held = links.finish_command_selection(&request, &ticket).unwrap();
+    assert_eq!(
+        held.iter().map(|entry| entry.event).collect::<Vec<_>>(),
+        events
+    );
+    assert!(!links.command_selection_current(&request, &ticket, 1004));
+
+    let at = RuntimeClock {
+        now_ms: 1004,
+        ..clock()
+    };
+    let (selected, _) = runtime
+        .command(PORT, request.clone(), at, true)
+        .unwrap()
+        .into_response();
+    assert!(matches!(selected, LinkEffect::SelectedRemote));
+    let links = runtime.node(PORT).unwrap().links();
+    let Some(DigitOutcome::Operation(forward)) = links.replay_command_input(&request, &held[0])
+    else {
+        panic!("the pending digit now belongs to the verified peer");
+    };
+    assert_eq!(forward.command.node, "2000");
+    assert_eq!(forward.digit, Some('5'));
+    assert!(links.replay_command_input(&request, &held[1]).is_none());
+    links.ended("2000");
+    runtime.peer_detached(PORT, "2000", at.now_ms);
+    assert!(runtime.stop(at.now_ms));
 }
 
 #[test]
