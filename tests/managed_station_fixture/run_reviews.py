@@ -15,6 +15,7 @@ from pathlib import Path
 REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
 TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
 CASES = (
+    "standalone-managed",
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
     "standalone-managed-phone-dial",
