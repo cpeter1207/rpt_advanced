@@ -217,6 +217,11 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
         &format!("{port}interface/"),
         json!({"audio":{"device_identifier":"3-1"}}),
     );
+    put(
+        &client,
+        &format!("{port}tx/signaling/"),
+        json!({"ptt":{"source":"radio_interface_gpio"}}),
+    );
     let enable = json!({"name":"Radio","inherit_from":"site","enabled":true});
     let control = edit(&client, "PUT", &port, json!({"configuration":enable}));
     confirmed(
