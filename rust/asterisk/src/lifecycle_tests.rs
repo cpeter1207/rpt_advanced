@@ -545,21 +545,29 @@ fn real_echo_account_failures_preserve_the_running_lifecycle_owner() {
         let fault =
             unsafe { library.get::<unsafe extern "C" fn(usize)>(b"fixture_record_fault\0") }
                 .unwrap();
-        unsafe { fault(80) };
         let refused =
             unsafe { library.get::<unsafe extern "C" fn() -> usize>(b"fixture_stop_rejections\0") }
                 .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while unsafe { refused() } == 0 {
+        let defer_unload = || {
+            unsafe { fault(80) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while unsafe { refused() } == 0 {
+                assert_ne!(unload(), 0);
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
             assert_ne!(unload(), 0);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-        assert_ne!(unload(), 0);
-        assert!(STATE.lock().unwrap().is_some());
+            assert!(STATE.lock().unwrap().is_some());
+        };
         if mode == "rollback-stop" {
+            defer_unload();
             return;
         }
+        crate::services::echo_tests::check_account_retirement(
+            &host,
+            |value| unsafe { fault(value) },
+            defer_unload,
+        );
         unsafe { fault(0) };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while unload() != 0 {

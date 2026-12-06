@@ -75,6 +75,120 @@ fn echo_media_and_registration_dispatch_preserves_the_provider_contract() {
     unsafe { media::check(ptr::null_mut()) };
 }
 
+pub(crate) fn check_account_retirement(
+    host: &ffi::rptadv_host_services_v11,
+    set_fault: impl Fn(usize),
+    defer_unload: impl FnOnce(),
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "C" fn collect(context: *mut c_void, data: *const c_char, count: usize) {
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), count) };
+        unsafe { &mut *context.cast::<Vec<u8>>() }.extend_from_slice(bytes);
+    }
+    unsafe extern "C" fn current(_: *mut c_void) -> u32 {
+        1
+    }
+    unsafe extern "C" fn step(context: *mut c_void) -> i32 {
+        unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    let local = b"01010101-0101-0101-0101-010101010101";
+    let destination = b"EchoLink/4294967295";
+    let read_status = || {
+        let mut report = Vec::<u8>::new();
+        let result = unsafe {
+            host.echo_account_status.unwrap()(
+                host.context,
+                local.as_ptr().cast(),
+                local.len(),
+                Some(collect),
+                ptr::from_mut(&mut report).cast(),
+            )
+        };
+        (result, report)
+    };
+    let published = read_status();
+    assert_eq!(published.0, 0);
+    assert!(
+        std::str::from_utf8(&published.1)
+            .unwrap()
+            .contains(" node=7 generation=4 ")
+    );
+    // The existing provider fixture makes the next account observation fail.
+    set_fault(39);
+    assert_eq!(read_status(), (-1, Vec::new()));
+    set_fault(0);
+    assert_eq!(read_status(), published);
+
+    let dial = || {
+        let mut raw = ptr::null_mut();
+        let result = unsafe {
+            host.peer_dial.unwrap()(
+                host.context,
+                destination.as_ptr().cast(),
+                destination.len(),
+                local.as_ptr().cast(),
+                local.len(),
+                960,
+                Some(current),
+                ptr::null_mut(),
+                &mut raw,
+            )
+        };
+        // SAFETY: a non-null output transfers one owned host peer to this caller.
+        let peer = (!raw.is_null()).then(|| unsafe { Box::from_raw(raw.cast::<PeerHandle>()) });
+        (result, peer)
+    };
+    let (status, peer) = dial();
+    assert_eq!(status, 0);
+    let mut owned_peer = peer.unwrap();
+    let peer = ptr::from_mut(owned_peer.as_mut()).cast();
+
+    let mut radio = ptr::null_mut();
+    assert_eq!(
+        unsafe { radio_open(host.context, c"usb".as_ptr(), 3, 8, &mut radio) },
+        0
+    );
+    // SAFETY: the fixture opened one unique Asterisk reservation, retained until
+    // the pre- and post-retirement checks both finish.
+    let mut radio = unsafe { Box::from_raw(radio.cast::<ReservedRadio>()) };
+    let raw_radio = ptr::from_mut(radio.as_mut()).cast();
+    let mut info: ffi::rptadv_peer_info_v1 = unsafe { std::mem::zeroed() };
+    info.struct_size = size_of_val(&info) as u32;
+    info.abi_version = 1;
+    assert_eq!(unsafe { peer_info(host.context, peer, &mut info) }, 0);
+    assert_eq!(info.account_generation, 4);
+    assert_eq!(unsafe { peer_bind_radio(host.context, peer, raw_radio) }, 0);
+
+    // The unload callback confirms the application owner is retained despite the
+    // provider's stop refusal. Its closing account must fence every stale peer.
+    defer_unload();
+    assert_eq!(unsafe { peer_info(host.context, peer, &mut info) }, -1);
+    assert_eq!(
+        unsafe { peer_bind_radio(host.context, peer, raw_radio) },
+        -1
+    );
+    let mut steps = AtomicUsize::new(0);
+    let mut registration = ptr::dangling_mut();
+    let status = unsafe {
+        peer_step_attach(
+            host.context,
+            peer,
+            Some(step),
+            ptr::from_mut(&mut steps).cast(),
+            &mut registration,
+        )
+    };
+    assert_eq!(status, -1);
+    assert!(registration.is_null());
+    assert_eq!(steps.load(Ordering::Relaxed), 0);
+    let (status, dialled) = dial();
+    assert_eq!(status, -1);
+    assert!(dialled.is_none());
+}
+
 #[test]
 fn echo_binding_rejects_a_quiesced_radio_reservation() {
     crate::fixture::reset();
