@@ -143,7 +143,9 @@ fn private_sip_requires_one_audio_stream_with_a_unicast_media_address() {
         (local, format!("{stream}m=audio 9010 RTP/AVP 0\r\n")),
         (local, "m=video 9000 RTP/AVP 96\r\n".to_owned()),
         ("", stream.clone()),
+        ("c=LOCAL IP4 127.0.0.1\r\n", stream.clone()),
         ("c=IN IP4 0.0.0.0\r\n", stream.clone()),
+        ("c=IN IP4 127.0.0.1/12\r\n", stream.clone()),
         ("c=IN IP4 239.255.0.1/12\r\n", stream.clone()),
         ("c=IN IP6 ff02::1\r\n", stream.clone()),
         ("c=IN IP6 127.0.0.1\r\n", stream),
@@ -153,6 +155,25 @@ fn private_sip_requires_one_audio_stream_with_a_unicast_media_address() {
             MediaDescription::parse(description.as_bytes()),
             Err(MediaError::UnsupportedDescription),
             "{connection:?} {streams:?}"
+        );
+    }
+}
+
+#[test]
+fn sip_description_size_limit_counts_the_complete_session() {
+    let media = "m=audio 9000 RTP/AVP 0";
+    let envelope = sdp(media, "a=x-note:\r\n").len();
+    for bytes in [16_383, 16_384, 16_385] {
+        let note = "x".repeat(bytes - envelope);
+        let description = sdp(media, &format!("a=x-note:{note}\r\n"));
+        assert_eq!(description.len(), bytes);
+        assert_eq!(
+            MediaDescription::parse(&description).map(|media| media.codec),
+            if bytes <= 16_384 {
+                Ok(AudioProfile::Mulaw)
+            } else {
+                Err(MediaError::UnsupportedDescription)
+            }
         );
     }
 }

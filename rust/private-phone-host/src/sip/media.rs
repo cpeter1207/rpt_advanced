@@ -281,15 +281,13 @@ impl MediaDescription {
             .or(session.connection_information.as_ref())
             .ok_or(invalid)?;
         let address = connection.address.as_ref().ok_or(invalid)?;
+        // SDP parsing accepts only IN and leaves slash suffixes in the address text.
         let ip: std::net::IpAddr = address.address.parse().map_err(|_| invalid)?;
         let port = u16::try_from(name.port.value)
             .ok()
             .filter(|p| *p != 0)
             .ok_or(invalid)?;
-        if connection.network_type != "IN"
-            || address.ttl.is_some()
-            || address.range.is_some()
-            || ip.is_unspecified()
+        if ip.is_unspecified()
             || ip.is_multicast()
             || connection.address_type != if ip.is_ipv4() { "IP4" } else { "IP6" }
         {
