@@ -737,6 +737,215 @@ mod tests {
     }
 
     #[test]
+    fn queued_recovered_start_waits_for_the_wall_clock_to_return_to_its_window() {
+        let dial = |node| json!({"actions":[{"action":"connect","parameter":node}]});
+        let mut runtime = command_runtime(
+            json!({}),
+            &[
+                ("macro", "manual", dial("00210")),
+                ("macro", "start", dial("00220")),
+                ("macro", "end", dial("00230")),
+                (
+                    "event",
+                    "window",
+                    json!({
+                        "restart_recovery":true,
+                        "start":{"at":"every day at 0:01 in UTC","macro":"start"},
+                        "end":{"at":"every day at 0:05 in UTC","macro":"end"}
+                    }),
+                ),
+            ],
+        );
+        let at = |wall_seconds, now_ms| RuntimeClock {
+            wall_seconds,
+            now_ms,
+            ..clock()
+        };
+        let start = at(100, 1_000);
+        let request =
+            prepare_runtime_action(&json!({"action":"call_macro","macro":"manual"})).unwrap();
+        let (_, LinkEffect::CommandQueued(manual)) = runtime
+            .management_action(PORT.parse().unwrap(), "operator", &request, start)
+            .unwrap()
+        else {
+            panic!("queued manual macro");
+        };
+        let Some((LinkEffect::Connect(blocker), receipt)) =
+            runtime.advance_commands(PORT, start).unwrap()
+        else {
+            panic!("manual action ahead of the admitted recovery");
+        };
+        assert_eq!(blocker.remote(), "00210");
+        assert_eq!(runtime.node(PORT).unwrap().programs.queue.len(), 2);
+        runtime.node(PORT).unwrap().links().cancel_connect(blocker);
+        receipt.settle(true);
+
+        // Only wall time moves backwards. The queued restart recovery stays pending.
+        let before_window = at(30, 2_000);
+        assert!(
+            runtime
+                .advance_commands(PORT, before_window)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(manual.outcome(), Some(MacroOutcome::Completed));
+        let node = runtime.node(PORT).unwrap();
+        assert!(matches!(
+            node.take_command_completion().unwrap().source,
+            CommandSource::Management(_)
+        ));
+        assert!(
+            runtime
+                .advance_commands(PORT, at(31, 3_000))
+                .unwrap()
+                .is_none()
+        );
+        let node = runtime.node(PORT).unwrap();
+        assert!(node.take_command_completion().is_none());
+        assert_eq!(node.programs.queue.len(), 1);
+
+        for (when, target) in [(at(90, 4_000), "00220"), (at(300, 214_000), "00230")] {
+            let Some((LinkEffect::Connect(attempt), receipt)) =
+                runtime.advance_commands(PORT, when).unwrap()
+            else {
+                panic!("expected the configured boundary action {target}");
+            };
+            assert_eq!(attempt.remote(), target);
+            runtime.node(PORT).unwrap().links().cancel_connect(attempt);
+            receipt.settle(true);
+            assert!(runtime.advance_commands(PORT, when).unwrap().is_none());
+            let completion = runtime
+                .node(PORT)
+                .unwrap()
+                .take_command_completion()
+                .unwrap();
+            assert!(matches!(completion.source, CommandSource::Scheduler));
+            assert_eq!(completion.outcome, MacroOutcome::Completed);
+            assert!(runtime.advance_commands(PORT, when).unwrap().is_none());
+        }
+        assert!(runtime.stop(214_000));
+    }
+
+    #[test]
+    fn operator_activity_cue_respects_nested_macro_action_and_depth_limits() {
+        use crate::{command::LinkAction, runtime::dtmf::DigitOutcome};
+
+        for (actions, depth, admitted) in [(1, 2, false), (2, 1, false), (2, 2, true)] {
+            let mut runtime = command_runtime(
+                json!({
+                    "mappings":{"report":{"command":"A","action":"call_macro","macro":"outer","protected":false}},
+                    "macro_limits":{"max_actions":actions,"max_depth":depth}
+                }),
+                &[
+                    (
+                        "macro",
+                        "outer",
+                        json!({"actions":[{"action":"call_macro","macro":"status"}]}),
+                    ),
+                    (
+                        "macro",
+                        "status",
+                        json!({"actions":[{"action":"link_status"}]}),
+                    ),
+                ],
+            );
+            let start = clock();
+            assert!(
+                runtime
+                    .digit(
+                        PORT,
+                        DigitEvent::Digit {
+                            digit: 'A',
+                            now_ms: start.now_ms
+                        }
+                    )
+                    .is_none()
+            );
+            let Some(DigitOutcome::Mapped(command)) = runtime.digit(
+                PORT,
+                DigitEvent::Unkey {
+                    now_ms: start.now_ms,
+                },
+            ) else {
+                panic!("operator report command");
+            };
+            let LinkEffect::CommandQueued(completion) =
+                runtime.dispatch_mapping(PORT, command, start).unwrap()
+            else {
+                panic!("queued operator macro");
+            };
+            let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+            let mut owner = tx.acquire().unwrap();
+            let mut pcm = [0.0; 52_800];
+            let keyed = owner
+                .state()
+                .controller
+                .process_audio(false, false, &[], &mut pcm);
+            assert_eq!(keyed, admitted, "{actions} actions at depth {depth}");
+            assert_eq!(pcm.iter().any(|sample| *sample != 0.0), admitted);
+
+            let when = RuntimeClock {
+                now_ms: start.now_ms + 1_100,
+                ..start
+            };
+            let effect = runtime.advance_commands(PORT, when).unwrap();
+            if admitted {
+                let Some((effect, receipt)) = effect else {
+                    panic!("nested status within the budget");
+                };
+                assert!(matches!(
+                    effect.into_response(),
+                    (LinkEffect::Telemetry(LinkAction::Status, None), true)
+                ));
+                receipt.settle(true);
+                assert!(runtime.advance_commands(PORT, when).unwrap().is_none());
+                assert_eq!(completion.outcome(), Some(MacroOutcome::Completed));
+            } else {
+                assert!(effect.is_none());
+                assert_eq!(completion.outcome(), Some(MacroOutcome::Limit));
+            }
+            drop(owner);
+            assert!(runtime.stop(when.now_ms));
+        }
+    }
+
+    #[test]
+    fn unterminated_unmapped_injected_digits_release_the_program_at_inactivity() {
+        let mut runtime = command_runtime(json!({"inactivity_timeout_ms":17}), &[]);
+        let typed =
+            prepare_runtime_action(&json!({"action":"execute_dtmf","digits":"123"})).unwrap();
+        let begin = clock();
+        let (_, LinkEffect::CommandQueued(completion)) = runtime
+            .management_action(PORT.parse().unwrap(), "operator", &typed, begin)
+            .unwrap()
+        else {
+            panic!("queued injected digits");
+        };
+        for delta in [0, 16] {
+            let now = RuntimeClock {
+                now_ms: begin.now_ms + delta,
+                ..begin
+            };
+            assert!(runtime.advance_commands(PORT, now).unwrap().is_none());
+            assert_eq!(completion.outcome(), None);
+        }
+        let expired = RuntimeClock {
+            now_ms: begin.now_ms + 17,
+            ..begin
+        };
+        assert!(runtime.advance_commands(PORT, expired).unwrap().is_none());
+        assert_eq!(completion.outcome(), Some(MacroOutcome::Completed));
+        assert!(
+            runtime
+                .node(PORT)
+                .unwrap()
+                .take_command_completion()
+                .is_some_and(|record| matches!(record.source, CommandSource::Management(_)))
+        );
+        assert!(runtime.stop(expired.now_ms));
+    }
+
+    #[test]
     fn pending_startup_survives_an_unavailable_wall_clock_observation() {
         let mut runtime = startup_runtime();
         let unavailable = RuntimeClock {
