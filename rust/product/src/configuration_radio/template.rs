@@ -623,6 +623,91 @@ mod tests {
     }
 
     #[test]
+    fn typed_station_preserves_authored_wiring_outputs_and_dsp_tone_release() {
+        for (wiring, profile_id, pins, output_mask, initial_mask, (turnoff, tone_off)) in [
+            ("sphusb", 1, json!({"1":"out1"}), 1, 1, ("none", 0)),
+            ("nhrc", 2, json!({}), 0, 0, ("tone_remove", 2)),
+            ("custom", 3, json!({"1":"out0"}), 1, 0, ("tail_tone", 3)),
+        ] {
+            let prepared = station::prepare(
+                &[(station::LOCAL, "selected", json!({}))],
+                &[
+                    (
+                        station::LOCAL,
+                        ResourceKind::Interface,
+                        "",
+                        json!({
+                            "audio":{"device_identifier":"fixture-radio","usb_serial":"USB#1"},
+                            "gpio":{"wiring_profile":wiring,"pins":pins},
+                            "parallel":{"device":"/dev/parport7","outputs":{"2":"out0"}}
+                        }),
+                    ),
+                    (
+                        station::LOCAL,
+                        ResourceKind::TxAudio,
+                        "",
+                        json!({"output_a_assignment":"disabled","output_b_assignment":"tone"}),
+                    ),
+                    (
+                        station::LOCAL,
+                        ResourceKind::TxSignaling,
+                        "",
+                        json!({"ctcss":{
+                            "enabled":true,"source":"dsp","frequency_hz":100,
+                            "turnoff":{"mode":turnoff,"timing":{"duration_ms":75}}
+                        }}),
+                    ),
+                ],
+            );
+            let profile = prepared
+                .runtime()
+                .radio
+                .port(station::LOCAL.parse().unwrap())
+                .unwrap();
+            with_request(profile, "6", |request| {
+                // SAFETY: the station, radio configuration and settings belong to this callback.
+                let (native, radio, settings) = unsafe {
+                    let native = &*request.station;
+                    (
+                        native,
+                        &*native.radio,
+                        std::slice::from_raw_parts(
+                            request.settings,
+                            request.settings_length as usize,
+                        ),
+                    )
+                };
+                let span = |pointer: *const u8, len: u32| {
+                    assert!(!pointer.is_null());
+                    // SAFETY: the selected native string spans stay borrowed throughout the callback.
+                    unsafe { std::slice::from_raw_parts(pointer, len as usize) }
+                };
+                assert_eq!(
+                    span(native.device_identifier, native.device_identifier_length),
+                    b"fixture-radio"
+                );
+                assert_eq!(span(native.usb_serial, native.usb_serial_length), b"USB#1");
+                assert_eq!(native.cm119_profile, profile_id);
+                assert_eq!(native.gpio_output_enable_mask, output_mask);
+                assert_eq!(native.gpio_output_initial_mask, initial_mask);
+                assert_eq!(radio.transmit.output_a_route, 0);
+                assert_eq!(radio.transmit.output_b_route, 2);
+                assert_eq!(radio.transmit.ctcss_transmit_enabled, 1);
+                assert_eq!(radio.transmit.default_ctcss_frequency_tenths_hz, 1_000);
+                assert_eq!(radio.transmit.tone_off_mode, tone_off);
+                assert_eq!(radio.transmit.ctcss_turnoff_duration_ms, 75);
+                let document: serde_json::Value = serde_json::from_slice(settings).unwrap();
+                assert_eq!(
+                    document["station"]["parallel_port"]["output_assignments"][0],
+                    "low"
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn typed_station_preparation_retains_preemphasis_without_optional_voice_processing() {
         for (enabled, authored) in [
             (false, None),
