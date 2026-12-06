@@ -636,16 +636,16 @@ mod tests {
         ]);
         let defs = BTreeMap::from([("part".into(), part), ("notice".into(), notice)]);
         let previous = BTreeMap::from([("part".into(), localized(&[("fr", "text", "BON")]))]);
-        let (catalog, _, rejected) =
-            MessageCatalog::from_sources("en-US", super::super::ENGLISH, None)
-                .unwrap()
-                .project_message_sources(
-                    &"fr".parse().unwrap(),
-                    &defs,
-                    &Default::default(),
-                    &previous,
-                )
-                .unwrap();
+        let base = || {
+            let mut catalog =
+                MessageCatalog::from_sources("en-US", super::super::ENGLISH, None).unwrap();
+            catalog.add_overlay("fr", "part =\n    .text = PAQUET");
+            catalog
+        };
+        let locale = "fr".parse().unwrap();
+        let (catalog, _, rejected) = base()
+            .project_message_sources(&locale, &defs, &Default::default(), &previous)
+            .unwrap();
         assert_eq!(
             catalog
                 .format_named("notice", &Default::default())
@@ -656,6 +656,15 @@ mod tests {
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].name, "part");
         assert!(rejected[0].inherited);
+
+        let (catalog, _) = base().project_locales(&locale, &defs).unwrap();
+        assert_eq!(
+            catalog
+                .format_named("notice", &BTreeMap::new())
+                .unwrap()
+                .text,
+            "Avis PAQUET"
+        );
     }
     #[test]
     fn round_two_cyclic_installed_helper_restores_its_package() {
@@ -900,6 +909,42 @@ mod tests {
         assert_eq!(forms.tts, "Say one");
         assert_eq!(forms.morse, "ONE");
         assert!(!catalog.translation_warnings().is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_authored_message_members_before_projection() {
+        let forms = localized(&[
+            ("en-US", "text", "Ready"),
+            ("en-US", "tts", "Ready"),
+            ("en-US", "morse", "READY"),
+        ]);
+        for name in ["2-meter-notice".to_owned(), "a".repeat(64)] {
+            let definitions = BTreeMap::from([(name, forms.clone())]);
+            assert!(matches!(
+                projected(&definitions, "en-US"),
+                Err(CatalogError::InvalidMessage)
+            ));
+        }
+        let mut unsupported = forms.clone();
+        unsupported
+            .locales
+            .values_mut()
+            .next()
+            .unwrap()
+            .insert("caption".into(), NativePattern::parse("Ready").unwrap());
+        assert!(matches!(
+            projected(&BTreeMap::from([("notice".into(), unsupported)]), "en-US"),
+            Err(CatalogError::InvalidMessage)
+        ));
+
+        let mut bad_alias = forms;
+        bad_alias
+            .bindings
+            .insert("s-meter reading".into(), BindingSource::Time);
+        assert!(matches!(
+            projected(&BTreeMap::from([("notice".into(), bad_alias)]), "en-US"),
+            Err(CatalogError::InvalidMessage)
+        ));
     }
 
     #[test]

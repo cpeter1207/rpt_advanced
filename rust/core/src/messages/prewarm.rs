@@ -365,6 +365,17 @@ greeting-afternoon =\n    .tts = Bonjour\n";
             ("Heure locale { $time }. { $greeting_tts }.", &[][..]),
             ("{ $time }. Il est { $greeting_tts }.", &[][..]),
             ("{ $greeting_tts }.{ $time }", &[][..]),
+            ("Il est { $time }.", &[][..]),
+            ("{ $greeting_tts } { $time }.", &[][..]),
+            (
+                "{ $greeting_tts }. The time is { $time }",
+                &[
+                    "The time is",
+                    "Good Morning.",
+                    "Good Afternoon.",
+                    "Good Evening.",
+                ][..],
+            ),
             ("{ $greeting_tts }, il est { $time }.", &[][..]),
             ("{ $greeting_tts }! Il est { $time }.", &punctuated[..]),
             (
