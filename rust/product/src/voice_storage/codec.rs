@@ -446,7 +446,71 @@ impl<'a> Page<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::crc_table;
+    use super::*;
+
+    #[test]
+    fn rejects_damaged_recording_pages_before_playback() {
+        let original = encode_clip(CLOCK as u32, &vec![0.1; 840]).unwrap();
+        let mut offset = 0;
+        let mut pages = Vec::new();
+        while offset < original.len() {
+            let start = offset;
+            Page::read(&original, &mut offset).unwrap();
+            pages.push(start..offset);
+        }
+        let [head, comments, audio] = pages.try_into().unwrap();
+
+        assert_eq!(decode_clip(&original, CLOCK).unwrap().samples.len(), 840);
+
+        // Keep the checksum valid so each damaged field reaches its own check.
+        let rejected = |name: &str, page: &std::ops::Range<usize>, field, bytes: &[u8]| {
+            let mut damaged = original.clone();
+            let start = page.start + field;
+            damaged[start..start + bytes.len()].copy_from_slice(bytes);
+            let checksum = crc(&damaged[page.clone()]);
+            damaged[page.start + 22..page.start + 26].copy_from_slice(&checksum.to_le_bytes());
+            assert!(
+                matches!(decode_clip(&damaged, CLOCK), Err(Error::Invalid)),
+                "{name}"
+            );
+        };
+        for (name, page, field, value) in [
+            ("head sequence", &head, 18, 1),
+            ("head flags", &head, 5, 0),
+            ("head granule", &head, 6, 1),
+            ("head version", &head, 28 + 8, 2),
+            ("head gain", &head, 28 + 16, 1),
+            (
+                "comments serial",
+                &comments,
+                14,
+                original[comments.start + 14] ^ 1,
+            ),
+            ("comments sequence", &comments, 18, 2),
+            ("comments flags", &comments, 5, 2),
+            ("comments granule", &comments, 6, 1),
+            ("audio serial", &audio, 14, original[audio.start + 14] ^ 1),
+            ("audio sequence", &audio, 18, 5),
+            ("audio flags", &audio, 5, 2),
+            ("missing end flag", &audio, 5, 0),
+        ] {
+            rejected(name, page, field, &[value]);
+        }
+        for (name, granule) in [
+            ("no audio positions", 0u64),
+            ("last frame wholly discarded", CLOCK_FRAME as u64),
+            (
+                "last frame extends past packet",
+                (2 * CLOCK_FRAME + 1) as u64,
+            ),
+        ] {
+            rejected(name, &audio, 6, &granule.to_le_bytes());
+        }
+        assert!(matches!(
+            decode_clip(&original[..audio.start], CLOCK),
+            Err(Error::Invalid)
+        ));
+    }
 
     #[test]
     fn generated_ogg_crc_table_matches_the_reference_checksum() {
