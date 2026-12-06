@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use rptadv_peer_support::https::{
     CoordinatorInbox, Listener, OriginPolicy, ServerIdentity, ServiceId, ServiceTrust, StatusMeter,
-    StatusStream,
+    StatusResyncReason, StatusStream,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -440,6 +440,44 @@ fn status_stream_reports_overflow_while_regular_get_remains_available() {
         json!({"type":"resync_required","boot_id":"boot","seq":"2","reason":"state_overflow"})
     );
     expect_close(&mut slow, CloseCode::Again);
+}
+
+#[test]
+fn status_stream_retries_with_a_fresh_snapshot_after_producer_loss() {
+    let pki = Pki::new();
+    let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
+    let config = pki.client("backend", Some("cli"));
+    let open = || connect(listener.local_addr(), config.clone(), "localhost");
+
+    let mut interrupted = open();
+    send_status(&mut interrupted, "localhost", "");
+    let admitted = claim(&mut inbox);
+    assert!(admitted.is_status_upgrade());
+    let (publisher, stream) =
+        StatusStream::new("boot".into(), vec![json!({"name":"old station"})], None);
+    publisher.resync(StatusResyncReason::ProducerLoss);
+    admitted.respond_status_stream(stream);
+    assert_eq!(status(&mut interrupted).unwrap(), 503);
+    assert!(!publisher.is_open());
+
+    let mut retried = open();
+    send_status(&mut retried, "localhost", "");
+    let admitted = claim(&mut inbox);
+    let (publisher, stream) =
+        StatusStream::new("boot".into(), vec![json!({"name":"current station"})], None);
+    admitted.respond_status_stream(stream);
+    let mut socket = status_socket(retried);
+    assert_eq!(
+        status_frame(&mut socket),
+        json!({"type":"snapshot","boot_id":"boot","seq":"1","data":{"name":"current station"}})
+    );
+
+    publisher.resync(StatusResyncReason::ProducerLoss);
+    assert_eq!(
+        status_frame(&mut socket),
+        json!({"type":"resync_required","boot_id":"boot","seq":"2","reason":"producer_loss"})
+    );
+    expect_close(&mut socket, CloseCode::Again);
 }
 
 #[test]
@@ -938,6 +976,44 @@ fn queued_work_expires_or_is_withdrawn_and_claimed_work_survives_disconnect() {
             .body(Vec::new())
             .unwrap(),
     );
+}
+
+#[test]
+fn claimed_work_has_a_separate_bounded_reply_window() {
+    let pki = Pki::new();
+    let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
+    let config = pki.client("backend", Some("cli"));
+    let open = || connect(listener.local_addr(), config.clone(), "localhost");
+
+    let mut unanswered = open();
+    unanswered
+        .get_ref()
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(24)))
+        .unwrap();
+    send(&mut unanswered, GET).unwrap();
+    let unanswered_request = claim(&mut inbox);
+
+    let mut finishing = open();
+    send(&mut finishing, GET).unwrap();
+    let finishing_request = claim(&mut inbox);
+
+    // This later request's admission deadline elapses while the earlier
+    // requests are already claimed and waiting for their separate replies.
+    let mut unclaimed = open();
+    send(&mut unclaimed, GET).unwrap();
+    assert_eq!(status(&mut unclaimed).unwrap(), 503);
+    finishing_request.respond(
+        hyper::Response::builder()
+            .status(204)
+            .body(Vec::new())
+            .unwrap(),
+    );
+    assert_eq!(status(&mut finishing).unwrap(), 204);
+
+    assert_eq!(status(&mut unanswered).unwrap(), 504);
+    drop(unanswered_request);
+    assert!(inbox.try_recv().is_none());
 }
 
 #[test]
