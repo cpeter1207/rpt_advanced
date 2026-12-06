@@ -71,13 +71,8 @@ impl RelaySocket {
 
     async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Udp(socket) => {
-                let written = socket.send(bytes).await?;
-                if written != bytes.len() {
-                    return Err(partial_datagram());
-                }
-                Ok(written)
-            }
+            // Linux sends a complete UDP datagram or returns an error.
+            Self::Udp(socket) => socket.send(bytes).await,
             Self::Tcp(socket) => loop {
                 socket.writable().await?;
                 match socket.try_write(bytes) {
@@ -156,10 +151,6 @@ fn relay_error(error: RelayError) -> io::Error {
 
 fn relay_closed() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "TURN allocation closed")
-}
-
-fn partial_datagram() -> io::Error {
-    io::Error::new(io::ErrorKind::WriteZero, "partial WebRTC datagram")
 }
 
 fn queue(pending: &mut Option<PendingWrite>, bytes: Vec<u8>) {
@@ -637,13 +628,9 @@ impl UdpDriver {
             if let Some(leg) = &mut self.direct
                 && let Some(packet) = &leg.pending
             {
-                let written = leg
-                    .socket
+                leg.socket
                     .send_to(&packet.contents, packet.destination)
                     .await?;
-                if written != packet.contents.len() {
-                    return Err(partial_datagram());
-                }
                 leg.pending = None;
             }
             if let Some(leg) = &mut self.relay
