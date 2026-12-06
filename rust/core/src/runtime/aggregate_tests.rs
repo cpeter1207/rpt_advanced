@@ -4842,6 +4842,67 @@ fn link_lifecycle_events_register_speech_for_every_node() {
 }
 
 #[test]
+fn local_link_notices_preserve_station_names_that_match_permanent_member_numbers() {
+    use crate::link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource};
+
+    let spoken = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = station_fixture::start(
+        station_fixture::configuration(
+            &[(PORT, "north"), (SECOND, "south"), (THIRD, "monitor")],
+            &[
+                (PORT, ResourceKind::Metadata, "", json!({"name": "Hill"})),
+                (SECOND, ResourceKind::Metadata, "", json!({"name": "4202"})),
+                (
+                    PORT,
+                    ResourceKind::PermanentGroup,
+                    "network",
+                    json!({"remote_node": ["4202"]}),
+                ),
+            ],
+        ),
+        &CapturingMedia(spoken.clone()),
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        clock(),
+    )
+    .unwrap();
+
+    runtime.queue_link_event(PORT, SECOND, true).unwrap();
+    assert_eq!(
+        *spoken.lock().unwrap(),
+        ["4202 connected", "Hill connected", "Hill connected to 4202"]
+    );
+
+    let caller = PeerSignals::for_phone(
+        PhoneSource::new(
+            PhoneAccountId::new("voice").unwrap(),
+            1,
+            PhoneCallId::new([12; 16]).unwrap(),
+            1,
+            1,
+        )
+        .unwrap(),
+    );
+    assert!(caller.authenticate_phone());
+    let reply = caller.reply_target();
+    spoken.lock().unwrap().clear();
+    assert!(
+        runtime
+            .prepare_phone_link_event(PORT, "4202", true, None, &reply)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        runtime
+            .prepare_phone_link_event(PORT, SECOND, true, None, &reply)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(*spoken.lock().unwrap(), ["4202 connected"]);
+    assert!(runtime.stop(0));
+}
+
+#[test]
 fn group_members_skip_direct_events_but_unrelated_nodes_hear_pair_events() {
     struct Speech(Arc<Mutex<Vec<String>>>);
     impl NativeFilePreparer for Speech {
