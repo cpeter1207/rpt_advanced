@@ -275,7 +275,9 @@ mod tests {
         assert!(!owner.is_null() && commit < 2);
         STATUS.with(Cell::get)
     }
-    unsafe extern "C" fn release(_: *mut c_void) {
+    unsafe extern "C" fn release(raw: *mut c_void) {
+        // SAFETY: the fixture's plan owns this token until its last reference drops.
+        drop(unsafe { Box::from_raw(raw.cast::<u8>()) });
         RELEASES.with(|count| count.set(count.get() + 1));
     }
 
@@ -295,7 +297,7 @@ mod tests {
         }));
         let first = Arc::new(Plan {
             host: 0,
-            raw: NonNull::<u8>::dangling().cast(),
+            raw: NonNull::from(Box::leak(Box::new(0_u8))).cast(),
             ops: provider,
             _library: libloading::os::unix::Library::this().into(),
         });
@@ -321,6 +323,19 @@ mod tests {
                 assert_eq!(state.channels, 0);
                 state.failure = 0;
             });
+            assert_eq!(open(null, raw, 960, &mut radio), 0);
+            assert_eq!(crate::fixture::host(|state| state.channels), 1);
+            // A rejected activation retires the channel, while the caller still owns
+            // the reservation and can reopen from its unchanged prepared plan.
+            let activate = host.radio_activate.unwrap();
+            assert_eq!(activate(null, radio, None, null, None, null), -1);
+            assert_eq!(crate::fixture::host(|state| state.channels), 0);
+            assert_eq!(update(null, radio, raw), -1);
+            assert_eq!(finish(null, radio, 2), -7);
+            assert_eq!(host.radio_quiesce.unwrap()(null, radio), 0);
+            host.radio_destroy.unwrap()(null, radio);
+            assert_eq!(RELEASES.with(Cell::get), 0);
+
             assert_eq!(open(null, raw, 960, &mut radio), 0);
             assert_eq!(update(foreign, radio, raw), -1);
             assert_eq!(finish(foreign, radio, 1), -1);
