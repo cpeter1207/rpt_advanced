@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -217,7 +218,37 @@ def inside(turnserver, test):
                         server.wait(timeout=3)
 
 
+def coverage(cargo, runner):
+    """Select the same instrumented test built by the workspace coverage pass."""
+    command = shlex.split(cargo) + [
+        "test",
+        "--locked",
+        "--release",
+        "--workspace",
+        "--all-targets",
+        "--no-run",
+        "--message-format=json",
+    ]
+    compiled = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
+    (test,) = (
+        row["executable"]
+        for row in map(json.loads, compiled.stdout.splitlines())
+        if row["reason"] == "compiler-artifact"
+        and row["target"]["name"] == "webrtc_relay"
+        and row["target"]["kind"] == ["test"]
+        and row["profile"]["test"]
+        and row["executable"]
+    )
+    subprocess.run(
+        ["sh", runner, Path(__file__).resolve(), Path(test).resolve(strict=True)],
+        check=True,
+    )
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--coverage":
+        coverage(sys.argv[2], sys.argv[3])
+        return
     if len(sys.argv) == 4 and sys.argv[1] == "--inside":
         inside(sys.argv[2], sys.argv[3])
         return
