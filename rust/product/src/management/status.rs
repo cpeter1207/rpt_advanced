@@ -95,8 +95,7 @@ fn selected_meters<'a>(
     capture
         .records
         .iter()
-        .filter(move |(key, _)| key.is_meter() && key.selected(selection))
-        .map(|(key, value)| key.meter_row(value))
+        .filter_map(move |(key, value)| key.selected_meter(selection, value))
 }
 
 impl Published {
@@ -169,7 +168,7 @@ impl Published {
                             }
                         }
                     }
-                    if next.source_stale(key) {
+                    if next.source_stale(port, key) {
                         if value["quality"] == "valid" {
                             Arc::make_mut(&mut observed)["quality"] = json!("stale");
                         } else if value["quality"] == "unavailable"
@@ -692,6 +691,91 @@ mod tests {
         drop(readers);
         hub.publish(capture(port), &BTreeMap::new());
         assert!(hub.subscribers.is_empty());
+    }
+
+    #[test]
+    fn audio_meter_batches_follow_the_selected_radio_ports() {
+        let first = PORT.parse().unwrap();
+        let second = "4a270762-c776-453c-8fca-96bb8dc220e9".parse().unwrap();
+        let mut current = capture(first);
+        for port in [first, second] {
+            let meter = RecordKey::new(
+                Owner::Port(port),
+                Some(query::Topic::Meters),
+                &["meters", "local_rx"],
+                "meter",
+                "local_rx".into(),
+                Some(1),
+            );
+            current
+                .records
+                .insert(meter, Arc::new(json!({"peak_dbfs":-4})));
+        }
+        let resources = RecordKey::new(
+            Owner::Site,
+            Some(query::Topic::Resources),
+            &["resources"],
+            "resources",
+            "site".into(),
+            None,
+        );
+        current
+            .records
+            .insert(resources, Arc::new(json!({"cpu_percent":2})));
+
+        let mut selection = scope(first);
+        assert_eq!(selected_meters(&current, &selection).count(), 0);
+        selection.topics.insert(query::Topic::Meters);
+        assert_eq!(selected_meters(&current, &selection).count(), 1);
+        selection.ports.insert(second);
+        assert_eq!(selected_meters(&current, &selection).count(), 2);
+        selection.ports.clear();
+        selection.site = true;
+        selection.topics.insert(query::Topic::Resources);
+        assert_eq!(selected_meters(&current, &selection).count(), 0);
+    }
+
+    #[test]
+    fn published_site_resources_and_radio_graph_updates_keep_their_event_types() {
+        let port = PORT.parse().unwrap();
+        let stamp = capture(port).stamp;
+        for (owner, topic, class, id, value, kind) in [
+            (
+                Owner::Site,
+                None,
+                "site",
+                "site",
+                json!({"ready":true}),
+                "site.changed",
+            ),
+            (
+                Owner::Site,
+                Some(query::Topic::Resources),
+                "resources",
+                "resources",
+                json!({"cpu_percent":2}),
+                "resources.sampled",
+            ),
+            (
+                Owner::Port(port),
+                Some(query::Topic::Meters),
+                "graph",
+                "local_rx",
+                json!({"graph_generation":"17"}),
+                "audio.graph_changed",
+            ),
+        ] {
+            let key = RecordKey::new(owner, topic, &[class, id], class, id.to_owned(), None);
+            let event = key.event(1, &stamp, None, Some(&value));
+            let scope = match owner {
+                Owner::Site => json!({"site":true}),
+                Owner::Port(id) => json!({"port_id":id.to_string()}),
+            };
+            assert_eq!(event["scope"], scope);
+            assert_eq!(event["kind"], kind);
+            assert_eq!(event["operation"], "upsert");
+            assert_eq!(event["data"], value);
+        }
     }
 
     #[test]

@@ -1403,7 +1403,7 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
     assert_eq!(client.get(member).code, 404);
 }
 
-fn event_timezones(client: &Client<'_>) {
+fn event_timezones(client: &Client<'_>, runtime: &RuntimeFixture) {
     let port = port(client);
     edit(
         client,
@@ -1449,6 +1449,26 @@ fn event_timezones(client: &Client<'_>) {
         true
     );
     let authored = client.get(&calendar).body;
+    let event = authored["id"].as_str().unwrap().parse().unwrap();
+    let station = port.trim_end_matches('/').rsplit('/').next().unwrap();
+    let owner = ResourceScope::Port(station.parse().unwrap());
+    {
+        let mut observed = runtime.observed.lock().unwrap();
+        observed.status_ready = true;
+        observed.domain = Arc::new(crate::management::live::Domain {
+            resources: BTreeMap::from([((owner, event), json!({"issue":"provider"}))]),
+            ..Default::default()
+        });
+    }
+    let event = event.to_string();
+    let events_status =
+        format!("/api/v1/status/snapshot/?port={station}&topics=diagnostics,equipment");
+    assert!(live_status::wait_for(client, &events_status, |body| {
+        let status = &body["status"]["ports"][station];
+        status["diagnostics"]["scheduled_events"][&event]["issue"] == "provider"
+            && status["equipment"].get(&event).is_none()
+    }));
+
     assert_eq!(authored["replace_permanent"], "first");
     assert_eq!(doc["replace_permanent"], json!(["first"]));
     assert_eq!(doc["name"], "Calendar display name");
@@ -1925,7 +1945,7 @@ pub(super) fn run(
                 speech_voices(client, runtime, &root)
             })
         }
-        "event-timezones" => scenario.serve(inputs(), |c, _| event_timezones(c)),
+        "event-timezones" => scenario.serve(inputs(), event_timezones),
         "message-sound-upload" => scenario.serve(inputs(), message_sound_upload),
         "recorded-announcement-retention" => recorded_announcement_retention(&mut scenario),
         "mailbox-plaintext-pin" => {

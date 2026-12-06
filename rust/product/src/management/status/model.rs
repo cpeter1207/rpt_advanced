@@ -2,6 +2,7 @@
 use super::query::{Selection, Topic};
 use crate::management::{Id, Observed, Snapshot};
 use rpt_advanced_core::config::resources::candidate::{ResourceKind as Kind, ResourceScope};
+use rptadv_peer_support::https::StatusMeter;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -184,14 +185,18 @@ impl RecordKey {
         .document()
     }
 
-    pub(super) fn meter_row(&self, value: &Arc<Value>) -> rptadv_peer_support::https::StatusMeter {
-        let Owner::Port(port) = self.owner else {
-            unreachable!("meters belong to a port")
-        };
-        rptadv_peer_support::https::StatusMeter::new(
-            format!("{port}/{}", self.id),
-            Arc::clone(value),
-        )
+    /// Deliver audio levels from the selected ports on the separate meter lane.
+    pub(super) fn selected_meter(
+        &self,
+        selection: &Selection,
+        value: &Arc<Value>,
+    ) -> Option<StatusMeter> {
+        match self.owner {
+            Owner::Port(port) if self.is_meter() && self.selected(selection) => Some(
+                StatusMeter::new(format!("{port}/{}", self.id), Arc::clone(value)),
+            ),
+            _ => None,
+        }
     }
 
     pub(super) fn is_meter(&self) -> bool {
@@ -566,10 +571,8 @@ impl Capture {
         }
     }
 
-    pub(super) fn source_stale(&self, key: &RecordKey) -> bool {
-        let Owner::Port(port) = key.owner else {
-            return false;
-        };
+    /// Check freshness for a fast observation whose radio-port owner was admitted.
+    pub(super) fn source_stale(&self, port: Id, key: &RecordKey) -> bool {
         if key.path.first().is_none_or(|part| part != "radio_signals") {
             return false;
         }
