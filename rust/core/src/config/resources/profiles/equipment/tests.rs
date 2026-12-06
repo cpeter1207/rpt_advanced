@@ -1301,6 +1301,135 @@ fn round_two_equipment_incomplete_endpoints_do_not_own_any_acquisition() {
 }
 
 #[test]
+fn port_source_overrides_complete_only_their_own_equipment_acquisitions() {
+    use crate::config::resources::ResourceWarning;
+    use ResourceKind::{Input, Sensor};
+
+    let all = projected(&[
+        (
+            10,
+            1,
+            Sensor,
+            "temperature",
+            json!({"enabled":true,"source":{"device":"board","channel":"temp1_input"}}),
+        ),
+        (
+            11,
+            2,
+            Sensor,
+            "temperature",
+            json!({"source":{"type":"hwmon","property":"/gpio/pins/1"}}),
+        ),
+        (
+            12,
+            1,
+            Input,
+            "door",
+            json!({"enabled":true,"source":{"type":"interface","node":"a"}}),
+        ),
+        (
+            13,
+            2,
+            Input,
+            "door",
+            json!({"source":{"property":"/gpio/pins/1"}}),
+        ),
+    ])
+    .unwrap();
+
+    for view in [&all[0], &all[2]] {
+        assert!(!view.settings.sensors[0].enabled);
+        assert!(!view.settings.inputs[0].enabled);
+        assert!(
+            view.acquisition_owner(Sensor, &PortKey::new("temperature"))
+                .is_none()
+        );
+        assert!(
+            view.acquisition_owner(Input, &PortKey::new("door"))
+                .is_none()
+        );
+    }
+    let port = &all[1];
+    let sensor = &port.settings.sensors[0];
+    let input = &port.settings.inputs[0];
+    assert!(sensor.enabled && input.enabled);
+    let endpoint = sensor.endpoint.as_ref().unwrap();
+    assert_eq!(
+        (
+            endpoint.backend,
+            endpoint.device.as_str(),
+            endpoint.channel.as_str()
+        ),
+        (SiteBackend::Hwmon, "board", "temp1_input")
+    );
+    let interface = input.interface.as_ref().unwrap();
+    assert_eq!(
+        (interface.port, interface.property.as_str()),
+        (identity(2), "/gpio/pins/1")
+    );
+    assert_eq!(
+        port.acquisition_owner(Sensor, &PortKey::new("temperature"))
+            .unwrap()
+            .id,
+        identity(11)
+    );
+    assert_eq!(
+        port.acquisition_owner(Input, &PortKey::new("door"))
+            .unwrap()
+            .id,
+        identity(13)
+    );
+    assert!(
+        port.warnings
+            .iter()
+            .any(|w| w.resource.id == identity(11) && w.warning == ResourceWarning::UnknownField)
+    );
+}
+
+#[test]
+fn port_contacts_and_inherited_sensors_share_names_and_dtmf_selectors() {
+    use ResourceKind::{Input, Sensor};
+
+    for (contact, selector, valid) in [
+        ("temperature", "2", false),
+        ("door", "1", false),
+        ("door", "2", true),
+    ] {
+        let result = projected(&[
+            (
+                10,
+                1,
+                Sensor,
+                "temperature",
+                json!({"enabled":true,"dtmf_id":"1","source":{"type":"hwmon","device":"board","channel":"temp1_input"}}),
+            ),
+            (
+                11,
+                2,
+                Input,
+                contact,
+                json!({"enabled":true,"dtmf_id":selector,"source":{"type":"gpiod","device":"gpiochip0","line":"1"}}),
+            ),
+        ]);
+        if valid {
+            let views = result.unwrap();
+            assert_eq!(views[1].settings.sensors[0].dtmf_id.as_deref(), Some("1"));
+            assert_eq!(views[1].settings.inputs[0].dtmf_id.as_deref(), Some("2"));
+            assert!(views[2].settings.inputs.is_empty());
+        } else {
+            assert_eq!(
+                result.err(),
+                Some(EquipmentError::Relationship(ResourceBinding {
+                    id: identity(11),
+                    scope: owner(2),
+                    kind: Input
+                }))
+            );
+        }
+    }
+}
+
+#[test]
 fn input_access_preserves_the_site_owner_and_filters_each_port_policy() {
     use ResourceKind::Input;
     let mut input = gpio("2");
