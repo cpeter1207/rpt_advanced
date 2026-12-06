@@ -437,10 +437,12 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
     let early_media = UdpSocket::bind("127.0.0.1:0").unwrap();
     let final_media = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut wire = [0; 8192];
-    let send_answer = |invite: &str, code, media: &UdpSocket| {
+    let send_answer = |invite: &str, code, media: SocketAddr| {
+        let family = if media.is_ipv4() { "IP4" } else { "IP6" };
+        let ip = media.ip();
         let sdp = format!(
-            "v=0\r\no=fixture 1 1 IN IP4 127.0.0.1\r\ns=private\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n",
-            media.local_addr().unwrap().port(),
+            "v=0\r\no=fixture 1 1 IN {family} {ip}\r\ns=private\r\nc=IN {family} {ip}\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n",
+            media.port(),
         );
         let reply = response(invite, code, false).replace(
             "Content-Length: 0\r\n\r\n",
@@ -474,7 +476,7 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
         .parse()
         .unwrap();
 
-    send_answer(&invite, 183, &early_media);
+    send_answer(&invite, 183, early_media.local_addr().unwrap());
     let mut packet = [0x99; 172];
     packet[..2].copy_from_slice(&[0x80, 0]);
     packet[8..12].copy_from_slice(&74u32.to_be_bytes());
@@ -499,7 +501,7 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
         thread::sleep(Duration::from_millis(20));
     }
 
-    send_answer(&invite, 200, &final_media);
+    send_answer(&invite, 200, final_media.local_addr().unwrap());
     assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), rejected_id);
     let bye = receive(&mut wire, "BYE ");
     assert_eq!(header(&bye, "Call-ID"), rejected_id);
@@ -523,12 +525,51 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
     assert_eq!((ring, frames), (0, 0));
     assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
 
+    // A dual-stack upstream can offer media on a different address family.
+    // This IPv4 offer cannot adopt it. Settle only that provisional dialog.
+    let ipv6_media = SocketAddr::new(
+        std::net::Ipv6Addr::LOCALHOST.into(),
+        early_media.local_addr().unwrap().port(),
+    );
+    let mut incompatible = host.begin_dial([1; 16], [2; 16], 7, "743").unwrap();
+    assert!(incompatible.poll(&host).unwrap().is_none());
+    let offered = receive(&mut wire, "INVITE sip:743@");
+    let incompatible_id = header(&offered, "Call-ID");
+    assert_ne!(incompatible_id, rejected_id);
+    assert!(offered.contains("c=IN IP4 127.0.0.1\r\n"));
+    send_answer(&offered, 183, ipv6_media);
+    let cancel = receive(&mut wire, "CANCEL ");
+    assert_eq!(header(&cancel, "Call-ID"), incompatible_id);
+    for (request, status) in [(&cancel, 200), (&offered, 487)] {
+        signaling
+            .send_to(response(request, status, false).as_bytes(), contact)
+            .unwrap();
+    }
+    assert_eq!(
+        header(&receive(&mut wire, "ACK "), "Call-ID"),
+        incompatible_id
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match incompatible.poll(&host) {
+            Err(Error::Retired) => break,
+            Ok(None) => assert!(
+                Instant::now() < deadline,
+                "incompatible provisional answer was not retired"
+            ),
+            _ => panic!("incompatible provisional answer transferred the call"),
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+
     let mut next = host.begin_dial([1; 16], [2; 16], 7, "742").unwrap();
     assert!(next.poll(&host).unwrap().is_none());
     let invite = receive(&mut wire, "INVITE sip:742@");
     let dialog = header(&invite, "Call-ID");
     assert_ne!(dialog, rejected_id);
-    send_answer(&invite, 200, &final_media);
+    assert_ne!(dialog, incompatible_id);
+    send_answer(&invite, 200, final_media.local_addr().unwrap());
     assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), dialog);
     let deadline = Instant::now() + Duration::from_secs(4);
     let call = loop {
