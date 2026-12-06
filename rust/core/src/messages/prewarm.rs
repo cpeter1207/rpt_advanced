@@ -179,22 +179,11 @@ impl<'a> StaticSpeech<'a> {
                     }
                 })
             }
-            Expression::Inline(InlineExpression::TermReference { id, attribute, .. }) => {
-                self.layer.resource.entries().find_map(|entry| {
-                    let Entry::Term(term) = entry else {
-                        return None;
-                    };
-                    if term.id.name != id.name {
-                        return None;
-                    }
-                    if let Some(attribute) = attribute {
-                        term.attributes
-                            .iter()
-                            .find(|attr| attr.id.name == attribute.name)
-                            .map(|attr| &attr.value)
-                    } else {
-                        Some(&term.value)
-                    }
+            // A term attribute used as a selector belongs to the Select arm above.
+            Expression::Inline(InlineExpression::TermReference { id, .. }) => {
+                self.layer.resource.entries().find_map(|entry| match entry {
+                    Entry::Term(term) if term.id.name == id.name => Some(&term.value),
+                    _ => None,
                 })
             }
             _ => None,
@@ -341,6 +330,19 @@ mod tests {
             let catalog = MessageCatalog::from_sources("fr-CA", &english, Some(&french)).unwrap();
             assert_eq!(catalog.experimental_static_tts("net-bulletin"), expected);
         }
+    }
+
+    #[test]
+    fn warms_the_selected_term_attribute_variant_and_falls_back_for_an_invalid_placeable() {
+        let english = format!("{ENGLISH}\nnet-ready =\n    .tts = Ready.\n");
+        let french = "-station = Station\n    .gender = feminine\n\
+                      net-ready =\n    .tts = { -station.gender ->\n        [feminine] Prête.\n       *[other] Prêt.\n    }\n";
+        let catalog = MessageCatalog::from_sources("fr-CA", &english, Some(french)).unwrap();
+        assert_eq!(catalog.experimental_static_tts("net-ready"), ["Prête."]);
+
+        let malformed = format!("{french}invalid = {{ -station.gender }}\n");
+        let catalog = MessageCatalog::from_sources("fr-CA", &english, Some(&malformed)).unwrap();
+        assert_eq!(catalog.experimental_static_tts("net-ready"), ["Ready."]);
     }
 
     #[test]
