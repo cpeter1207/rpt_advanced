@@ -124,6 +124,11 @@ fn timeout_notices_are_station_monitor_telemetry_even_with_regeneration() {
     let mut parrot = [1.0; 4];
     let mut active = false;
     let mut replies = [PeerReplySample::default(); 4];
+    let mut voice = [1.0; 4];
+    let mut telemetry_input = [0.0; 4];
+    let mut telemetry = [0.0; 4];
+    let mut incoming_text = [1.0; 4];
+    let mut regeneration = [1.0; 4];
     assert!(node.process_audio_with_parrot(
         true,
         true,
@@ -131,15 +136,31 @@ fn timeout_notices_are_station_monitor_telemetry_even_with_regeneration() {
         &[0.125; 4],
         &mut audio,
         ParrotOutput {
-            branches: None,
+            branches: Some(LocalTransmitBranches {
+                station_input: &mut [0.5; 4],
+                voice: &mut voice,
+                public_telemetry_input: &mut telemetry_input,
+                public_telemetry: &mut telemetry,
+                incoming_text: &mut incoming_text,
+                regeneration: &mut regeneration,
+                preserve_timing: &mut false,
+            }),
             samples: &mut parrot,
             active: &mut active,
             replies: Some(&mut replies),
             regeneration: Some(&[Some(0.75); 4]),
-            local_media: Default::default(),
+            local_media: crate::link::LocalMedia {
+                samples: &[0.375; 4],
+                active: true,
+            },
         },
     ));
     assert_eq!(audio, [0.25; 4]);
+    assert_eq!(telemetry_input, audio);
+    assert_eq!(telemetry, audio);
+    assert_eq!(voice, [0.0; 4]);
+    assert_eq!(incoming_text, [0.0; 4]);
+    assert_eq!(regeneration, [0.0; 4]);
     assert_eq!(parrot, [0.0; 4]);
     assert!(!active);
     assert!(replies.iter().all(|reply| reply.target == 0
