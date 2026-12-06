@@ -4,7 +4,7 @@ use crate::accounts::Route;
 use crate::test_sip_registrar as registrar;
 use crate::{
     phone::{AccountRow, PreparedAccount, Protocol},
-    sip_provider::Provider,
+    sip_provider::{Provider, Status},
 };
 use std::{
     net::{SocketAddr, UdpSocket},
@@ -24,25 +24,29 @@ fn invite(socket: &UdpSocket, target: SocketAddr, id: &str) {
     socket.send_to(packet.as_bytes(), target).unwrap();
 }
 
-#[test]
-fn only_registered_transport_source_can_present_a_private_invite() {
+fn worker() -> Worker {
     let provider_path = std::env::var_os("RPTADV_SIP_TEST_PROVIDER")
         .map(PathBuf::from)
         .unwrap_or_else(|| "librptadv_sip_adapter.so.2".into());
     let provider = unsafe { Provider::load(&provider_path) }.unwrap();
-    let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let foreign = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for socket in [&upstream, &foreign] {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .unwrap();
-    }
-    let peer = upstream.local_addr().unwrap();
+    Worker::from_provider(provider).unwrap()
+}
+
+fn socket() -> UdpSocket {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    socket
+}
+
+fn route(server: &UdpSocket, account_id: u8, generation: u64) -> Arc<Route> {
+    let peer = server.local_addr().unwrap();
     let account = Arc::new(
         PreparedAccount::copy(AccountRow {
             port_id: [2; 16],
-            account_id: [3; 16],
-            generation: 7,
+            account_id: [account_id; 16],
+            generation,
             protocol: Protocol::Sip,
             server: "127.0.0.1",
             port: peer.port(),
@@ -52,15 +56,18 @@ fn only_registered_transport_source_can_present_a_private_invite() {
         })
         .unwrap(),
     );
-    let route = Arc::new(Route::new(account, peer).unwrap());
-    let mut worker = Worker::from_provider(provider).unwrap();
-    worker.apply(vec![Arc::clone(&route)]).unwrap();
+    Arc::new(Route::new(account, peer).unwrap())
+}
+
+fn accept_registration(upstream: &UdpSocket) -> SocketAddr {
     let mut bytes = [0; 8192];
-    let (initial, target) = registrar::receive_register(&upstream, &mut bytes).unwrap();
+    let (initial, target) = registrar::receive_register(upstream, &mut bytes).unwrap();
+    assert!(initial.starts_with("REGISTER "));
     upstream
         .send_to(registrar::response(&initial, 401, true).as_bytes(), target)
         .unwrap();
-    let (authenticated, target) = registrar::receive_register(&upstream, &mut bytes).unwrap();
+    let (authenticated, source) = registrar::receive_register(upstream, &mut bytes).unwrap();
+    assert_eq!(source, target);
     assert!(registrar::header(&authenticated, "Authorization").contains("username=\"desk\""));
     upstream
         .send_to(
@@ -68,23 +75,88 @@ fn only_registered_transport_source_can_present_a_private_invite() {
             target,
         )
         .unwrap();
+    target
+}
+
+fn wait_for<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        let (quiescent, rows) = worker.observe().unwrap();
-        if quiescent
-            && rows
-                .iter()
-                .any(|(_, status)| status.generation == 7 && status.state == 2)
-        {
-            break;
+        if let Some(result) = check() {
+            return result;
         }
-        assert!(
-            Instant::now() < deadline,
-            "registration did not reach the captured generation"
-        );
+        assert!(Instant::now() < deadline, "{label}");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn wait_for_state(worker: &Worker, route: &Route, state: u32) -> Status {
+    let account = route.account.account_id().to_string();
+    wait_for(
+        "registration did not reach the expected generation and state",
+        || {
+            let (quiescent, rows) = worker.observe().unwrap();
+            quiescent.then_some(())?;
+            rows.into_iter().find_map(|(id, status)| {
+                (id == account && status.generation == route.generation() && status.state == state)
+                    .then_some(status)
+            })
+        },
+    )
+}
+
+fn accept_invite(
+    worker: &Worker,
+    upstream: &UdpSocket,
+    target: SocketAddr,
+    route: &Arc<Route>,
+    id: &str,
+) {
+    invite(upstream, target, id);
+    let receipt = wait_for("registered transport was refused", || worker.incoming());
+    assert!(Arc::ptr_eq(route, &receipt.account));
+}
+
+fn stop_registered(worker: &mut Worker, registrars: &[(&UdpSocket, SocketAddr)]) {
+    thread::scope(|scope| {
+        let retirer = scope.spawn(|| {
+            for &(upstream, contact) in registrars {
+                let mut bytes = [0; 8192];
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let (withdrawal, target) = loop {
+                    let (packet, target) =
+                        registrar::receive_register(upstream, &mut bytes).unwrap();
+                    if packet.starts_with("REGISTER ") {
+                        break (packet, target);
+                    }
+                    assert!(Instant::now() < deadline);
+                };
+                assert_eq!(target, contact);
+                assert_eq!(registrar::header(&withdrawal, "Expires"), "0");
+                upstream
+                    .send_to(
+                        registrar::response(&withdrawal, 200, false).as_bytes(),
+                        target,
+                    )
+                    .unwrap();
+            }
+        });
+        worker.stop().unwrap();
+        retirer.join().unwrap();
+    });
+}
+
+#[test]
+fn only_registered_transport_source_can_present_a_private_invite() {
+    let upstream = socket();
+    let foreign = socket();
+    let route = route(&upstream, 3, 7);
+    let mut worker = worker();
+    worker.apply(vec![Arc::clone(&route)]).unwrap();
+    let target = accept_registration(&upstream);
+    wait_for_state(&worker, &route, 2);
+
     invite(&foreign, target, "foreign");
+    let mut bytes = [0; 8192];
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         assert!(
@@ -98,37 +170,123 @@ fn only_registered_transport_source_can_present_a_private_invite() {
         }
         assert!(Instant::now() < deadline);
     }
-    invite(&upstream, target, "valid");
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let receipt = loop {
-        if let Some(receipt) = worker.incoming() {
-            break receipt;
+    accept_invite(&worker, &upstream, target, &route, "valid");
+    stop_registered(&mut worker, &[(&upstream, target)]);
+}
+
+#[test]
+fn denied_registration_only_retires_its_own_generation() {
+    let healthy = socket();
+    let rejecting = socket();
+    let retained = route(&healthy, 3, 7);
+    let rejected = route(&rejecting, 4, 7);
+    let mut worker = worker();
+    worker
+        .apply(vec![Arc::clone(&retained), Arc::clone(&rejected)])
+        .unwrap();
+    let healthy_contact = accept_registration(&healthy);
+    let (initial, rejected_contact) =
+        registrar::receive_register(&rejecting, &mut [0; 8192]).unwrap();
+    assert!(initial.starts_with("REGISTER "));
+    rejecting
+        .send_to(
+            registrar::response(&initial, 403, false).as_bytes(),
+            rejected_contact,
+        )
+        .unwrap();
+    let terminal = wait_for_state(&worker, &rejected, 7);
+    assert_eq!((terminal.registrations, terminal.accepted_expires), (0, 0));
+    wait_for_state(&worker, &retained, 2);
+    accept_invite(&worker, &healthy, healthy_contact, &retained, "retained");
+
+    let replacement = route(&rejecting, 4, 8);
+    worker
+        .apply(vec![Arc::clone(&retained), Arc::clone(&replacement)])
+        .unwrap();
+    let replacement_contact = accept_registration(&rejecting);
+    assert_eq!(wait_for_state(&worker, &replacement, 2).registrations, 1);
+    assert_eq!(wait_for_state(&worker, &retained, 2).registrations, 1);
+    accept_invite(
+        &worker,
+        &rejecting,
+        replacement_contact,
+        &replacement,
+        "replacement",
+    );
+    stop_registered(
+        &mut worker,
+        &[
+            (&healthy, healthy_contact),
+            (&rejecting, replacement_contact),
+        ],
+    );
+}
+
+#[test]
+fn removing_a_pending_registration_fences_its_late_success() {
+    let healthy = socket();
+    let awaiting = socket();
+    let retained = route(&healthy, 3, 7);
+    let removed = route(&awaiting, 4, 7);
+    let mut worker = worker();
+    worker
+        .apply(vec![Arc::clone(&retained), Arc::clone(&removed)])
+        .unwrap();
+    let healthy_contact = accept_registration(&healthy);
+    let mut wire = [0; 8192];
+    let (initial, pending_contact) = registrar::receive_register(&awaiting, &mut wire).unwrap();
+    assert!(initial.starts_with("REGISTER "));
+    assert_eq!(wait_for_state(&worker, &removed, 1).registrations, 0);
+    wait_for_state(&worker, &retained, 2);
+
+    worker.apply(vec![Arc::clone(&retained)]).unwrap();
+    awaiting
+        .send_to(
+            registrar::response(&initial, 200, false).as_bytes(),
+            pending_contact,
+        )
+        .unwrap();
+    awaiting
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    wait_for("pending registration did not retire after removal", || {
+        let (quiescent, rows) = worker.observe().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, retained.account.account_id().to_string());
+        assert_eq!((rows[0].1.state, rows[0].1.registrations), (2, 1));
+        if quiescent {
+            return Some(());
         }
-        assert!(
-            Instant::now() < deadline,
-            "registered transport was refused"
-        );
-        thread::sleep(Duration::from_millis(5));
-    };
-    assert!(Arc::ptr_eq(&route, &receipt.account));
-    drop(receipt);
-    let retirer = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let (withdrawal, target) = loop {
-            let (packet, target) = registrar::receive_register(&upstream, &mut bytes).unwrap();
-            if packet.starts_with("REGISTER ") {
-                break (packet, target);
+        // If Sofia withdraws a late native binding during shutdown, acknowledge it.
+        match registrar::receive_register(&awaiting, &mut wire) {
+            Ok((packet, source)) => {
+                assert!(packet.starts_with("REGISTER "));
+                assert_eq!(source, pending_contact);
+                assert_eq!(
+                    registrar::header(&packet, "Call-ID"),
+                    registrar::header(&initial, "Call-ID")
+                );
+                awaiting
+                    .send_to(registrar::response(&packet, 200, false).as_bytes(), source)
+                    .unwrap();
             }
-            assert!(Instant::now() < deadline);
-        };
-        assert_eq!(registrar::header(&withdrawal, "Expires"), "0");
-        upstream
-            .send_to(
-                registrar::response(&withdrawal, 200, false).as_bytes(),
-                target,
-            )
-            .unwrap();
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("registrar while retiring pending account: {error}"),
+        }
+        None
     });
-    worker.stop().unwrap();
-    retirer.join().unwrap();
+    invite(&awaiting, pending_contact, "retired");
+    accept_invite(
+        &worker,
+        &healthy,
+        healthy_contact,
+        &retained,
+        "still-registered",
+    );
+    assert!(worker.incoming().is_none());
+    stop_registered(&mut worker, &[(&healthy, healthy_contact)]);
 }
