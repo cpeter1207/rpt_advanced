@@ -75,6 +75,32 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
     const CHILD: &str = "RPTADV_TEST_STANDALONE_MANAGED_ECHO";
     if std::env::var_os(CHILD).is_some() {
         let mut owner = HostServicesOwner::new(None).unwrap();
+        const LOCAL: &str = "01010101-0101-0101-0101-010101010101";
+        unsafe extern "C" fn capture_line(
+            context: *mut c_void,
+            text: *const c_char,
+            length: usize,
+        ) {
+            // SAFETY: the synchronous callback borrows the line and this test's output vector.
+            let output = unsafe { &mut *context.cast::<Vec<String>>() };
+            let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length) };
+            output.push(String::from_utf8_lossy(bytes).into_owned());
+        }
+        let read_status = |services: &abi::rptadv_host_services_v11, local: &str| {
+            let mut lines = Vec::<String>::new();
+            let result = unsafe {
+                services.echo_account_status.unwrap()(
+                    services.context,
+                    local.as_ptr().cast(),
+                    local.len(),
+                    Some(capture_line),
+                    ptr::from_mut(&mut lines).cast(),
+                )
+            };
+            (result, lines)
+        };
+        assert_eq!(read_status(owner.descriptor(), LOCAL), (0, Vec::new()));
+
         unsafe extern "C" fn incoming(
             _: *const abi::rptadv_incoming_peer_v1,
             _: *mut c_void,
@@ -86,6 +112,28 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
             Some(managed_echo::Frontend::new(control.cast(), incoming, None));
         owner.descriptor.managed_echo_provider = &managed_echo::OPERATIONS;
         accounts::check(owner.descriptor(), 7);
+        let read = || read_status(owner.descriptor(), LOCAL);
+        let (result, lines) = read();
+        assert_eq!(result, 0);
+        let [line] = lines.as_slice() else {
+            panic!("one diagnostic line per selected account, got {lines:?}");
+        };
+        assert!(line.starts_with(&format!("echo-account local={LOCAL} ")));
+        assert!(line.contains(" node=7 generation=4 state=online transport=direct "));
+        assert!(line.contains(" directory-failures=7 "));
+        let unknown = "09090909-0909-0909-0909-090909090909";
+        assert_eq!(read_status(owner.descriptor(), unknown), (0, Vec::new()));
+
+        let fixture = unsafe { libloading::Library::new("librptadv_echolink.so.1") }.unwrap();
+        let set_fault =
+            unsafe { fixture.get::<unsafe extern "C" fn(usize)>(b"fixture_record_fault\0") }
+                .unwrap();
+        // The selected fixture provider can temporarily refuse its account snapshot.
+        unsafe { set_fault(39) };
+        assert_eq!(read(), (-1, Vec::new()));
+        unsafe { set_fault(0) };
+        assert_eq!(read(), (0, lines));
+
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let code =
