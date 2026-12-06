@@ -1084,4 +1084,64 @@ mod tests {
         publisher.invalidate_meters();
         assert!(!stream.admit_meter_chunk(&second, 1));
     }
+
+    #[tokio::test]
+    async fn newer_capture_supersedes_an_encoded_meter_chunk() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        publisher.meters(&[reading("rx", json!({"signal":"rx","peak_dbfs":-18.0}))]);
+        let Outgoing::Meters(old, 0) = timeout(Duration::from_secs(1), stream.next(false))
+            .await
+            .unwrap()
+        else {
+            panic!("expected the first capture");
+        };
+        let (_, count) = old.encode("boot", 1, 0).unwrap();
+
+        let latest = json!({"signal":"rx","peak_dbfs":-6.0});
+        publisher.meters(&[reading("rx", latest.clone())]);
+        assert!(!stream.admit_meter_chunk(&old, count));
+
+        let Outgoing::Meters(current, 1) = timeout(Duration::from_secs(1), stream.next(false))
+            .await
+            .unwrap()
+        else {
+            panic!("expected the newer capture and one superseded update");
+        };
+        let (message, count) = current.encode("boot", 1, 1).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&message.into_text().unwrap()).unwrap(),
+            json!({"type":"meters","boot_id":"boot","seq":"1","superseded_meters":"1","data":[latest]})
+        );
+        assert!(stream.admit_meter_chunk(&current, count));
+    }
+
+    #[tokio::test]
+    async fn pending_meter_chunk_stops_after_producer_loss_or_retirement() {
+        for loss in [Some(StatusResyncReason::ProducerLoss), None] {
+            let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+            publisher.meters(&[reading("rx", json!({"signal":"rx","peak_dbfs":-18.0}))]);
+            let Outgoing::Meters(batch, 0) = timeout(Duration::from_secs(1), stream.next(false))
+                .await
+                .unwrap()
+            else {
+                panic!("expected a capture before the producer changes");
+            };
+            let (_, count) = batch.encode("boot", 1, 0).unwrap();
+            if let Some(reason) = loss {
+                publisher.resync(reason);
+            } else {
+                drop(publisher);
+            }
+            assert!(!stream.admit_meter_chunk(&batch, count));
+            let next = timeout(Duration::from_secs(1), stream.next(false))
+                .await
+                .unwrap();
+            assert!(matches!(
+                (loss, next),
+                (Some(_), Outgoing::Resync(StatusResyncReason::ProducerLoss))
+                    | (None, Outgoing::Closed)
+            ));
+        }
+    }
 }
