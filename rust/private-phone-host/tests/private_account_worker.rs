@@ -80,7 +80,14 @@ fn verify_registration(server: UdpSocket) {
     assert!(!owner.drive(ticket, false).unwrap());
     let mut input = [0; 8192];
     let (initial, source) = registrar::receive_register(&server, &mut input).unwrap();
-    assert_eq!(source.ip(), remote.ip());
+    assert_eq!(source.is_ipv4(), remote.is_ipv4());
+    if remote.is_ipv6() {
+        assert_eq!(source.ip(), remote.ip());
+    }
+    // Sofia's wildcard IPv4 bind may use another local interface when sending to loopback.
+    let mut local = source;
+    local.set_port(0);
+    UdpSocket::bind(local).expect("REGISTER source must be a local interface");
     assert!(owner.observe(&PORT, &ACCOUNT, 7).is_err());
     server
         .send_to(registrar::response(&initial, 401, true).as_bytes(), source)
