@@ -16,7 +16,7 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
             std::thread::yield_now();
         }
     };
-    let stage = |attempt, wire, role| {
+    let stage = |attempt, wire, role, account, credential| {
         let config = echo::AccountConfig {
             enabled: 1,
             node_number: wire,
@@ -30,8 +30,8 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
         row.struct_size = size_of::<host_abi::rptadv_managed_echo_row_v1>() as u32;
         row.abi_version = 1;
         row.station_uuid = [1; 16];
-        row.account_uuid = [2; 16];
-        row.credential_version = [3; 16];
+        row.account_uuid = [account; 16];
+        row.credential_version = [credential; 16];
         row.local_label = 524950;
         row.settings = ptr::from_ref(&config).cast();
         row.minimum_ms = 20;
@@ -44,7 +44,7 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
         };
         unsafe { group.row.unwrap()(host.context, attempt, &row) }
     };
-    let observe = || {
+    let observe = |account| {
         let mut o: host_abi::rptadv_managed_echo_status_v1 = unsafe { std::mem::zeroed() };
         o.struct_size = size_of::<host_abi::rptadv_managed_echo_status_v1>() as u32;
         o.abi_version = 1;
@@ -52,7 +52,7 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
             group.observe.unwrap()(
                 host.context,
                 [1; 16].as_ptr(),
-                [2; 16].as_ptr(),
+                [account; 16].as_ptr(),
                 524950,
                 &mut o,
             )
@@ -60,18 +60,41 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
         (result, o.generation)
     };
     assert_eq!(unsafe { group.begin.unwrap()(host.context, 0, 1) }, 0);
-    assert_eq!(stage(1, 42, 1), 0);
+    assert_eq!(stage(1, 42, 1, 2, 3), 0);
     assert_eq!(phase(1, 1), -1);
     assert_eq!(phase(1, 3), 0);
     assert_eq!(phase(1, 4), 0);
-    assert_eq!(observe().0, -1);
+    assert_eq!(observe(2).0, -1);
 
+    let original_wire = 8;
     assert_eq!(unsafe { group.begin.unwrap()(host.context, 0, 2) }, 0);
-    assert_eq!(stage(2, wire, 1), 0);
+    assert_eq!(stage(2, original_wire, 1, 2, 3), 0);
     for step in [1, 2, 4] {
         assert_eq!(phase(2, step), 0);
     }
-    assert_eq!(observe(), (0, 4));
+    assert_eq!(observe(2), (0, 4));
+
+    for (attempt, replacement_wire, rollback) in [(3, 9, true), (4, wire, false)] {
+        assert_eq!(unsafe { group.begin.unwrap()(host.context, 2, attempt) }, 0);
+        assert_eq!(stage(attempt, original_wire, 3, 2, 3), 0);
+        assert_eq!(stage(attempt, replacement_wire, 4, 4, 4), 0);
+        assert_eq!(observe(2), (0, 4));
+        assert_eq!(observe(4).0, -1);
+
+        for step in [1, 2] {
+            assert_eq!(phase(attempt, step), 0);
+            assert_eq!(observe(2).0, -1);
+            assert_eq!(observe(4).0, -1);
+        }
+        if rollback {
+            assert_eq!(phase(attempt, 3), 0);
+        }
+        assert_eq!(phase(attempt, 4), 0);
+        let (selected, withdrawn) = if rollback { (2, 4) } else { (4, 2) };
+        assert_eq!(observe(selected), (0, 4));
+        assert_eq!(observe(withdrawn).0, -1);
+    }
+
     // The selected station can really dial the native fixture after publication.
     unsafe extern "C" fn current(_: *mut c_void) -> u32 {
         1
