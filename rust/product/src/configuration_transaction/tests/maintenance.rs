@@ -207,8 +207,8 @@ fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
     let lease = store.provisioning_writer_lease().unwrap();
     let id = STORE.parse().unwrap();
     let maintenance = Maintenance::new(&guard, id, LIMITS);
-    let plan = maintenance.plan_gc(&lease).unwrap();
-    maintenance.collect(&lease, &plan).unwrap();
+    let plan = maintenance.plan_gc(lease).unwrap();
+    maintenance.collect(lease, &plan).unwrap();
     let path = fixture.0.join("maintenance.json");
     let receipt = fs::read(&path).unwrap();
     let state = guard.read_state(LIMITS.max_file_bytes).unwrap();
@@ -227,7 +227,7 @@ fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
         },
     ] {
         assert_eq!(
-            Maintenance::new(&guard, id, limits).retain(&lease, before, &[], &write_key),
+            Maintenance::new(&guard, id, limits).retain(lease, before, &[], &write_key),
             Err(MaintenanceError::Limits)
         );
     }
@@ -242,7 +242,7 @@ fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
     ] {
         fs::write(&path, edited).unwrap();
         assert_eq!(
-            maintenance.collect(&lease, &plan),
+            maintenance.collect(lease, &plan),
             Err(MaintenanceError::InvalidGraph)
         );
         assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), state);
@@ -252,13 +252,13 @@ fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
     fs::rename(&path, &saved).unwrap();
     fs::create_dir(&path).unwrap();
     assert_eq!(
-        maintenance.collect(&lease, &plan),
+        maintenance.collect(lease, &plan),
         Err(MaintenanceError::InvalidGraph)
     );
     fs::remove_dir(&path).unwrap();
     fs::rename(saved, &path).unwrap();
     fs::write(&path, &receipt).unwrap();
-    maintenance.collect(&lease, &plan).unwrap();
+    maintenance.collect(lease, &plan).unwrap();
     assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), state);
 }
 
