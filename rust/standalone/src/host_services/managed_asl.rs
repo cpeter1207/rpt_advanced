@@ -244,33 +244,60 @@ mod tests {
                 unsafe { OPERATIONS.observe.unwrap()(context, &identity(local), &mut state) };
             (result, state)
         };
-        let witness = |listener: &TcpListener| {
-            wait_for("registrar did not attempt its HTTPS connection", || {
-                match listener.accept() {
-                    // Closing the loopback stream makes the real HTTPS attempt fail.
+        let connect = |listener: &TcpListener| {
+            let mut connection = None;
+            wait_for(
+                "registrar did not attempt its HTTPS connection",
+                || match listener.accept() {
                     Ok((stream, _)) => {
-                        drop(stream);
+                        connection = Some(stream);
                         true
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => false,
                     Err(error) => panic!("registrar witness failed: {error}"),
-                }
-            });
+                },
+            );
+            connection.unwrap()
+        };
+        let witness = |listener: &TcpListener| {
+            // Closing the loopback stream makes the real HTTPS attempt fail.
+            drop(connect(listener));
             wait_for("published registrar did not report Retry", || {
                 observe() == (0, 4)
             });
+        };
+        let shared = &host.context.asl.as_ref().unwrap().shared;
+        let wait_pending = |token, phase| {
+            assert_eq!(
+                unsafe { OPERATIONS.step.unwrap()(context, token, phase) },
+                1
+            );
+            wait_for(
+                "registrar withdrawal did not defer the native phase",
+                || shared.lock().pending.as_ref().and_then(|p| p.reply) == Some((phase, 1)),
+            );
+            assert_eq!(observe(), (0, 5));
         };
 
         let first = prepare_registrar(0, 1, &incumbent, [3; 16]);
         drop(reserved);
         step(first, &[1, 2, 4]);
+        let incumbent_stream = connect(&incumbent);
+        assert_eq!(observe(), (0, 2));
+        let interrupted = prepare_registrar(1, 2, &candidate, [4; 16]);
+        // HTTPS is still in flight when apply withdraws the published owner.
+        wait_pending(interrupted, 1);
+        wait_pending(interrupted, 3);
+        drop(incumbent_stream);
+        step(interrupted, &[3, 4]);
         witness(&incumbent);
-        let replacement = prepare_registrar(1, 2, &candidate, [4; 16]);
+
+        let replacement = prepare_registrar(1, 3, &candidate, [4; 16]);
         step(replacement, &[1, 2]);
         witness(&candidate);
         step(replacement, &[3, 4]);
         witness(&incumbent);
-        step(prepare(1, 3, &[]), &[1, 2, 4]);
+        step(prepare(1, 4, &[]), &[1, 2, 4]);
         assert_eq!(observe(), (-1, 0));
         assert!(host.join_asl());
     }
