@@ -4488,6 +4488,70 @@ fn disabled_echo_announcements_do_not_queue_audio_or_suppress_ordinary_links() {
 }
 
 #[test]
+fn terminal_link_dial_feedback_is_local_and_expires_on_new_peer_audio() {
+    for interrupted in [false, true] {
+        let mut runtime = link_notice_runtime(
+            link_event_configuration(&[(PORT, "north", 1000), (SECOND, "east", 2000)], &[]),
+            Arc::new(AtomicBool::new(false)),
+        );
+        runtime
+            .queue_link_dial_result(PORT, crate::messages::OperationResult::Failed)
+            .unwrap();
+
+        for local in [PORT, SECOND] {
+            let (_, mut tx) = runtime.node(local).unwrap().register_audio().unwrap();
+            let mut guard = tx.acquire().unwrap();
+            let controller = &mut guard.state().controller;
+            if interrupted {
+                controller.process_audio(false, true, &[], &mut [0.0; 48]);
+            }
+            let mut audio = vec![0.0; 12_016];
+            controller.process_audio(false, false, &[], &mut audio);
+            let heard = audio.iter().filter(|&&sample| sample != 0.0).count();
+            assert_eq!(heard, if local == PORT && !interrupted { 4 } else { 0 });
+        }
+        assert!(runtime.stop(0));
+    }
+}
+
+#[test]
+fn superseded_phone_dial_feedback_stays_silent_on_rf() {
+    let mut runtime = link_notice_runtime(
+        station_fixture::single_port(true),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let current = Arc::new(AtomicBool::new(true));
+    let request = Arc::clone(&current);
+    runtime
+        .queue_phone_dial_failure(PORT, 486, move || request.load(Ordering::Acquire))
+        .unwrap();
+    current.store(false, Ordering::Release);
+    assert_eq!(
+        runtime.queue_phone_dial_failure(PORT, 486, || false),
+        Err(RuntimeError::Rejected)
+    );
+
+    let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+    let mut audio = vec![0.0; 12_016];
+    tx.acquire()
+        .unwrap()
+        .state()
+        .controller
+        .process_audio(false, false, &[], &mut audio);
+    assert!(audio.iter().all(|&sample| sample == 0.0));
+    runtime
+        .queue_phone_dial_failure(PORT, 486, || true)
+        .unwrap();
+    tx.acquire()
+        .unwrap()
+        .state()
+        .controller
+        .process_audio(false, false, &[], &mut audio);
+    assert_eq!(audio.iter().filter(|&&sample| sample != 0.0).count(), 4);
+    assert!(runtime.stop(0));
+}
+
+#[test]
 fn peer_audio_cancels_only_the_originating_radio_link_confirmation() {
     let mut runtime = link_notice_runtime(
         link_event_configuration(&[(PORT, "north", 1000), (SECOND, "east", 2000)], &[]),
@@ -8859,6 +8923,66 @@ fn dispatch_operator_phone_dial_and_hangup_preserve_their_own_authority() {
     runtime.peer_detached(PORT, "2000", 1007);
     assert!(runtime.stop(1007));
     assert!(!permit.current(Some(1007)));
+}
+
+#[test]
+fn authenticated_phone_message_feedback_returns_pcm_only_to_its_caller() {
+    use crate::{
+        audio::PcmRead,
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+        runtime::{dtmf::DigitOutcome, links::LinkEffect},
+    };
+    let spoken = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({"mappings":{"notice":{"command":"A","action":"message","message":"{ notice }","destination":"local","protected":false}}}),
+        &[(
+            "message",
+            "notice",
+            json!({"locales":{"en-US":{"text":"Private notice.","tts":"Private notice.","morse":"NOTICE"}}}),
+        )],
+        &CapturingMedia(spoken.clone()),
+    );
+    let source = PhoneSource::new(
+        PhoneAccountId::new("voice").unwrap(),
+        1,
+        PhoneCallId::new([19; 16]).unwrap(),
+        1,
+        1,
+    )
+    .unwrap();
+    let caller = PeerSignals::for_reverse_phone(source.clone());
+    assert!(caller.authenticate_phone());
+    let reply = caller.reply_target();
+    let links = runtime.node(PORT).unwrap().links();
+    assert!(
+        links
+            .phone_digit(&source, 'A', 1000, reply.clone())
+            .is_none()
+    );
+    let Some(DigitOutcome::Mapped(input)) = links.phone_digit(&source, '#', 1000, reply.clone())
+    else {
+        panic!("expected the caller's configured message command");
+    };
+    let LinkEffect::PrivatePhoneMedia(target, mut stream) =
+        runtime.dispatch_mapping(PORT, input, clock()).unwrap()
+    else {
+        panic!("expected a private message stream");
+    };
+    assert_eq!(target, reply);
+    assert_eq!(*spoken.lock().unwrap(), ["Private notice."]);
+    let mut private = [0.0; 960];
+    assert_eq!(stream.render(&mut private), PcmRead::Samples(960));
+    assert!(private.iter().all(|&sample| sample == 0.25));
+    let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+    let mut rf = vec![0.0; 12_016];
+    tx.acquire()
+        .unwrap()
+        .state()
+        .controller
+        .process_audio(false, false, &[], &mut rf);
+    assert!(rf.iter().all(|&sample| sample == 0.0));
+    assert!(runtime.stop(0));
 }
 
 #[test]
