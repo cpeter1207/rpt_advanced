@@ -276,12 +276,10 @@ impl Ticket {
     pub(super) fn take_ready(&mut self) -> Result<bool, MediaError> {
         let mut state = self.shared.state.lock().unwrap();
         let pos = state.index(self.id);
-        if !matches!(state.jobs[pos].phase, Phase::Ready(_)) {
+        let phase = std::mem::replace(&mut state.jobs[pos].phase, Phase::Active);
+        let Phase::Ready(result) = phase else {
+            state.jobs[pos].phase = phase;
             return Ok(false);
-        }
-        let Phase::Ready(result) = std::mem::replace(&mut state.jobs[pos].phase, Phase::Active)
-        else {
-            unreachable!()
         };
         self.stream = Some(result?);
         Ok(true)
