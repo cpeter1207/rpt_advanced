@@ -673,6 +673,33 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
     assert_eq!(persisted.headers["etag"], saved.headers["etag"]);
     assert_eq!(persisted.body, saved.body);
 
+    let session = format!("{collection}5536ca71-4894-46cb-8280-6e3c4e71a45d/");
+    let updates = runtime.preview_updates.lock().unwrap().len();
+    assert_eq!(edit("PUT", &session, fresh, Some(&draft)).code, 201);
+    assert_eq!(edit("PUT", &session, fresh, Some(&draft)).code, 412);
+    let mut fields = saved.body["configuration"].clone();
+    fields["input_gain_db"] = json!(-2);
+    let committed = client.edit("PUT", &section, Some(&json!({"configuration":fields})));
+    assert_eq!(committed.code, 202, "{}", committed.body);
+    client.ready();
+    assert_eq!(edit("GET", &session, None, None).code, 404);
+    assert_eq!(
+        &runtime.preview_updates.lock().unwrap()[updates..],
+        &[true, false]
+    );
+    assert_eq!(client.get(&section).body["configuration"], fields);
+    let restored = client.edit(
+        "PUT",
+        &section,
+        Some(&json!({"configuration":saved.body["configuration"]})),
+    );
+    assert_eq!(restored.code, 202, "{}", restored.body);
+    client.ready();
+    assert_eq!(
+        client.get(&section).body["configuration"],
+        saved.body["configuration"]
+    );
+
     // Removing a port override in preview must inherit the site's disabled
     // preemphasis while retaining the rest of the port's authored TX graph.
     let tx = format!("{port}tx/audio/");
