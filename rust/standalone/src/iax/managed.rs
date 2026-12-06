@@ -699,6 +699,7 @@ mod tests {
         listeners.finish(number(2)).unwrap();
         listeners.finish(number(2)).unwrap();
         assert_eq!(listeners.finish(number(1)), Err(IaxError::Operation));
+        assert_eq!(listeners.reverse(number(2)), Err(IaxError::Operation));
         assert_eq!(listeners.sockets.len(), 1);
         assert!(UdpSocket::bind(address).is_err());
 
@@ -723,27 +724,80 @@ mod tests {
             listeners.prepare(Some(number(2)), number(3), &[a, c]),
             Err(IaxError::Operation)
         );
+        for conflict in [
+            Authority { wire: a.wire, ..c },
+            Authority {
+                station: a.station,
+                ..c
+            },
+            Authority {
+                account: a.account,
+                ..c
+            },
+        ] {
+            assert_eq!(
+                listeners.prepare(Some(number(2)), number(4), &[a, b, conflict]),
+                Err(IaxError::InvalidParameters)
+            );
+            assert_eq!(listeners.basis(), Some(number(2)));
+            assert_eq!(listeners.authority(a.port, a.wire), Some(a));
+        }
+
+        // Bind a provisional socket before reaching a second, occupied endpoint.
+        let mut reserved = [reserve(), reserve()];
+        reserved.sort_by_key(|socket| socket.local_addr().unwrap().port());
+        let [spare, blocked] = reserved;
+        let spare_address = spare.local_addr().unwrap();
+        let provisional = account(3, spare_address.port().try_into().unwrap());
+        let unavailable = account(4, blocked.local_addr().unwrap().port().try_into().unwrap());
+        listeners
+            .prepare(
+                Some(number(2)),
+                number(4),
+                &[a, b, provisional, unavailable],
+            )
+            .unwrap();
+        assert_eq!(listeners.finish(number(2)), Err(IaxError::Operation));
+        drop(spare);
+        assert!(listeners.apply(number(4), &client, |_| Ok(())).is_err());
+        assert!(
+            UdpSocket::bind(spare_address).is_err(),
+            "provisional IAX owner bound the socket"
+        );
+        assert_eq!(
+            listeners.authority(provisional.port, provisional.wire),
+            None
+        );
+
+        listeners.reverse(number(4)).unwrap();
+        assert_eq!(listeners.reverse(number(2)), Err(IaxError::Operation));
+        drop(UdpSocket::bind(spare_address).unwrap());
+        assert!(UdpSocket::bind(address).is_err());
+        assert_eq!(listeners.basis(), Some(number(2)));
+        assert_eq!(listeners.authority(b.port, b.wire), Some(b));
+        check_wire(&mut listeners, client.clone(), b, None);
+
         let changed = Authority {
             account: [99; 16],
-            generation: number(4),
+            generation: number(5),
             ..a
         };
         listeners
-            .prepare(Some(number(2)), number(4), &[changed])
+            .prepare(Some(number(2)), number(5), &[changed])
             .unwrap();
-        listeners.apply(number(4), &client, |_| Ok(())).unwrap();
-        listeners.publish(number(4)).unwrap();
-        listeners.finish(number(4)).unwrap();
+        listeners.apply(number(5), &client, |_| Ok(())).unwrap();
+        listeners.publish(number(5)).unwrap();
+        listeners.finish(number(5)).unwrap();
         assert_ne!(listeners.authority(a.port, a.wire), Some(a));
         assert_eq!(
             listeners.authority(changed.port, changed.wire),
             Some(changed)
         );
         assert!(UdpSocket::bind(address).is_err());
-        listeners.prepare(Some(number(4)), number(5), &[]).unwrap();
-        listeners.apply(number(5), &client, |_| Ok(())).unwrap();
-        listeners.publish(number(5)).unwrap();
-        listeners.finish(number(5)).unwrap();
+        listeners.prepare(Some(number(5)), number(6), &[]).unwrap();
+        listeners.apply(number(6), &client, |_| Ok(())).unwrap();
+        listeners.publish(number(6)).unwrap();
+        listeners.finish(number(6)).unwrap();
         drop(UdpSocket::bind(address).unwrap());
     }
 
