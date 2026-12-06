@@ -4,16 +4,20 @@ mod digest;
 #[path = "support/sip_registrar.rs"]
 mod registrar;
 use rptadv_private_phone_host::{
+    abi,
     phone::{AccountRow, PreparedAccount, Protocol},
     selection::{NativePaths, PhoneHost},
 };
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     path::PathBuf,
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
+
+const PORT: [u8; 16] = [1; 16];
+const ACCOUNT: [u8; 16] = [2; 16];
 
 #[test]
 fn shared_account_worker_requires_regack_and_withdraws_the_exact_authenticated_socket() {
@@ -21,7 +25,7 @@ fn shared_account_worker_requires_regack_and_withdraws_the_exact_authenticated_s
 }
 
 #[test]
-fn shared_account_worker_registers_and_withdraws_native_ipv6_loopback() {
+fn shared_account_worker_registers_dials_and_withdraws_on_native_ipv6_loopback() {
     let server = match UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
         Ok(server) => server,
         Err(error)
@@ -58,8 +62,6 @@ fn verify_registration(server: UdpSocket) {
         },
         Arc::new(|_| panic!("unoffered incoming call")),
     );
-    const PORT: [u8; 16] = [1; 16];
-    const ACCOUNT: [u8; 16] = [2; 16];
     let account = |jitter_ms, credential: &[u8]| {
         PreparedAccount::copy(AccountRow {
             port_id: PORT,
@@ -140,6 +142,9 @@ fn verify_registration(server: UdpSocket) {
     }
     owner.release(changed).unwrap();
     assert_eq!(owner.observe(&PORT, &ACCOUNT, 7).unwrap(), 2);
+    if remote.is_ipv6() {
+        verify_ipv6_dialog(&owner, &server, source);
+    }
     let withdraw = owner.prepare(vec![]).unwrap();
     assert!(!owner.drive(withdraw, false).unwrap());
     let (release, original) = registrar::receive_register(&server, &mut input).unwrap();
@@ -156,4 +161,109 @@ fn verify_registration(server: UdpSocket) {
         assert!(Instant::now() < limit);
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Complete a real SIP dialog and prove the negotiated IPv6 socket carries encoded audio.
+fn verify_ipv6_dialog(owner: &PhoneHost, server: &UdpSocket, contact: SocketAddr) {
+    use registrar::{header, receive_register, response};
+    use webrtc_util::marshal::Unmarshal;
+
+    let media = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    media
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let mut dial = owner.begin_dial(PORT, ACCOUNT, 7, "741").unwrap();
+    assert!(dial.poll(owner).unwrap().is_none());
+    let mut wire = [0; 8192];
+    let (invite, source) = receive_register(server, &mut wire).unwrap();
+    assert!(invite.starts_with("INVITE sip:741@"));
+    assert_eq!(source, contact);
+    assert!(invite.lines().any(|line| line == "c=IN IP6 ::1"));
+    let offered_port: u16 = invite
+        .lines()
+        .find_map(|line| line.strip_prefix("m=audio "))
+        .and_then(|media| media.split_whitespace().next())
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let answer = format!(
+        concat!(
+            "v=0\r\no=test 1 1 IN IP6 ::1\r\ns=private\r\nc=IN IP6 ::1\r\nt=0 0\r\n",
+            "m=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n"
+        ),
+        media.local_addr().unwrap().port()
+    );
+    let authority = server.local_addr().unwrap();
+    let body = format!(
+        "Contact: <sip:recipient@{authority}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{answer}",
+        answer.len()
+    );
+    let accepted = response(&invite, 200, false).replace("Content-Length: 0\r\n\r\n", &body);
+    server.send_to(accepted.as_bytes(), contact).unwrap();
+    let (ack, source) = receive_register(server, &mut wire).unwrap();
+    assert!(ack.starts_with("ACK "));
+    assert_eq!(source, contact);
+    let dialog = header(&invite, "Call-ID");
+    assert_eq!(header(&ack, "Call-ID"), dialog);
+
+    let limit = Instant::now() + Duration::from_secs(4);
+    let call = loop {
+        if let Some(call) = dial.poll(owner).unwrap() {
+            break call;
+        }
+        assert!(Instant::now() < limit, "IPv6 SIP answer did not settle");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(call.source(), authority);
+    while !call.established() {
+        assert!(Instant::now() < limit, "IPv6 SIP ACK did not settle");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(call.rate(), 8000);
+
+    // A newly attached transport starts its own transmit epoch before encoding.
+    call.reset_encoder().unwrap();
+    let mut encoded = [0; 160];
+    // SAFETY: the native result is an initialized scalar record.
+    let mut result: abi::rptadv_codec_encode_result_v1 = unsafe { std::mem::zeroed() };
+    result.struct_size = std::mem::size_of_val(&result) as u32;
+    assert_eq!(
+        call.prepare(&[0.25; 160], &mut encoded, 0, &mut result)
+            .unwrap(),
+        0
+    );
+    assert_eq!(result.consumed_frames, 160);
+    assert_eq!((result.packet_frames, result.encoded_bytes), (160, 160));
+    let stamp = call.elapsed_ms().unwrap();
+    let deadline = stamp.saturating_add(200);
+    loop {
+        assert!(Instant::now() < limit, "IPv6 RTP send did not settle");
+        match call
+            .send(&encoded, result.packet_frames, stamp, deadline)
+            .unwrap()
+        {
+            0 => break,
+            1 => thread::sleep(Duration::from_millis(5)),
+            status => panic!("IPv6 RTP send failed: {status}"),
+        }
+    }
+    let (length, source) = media.recv_from(&mut wire).unwrap();
+    assert_eq!(
+        source,
+        SocketAddr::from((Ipv6Addr::LOCALHOST, offered_port))
+    );
+    let mut payload = &wire[..length];
+    let rtp = rtp::header::Header::unmarshal(&mut payload).unwrap();
+    assert_eq!(rtp.payload_type, 0);
+    assert_eq!(payload, &encoded);
+
+    drop(call);
+    let (bye, source) = receive_register(server, &mut wire).unwrap();
+    assert!(bye.starts_with("BYE "));
+    assert_eq!(source, contact);
+    assert_eq!(header(&bye, "Call-ID"), dialog);
+    server
+        .send_to(response(&bye, 200, false).as_bytes(), contact)
+        .unwrap();
 }
