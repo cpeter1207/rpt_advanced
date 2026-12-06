@@ -1120,6 +1120,88 @@ fn fix1_restore_preflights_full_selected_graph_path_and_byte_union() {
 }
 
 #[test]
+fn restore_replans_after_receiver_limits_tighten() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "restore_replans_after_receiver_limits_tighten"
+    )) {
+        return;
+    }
+    let key = KeyId::new("example").unwrap();
+    let store = STORE.parse().unwrap();
+    let (_source, source) = fix1_public("backup-one");
+    let (destination, receiver) = fix1_public("target-one");
+    let guard = receiver.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let previous = tx.inspect().unwrap();
+    let selector = guard.read_state(LIMITS.max_file_bytes).unwrap();
+    let inventory = guard.discover_artifacts(LIMITS).unwrap();
+    let working = digest(&tx.inventory().unwrap());
+    let path = destination.0.join("working/site/metadata.json");
+    let original = fs::read(&path).unwrap();
+    let lease = receiver.provisioning_writer_lease().unwrap();
+    let plan = Maintenance::new(&guard, store, LIMITS)
+        .prepare_restore(
+            lease,
+            fix1_capture(&source),
+            Some(previous.digest),
+            working,
+            &key,
+        )
+        .unwrap();
+
+    let narrowed = CaptureLimits {
+        max_paths: LIMITS.max_paths - 1,
+        max_path_bytes: LIMITS.max_path_bytes - 1,
+        max_file_bytes: LIMITS.max_file_bytes - 1,
+        max_total_bytes: LIMITS.max_total_bytes - 1,
+    };
+    for limits in [
+        CaptureLimits {
+            max_paths: narrowed.max_paths,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_path_bytes: narrowed.max_path_bytes,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_file_bytes: narrowed.max_file_bytes,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_total_bytes: narrowed.max_total_bytes,
+            ..LIMITS
+        },
+    ] {
+        assert_eq!(
+            Maintenance::new(&guard, store, limits)
+                .restore(lease, &plan)
+                .err(),
+            Some(MaintenanceError::Limits)
+        );
+        assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
+        assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    let source_guard = source.try_edit().unwrap();
+    let backup = Maintenance::new(&source_guard, store, narrowed)
+        .capture()
+        .unwrap();
+    let maintenance = Maintenance::new(&guard, store, narrowed);
+    let new_plan = maintenance
+        .prepare_restore(lease, backup, Some(previous.digest), working, &key)
+        .unwrap();
+    let restored = maintenance.restore(lease, &new_plan).unwrap();
+    assert_ne!(restored.desired.revision, previous.state.desired.revision);
+    assert_eq!(restored.last_known_good, previous.state.last_known_good);
+    assert_eq!(restored.activation, Activation::Pending);
+    assert!(restored.journal.is_none());
+    assert_eq!(fs::read(&path).unwrap(), prepared("backup-one").1);
+}
+
+#[test]
 fn fix1_restore_carries_pending_port_directory_retirements() {
     if fix1_keys(
         "configuration_transaction::tests::private::maintenance::fix1_restore_carries_pending_port_directory_retirements",
