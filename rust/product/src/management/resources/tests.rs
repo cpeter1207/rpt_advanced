@@ -162,6 +162,66 @@ fn resource_clock_and_cgroup_mount_resolution_preserve_meaning() {
 }
 
 #[test]
+fn service_memory_distinguishes_an_unlimited_root_from_an_unreadable_hierarchy() {
+    struct CgroupTree(PathBuf);
+    impl Drop for CgroupTree {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    let nonce = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+    let path = std::env::temp_dir().join(format!("rptadv-memory-{nonce}"));
+    fs::create_dir(&path).unwrap();
+    let tree = CgroupTree(path);
+    let parent = tree.0.join("slice");
+    let leaf = parent.join("controller");
+    fs::create_dir_all(&leaf).unwrap();
+    let root_limit = tree.0.join("memory.max");
+    let parent_limit = parent.join("memory.max");
+    let leaf_limit = leaf.join("memory.max");
+    fs::write(leaf.join("memory.current"), "64\n").unwrap();
+    fs::write(&leaf_limit, "256\n").unwrap();
+    fs::write(&parent_limit, "128\n").unwrap();
+
+    let mut sampler = ResourceSampler::default();
+    let mut observe = |now_ms, bytes, quality| {
+        let (service_current, service_limit) = read_cgroup_memory(&tree.0, &leaf);
+        let counters = Counters {
+            service_current,
+            service_limit,
+            ..Counters::default()
+        };
+        assert_eq!(
+            sample(&mut sampler, now_ms, counters)["memory"]["service"],
+            serde_json::json!({
+                "current_bytes": "64",
+                "quality": "valid",
+                "limit_bytes": bytes,
+                "limit_quality": quality,
+            })
+        );
+    };
+
+    // A cgroup2 root can omit the controller file entirely.
+    observe(1000, Some("128"), "valid");
+    fs::write(&leaf_limit, "max\n").unwrap();
+    fs::write(&parent_limit, "max\n").unwrap();
+    observe(2000, None, "valid");
+
+    fs::remove_file(&parent_limit).unwrap();
+    observe(3000, None, "unavailable");
+    fs::write(&parent_limit, "max\n").unwrap();
+
+    // A different I/O error at the root provides no limit information.
+    fs::create_dir(&root_limit).unwrap();
+    observe(4000, None, "unavailable");
+    fs::remove_dir(&root_limit).unwrap();
+    fs::write(&root_limit, "96\n").unwrap();
+    observe(5000, Some("96"), "valid");
+}
+
+#[test]
 fn observer_reads_counters_at_most_once_per_second() {
     let mut sampler = ResourceSampler::default();
     assert!(sampler.poll(20, || None).is_some());

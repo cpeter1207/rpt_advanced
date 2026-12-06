@@ -444,10 +444,14 @@ fn cgroup_memory() -> Option<CgroupMemory> {
     let membership = fs::read_to_string("/proc/self/cgroup").ok()?;
     let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
     let (mount, leaf) = cgroup_location(&membership, &mounts)?;
+    Some(read_cgroup_memory(&mount, &leaf))
+}
+
+fn read_cgroup_memory(mount: &Path, leaf: &Path) -> CgroupMemory {
     let current = number(&leaf.join("memory.current"));
     let limits: Vec<_> = leaf
         .ancestors()
-        .take_while(|group| group.starts_with(&mount))
+        .take_while(|group| group.starts_with(mount))
         .map(|group| match fs::read_to_string(group.join("memory.max")) {
             Ok(value) => Some(value),
             Err(error) if group == mount && error.kind() == std::io::ErrorKind::NotFound => {
@@ -456,10 +460,10 @@ fn cgroup_memory() -> Option<CgroupMemory> {
             Err(_) => None,
         })
         .collect();
-    Some((
+    (
         current,
         effective_memory_limit(limits.iter().map(Option::as_deref)),
-    ))
+    )
 }
 
 fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
