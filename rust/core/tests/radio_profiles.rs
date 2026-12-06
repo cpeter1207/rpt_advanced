@@ -195,6 +195,95 @@ fn named_scans_inherit_members_and_keep_priority_and_dwell_with_their_owner() {
 }
 
 #[test]
+fn invalid_scan_members_and_names_leave_the_inherited_scan_available() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    let memory = json!({"frequency":146.52,"mode":"FM",
+        "offset":{"enabled":false,"direction":"plus","frequency":0},
+        "rx_ctcss":{"enabled":false,"frequency":100},"tx_ctcss":{"enabled":false,"frequency":100}});
+    for members in [json!([0]), json!([u64::from(u32::MAX) + 1]), json!("one")] {
+        let local = json!({
+            "primary":{"members":members},
+            "":{"selector":8,"members":[1]},
+            "bad:name":{"selector":9,"members":[1]},
+            "two words":{"selector":10,"members":[1]},
+        });
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::Memories,
+                    Some(json!({"entries":[memory.clone()]})),
+                ),
+                (
+                    false,
+                    Kind::ScanLists,
+                    Some(json!({"primary":{"selector":7,"members":[1]}})),
+                ),
+                (true, Kind::ScanLists, Some(local)),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let scans = &profiles.port(id(2)).unwrap().scan_lists;
+                assert_eq!(scans.len(), 1);
+                assert_eq!(scans["primary"].selector, 7);
+                assert_eq!(scans["primary"].members, [1]);
+                assert!(profiles.warnings().iter().any(|w| w.resource.id == id(5)
+                    && w.warning == ResourceWarning::InvalidValue("members")));
+                assert_eq!(
+                    profiles
+                        .warnings()
+                        .iter()
+                        .filter(|w| w.resource.id == id(5)
+                            && w.warning == ResourceWarning::InvalidValue("scan_lists"))
+                        .count(),
+                    3
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn a_port_scan_cannot_repeat_an_inherited_scan_selector() {
+    let memory = json!({"frequency":146.52,"mode":"FM",
+        "offset":{"enabled":false,"direction":"plus","frequency":0},
+        "rx_ctcss":{"enabled":false,"frequency":100},"tx_ctcss":{"enabled":false,"frequency":100}});
+    for selector in [7, 8] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::Memories,
+                    Some(json!({"entries":[memory.clone()]})),
+                ),
+                (
+                    false,
+                    Kind::ScanLists,
+                    Some(json!({"a":{"selector":7,"members":[1]}})),
+                ),
+                (
+                    true,
+                    Kind::ScanLists,
+                    Some(json!({"b":{"selector":selector,"members":[1]}})),
+                ),
+            ],
+            |candidate| {
+                let resolved = candidate.resolve_radio_profiles();
+                if selector == 7 {
+                    let failure = resolved.unwrap_err();
+                    assert_eq!((failure.resource.id, failure.field), (id(5), "selector"));
+                } else {
+                    let profiles = resolved.unwrap();
+                    let scans = &profiles.port(id(2)).unwrap().scan_lists;
+                    assert_eq!((scans["a"].selector, scans["b"].selector), (7, 8));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn port_scan_members_resolve_the_site_priority_after_an_invalid_override() {
     use rpt_advanced_core::config::resources::ResourceWarning;
     let memory = json!({"frequency":146.52,"mode":"FM",
