@@ -71,6 +71,7 @@ fn authenticated_review_regressions() {
         "managed-maintenance",
         "managed-offline-first",
         "managed-backup-first",
+        "managed-migrate-radio-interface",
         "public-pending-backup",
         "station-keyboard",
         "station-serial",
@@ -1583,10 +1584,62 @@ fn poll(client: &Client<'_>, fixture: &Fixture, rt: &RuntimeFixture) {
     assert_eq!(count(), after);
 }
 
-/// A read-only backup has already released its edit guard when the sole cold-start runs.
-fn first_cold_start_after_backup(fixture: &Fixture) {
+/// Cold start retains the selected generation or adopts the canonical radio interface in its place.
+fn first_cold_start_after_backup(fixture: &Fixture, migrate: bool) {
+    use crate::management::graph::{Graph, fresh};
+    use rpt_advanced_core::config::resources::PortKey;
+
     let reader = WorkingFiles::open(&fixture.0).unwrap();
     let guard = reader.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let selected = tx.inspect().unwrap();
+    let interface = migrate.then(|| {
+        let mut graph = Graph::selected(&selected.desired);
+        let port = graph
+            .create(
+                ResourceScope::Site(SITE.parse().unwrap()),
+                ResourceKind::Metadata,
+                Some(PortKey::new("legacy port")),
+            )
+            .unwrap();
+        graph
+            .replace(
+                port,
+                json!({"name":"Legacy port","inherit_from":"site","enabled":false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let interface = graph
+            .ensure_section(ResourceScope::Port(port.id), ResourceKind::Interface)
+            .unwrap();
+        graph
+            .replace(
+                interface,
+                json!({"audio":{"backend":"sound_chip","device_identifier":"fixture radio"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let legacy = graph.manifest(fresh().unwrap()).unwrap();
+        tx.commit(
+            Admission::Save {
+                state: selected.digest,
+            },
+            &tx.inventory().unwrap(),
+            &legacy,
+            &graph.changed(),
+            fresh().unwrap(),
+        )
+        .unwrap();
+        tx.reconcile().unwrap();
+        tx.record_activation(&tx.inspect().unwrap(), Activation::Confirmed)
+            .unwrap();
+        interface.id
+    });
+    let before = tx.inspect().unwrap().state.desired;
     let store = fixture.managed_store().unwrap();
     drop(guard);
     let runtime = Arc::new(RuntimeFixture::default());
@@ -1604,7 +1657,33 @@ fn first_cold_start_after_backup(fixture: &Fixture) {
         1,
         "released backup edit guard prevented the first cold-start adoption"
     );
-    assert_eq!(runtime.observed().active_revision.as_deref(), Some("first"));
+    let guard = reader.try_edit().unwrap();
+    let after = Transaction::new(&guard, LIMITS).inspect().unwrap();
+    assert_eq!(after.status, StartupStatus::Ready);
+    assert_eq!(after.state.activation, Activation::Confirmed);
+    assert_eq!(
+        runtime.observed().active_revision.as_deref(),
+        Some(after.state.desired.revision.as_str())
+    );
+    if let Some(interface) = interface {
+        assert_ne!(after.state.desired, before);
+        assert_eq!(
+            after.state.last_known_good.as_ref(),
+            Some(&after.state.desired)
+        );
+        let (_, envelope) = after
+            .desired
+            .verified_objects()
+            .find(|(id, _)| *id == interface)
+            .unwrap();
+        let fields: Value = serde_json::from_slice(envelope).unwrap();
+        assert_eq!(
+            fields["configuration"]["audio"],
+            json!({"backend":"radio_interface","device_identifier":"fixture radio"})
+        );
+    } else {
+        assert_eq!(after.state.desired, before);
+    }
     assert!(!fixture.0.join("operations.json").exists());
 }
 
@@ -1753,7 +1832,9 @@ pub(super) fn run(
             native::managed_phone_dial::run(&scenario, case)
         }
         "standalone-managed-phone-incoming" => native::managed_phone_incoming::run(&scenario),
-        "managed-backup-first" => first_cold_start_after_backup(fixture),
+        "managed-backup-first" | "managed-migrate-radio-interface" => {
+            first_cold_start_after_backup(fixture, case == "managed-migrate-radio-interface")
+        }
         "public-pending-backup" => public_pending_after_backup(&mut scenario),
         "standalone-managed-phone-prompt-clock"
         | "standalone-managed-phone-login-timers"
