@@ -370,6 +370,204 @@ mod tests {
     use super::*;
 
     #[test]
+    fn negotiated_calls_release_cancelled_and_refused_peer_ownership() {
+        use std::{
+            net::{Ipv4Addr, UdpSocket},
+            sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
+            time::Instant,
+        };
+
+        const CALLER: u64 = 716701;
+        const RECEIVER: u64 = 716702;
+        static CANCEL_ON_OFFER: AtomicBool = AtomicBool::new(true);
+        static CURRENT: AtomicBool = AtomicBool::new(true);
+        static ACCEPTED: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+
+        fn take_accepted() -> Option<Box<PeerHandle>> {
+            let peer = ACCEPTED.swap(ptr::null_mut(), Ordering::AcqRel);
+            // SAFETY: a successful completion transfers exactly one owned wrapper into the slot.
+            (!peer.is_null()).then(|| unsafe { Box::from_raw(peer.cast::<PeerHandle>()) })
+        }
+
+        struct AcceptedCleanup;
+        impl Drop for AcceptedCleanup {
+            fn drop(&mut self) {
+                drop(take_accepted());
+            }
+        }
+
+        unsafe extern "C" fn authorize(
+            identity: *const abi::rptadv_asl_identity_v1,
+            remote: abi::rptadv_peer_bytes_v1,
+            source: abi::rptadv_peer_bytes_v1,
+            proof: *mut *mut c_void,
+        ) -> i32 {
+            if unsafe { (*identity).wire } != RECEIVER
+                || unsafe { text(remote) } != Some("716701")
+                || unsafe { text(source) } != Some("127.0.0.1")
+            {
+                return -1;
+            }
+            if CANCEL_ON_OFFER.swap(false, Ordering::AcqRel) {
+                CURRENT.store(false, Ordering::Release);
+            }
+            // SAFETY: the admission callback supplies one writable proof slot.
+            unsafe { proof.write(ptr::dangling_mut::<u8>().cast()) };
+            0
+        }
+
+        unsafe extern "C" fn complete(_: *mut c_void, peer: *mut c_void) -> i32 {
+            if peer.is_null() {
+                return 0;
+            }
+            // A busy recipient cannot retain a second call. The frontend keeps ownership.
+            let retained = ACCEPTED
+                .compare_exchange(ptr::null_mut(), peer, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+            COMPLETED.fetch_add(1, Ordering::Release);
+            i32::from(!retained)
+        }
+
+        unsafe extern "C" fn current(_: *mut c_void) -> u32 {
+            u32::from(CURRENT.load(Ordering::Acquire))
+        }
+
+        fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{description}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let _cleanup = AcceptedCleanup;
+        let reserved = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = reserved.local_addr().unwrap();
+        let mut host = HostServicesOwner::new(None).unwrap();
+        host.install_asl().unwrap();
+        let context = host.descriptor().context;
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(authorize),
+            complete: Some(complete),
+        };
+        let account = |wire, station, account| abi::rptadv_asl_account_v2 {
+            struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
+            abi_version: 2,
+            id: identity(Authority {
+                station: [station; 16],
+                account: [account; 16],
+                wire: NonZeroU64::new(wire).unwrap(),
+                port: NonZeroU16::new(address.port()).unwrap(),
+                generation: NonZeroU64::MIN,
+            }),
+            jitter_min_ms: 20,
+            jitter_initial_ms: 40,
+            jitter_max_ms: 100,
+            registration_interval_s: 0,
+            registration_url: span(""),
+            record_version: [0; 16],
+            registration_credential: span(""),
+            admission_changed: 0,
+            jitter_authored: 0,
+        };
+        let rows = [account(CALLER, 1, 2), account(RECEIVER, 3, 4)];
+        let policies = [CALLER, RECEIVER].map(|local_node| abi::rptadv_asl_codec_policy_v1 {
+            local_node,
+            remote: span(""),
+            codecs: span("ulaw"),
+        });
+        let publish = |basis, attempt, rows: &[abi::rptadv_asl_account_v2], policies: &[_]| {
+            let mut token = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    OPERATIONS.prepare_with_codecs.unwrap()(
+                        context,
+                        basis,
+                        attempt,
+                        rows.as_ptr(),
+                        rows.len(),
+                        &admission,
+                        policies.as_ptr(),
+                        policies.len(),
+                        &mut token,
+                    )
+                },
+                0
+            );
+            for phase in [1, 2, 4] {
+                wait_for("ASL selection did not finish", || {
+                    let status = unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
+                    assert!(matches!(status, 0 | 1), "phase {phase} returned {status}");
+                    status == 0
+                });
+            }
+        };
+        drop(reserved);
+        publish(0, 1, &rows, &policies);
+        host.open_asl();
+        let endpoint = address.to_string();
+        let dial = || {
+            let mut peer = ptr::null_mut();
+            let status = unsafe {
+                originate(
+                    context,
+                    &rows[0].id,
+                    span("716702"),
+                    span(&endpoint),
+                    960,
+                    Some(current),
+                    ptr::null_mut(),
+                    &mut peer,
+                )
+            };
+            // SAFETY: a non-null result transfers the unique outgoing wrapper.
+            let owned =
+                (!peer.is_null()).then(|| unsafe { Box::from_raw(peer.cast::<PeerHandle>()) });
+            (status, owned)
+        };
+        let completed = |count| {
+            wait_for("recipient did not complete the call", || {
+                COMPLETED.load(Ordering::Acquire) == count
+            });
+        };
+        let (status, outgoing) = dial();
+        assert!(status == -1 && outgoing.is_none());
+        completed(1);
+        drop(take_accepted().unwrap());
+
+        CURRENT.store(true, Ordering::Release);
+        let (status, outgoing) = dial();
+        assert_eq!(status, 0);
+        let outgoing = outgoing.unwrap();
+        completed(2);
+
+        // Call setup may observe the busy recipient before or after reaching the wire.
+        // In either case the declined inbound wrapper must be destroyed by the frontend.
+        drop(dial().1);
+        completed(3);
+        let shared = &host.context.asl.as_ref().unwrap().shared;
+        wait_for("declined peer remained registered", || {
+            shared.lock().peers.entries.len() == 2
+        });
+        let incoming = take_accepted().unwrap();
+        for peer in [outgoing, incoming] {
+            let PeerHandle::Iax(handle) = peer.as_ref() else {
+                panic!("expected the negotiated IAX peer");
+            };
+            assert_eq!(handle.peer.codec().as_deref(), Some("ulaw"));
+            assert_eq!(handle.peer.sample_rate_hz(), 8_000);
+        }
+        publish(1, 2, &[], &[]);
+        let (status, retired) = dial();
+        assert!(status == -1 && retired.is_none());
+        assert!(host.join_asl());
+        drop(UdpSocket::bind(address).unwrap());
+    }
+
+    #[test]
     fn an_attached_peer_keeps_its_last_accepted_playout_delay_on_refusal() {
         unsafe extern "C" fn set_delays(_: *mut c_void, _: u32, initial: u32, _: u32) -> i32 {
             if initial == 70 { -1 } else { 0 }
