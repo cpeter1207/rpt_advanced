@@ -159,6 +159,7 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
             unsafe { fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_contexts\0") }
                 .unwrap();
         assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (2, 1));
+        check_attach_withdrawal(owner.descriptor(), LOCAL);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let code =
@@ -207,6 +208,92 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+fn check_attach_withdrawal(table: &host_abi::rptadv_host_services_v11, local: &str) {
+    use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+
+    struct Withdrawal {
+        context: AtomicPtr<c_void>,
+        calls: AtomicUsize,
+        result: AtomicI32,
+    }
+    unsafe extern "C" fn current(_: *mut c_void) -> u32 {
+        1
+    }
+    unsafe extern "C" fn withdraw(raw: *mut c_void) -> i32 {
+        // SAFETY: the probe and host outlive the inline step and registration cleanup.
+        let probe = unsafe { &*raw.cast::<Withdrawal>() };
+        probe.calls.fetch_add(1, Ordering::Relaxed);
+        // The first shutdown step closes admission and starts asynchronous owner
+        // retirement. It leaves the attach callback free to return its token.
+        let result = unsafe {
+            managed_echo::OPERATIONS.shutdown.unwrap()(probe.context.load(Ordering::Relaxed))
+        };
+        probe.result.store(result, Ordering::Relaxed);
+        0
+    }
+
+    let target = b"EchoLink/4294967295";
+    let mut raw = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            table.peer_dial.unwrap()(
+                table.context,
+                target.as_ptr().cast(),
+                target.len(),
+                local.as_ptr().cast(),
+                local.len(),
+                960,
+                Some(current),
+                ptr::null_mut(),
+                &mut raw,
+            )
+        },
+        0
+    );
+    assert!(!raw.is_null());
+    // SAFETY: the successful dial returned exactly one unique owned peer handle.
+    let peer = unsafe { Box::from_raw(raw.cast::<PeerHandle>()) };
+    let PeerHandle::Echo(echo) = peer.as_ref() else {
+        panic!("expected the selected EchoLink peer");
+    };
+    let mut info: host_abi::rptadv_peer_info_v1 = unsafe { std::mem::zeroed() };
+    info.struct_size = size_of_val(&info) as u32;
+    info.abi_version = 1;
+    let read_peer = |info| unsafe { table.peer_info.unwrap()(table.context, raw, info) };
+    assert_eq!(read_peer(&mut info), 0);
+    assert_eq!(info.account_generation, 4);
+
+    let probe = Withdrawal {
+        context: AtomicPtr::new(table.context),
+        calls: AtomicUsize::new(0),
+        result: AtomicI32::new(-1),
+    };
+    let owners = Arc::strong_count(echo);
+    let attach = || {
+        let mut token = ptr::dangling_mut();
+        // SAFETY: the peer, atomic probe and its host remain live throughout attach and detach.
+        let result = unsafe {
+            table.peer_step_attach.unwrap()(
+                table.context,
+                raw,
+                Some(withdraw),
+                ptr::from_ref(&probe).cast_mut().cast(),
+                &mut token,
+            )
+        };
+        assert!(token.is_null());
+        assert_eq!(result, -1);
+    };
+    attach();
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.result.load(Ordering::Relaxed), 1);
+    assert_eq!(Arc::strong_count(echo), owners);
+    assert_eq!(read_peer(&mut info), -1);
+    attach();
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
+    drop(peer);
 }
 
 #[test]
