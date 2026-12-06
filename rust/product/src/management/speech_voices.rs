@@ -631,6 +631,29 @@ mod tests {
         )
         .unwrap();
 
+        let launcher = root.join("dectalk-piper");
+        let engine = root.join("dectalk/bin/say");
+        let metadata = voices.join("dectalk-en-US.json");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(&launcher, b"").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&engine, b"").unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&metadata, br#"{"audio":{"sample_rate":11025}}"#).unwrap();
+        let dectalk = || {
+            installed_voices(&root, &[&voices])
+                .into_iter()
+                .find(|voice| voice.provider == "dectalk")
+        };
+        assert!(dectalk().is_none());
+
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+        let choice = dectalk().unwrap();
+        assert_eq!(choice.name, "English (US)");
+        assert_eq!(choice.model, voices.join("dectalk-en-US"));
+        assert_eq!(choice.sample_rate_hz, 11025);
+
+        fs::remove_file(metadata).unwrap();
         let choices = installed_voices(&root, &[&voices]);
         fs::remove_dir_all(root).unwrap();
         let rendered = choices
