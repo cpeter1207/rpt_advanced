@@ -3,6 +3,7 @@ use rpt_advanced_core::remote_base_command::{DecimalValue, RemoteCommand};
 use std::cell::Cell;
 
 thread_local! { static READY: Cell<bool> = const { Cell::new(false) }; static SOURCE: Cell<u32> = const { Cell::new(0) }; static DESTROYED: Cell<u32> = const { Cell::new(0) }; static MODE: Cell<i32> = const { Cell::new(0) }; static EXPECTED_FLAGS: Cell<u32> = const { Cell::new(1) }; }
+thread_local! { static EXPECT_STATUS: Cell<bool> = const { Cell::new(false) }; }
 unsafe extern "C" fn source(_: *mut c_void, flags: u32) -> i32 {
     SOURCE.set(flags);
     if flags != 0 && MODE.get() == 3 {
@@ -53,10 +54,16 @@ unsafe extern "C" fn submit(
 ) -> i32 {
     // SAFETY: the host lends a complete operation and writable ticket result.
     let request = unsafe { &*request };
-    assert_eq!(
-        (request.operation, request.selector, request.magnitude),
-        (12, 9, 125)
-    );
+    if EXPECT_STATUS.get() {
+        let expected = RemoteCommand::Status { long: true }.wire();
+        assert_eq!(request.operation, expected.operation);
+        assert_eq!(request.selector, expected.selector);
+    } else {
+        assert_eq!(
+            (request.operation, request.selector, request.magnitude),
+            (12, 9, 125)
+        );
+    }
     assert_eq!(flags, EXPECTED_FLAGS.get());
     if MODE.get() == 1 {
         return 1;
@@ -123,6 +130,49 @@ fn active_device(host: &Host) -> &str {
         .interface
         .audio
         .device_identifier
+}
+
+#[test]
+fn link_unkey_delivers_the_buffered_read_only_rig_status_to_its_radio() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    READY.set(false);
+    SOURCE.set(0);
+    DESTROYED.set(0);
+    MODE.set(0);
+    EXPECTED_FLAGS.set(0);
+    EXPECT_STATUS.set(true);
+    let mut host = Host::fixture_start(
+        remote_configuration(),
+        media(),
+        remote_services(),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    host.runtime.incoming(LOCAL, "2000", true).unwrap();
+    let (io, state) = peer(48_000);
+    host.attach_peer(LOCAL, "2000", Mode::TRANSCEIVE, io, clock())
+        .unwrap();
+    pump_until(&mut host, |host| {
+        named_peer_ready(host, "2000") && host.runtime.status(10)[0].1.retiring.is_none()
+    });
+    state.lock().unwrap().input.extend([
+        Input::Text(b"!NEWKEY!"),
+        Input::RadioKey,
+        Input::Digit(b'*'),
+        Input::Digit(b'6'),
+        Input::Digit(b'5'),
+        Input::Digit(b'1'),
+    ]);
+    pump_until(&mut host, |_| state.lock().unwrap().input.is_empty());
+    assert!(host.remote_pending.is_empty());
+    state.lock().unwrap().input.push_back(Input::RadioUnkey);
+    pump_until(&mut host, |host| host.remote_pending.len() == 1);
+    assert!(host.fixture_stop(20));
+    assert_eq!(DESTROYED.get(), 1, "one read-only status ticket");
+    EXPECT_STATUS.set(false);
 }
 
 #[test]
