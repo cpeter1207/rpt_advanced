@@ -881,6 +881,64 @@ mod tests {
     }
 
     #[test]
+    fn partial_port_macros_preserve_site_timing_and_multiple_nested_actions() {
+        let site = json!({
+            "macro_limits":{"timing":{"pause_ms":550,"max_duration_ms":6000}},
+            "mappings":{"net":{"command":"A","protected":false,"action":"call_macro","macro":"net"}},
+            "macros":{
+                "preamble":{"actions":[{"action":"pause","timing":{"duration_ms":100}}]},
+                "last":{"actions":[{"action":"pause","timing":{"duration_ms":200}}]},
+                "net":{"actions":[
+                    {"action":"call_macro","macro":"preamble"},
+                    {"action":"call_macro","macro":"last"}
+                ]}
+            }
+        });
+        let port = json!({
+            "macro_limits":{"max_depth":3},
+            "mappings":{"net":{"command":"A".repeat(64),"binding_name":"Start net"}},
+            "macros":{"net":{}}
+        });
+        let resolved = CommandLanguage::resolve(&site, &port).unwrap();
+        assert_eq!(resolved.limits.max_depth, 3);
+        assert_eq!(resolved.limits.pause_ms, 550);
+        assert_eq!(resolved.limits.max_duration_ms, 6000);
+        assert_eq!(
+            resolved.local[1],
+            json!({
+                "macro_limits":{"max_depth":3},
+                "mappings":{"net":{"binding_name":"Start net"}},
+                "macros":{"net":{}}
+            })
+        );
+        assert!(
+            resolved
+                .warnings
+                .contains(&LanguageWarning::Invalid("command"))
+        );
+        assert!(matches!(
+            resolved.match_completed("A").unwrap().decode(),
+            Ok(Action::CallMacro(key)) if key == "net"
+        ));
+        let children: Vec<_> = resolved.macros["net"]
+            .iter()
+            .map(|prepared| match &prepared.action {
+                Action::CallMacro(name) => name.as_str(),
+                _ => panic!("expected both ordered child macros"),
+            })
+            .collect();
+        assert_eq!(children, ["preamble", "last"]);
+        assert!(matches!(
+            resolved.macros["preamble"][0].action,
+            Action::Pause(Some(100))
+        ));
+        assert!(matches!(
+            resolved.macros["last"][0].action,
+            Action::Pause(Some(200))
+        ));
+    }
+
+    #[test]
     fn malformed_macro_overrides_keep_the_site_macro_and_its_fixed_message_binding() {
         let site = json!({
             "mappings":{

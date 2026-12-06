@@ -256,6 +256,7 @@ fn invalid_nested_overrides_preserve_valid_pin_timing_and_radio_values() {
         }
     }});
     for (timing, warning) in [
+        (json!({"duration_ms":99}), "duration_ms"),
         (json!({"duration_ms":150}), "duration_ms"),
         (json!("not a timing object"), "timing"),
     ] {
