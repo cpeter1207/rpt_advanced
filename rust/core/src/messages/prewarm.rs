@@ -315,4 +315,26 @@ greeting-afternoon =\n    .tts = Bonjour\n";
             ["The time is", "Good Morning.", "Bonjour.", "Bonsoir."]
         );
     }
+
+    #[test]
+    fn warms_only_separable_dayparts_in_alternative_clock_templates() {
+        let punctuated = ["Good Morning!", "Good Afternoon!", "Good Evening!"];
+        let bounded = ["Good Morning.", "Good Afternoon.", "Good Evening."];
+        for (pattern, expected) in [
+            ("Heure locale { $time }. { $greeting_tts }.", &[][..]),
+            ("{ $time }. Il est { $greeting_tts }.", &[][..]),
+            ("{ $greeting_tts }.{ $time }", &[][..]),
+            ("{ $greeting_tts }, il est { $time }.", &[][..]),
+            ("{ $greeting_tts }! Il est { $time }.", &punctuated[..]),
+            (
+                "{ $greeting_tts }. The time is { $time } today.",
+                &bounded[..],
+            ),
+        ] {
+            let translation = format!("time-announcement =\n    .tts = {pattern}\n");
+            let catalog =
+                MessageCatalog::from_sources("fr-FR", ENGLISH, Some(&translation)).unwrap();
+            assert_eq!(catalog.clock_warmup(), expected, "{pattern}");
+        }
+    }
 }
