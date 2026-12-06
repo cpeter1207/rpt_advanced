@@ -175,8 +175,13 @@ rust-coverage: | build
 		$(MAKE) CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" all; \
 		export LIBRARY_PATH="$$CARGO_TARGET_DIR/release:$$LIBRARY_PATH"; \
 		export LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH"; \
-		$(CARGO) test --locked --release --workspace --all-targets; \
 		integration_status=0; \
+		$(CARGO) test --locked --release --workspace --all-targets || integration_status=$$?; \
+		$(CARGO) test --locked --release -p rptadv-peer-support --lib \
+			webrtc::opus::tests::released_opus_negotiates_and_exports_frames_and_provenance \
+			-- --ignored --exact || integration_status=$$?; \
+		$(CARGO) test --locked --release -p rptadv-peer-support --test https \
+			status_stream_requires_pong_for_server_idle_ping -- --ignored --exact || integration_status=$$?; \
 		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
 		if [ -n "$${RPTADV_TURN_COVERAGE_RUNNER:-}" ]; then \
 			python3 rust/peer-support/tests/fixtures/run-webrtc-turn.py \
@@ -348,12 +353,14 @@ integration: install-check
 coverage-integration: coverage-install-check
 integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixture/libusbradioplus_asterisk.so.1 site-gpio-check site-hwmon-check sip-adapter-check
 	install -m 0755 build/chan_rpt_fixture.so build/stage$(asteriskmoddir)/
-	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_rust_asterisk_lifecycle.py
-	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_asterisk_integration.py
-	RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" python3 tests/test_link_integration.py
-	$(TEST_ENV) CC="$(CC)" RPTADV_TEST_OPERATOR_CLI="$(RUST_OUTPUT)/rpt-advanced-cli" \
-		python3 $(NATIVE_REVIEW_TEST) \
-		"$(CURDIR)/build/rpt-advanced" --cargo "$(CARGO)" $(if $(filter coverage-integration,$@),--release)
+	@status=0; export RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)"; \
+		python3 tests/test_rust_asterisk_lifecycle.py || status=$$?; \
+		python3 tests/test_asterisk_integration.py || status=$$?; \
+		python3 tests/test_link_integration.py || status=$$?; \
+		$(TEST_ENV) CC="$(CC)" RPTADV_TEST_OPERATOR_CLI="$(RUST_OUTPUT)/rpt-advanced-cli" \
+			python3 $(NATIVE_REVIEW_TEST) \
+			"$(CURDIR)/build/rpt-advanced" --cargo "$(CARGO)" $(if $(filter coverage-integration,$@),--release) || status=$$?; \
+		exit "$$status"
 
 dist: | build
 	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \

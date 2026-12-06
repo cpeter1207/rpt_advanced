@@ -103,6 +103,7 @@ fn extend_near(extended: u64, wire: u32) -> Option<u64> {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use str0m::{media::MediaTime, rtp::rtcp::SenderInfo};
 
     #[test]
     fn sender_intervals_ignore_clock_steps_and_stale_reports_across_wrap() {
@@ -112,43 +113,34 @@ mod tests {
         assert_eq!(extend_near(crossing - 10, 10), Some(crossing + 10));
         assert_eq!(extend_near(0, u32::MAX), None);
         assert_eq!(extend_near(0, 1u32 << 31), None);
-        let sample = |rtp, sender, receiver| Report {
-            rtp,
-            sender_time: wall + Duration::from_millis(sender),
-            received: now + Duration::from_millis(receiver),
-        };
-        let mut reports = SenderReports::default();
         let id = Ssrc::from(33);
-        assert!(
-            reports
-                .update(id, sample(crossing - 14_400, 0, 0))
-                .is_none()
-        );
-        let rate = reports
-            .update(id, sample(crossing + 33_600, 1000, 1010))
-            .unwrap();
+        let opus = Frequency::FORTY_EIGHT_KHZ;
+        let mut reports = SenderReports::default();
+        let mut record = |source, wire_rtp: u32, frequency, sender_ms, received_ms| {
+            let feedback = SenderFeedback {
+                mid: "audio".into(),
+                rid: None,
+                received_at: now + Duration::from_millis(received_ms),
+                sender_info: SenderInfo {
+                    ssrc: source,
+                    ntp_time: wall + Duration::from_millis(sender_ms),
+                    rtp_time: MediaTime::new(u64::from(wire_rtp), frequency),
+                    sender_packet_count: 0,
+                    sender_octet_count: 0,
+                },
+            };
+            reports.record(&feedback, source, crossing - 10)
+        };
+        assert!(record(id, u32::MAX - 14_399, opus, 0, 0).is_none());
+        assert!(record(id, 9_600, Frequency::NINETY_KHZ, 500, 505).is_none());
+        let rate = record(id, 33_600, opus, 1000, 1010).unwrap();
+        assert_eq!(rate.ssrc, *id);
         assert_eq!(rate.rtp_ticks, Coordinate(48_000));
         assert_eq!(rate.sender_elapsed_ns, Coordinate(1_000_000_000));
         assert_eq!(rate.receiver_elapsed_ns, Coordinate(1_010_000_000));
-        assert!(
-            reports
-                .update(id, sample(crossing + 33_600, 1000, 1010))
-                .is_none()
-        );
-        assert!(
-            reports
-                .update(id, sample(crossing + 81_600, 9000, 2010))
-                .is_none()
-        );
-        assert!(
-            reports
-                .update(id, sample(crossing + 129_600, 10000, 3010))
-                .is_some()
-        );
-        assert!(
-            reports
-                .update(Ssrc::from(34), sample(1, 10000, 3010))
-                .is_none()
-        );
+        assert!(record(id, 33_600, opus, 1000, 1010).is_none());
+        assert!(record(id, 81_600, opus, 9000, 2010).is_none());
+        assert!(record(id, 129_600, opus, 10000, 3010).is_some());
+        assert!(record(Ssrc::from(34), 1, opus, 10000, 3010).is_none());
     }
 }

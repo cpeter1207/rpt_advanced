@@ -45,6 +45,7 @@ fn authenticated_review_regressions() {
         "native-site-views",
         "native-site-fence",
         "native-site-fault-reload",
+        "native-site-resume-uncertain",
         "native-site-claim-release",
         "native-site-output-override",
         "native-site-alarm-zero",
