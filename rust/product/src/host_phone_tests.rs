@@ -64,6 +64,124 @@ fn prepared_login(host: &mut Host, phone: PeerIo) -> Result<(), RuntimeError> {
 }
 
 #[test]
+fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation() {
+    use crate::phone::accounts::{MailboxChanges, Participant};
+    use std::num::NonZeroU64;
+
+    let prepare = |denied, include_last| {
+        let mut resources = vec![
+            (
+                LOCAL,
+                Kind::PhonePatch,
+                "",
+                json!({"deny_mailboxes":denied}),
+            ),
+            (
+                station::SITE,
+                Kind::Mailbox,
+                "100",
+                json!({"first_name":"One","callsign":"N0ONE"}),
+            ),
+            (
+                station::SITE,
+                Kind::Mailbox,
+                "200",
+                json!({"first_name":"Two","callsign":"N0TWO"}),
+            ),
+        ];
+        if include_last {
+            resources.push((
+                station::SITE,
+                Kind::Mailbox,
+                "300",
+                json!({"first_name":"Three","callsign":"N0THR"}),
+            ));
+        }
+        stations(
+            &[
+                (LOCAL, "1000", "usb", json!({})),
+                (SECOND_LOCAL, "1001", "usb2", json!({})),
+            ],
+            &resources,
+        )
+    };
+    let prior = prepare(Vec::<&str>::new(), true);
+    let candidate = prepare(vec!["100"], false);
+    let first = LOCAL.parse().unwrap();
+    let second = SECOND_LOCAL.parse().unwrap();
+    let mailbox = |number: &str| {
+        prior.runtime().scopes[&ResourceScope::Port(first)]
+            .mailboxes
+            .effective[number]
+            .binding
+            .id
+    };
+    let restricted = mailbox("100");
+    let pin_rotated = mailbox("200");
+    let removed = mailbox("300");
+    let admissions = [
+        (first, restricted, false),
+        (second, restricted, true),
+        (first, pin_rotated, false),
+        (second, pin_rotated, false),
+        (first, removed, false),
+        (second, removed, false),
+    ];
+    let check_fences = |participant: &Participant| {
+        for (port, id, admitted) in admissions {
+            assert_eq!(participant.admits_mailbox(port, id), admitted);
+        }
+    };
+
+    let services = services();
+    let mut participant = Participant::default();
+    let attempt = NonZeroU64::MIN;
+    let changed =
+        MailboxChanges::between(prior.runtime(), candidate.runtime(), |id| id != pin_rotated);
+    participant
+        .stage(
+            attempt,
+            services,
+            &candidate.runtime().protocols,
+            |_| None,
+            |_| true,
+            changed,
+        )
+        .unwrap();
+    assert!(
+        admissions
+            .iter()
+            .all(|&(port, id, _)| participant.admits_mailbox(port, id))
+    );
+    assert!(participant.apply(attempt).unwrap());
+    check_fences(&participant);
+    assert!(participant.abandon(attempt).unwrap());
+    check_fences(&participant);
+
+    let next = NonZeroU64::new(2).unwrap();
+    participant
+        .stage(
+            next,
+            services,
+            &prior.runtime().protocols,
+            |_| None,
+            |_| true,
+            MailboxChanges::default(),
+        )
+        .unwrap();
+    assert!(!participant.admits_mailbox(first, restricted));
+    assert!(participant.apply(next).unwrap());
+    participant.finish(next).unwrap();
+    assert!(
+        admissions
+            .iter()
+            .all(|&(port, id, _)| participant.admits_mailbox(port, id))
+    );
+    assert!(participant.stop(services).unwrap());
+    assert!(!participant.admits_mailbox(second, restricted));
+}
+
+#[test]
 fn account_hangup_retires_the_exact_live_call_on_the_selected_port() {
     use rpt_advanced_core::command_language::PhoneHangupTarget;
 
