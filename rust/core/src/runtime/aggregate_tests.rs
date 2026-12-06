@@ -8716,6 +8716,99 @@ fn webrtc_ingress_checks_exact_session_and_current_endpoint() {
 }
 
 #[test]
+fn receiver_and_peer_recall_their_own_previous_link_destinations() {
+    use crate::{
+        link::{PeerIdentity, PeerSignals},
+        runtime::links::LinkEffect,
+    };
+    let mut runtime = command_runtime(json!({}), &[]);
+    runtime.incoming(PORT, "2000", true).unwrap();
+    let reply = PeerSignals::new().reply_target();
+    runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .attach_ingress(PeerIdentity::from_operator("2000").unwrap(), reply.clone())
+        .unwrap();
+
+    for (source, dial, expected) in [
+        (None, "*200123#", "00123"),
+        (Some(&reply), "*24000#", "4000"),
+    ] {
+        assert!(matches!(
+            enter_mapping(&mut runtime, PORT, source, "*40#", 1000),
+            Err(RuntimeError::Rejected)
+        ));
+        let LinkEffect::Connect(attempt) =
+            enter_mapping(&mut runtime, PORT, source, dial, 1001).unwrap()
+        else {
+            panic!("link monitor dial");
+        };
+        assert_eq!(attempt.remote(), expected);
+        runtime.node(PORT).unwrap().links().cancel_connect(attempt);
+    }
+    for (source, expected) in [(None, "00123"), (Some(&reply), "4000")] {
+        let LinkEffect::VerifyCommandTarget(request) =
+            enter_mapping(&mut runtime, PORT, source, "*40#", 1002).unwrap()
+        else {
+            panic!("recalled target for directory verification");
+        };
+        assert_eq!(request.command.node, expected);
+        assert_eq!(request.reply.as_ref(), source);
+    }
+    runtime.node(PORT).unwrap().links().ended("2000");
+    runtime.peer_detached(PORT, "2000", 1003);
+    assert!(runtime.stop(1003));
+}
+
+#[test]
+fn management_dtmf_status_feedback_reports_rejection_and_expiry() {
+    use crate::{
+        command_language::{MacroOutcome, prepare_runtime_action},
+        runtime::links::LinkEffect,
+    };
+
+    let status = prepare_runtime_action(&json!({"action":"execute_dtmf","digits":"*70#"})).unwrap();
+    let port = PORT.parse().unwrap();
+    let at = |now_ms| RuntimeClock { now_ms, ..clock() };
+    for (outcome, text) in [
+        (MacroOutcome::Rejected, "Requested operation is unavailable"),
+        (MacroOutcome::Limit, "Command failed"),
+    ] {
+        let mut runtime = command_runtime(
+            json!({"macro_limits":{"timing":{"max_duration_ms":50}}}),
+            &[],
+        );
+        let (_, LinkEffect::CommandQueued(response)) = runtime
+            .management_action(port, "operator", &status, at(1000))
+            .unwrap()
+        else {
+            panic!("queued status request");
+        };
+        let (effect, receipt) = runtime.advance_commands(PORT, at(1000)).unwrap().unwrap();
+        assert!(matches!(
+            effect.into_response(),
+            (LinkEffect::Telemetry(LinkAction::Status, None), true)
+        ));
+        assert!(runtime.advance_commands(PORT, at(1050)).unwrap().is_none());
+        assert!(runtime.command_feedback(PORT, &response).is_none());
+        if outcome == MacroOutcome::Rejected {
+            receipt.settle(false);
+            assert!(runtime.advance_commands(PORT, at(1050)).unwrap().is_none());
+        } else {
+            assert!(runtime.advance_commands(PORT, at(1051)).unwrap().is_none());
+            receipt.settle(true);
+        }
+        assert_eq!(response.outcome(), Some(outcome));
+        assert_eq!(
+            runtime.command_feedback(PORT, &response).as_deref(),
+            Some(text)
+        );
+        assert!(runtime.stop(1052));
+    }
+}
+
+#[test]
 fn management_dtmf_receipt_keeps_the_controller_link_status_text() {
     use crate::{command_language::prepare_runtime_action, runtime::links::LinkEffect};
     let mut runtime = command_runtime(serde_json::json!({}), &[]);
