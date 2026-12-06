@@ -305,6 +305,25 @@ mod tests {
     }
 
     #[test]
+    fn warms_static_variants_of_a_nested_message_value_once() {
+        let english = format!(
+            "{ENGLISH}\n\
+             net-name = {{ $net ->\n\
+             \x20       [morning] Morning Net\n\
+             \x20       [alternate] Morning Net\n\
+             \x20      *[other] Evening Net\n\
+             \x20   }}\n\
+             net-warmup =\n\
+             \x20   .tts = In progress. {{ {{ net-name }} }}. In progress. {{ $port }}\n"
+        );
+        let catalog = MessageCatalog::from_sources("en-US", &english, None).unwrap();
+        assert_eq!(
+            catalog.experimental_static_tts("net-warmup"),
+            ["In progress.", "Morning Net.", "Evening Net."]
+        );
+    }
+
+    #[test]
     fn resolves_each_real_daypart_for_the_selected_port_language() {
         let french = "\
 greeting-evening =\n    .tts = Bonsoir\n\
