@@ -562,6 +562,87 @@ fn cached_interface_inputs_preserve_owner_polarity_and_report_missing_reads() {
 }
 
 #[test]
+fn input_and_alarm_actions_use_the_fan_instead_of_driving_its_output() {
+    use ResourceKind::*;
+
+    let mut door = gpio("1");
+    door["on_inactive"] = json!(["fan:cooler:auto"]);
+    let rows = [
+        (10, 1, Input, "door", door),
+        (11, 1, Output, "blower", gpio("2")),
+        (
+            12,
+            1,
+            Fan,
+            "cooler",
+            json!({"enabled":true,"output":"blower"}),
+        ),
+        (
+            13,
+            1,
+            Alarm,
+            "open",
+            json!({
+                "enabled":true,"source":"door","condition":"active","on_clear":["fan:cooler:auto"]
+            }),
+        ),
+    ];
+    let site = &projected(&rows).unwrap()[0].settings;
+    let automatic = [SiteAction::Fan {
+        name: "cooler".into(),
+        duty: None,
+    }];
+    assert_eq!(site.inputs[0].on_inactive, automatic);
+    assert_eq!(site.alarms[0].on_clear, automatic);
+
+    for (index, field) in [(0, "on_inactive"), (3, "on_clear")] {
+        let mut conflict = rows.clone();
+        conflict[index].4[field] = json!(["output:blower:off"]);
+        let binding = ResourceBinding {
+            id: identity(rows[index].0),
+            scope: owner(1),
+            kind: rows[index].2,
+        };
+        assert_eq!(
+            projected(&conflict).err(),
+            Some(EquipmentError::Relationship(binding))
+        );
+    }
+}
+
+#[test]
+fn invalid_port_action_names_preserve_the_entire_inherited_input_action_list() {
+    use crate::config::resources::ResourceWarning;
+
+    let mut door = gpio("1");
+    door["on_active"] = json!(["inhibit:on"]);
+    for action in [
+        "fan::auto".to_owned(),
+        "output:roof vent:on".to_owned(),
+        format!("macro:{}", "x".repeat(64)),
+    ] {
+        let views = projected(&[
+            (10, 1, ResourceKind::Input, "door", door.clone()),
+            (
+                11,
+                2,
+                ResourceKind::Input,
+                "door",
+                json!({"on_active":["inhibit:off",action]}),
+            ),
+        ])
+        .unwrap();
+        let child = &views[1];
+        assert_eq!(
+            child.settings.inputs[0].on_active,
+            [SiteAction::Inhibit(true)]
+        );
+        assert!(child.warnings.iter().any(|w| w.resource.id == identity(11)
+            && w.warning == ResourceWarning::InvalidValue("on_active")));
+    }
+}
+
+#[test]
 fn shared_input_actions_and_alarm_overrides_run_only_for_their_authors() {
     use ResourceKind::*;
     let mut door = gpio("1");
