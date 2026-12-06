@@ -519,13 +519,31 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert_eq!(store.list(mailbox, unix_ms()).unwrap().len(), 1);
 
         host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+        let mailbox_prompt = host.voice.sessions[&rf].prompt.clone().unwrap();
+        radio_keypad(&mut host, &mut now, "*#");
+        assert!(mailbox_prompt.pending());
+        assert!(matches!(host.voice.sessions[&rf].stage, Stage::Login));
+
+        radio_keypad(&mut host, &mut now, "100");
+        assert!(!mailbox_prompt.pending() && !mailbox_prompt.played());
+        now.now_ms += digit_timeout;
+        // The first key of Back arrives before the next routine timer turn.
+        radio_keypad(&mut host, &mut now, "*");
+        assert!(matches!(&host.voice.sessions[&rf].stage, Stage::Pin(number) if number == "100"));
+        radio_keypad(&mut host, &mut now, "0#");
+        let login = &host.voice.sessions[&rf];
+        assert!(matches!(login.stage, Stage::Login));
+        assert_eq!(login.mailbox, None);
+        assert_eq!(login.failures, 0);
+
         radio_keypad(&mut host, &mut now, "100#1234#2#100#");
-        until(&mut host, &mut now, |host| {
+        let recording = |host: &Host| {
             matches!(
                 host.voice.sessions[&rf].stage,
                 Stage::Record { started: true, .. }
             )
-        });
+        };
+        until(&mut host, &mut now, recording);
         struct RestoreCarrier(bool);
         impl Drop for RestoreCarrier {
             fn drop(&mut self) {
@@ -533,12 +551,22 @@ fn exercise_phone_ivr(edit_existing: bool) {
             }
         }
         let _carrier = RestoreCarrier(crate::fixture::REVIEW_CARRIER.swap(true, Ordering::AcqRel));
-        until(
-            &mut host,
-            &mut now,
-            |host| matches!(&host.voice.sessions[&rf].stage, Stage::Record { frames, .. } if frames.len() >= 480),
-        );
-        assert_eq!(store.list(mailbox, unix_ms()).unwrap().len(), 1);
+        let captured = |host: &Host| matches!(&host.voice.sessions[&rf].stage, Stage::Record { frames, .. } if frames.len() >= 480);
+        until(&mut host, &mut now, captured);
+        let before_back = store.list(mailbox, unix_ms()).unwrap();
+        assert_eq!(before_back.len(), 1);
+        radio_keypad(&mut host, &mut now, "*0#");
+        crate::fixture::REVIEW_CARRIER.store(false, Ordering::Release);
+        now.now_ms += 1;
+        assert!(host.private_voice_rf_digit(LOCAL, DigitEvent::Unkey { now_ms: now.now_ms }, now));
+        assert!(matches!(host.voice.sessions[&rf].stage, Stage::Destination));
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap(), before_back);
+        assert!(!reply.phone_media_allowed());
+
+        radio_keypad(&mut host, &mut now, "100#");
+        until(&mut host, &mut now, recording);
+        crate::fixture::REVIEW_CARRIER.store(true, Ordering::Release);
+        until(&mut host, &mut now, captured);
         crate::fixture::REVIEW_CARRIER.store(false, Ordering::Release);
         now.now_ms += 1;
         assert!(host.private_voice_rf_digit(LOCAL, DigitEvent::Unkey { now_ms: now.now_ms }, now));
