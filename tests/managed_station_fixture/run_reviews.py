@@ -21,6 +21,7 @@ CASES = (
     "standalone-private-pending",
     "standalone-managed-asl-activation",
     "standalone-managed-asl-originate",
+    "standalone-managed-asl-permanent",
     "standalone-managed-webrtc-receive-only",
     "standalone-managed-webrtc-transceive",
     "standalone-managed-phone-dial",

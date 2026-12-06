@@ -203,7 +203,7 @@ fn check_manual_links(path: &Path, ports: Value) {
     });
 }
 
-pub(in super::super) fn activation(scenario: &Scenario<'_>) {
+pub(in super::super) fn activation(scenario: &Scenario<'_>, case: &str) {
     let (provision, address) = provisioning(scenario);
     let document = scenario.client.pki.join("managed-asl-service.json");
     fs::write(&document, serde_json::to_vec(&provision).unwrap()).unwrap();
@@ -276,6 +276,11 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
     );
     let mut registrar_disabled = true;
     let mut direct_peer_visible = true;
+    let outgoing = match case {
+        "standalone-managed-asl-originate" => Some(("connect", false)),
+        "standalone-managed-asl-permanent" => Some(("connect_permanent", true)),
+        _ => None,
+    };
     for restart in [false, true] {
         if restart {
             process = start(&document);
@@ -289,7 +294,7 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
                     .as_u64()
                     .is_some_and(|owner| owner != 0)
         });
-        if std::env::var(CASE).as_deref() == Ok("standalone-managed-asl-originate") {
+        if let Some((action, permanent)) = outgoing {
             let record = scenario.fixture.0.join("permanent-links.json");
             let drain = |foreground: &mut Foreground| {
                 foreground.signal("-TERM");
@@ -308,37 +313,43 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
                         operation_outcome(
                             &client,
                             station,
-                            json!({"action":"connect_permanent","mode":"transceive","parameter":REMOTE}),
+                            json!({"action":action,"mode":"transceive","parameter":REMOTE}),
                         ),
                         "admitted"
                     );
-                },
-                || check_manual_links(&record, json!({(station):{(REMOTE):"transceive"}})),
-            );
-            drain(&mut process);
-            originate(
-                &directory,
-                &stats,
-                &mut process,
-                |foreground| {
-                    // Only restored intent can dial the new fixture listener.
-                    *foreground = start(&document);
-                    wait_service(&client, address, foreground);
-                    confirmed(&client, revision, station);
                 },
                 || {
-                    assert_eq!(
-                        operation_outcome(
-                            &client,
-                            station,
-                            json!({"action":"disconnect_permanent","parameter":REMOTE}),
-                        ),
-                        "admitted"
-                    );
-                    check_manual_links(&record, json!({}));
+                    if permanent {
+                        check_manual_links(&record, json!({(station):{(REMOTE):"transceive"}}));
+                    }
                 },
             );
             drain(&mut process);
+            if permanent {
+                originate(
+                    &directory,
+                    &stats,
+                    &mut process,
+                    |foreground| {
+                        // Only restored intent can dial the new fixture listener.
+                        *foreground = start(&document);
+                        wait_service(&client, address, foreground);
+                        confirmed(&client, revision, station);
+                    },
+                    || {
+                        assert_eq!(
+                            operation_outcome(
+                                &client,
+                                station,
+                                json!({"action":"disconnect_permanent","parameter":REMOTE}),
+                            ),
+                            "admitted"
+                        );
+                        check_manual_links(&record, json!({}));
+                    },
+                );
+                drain(&mut process);
+            }
             break;
         }
         let provider = IaxClient::load(Path::new("librptadviax2.so.2")).unwrap();

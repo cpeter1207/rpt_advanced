@@ -1813,9 +1813,9 @@ pub(super) fn run(
         "standalone-managed-webrtc-receive-only" | "standalone-managed-webrtc-transceive" => {
             native::webrtc::run(&scenario, case == "standalone-managed-webrtc-transceive");
         }
-        "standalone-managed-asl-activation" | "standalone-managed-asl-originate" => {
-            native::managed_asl::activation(&scenario)
-        }
+        "standalone-managed-asl-activation"
+        | "standalone-managed-asl-originate"
+        | "standalone-managed-asl-permanent" => native::managed_asl::activation(&scenario, case),
         "native-private-authorized"
         | "native-private-auto-attach"
         | "native-private-retained-vad"
