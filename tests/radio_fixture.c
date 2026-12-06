@@ -154,7 +154,7 @@ static void receive_audio(struct fixture *device) {
                                           device->ticks < device->media_receive_start + 10
                       : device->network ? device->ticks % 100 >= device->phase &&
                                               device->ticks % 100 < device->phase + 30
-                                        : device->ticks < 10;
+                                        : !device->ready_logged && device->ticks % 100 < 10;
     if (device->dtmf) {
         device->carrier = true;
     }
@@ -326,10 +326,17 @@ static void *clock_run(void *context) {
             .receiver_keyed = device->carrier,
             .vad_voice_sample_index = UINT64_MAX,
         };
-        if (device->callbacks.receive(device->callbacks.receive_context, &metadata, device->audio,
-                                      960) ||
-            device->callbacks.transmit(device->callbacks.transmit_context, device->audio, 960,
-                                       &keyed, &ctcss_enabled)) {
+        int receive = device->callbacks.receive(device->callbacks.receive_context, &metadata,
+                                                device->audio, 960);
+        int transmit = receive
+                           ? 0
+                           : device->callbacks.transmit(device->callbacks.transmit_context,
+                                                        device->audio, 960, &keyed, &ctcss_enabled);
+        if (receive || transmit) {
+            if (!atomic_load(&device->stop)) {
+                ast_log(LOG_NOTICE, "rpt_fixture stopped %s at tick %u: receive=%d transmit=%d\n",
+                        ast_channel_name(device->channel), tick, receive, transmit);
+            }
             break;
         }
         bool changed = observe_ptt(device, keyed != 0);
@@ -362,6 +369,11 @@ static void *clock_run(void *context) {
         if (ready && !device->ready_logged) {
             ast_log(LOG_NOTICE, "rpt_fixture ready %s\n", ast_channel_name(device->channel));
             device->ready_logged = true;
+        }
+        if (duplex && !device->ready_logged && device->writes == 100) {
+            ast_log(LOG_NOTICE, "rpt_fixture waiting %s: nonzero=%u early=%u keys=%u unkeys=%u\n",
+                    ast_channel_name(device->channel), device->nonzero, device->early, device->keys,
+                    device->unkeys);
         }
         nanosleep(&interval, NULL);
     }
