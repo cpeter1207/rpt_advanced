@@ -6809,6 +6809,53 @@ fn registered_protected_macro_expiry_cancels_before_its_nested_dial() {
 }
 
 #[test]
+fn registered_keypad_uses_distinct_lock_and_unlock_codes_for_a_pending_permit() {
+    use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+
+    let mut runtime = command_runtime(json!({}), &[]);
+    let salt = SaltString::from_b64("c29tZXNhbHQ").unwrap();
+    let digest = |code: &[u8]| {
+        Argon2::default()
+            .hash_password(code, &salt)
+            .unwrap()
+            .to_string()
+    };
+    runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .configure_admin(&digest(b"1234"), &digest(b"5678"), 100);
+
+    for (i, (digits, accepted, stays_unlocked)) in [
+        ("*8011234#", false, true),
+        ("*8005678#", false, false),
+        ("*8015678#", true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = 1000 + 200 * i as u64;
+        enter_mapping(&mut runtime, PORT, None, "*8001234#", now).unwrap();
+        let links::LinkEffect::SiteCommand(_, permit) =
+            enter_mapping(&mut runtime, PORT, None, "*910#", now + 1).unwrap()
+        else {
+            panic!("expected a pending RF site command");
+        };
+        assert!(permit.current(Some(now + 1)));
+        let result = enter_mapping(&mut runtime, PORT, None, digits, now + 2);
+        if accepted {
+            assert!(matches!(result, Ok(links::LinkEffect::None)));
+        } else {
+            assert!(matches!(result, Err(RuntimeError::Rejected)));
+        }
+        assert_eq!(permit.current(Some(now + 2)), stays_unlocked);
+        assert_eq!(permit.current(Some(now + 99)), stays_unlocked);
+        assert!(!permit.current(Some(now + 100)));
+    }
+    assert!(runtime.stop(1500));
+}
+
+#[test]
 fn service_control_requires_a_direct_mapping_and_its_own_live_grant() {
     use crate::{
         command_language::{MacroOutcome, ServiceAction, prepare_runtime_action},
