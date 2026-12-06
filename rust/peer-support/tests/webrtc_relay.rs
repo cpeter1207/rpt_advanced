@@ -207,7 +207,19 @@ fn exercise(directory: &Path, name: &str, address: &str, transport: RelayTranspo
     assert_eq!(datagram.destination, relay);
     assert_eq!(datagram.source, peer_addr);
     assert_eq!(datagram.bytes, b"return");
-    println!("{name}: one relay candidate, permission, and both datagram directions verified");
+
+    leg.relay.close(Instant::now());
+    assert!(matches!(
+        leg.relay.send(&outgoing, Instant::now()),
+        Err(RelayError::Route)
+    ));
+    leg.relay.close(Instant::now());
+    leg.until("withdrawal", |leg| leg.closed.then_some(()));
+    assert!(matches!(
+        leg.relay.poll(Instant::now()).unwrap(),
+        RelayOutput::Closed
+    ));
+    println!("{name}: candidate, permission, bidirectional delivery, and withdrawal verified");
 }
 
 fn fixture_directory() -> PathBuf {
