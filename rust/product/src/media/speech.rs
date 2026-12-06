@@ -130,9 +130,6 @@ fn timed_component(parts: &mut Vec<Fragment>, text: &str, pause: &mut u16) {
         }
         let index = word.as_ptr() as usize - text.as_ptr() as usize;
         units(parts, &text[prefix..index], pause);
-        if !parts.is_empty() && *pause == 0 {
-            *pause = 50;
-        }
         append(parts, number, pause);
         *pause = 50;
         prefix = index + word.len();

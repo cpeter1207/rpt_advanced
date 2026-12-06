@@ -163,6 +163,40 @@ fn countdown_uses_the_same_cardinal_clips_as_warm_static_speech() {
 }
 
 #[test]
+fn speech_fragments_preserve_initial_countdown_and_legacy_node_digits() {
+    let timed = fragments("\u{2068}5 seconds; 4 seconds\u{2069}");
+    assert_eq!(
+        timed
+            .iter()
+            .map(|part| (part.text.as_str(), part.pause_ms, part.period))
+            .collect::<Vec<_>>(),
+        [
+            ("5", 0, Some(1)),
+            ("seconds", 50, Some(1)),
+            ("4", 50, Some(1)),
+            ("seconds", 50, Some(1)),
+        ]
+    );
+
+    let node = fragments("Connecting to node,5,0,6,3,1,5.");
+    assert_eq!(
+        node.iter()
+            .map(|part| (part.text.as_str(), part.pause_ms))
+            .collect::<Vec<_>>(),
+        [
+            ("Connecting to", 0),
+            ("node", 0),
+            ("5", 50),
+            ("0", 100),
+            ("6", 100),
+            ("3", 100),
+            ("1", 100),
+            ("5", 100),
+        ]
+    );
+}
+
+#[test]
 fn restart_reuses_configured_pcm_and_leaves_transient_audio_in_memory() {
     let root = std::env::temp_dir().join(format!("rptadv-layered-speech-{}", std::process::id()));
     let cache = SpeechCache::default();
@@ -195,5 +229,19 @@ fn restart_reuses_configured_pcm_and_leaves_transient_audio_in_memory() {
     assert_eq!(&*retained.samples, expected.samples.as_slice());
     assert!(reopened.lookup(clock, 121).is_none());
     assert!(reopened.lookup(live, 121).is_none());
+
+    let model = root.join("configured-voice.onnx");
+    std::fs::write(&model, b"first voice").unwrap();
+    let original = DiskCache::voice_key(&model);
+    let interrupted = Key::new(original, 100, "new station ID", None);
+    std::fs::write(&model, b"replacement voice").unwrap();
+    let replacement = DiskCache::voice_key(&model);
+    assert_ne!(original, replacement);
+    cache.persist(interrupted, &model, original, &clip);
+    assert!(reopened.lookup(interrupted, 121).is_none());
+    let current = Key::new(replacement, 100, "new station ID", None);
+    cache.persist(current, &model, replacement, &clip);
+    assert_eq!(reopened.lookup(current, 121).unwrap().samples.len(), 2);
+
     std::fs::remove_dir_all(root).unwrap();
 }

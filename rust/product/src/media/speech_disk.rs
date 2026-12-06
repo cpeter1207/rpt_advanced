@@ -426,6 +426,32 @@ mod tests {
     }
 
     #[test]
+    fn cache_ignores_empty_and_oversized_records_and_only_replaces_them_with_bounded_pcm() {
+        let dir = Scratch::new();
+        let cache = DiskCache::new(dir.0.join("cache"));
+        let voice = dir.0.join("voice.sherpa.onnx");
+        let entry = key(&voice, 100, "station announcement");
+        let long = crate::media::speech::Clip {
+            rate: 16_000,
+            samples: vec![0.2; MAX_SOURCE_SAMPLES + 1].into(),
+        };
+        cache.store(entry, &long);
+        assert!(!cache.root.exists());
+
+        fs::create_dir(&cache.root).unwrap();
+        let target = cache.path(&entry);
+        let file = File::create(&target).unwrap();
+        assert!(cache.get(entry).is_none());
+        file.set_len((MAX_RECORD_BYTES + 1) as u64).unwrap();
+        drop(file);
+        assert!(cache.get(entry).is_none());
+
+        cache.store(entry, &clip(&[0.15, -0.1, 0.25]));
+        assert_eq!(cache.get(entry).unwrap().samples.len(), 3);
+        assert!(!cache.root.join(".pending").exists());
+    }
+
+    #[test]
     fn skips_a_busy_cache_writer_and_publishes_on_the_next_idle_pass() {
         let dir = Scratch::new();
         let root = dir.0.join("cache");
