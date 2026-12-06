@@ -353,6 +353,28 @@ fn incoming_echo_uses_its_validated_qso_and_protocol_qualified_link_key() {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut host = echo_host();
+    let (unconfigured, rejected) = crate::link::session::tests::source_peer_on(SECOND_LOCAL);
+    assert_eq!(
+        host.incoming_peer(unconfigured, "192.0.2.2", clock()),
+        Err(RuntimeError::Rejected)
+    );
+    {
+        let rejected = rejected.lock().unwrap();
+        assert_eq!(rejected.drops, 1);
+        assert!(rejected.bound_radio.is_none());
+    }
+    for target in [LOCAL, SECOND_LOCAL] {
+        let (outgoing, rejected) = crate::link::session::tests::source_peer_on(SECOND_LOCAL);
+        assert_eq!(
+            host.attach_peer(target, "3002000", Mode::TRANSCEIVE, outgoing, clock()),
+            Err(RuntimeError::Rejected)
+        );
+        let rejected = rejected.lock().unwrap();
+        assert_eq!(rejected.drops, 1);
+        assert!(rejected.bound_radio.is_none());
+    }
+    assert!(host.peers.is_empty());
+
     let (echo, state) = crate::link::session::tests::source_peer_on(LOCAL);
     state.lock().unwrap().continuous_async = true;
     assert_eq!(echo.identity().node(), Some("2000"));
