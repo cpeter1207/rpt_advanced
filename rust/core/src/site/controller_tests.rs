@@ -171,6 +171,72 @@ fn site_reload_preserves_pulse_fan_alarm_and_measurement_state() {
 }
 
 #[test]
+fn site_reload_rebinds_interface_properties_before_reusing_readings_or_pulses() {
+    use crate::config::resources::{PortKey, profiles::equipment::BoundInterface};
+
+    let binding = |property: &str| BoundInterface {
+        port: crate::station_fixture::PORT.parse().unwrap(),
+        key: PortKey::new("1000"),
+        property: property.into(),
+    };
+    let mut policy = settings(&[]);
+    policy.sensors[0].endpoint = None;
+    policy.sensors[0].interface = Some(binding("/gpio/pins/1"));
+    policy.outputs[0].endpoint = None;
+    policy.outputs[0].interface = Some(binding("/gpio/pins/7"));
+    policy.outputs[0].startup_on = true;
+    let mut site = SiteController::new(policy.clone());
+    let mut readings = observations(1.0, 1000);
+    readings
+        .inputs
+        .insert("door".into(), observation(false, 1000));
+    let ptt = BTreeMap::new();
+    site.advance(1000, &readings, &ptt);
+    for request in [OutputRequest::Off, OutputRequest::Pulse] {
+        site.command(
+            SiteCommand::Output {
+                name: "relay".into(),
+                request,
+            },
+            1000,
+        )
+        .unwrap();
+    }
+    let before = site.snapshot(1000);
+    assert_eq!(before.sensors["supply"].maximum.unwrap().value, 1.0);
+    assert_eq!(before.inputs["door"].value, Some(false));
+    assert_eq!(before.outputs["relay"].pulse_deadline_ms, Some(1500));
+
+    policy.sensors[0].interface = Some(binding("/gpio/pins/2"));
+    policy.outputs[0].interface = Some(binding("/gpio/pins/8"));
+    site.reconfigure(policy);
+    let changed = site.snapshot(1100);
+    assert_eq!(
+        changed.sensors["supply"].current.quality,
+        ReadingQuality::Unavailable
+    );
+    assert!(changed.sensors["supply"].maximum.is_none());
+    assert_eq!(changed.inputs["door"], before.inputs["door"]);
+    assert_eq!(changed.outputs["relay"].pulse_deadline_ms, None);
+    assert!(changed.outputs["relay"].fault);
+    assert!(changed.outputs["relay"].requested_on);
+
+    let readings = observations(0.0, 1200);
+    assert_eq!(
+        site.advance(1200, &readings, &ptt),
+        [SiteEffect::Output {
+            name: "relay".into(),
+            on: true
+        }]
+    );
+    let acquired = site.snapshot(1200);
+    assert_eq!(acquired.sensors["supply"].maximum.unwrap().value, 0.0);
+    assert!(!acquired.outputs["relay"].fault);
+    assert!(site.advance(1500, &readings, &ptt).is_empty());
+    assert!(site.snapshot(1500).outputs["relay"].requested_on);
+}
+
+#[test]
 fn site_reload_resets_changed_endpoints_without_replaying_old_outputs() {
     let policy = settings(&[]);
     let mut site = SiteController::new(policy.clone());
