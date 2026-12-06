@@ -66,6 +66,7 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
     assert_eq!(phase(1, 3), 0);
     assert_eq!(phase(1, 4), 0);
     assert_eq!(observe(2).0, -1);
+    assert_eq!(begin(0, 1), -1, "an aborted attempt cannot be reused");
 
     let original_wire = 8;
     assert_eq!(begin(0, 2), 0);
@@ -78,6 +79,12 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
     // A same-account update briefly withdraws observations and keeps its generation.
     assert_eq!(begin(2, 3), 0);
     assert_eq!(begin(2, 4), -1);
+    for (attempt, role, account, credential) in
+        [(2, 2, 2, 3), (3, 0, 2, 3), (3, 2, 0, 3), (3, 2, 2, 0)]
+    {
+        assert_eq!(stage(attempt, original_wire, role, account, credential), -1);
+        assert_eq!(observe(2), (0, 4));
+    }
     assert_eq!(stage(3, original_wire, 2, 2, 3), 0);
     assert_eq!(stage(3, original_wire, 2, 2, 3), -1);
     assert_eq!(phase(3, 0), -1);
