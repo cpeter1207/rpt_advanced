@@ -411,12 +411,18 @@ fn status_stream_reports_overflow_while_regular_get_remains_available() {
     let (publisher, stream) = StatusStream::new(
         "boot".into(),
         vec![json!({"complete":true,"fixture":"x".repeat(4 * 1024 * 1024 - 100)})],
-        None,
+        Some(10),
     );
     admitted.respond_status_stream(stream);
     let mut slow = status_socket(slow);
     let event = Arc::new(json!({"kind":"test"}));
     assert!((0..2048).any(|_| !publisher.event(event.clone())));
+    assert!(!publisher.is_open());
+    assert!(!publisher.event(event));
+    publisher.meters(&[meter(
+        "rx",
+        json!({"signal":"rx","epoch":"1","peak_dbfs":-12.0}),
+    )]);
 
     let mut fast = connect(listener.local_addr(), config, "localhost");
     send(&mut fast, GET).unwrap();
@@ -449,7 +455,7 @@ fn status_stream_viewers_do_not_consume_regular_http_capacity() {
         let request = claim(inbox);
         let proof = request.connection.clone();
         let (publisher, stream) =
-            StatusStream::new("boot".into(), vec![json!({"complete":true})], None);
+            StatusStream::new("boot".into(), vec![json!({"complete":true})], Some(10));
         request.respond_status_stream(stream);
         let mut socket = status_socket(conn);
         assert_eq!(status_frame(&mut socket)["type"], "snapshot");
@@ -480,7 +486,24 @@ fn status_stream_viewers_do_not_consume_regular_http_capacity() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(!publisher.is_open());
+    assert!(!publisher.event(Arc::new(json!({"kind":"rx.keyed","state_cursor":"21"}))));
+    publisher.meters(&[meter(
+        "rx",
+        json!({"signal":"rx","epoch":"1","peak_dbfs":-12.0}),
+    )]);
+
     let (mut replacement, publisher, proof) = open(&mut inbox);
+    assert!(publisher.event(Arc::new(json!({"kind":"rx.unkeyed","state_cursor":"22"}))));
+    let reading = json!({"signal":"rx","epoch":"2","peak_dbfs":-6.0});
+    publisher.meters(&[meter("rx", reading.clone())]);
+    assert_eq!(
+        status_frame(&mut replacement),
+        json!({"type":"event","boot_id":"boot","seq":"2","kind":"rx.unkeyed","state_cursor":"22"})
+    );
+    assert_eq!(
+        status_frame(&mut replacement),
+        json!({"type":"meters","boot_id":"boot","seq":"3","superseded_meters":"0","data":[reading]})
+    );
     // Stopping admission clears the trust snapshot before the listener's stop
     // notification can be observed. The stream should report normal shutdown.
     drop(inbox);
