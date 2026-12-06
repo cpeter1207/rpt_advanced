@@ -2514,6 +2514,88 @@ fn shared_radio_inputs_borrow_without_claiming_a_second_output_writer() {
 }
 
 #[test]
+fn shared_sound_chip_contacts_can_only_borrow_free_input_pins() {
+    use rpt_advanced_core::config::{
+        InputSettings, ResolvedSiteSettings, SiteBackend, SiteEndpoint,
+    };
+    use std::collections::BTreeMap;
+
+    for (gpio, rx, contacts) in [
+        (
+            json!({"wiring_profile":"dudeusb","pins":{"1":"out0","4":"out1"},"clip_led_pin":4}),
+            json!({}),
+            &[
+                ("1", None),
+                ("3", None),
+                ("4", None),
+                ("5", Some("/gpio/pins/5")),
+            ][..],
+        ),
+        (
+            json!({"wiring_profile":"sphusb"}),
+            json!({"ctcss":{"source":"radio_interface_gpio","pin":[2],"enabled":true}}),
+            &[("2", None), ("1", Some("/gpio/pins/1"))][..],
+        ),
+    ] {
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({"audio":{"device_identifier":"fixture-radio"},"gpio":gpio})),
+                ),
+                (true, Kind::RxSignaling, Some(rx)),
+            ],
+            |candidate| {
+                let mut radio = candidate.resolve_radio_profiles().unwrap();
+                assert!(radio.warnings().is_empty());
+                let site = ResourceScope::Site(id(1));
+                for &(pin, property) in contacts {
+                    let endpoint = SiteEndpoint {
+                        backend: SiteBackend::Cm119,
+                        device: "fixture-radio".into(),
+                        channel: pin.into(),
+                    };
+                    let mut acquisition = BTreeMap::from([(
+                        site,
+                        ResolvedSiteSettings {
+                            inputs: vec![InputSettings {
+                                name: "contact".into(),
+                                enabled: true,
+                                endpoint: Some(endpoint.clone()),
+                                interface: None,
+                                active_high: true,
+                                debounce_ms: 0,
+                                dtmf_id: None,
+                                on_active: vec![],
+                                on_inactive: vec![],
+                            }],
+                            ..Default::default()
+                        },
+                    )]);
+                    let result = radio.borrow_equipment_pins(
+                        &mut acquisition,
+                        &Default::default(),
+                        |a, b| a == b,
+                    );
+                    let contact = &acquisition[&site].inputs[0];
+                    if let Some(property) = property {
+                        result.unwrap();
+                        assert!(contact.endpoint.is_none());
+                        let bound = contact.interface.as_ref().unwrap();
+                        assert_eq!((bound.port, bound.property.as_str()), (id(2), property));
+                    } else {
+                        assert!(result.is_err(), "pin {pin}");
+                        assert!(contact.interface.is_none());
+                        assert_eq!(contact.endpoint.as_ref(), Some(&endpoint));
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn equipment_cannot_reassign_an_active_external_encoder_output() {
     use rpt_advanced_core::config::{
         OutputSettings, ResolvedSiteSettings, SiteBackend, SiteEndpoint,
