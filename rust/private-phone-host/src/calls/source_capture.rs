@@ -4,11 +4,15 @@ use std::{ffi::c_void, mem::size_of};
 
 #[derive(Default)]
 pub(super) struct Audio {
+    pub(super) state: u32,
     pub(super) original: usize,
     pub(super) gaps: u32,
-    pub(super) digits: usize,
+    pub(super) gap_offers: Option<Vec<(u64, u32)>>,
+    pub(super) digits: Vec<u8>,
+    pub(super) refuse_first_digit: bool,
     pub(super) concealed: usize,
     pub(super) resets: u32,
+    pub(super) refuse_first_reset: bool,
     pub(super) qualified: usize,
 }
 unsafe extern "C" fn audio(
@@ -35,16 +39,32 @@ unsafe extern "C" fn audio(
     }
     count
 }
-unsafe extern "C" fn gap(context: *mut c_void, _: u64, count: u32) -> u32 {
-    unsafe { (*context.cast::<Audio>()).gaps += count };
-    count
+unsafe extern "C" fn gap(context: *mut c_void, start: u64, count: u32) -> u32 {
+    let capture = unsafe { &mut *context.cast::<Audio>() };
+    let mut accepted = count;
+    if let Some(offers) = &mut capture.gap_offers {
+        if offers.is_empty() {
+            accepted /= 2;
+        }
+        offers.push((start, count));
+    }
+    capture.gaps += accepted;
+    accepted
 }
 unsafe extern "C" fn discontinuity(context: *mut c_void) -> i32 {
-    unsafe { (*context.cast::<Audio>()).resets += 1 };
+    let capture = unsafe { &mut *context.cast::<Audio>() };
+    if std::mem::take(&mut capture.refuse_first_reset) {
+        return 1;
+    }
+    capture.resets += 1;
     0
 }
-unsafe extern "C" fn digit(context: *mut c_void, _: u32) -> i32 {
-    unsafe { (*context.cast::<Audio>()).digits += 1 };
+unsafe extern "C" fn digit(context: *mut c_void, symbol: u32) -> i32 {
+    let capture = unsafe { &mut *context.cast::<Audio>() };
+    if std::mem::take(&mut capture.refuse_first_digit) {
+        return 1;
+    }
+    capture.digits.push(symbol as u8);
     0
 }
 
@@ -69,5 +89,7 @@ pub(super) fn read(call: &PrivateCall, capture: &mut Audio) -> Result<(), crate:
     sink.digit = Some(digit);
     sink.source_discontinuity = Some(discontinuity);
     let mut result = unsafe { std::mem::zeroed() };
-    unsafe { call.read(0, &sink, &mut result) }
+    let status = unsafe { call.read(0, &sink, &mut result) };
+    capture.state = result.state;
+    status
 }

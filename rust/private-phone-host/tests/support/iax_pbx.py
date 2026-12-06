@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -31,7 +32,7 @@ def managed_dialplan(root):
     return "\n".join(lines) + "\n"
 
 
-def inbound_commands(command):
+def inbound_commands(command, dropped=None):
     def cli(text):
         output = subprocess.run(command + ["-rx", text], check=True, capture_output=True,
                                 text=True, timeout=4)
@@ -68,7 +69,9 @@ def inbound_commands(command):
             cli(f"channel redirect {channel} managed,{step},1")
             until(lambda: any(row.strip() == f"PHONE_FIXTURE_STEP={step}"
                               for row in cli(f"core show channel {channel}").splitlines()))
-        elif step == "channel-ended" and channel:
+        elif step in ("hangup", "channel-ended") and channel:
+            if step == "hangup":
+                cli(f"channel request hangup {channel}")
             until(lambda: not any(row.startswith(channel + "!") for row in
                                   cli("core show channels concise").splitlines()))
         else:
@@ -88,7 +91,47 @@ def inbound_commands(command):
             print(f"managed IAX {step}: {fields}, channel frames {frames}", file=sys.stderr, flush=True)
             if "PLAYBACKSTATUS=SUCCESS" not in fields:
                 raise RuntimeError(f"Asterisk failed the actual {step} media application")
+            if dropped is not None and not dropped.is_set():
+                raise RuntimeError("playback did not send the expected G.711 mini-frame")
         print(step, channel, flush=True)
+
+
+def managed_call_with_loss(command, port):
+    """Relay this call on loopback, omitting one 20 ms G.711 mini-frame."""
+    pbx = ("127.0.0.1", port)
+    stopped = threading.Event()
+    dropped = threading.Event()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
+        relay.bind(("127.0.0.1", 0))
+        relay.settimeout(0.1)
+
+        def forward():
+            client = None
+            voice_frames = 0
+            while not stopped.is_set():
+                try:
+                    packet, source = relay.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                if source == pbx:
+                    if len(packet) == 164 and not packet[0] & 0x80:
+                        voice_frames += 1
+                        if voice_frames == 5:
+                            dropped.set()
+                            continue
+                    relay.sendto(packet, client)
+                else:
+                    client = source
+                    relay.sendto(packet, pbx)
+
+        worker = threading.Thread(target=forward)
+        worker.start()
+        try:
+            print(relay.getsockname()[1], flush=True)
+            inbound_commands(command, dropped)
+        finally:
+            stopped.set()
+            worker.join()
 
 
 def concurrent_outgoing_commands(command):
@@ -128,7 +171,8 @@ def concurrent_outgoing_commands(command):
 
 
 def run():
-    managed = sys.argv[1:] == ["--managed-call"]
+    loss = sys.argv[1:] == ["--managed-call-with-loss"]
+    managed = loss or sys.argv[1:] == ["--managed-call"]
     concurrent = sys.argv[1:] == ["--concurrent-outgoing"]
     if sys.argv[1:] and not (managed or concurrent):
         raise ValueError("unknown private PBX fixture mode")
@@ -176,6 +220,9 @@ def run():
                     time.sleep(0.04)
                 else:
                     raise RuntimeError("private IAX registrar failed to start")
+                if loss:
+                    managed_call_with_loss(command, port)
+                    return
                 print(port, flush=True)
                 if managed:
                     inbound_commands(command)

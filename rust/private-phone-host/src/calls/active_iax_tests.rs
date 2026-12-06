@@ -283,7 +283,7 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/iax_pbx.py");
     let mut pbx = Pbx(Command::new("python3")
         .arg(script)
-        .arg("--managed-call")
+        .arg("--managed-call-with-loss")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -352,7 +352,12 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
     let echo = Box::new(Echo {
         call,
         turn: Mutex::new(Turn {
-            audio: Audio::default(),
+            audio: Audio {
+                refuse_first_digit: true,
+                refuse_first_reset: true,
+                gap_offers: Some(Vec::new()),
+                ..Audio::default()
+            },
             next: Instant::now(),
             encoded: [0; 160],
             pending: None,
@@ -370,29 +375,54 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
     wait_for(&echo, |turn| turn.latest.is_some());
     pbx_step("wrong");
     pbx_step("beforeauth");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let (failure, digits, frames) = loop {
+    wait_for(&echo, |turn| {
+        turn.audio.digits.len() >= 9
+            && turn.audio.qualified >= 1280
+            && turn.audio.gap_offers.as_ref().unwrap().len() >= 2
+    });
+    {
         let turn = echo.turn.lock().unwrap();
-        let evidence = (turn.error, turn.audio.digits, turn.audio.qualified);
-        if evidence.0 || (evidence.1 >= 9 && evidence.2 > 0) || Instant::now() >= deadline {
-            break evidence;
-        }
-        drop(turn);
-        thread::sleep(Duration::from_millis(2));
-    };
+        assert!(!turn.audio.refuse_first_digit);
+        assert!(!turn.audio.refuse_first_reset);
+        assert!(turn.audio.resets > 0);
+        let offers = turn.audio.gap_offers.as_ref().unwrap();
+        assert_eq!(offers[0].1, 160, "one omitted G.711 packet");
+        assert_eq!(
+            offers[1],
+            (offers[0].0 + 80, 80),
+            "only uncredited loss is retried"
+        );
+        assert!(
+            turn.audio.digits == b"741#0000#",
+            "a refused digit must be retried in order"
+        );
+    }
     registration.request_stop();
     drop(registration);
+    pbx_step("hangup");
+    let mut capture = Audio::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = source_capture::read(&echo.call, &mut capture);
+        if capture.state == 3 {
+            // A hangup consumed during native service also terminates the poll.
+            assert!(matches!(status, Ok(()) | Err(Error::Provider)));
+            break;
+        }
+        status.unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "peer hangup never reached the private source"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!echo.call.live());
+    assert!(matches!(echo.call.reset_encoder(), Err(Error::Retired)));
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 17).unwrap(), 2);
     drop(echo);
     let remove = host.prepare(Vec::new()).unwrap();
     drive(&host, remove, false);
     host.release(remove).unwrap();
-    eprintln!(
-        "actual IAX incoming source terminal={failure} delivered-digit-count={digits} qualified-frames={frames}"
-    );
-    assert!(
-        !failure && digits >= 9 && frames > 0,
-        "authenticated native source lost SendDTMF or playback"
-    );
 }
 
 /// An unanswered authenticated NEW must not block a second dial on the same account.
