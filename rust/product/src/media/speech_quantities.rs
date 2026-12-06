@@ -53,7 +53,7 @@ fn group<'a>(value: u64, parts: &mut Vec<Cow<'a, str>>) {
         parts.push(Cow::Borrowed("hundred"));
     }
     if let Some(number) = NUMBERS.get(remainder as usize) {
-        if remainder > 0 || hundreds == 0 {
+        if remainder > 0 {
             parts.push(Cow::Borrowed(number));
         }
     } else {
