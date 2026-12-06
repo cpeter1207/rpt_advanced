@@ -433,6 +433,59 @@ fn mixed_turn_legs_nominate_when_the_answerer_has_a_blocked_direct_path() {
     });
 }
 
+async fn wait_for_secure_pair(caller: &mut UdpDriver, remote: &mut UdpDriver) {
+    tokio::time::timeout(WAIT, async {
+        while !caller.connection_state().secure_connected()
+            || !remote.connection_state().secure_connected()
+        {
+            tokio::select! {
+                event = caller.next_event() => { event.unwrap(); }
+                event = remote.next_event() => { event.unwrap(); }
+            }
+        }
+    })
+    .await
+    .expect("relayed ICE and DTLS");
+}
+
+async fn verify_relay_rtp(
+    caller: &mut UdpDriver,
+    remote: &mut UdpDriver,
+    media: webrtc::Mid,
+    opus: webrtc::Pt,
+    sequence: u64,
+    timestamp: u32,
+) -> webrtc::Ssrc {
+    let payload = [0xf8, 0xff, 0xfe];
+    let frame = RtpWrite::new(
+        opus,
+        SeqNo::from(sequence),
+        timestamp,
+        Instant::now(),
+        &payload[..],
+    );
+    let source = caller.write_rtp(media, frame).unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            tokio::select! {
+                event = caller.next_event() => { event.unwrap(); }
+                event = remote.next_event() => {
+                    if let Event::RtpPacket(packet) = event.unwrap() {
+                        assert_eq!(packet.header.ssrc, source);
+                        assert_eq!(packet.header.timestamp, timestamp);
+                        assert_eq!(packet.time, MediaTime::new(timestamp.into(), Frequency::FORTY_EIGHT_KHZ));
+                        assert_eq!(packet.payload.as_ref(), payload);
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("RTP reached the peer through both allocations");
+    source
+}
+
 #[test]
 #[ignore = "requires the loopback-only coturn fixture"]
 fn driver_exchanges_ice_dtls_and_rtp_using_only_relays() {
@@ -448,6 +501,7 @@ fn driver_exchanges_ice_dtls_and_rtp_using_only_relays() {
             let mut change = caller.sdp_api();
             let media = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
             let (offer, pending) = change.apply().unwrap();
+            let mut restart_basis = webrtc::IceRestartBasis::from_offer(&offer).unwrap();
             let (remote, answer) = webrtc::accept_offer(now, offer).unwrap();
             caller.sdp_api().accept_answer(pending, answer).unwrap();
             let opus = caller.codec_config().params()[0].pt();
@@ -461,40 +515,41 @@ fn driver_exchanges_ice_dtls_and_rtp_using_only_relays() {
             caller.add_remote_candidate(remote.candidate()).unwrap();
             remote.add_remote_candidate(caller.candidate()).unwrap();
 
-            tokio::time::timeout(WAIT, async {
-                let mut connected = [false; 2];
-                while !connected.iter().all(|value| *value) {
-                    tokio::select! {
-                        event = caller.next_event() => {
-                            connected[0] |= matches!(event.unwrap(), Event::Connected);
-                        }
-                        event = remote.next_event() => {
-                            connected[1] |= matches!(event.unwrap(), Event::Connected);
-                        }
-                    }
-                }
-            }).await.expect("relayed ICE and DTLS");
+            wait_for_secure_pair(&mut caller, &mut remote).await;
+            let source = verify_relay_rtp(&mut caller, &mut remote, media, opus, 9, 9_600).await;
 
-            let frame = RtpWrite::new(opus, SeqNo::from(9), 9_600, Instant::now(), &[0xf8, 0xff, 0xfe][..]);
-            let source = caller.write_rtp(media, frame).unwrap();
-            tokio::time::timeout(WAIT, async {
-                loop {
-                    tokio::select! {
-                        event = caller.next_event() => { event.unwrap(); }
-                        event = remote.next_event() => {
-                            if let Event::RtpPacket(packet) = event.unwrap() {
-                                assert_eq!(packet.header.ssrc, source);
-                                assert_eq!(packet.time, MediaTime::new(9_600, Frequency::FORTY_EIGHT_KHZ));
-                                assert_eq!(packet.payload.as_ref(), &[0xf8, 0xff, 0xfe]);
-                                break;
-                            }
-                        }
-                    }
+            if leg == "tls" {
+                let old_caller = caller.candidate().to_owned();
+                let old_remote = remote.candidate().to_owned();
+                let (offer, pending) = caller.restart_offer().unwrap();
+                let answer = remote
+                    .accept_restart_offer(&mut restart_basis, offer)
+                    .unwrap();
+                caller.accept_restart_answer(pending, answer).unwrap();
+                for (driver, old) in [(&caller, &old_caller), (&remote, &old_remote)] {
+                    assert_eq!(
+                        driver.connection_state().ice,
+                        webrtc::IceConnectionState::Checking
+                    );
+                    assert!(driver.connection_state().dtls_authenticated);
+                    let before = webrtc::Candidate::from_sdp_string(old).unwrap();
+                    let after = webrtc::Candidate::from_sdp_string(driver.candidate()).unwrap();
+                    assert_eq!(after.addr(), before.addr());
+                    assert!(after.ufrag().is_some());
+                    assert_ne!(after.ufrag(), before.ufrag());
                 }
-            }).await.expect("RTP reached the peer through both allocations");
+                caller.add_remote_candidate(remote.candidate()).unwrap();
+                remote.add_remote_candidate(caller.candidate()).unwrap();
+                wait_for_secure_pair(&mut caller, &mut remote).await;
+                assert_eq!(
+                    verify_relay_rtp(&mut caller, &mut remote, media, opus, 10, 10_560).await,
+                    source
+                );
+            }
 
             let closing = Instant::now() + WAIT;
-            let (left, right) = tokio::join!(caller.close_relay(closing), remote.close_relay(closing));
+            let (left, right) =
+                tokio::join!(caller.close_relay(closing), remote.close_relay(closing));
             left.unwrap();
             right.unwrap();
             assert!(caller.relay_candidate().is_none());
