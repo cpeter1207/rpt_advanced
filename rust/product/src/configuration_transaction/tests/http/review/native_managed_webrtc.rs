@@ -730,11 +730,13 @@ impl TalkMedia {
         Self {
             encoder: opus.encoder().unwrap(),
             encoded: vec![0; opus.encoder_bytes()],
-            pcm: std::array::from_fn(|i| {
-                (TAU * TONE_HZ * i as f64 / OPUS_RATE).sin() as f32 * 0.25
-            }),
+            pcm: Self::tone(TONE_HZ),
             position: 0,
         }
+    }
+
+    fn tone(frequency: f64) -> [f32; PACKET_FRAMES as usize] {
+        std::array::from_fn(|i| (TAU * frequency * i as f64 / OPUS_RATE).sin() as f32 * 0.25)
     }
 
     fn send(&mut self, peer: &mut Browser) -> Ssrc {
@@ -910,9 +912,25 @@ async fn exercise_observed_talk(
         start: Coordinate(first_stamp.0 + u64::from(PACKET_FRAMES)),
         end: Coordinate(first_stamp.0 + u64::from(PACKET_FRAMES) + OPUS_RATE as u64),
     };
-    let mut heard = false;
-    let mut refreshed = false;
-    for frame in 0..24 {
+    const PHASE_FRAMES: u64 = 24;
+    const RESUMED_TONE_HZ: f64 = 1100.0;
+    let gap_at = first_stamp.0 + (PHASE_FRAMES + 1) * u64::from(PACKET_FRAMES);
+    let mut heard_before_gap = false;
+    let mut heard_after_gap = false;
+    let mut last_observed = first_stamp.0;
+    for frame in 0..2 * PHASE_FRAMES {
+        if frame == PHASE_FRAMES {
+            assert!(heard_before_gap, "the monitor heard media before the gap");
+            assert_eq!(fs::read(ptt).unwrap().last(), Some(&b'1'));
+            // Keep the lease and track, but lose one 20 ms packet's sequence and time slot.
+            voice.position += u64::from(PACKET_FRAMES);
+            voice.pcm = TalkMedia::tone(RESUMED_TONE_HZ);
+        }
+        let (heard, tone) = if frame < PHASE_FRAMES {
+            (&mut heard_before_gap, TONE_HZ)
+        } else {
+            (&mut heard_after_gap, RESUMED_TONE_HZ)
+        };
         if frame % 2 == 0 {
             lease.sequence.0 += 1;
             talker.send(ChannelKind::Timing, &lease.encode().unwrap());
@@ -922,13 +940,16 @@ async fn exercise_observed_talk(
                 Duration::from_millis(3),
                 |_| false,
                 |event| {
-                    heard |= monitor.heard(event, TONE_HZ);
+                    *heard |= monitor.heard(event, tone);
                     false
                 },
             )
             .await;
         }
-        voice.send(talker);
+        if frame != PHASE_FRAMES {
+            voice.send(talker);
+        }
+        let next_stamp = u64::from(RTP_START) + voice.position;
         service(
             talker,
             listener,
@@ -941,26 +962,31 @@ async fn exercise_observed_talk(
                     }) = Control::decode(&data.data)
                 {
                     assert_eq!((reference.ssrc, reference.epoch), (*ssrc, epoch));
-                    assert!(reference.rtp_timestamp.0 > first_stamp.0);
+                    assert_eq!(reference.source_generation, Coordinate(1));
+                    assert_eq!(reference.source_sample, reference.rtp_timestamp);
+                    let stamp = reference.rtp_timestamp.0;
+                    assert!(stamp > last_observed && stamp < next_stamp);
+                    assert!((stamp - first_stamp.0).is_multiple_of(u64::from(PACKET_FRAMES)));
+                    assert_ne!(stamp, gap_at);
                     assert!(received_at_ns.0 > first_arrival.0);
-                    refreshed = true;
+                    last_observed = stamp;
                 }
                 false
             },
             |event| {
-                heard |= monitor.heard(event, TONE_HZ);
+                *heard |= monitor.heard(event, tone);
                 false
             },
         )
         .await;
     }
     assert!(
-        heard,
-        "the monitoring peer heard media admitted by its observed capture range"
+        heard_after_gap,
+        "the monitoring peer heard the distinct tone sent after the RTP gap"
     );
     assert!(
-        refreshed,
-        "the receiver refreshed the coordinate while the lease remained active"
+        last_observed > gap_at,
+        "the receiver refreshed the source coordinate past the RTP gap"
     );
     assert_eq!(fs::read(ptt).unwrap().last(), Some(&b'1'));
     talker.send(
