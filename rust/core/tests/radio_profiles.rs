@@ -1881,6 +1881,92 @@ fn remote_projection_preserves_inherited_scan_order_and_native_memory_modes() {
 }
 
 #[test]
+fn remote_projection_preserves_carrier_and_memory_tone_sources_without_an_external_encoder() {
+    for (audio, carrier, expected_audio, expected_carrier, tx_ctcss) in [
+        (
+            "alsa",
+            json!({"source":"key_down","scancode":33}),
+            "alsa",
+            "key_down",
+            true,
+        ),
+        (
+            "radio_interface",
+            json!({"source":"radio_interface_gpio","pin":[3]}),
+            "cm119",
+            "usb",
+            false,
+        ),
+    ] {
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Interface,
+                    Some(
+                        json!({"audio":{"backend":audio},"gpio":{"wiring_profile":"sphusb"},"keyboard":{"device":"/dev/input/by-id/radio"}}),
+                    ),
+                ),
+                (
+                    true,
+                    Kind::Control,
+                    Some(
+                        json!({"enabled":true,"backend":"hamlib","hamlib":{"model":"RIG_MODEL_DUMMY"}}),
+                    ),
+                ),
+                (true, Kind::Radio, Some(json!({"startup_memory":1}))),
+                (
+                    true,
+                    Kind::Limits,
+                    Some(json!({"modes":["FM"],"rx_ranges_mhz":[[144,148]]})),
+                ),
+                (
+                    true,
+                    Kind::Memories,
+                    Some(json!({"entries":[{"frequency":146.52,"mode":"FM",
+                    "offset":{"enabled":false,"direction":"minus","frequency":0.6},
+                    "tx_ctcss":{"enabled":tx_ctcss,"frequency":100},"rx_ctcss":{"enabled":true,"frequency":123}}]})),
+                ),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    Some(json!({"squelch":carrier,"ctcss":{"enabled":true,"source":"hamlib"}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({
+                        "ptt":{"source":"hamlib"},
+                        "ctcss":{"enabled":tx_ctcss,"source":"auto"},
+                        "dcs":{"enabled":!tx_ctcss,"source":"hamlib","code":"047N"}
+                    })),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let dto = serde_json::to_value(
+                    profiles
+                        .port(id(2))
+                        .unwrap()
+                        .remote_settings("376")
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(dto["audio_source"], expected_audio);
+                assert_eq!(dto["cor_source"], expected_carrier);
+                assert_eq!(dto["ptt_source"], "hamlib");
+                assert!(dto["external_encode_output"].is_null());
+                let state = &dto["memories"][0]["state"];
+                assert_eq!(state["encode"]["source"], "automatic");
+                assert_eq!(state["encode"]["enabled"], tx_ctcss);
+                assert_eq!(state["decode"]["source"], "rig");
+                assert_eq!(state["decode"]["tone_tenths_hz"], 1230);
+            },
+        );
+    }
+}
+
+#[test]
 fn remote_projection_preserves_independent_ptt_carrier_and_external_encoder_bindings() {
     for (encoder, output, expected_output, ptt, expected_ptt, squelch, expected_carrier) in [
         (
