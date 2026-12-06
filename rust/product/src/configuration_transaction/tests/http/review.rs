@@ -671,6 +671,15 @@ fn echo(client: &Client<'_>, rt: &RuntimeFixture) {
         &defaults,
         json!({"status_message":"{ hal-status }","enabled":false}),
     );
+    let site_proxy = format!("{defaults}proxy/");
+    let empty = client.get(&effective(&site_proxy));
+    assert_eq!(empty.code, 200);
+    assert_eq!(empty.body["effective"], json!({}));
+    put(
+        client,
+        &site_proxy,
+        json!({"host":"site.invalid","port":8100}),
+    );
     let accounts = format!("{port}protocols/echolink/");
     assert!(
         client.get(&accounts).body["_links"]["item"]
@@ -680,6 +689,28 @@ fn echo(client: &Client<'_>, rt: &RuntimeFixture) {
     );
     let account =
         edit(client, "POST", &accounts, json!({"configuration":{}})).headers["location"].clone();
+    let proxy = format!("{account}proxy/");
+    let proxy_view = effective(&proxy);
+    let inherited = client.get(&proxy_view).body;
+    assert_eq!(
+        inherited["effective"],
+        json!({"host":"site.invalid","port":8100})
+    );
+    for field in ["/host", "/port"] {
+        assert_eq!(inherited["meta"]["sources"][field]["href"], site_proxy);
+    }
+    put(client, &proxy, json!({"host":"port.invalid"}));
+    let mixed = client.get(&proxy_view).body;
+    assert_eq!(
+        mixed["effective"],
+        json!({"host":"port.invalid","port":8100})
+    );
+    assert_eq!(mixed["meta"]["sources"]["/host"]["href"], proxy);
+    assert_eq!(mixed["meta"]["sources"]["/port"]["href"], site_proxy);
+    assert_eq!(
+        client.get(&proxy).body["configuration"],
+        json!({"host":"port.invalid"})
+    );
     let view = effective(&account);
     assert_eq!(
         client.get(&view).body["_links"]["rpt:messages"][0]["href"],
