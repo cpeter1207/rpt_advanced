@@ -375,6 +375,92 @@ fn completed_keypad_reports_and_expired_audio_release_rtp_egress() {
     );
 }
 
+#[test]
+fn failed_audio_and_expired_keypad_events_do_not_poison_the_sender() {
+    use std::io::{Error, ErrorKind};
+
+    let mut egress = RtpEgress {
+        header: rtp::header::Header {
+            version: 2,
+            sequence_number: u16::MAX,
+            ssrc: 77,
+            ..Default::default()
+        },
+        wire: vec![0; 172].into_boxed_slice(),
+        pending: None,
+        epoch: 1,
+        digit: None,
+    };
+    for (digit, payload, rate, now) in [
+        (b'E', 115, 8_000, 100),
+        (b'1', 95, 8_000, 100),
+        (b'1', 115, 12_000, 100),
+        (b'1', 115, 8_000, u32::MAX),
+    ] {
+        assert_eq!(egress.begin_digit(digit, payload, rate, now), -1);
+        assert!(egress.digit.is_none());
+    }
+    assert_eq!(egress.begin_digit(b'9', 115, 8_000, 100), 0);
+    egress
+        .poll_digit(301, |_| panic!("an expired first event cannot reach UDP"))
+        .unwrap();
+    assert!(egress.digit.is_none());
+
+    let bytes = [0x80; 160];
+    let audio = TimedAudio {
+        payload: &bytes,
+        marker: true,
+        timestamp: 8_000,
+        deadline_ms: 430,
+        epoch: 1,
+    };
+    let short = TimedAudio {
+        payload: &bytes[..159],
+        ..audio
+    };
+    assert_eq!(
+        egress.send(short, 320, |_| panic!("a short frame cannot reach UDP")),
+        Err(MediaError::InvalidPacket)
+    );
+    let premature = TimedAudio {
+        deadline_ms: 521,
+        ..audio
+    };
+    assert_eq!(
+        egress.send(premature, 320, |_| panic!(
+            "a deadline outside the send window cannot reach UDP"
+        )),
+        Err(MediaError::InvalidPacket)
+    );
+    assert_eq!(
+        egress.send(audio, 320, |_| Err(Error::from_raw_os_error(
+            libc::ECONNREFUSED
+        ))),
+        Err(MediaError::Socket(libc::ECONNREFUSED))
+    );
+    assert!(egress.pending.is_none());
+    assert_eq!(egress.header.sequence_number, u16::MAX);
+    assert_eq!(
+        egress.send(audio, 321, |wire| Ok(wire.len())),
+        Ok(SendStatus::Sent)
+    );
+    assert_eq!(egress.header.sequence_number, 0);
+
+    egress.epoch = u64::MAX;
+    assert_eq!(egress.begin_digit(b'1', 115, 8_000, 330), 0);
+    egress
+        .poll_digit(330, |_| Err(ErrorKind::WouldBlock.into()))
+        .unwrap();
+    assert!(egress.pending.is_some());
+    assert_eq!(egress.retire(), Err(MediaError::Retired));
+    assert!(egress.digit.is_none() && egress.pending.is_none());
+    assert_eq!(egress.begin_digit(b'1', 115, 8_000, 331), -1);
+    assert_eq!(
+        egress.send(audio, 331, |_| panic!("a retired source cannot reach UDP")),
+        Ok(SendStatus::Expired)
+    );
+}
+
 #[tokio::test]
 async fn negotiated_udp_audio_preserves_receipt_floor_and_restarts_dtmf_on_answer() {
     use std::{net::UdpSocket, time::Duration};
