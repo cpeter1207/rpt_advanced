@@ -358,6 +358,8 @@ mod tests {
             );
             product.native_configuration_destroy.unwrap()(prepared);
             let mut next = ptr::null_mut();
+            let mut competing = ptr::null_mut();
+            let mut foreign = ptr::null_mut();
             if matches!(
                 scenario,
                 Scenario::Pending
@@ -375,6 +377,20 @@ mod tests {
                 request.candidate_identity = 42;
                 request.prepared = prepared;
                 assert_eq!(ops.prepare.unwrap()(table.context, &request, &mut next), 0);
+                if scenario == Scenario::Pending {
+                    request.candidate_identity = 43;
+                    assert_eq!(
+                        ops.prepare.unwrap()(table.context, &request, &mut competing),
+                        0
+                    );
+                    assert_eq!(
+                        ops.prepare.unwrap()(other.descriptor().context, &request, &mut foreign),
+                        0
+                    );
+                    let competing_plan =
+                        Arc::get_mut(&mut (*competing.cast::<Binding>()).plan).unwrap();
+                    competing_plan.physical.prepare_update = Some(physical_prepare);
+                }
                 product.native_configuration_destroy.unwrap()(prepared);
                 let next_plan = Arc::get_mut(&mut (*next.cast::<Binding>()).plan).unwrap();
                 next_plan.physical.prepare_update = Some(physical_prepare);
@@ -387,6 +403,13 @@ mod tests {
                 0
             );
             assert!(rejected.is_null());
+            for maximum in [0, MAXIMUM_RADIO_FRAMES + 1] {
+                assert_eq!(
+                    ops.open_prepared.unwrap()(table.context, first, maximum, &mut rejected),
+                    -1
+                );
+                assert!(rejected.is_null());
+            }
             assert_eq!(
                 ops.open_prepared.unwrap()(table.context, first, 960, &mut a),
                 0
@@ -395,7 +418,23 @@ mod tests {
                 ops.open_prepared.unwrap()(table.context, first, 960, &mut rejected),
                 0
             );
-            assert_ne!(ops.stage_update.unwrap()(table.context, a, second), 0);
+            let stage = ops.stage_update.unwrap();
+            assert_ne!(stage(table.context, a, second), 0);
+            assert_eq!(
+                stage(table.context, a, first),
+                -1,
+                "the current plan cannot stage itself"
+            );
+            if scenario == Scenario::Pending {
+                assert_eq!(
+                    stage(table.context, a, next),
+                    -7,
+                    "a dormant port cannot apply a plan"
+                );
+                assert_eq!(stage(other.descriptor().context, a, next), -1);
+                assert_eq!(stage(other.descriptor().context, a, foreign), -1);
+                ops.release_plan.unwrap()(other.descriptor().context, foreign);
+            }
             assert_eq!(
                 ops.open_prepared.unwrap()(table.context, second, 960, &mut b),
                 0
@@ -480,7 +519,10 @@ mod tests {
                 assert_eq!(table.radio_quiesce.unwrap()(table.context, a), 0);
             }
             if !next.is_null() {
-                check_update(scenario, table, a, next);
+                check_update(scenario, table, a, next, competing);
+                if scenario == Scenario::Pending {
+                    ops.release_plan.unwrap()(table.context, competing);
+                }
                 if scenario == Scenario::RequiresHandoff {
                     assert_eq!(table.radio_quiesce.unwrap()(table.context, a), 0);
                     let open = ops.open_prepared.unwrap();
@@ -572,6 +614,19 @@ mod tests {
             let active = crate::radio_activation::tests::fixture_station_radio(api, providers);
             let radio_handle = &mut *radio.cast::<RadioHandle>();
             assert_eq!(super::super::finish_activation(radio_handle, Ok(active)), 0);
+            assert_eq!(
+                table.radio_activate.unwrap()(
+                    context,
+                    radio,
+                    None,
+                    ptr::null_mut(),
+                    None,
+                    ptr::null_mut()
+                ),
+                -1,
+                "an active reservation cannot be opened again"
+            );
+            assert_eq!(table.radio_ready.unwrap()(context, radio), 1);
             assert_eq!(bind(context, radio, None), -1);
             let mut flags = 0;
             let retained = (*radio.cast::<RadioHandle>()).metadata.unwrap();
@@ -669,6 +724,10 @@ mod tests {
         assert_eq!(status.accepted_abi_version, 1);
         assert_eq!(status.status.running, 1);
         assert_eq!(status.status.transmit_output_peak, 0.25);
+        assert_eq!(invoke(active, ptr::from_mut(&mut status).cast()), -1);
+        status.accepted_abi_version = 0;
+        assert_eq!(invoke(active, ptr::from_mut(&mut status).cast()), 0);
+        assert_eq!(status.accepted_abi_version, 1);
     }
 
     unsafe fn receive_policy(
@@ -697,8 +756,9 @@ mod tests {
         table: &abi::rptadv_host_services_v11,
         radio: *mut c_void,
         next: *mut c_void,
+        competing: *mut c_void,
     ) {
-        // SAFETY: the fixture owns the radio, exact candidate and complete host callbacks through all polls.
+        // SAFETY: the fixture retains the radio, candidate plans and complete host callbacks through all polls.
         unsafe {
             let ops = &*table.station_binding;
             let policy = || receive_policy(table, radio).0;
@@ -754,6 +814,13 @@ mod tests {
                 assert_ne!(finish_update(table.context, radio, 1), 0);
                 assert_eq!(ops.stage_update.unwrap()(table.context, radio, next), 2);
                 ACCEPT_STATUS.set(0);
+                assert!(!competing.is_null());
+                assert_eq!(
+                    ops.stage_update.unwrap()(table.context, radio, competing),
+                    -5
+                );
+                assert_eq!(policy(), 0);
+                assert_eq!(BEGINS.get(), 1);
                 assert_eq!(ops.stage_update.unwrap()(table.context, radio, next), 0);
                 assert_eq!(BEGINS.get(), 1);
                 assert_eq!(policy(), 2);
