@@ -2144,13 +2144,18 @@ fn require(headers: &HeaderMap, tag: &str) -> Result<(), Fault> {
 }
 fn accepts(headers: &HeaderMap, media: &str) -> bool {
     let values = headers.get_all("accept");
+    let media_type = media.split('/').next().unwrap_or_default();
     values.iter().next().is_none()
         || values
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
-            .any(|v| {
-                matches!(v.trim(), "*/*" | "application/*") || v.trim().eq_ignore_ascii_case(media)
+            .any(|range| {
+                let range = range.trim();
+                range.eq_ignore_ascii_case(media)
+                    || range
+                        .strip_suffix("/*")
+                        .is_some_and(|kind| kind == "*" || kind.eq_ignore_ascii_case(media_type))
             })
 }
 fn pagination(
@@ -2178,6 +2183,82 @@ fn pagination(
         }
     }
     Ok(Some((offset.unwrap_or(0), limit.unwrap_or(20))))
+}
+
+#[cfg(test)]
+mod request_validation_tests {
+    use super::*;
+
+    #[test]
+    fn each_representation_accepts_only_its_own_media_ranges() {
+        let api = Api::with_service_owners("/review/v1", false, false, false, true).unwrap();
+        let (audio, _) = api
+            .lookup("/review/v1/voice-messaging/sessions/f7000000-0000-4000-8000-000000000001/messages/f7000000-0000-4000-8000-000000000002/audio/")
+            .unwrap();
+        let (ports, _) = api.lookup("/review/v1/status/ports/").unwrap();
+        let audio = openapi::media(audio);
+        let hal = openapi::media(ports);
+        assert_eq!((audio, hal), ("audio/ogg", "application/hal+json"));
+        let mut headers = HeaderMap::new();
+        assert!(accepts(&headers, audio) && accepts(&headers, hal));
+        for (value, audio_expected, hal_expected) in [
+            ("application/*", false, true),
+            ("Audio/*", true, false),
+            ("*/*", true, true),
+            ("video/*, AUDIO/OGG", true, false),
+            ("application/json", false, false),
+            ("\u{00e9}", false, false),
+        ] {
+            headers.insert("accept", value.parse().unwrap());
+            assert_eq!(
+                accepts(&headers, audio),
+                audio_expected,
+                "{value} for audio"
+            );
+            assert_eq!(accepts(&headers, hal), hal_expected, "{value} for HAL");
+        }
+        headers.append("accept", "application/hal+json".parse().unwrap());
+        assert!(accepts(&headers, hal));
+    }
+
+    #[test]
+    fn only_readable_collections_accept_one_bounded_page_request() {
+        let api = Api::new("/review/v1").unwrap();
+        let (ports, _) = api.lookup("/review/v1/status/ports/").unwrap();
+        let (site, _) = api.lookup("/review/v1/status/site/").unwrap();
+        for (query, expected) in [
+            ("offset=52", (52, 20)),
+            ("limit=100", (0, 100)),
+            ("limit=1&offset=0", (0, 1)),
+        ] {
+            assert_eq!(
+                pagination(Some(query), ports, &Method::GET),
+                Ok(Some(expected))
+            );
+        }
+        for malformed in [
+            "offset=-1",
+            "offset=2&offset=3",
+            "limit=1&limit=2",
+            "limit=0",
+            "limit=101",
+            "unexpected=1",
+        ] {
+            assert_eq!(
+                pagination(Some(malformed), ports, &Method::GET),
+                Err(Fault::Malformed),
+                "{malformed}"
+            );
+        }
+        assert_eq!(
+            pagination(Some("limit=1"), site, &Method::GET),
+            Err(Fault::Malformed)
+        );
+        assert_eq!(
+            pagination(Some("limit=1"), ports, &Method::PATCH),
+            Err(Fault::Malformed)
+        );
+    }
 }
 
 #[cfg(test)]
