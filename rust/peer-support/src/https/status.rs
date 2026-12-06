@@ -854,6 +854,121 @@ mod tests {
         StatusMeter::new(key.into(), Arc::new(value))
     }
 
+    #[test]
+    fn websocket_upgrade_requires_the_status_protocol_and_a_valid_key() {
+        let path = "/status/stream/";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            header::SEC_WEBSOCKET_VERSION,
+            HeaderValue::from_static("13"),
+        );
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(PROTOCOL),
+        );
+        headers.insert(
+            header::SEC_WEBSOCKET_KEY,
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        let accepted = accept_key(path, &Method::GET, Version::HTTP_11, &headers)
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert!(
+            accept_key("/status/", &Method::GET, Version::HTTP_11, &headers)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            accept_key(path, &Method::GET, Version::HTTP_10, &headers),
+            Err(StatusCode::BAD_REQUEST)
+        ));
+        for (name, value) in [
+            (header::CONNECTION, "keep-alive"),
+            (header::UPGRADE, "h2c"),
+            (header::SEC_WEBSOCKET_VERSION, "12"),
+            (header::SEC_WEBSOCKET_PROTOCOL, "other-protocol"),
+            (header::SEC_WEBSOCKET_KEY, "dGhl"),
+        ] {
+            let mut invalid = headers.clone();
+            invalid.insert(name, HeaderValue::from_static(value));
+            assert!(matches!(
+                accept_key(path, &Method::GET, Version::HTTP_11, &invalid),
+                Err(StatusCode::BAD_REQUEST)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn producer_loss_keeps_the_opening_cut_and_retires_the_subscription() {
+        let snapshot = json!({"name": "radio"});
+        let (publisher, mut stream) = StatusStream::new(
+            "boot".into(),
+            vec![snapshot.clone(), json!({"next": 2})],
+            None,
+        );
+        assert!(stream.ready());
+        publisher.meters(&[reading("rx", json!({"peak_dbfs": -12}))]);
+        assert!(publisher.event(Arc::new(json!({"kind": "port.changed"}))));
+        assert!(!publisher.event(Arc::new(json!({"seq": "42"}))));
+        assert!(!publisher.is_open());
+        assert!(!publisher.event(Arc::new(json!({"kind": "port.changed"}))));
+        assert!(!stream.ready());
+
+        let encode = |outgoing: Outgoing, seq| -> Value {
+            let (message, _) = outgoing.encode("boot", seq).unwrap();
+            serde_json::from_str(&message.into_text().unwrap()).unwrap()
+        };
+        assert_eq!(
+            encode(stream.next(true).await, 1),
+            json!({"type": "snapshot", "boot_id": "boot", "seq": "1", "data": snapshot})
+        );
+        assert_eq!(
+            encode(stream.next(false).await, 2),
+            json!({"type": "resync_required", "boot_id": "boot", "seq": "2", "reason": "producer_loss"})
+        );
+
+        let (publisher, mut stream) =
+            StatusStream::new("boot".into(), vec![json!({"name": "radio"})], Some(15));
+        drop(publisher);
+        assert!(!stream.ready());
+        assert!(matches!(
+            timeout(Duration::from_secs(1), stream.next(false))
+                .await
+                .unwrap(),
+            Outgoing::Closed
+        ));
+        assert!(Outgoing::Closed.encode("boot", 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn large_meter_samples_are_sent_whole_across_frames() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        let unit = "0".repeat(super::super::http::RESPONSE_BYTES / 2);
+        let first = json!({"trace": unit});
+        let second = json!({"trace": unit, "channel": "tx"});
+        publisher.meters(&[reading("rx", first.clone()), reading("tx", second.clone())]);
+
+        for (seq, expected) in [(1, first), (2, second)] {
+            let outgoing = timeout(Duration::from_secs(1), stream.next(false))
+                .await
+                .unwrap();
+            let (frame, count) = outgoing.encode("boot", seq).unwrap();
+            assert_eq!(count, 1);
+            let decoded: Value = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+            assert_eq!(decoded["data"], json!([expected]));
+            let Outgoing::Meters(batch, _) = outgoing else {
+                panic!("expected a meter batch");
+            };
+            assert!(stream.admit_meter_chunk(&batch, count));
+        }
+    }
+
     #[tokio::test]
     async fn silent_meter_does_not_publish_for_a_timestamp_change() {
         let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
