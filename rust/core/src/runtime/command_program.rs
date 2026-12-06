@@ -531,10 +531,10 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .links
             .command_source(&p.budget.context().source)
             .is_some_and(|c| c.admin_unlocked(clock.now_ms));
-        if profile.is_none() {
+        let Some(profile) = profile else {
             node.programs.finish(p, MacroOutcome::Cancelled);
             return Ok(None);
-        }
+        };
         if clock.now_ms > p.deadline {
             node.programs.finish(p, MacroOutcome::Limit);
             return Ok(None);
@@ -565,10 +565,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         }
         let prior_due = p.due;
         let was_admitting = p.receipt.is_some();
-        let progress = profile
-            .as_ref()
-            .ok_or(MacroOutcome::Cancelled)
-            .and_then(|profile| p.advance(profile, grant, radio, clock.now_ms));
+        let progress = p.advance(&profile, grant, radio, clock.now_ms);
         match progress {
             Ok(Progress::Effect(invocation)) => {
                 let expected = p.rf_response
