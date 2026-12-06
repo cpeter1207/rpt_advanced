@@ -1194,32 +1194,79 @@ fn fix1_restore_carries_pending_port_directory_retirements() {
     )
     .unwrap();
     let interrupted = tx.inspect().unwrap();
+    let journal = interrupted.journal.as_ref().unwrap();
     assert!(
-        interrupted
-            .journal
-            .as_ref()
-            .unwrap()
+        journal
             .prune_directories
             .iter()
             .any(|p| p == &format!("ports/{port}/protocols"))
     );
+    let retirement = format!("journals/{}.json", journal.id);
+    let retirement_bytes = fs::read(f.0.join(&retirement)).unwrap();
+    let selector = fs::read(f.0.join("state.json")).unwrap();
+    let inventory = g.discover_artifacts(LIMITS).unwrap();
+    drop(g);
+    drop(dest);
+
+    let mut request = fix3_request(&f);
+    request["expected_state_sha256"] = command(1, &request, None).unwrap()["state_sha256"].clone();
+    let interrupt_gc = |point| {
+        if point == Boundary::IntentBarrier {
+            Err(TransactionError::StorageFault)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(
+        command(2, &request, Some(&interrupt_gc)),
+        Err(MaintenanceError::DurabilityUnknown)
+    );
+    assert_eq!(
+        command(1, &request, None).unwrap()["maintenance"]["status"],
+        "pending"
+    );
+    let no_removals = json!({"status":"complete","removed":0});
+    assert_eq!(command(2, &request, None).unwrap(), no_removals);
+    assert_eq!(command(2, &request, None).unwrap(), no_removals);
+    assert_eq!(fs::read(f.0.join("state.json")).unwrap(), selector);
+    assert_eq!(fs::read(f.0.join(&retirement)).unwrap(), retirement_bytes);
+    assert!(f.0.join(format!("working/ports/{port}/protocols")).is_dir());
+
+    let dest = WorkingFiles::open(&f.0).unwrap();
+    let lease = dest.try_writer_lease().unwrap();
+    let g = dest.try_edit().unwrap();
+    let tx = Transaction::new(&g, LIMITS);
+    assert_eq!(g.discover_artifacts(LIMITS).unwrap(), inventory);
     let m = Maintenance::new(&g, STORE.parse().unwrap(), LIMITS);
     let key = KeyId::new("example").unwrap();
     let plan = m
         .prepare_restore(
-            dest.provisioning_writer_lease().unwrap(),
+            &lease,
             fix1_capture(&source),
             Some(interrupted.digest),
             digest(&tx.inventory().unwrap()),
             &key,
         )
         .unwrap();
-    m.restore(dest.provisioning_writer_lease().unwrap(), &plan)
-        .unwrap();
+    m.restore(&lease, &plan).unwrap();
     assert!(
         !f.0.join(format!("working/ports/{port}")).exists(),
         "superseding restore lost the pending journal's port-directory retirements"
     );
+
+    let accepted = m.capture().unwrap();
+    let working = tx.inventory().unwrap();
+    let garbage = m.plan_gc(&lease).unwrap();
+    assert!(garbage.paths().any(|path| path == retirement));
+    m.collect(&lease, &garbage).unwrap();
+    assert!(!f.0.join(&retirement).exists());
+    assert_eq!(m.capture().unwrap().digest(), accepted.digest());
+    for (path, bytes) in accepted.artifacts() {
+        assert_eq!(fs::read(f.0.join(path)).unwrap(), bytes);
+    }
+    let after = tx.inventory().unwrap();
+    assert_eq!(digest(&after), digest(&working));
+    assert_eq!(after.directories(), working.directories());
 }
 
 #[test]
