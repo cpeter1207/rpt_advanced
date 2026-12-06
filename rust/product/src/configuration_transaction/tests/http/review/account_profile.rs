@@ -327,6 +327,7 @@ fn recorded_private_announcement(
     port: ResourceId,
     voice_root: &Path,
     selector: &Path,
+    send: &impl Fn(&str, &str, Option<&str>, Option<Value>) -> Reply,
 ) {
     let publish = app.announcement_publisher();
     let owner = OWNER.parse().unwrap();
@@ -435,6 +436,32 @@ fn recorded_private_announcement(
     assert_eq!(fs::read(selector).unwrap(), selected);
     assert_eq!(fs::read(file).unwrap(), stored_clip);
     assert_eq!(files(), before);
+
+    let edited = send(
+        "POST",
+        ANNOUNCEMENTS,
+        None,
+        Some(json!({
+            "port":port.to_string(),"member":member_id.to_string(),
+            "minutes":13,"pcm_s16le_8000":recording(8_000)
+        })),
+    );
+    assert_eq!(edited.code, 201, "{}", edited.body);
+    assert_eq!(edited.body["_links"]["rpt:announcement"]["href"], location);
+    let replaced = client.get(location);
+    assert_eq!(replaced.body["id"], stored.body["id"]);
+    let config = &replaced.body["configuration"];
+    assert_eq!(config["timing"]["interval_ms"], 780_000);
+    let new_file = Path::new(config["file"].as_str().unwrap());
+    assert_eq!(new_file.parent(), Some(voice_root));
+    assert_ne!(new_file, file);
+    let decoded = decode_clip(&fs::read(new_file).unwrap(), 48_000).unwrap();
+    assert!(decoded.samples.iter().any(|sample| sample.abs() > 0.1));
+    let after = client.get(&format!("{PORTS}{port}/telemetry/announcements/"));
+    assert_eq!(
+        after.body["_links"]["item"],
+        collection.body["_links"]["item"]
+    );
 }
 
 fn machine_credentials(
@@ -921,6 +948,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             port_id.parse().unwrap(),
             &voice_root,
             &scenario.fixture.0.join("state.json"),
+            &send,
         );
         role_collection(&send, port_id);
         let created_group = send(
