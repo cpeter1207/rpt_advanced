@@ -748,6 +748,53 @@ fn receiver_ctcss_frequency_fallback_depends_on_the_selected_decoder() {
 }
 
 #[test]
+fn invalid_port_carrier_pin_lists_preserve_the_site_binding_and_port_threshold() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::SignalSource};
+
+    for pins in [
+        json!([]),
+        json!([""]),
+        json!([10, 10]),
+        json!([2, 3, 4, 5, 6, 7, 8, 9, 10]),
+    ] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::RxSignaling,
+                    Some(json!({"squelch":{"source":"parallel","pin":[10,12],"inverted":true}})),
+                ),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    Some(json!({"squelch":{"pin":pins,"level":700,"future_threshold":800}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let carrier = &profiles.port(id(2)).unwrap().signals.rx.squelch;
+                assert_eq!(carrier.binding.source, SignalSource::Parallel);
+                assert_eq!(carrier.binding.pins, [10, 12]);
+                assert!(carrier.binding.inverted);
+                assert_eq!(carrier.level, 700);
+                let warnings = profiles.warnings();
+                assert_eq!(warnings.len(), 2);
+                for expected in [
+                    ResourceWarning::UnknownField,
+                    ResourceWarning::InvalidValue("pin"),
+                ] {
+                    assert!(
+                        warnings
+                            .iter()
+                            .any(|w| w.resource.id == id(4) && w.warning == expected)
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn unavailable_serial_acquisition_falls_back_to_domain_correct_inherited_squelch() {
     with_port(
         &[
@@ -1499,6 +1546,8 @@ fn assert_shared_interface_conflict(settings: serde_json::Value, field: &str) {
 
 #[test]
 fn hamlib_controls_keep_data_lossless_and_limits_use_integral_hz_and_milliwatts() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
     with_port(
         &[
             (
@@ -1511,7 +1560,9 @@ fn hamlib_controls_keep_data_lossless_and_limits_use_integral_hz_and_milliwatts(
             (
                 true,
                 Kind::Control,
-                Some(json!({"hamlib":{"options":{"retry":"9","next":"a;b#c"}}})),
+                Some(
+                    json!({"hamlib":{"model":"RIG_MODEL_IC-9700","options":{"retry":"9","next":"a;b#c"}}}),
+                ),
             ),
             (
                 true,
@@ -1520,10 +1571,11 @@ fn hamlib_controls_keep_data_lossless_and_limits_use_integral_hz_and_milliwatts(
                     json!({"modes":["FM"],"rx_ranges_mhz":[[144.000001,148.0]],"tx_ranges_mhz":[]}),
                 ),
             ),
+            (false, Kind::Power, Some(json!({"high_w":5}))),
             (
                 true,
                 Kind::Power,
-                Some(json!({"max_w":5.101,"low_w":0.001,"high_w":5.101})),
+                Some(json!({"max_w":5.101,"low_w":0.001,"medium_w":5.101,"high_w":5.102})),
             ),
             (true, Kind::Radio, Some(json!({"startup_memory":1}))),
             (
@@ -1541,10 +1593,21 @@ fn hamlib_controls_keep_data_lossless_and_limits_use_integral_hz_and_milliwatts(
             assert_eq!(r.receive_ranges, [[144000001, 148000000]]);
             assert!(r.transmit_ranges.is_empty());
             assert_eq!(r.maximum_power_mw, Some(5101));
+            assert_eq!(r.power_presets_mw, [Some(1), Some(5101), Some(5000)]);
+            assert_eq!(r.hamlib_model.as_deref(), Some("RIG_MODEL_DUMMY"));
             assert_eq!(r.hamlib_options.get("rig_pathname").unwrap(), " /a;b#c ");
             assert_eq!(r.hamlib_options.get("custom").unwrap(), " \"raw\" ");
             assert!(!r.hamlib_options.contains_key("retry"));
-            assert!(profiles.warnings().iter().any(|w| w.resource.id == id(4)));
+            assert_eq!(r.hamlib_options.get("next").unwrap(), "a;b#c");
+            for (resource, field) in [(4, "options"), (4, "model"), (7, "high_w")] {
+                assert!(
+                    profiles
+                        .warnings()
+                        .iter()
+                        .any(|w| w.resource.id == id(resource)
+                            && w.warning == ResourceWarning::InvalidValue(field))
+                );
+            }
         },
     );
 }
