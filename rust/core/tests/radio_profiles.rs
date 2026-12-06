@@ -1704,28 +1704,53 @@ fn parallel_control_preserves_saved_backends_and_projects_the_selected_device_an
 #[test]
 fn parallel_rig_claims_preserve_compatible_wiring_and_report_the_conflicting_resource() {
     use rpt_advanced_core::config::resources::profiles::radio::{
-        ParallelOutput, RadioProfileError,
+        ParallelInput, ParallelOutput, RadioProfileError,
     };
 
     let rig_device = "/dev/parport4";
-    for (interface_device, mut wiring, conflict_field) in [
-        ("/dev/parport7", json!({"outputs":{"2":"out0"}}), None),
+    let other = "/dev/parport7";
+    for (interface_device, mut wiring, carrier, ptt_pin, conflict_field) in [
+        (other, json!({"outputs":{"2":"out0"}}), false, None, None),
         (
-            "/dev/parport7",
+            other,
             json!({"outputs":{"4":"out1"}}),
+            false,
+            None,
             Some("parallel_device"),
         ),
         (
-            "/dev/parport7",
+            other,
             json!({"inputs":{"10":"in"}}),
+            false,
+            None,
             Some("parallel_device"),
         ),
-        (rig_device, json!({"outputs":{"2":"out1"}}), Some("pin")),
+        (
+            rig_device,
+            json!({"outputs":{"2":"out1"}}),
+            false,
+            None,
+            Some("pin"),
+        ),
+        (other, json!({}), true, None, Some("parallel_device")),
+        (other, json!({}), false, Some(4u8), Some("parallel_device")),
+        (rig_device, json!({}), false, Some(2), Some("pin")),
+        (rig_device, json!({}), true, Some(4), None),
     ] {
         wiring["device"] = json!(interface_device);
         with_port(
             &[
                 (true, Kind::Interface, Some(json!({"parallel":wiring}))),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    carrier.then(|| json!({"squelch":{"source":"parallel","pin":[12]}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    ptt_pin.map(|pin| json!({"ptt":{"source":"parallel","pin":[pin]}})),
+                ),
                 (
                     true,
                     Kind::Control,
@@ -1768,6 +1793,15 @@ fn parallel_rig_claims_preserve_compatible_wiring_and_report_the_conflicting_res
                     assert_eq!(port.device, rig_device);
                     assert_eq!(port.base_address, u32::from(u16::MAX));
                     assert_eq!(port.outputs[..2], [ParallelOutput::Low; 2]);
+                    if carrier {
+                        assert_eq!(port.inputs[1], ParallelInput::Carrier);
+                    }
+                    if let Some(pin) = ptt_pin {
+                        assert_eq!(
+                            port.outputs[usize::from(pin - 2)],
+                            ParallelOutput::PushToTalk
+                        );
+                    }
                 }
             },
         );
