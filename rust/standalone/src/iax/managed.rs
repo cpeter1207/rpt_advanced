@@ -5,22 +5,13 @@ use crate::host_services::input;
 use std::ffi::c_void;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write,
     net::{Ipv4Addr, SocketAddr},
     num::{NonZeroU16, NonZeroU64},
     sync::Arc,
 };
 
 const MAX_IAX_DATAGRAMS_PER_POLL: usize = 256;
-
-fn report_iax_poll(port: u16, result: Result<(), crate::iax::IaxError>) {
-    use std::io::Write;
-    if let Err(error) = result {
-        let _ = writeln!(
-            std::io::stderr(),
-            "IAX2 listener on UDP port {port} poll failed: {error}"
-        );
-    }
-}
 
 fn drain_iax_datagrams(
     mut poll: impl FnMut() -> Result<bool, crate::iax::IaxError>,
@@ -281,11 +272,6 @@ impl Listeners {
         visible(&self.active, self.pending.as_ref(), port, wire)
     }
 
-    /// Recheck the captured UUIDs and generation after directory work or an outbound dial.
-    pub fn current(&self, captured: Authority) -> bool {
-        self.authority(captured.port, captured.wire) == Some(captured)
-    }
-
     /// Poll bounded NEW work on the frontend owner. Directory resolution runs on
     /// this non-media caller; the product rechecks the captured authority and ACL at admission.
     pub fn poll<A: Incoming>(
@@ -314,7 +300,10 @@ impl Listeners {
                     }
                 })
             }) {
-                report_iax_poll(port.get(), Err(error));
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "IAX2 listener on UDP port {port} poll failed: {error}"
+                );
                 first_error.get_or_insert(error);
             }
         }
@@ -361,42 +350,6 @@ pub trait Incoming {
     fn authorize(&mut self, local: Authority, remote: &str, source: &str) -> bool;
     /// Recheck captured ownership and attach the uniquely transferred peer, or drop it.
     fn accept(&mut self, local: Authority, remote: &str, source: &str, peer: IaxPeer);
-}
-
-/// A completed outgoing call still requires the admitting owner's current identity.
-pub struct DialedPeer {
-    local: Authority,
-    peer: IaxPeer,
-}
-
-impl DialedPeer {
-    /// Dial an already verified destination off the control owner. Public numeric
-    /// destinations have no authority to use the configured HTTPS registrar secret.
-    pub fn dial(
-        client: IaxClient,
-        local: Authority,
-        remote: &str,
-        endpoint: SocketAddr,
-        timeout_ms: u32,
-    ) -> Result<Self, IaxError> {
-        let peer = client.dial(endpoint, &local.wire.to_string(), remote, "", timeout_ms)?;
-        Ok(Self { local, peer })
-    }
-
-    /// Recheck the captured identity and apply the actual negotiated policy before handing
-    /// this completed peer to the product's normal asynchronous media attachment.
-    pub fn take(
-        mut self,
-        listeners: &Listeners,
-        host: &crate::host_services::HostServicesOwner,
-        delays: super::playout::Delays,
-    ) -> Result<(IaxPeer, super::playout::PlayoutControl), IaxError> {
-        if !listeners.current(self.local) {
-            return Err(IaxError::Operation);
-        }
-        let control = host.prepare_managed_playout(&mut self.peer, delays)?;
-        Ok((self.peer, control))
-    }
 }
 
 struct Poll<'a, A> {
@@ -554,6 +507,28 @@ mod tests {
                 return -1;
             };
             let (local, remote, source) = (b"716702", b"123", b"127.0.0.1");
+            for (local, remote) in [
+                ("0716702", "123"),
+                ("716702", ""),
+                ("716702", "N0CALL"),
+                ("716709", "123"),
+            ] {
+                // SAFETY: the selected server context and borrowed strings remain live.
+                let status = unsafe {
+                    authorize(
+                        ctx,
+                        local.as_ptr(),
+                        local.len(),
+                        remote.as_ptr(),
+                        remote.len(),
+                        source.as_ptr(),
+                        source.len(),
+                    )
+                };
+                if status != -1 {
+                    return -1;
+                }
+            }
             // Static spans and an ignored fake peer token live through these synchronous calls.
             if unsafe {
                 authorize(
@@ -704,10 +679,14 @@ mod tests {
         assert!(listeners.sockets.is_empty());
         drop(first);
         listeners.prepare(None, number(2), &[a, b]).unwrap();
+        assert_eq!(listeners.publish(number(1)), Err(IaxError::Operation));
         listeners.apply(number(2), &client, |_| Ok(())).unwrap();
+        assert_eq!(listeners.finish(number(2)), Err(IaxError::Operation));
         assert!(listeners.authority(port, a.wire).is_none());
         listeners.publish(number(2)).unwrap();
         listeners.finish(number(2)).unwrap();
+        listeners.finish(number(2)).unwrap();
+        assert_eq!(listeners.finish(number(1)), Err(IaxError::Operation));
         assert_eq!(listeners.sockets.len(), 1);
         assert!(UdpSocket::bind(address).is_err());
 
@@ -715,11 +694,11 @@ mod tests {
             .prepare(Some(number(2)), number(3), &[a, c])
             .unwrap();
         assert!(listeners.apply(number(3), &client, |_| Ok(())).is_err());
-        assert!(listeners.current(a));
-        assert!(!listeners.current(b));
+        assert_eq!(listeners.authority(a.port, a.wire), Some(a));
+        assert_ne!(listeners.authority(b.port, b.wire), Some(b));
         listeners.reverse(number(3)).unwrap();
         listeners.reverse(number(3)).unwrap();
-        assert!(listeners.current(b));
+        assert_eq!(listeners.authority(b.port, b.wire), Some(b));
         assert_eq!(listeners.basis(), Some(number(2)));
         check_wire(&mut listeners, client.clone(), b, None);
         let changed = Authority {
@@ -733,8 +712,11 @@ mod tests {
         listeners.apply(number(4), &client, |_| Ok(())).unwrap();
         listeners.publish(number(4)).unwrap();
         listeners.finish(number(4)).unwrap();
-        assert!(!listeners.current(a));
-        assert!(listeners.current(changed));
+        assert_ne!(listeners.authority(a.port, a.wire), Some(a));
+        assert_eq!(
+            listeners.authority(changed.port, changed.wire),
+            Some(changed)
+        );
         assert!(UdpSocket::bind(address).is_err());
         listeners.prepare(Some(number(4)), number(5), &[]).unwrap();
         listeners.apply(number(5), &client, |_| Ok(())).unwrap();

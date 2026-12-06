@@ -213,10 +213,10 @@ impl NetworkAccess {
     }
 }
 
+#[cfg(test)]
 impl HostServicesOwner {
-    /// Configure the negotiated ordinary peer before its first packet or attachment.
-    /// A refusal leaves the uniquely owned peer with the caller for immediate disposal.
-    pub fn prepare_managed_playout(
+    /// Exercise the selected ingress with a peer owned directly by a host fixture.
+    pub(crate) fn prepare_managed_playout(
         &self,
         peer: &mut IaxPeer,
         delays: crate::iax::playout::Delays,
