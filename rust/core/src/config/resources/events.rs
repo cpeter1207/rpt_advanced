@@ -675,6 +675,78 @@ mod tests {
     }
 
     #[test]
+    fn invalid_port_warning_lists_keep_the_inherited_warning_due_during_start_politeness() {
+        use crate::{
+            config::resources::ResourceWarning,
+            runtime::{
+                RuntimeClock,
+                scheduler::{EventScheduler, EventWork, ReceiveActivity},
+            },
+        };
+        let site = json!({"start":{
+            "at":"every day at 00:00 in UTC", "macro":"notice",
+            "warnings":[{"at":"every day at 00:01 in UTC","macro":"notice"}]
+        }});
+        let port_warning = json!({"at":"every day at 00:02 in UTC","macro":"notice"});
+        for warnings in [
+            port_warning.clone(),
+            json!([port_warning, "notice"]),
+            json!([port_warning, {"at":"every day at 00:03 in UTC"}]),
+        ] {
+            let profiles = resolve(
+                site.clone(),
+                json!({"start":{"politeness_minutes":2, "warnings":warnings}}),
+            )
+            .unwrap();
+            let event = &profiles.events[0];
+            assert_eq!(
+                profiles.warnings,
+                [CandidateWarning {
+                    resource: event.binding,
+                    warning: ResourceWarning::InvalidValue("warnings"),
+                }]
+            );
+            assert_eq!(
+                profiles.local[&id(5)],
+                *json!({"start":{"politeness_minutes":2}})
+                    .as_object()
+                    .unwrap()
+            );
+            assert_eq!(event.start.warnings.len(), 1);
+
+            let mut scheduler = EventScheduler::from_profiles(1, &profiles, None).unwrap();
+            let clock = RuntimeClock {
+                now_ms: 0,
+                wall_seconds: 0,
+                wall_subsecond_ms: 0,
+                civil: None,
+            };
+            let busy = |ms| ReceiveActivity {
+                active: true,
+                last_active_ms: Some(ms),
+            };
+            scheduler.activate(clock, busy(0)).unwrap();
+            assert!(scheduler.offer().is_none());
+            scheduler
+                .observe(
+                    RuntimeClock {
+                        now_ms: 60_000,
+                        wall_seconds: 60,
+                        ..clock
+                    },
+                    busy(60_000),
+                )
+                .unwrap();
+            let warning = scheduler.offer().unwrap();
+            assert_eq!(
+                (warning.kind, warning.nominal),
+                (EventWork::StartWarning(0), 60)
+            );
+            assert_eq!((warning.event, warning.command.binding.id), (id(5), id(3)));
+        }
+    }
+
+    #[test]
     fn warnings_replace_as_an_array_without_inheriting_boundary_grace() {
         let site = json!({"start":{"at":"controller_start","macro":"notice","politeness_minutes":2,"warnings":[{"at":"every day at 00:05 in UTC","macro":"notice"}]}});
         let p=resolve(site.clone(),json!({"start":{"warnings":[{"at":"every day at 00:06 in UTC","macro":"notice","unused":true}]}})).unwrap();
