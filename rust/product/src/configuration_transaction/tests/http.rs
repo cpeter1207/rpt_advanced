@@ -557,6 +557,18 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
         .code,
         412
     );
+    let active = edit("GET", &first, None, None);
+    assert_eq!(active.code, 200);
+    assert_eq!(active.headers["etag"], modified.headers["etag"]);
+    assert_eq!(active.body["configuration"], modified.body["configuration"]);
+
+    runtime
+        .observed
+        .lock()
+        .unwrap()
+        .owners
+        .insert(resource_id, 18);
+    assert_eq!(edit("GET", &first, None, None).code, 410);
     assert_eq!(
         edit(
             "DELETE",
@@ -565,14 +577,31 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
             None
         )
         .code,
-        204
+        410
     );
     assert_eq!(edit("GET", &first, None, None).code, 404);
+    assert_eq!(*runtime.preview_updates.lock().unwrap(), [true, true]);
+
+    let replacement = edit("PUT", &second, fresh, Some(&draft));
+    assert_eq!(replacement.code, 201, "{}", replacement.body);
+    assert_eq!(
+        edit(
+            "DELETE",
+            &second,
+            Some(("If-Match", &replacement.headers["etag"])),
+            None
+        )
+        .code,
+        204
+    );
+    assert_eq!(edit("GET", &second, None, None).code, 404);
     assert_eq!(
         *runtime.preview_updates.lock().unwrap(),
-        [true, true, false]
+        [true, true, true, false]
     );
-    assert_eq!(client.get(&section).body, saved.body);
+    let persisted = client.get(&section);
+    assert_eq!(persisted.headers["etag"], saved.headers["etag"]);
+    assert_eq!(persisted.body, saved.body);
 
     // Removing a port override in preview must inherit the site's disabled
     // preemphasis while retaining the rest of the port's authored TX graph.

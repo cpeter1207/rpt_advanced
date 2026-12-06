@@ -41,7 +41,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
     };
     let mut process = managed_asl::start(&document);
     managed_asl::wait_service(&client, address, &mut process);
-    let port = create_disabled_port(&client);
+    let port = port(&client);
     let station = port.trim_end_matches('/').rsplit('/').next().unwrap();
     put(
         &client,
@@ -186,39 +186,6 @@ async fn relay_browser(rtc: rtc::Rtc, fixture: &Path) -> UdpDriver {
     .expect("browser relay allocated");
     check_relay_candidate(driver.candidate());
     driver
-}
-
-/// The published active revision can precede release of the cold-start writer.
-fn create_disabled_port(client: &Client<'_>) -> String {
-    let validator = client.etag(PORTS);
-    let request = json!({"key":"radio","configuration":{
-        "name":"Radio","inherit_from":"site","enabled":false
-    }});
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let reply = client.send(
-            "POST",
-            PORTS,
-            Some(("If-Match", &validator)),
-            Some(&request),
-        );
-        if reply.code == 201 {
-            client.ready();
-            return reply.headers["location"].clone();
-        }
-        assert!(
-            reply.code == 409 && reply.body["error"] == "conflict" && Instant::now() < deadline,
-            "initial managed port creation returned {} {}",
-            reply.code,
-            reply.body
-        );
-        assert_eq!(
-            client.etag(PORTS),
-            validator,
-            "an unrelated edit changed the cold-start fixture collection"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
 }
 
 fn href<'a>(doc: &'a Value, relation: &str) -> &'a str {

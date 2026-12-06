@@ -218,9 +218,39 @@ fn edit(client: &Client<'_>, method: &str, path: &str, body: Value) -> Reply {
 fn put(client: &Client<'_>, path: &str, fields: Value) {
     edit(client, "PUT", path, json!({"configuration":fields}));
 }
+/// The published active revision can precede release of the cold-start writer.
 fn port(client: &Client<'_>) -> String {
-    edit(client,"POST",PORTS,json!({"key":"radio","configuration":{"name":"Radio","inherit_from":"site","enabled":false}})).headers["location"].clone()
+    let validator = client.etag(PORTS);
+    let request = json!({"key":"radio","configuration":{
+        "name":"Radio","inherit_from":"site","enabled":false
+    }});
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = client.send(
+            "POST",
+            PORTS,
+            Some(("If-Match", &validator)),
+            Some(&request),
+        );
+        if reply.code == 201 {
+            client.ready();
+            return reply.headers["location"].clone();
+        }
+        assert!(
+            reply.code == 409 && reply.body["error"] == "conflict" && Instant::now() < deadline,
+            "initial managed port creation returned {} {}",
+            reply.code,
+            reply.body
+        );
+        assert_eq!(
+            client.etag(PORTS),
+            validator,
+            "an unrelated edit changed the cold-start fixture collection"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 }
+
 fn effective(path: &str) -> String {
     path.replacen("/configuration/", "/effective/", 1)
 }
