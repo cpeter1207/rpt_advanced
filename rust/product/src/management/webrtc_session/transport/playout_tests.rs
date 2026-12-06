@@ -149,6 +149,29 @@ fn native_session_fences_old_ice_and_releases_the_same_socket() {
     let until = Instant::now() + Duration::from_secs(30);
     let mut sessions = Sessions::new(Arc::downgrade(&engine), "127.0.0.1".parse().unwrap(), None)
         .expect("packaged native WebRTC providers");
+    let [principal, _] = super::super::tests::principals();
+    let now = Instant::now();
+    let approve = |sessions: &mut Sessions, direction, revision, generation| {
+        sessions.approve(&principal, key.port, direction, revision, generation, now)
+    };
+    assert!(matches!(
+        approve(&mut sessions, Direction::ReceiveOnly, "inactive", owner),
+        Err(Fault::Unavailable)
+    ));
+    assert!(matches!(
+        approve(&mut sessions, Direction::ReceiveOnly, revision, owner ^ 1),
+        Err(Fault::Unavailable)
+    ));
+    let jitter = sessions.jitter.take();
+    assert!(matches!(
+        approve(&mut sessions, Direction::Transceive, revision, owner),
+        Err(Fault::Unavailable)
+    ));
+    let permitted = approve(&mut sessions, Direction::ReceiveOnly, revision, owner).unwrap();
+    assert_eq!(permitted.direction, Direction::ReceiveOnly);
+    assert_eq!(permitted.until, now + AUTHORIZATION_LIFETIME);
+    sessions.jitter = jitter;
+
     let (mut browser, _, offer, pending) = browser_audio_offer(webrtc::Direction::RecvOnly);
     assert_eq!(
         sessions.offer(work(key, &offer), "inactive", owner, until),
@@ -191,20 +214,47 @@ fn native_session_fences_old_ice_and_releases_the_same_socket() {
     let (answer, restarted_address) = pending_answer(&mut sessions, next);
     browser.sdp_api().accept_answer(pending, answer).unwrap();
     assert_eq!(restarted_address, address);
+    sessions.renew(next, until).unwrap();
 
     sessions.close(next);
     assert_eq!(sessions.renew(next, until), Err(Fault::Gone));
     assert!(sessions.next_receipt().is_none());
+    let require_socket_released = |address| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match LoopbackSocket::bind(address) {
+                Ok(_) => break,
+                Err(error) if error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("closing the session must release its UDP socket: {error}"),
+            }
+        }
+    };
+    require_socket_released(address);
+
+    // An offer can expire while its serial worker is waiting to run. A
+    // terminal receipt must clear transport ownership even before ICE connects.
+    let (_, _, offer, _) = browser_audio_offer(webrtc::Direction::RecvOnly);
+    sessions
+        .offer(work(key, &offer), revision, owner, Instant::now())
+        .unwrap();
+    let (_, expired_address) = pending_answer(&mut sessions, key);
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        match LoopbackSocket::bind(address) {
-            Ok(_) => break,
-            Err(error) if error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => panic!("closing the session must release its UDP socket: {error}"),
+        if let Some(receipt) = sessions.next_receipt() {
+            assert!(matches!(receipt, Receipt::Closed(closed) if closed == key));
+            break;
         }
+        assert!(
+            Instant::now() < deadline,
+            "expired native offer did not retire"
+        );
+        thread::sleep(Duration::from_millis(2));
     }
+    assert_eq!(sessions.renew(key, until), Err(Fault::Gone));
+    assert!(sessions.next_receipt().is_none());
+    require_socket_released(expired_address);
 }
 
 pub(super) fn test_provider() -> OpusProvider {

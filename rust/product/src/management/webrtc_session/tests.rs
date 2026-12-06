@@ -148,7 +148,7 @@ impl BrowserFixture {
     }
 }
 
-fn principals() -> [BrowserPrincipal; 2] {
+pub(super) fn principals() -> [BrowserPrincipal; 2] {
     let mut fixture = browser_fixture();
     ["first-browser", "second-browser"].map(|subject| {
         fixture.request(Some(subject), "GET", "/", None, |request| {
