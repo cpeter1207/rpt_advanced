@@ -547,3 +547,103 @@ impl Entry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, SHUTDOWN_LIMIT};
+    use crate::{
+        sip::route_tests::{provider, route, socket, wait_for},
+        test_sip_registrar as registrar,
+    };
+    use std::{
+        io::ErrorKind,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn unanswered_registration_and_expired_binding_shut_down_independently() {
+        let provider = provider();
+        for granted in [None, Some(60)] {
+            let registrar = socket();
+            let mut registration = Entry::new(&provider, route(&registrar, 3, 7)).unwrap();
+            let started = Instant::now();
+            registration.activate(started).unwrap();
+            let mut wire = [0; 8192];
+            let mut poll_registrar = |registration: &mut Entry, now| {
+                registration.service(now);
+                registrar
+                    .set_read_timeout(Some(Duration::from_millis(20)))
+                    .unwrap();
+                match registrar::receive_register(&registrar, &mut wire) {
+                    Ok(packet) => Some(packet),
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                    {
+                        None
+                    }
+                    Err(error) => panic!("SIP registrar: {error}"),
+                }
+            };
+            let (initial, contact) = wait_for("SIP provider did not send REGISTER", || {
+                poll_registrar(&mut registration, Instant::now())
+            });
+            assert!(initial.starts_with("REGISTER "));
+
+            let deadline = if let Some(seconds) = granted {
+                registrar
+                    .send_to(
+                        registrar::response_with_expiry(&initial, 200, false, Some(seconds))
+                            .as_bytes(),
+                        contact,
+                    )
+                    .unwrap();
+                wait_for("SIP binding was not registered", || {
+                    registration.service(Instant::now());
+                    (registration.last.state == 2).then_some(())
+                });
+                assert_eq!(registration.last.accepted_expires, u32::from(seconds));
+                assert!(registration.authentication.is_none());
+                registration.binding.unwrap()
+            } else {
+                assert_eq!(registration.last.registrations, 0);
+                assert!(registration.binding.is_none());
+                assert_eq!(
+                    registration.authentication,
+                    Some(started + Duration::from_secs(30))
+                );
+                registration.authentication.unwrap()
+            };
+
+            assert!(!registration.expired(deadline - Duration::from_millis(1)));
+            registration.service(deadline);
+            assert_eq!(registration.shutdown, Some(deadline + SHUTDOWN_LIMIT));
+            assert!(registration.authentication.is_none());
+            assert!(registration.binding.is_none());
+            registration.begin_shutdown(deadline + Duration::from_secs(1));
+            assert_eq!(registration.shutdown, Some(deadline + SHUTDOWN_LIMIT));
+
+            if granted.is_none() {
+                // Let Sofia finish the unanswered native transaction during shutdown.
+                registrar
+                    .send_to(
+                        registrar::response(&initial, 403, false).as_bytes(),
+                        contact,
+                    )
+                    .unwrap();
+            }
+            wait_for("SIP context did not complete native shutdown", || {
+                if let Some((packet, source)) = poll_registrar(&mut registration, deadline) {
+                    assert_eq!(source, contact);
+                    if registrar::header(&packet, "Expires") == "0" {
+                        registrar
+                            .send_to(registrar::response(&packet, 200, false).as_bytes(), source)
+                            .unwrap();
+                    }
+                }
+                registration.done.then_some(())
+            });
+            assert!(!registration.abandoned);
+            assert!(registration.expired(deadline));
+        }
+    }
+}

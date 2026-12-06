@@ -24,15 +24,18 @@ fn invite(socket: &UdpSocket, target: SocketAddr, id: &str) {
     socket.send_to(packet.as_bytes(), target).unwrap();
 }
 
-fn worker() -> Worker {
+pub(super) fn provider() -> Arc<Provider> {
     let provider_path = std::env::var_os("RPTADV_SIP_TEST_PROVIDER")
         .map(PathBuf::from)
         .unwrap_or_else(|| "librptadv_sip_adapter.so.2".into());
-    let provider = unsafe { Provider::load(&provider_path) }.unwrap();
-    Worker::from_provider(provider).unwrap()
+    unsafe { Provider::load(&provider_path) }.unwrap()
 }
 
-fn socket() -> UdpSocket {
+fn worker() -> Worker {
+    Worker::from_provider(provider()).unwrap()
+}
+
+pub(super) fn socket() -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(4)))
@@ -40,7 +43,7 @@ fn socket() -> UdpSocket {
     socket
 }
 
-fn route(server: &UdpSocket, account_id: u8, generation: u64) -> Arc<Route> {
+pub(super) fn route(server: &UdpSocket, account_id: u8, generation: u64) -> Arc<Route> {
     let peer = server.local_addr().unwrap();
     let account = Arc::new(
         PreparedAccount::copy(AccountRow {
@@ -78,7 +81,7 @@ fn accept_registration(upstream: &UdpSocket) -> SocketAddr {
     target
 }
 
-fn wait_for<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
+pub(super) fn wait_for<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Some(result) = check() {
