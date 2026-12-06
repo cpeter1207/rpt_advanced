@@ -1030,19 +1030,40 @@ fn round_one_shared_fan_prohibits_sibling_fan_and_direct_action() {
             json!({"enabled":true,"source":{"type":"gpiod","device":"gpiochip0","line":"3"},"on_active":["output:blower:on"]}),
         ),
     ] {
-        let all = projected(&[
-            (10, 1, Output, "blower", gpio("1")),
-            (
-                11,
-                2,
-                Fan,
-                "cooler",
-                json!({"enabled":true,"output":"blower"}),
-            ),
-            other,
-        ])
-        .unwrap();
-        assert!(ScopedEquipment::validate_owners(&all).is_err());
+        for sibling_allowed in [true, false] {
+            let mut output = gpio("1");
+            if !sibling_allowed {
+                output["deny_ports"] = json!(["b"]);
+            }
+            let all = projected(&[
+                (10, 1, Output, "blower", output),
+                (
+                    11,
+                    2,
+                    Fan,
+                    "cooler",
+                    json!({"enabled":true,"output":"blower"}),
+                ),
+                other.clone(),
+            ])
+            .unwrap();
+            assert!(all[1].allows(Output, "blower"));
+            assert_eq!(all[2].allows(Output, "blower"), sibling_allowed);
+            let result = ScopedEquipment::validate_owners(&all);
+            if !sibling_allowed {
+                assert_eq!(result, Ok(()));
+            } else {
+                let (id, port) = if other.2 == Fan { (12, 3) } else { (11, 2) };
+                assert_eq!(
+                    result,
+                    Err(EquipmentError::Relationship(ResourceBinding {
+                        id: identity(id),
+                        scope: owner(port),
+                        kind: Fan,
+                    }))
+                );
+            }
+        }
     }
     let shared = projected(&[
         (10, 1, Output, "blower", gpio("1")),
@@ -1302,6 +1323,50 @@ fn input_access_preserves_the_site_owner_and_filters_each_port_policy() {
             .len(),
         1
     );
+}
+
+#[test]
+fn cached_contacts_publish_only_enabled_inputs_visible_to_each_port() {
+    use ResourceKind::Input;
+    let source = json!({"type":"interface","node":"a","property":"/gpio/pins/1"});
+    let all = projected(&[
+        (
+            10,
+            1,
+            Input,
+            "switch",
+            json!({"enabled":true,"source":source,"allow_ports":["a","b"],"deny_ports":["b"]}),
+        ),
+        (
+            11,
+            1,
+            Input,
+            "spare",
+            json!({"enabled":false,"source":source}),
+        ),
+    ])
+    .unwrap();
+    let switch = all[0]
+        .settings
+        .inputs
+        .iter()
+        .find(|input| input.name == "switch")
+        .unwrap();
+    let reading = Observation {
+        value: Some(true),
+        observed_at_ms: Some(75),
+        quality: ReadingQuality::Valid,
+    };
+    let cache = BTreeMap::from([(
+        switch.interface.clone().unwrap(),
+        InterfaceObservation::Boolean(reading.clone()),
+    )]);
+    for (view, allowed) in all.iter().zip([true, true, false]) {
+        let mut observed = Default::default();
+        view.cached_observations(&cache, &mut observed);
+        assert_eq!(observed.inputs.get("switch"), allowed.then_some(&reading));
+        assert!(!observed.inputs.contains_key("spare"));
+    }
 }
 
 #[test]
