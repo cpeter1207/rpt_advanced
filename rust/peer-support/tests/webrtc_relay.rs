@@ -258,6 +258,219 @@ fn relay_adapter_uses_udp_tcp_and_verified_tls() {
     );
 }
 
+mod rustls_lifecycle {
+    use super::{
+        Instant, Path, RootCertStore, ServerName, Socket, UdpSocket, WAIT, fixture_directory,
+    };
+    use rustls::{
+        ClientConfig, ServerConfig, ServerConnection,
+        crypto::ring::default_provider,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    use std::{io::Cursor, net::SocketAddr, sync::Arc};
+    use turn_client_proto::{
+        api::{TurnClientApi, TurnConfig, TurnEvent, TurnPeerData, TurnPollRet, TurnRecvRet},
+        stun::agent::Transmit,
+        types::{Instant as TurnTime, TransportType, TurnCredentials},
+    };
+    use turn_client_rustls::TurnClientRustls;
+
+    const UDP: TransportType = TransportType::Udp;
+
+    fn client(directory: &Path, local: SocketAddr, remote: SocketAddr) -> TurnClientRustls {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                std::fs::read(directory.join("ca.der")).unwrap(),
+            ))
+            .unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let credentials = std::fs::read_to_string(directory.join("tls.credentials")).unwrap();
+        let mut credentials = credentials.lines();
+        let turn = TurnConfig::new(TurnCredentials::new(
+            credentials.next().unwrap(),
+            credentials.next().unwrap(),
+        ));
+        TurnClientRustls::allocate(
+            local,
+            remote,
+            turn,
+            ServerName::try_from("localhost").unwrap(),
+            Arc::new(config),
+        )
+    }
+
+    fn receive(
+        client: &mut TurnClientRustls,
+        bytes: Vec<u8>,
+        now: TurnTime,
+    ) -> Option<TurnPeerData<Vec<u8>>> {
+        let wire = Transmit::new(
+            bytes,
+            client.transport(),
+            client.remote_addr(),
+            client.local_addr(),
+        );
+        match client.recv(wire, now) {
+            TurnRecvRet::Handled => None,
+            TurnRecvRet::PeerData(packet) => Some(packet),
+            _ => panic!("expected a TURN control record or peer datagram"),
+        }
+    }
+
+    fn drive_until<T>(
+        client: &mut TurnClientRustls,
+        socket: &mut Socket,
+        start: Instant,
+        mut ready: impl FnMut(&mut TurnClientRustls, Option<TurnPeerData<Vec<u8>>>) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + WAIT;
+        let mut buffer = [0; 8192];
+        loop {
+            assert!(Instant::now() < deadline, "TURN TLS lifecycle stalled");
+            let now = TurnTime::ZERO + start.elapsed();
+            assert!(matches!(client.poll(now), TurnPollRet::WaitUntil(_)));
+            while let Some(packet) = client.poll_transmit(now) {
+                socket.write(packet.data.as_ref());
+            }
+            let data = client.poll_recv(now).or_else(|| {
+                let length = socket.read(&mut buffer)?;
+                receive(client, buffer[..length].to_vec(), now)
+            });
+            if let Some(value) = ready(client, data) {
+                return value;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the loopback-only coturn fixture"]
+    fn authenticated_tls_binds_a_udp_peer_channel() {
+        let directory = fixture_directory();
+        let remote = "127.0.0.1:5349".parse().unwrap();
+        let mut socket = Socket::connect(remote, false);
+        let mut client = client(&directory, socket.local(), remote);
+        let start = Instant::now();
+        let relay = drive_until(&mut client, &mut socket, start, |client, _| {
+            match client.poll_event()? {
+                TurnEvent::AllocationCreated(UDP, address) => Some(address),
+                _ => panic!("expected an authenticated UDP allocation"),
+            }
+        });
+        assert_eq!(
+            client.relayed_addresses().collect::<Vec<_>>(),
+            [(UDP, relay)]
+        );
+        assert!(client.permissions(UDP, relay).next().is_none());
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        let destination = peer.local_addr().unwrap();
+        client
+            .bind_channel(UDP, destination, TurnTime::ZERO + start.elapsed())
+            .unwrap();
+        let mut permitted = false;
+        drive_until(&mut client, &mut socket, start, |client, _| {
+            match client.poll_event()? {
+                TurnEvent::PermissionCreated(UDP, ip) => {
+                    assert_eq!(ip, destination.ip());
+                    permitted = true;
+                    None
+                }
+                TurnEvent::ChannelCreated(UDP, address) => {
+                    assert_eq!(address, destination);
+                    Some(())
+                }
+                _ => panic!("expected a permission or channel confirmation"),
+            }
+        });
+        assert!(permitted);
+        assert_eq!(
+            client.permissions(UDP, relay).collect::<Vec<_>>(),
+            [destination.ip()]
+        );
+
+        let packet = client
+            .send_to(
+                UDP,
+                destination,
+                b"bound channel",
+                TurnTime::ZERO + start.elapsed(),
+            )
+            .unwrap()
+            .expect("bound channel writes an authenticated record");
+        socket.write(packet.build().data.as_ref());
+        let mut buffer = [0; 32];
+        let (length, source) = peer.recv_from(&mut buffer).unwrap();
+        assert_eq!((source, &buffer[..length]), (relay, &b"bound channel"[..]));
+        peer.send_to(b"return on channel", relay).unwrap();
+        let returned = drive_until(&mut client, &mut socket, start, |_, data| data);
+        assert_eq!(returned.peer, destination);
+        assert_eq!(returned.transport, UDP);
+        assert_eq!(returned.data(), b"return on channel");
+    }
+
+    #[test]
+    #[ignore = "uses the isolated TURN fixture PKI"]
+    fn authenticated_tls_peer_shutdown_returns_close_notify_and_retires_the_socket() {
+        let directory = fixture_directory();
+        let local = "127.0.0.1:5348".parse().unwrap();
+        let remote = "127.0.0.1:5349".parse().unwrap();
+        let mut client = client(&directory, local, remote);
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_file(directory.join("server.pem")).unwrap()],
+                PrivateKeyDer::from_pem_file(directory.join("server.key")).unwrap(),
+            )
+            .unwrap();
+        let mut server = ServerConnection::new(Arc::new(config)).unwrap();
+        let now = TurnTime::ZERO;
+        for _ in 0..8 {
+            if !server.is_handshaking() {
+                break;
+            }
+            let packet = client.poll_transmit(now).expect("client handshake records");
+            server
+                .read_tls(&mut Cursor::new(packet.data.as_ref()))
+                .unwrap();
+            server.process_new_packets().unwrap();
+            let mut records = Vec::new();
+            server.write_tls(&mut records).unwrap();
+            if !records.is_empty() {
+                assert!(receive(&mut client, records, now).is_none());
+            }
+        }
+        assert!(!server.is_handshaking());
+
+        // The TLS peer closes normally before producing a TURN allocation.
+        server.send_close_notify();
+        let mut records = Vec::new();
+        server.write_tls(&mut records).unwrap();
+        assert!(receive(&mut client, records, now).is_none());
+        assert!(matches!(client.poll(now), TurnPollRet::WaitUntil(at) if at == now));
+        let reply = client
+            .poll_transmit(now)
+            .expect("reciprocal TLS close-notify");
+        server
+            .read_tls(&mut Cursor::new(reply.data.as_ref()))
+            .unwrap();
+        assert!(server.process_new_packets().unwrap().peer_has_closed());
+        assert!(matches!(
+            client.poll(now),
+            TurnPollRet::TcpClose { local_addr, remote_addr } if local_addr == local && remote_addr == remote
+        ));
+        assert!(matches!(client.poll(now), TurnPollRet::Closed));
+        assert!(client.relayed_addresses().next().is_none());
+    }
+}
+
 #[test]
 #[ignore = "requires the loopback-only coturn fixture"]
 fn wrong_turn_tls_identity_preserves_the_direct_candidate_and_allows_retry() {
