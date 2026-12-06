@@ -156,3 +156,6 @@ unsafe fn visit_record<T: Copy>(record: *const T) -> Option<T> {
     // SAFETY: the visitor lends the complete sized record for this call.
     Some(unsafe { record.read_unaligned() })
 }
+
+#[cfg(test)]
+mod tests;
