@@ -780,7 +780,7 @@ fn incoming_phone_releases_declined_offers_and_accepts_the_next_on_the_same_regi
         peer: *mut c_void,
     ) -> i32 {
         // SAFETY: Native admission lends its complete request through this callback.
-        if peer.is_null() || !unsafe { request.as_ref() }.is_some_and(|req| req.protocol == 3) {
+        if peer.is_null() || unsafe { request.as_ref() }.is_none_or(|req| req.protocol != 3) {
             return 1;
         }
         let mut offers = OFFERS.lock().unwrap();
