@@ -68,9 +68,11 @@ fn with_keepalives<T>(
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) => {}
                     Err(error) => panic!("incoming SIP keepalive read failed: {error}"),
-                    Ok((_, source)) => {
+                    Ok((packet, source)) => {
                         assert_eq!(source, contact);
-                        panic!("unexpected incoming SIP signaling during the media check");
+                        let kind = packet.split_whitespace().next().unwrap_or("empty");
+                        let sequence = registrar::header(&packet, "CSeq");
+                        panic!("unexpected SIP {kind} during the media check with CSeq {sequence}");
                     }
                 }
             }
@@ -251,7 +253,21 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
                 // Settle the first caller's own unmute reply before listening for
                 // a second caller's private login greeting.
                 let (settled, _) = with_keepalives(&socket, contact, || {
+                    let id =
+                        client.get(&call_status).body["_embedded"]["item"][0]["call_id"].clone();
+                    assert!(id.is_string());
                     other.digits("*99#");
+                    assert!(
+                        other.during(true, || {
+                            live_status::wait_for(&client, &call_status, |document| {
+                                let call = &document["_embedded"]["item"][0];
+                                call["call_id"] == id
+                                    && call["attached"] == true
+                                    && call["muted"] == false
+                            })
+                        }),
+                        "the first caller's unmute command must succeed before the second call"
+                    );
                     other.fresh_station_audio()
                 });
                 assert!(settled, "first caller must resume station programme");
