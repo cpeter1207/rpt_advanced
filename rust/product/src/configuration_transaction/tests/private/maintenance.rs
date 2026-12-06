@@ -2079,6 +2079,15 @@ fn fix3_reservation_fsync_conflict_and_completion_receipt_survive_reopen() {
     f.put("manifests/orphan.json", b"{}");
     assert!(command(2, &req, None).is_err());
     assert_eq!(fs::read(f.0.join("maintenance.json")).unwrap(), pending);
+    // A valid archive at the same paths still cannot replace the reserved bytes.
+    let manifest = serde_json::from_slice::<Value>(&original).unwrap();
+    let reserialized = serde_json::to_vec_pretty(&manifest).unwrap();
+    assert_ne!(reserialized, original);
+    f.put("manifests/orphan.json", &reserialized);
+    assert_eq!(command(2, &req, None), Err(MaintenanceError::Conflict));
+    assert_eq!(fs::read(&path).unwrap(), reserialized);
+    assert_eq!(fs::read(f.0.join("maintenance.json")).unwrap(), pending);
+    assert_eq!(fs::read(f.0.join("state.json")).unwrap(), state);
     f.put("manifests/orphan.json", &original);
     let lost_ack = |point| {
         if point == Boundary::ReceiptRename {
@@ -2282,6 +2291,114 @@ fn fix3_restore_source_is_required_only_before_original_selector_publication() {
             "completed"
         );
     }
+}
+
+#[test]
+fn interrupted_restore_rejects_a_replaced_backup_and_keeps_the_confirmed_revision() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::interrupted_restore_rejects_a_replaced_backup_and_keeps_the_confirmed_revision",
+    ) {
+        return;
+    }
+    let (backups, _) = Fixture::new();
+    let source = backups.0.join("restore-source");
+    let replacement = backups.0.join("replacement");
+    for (revision, path) in [
+        ("backup-original", &source),
+        ("backup-replacement", &replacement),
+    ] {
+        let (fixture, owner) = fix1_public(revision);
+        drop(owner);
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        let mut request = fix3_request(&fixture);
+        request["other_root"] = json!(path);
+        command(3, &request, None).unwrap();
+    }
+
+    let (destination, owner) = fix1_public("confirmed");
+    let lkg = fix1_capture(&owner).state().last_known_good.clone();
+    assert!(lkg.is_some());
+    drop(owner);
+    let mut request = fix3_request(&destination);
+    let selected = command(1, &request, None).unwrap();
+    request["other_root"] = json!(&source);
+    request["expected_state_sha256"] = selected["state_sha256"].clone();
+    request["working_sha256"] = selected["working_sha256"].clone();
+    request["write_key_id"] = json!("example");
+    let read = |name: &str| fs::read(destination.0.join(name)).unwrap();
+    let selector = read("state.json");
+    let working = read("working/site/metadata.json");
+    let interrupt = |boundary| {
+        let fault = |point| {
+            if point == boundary {
+                Err(TransactionError::DurabilityUnknown)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            command(4, &request, Some(&fault)),
+            Err(MaintenanceError::DurabilityUnknown),
+            "{boundary:?}"
+        );
+    };
+
+    interrupt(Boundary::Manifest);
+    let receipt = read("maintenance.json");
+    assert_eq!(read("state.json"), selector);
+    assert_eq!(
+        command(1, &request, None).unwrap()["maintenance"]["status"],
+        "pending"
+    );
+    let saved = backups.0.join("original");
+    fs::rename(&source, &saved).unwrap();
+    fs::rename(&replacement, &source).unwrap();
+    assert_eq!(command(4, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(read("state.json"), selector);
+    assert_eq!(read("maintenance.json"), receipt);
+    assert_eq!(read("working/site/metadata.json"), working);
+    assert!(
+        !destination
+            .0
+            .join("manifests/backup-replacement.json")
+            .exists()
+    );
+
+    fs::rename(&source, &replacement).unwrap();
+    fs::rename(&saved, &source).unwrap();
+    interrupt(Boundary::Pointer);
+    let published = StatePointer::decode(&read("state.json")).unwrap().value;
+    assert!(published.journal.is_some());
+    assert_eq!(published.last_known_good, lkg);
+    assert_eq!(read("maintenance.json"), receipt);
+
+    fs::rename(&source, &saved).unwrap();
+    let complete = command(4, &request, None).unwrap();
+    assert_eq!(
+        complete["revision"],
+        json!(published.desired.revision.as_str())
+    );
+    assert_eq!(
+        read("working/site/metadata.json"),
+        prepared("backup-original").1
+    );
+    assert_eq!(command(4, &request, None).unwrap(), complete);
+    let complete_receipt = read("maintenance.json");
+    let completed = read("state.json");
+    {
+        let owner = WorkingFiles::open(&destination.0).unwrap();
+        let guard = owner.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        let clean = tx.inspect().unwrap();
+        assert!(clean.state.journal.is_none());
+        assert_eq!(clean.state.last_known_good, lkg);
+        tx.record_activation(&clean, Activation::Confirmed).unwrap();
+    }
+    let later = read("state.json");
+    assert_ne!(completed, later);
+    assert_eq!(command(4, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(read("state.json"), later);
+    assert_eq!(read("maintenance.json"), complete_receipt);
 }
 
 #[test]
