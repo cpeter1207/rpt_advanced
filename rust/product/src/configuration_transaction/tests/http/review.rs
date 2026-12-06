@@ -530,16 +530,7 @@ fn operation_contention(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(change.code, 202, "{}", change.body);
         let writer_busy = submit();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let (revision, terminal) = loop {
-            if let Some(token) = runtime.terminal.lock().unwrap().take() {
-                break token;
-            }
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(2));
-        };
-        runtime.observed.lock().unwrap().active_revision = Some(revision);
-        terminal.send(AdoptionOutcome::Confirmed).unwrap();
+        let revision = runtime.confirm_pending();
         client.ready();
         assert_eq!(
             (writer_busy.code, writer_busy.body["error"].as_str()),
@@ -552,6 +543,38 @@ fn operation_contention(scenario: &mut Scenario<'_>) {
             (conflict.code, conflict.body["error"].as_str()),
             (409, Some("conflict"))
         );
+        let draft = json!({"configuration":{
+            "action":{"action":"set_transmit_inhibit","enabled":true},
+            "expected_active_revision":revision
+        }});
+        let created = client.send("PUT", &path, Some(("If-None-Match", "*")), Some(&draft));
+        assert_eq!(created.code, 200, "{}", created.body);
+        let original = client.get(&path);
+        let tag = &original.headers["etag"];
+        let apply = json!({"action":"apply_configuration"});
+        let adoptions = runtime.adoptions.load(Ordering::Acquire);
+        for (field, value) in [
+            ("/configuration/action/action", json!("apply_configuration")),
+            ("/configuration/action", apply.clone()),
+        ] {
+            let edit = json!([{"op":"replace","path":field,"value":value}]);
+            let refused = client.send("PATCH", &path, Some(("If-Match", tag)), Some(&edit));
+            assert_eq!(refused.code, 422, "{}", refused.body);
+            let unchanged = client.get(&path);
+            assert_eq!(unchanged.body, original.body);
+            assert_eq!(&unchanged.headers["etag"], tag);
+        }
+        let submit = json!([
+            {"op":"replace","path":"/configuration/action","value":apply},
+            {"op":"remove","path":"/configuration/expected_active_revision"},
+            {"op":"add","path":"/configuration/desired_etag","value":client.etag(DESIRED)},
+            {"op":"replace","path":"/configuration/submitted","value":true}
+        ]);
+        let receipt = client.send("PATCH", &path, Some(("If-Match", tag)), Some(&submit));
+        assert_eq!(receipt.code, 200, "{}", receipt.body);
+        assert_eq!(receipt.body["receipt"]["state"], "completed");
+        assert_eq!(client.get(&path).body, receipt.body);
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions + 1);
         assert_eq!(runtime.dispatched.load(Ordering::Acquire), 0);
     });
 }
