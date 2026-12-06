@@ -1,6 +1,6 @@
 //! Exercise the selected account, one real SIP dialog and its negotiated RTP socket.
 use super::{
-    Transport,
+    PrivateCall, Transport, abi,
     source_capture::{Audio, read},
     test_provider,
 };
@@ -10,6 +10,7 @@ use crate::{
     selection::{NativePaths, PhoneHost},
 };
 use std::{
+    ffi::c_void,
     net::{SocketAddr, UdpSocket},
     sync::{Arc, mpsc},
     thread,
@@ -39,6 +40,69 @@ fn sdp_request(socket: &UdpSocket, address: SocketAddr, method: &str, to: &str, 
         body.len()
     );
     socket.send_to(packet.as_bytes(), address).unwrap();
+}
+
+/// Exercise the sink's documented pending and terminal reset receipts.
+fn reject_source_reset(call: &PrivateCall) {
+    #[derive(Default)]
+    struct Offers {
+        resets: usize,
+        media: usize,
+    }
+    unsafe extern "C" fn reset(context: *mut c_void) -> i32 {
+        let offers = unsafe { &mut *context.cast::<Offers>() };
+        offers.resets += 1;
+        if offers.resets == 1 { 1 } else { -1 }
+    }
+    unsafe extern "C" fn audio(
+        context: *mut c_void,
+        _: u64,
+        _: *const f32,
+        _: usize,
+        _: u32,
+        _: *const abi::rptadv_source_birth_v1,
+    ) -> usize {
+        unsafe { &mut *context.cast::<Offers>() }.media += 1;
+        0
+    }
+    unsafe extern "C" fn gap(context: *mut c_void, _: u64, _: u32) -> u32 {
+        unsafe { &mut *context.cast::<Offers>() }.media += 1;
+        0
+    }
+    unsafe extern "C" fn digit(context: *mut c_void, _: u32) -> i32 {
+        unsafe { &mut *context.cast::<Offers>() }.media += 1;
+        0
+    }
+
+    let mut offers = Offers::default();
+    let mut output = unsafe { std::mem::zeroed::<abi::rptadv_peer_source_result_v1>() };
+    let mut sink = abi::rptadv_peer_source_sink_v1 {
+        struct_size: std::mem::size_of::<abi::rptadv_peer_source_sink_v1>() as u32,
+        abi_version: 1,
+        context: std::ptr::from_mut(&mut offers).cast(),
+        audio: None,
+        gap: Some(gap),
+        host_clock_epoch: call.generations().1,
+        reference_now_ns: crate::frontend::monotonic_ns(),
+        audio_timed: Some(audio),
+        source_discontinuity: Some(reset),
+        digit: Some(digit),
+        source_adaptation: None,
+    };
+    // The borrowed sink and callbacks stay valid for each synchronous read.
+    unsafe { call.read(0, &sink, &mut output) }.unwrap();
+    assert_eq!((output.state, output.progress), (1, 2));
+    assert_eq!((offers.resets, offers.media), (1, 0));
+    assert!(call.established());
+
+    sink.reference_now_ns = crate::frontend::monotonic_ns();
+    assert_eq!(
+        unsafe { call.read(0, &sink, &mut output) },
+        Err(crate::Error::Retired)
+    );
+    assert_eq!((output.state, output.progress), (3, 0));
+    assert_eq!((offers.resets, offers.media), (2, 0));
+    assert_eq!(call.elapsed_ms(), Err(crate::Error::Retired));
 }
 
 #[test]
@@ -285,7 +349,6 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     use crate::{JitterProvider, accounts::Route, sip_provider::Provider};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        ffi::c_void,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -368,18 +431,20 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     let media: Vec<_> = (0..9)
         .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
         .collect();
-    for (n, rtp) in media.iter().enumerate() {
-        let body = format!(
+    let offer = |n, rtp: &UdpSocket| {
+        format!(
             "v=0\r\no=t {n} 1 IN IP4 127.0.0.1\r\ns=fixture\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n",
             rtp.local_addr().unwrap().port()
-        );
+        )
+    };
+    for (n, rtp) in media.iter().enumerate() {
         request(
             &socket,
             peer,
             n,
             "INVITE",
             "<sip:desk@fixture.invalid>",
-            &body,
+            &offer(n, rtp),
         );
     }
     wait(|| full.load(Ordering::Acquire));
@@ -444,6 +509,62 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             .collect::<Vec<_>>()
     };
     let stopped = snapshot();
+
+    // Retiring one timed sink must leave the nine admitted dialogs intact.
+    let rejected = 9;
+    let rejected_id = format!("{rejected}@fixture.invalid");
+    let rejected_media = UdpSocket::bind("127.0.0.1:0").unwrap();
+    request(
+        &socket,
+        peer,
+        rejected,
+        "INVITE",
+        "<sip:desk@fixture.invalid>",
+        &offer(rejected, &rejected_media),
+    );
+    let mut call = None;
+    wait(|| {
+        call = phones.incoming().unwrap();
+        call.is_some()
+    });
+    let call = call.unwrap();
+    call.answer_permit().answer().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        socket
+            .set_read_timeout(Some(end.checked_duration_since(Instant::now()).unwrap()))
+            .unwrap();
+        let (reply, source) = registrar::receive_register(&socket, &mut bytes).unwrap();
+        assert_eq!(source, peer);
+        if reply.starts_with("SIP/2.0 200 ") && registrar::header(&reply, "Call-ID") == rejected_id
+        {
+            assert_eq!(registrar::header(&reply, "CSeq"), "1 INVITE");
+            request(
+                &socket,
+                peer,
+                rejected,
+                "ACK",
+                registrar::header(&reply, "To"),
+                "",
+            );
+            break;
+        }
+    }
+    wait(|| call.established());
+    reject_source_reset(&call);
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (bye, source) = registrar::receive_register(&socket, &mut bytes).unwrap();
+    assert_eq!(source, peer);
+    assert!(bye.starts_with("BYE "));
+    assert_eq!(registrar::header(&bye, "Call-ID"), rejected_id);
+    socket
+        .send_to(registrar::response(&bye, 200, false).as_bytes(), source)
+        .unwrap();
+    assert!(!call.live());
+    assert!(calls.iter().all(PrivateCall::established));
+
     for (n, to) in tags {
         request(&socket, peer, n, "BYE", &to, "");
     }
