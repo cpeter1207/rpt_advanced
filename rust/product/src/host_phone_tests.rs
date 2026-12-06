@@ -222,6 +222,78 @@ fn account_hangup_retires_the_exact_live_call_on_the_selected_port() {
     assert!(host.fixture_stop(10));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
+    use crate::link::session::tests::private_phone_peer_with_call;
+    use rpt_advanced_core::command_language::PhoneHangupTarget;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let now = clock();
+    let start = |host: &mut Host, call_id, generation, outgoing| {
+        let (io, provider) = private_phone_peer_with_call(LOCAL, call_id, generation);
+        provider.lock().unwrap().no_async_thread = true;
+        let source = if outgoing {
+            host.phone_calls.admit_outgoing(io, now.now_ms, None)
+        } else {
+            host.phone_calls.admit(io, now.now_ms)
+        }
+        .unwrap();
+        let reply = host.phone_calls.reply(&source).unwrap();
+        host.phone_calls
+            .start_transport(&source, &reply, &mut host.peer_io)
+            .unwrap();
+        (source, reply, provider)
+    };
+    let (first, first_reply, first_provider) =
+        start(&mut host, b"00112233445566778899aabbccddeeff", 9, true);
+    let (second, second_reply, second_provider) =
+        start(&mut host, b"112233445566778899aabbccddeeff00", 10, true);
+    let (inbound, inbound_reply, inbound_provider) =
+        start(&mut host, b"2233445566778899aabbccddeeff0011", 11, false);
+    host.phone_calls.confirm_radio_attachment(&first_reply);
+
+    assert_eq!(
+        host.hangup_selected_phone(LOCAL, PhoneHangupTarget::Call(second.call_id())),
+        Err(RuntimeError::Rejected),
+        "an unconfirmed outgoing call must remain with its publication owner"
+    );
+    assert_eq!(
+        host.hangup_selected_phone(LOCAL, PhoneHangupTarget::UniqueOutgoing),
+        Err(RuntimeError::Rejected),
+        "automatic selection must not choose between two outgoing legs"
+    );
+    assert!(!first_reply.ended() && !second_reply.ended() && !inbound_reply.ended());
+
+    host.hangup_selected_phone(LOCAL, PhoneHangupTarget::Call(first.call_id()))
+        .unwrap();
+    host.peer_io.reap();
+    assert!(first_reply.ended());
+    assert_eq!(first_provider.lock().unwrap().drops, 1);
+    assert_eq!(second_provider.lock().unwrap().drops, 0);
+    assert!(host.phone_source(first.call_id()).is_none());
+    assert_eq!(host.phone_source(second.call_id()), Some(&second));
+
+    host.phone_calls.confirm_radio_attachment(&second_reply);
+    host.hangup_selected_phone(LOCAL, PhoneHangupTarget::UniqueOutgoing)
+        .unwrap();
+    host.peer_io.reap();
+    assert!(second_reply.ended());
+    assert_eq!(second_provider.lock().unwrap().drops, 1);
+    assert!(!inbound_reply.ended());
+    assert_eq!(host.phone_source(inbound.call_id()), Some(&inbound));
+
+    host.hangup_selected_phone(LOCAL, PhoneHangupTarget::All)
+        .unwrap();
+    host.peer_io.reap();
+    assert!(inbound_reply.ended() && host.phone_calls.is_empty());
+    assert_eq!(inbound_provider.lock().unwrap().drops, 1);
+    assert!(host.fixture_stop(now.now_ms));
+}
+
 #[test]
 fn accountless_phone_metadata_cannot_allocate_a_call_or_login_prompt() {
     let _serial = crate::fixture::LIFECYCLE

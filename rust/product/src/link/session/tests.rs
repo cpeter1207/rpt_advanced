@@ -17,6 +17,7 @@ pub(crate) struct State {
     pub(crate) rate: u32,
     capabilities: u32,
     protocol_local: Option<&'static str>,
+    phone_call: Option<(&'static [u8; 32], u64)>,
     pub(crate) input: VecDeque<Input>,
     pub(crate) texts: Vec<Vec<u8>>,
     pub(crate) digits: Vec<u8>,
@@ -72,6 +73,7 @@ pub(crate) struct State {
     source_text: VecDeque<(&'static [u8], &'static [u8], u32)>,
 }
 type Shared = Arc<Mutex<State>>;
+const DEFAULT_PHONE_CALL: (&[u8; 32], u64) = (b"aabbccddeeff00112233445566778899", 2);
 
 pub(super) fn five_tone(count: usize) -> Vec<f32> {
     (0..count)
@@ -1481,19 +1483,26 @@ pub(crate) fn peer_with_egress(
     async_enabled: bool,
     egress: bool,
 ) -> (PeerIo, Shared) {
-    make_peer(rate_hz, async_enabled, egress, None, true, false)
+    make_peer(rate_hz, async_enabled, egress, None, true, None)
 }
 pub(crate) fn source_peer() -> (PeerIo, Shared) {
     source_peer_on("1000")
 }
 pub(crate) fn source_peer_on(local: &'static str) -> (PeerIo, Shared) {
-    make_peer(8000, true, true, Some(local), true, false)
+    make_peer(8000, true, true, Some(local), true, None)
 }
 pub(crate) fn phone_peer() -> (PeerIo, Shared) {
     phone_peer_on("1000")
 }
 pub(crate) fn phone_peer_on(local: &'static str) -> (PeerIo, Shared) {
-    make_peer(8000, false, false, Some(local), false, true)
+    make_peer(
+        8000,
+        false,
+        false,
+        Some(local),
+        false,
+        Some(DEFAULT_PHONE_CALL),
+    )
 }
 #[cfg(target_os = "linux")]
 mod private_phone_fixture {
@@ -1546,10 +1555,26 @@ mod registration;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn private_phone_peer_on(local: &'static str) -> (PeerIo, Shared) {
-    make_peer(8000, true, true, Some(local), false, true)
+    private_phone_peer_with_call(local, DEFAULT_PHONE_CALL.0, DEFAULT_PHONE_CALL.1)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn private_phone_peer_with_call(
+    local: &'static str,
+    call_id: &'static [u8; 32],
+    call_generation: u64,
+) -> (PeerIo, Shared) {
+    make_peer(
+        8000,
+        true,
+        true,
+        Some(local),
+        false,
+        Some((call_id, call_generation)),
+    )
 }
 pub(crate) fn peer_without_text(rate_hz: u32) -> (PeerIo, Shared) {
-    make_peer(rate_hz, false, false, None, false, false)
+    make_peer(rate_hz, false, false, None, false, None)
 }
 fn make_peer(
     rate_hz: u32,
@@ -1557,14 +1582,15 @@ fn make_peer(
     egress: bool,
     protocol_local: Option<&'static str>,
     forward_text: bool,
-    phone: bool,
+    phone_call: Option<(&'static [u8; 32], u64)>,
 ) -> (PeerIo, Shared) {
-    let source = !phone && protocol_local.is_some();
-    let private_phone = phone && async_enabled && egress;
+    let source = phone_call.is_none() && protocol_local.is_some();
+    let private_phone = phone_call.is_some() && async_enabled && egress;
     let state = Arc::new(Mutex::new(State {
         protocol_local,
+        phone_call,
         rate: rate_hz,
-        capabilities: if phone {
+        capabilities: if phone_call.is_some() {
             32 | if private_phone { 1 | 2 | 16 } else { 0 }
         } else if source {
             23
@@ -1633,13 +1659,13 @@ unsafe extern "C" fn peer_info(
     let capabilities = guard.capabilities;
     unsafe {
         (*output).capabilities = capabilities;
-        if capabilities & 32 != 0 {
+        if let Some((call_id, call_generation)) = guard.phone_call {
             (*output).protocol = 3;
             (*output).account_generation = 1;
-            (*output).qso_generation = 2;
+            (*output).qso_generation = call_generation;
             (*output).remote = abi::rptadv_peer_bytes_v1 {
-                data: b"aabbccddeeff00112233445566778899".as_ptr(),
-                length: 32,
+                data: call_id.as_ptr(),
+                length: call_id.len(),
             };
             (*output).provider_account = abi::rptadv_peer_bytes_v1 {
                 data: b"provider".as_ptr(),
@@ -3690,7 +3716,7 @@ fn preparation_rejects_invalid_identity_rate_and_negotiation_without_leaking_pee
         assert!(PeerSession::prepare(io, outbound, local, remote, true).is_err());
         assert_eq!(state.lock().unwrap().drops, 1);
     }
-    let (io, state) = make_peer(16000, true, true, Some("1000"), true, false);
+    let (io, state) = make_peer(16000, true, true, Some("1000"), true, None);
     let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(960, 64)
         .unwrap()
         .into_endpoints();
