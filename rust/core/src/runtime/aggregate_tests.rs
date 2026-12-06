@@ -4725,6 +4725,40 @@ fn link_reconnect_truncates_a_disconnect_that_already_started() {
 }
 
 #[test]
+fn private_link_confirmation_truncates_only_the_matching_disconnect_notice() {
+    use crate::link::ProtocolId;
+
+    for (first, second) in [("1000", "2000"), ("2000", "1000")] {
+        let mut runtime = link_notice_runtime(
+            link_event_configuration(&[(PORT, "north", 1000)], &[]),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+        runtime.queue_link_event(PORT, "2000", false).unwrap();
+        runtime.cancel_link_disconnect_notice(PORT, "2000", ProtocolId::EchoLink);
+
+        let mut prefix = vec![0.0; 12_002];
+        tx.acquire()
+            .unwrap()
+            .state()
+            .controller
+            .process_audio(false, false, &[], &mut prefix);
+        assert_eq!(&prefix[12_000..], &[0.5; 2]);
+
+        runtime.cancel_link_disconnect_notice(first, second, ProtocolId::AllStarLink);
+        let mut after_confirmation = [0.0; 12_016];
+        tx.acquire().unwrap().state().controller.process_audio(
+            false,
+            false,
+            &[],
+            &mut after_confirmation,
+        );
+        assert!(after_confirmation.iter().all(|&sample| sample == 0.0));
+        assert!(runtime.stop(0));
+    }
+}
+
+#[test]
 fn link_reconnect_cancels_only_the_same_actual_link_pair() {
     for (first, second) in [("3000", "2000"), ("1000", "3000")] {
         let mut runtime = link_notice_runtime(
