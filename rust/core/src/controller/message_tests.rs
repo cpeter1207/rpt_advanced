@@ -221,3 +221,70 @@ fn a_buffered_clock_restarts_before_its_first_frame_and_finishes_afterwards() {
     assert_eq!(audio, [0.5]);
     assert!(control.take_request().is_none());
 }
+
+#[test]
+fn clock_audio_crossing_the_minute_during_its_first_read_is_silenced_and_reprepared() {
+    struct CrossingMinute(Arc<AtomicI64>);
+    impl PcmStreamReader for CrossingMinute {
+        fn render(&mut self, samples: &mut [f32]) -> PcmRead {
+            samples.fill(0.75);
+            // Publish the next wall minute between producing PCM and handing it to the caller.
+            self.0.fetch_add(1, Ordering::Release);
+            PcmRead::Samples(samples.len())
+        }
+    }
+
+    let mut control = MessagePreparation::new(1);
+    let mut clock = control.register_clock();
+    control.update_clock(59);
+    clock.start();
+    let old = control.take_request().unwrap();
+    let crossing =
+        PreparedMedia::new_stream(Box::new(CrossingMinute(control.wall_minute.clone()))).unwrap();
+    assert!(control.complete(old.attempt, Ok(crossing)).is_ok());
+
+    let mut audio = [-1.0; 2];
+    assert_eq!(clock.render(&mut audio), PcmRead::Pending);
+    assert_eq!(audio, [0.0; 2]);
+    let new = control.take_request().unwrap();
+    assert_ne!(new.attempt, old.attempt);
+    let drops = Arc::new(AtomicUsize::new(0));
+    assert!(
+        control
+            .complete(new.attempt, Ok(prepared(0.5, &drops)))
+            .is_ok()
+    );
+    assert_eq!(clock.render(&mut audio), PcmRead::Samples(2));
+    assert_eq!(audio, [0.5; 2]);
+}
+
+#[test]
+fn clock_morse_fallback_uses_the_current_minute_before_its_first_sample() {
+    let mut control = MessagePreparation::new(1);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut clock = control.register_clock();
+    control.update_clock(59);
+    clock.start();
+    let old = control.take_request().unwrap();
+    assert!(
+        control
+            .complete(old.attempt, Ok(prepared(0.25, &drops)))
+            .is_ok()
+    );
+
+    control.update_clock(60);
+    assert_eq!(clock.select_morse_fallback(), MorseSwitch::Pending);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    let new = control.take_request().unwrap();
+    assert_ne!(new.attempt, old.attempt);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert!(
+        control
+            .complete(new.attempt, Ok(prepared(0.5, &drops)))
+            .is_ok()
+    );
+    assert_eq!(clock.select_morse_fallback(), MorseSwitch::Selected);
+    let mut audio = [0.0; 2];
+    assert_eq!(clock.render(&mut audio), PcmRead::Samples(2));
+    assert_eq!(audio, [-0.5; 2]);
+}
