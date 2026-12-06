@@ -575,12 +575,6 @@ impl ModularCandidate<'_> {
                     .insert(key.clone(), access);
             }
             let history = &authors[&(*kind, key.clone())];
-            let site_field = |field: &str| {
-                history
-                    .iter()
-                    .filter_map(|b| result.local.get(&b.id)?.get(field))
-                    .next()
-            };
             let mut enabled =
                 def.flag("enabled") && !unsafe_calibration.contains(&(*kind, key.clone()));
             let is_io = matches!(
@@ -652,23 +646,12 @@ impl ModularCandidate<'_> {
                             .find(|v| *v > poll)
                             .unwrap_or_else(|| 5000.max(poll + 1))
                     };
-                    let calibration = def
-                        .calibration()
-                        .or_else(|| {
-                            normalize::warn(&mut result.warnings, *binding, "calibration");
-                            let parent = site_field("calibration")?;
-                            let fallback =
-                                Object::from_iter([("calibration".into(), parent.clone())]);
-                            Definition {
-                                fields: &fallback,
-                                ..def
-                            }
-                            .calibration()
-                        })
-                        .unwrap_or_else(|| {
-                            enabled = false;
-                            Calibration::None
-                        });
+                    // Layer validation already retains the last valid calibration.
+                    let calibration = def.calibration().unwrap_or_else(|| {
+                        normalize::warn(&mut result.warnings, *binding, "calibration");
+                        enabled = false;
+                        Calibration::None
+                    });
                     let label = def.text("label");
                     if !label.is_empty() {
                         result.labels.insert(
