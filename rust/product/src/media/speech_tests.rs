@@ -88,6 +88,45 @@ fn warmed_clock_entry_is_reused_through_validity_then_physically_retired() {
 }
 
 #[test]
+fn speech_cache_rejects_unusable_clips_and_keeps_recent_pcm_within_its_budget() {
+    let cache = SpeechCache::default();
+    let voice = [3; 32];
+    let stable = |text| Key::new(voice, 100, text, None);
+    let clip = |samples| Clip {
+        rate: 16_000,
+        samples: vec![0.25; samples].into(),
+    };
+    let now = 180;
+    cache.expire(now);
+    let expired = Key::new(voice, 100, "elapsed clock", Some((120, now)));
+    cache.insert(expired, clip(2));
+    cache.insert(stable("long announcement"), clip(MAX_SAMPLES + 1));
+    assert!(cache.entries.lock().unwrap().pcm.is_empty());
+
+    let first = stable("station name");
+    let second = stable("site name");
+    let third = stable("announcement");
+    let half = clip(MAX_SAMPLES / 2);
+    cache.insert(first, half.clone());
+    cache.insert(second, half.clone());
+    assert!(cache.lookup(first, now).is_some());
+    cache.insert(third, half);
+    assert!(cache.lookup(second, now).is_none());
+    assert!(cache.lookup(first, now).is_some());
+
+    let last = stable("time announcement");
+    let short = Clip {
+        rate: 16_000,
+        samples: Arc::from([-0.25, 0.25]),
+    };
+    cache.insert(first, short.clone());
+    cache.insert(last, clip(MAX_SAMPLES / 2 - short.samples.len()));
+    assert_eq!(cache.lookup(first, now).unwrap().samples, short.samples);
+    assert!(cache.lookup(third, now).is_some());
+    assert!(cache.lookup(last, now).is_some());
+}
+
+#[test]
 fn configured_station_identifiers_share_the_static_letter_and_digit_clips() {
     let parts = |value: &str| {
         fragments(value)
