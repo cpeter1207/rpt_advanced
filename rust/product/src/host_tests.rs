@@ -3962,3 +3962,109 @@ fn status_keeps_network_connect_and_disconnect_between_captures() {
     assert_eq!(status["connection_generation"], connection.to_string());
     assert!(host.fixture_stop(20));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_recovers_latest_peer_key_after_a_bounded_edge_backlog() {
+    use crate::management::status::edges::Payload;
+    use std::collections::BTreeMap;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let port = LOCAL.parse().unwrap();
+    let owner = host.handoff_owner(LOCAL).unwrap();
+    let (io, provider) = peer(8000);
+    host.runtime.incoming(LOCAL, "2000", true).unwrap();
+    host.attach_peer(LOCAL, "2000", Mode::TRANSCEIVE, io, clock())
+        .unwrap();
+    pump_until(&mut host, |host| host.peers[0].control.status_connected);
+    let connection = host.peers[0].control.connection_generation();
+    let _ = host.status_edges.drain();
+
+    let await_provider = || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if provider.lock().unwrap().input.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "peer did not consume its observations"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let drain_peer_status = |host: &mut Host| {
+        host.collect_peer_status_edges();
+        let (lost, edges) = host.status_edges.drain();
+        let keys: Vec<_> = edges
+            .into_iter()
+            .filter_map(|edge| {
+                let Payload::Peer {
+                    id,
+                    connection: actual,
+                    kind,
+                    value,
+                } = edge.payload
+                else {
+                    return None;
+                };
+                assert_eq!(
+                    (edge.port, edge.generation, actual),
+                    (port, owner, connection)
+                );
+                assert_eq!(id, "allstarlink:2000");
+                let keyed = match kind {
+                    "link.keyed" => true,
+                    "link.unkeyed" => false,
+                    _ => panic!("unexpected peer status edge {kind}"),
+                };
+                assert_eq!(value.unwrap()["transmit_keyed"], keyed);
+                Some(keyed)
+            })
+            .collect();
+        (lost, keys)
+    };
+    {
+        let mut provider = provider.lock().unwrap();
+        provider.input.push_back(Input::Text(b"!NEWKEY!"));
+        provider.input.extend((0..=64).map(|index| {
+            if index % 2 == 0 {
+                Input::RadioKey
+            } else {
+                Input::RadioUnkey
+            }
+        }));
+        // Reading the duplicate confirms the independent media owner handled the final edge.
+        provider.input.push_back(Input::RadioKey);
+    }
+    await_provider();
+
+    let (lost, keys) = drain_peer_status(&mut host);
+    assert!(
+        lost,
+        "capture requests a fresh snapshot when an edge was dropped"
+    );
+    assert_eq!(
+        keys,
+        (0..64).map(|index| index % 2 == 0).collect::<Vec<_>>()
+    );
+    let owners = BTreeMap::from([(port, owner)]);
+    let domain = host.live_domain(&owners, clock()).unwrap();
+    let [peer] = domain.ports[&port].peers.as_slice() else {
+        panic!("expected the same live link after resynchronization");
+    };
+    let current = (peer.connection, peer.state, peer.transmit_keyed);
+    assert_eq!(current, (Some(connection), "connected", Some(true)));
+
+    provider
+        .lock()
+        .unwrap()
+        .input
+        .extend([Input::RadioUnkey, Input::RadioUnkey]);
+    await_provider();
+    assert_eq!(drain_peer_status(&mut host), (false, vec![false]));
+    assert!(host.fixture_stop(20));
+}
