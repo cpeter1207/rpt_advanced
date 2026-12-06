@@ -586,7 +586,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
         socket.send_to(message.as_bytes(), peer).unwrap();
     }
     unsafe extern "C" fn count(context: *mut c_void) -> i32 {
-        // Each context points into the heap allocation held through every Registration drop.
+        // Each context points to a counter retained through callback detach.
         unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
         0
     }
@@ -708,12 +708,21 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             unsafe { call.attach(count, std::ptr::from_ref(counter).cast_mut().cast()) }.unwrap(),
         );
     }
+    let competing = AtomicUsize::new(0);
+    // SAFETY: Both attempts drop any returned registration before releasing the counter.
+    let attach_again =
+        || unsafe { calls[0].attach(count, std::ptr::from_ref(&competing).cast_mut().cast()) };
+    assert!(matches!(attach_again(), Err(crate::Error::Retired)));
+    let after_attempt = counters[0].load(Ordering::Relaxed);
     wait(|| {
-        counters
-            .iter()
-            .all(|counter| counter.load(Ordering::Relaxed) >= 2)
+        counters[0].load(Ordering::Relaxed) > after_attempt
+            && counters
+                .iter()
+                .all(|counter| counter.load(Ordering::Relaxed) >= 2)
     });
     drop(leases);
+    assert!(calls[0].established());
+    assert!(matches!(attach_again(), Err(crate::Error::Retired)));
     let snapshot = || {
         counters
             .iter()
@@ -820,6 +829,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     });
     phones.stop().unwrap();
     assert_eq!(snapshot(), stopped, "callback after synchronous detach");
+    assert_eq!(competing.load(Ordering::Relaxed), 0);
     eprintln!(
         "SIP_HOST_CAPACITY_CLOSED full=true established=9 callbacks=9 every_callback_repeated=true byes_200=9 detached_quiet=true withdrew=true joined=true"
     );
