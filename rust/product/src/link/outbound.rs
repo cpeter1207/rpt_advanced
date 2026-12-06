@@ -793,6 +793,72 @@ mod tests {
     use crate::link::session::tests::peer_with_egress;
     use rpt_advanced_core::audio::LinkAudioQueue;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_phone_send_retries_backpressure_and_discards_provider_expiry() {
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+        let (mut io, provider) = private_phone_peer_on("1000");
+        let (account_generation, call_generation) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account_generation,
+            io.identity().call_id().unwrap(),
+            call_generation,
+            1,
+        )
+        .unwrap();
+        let reply = PeerSignals::for_phone(source.clone()).reply_target();
+        let (mut input, queue) = LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
+        let mut outbound = Outbound::private(io.rate(), queue, reply).unwrap();
+        // The provider supplies the expiry receipt, independent of test scheduling.
+        outbound.age_budget_ns = 10_000_000_000;
+        let mut enqueue = |io: &mut PeerIo, source_start, sample| {
+            let span = AudioSpan {
+                generation: source.call_generation(),
+                source_start,
+                stream: source.ingress(),
+                born_ns: Some(io.private_now().unwrap()),
+                ..AudioSpan::default()
+            };
+            assert_eq!(input.write(span, &[sample; BLOCK]), 0);
+        };
+
+        provider.lock().unwrap().prepared_result = 1;
+        enqueue(&mut io, 0, 0.25);
+        let expiry = outbound.step(&mut io, 0).unwrap().unwrap();
+        assert_eq!(outbound.step(&mut io, 0).unwrap(), Some(expiry));
+        assert_eq!(outbound.statistics.snapshot().blocked, 2);
+        assert_eq!(outbound.statistics.snapshot().accepted, 0);
+        provider.lock().unwrap().prepared_result = 0;
+        outbound.step(&mut io, 0).unwrap();
+        assert_eq!(outbound.statistics.snapshot().accepted, 1);
+        {
+            let state = provider.lock().unwrap();
+            assert_eq!(state.prepared.len(), 3);
+            assert!(!state.prepared[0].0.is_empty());
+            assert_eq!(state.prepared[0], state.prepared[1]);
+            assert_eq!(state.prepared[0], state.prepared[2]);
+        }
+
+        provider.lock().unwrap().prepared_result = 2;
+        enqueue(&mut io, BLOCK as u64, 0.5);
+        outbound.step(&mut io, 0).unwrap();
+        outbound.step(&mut io, 0).unwrap();
+        assert_eq!(outbound.private_losses(), 1);
+        assert_eq!(outbound.statistics.snapshot().accepted, 1);
+        assert_eq!(provider.lock().unwrap().prepared.len(), 4);
+
+        provider.lock().unwrap().prepared_result = 0;
+        enqueue(&mut io, 2 * BLOCK as u64, 0.75);
+        outbound.step(&mut io, 0).unwrap();
+        assert_eq!(outbound.statistics.snapshot().accepted, 2);
+        let state = provider.lock().unwrap();
+        assert_eq!(state.prepared.len(), 5);
+        assert_ne!(state.prepared[3].0, state.prepared[4].0);
+    }
+
     #[test]
     fn cancelled_private_prompt_drops_queued_pcm_and_leaves_the_provider_reset() {
         use rpt_advanced_core::link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource};
