@@ -761,6 +761,7 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
     let stop = table.peer_step_stop.unwrap();
     let detach = table.peer_step_detach.unwrap();
     let mut media = None;
+    let mut prepared_audio = None;
     let mut step_result = None;
     // SAFETY: both callback tables belong to the live frontend through confirmed shutdown.
     unsafe {
@@ -780,6 +781,31 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
                 };
                 media = Some((table.peer_rate.unwrap()(table.context, peer), established));
                 let info_result = peer_info(table.context, peer, info.cast());
+                let reset = table.peer_reset_encoder.unwrap();
+                let prepare = table.peer_prepare_audio.unwrap();
+                let mut encoded = [0; 160];
+                let mut encode = |samples: &[f32]| {
+                    let mut result: ffi::rptadv_codec_encode_result_v1 = std::mem::zeroed();
+                    result.struct_size = size_of::<ffi::rptadv_codec_encode_result_v1>() as u32;
+                    let status = prepare(
+                        table.context,
+                        peer,
+                        samples.as_ptr(),
+                        samples.len(),
+                        encoded.as_mut_ptr(),
+                        encoded.len(),
+                        0,
+                        &mut result,
+                    );
+                    (status, result)
+                };
+                let start = reset(table.context, peer);
+                let half = encode(&[0.75; 80]);
+                let discard = reset(table.context, peer);
+                let mut samples = [0.25; 160];
+                samples[80..].fill(-0.25);
+                let full = encode(&samples);
+                prepared_audio = Some((start, half, discard, full, encoded));
                 let mut registration = ptr::null_mut();
                 let attached = attach(
                     table.context,
@@ -808,6 +834,20 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
         )
     };
     assert_eq!(media, Some((8000, 1)));
+    let (start, (partial_status, partial), discard, (status, full), encoded) =
+        prepared_audio.unwrap();
+    assert_eq!((start, discard), (0, 0));
+    assert_eq!((partial_status, partial.status), (1, 1));
+    assert_eq!((partial.consumed_frames, partial.encoded_bytes), (80, 0));
+    assert_eq!((status, full.status), (0, 0));
+    assert_eq!((full.consumed_frames, full.source_start_frames), (160, 0));
+    assert_eq!(
+        (full.source_frames, full.packet_frames, full.encoded_bytes),
+        (160, 160, 160)
+    );
+    assert_ne!(encoded[0], encoded[80]);
+    assert_ne!(encoded[0], 0xff);
+    assert_ne!(encoded[80], 0xff);
     assert_eq!(step_result, Some((0, Some(0), true)));
 }
 
