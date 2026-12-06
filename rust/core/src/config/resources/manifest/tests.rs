@@ -18,6 +18,31 @@ fn bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
+fn decode_error(input: &[u8]) -> ManifestError {
+    let error = PublicManifest::decode(input).unwrap_err();
+    let message = error.to_string();
+    assert!(!message.trim().is_empty());
+    for value in [
+        SITE,
+        PORT,
+        RADIO,
+        ECHO,
+        EXTRA,
+        PORT_KEY,
+        SHA256,
+        "版本-v",
+        "../secret",
+        "bogus-secret",
+        "sensitive marker",
+    ] {
+        assert!(
+            !message.contains(value),
+            "diagnostic exposed a supplied value"
+        );
+    }
+    error
+}
+
 fn row(kind: &str, id: &str, owner: &str) -> Value {
     json!({
         "kind": kind,
@@ -227,7 +252,7 @@ fn structural_fields_cannot_fall_back() {
         (&["private"][..], Value::Null, ManifestError::InvalidPrivate),
         (
             &["private"][..],
-            json!({ "secret": "secret" }),
+            json!({ "sensitive marker": "sensitive marker" }),
             ManifestError::InvalidPrivate,
         ),
         (
@@ -260,7 +285,7 @@ fn structural_fields_cannot_fall_back() {
                 leaf = &mut leaf[*key];
             }
             *leaf = replacement.clone();
-            PublicManifest::decode(&bytes(&wire)).unwrap_err()
+            decode_error(&bytes(&wire))
         })
         .collect();
     let expected: Vec<_> = cases.into_iter().map(|(_, _, error)| error).collect();
@@ -291,7 +316,7 @@ fn restore_equivalence_checks_port_order_and_selected_object() {
 
 #[test]
 fn graph_identity_and_required_references_are_checked() {
-    let decode = |wire: Value| PublicManifest::decode(&bytes(&wire)).unwrap_err();
+    let decode = |wire: Value| decode_error(&bytes(&wire));
     let problem = |error| match error {
         ManifestError::Registry(error) => error.problem,
         other => panic!("{other:?}"),
@@ -419,7 +444,7 @@ fn parser_retains_value_free_warnings_and_rejects_duplicate_json_members() {
     let duplicate = bytes(&wire);
     let mut duplicate = String::from_utf8(duplicate).unwrap();
     duplicate.insert_str(1, r#""extra":{"sensitive marker":1,"sensitive marker":2},"#);
-    let error = PublicManifest::decode(duplicate.as_bytes()).unwrap_err();
+    let error = decode_error(duplicate.as_bytes());
     assert!(matches!(
         error,
         ManifestError::Decode(JsonResourceError::InvalidJson { .. })
