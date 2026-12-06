@@ -7711,6 +7711,95 @@ fn registered_mixed_route_warning_preserves_kind_and_deadline_without_inventing_
 }
 
 #[test]
+fn registered_end_warning_keeps_its_window_context_for_multiple_link_targets() {
+    use crate::{command_language::MacroOutcome, runtime::links::LinkEffect};
+
+    let spoken = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({}),
+        &[
+            (
+                "message",
+                "closing",
+                json!({"locales":{"en-US":{"text":"{ $event-kind } in { $time-remaining }","tts":"{ $event-kind } in { $time-remaining }","morse":"WARN"}}}),
+            ),
+            (
+                "macro",
+                "open",
+                json!({"actions":[{"action":"connect","parameter":"00200"}]}),
+            ),
+            (
+                "macro",
+                "close",
+                json!({"actions":[{"action":"disconnect","parameter":"00200"},{"action":"disconnect","parameter":"00300"}]}),
+            ),
+            (
+                "macro",
+                "announce",
+                json!({"actions":[{"action":"message","message":"{ closing }","destination":"local"},{"action":"message","message":"{ scheduled-link-change }","destination":"local"}]}),
+            ),
+            (
+                "event",
+                "net",
+                json!({
+                    "start":{"at":"every day at 0:02 in UTC","macro":"open"},
+                    "end":{"at":"every day at 0:05 in UTC","macro":"close","warnings":[{"at":"every day at 0:03 in UTC","macro":"announce"}]}
+                }),
+            ),
+        ],
+        &CapturingMedia(spoken.clone()),
+    );
+    let start = event_clock(120);
+    let Some((LinkEffect::Connect(open), receipt)) = runtime.advance_commands(PORT, start).unwrap()
+    else {
+        panic!("configured window start");
+    };
+    assert_eq!(open.remote(), "00200");
+    runtime.node(PORT).unwrap().links().cancel_connect(open);
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, start).unwrap().is_none());
+
+    let warning = event_clock(180);
+    let forecast_at = |runtime: &Runtime, at| {
+        runtime
+            .forecast_clock_speech(at)
+            .into_iter()
+            .map(|source| source.text)
+            .collect::<Vec<_>>()
+    };
+    let ordinary = forecast_at(&runtime, event_clock(179));
+    let forecast: Vec<_> = forecast_at(&runtime, warning)
+        .into_iter()
+        .filter(|text| !ordinary.contains(text))
+        .collect();
+    assert_eq!(
+        forecast,
+        ["\u{2066}end_warning\u{2069} in \u{2068}2 minutes\u{2069}"]
+    );
+    assert!(spoken.lock().unwrap().is_empty());
+
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, warning).unwrap() else {
+        panic!("generic end warning");
+    };
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, warning).unwrap().is_none());
+    assert_eq!(spoken.lock().unwrap().as_slice(), forecast);
+    assert_eq!(
+        runtime
+            .node(PORT)
+            .unwrap()
+            .take_command_completion()
+            .unwrap()
+            .outcome,
+        MacroOutcome::Rejected,
+        "route-specific wording requires a single link target"
+    );
+    assert_eq!(forecast_at(&runtime, warning), ordinary);
+    assert!(runtime.stop(warning.now_ms));
+}
+
+#[test]
 fn registered_queued_management_responses_keep_their_individual_terminal_outcomes() {
     use crate::command_language::{MacroOutcome, prepare_runtime_action};
     use crate::runtime::links::LinkEffect;
