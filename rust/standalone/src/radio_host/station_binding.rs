@@ -193,6 +193,8 @@ mod tests {
         Pending,
         FailedPrepare,
         FailedBegin,
+        RequiresHandoff,
+        FailedActivation,
     }
     #[test]
     fn standalone_dormant_plans_survive_source_release_and_open_only_their_own_ports() {
@@ -218,6 +220,16 @@ mod tests {
     #[test]
     fn standalone_station_partial_begin_retains_recovery_without_exposing_candidate() {
         exercise(Scenario::FailedBegin);
+    }
+
+    #[test]
+    fn standalone_station_incompatible_update_preserves_lease_until_handoff() {
+        exercise(Scenario::RequiresHandoff);
+    }
+
+    #[test]
+    fn standalone_station_failed_activation_only_retains_a_transferred_owner() {
+        exercise(Scenario::FailedActivation);
     }
 
     use std::cell::Cell;
@@ -343,7 +355,10 @@ mod tests {
             let mut next = ptr::null_mut();
             if matches!(
                 scenario,
-                Scenario::Pending | Scenario::FailedPrepare | Scenario::FailedBegin
+                Scenario::Pending
+                    | Scenario::FailedPrepare
+                    | Scenario::FailedBegin
+                    | Scenario::RequiresHandoff
             ) {
                 radio.receive.vad_mode = 2;
                 std::hint::black_box(&radio);
@@ -415,9 +430,31 @@ mod tests {
                     .plan
                     .providers
                     .clone();
-                (*a.cast::<RadioHandle>()).active = Some(
-                    crate::radio_activation::tests::fixture_station_radio(api, providers),
-                );
+                let active = crate::radio_activation::tests::fixture_station_radio(api, providers);
+                let handle = &mut *a.cast::<RadioHandle>();
+                if scenario == Scenario::FailedActivation {
+                    use crate::radio_activation::RadioActivationError;
+                    let finish_activation = super::super::finish_activation;
+                    assert_eq!(
+                        finish_activation(handle, Err(RadioActivationError::Product(-8))),
+                        -1
+                    );
+                    assert!(handle.active.is_none());
+                    assert_eq!(
+                        finish_activation(
+                            handle,
+                            Err(RadioActivationError::Retained {
+                                status: -8,
+                                active: Box::new(active),
+                            }),
+                        ),
+                        -1
+                    );
+                    assert_eq!(table.radio_ready.unwrap()(table.context, a), 1);
+                    assert_eq!(table.radio_quiesce.unwrap()(table.context, a), 0);
+                } else {
+                    handle.active = Some(active);
+                }
             }
             if scenario == Scenario::Ticket {
                 let operation = crate::radio_activation::tests::remote_operation();
@@ -435,6 +472,15 @@ mod tests {
             }
             if !next.is_null() {
                 check_update(scenario, table, a, next);
+                if scenario == Scenario::RequiresHandoff {
+                    assert_eq!(table.radio_quiesce.unwrap()(table.context, a), 0);
+                    let open = ops.open_prepared.unwrap();
+                    assert_eq!(open(table.context, next, 960, &mut rejected), -5);
+                    assert!(rejected.is_null());
+                    table.radio_destroy.unwrap()(table.context, a);
+                    assert_eq!(open(table.context, next, 960, &mut a), 0);
+                    assert_eq!(receive_policy(table, a), (2, 7_680));
+                }
                 ops.release_plan.unwrap()(table.context, next);
             }
             let release = ops.release_plan.unwrap();
@@ -520,6 +566,27 @@ mod tests {
         assert_eq!(status.status.transmit_output_peak, 0.25);
     }
 
+    unsafe fn receive_policy(
+        table: &abi::rptadv_host_services_v11,
+        radio: *mut c_void,
+    ) -> (i64, u32) {
+        // SAFETY: the fixture owns the retained radio and complete writable control record.
+        unsafe {
+            let mut cmd: abi::rptadv_radio_control_v1 = std::mem::zeroed();
+            cmd.struct_size = size_of_val(&cmd) as u32;
+            cmd.abi_version = 1;
+            cmd.operation = 7;
+            cmd.command.struct_size = size_of_val(&cmd.command) as u32;
+            cmd.command.abi_version = 1;
+            cmd.command.command = abi::URP_AST_COMMAND_GET_RECEIVE_POLICY;
+            assert_eq!(
+                table.radio_control.unwrap()(table.context, radio, &mut cmd, None, ptr::null_mut()),
+                0
+            );
+            (cmd.command.value, cmd.command.flags)
+        }
+    }
+
     unsafe fn check_update(
         scenario: Scenario,
         table: &abi::rptadv_host_services_v11,
@@ -529,26 +596,7 @@ mod tests {
         // SAFETY: the fixture owns the radio, exact candidate and complete host callbacks through all polls.
         unsafe {
             let ops = &*table.station_binding;
-            let policy = || {
-                let mut cmd: abi::rptadv_radio_control_v1 = std::mem::zeroed();
-                cmd.struct_size = size_of_val(&cmd) as u32;
-                cmd.abi_version = 1;
-                cmd.operation = 7;
-                cmd.command.struct_size = size_of_val(&cmd.command) as u32;
-                cmd.command.abi_version = 1;
-                cmd.command.command = abi::URP_AST_COMMAND_GET_RECEIVE_POLICY;
-                assert_eq!(
-                    table.radio_control.unwrap()(
-                        table.context,
-                        radio,
-                        &mut cmd,
-                        None,
-                        ptr::null_mut()
-                    ),
-                    0
-                );
-                cmd.command.value
-            };
+            let policy = || receive_policy(table, radio).0;
             let finish_update = table.radio_update.unwrap();
             BEGINS.set(0);
             BEGIN_STATUS.set(if scenario == Scenario::FailedBegin {
@@ -556,15 +604,26 @@ mod tests {
             } else {
                 0
             });
-            PREPARE_STATUS.set(if scenario == Scenario::FailedPrepare {
-                -11
-            } else {
-                0
+            PREPARE_STATUS.set(match scenario {
+                Scenario::FailedPrepare => -11,
+                Scenario::RequiresHandoff => -3,
+                _ => 0,
             });
             ACCEPT_STATUS.set(1);
             FINISH_STATUS.set(1);
-            if scenario == Scenario::FailedPrepare {
-                assert_eq!(ops.stage_update.unwrap()(table.context, radio, next), -11);
+            if matches!(
+                scenario,
+                Scenario::FailedPrepare | Scenario::RequiresHandoff
+            ) {
+                let status = if scenario == Scenario::RequiresHandoff {
+                    1
+                } else {
+                    -11
+                };
+                assert_eq!(
+                    ops.stage_update.unwrap()(table.context, radio, next),
+                    status
+                );
                 assert_eq!(policy(), 0);
                 assert_ne!(finish_update(table.context, radio, 1), 0);
                 assert_eq!(finish_update(table.context, radio, 2), 0);
