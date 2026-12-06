@@ -465,6 +465,54 @@ fn failed_audio_and_expired_keypad_events_do_not_poison_the_sender() {
 }
 
 #[tokio::test]
+async fn inadmissible_rtp_endpoints_fail_before_starting_media() {
+    let local = "127.0.0.1:0".parse().unwrap();
+    let peer = std::net::UdpSocket::bind(local).unwrap();
+    let peer_address = peer.local_addr().unwrap();
+    let description = MediaDescription::parse(&sdp(
+        &format!("m=audio {} RTP/AVP 0", peer_address.port()),
+        "",
+    ))
+    .unwrap();
+    for address in ["127.0.0.1:0", "0.0.0.0:9000", "224.0.0.1:9000"] {
+        let invalid = MediaDescription {
+            remote: address.parse().unwrap(),
+            ..description.clone()
+        };
+        assert!(matches!(
+            RtpEndpoint::bind(local, invalid, 1, 0).await,
+            Err(MediaError::UnsupportedDescription)
+        ));
+    }
+    let unusable_mapping = MediaDescription {
+        send_payload: 128,
+        ..description.clone()
+    };
+    assert!(matches!(
+        RtpEndpoint::bind(local, unusable_mapping.clone(), 1, 0).await,
+        Err(MediaError::UnsupportedDescription)
+    ));
+    assert!(matches!(
+        RtpEndpoint::bind(peer_address, description.clone(), 1, 0).await,
+        Err(MediaError::Network)
+    ));
+
+    let different_family = MediaDescription {
+        remote: "[::1]:9000".parse().unwrap(),
+        ..description.clone()
+    };
+    for answer in [unusable_mapping, different_family] {
+        let early = RtpEndpoint::bind(local, description.clone(), 1, 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            early.select_answer(answer).await,
+            Err(MediaError::UnsupportedDescription)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn negotiated_udp_audio_preserves_receipt_floor_and_restarts_dtmf_on_answer() {
     use std::{net::UdpSocket, time::Duration};
     use webrtc_util::marshal::Marshal;
