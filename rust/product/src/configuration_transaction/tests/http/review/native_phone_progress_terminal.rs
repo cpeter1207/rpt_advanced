@@ -107,7 +107,7 @@ fn wire(socket: &UdpSocket, call: &Invite, method: &str) -> Option<String> {
     .then_some(msg)
 }
 
-fn marked(pcm: &[f32], hz: f64) -> bool {
+pub(super) fn marked(pcm: &[f32], hz: f64) -> bool {
     let mut count = 0;
     for block in pcm.chunks_exact(800) {
         let power: f64 = block.iter().map(|v| f64::from(*v).powi(2)).sum();
@@ -238,7 +238,7 @@ pub(in super::super) fn exercise(
     let uplink = caller.idle_rtp();
     caller.resume_audio_clock();
     let start = position();
-    caller.established_800hz(70);
+    caller.audio_800hz(70);
     let fresh_pcm = marked(&channel(&probes.dac, start, position()), 800.0);
     let mut hangup = hangup::Observation::default();
     hangup.request(client, station, active, terminator, socket, final_call);

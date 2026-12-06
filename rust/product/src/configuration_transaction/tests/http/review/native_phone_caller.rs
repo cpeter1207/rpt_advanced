@@ -485,8 +485,8 @@ impl<'a> Caller<'a> {
         }
     }
 
-    /// A post-answer marker distinct from the provisional 500 Hz fixture.
-    pub(super) fn established_800hz(&mut self, blocks: usize) {
+    /// A PCMU marker distinct from the 500 Hz fixture.
+    pub(super) fn audio_800hz(&mut self, blocks: usize) {
         let pcmu: [u8; 160] = std::array::from_fn(|i| if i % 10 < 5 { 0xa2 } else { 0x22 });
         for _ in 0..blocks {
             self.packet(0, false, self.timestamp, &pcmu);

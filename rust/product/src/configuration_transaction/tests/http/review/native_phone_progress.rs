@@ -16,6 +16,7 @@ pub(super) struct Observation {
     ringing: bool,
     ring_keyed: bool,
     original: bool,
+    resumed: bool,
     receive_only: bool,
     refused_ack: bool,
 }
@@ -23,11 +24,12 @@ pub(super) struct Observation {
 impl Observation {
     pub(super) fn verify(self) {
         eprintln!(
-            "PHONE_PROGRESS_CLOSED pre_ring_idle={} ringing={} ring_keyed={} original={} receive_only={} refused_ack={} withdrawal=true joined=true writer=true",
+            "PHONE_PROGRESS_CLOSED pre_ring_idle={} ringing={} ring_keyed={} original={} resumed={} receive_only={} refused_ack={} withdrawal=true joined=true writer=true",
             self.pre_ring_idle,
             self.ringing,
             self.ring_keyed,
             self.original,
+            self.resumed,
             self.receive_only,
             self.refused_ack
         );
@@ -46,6 +48,10 @@ impl Observation {
         assert!(
             self.ringing && self.ring_keyed && self.original,
             "actual 180 must key local ringback and original provisional RTP must replace it"
+        );
+        assert!(
+            self.resumed,
+            "fresh provisional RTP must rekey and resume after the observed quiet gap"
         );
     }
 }
@@ -182,6 +188,12 @@ impl Probes {
         );
         remote.audio(75, false);
         let original = sustained(&channel(&self.dac, first_rtp, position()), true);
+        let gap = Self::ready();
+        let resumed_rtp = position();
+        remote.resume_audio_clock();
+        remote.audio_800hz(75);
+        let resumed = terminal::marked(&channel(&self.dac, resumed_rtp, position()), 800.0)
+            && fs::read(&gap.ptt).unwrap()[gap.start..].contains(&b'1');
         // This socket was bound before the offer. Check every datagram accumulated since INVITE.
         media
             .set_read_timeout(Some(Duration::from_millis(100)))
@@ -209,6 +221,7 @@ impl Probes {
             ringing: ring,
             ring_keyed: keyed,
             original,
+            resumed,
             receive_only,
             refused_ack,
         }
