@@ -282,6 +282,57 @@ mod tests {
     }
 
     #[test]
+    fn asterisk_station_rejects_invalid_abi_requests_without_opening_a_channel() {
+        let mut request = ffi::rptadv_station_request_v1 {
+            struct_size: size_of::<ffi::rptadv_station_request_v1>() as u32,
+            abi_version: 1,
+            port_uuid: [0; 16],
+            candidate_identity: 1,
+            product: ptr::dangling(),
+            prepared: ptr::dangling(),
+        };
+        let invalid: [fn(&mut ffi::rptadv_station_request_v1); 5] = [
+            |request| request.struct_size = size_of::<u32>() as u32,
+            |request| request.abi_version = 0,
+            |request| request.candidate_identity = 0,
+            |request| request.product = ptr::null(),
+            |request| request.prepared = ptr::null(),
+        ];
+        let context = ptr::null_mut();
+        let mut out = ptr::dangling_mut();
+        let ops = &OPS.0;
+        let prepare = ops.prepare.unwrap();
+        let open = ops.open_prepared.unwrap();
+        let update = ops.stage_update.unwrap();
+        // SAFETY: readable request storage and output live through each synchronous
+        // call. Invalid ABI inputs fail before the provider or radio is accessed.
+        unsafe {
+            assert_eq!(prepare(context, &request, ptr::null_mut()), -1);
+            assert_eq!(prepare(context, ptr::null(), &mut out), -1);
+            assert!(out.is_null());
+            let unaligned = ptr::from_ref(&request).cast::<u8>().add(1).cast();
+            out = ptr::dangling_mut();
+            assert_eq!(prepare(context, unaligned, &mut out), -1);
+            assert!(out.is_null());
+            for change in invalid {
+                let original = request;
+                change(&mut request);
+                out = ptr::dangling_mut();
+                assert_eq!(prepare(context, &request, &mut out), -1);
+                assert!(out.is_null());
+                request = original;
+            }
+            assert_eq!(open(context, ptr::null(), 960, ptr::null_mut()), -1);
+            out = ptr::dangling_mut();
+            assert_eq!(open(context, ptr::null(), 960, &mut out), -1);
+            assert!(out.is_null());
+            assert_eq!(update(context, ptr::null_mut(), ptr::null()), -1);
+            assert_eq!(super::finish(context, ptr::null_mut(), 0), -1);
+            ops.release_plan.unwrap()(context, ptr::null_mut());
+        }
+    }
+
+    #[test]
     fn asterisk_services_retain_the_station_through_public_request_stage_and_safe_finish() {
         crate::fixture::reset();
         RELEASES.with(|value| value.set(0));
