@@ -247,3 +247,95 @@ fn configured_text_uses_installed_term_with_english_fallback() {
         "AUCUN LIEN"
     );
 }
+
+#[test]
+fn projected_empty_translation_can_silence_text_and_speech_while_preserving_morse() {
+    use super::{patterns::NativePattern, projection::LocalizedMessage};
+
+    let locale = "fr-CA".parse::<unic_langid::LanguageIdentifier>().unwrap();
+    let forms =
+        ["text", "tts", "morse"].map(|name| (name.to_owned(), NativePattern::parse("").unwrap()));
+    let message = LocalizedMessage {
+        locales: [(locale.clone(), forms.into())].into(),
+        bindings: Default::default(),
+    };
+    let (catalog, _) = MessageCatalog::load_from_catalog_dirs("fr-CA", &[], &[])
+        .unwrap()
+        .project_locales(&locale, &[("no-links".to_owned(), message)].into())
+        .unwrap();
+    let forms = catalog.format(&Message::NoLinks).unwrap();
+    assert_eq!(forms.text, "");
+    assert_eq!(forms.tts, "");
+    assert_eq!(forms.morse, "NO LINKS");
+}
+
+#[test]
+fn translated_announcement_renders_both_references_to_a_shared_label() {
+    let directories = TemporaryCatalogs::new();
+    fs::write(
+        directories.admin().join("fr-CA.ftl"),
+        "relay = RELAIS\neast = EST { relay }\nwest = OUEST { relay }\nno-links =\n    .text = { east } / { west }\n",
+    )
+    .unwrap();
+    let (catalog, _) = MessageCatalog::load_from_catalog_dirs("fr-CA", &[directories.admin()], &[])
+        .unwrap()
+        .project_locales(&"fr-CA".parse().unwrap(), &Default::default())
+        .unwrap();
+    let forms = catalog.format(&Message::NoLinks).unwrap();
+    assert_eq!(forms.text, "EST RELAIS / OUEST RELAIS");
+    assert_eq!(forms.tts, "No links");
+    assert_eq!(forms.morse, "NO LINKS");
+}
+
+#[test]
+fn unsupported_translation_function_restores_only_the_affected_package_form() {
+    let directories = TemporaryCatalogs::new();
+    fs::write(
+        directories.package().join("fr-CA.ftl"),
+        "no-links =\n    .text = AUCUN\n    .tts = Aucun lien\n",
+    )
+    .unwrap();
+    fs::write(
+        directories.admin().join("fr-CA.ftl"),
+        "no-links =\n    .text = AUCUN LIEN ACTIF\n    .tts = { DATETIME(0) }\n",
+    )
+    .unwrap();
+    let (catalog, _) = MessageCatalog::load_from_catalog_dirs(
+        "fr-CA",
+        &[directories.admin()],
+        &[directories.package()],
+    )
+    .unwrap()
+    .project_locales(&"fr-CA".parse().unwrap(), &Default::default())
+    .unwrap();
+    let forms = catalog.format(&Message::NoLinks).unwrap();
+    assert_eq!(forms.text, "AUCUN LIEN ACTIF");
+    assert_eq!(forms.tts, "Aucun lien");
+    assert_eq!(forms.morse, "NO LINKS");
+}
+
+#[test]
+fn unread_mailbox_announcements_select_plural_forms_in_each_language() {
+    let directories = TemporaryCatalogs::new();
+    fs::write(
+        directories.admin().join("fr-CA.ftl"),
+        "voice-unread =\n    .text = { $count ->\n        [one] { $callsign } a un message.\n       *[other] { $callsign } a { $count } messages.\n        }\n",
+    )
+    .unwrap();
+    let catalog =
+        MessageCatalog::load_from_catalog_dirs("fr-CA", &[directories.admin()], &[]).unwrap();
+    for (count, text, spoken) in [
+        (1, "K1ABC a un message.", "K1ABC has one new message."),
+        (3, "K1ABC a 3 messages.", "K1ABC has 3 new messages."),
+    ] {
+        let forms = catalog
+            .format(&Message::VoiceUnread {
+                callsign: "K1ABC",
+                count,
+            })
+            .unwrap();
+        assert_eq!(forms.text, text);
+        assert_eq!(forms.tts, spoken);
+        assert_eq!(forms.morse, spoken);
+    }
+}
