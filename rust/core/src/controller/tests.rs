@@ -4359,6 +4359,48 @@ fn a_stalled_station_id_uses_morse_after_its_synthesis_budget() {
 }
 
 #[test]
+fn operator_activity_cue_requires_a_silent_gap_and_a_renderable_frequency() {
+    let burst_ms = ActivityIndicatorSettings::TONE_MS;
+    let interval_ms = burst_ms + 1;
+    let max_hz = ActivityIndicatorSettings::MAX_FREQUENCY_HZ;
+    let controller = |interval_ms, frequency_hz| {
+        NodeController::new(
+            ControllerSettings {
+                activity_indicator: ActivityIndicatorSettings {
+                    interval_ms,
+                    frequency_hz,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+    };
+    for (interval, hz) in [
+        (u64::MAX / 48 + 1, max_hz),
+        (burst_ms, max_hz),
+        (interval_ms, 0),
+        (interval_ms, max_hz + 1),
+    ] {
+        assert!(controller(interval, hz).is_err(), "{interval} ms, {hz} Hz");
+    }
+
+    let (mut node, control) = controller(interval_ms, max_hz).unwrap();
+    let wait = control.begin_operator_work();
+    let mut period = vec![0.0; samples(interval_ms) as usize];
+    assert!(node.process_audio(false, false, &[], &mut period));
+    assert!(period.iter().all(|sample| *sample == 0.0));
+    assert!(node.process_audio(false, false, &[], &mut period));
+    let (burst, gap) = period.split_at(samples(burst_ms) as usize);
+    assert!(burst.iter().any(|sample| *sample != 0.0));
+    assert!(gap.iter().all(|sample| *sample == 0.0));
+    drop(wait);
+    assert!(!node.process_audio(false, false, &[], &mut period));
+}
+
+#[test]
 fn operator_activity_selects_timed_tone_keyed_silence_or_no_transmit() {
     use crate::config::{ActivityIndicatorMode, ActivityIndicatorSettings};
 
