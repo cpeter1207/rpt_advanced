@@ -753,6 +753,114 @@ fn equipment_round_trips_named_interfaces_and_each_physical_pin_family() {
 }
 
 #[test]
+fn port_fan_curves_replace_or_inherit_without_losing_independent_run_on_timing() {
+    use crate::config::resources::ResourceWarning;
+    use ResourceKind::*;
+
+    let point = |temperature: i32, duty: f64| json!({"temperature":temperature,"duty":duty});
+    let mut rows = [
+        (
+            10,
+            1,
+            Sensor,
+            "temp",
+            json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"temp1_input"}}),
+        ),
+        (
+            11,
+            1,
+            Output,
+            "blower",
+            json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"pwm1"}}),
+        ),
+        (
+            12,
+            1,
+            Fan,
+            "cooler",
+            json!({"enabled":true,"mode":"combined","output":"blower","temperature_sensor":"temp",
+            "temperature_curve":[point(30,0.25), point(45,1.0)]}),
+        ),
+        (13, 2, Fan, "cooler", json!({"timing":{"run_on_ms":5000}})),
+    ];
+    for (curve, accepted) in [
+        (json!([point(35, 0.5)]), false),
+        (json!([point(30, 0.5), point(45, 1.5)]), false),
+        (json!([point(35, 0.5), point(35, 1.0)]), false),
+        (json!([point(35, 0.5), point(40, 0.25)]), false),
+        (json!([point(35, 0.5), point(40, 0.5)]), true),
+    ] {
+        rows[3].4["temperature_curve"] = curve;
+        let views = projected(&rows).unwrap();
+        let port = &views[1];
+        let fan = &port.settings.fans[0];
+        assert_eq!(fan.run_on_ms, 5000);
+        assert_eq!(
+            fan.temperature_curve,
+            if accepted {
+                [(35.0, 0.5), (40.0, 0.5)]
+            } else {
+                [(30.0, 0.25), (45.0, 1.0)]
+            }
+        );
+        assert_eq!(
+            port.local[&identity(13)].contains_key("temperature_curve"),
+            accepted
+        );
+        assert_eq!(
+            port.warnings.iter().any(|w| w.resource.id == identity(13)
+                && w.warning == ResourceWarning::InvalidValue("temperature_curve")),
+            !accepted
+        );
+    }
+}
+
+#[test]
+fn switched_fan_requires_a_known_sensor_and_usable_temperature_thresholds() {
+    use ResourceKind::*;
+
+    let mut rows = [
+        (
+            10,
+            1,
+            Sensor,
+            "temp",
+            json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"temp1_input"}}),
+        ),
+        (11, 1, Output, "blower", gpio("2")),
+        (
+            12,
+            1,
+            Fan,
+            "cooler",
+            json!({"enabled":true,"mode":"temperature","output":"blower",
+            "temperature_sensor":"temp", "on_temperature":40, "off_temperature":35}),
+        ),
+        (13, 2, Fan, "cooler", json!({"off_temperature":40})),
+    ];
+    let accepted = projected(&rows).unwrap();
+    let fan = &accepted[1].settings.fans[0];
+    assert_eq!(
+        (fan.on_temperature, fan.off_temperature),
+        (Some(40.0), Some(40.0))
+    );
+    for invalid in [
+        json!({"temperature_sensor":"unregistered"}),
+        json!({"off_temperature":41}),
+    ] {
+        rows[3].4 = invalid;
+        assert_eq!(
+            projected(&rows).err(),
+            Some(EquipmentError::Relationship(ResourceBinding {
+                id: identity(13),
+                kind: Fan,
+                scope: owner(2),
+            }))
+        );
+    }
+}
+
+#[test]
 fn inherited_fan_claims_only_its_declared_sink() {
     use ResourceKind::*;
     let site_output: Row = (
