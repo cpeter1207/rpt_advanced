@@ -517,6 +517,23 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
     let edit = |method, path, condition, body| {
         client.send_as(method, path, condition, body, Some("alice"))
     };
+    let advertised = edit("GET", collection, None, None);
+    assert_eq!(advertised.code, 200, "{}", advertised.body);
+    assert_eq!(advertised.headers["content-type"], "application/hal+json");
+    let links = &advertised.body["_links"];
+    assert_eq!(links["self"]["href"], collection);
+    assert_eq!(links["up"]["href"], section);
+    assert_eq!(
+        links["rpt:member"],
+        json!({"href":format!("{collection}{{request}}/"),"templated":true})
+    );
+
+    let authored = Some(("If-Match", saved.headers["etag"].as_str()));
+    assert_eq!(edit("DELETE", &first, authored, None).code, 404);
+    assert_eq!(edit("PUT", &first, authored, Some(&draft)).code, 412);
+    assert!(runtime.preview_updates.lock().unwrap().is_empty());
+    assert_eq!(client.get(&section).headers["etag"], saved.headers["etag"]);
+
     assert_eq!(client.send("PUT", &first, fresh, Some(&draft)).code, 403);
     assert_eq!(edit("PUT", &first, None, Some(&draft)).code, 428);
     let applied = edit("PUT", &first, fresh, Some(&draft));
