@@ -277,6 +277,51 @@ fn trickle_dtls_dcep_and_opus_timing() {
 }
 
 #[test]
+fn driver_resolves_opus_only_on_an_audio_section_that_negotiated_it() {
+    use str0m::format::Codec;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for opus in [false, true] {
+                let now = Instant::now();
+                let endpoint = |enable_opus| {
+                    Rtc::builder()
+                        .set_rtp_mode(true)
+                        .clear_codecs()
+                        .enable_pcmu(true, false)
+                        .enable_opus(enable_opus, false)
+                        .enable_vp8(true)
+                        .build(now)
+                };
+                let mut caller = endpoint(true);
+                let mut receiver = endpoint(opus);
+                let mut change = caller.sdp_api();
+                let audio =
+                    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+                let video =
+                    change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+                let (offer, pending) = change.apply().unwrap();
+                let answer = receiver.sdp_api().accept_offer(offer).unwrap();
+                caller.sdp_api().accept_answer(pending, answer).unwrap();
+
+                for rtc in [caller, receiver] {
+                    let expected = rtc.codec_config().params().iter().find_map(|payload| {
+                        (opus && payload.spec().codec == Codec::Opus).then(|| payload.pt())
+                    });
+                    assert_eq!(expected.is_some(), opus);
+                    let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+                    let driver = webrtc::UdpDriver::new(rtc, socket).unwrap();
+                    assert_eq!(driver.opus_payload(audio), expected);
+                    assert_eq!(driver.opus_payload(video), None);
+                }
+            }
+        });
+}
+
+#[test]
 fn driver_exchanges_direct_ice_on_owned_udp_sockets() {
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
