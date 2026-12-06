@@ -413,6 +413,100 @@ fn registry_rejects_conflicting_identity_slots_and_owner_roles() {
 }
 
 #[test]
+fn named_registry_entries_require_their_declared_slot_kind_owner_and_unique_identity() {
+    use CandidateProblem::{DuplicateId, InvalidOwner, UnexpectedBinding};
+    use ResourceKind::{Device, Macro, Radio};
+
+    let ports = [(id(FIRST), PortKey::new(FIRST_KEY))];
+    let site_device = binding(SECTION, site(), Device);
+    let key = PortKey::new("interface");
+    let registry =
+        ResourceRegistry::with_members(id(SITE), &ports, &[], &[(site_device, key.clone())])
+            .unwrap();
+    assert_eq!(
+        registry.named_binding(site(), Device, &key),
+        Some(site_device)
+    );
+    assert_eq!(
+        ResourceRegistry::new(id(SITE), &ports, &[site_device]).unwrap_err(),
+        CandidateError {
+            resource: site_device,
+            problem: UnexpectedBinding
+        }
+    );
+
+    for (row, problem) in [
+        (binding(OTHER_SECTION, site(), Radio), InvalidOwner),
+        (binding(OTHER_SECTION, first(), Device), InvalidOwner),
+        (
+            binding(OTHER_SECTION, ResourceScope::Port(id(SECOND)), Macro),
+            InvalidOwner,
+        ),
+        (binding(SECTION, first(), Macro), DuplicateId),
+    ] {
+        let members = [(site_device, key.clone()), (row, PortKey::new("Net"))];
+        assert_eq!(
+            ResourceRegistry::with_members(id(SITE), &ports, &[], &members).unwrap_err(),
+            CandidateError {
+                resource: row,
+                problem
+            }
+        );
+    }
+}
+
+#[test]
+fn capturing_named_siblings_preserves_the_registered_key_and_uuid_pair() {
+    let first = binding(SECTION, site(), ResourceKind::Message);
+    let second = binding(OTHER_SECTION, site(), ResourceKind::Message);
+    let registry = ResourceRegistry::with_members(
+        id(SITE),
+        &[],
+        &[],
+        &[(first, PortKey::new("Net")), (second, PortKey::new("net"))],
+    )
+    .unwrap();
+    let document = |binding: ResourceBinding, key: &str, text: &str| {
+        serde_json::to_vec(
+            &json!({"id":binding.id.to_string(),"kind":"message","key":key,
+            "configuration":{"content":text}}),
+        )
+        .unwrap()
+    };
+    let first_json = document(first, "Net", "Net opening");
+    let second_json = document(second, "net", "Net closing");
+    let site_metadata = capture(site().metadata_binding(), SITE_JSON);
+    let candidate = ModularCandidate::assemble(
+        &registry,
+        &[
+            site_metadata,
+            capture(second, &second_json),
+            capture(first, &first_json),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        candidate.staged_member(first).unwrap().fields()["content"],
+        "Net opening"
+    );
+    assert_eq!(
+        candidate.staged_member(second).unwrap().fields()["content"],
+        "Net closing"
+    );
+
+    let renamed = document(first, "net", "Net opening");
+    let error = ModularCandidate::assemble(&registry, &[site_metadata, capture(first, &renamed)])
+        .unwrap_err();
+    assert_eq!(
+        error,
+        CandidateError {
+            resource: first,
+            problem: CandidateProblem::InvalidEnvelope("key")
+        }
+    );
+}
+
+#[test]
 fn capture_errors_are_structural_atomic_and_value_free() {
     use CandidateProblem::{Decode, InvalidEnvelope};
     use ResourceKind::{Echolink, Metadata, Radio};
