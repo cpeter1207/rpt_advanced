@@ -432,6 +432,52 @@ fn polite_id_observation_retains_its_deadline_without_a_pcm_start() {
 }
 
 #[test]
+fn pending_command_replies_stop_keying_when_superseded_or_past_the_polite_deadline() {
+    use super::super::TelemetryPhase;
+
+    let (mut planner, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let response = || {
+        PreparedMedia::new_stream(sequence_reader(&[0.25], false))
+            .unwrap()
+            .with_command_response()
+    };
+    let superseded = Arc::new(AtomicBool::new(false));
+    assert!(control.queue_prepared_status(response().with_delivery(
+        48,
+        PoliteDelivery {
+            maximum_wait_ms: 1,
+            ..Default::default()
+        }
+    )));
+    assert!(control.queue_prepared_status(response().cancel_when(Arc::clone(&superseded))));
+    planner.poll_status(0);
+    planner.expire_status(0, true, false, false, None, false);
+    assert!(planner.status_keys_before_audio(0));
+    let first = control.take_telemetry_observation().unwrap();
+    let second = control.take_telemetry_observation().unwrap();
+    assert_eq!(
+        (first.phase, second.phase),
+        (TelemetryPhase::Queued, TelemetryPhase::Queued)
+    );
+
+    superseded.store(true, Ordering::Release);
+    planner.expire_status(47, true, false, false, None, false);
+    assert!(planner.status_keys_before_audio(47));
+    planner.expire_status(48, true, false, false, None, false);
+    assert!(!planner.status_keys_before_audio(48));
+    planner.poll_status(48);
+    for (id, reason) in [(first.id, "polite_deadline"), (second.id, "cancelled")] {
+        let retired = control.take_telemetry_observation().unwrap();
+        assert_eq!(
+            (retired.id, retired.phase, retired.reason),
+            (id, TelemetryPhase::Cancelled, Some(reason))
+        );
+    }
+    assert!(control.take_telemetry_observation().is_none());
+    assert_eq!(control.reclaim().count(), 2);
+}
+
+#[test]
 fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
     use super::super::{ControllerSettings, CourtesySettings, NodeController, TelemetryPhase};
 
@@ -476,10 +522,30 @@ fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
     let private = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
         .unwrap()
         .with_display_text("unpublished voice menu")
-        .private_telemetry();
+        .private_telemetry()
+        .with_display_text("private prompt");
     assert!(control.queue_prepared_status(private));
     node.process_audio(false, false, &[], &mut audio);
     assert!(control.take_telemetry_observation().is_none());
+
+    let peer = crate::link::PeerSignals::new();
+    let reply = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
+        .unwrap()
+        .reply_to(Some(peer.reply_target()))
+        .with_display_text("peer reply");
+    assert!(control.queue_prepared_status(reply));
+    node.process_audio(false, false, &[], &mut audio);
+    for phase in [
+        TelemetryPhase::Queued,
+        TelemetryPhase::Started,
+        TelemetryPhase::Finished,
+    ] {
+        let observed = control.take_telemetry_observation().unwrap();
+        assert_eq!(
+            (observed.phase, observed.audience, observed.display_text()),
+            (phase, "originating_peer", None)
+        );
+    }
 }
 
 #[test]
