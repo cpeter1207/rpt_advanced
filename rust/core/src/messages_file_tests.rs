@@ -209,3 +209,41 @@ fn malformed_catalog_overlay_falls_back_with_one_useful_warning() {
     assert_eq!(catalog.format(&Message::NoLinks).unwrap().text, "NO LINKS");
     assert_eq!(catalog.translation_warnings(), &["catalog is malformed"]);
 }
+
+#[test]
+fn configured_text_uses_installed_term_with_english_fallback() {
+    use super::patterns::NativePattern;
+
+    let directories = TemporaryCatalogs::new();
+    fs::write(
+        directories.admin().join("en-US.ftl"),
+        "-relay-band = { $band }\nrelay-label =\n    .text = { -relay-band(band: \"UHF\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        directories.admin().join("fr-CA.ftl"),
+        "no-links =\n    .text = AUCUN LIEN\n",
+    )
+    .unwrap();
+    let definitions = Default::default();
+    let (catalog, _) = MessageCatalog::load_from_catalog_dirs("fr-CA", &[directories.admin()], &[])
+        .unwrap()
+        .project_locales(&"fr-CA".parse().unwrap(), &definitions)
+        .unwrap();
+    let fragment = catalog
+        .compile_text(
+            NativePattern::parse("Relay { relay-label.text }").unwrap(),
+            &Default::default(),
+            &definitions,
+        )
+        .unwrap();
+    assert!(fragment.bindings.is_empty());
+    let forms = catalog.format_text(&fragment, &Default::default()).unwrap();
+    assert_eq!(forms.text, "Relay UHF");
+    assert_eq!(forms.tts, "Relay UHF");
+    assert_eq!(forms.morse, "Relay UHF");
+    assert_eq!(
+        catalog.format(&Message::NoLinks).unwrap().text,
+        "AUCUN LIEN"
+    );
+}
