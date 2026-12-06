@@ -830,6 +830,55 @@ mod tests {
             assert!(WorkingFiles::provision(&path, id).is_err());
         }
     }
+
+    #[test]
+    fn first_selector_recovery_accepts_canonical_staging_residue() {
+        let fixture = Fixture::new();
+        let path = fixture.root.join("initial-selector");
+        directory(&path);
+        let id = new_identity().unwrap();
+        let interrupted = WorkingFiles::provision(&path, id).unwrap();
+        let editing = interrupted.try_edit().unwrap();
+        let residue = path.join(".immutable-0123456789abcdef0123456789abcdef");
+        write(&residue, b"abandoned selector bytes");
+        drop(editing);
+        drop(interrupted);
+
+        for name in [
+            ".immutable-maintenance-notes.txt",
+            ".immutable-0123456789abcdef0123456789abcdeF",
+        ] {
+            let note = path.join(name);
+            write(&note, b"operator notes");
+            assert!(matches!(
+                WorkingFiles::provision(&path, id),
+                Err(CaptureError::UnsafeFile)
+            ));
+            assert_eq!(std::fs::read(&note).unwrap(), b"operator notes");
+            assert_eq!(
+                std::fs::read(&residue).unwrap(),
+                b"abandoned selector bytes"
+            );
+            std::fs::remove_file(note).unwrap();
+        }
+
+        let resumed = WorkingFiles::provision(&path, id).unwrap();
+        let guard = resumed.try_edit().unwrap();
+        assert_eq!(guard.bootstrap_identity().unwrap(), Some(id));
+        assert_eq!(guard.read_state(64).unwrap(), None);
+        guard.replace_state(None, b"selected", 64).unwrap();
+        assert_eq!(guard.bootstrap_identity().unwrap(), None);
+        drop(guard);
+        drop(resumed);
+
+        let reopened = WorkingFiles::open(&path).unwrap();
+        assert_eq!(
+            reopened.try_edit().unwrap().read_state(64).unwrap(),
+            Some(b"selected".to_vec())
+        );
+        assert_eq!(std::fs::read(residue).unwrap(), b"abandoned selector bytes");
+    }
+
     #[test]
     fn provisioning_retains_the_anchored_directory_lease_through_first_selector() {
         let fixture = Fixture::new();
