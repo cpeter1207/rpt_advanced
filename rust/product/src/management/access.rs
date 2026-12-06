@@ -1419,6 +1419,102 @@ mod tests {
     }
 
     #[test]
+    fn browser_command_authority_keeps_operating_and_configuration_grants_separate() {
+        use rpt_advanced_core::{
+            command_language::{CommandSource, InvocationContext, prepare_runtime_action},
+            config::resources::candidate::ResourceScope,
+            runtime::{GenerationSettings, NodeHost, RuntimeGeneration},
+        };
+
+        let port = fresh().unwrap();
+        let other = fresh().unwrap();
+        let operator = AccountAuthority {
+            id: fresh().unwrap(),
+            username: "operator".into(),
+            managed: true,
+            enabled: true,
+            effective_grants: vec![Grant {
+                permission: Permission::RadioDtmf,
+                port: Some(port.to_string()),
+            }],
+        };
+        let access = Access::new(AccessProvisioning {
+            account_socket: "/run/fixture/accounts.sock".into(),
+            issuer: "https://fixture.local".into(),
+        });
+        let generation = RuntimeGeneration::prepare(
+            1,
+            GenerationSettings {
+                node: port.to_string(),
+                device: "fixture".into(),
+                receive_maximum: 480,
+                transmit_maximum: 480,
+                squelch_delay_ms: 0,
+                status_snapshot_interval_ms: 100,
+            },
+            (),
+            (),
+        )
+        .unwrap();
+        let mut host = NodeHost::new(generation);
+        let mut context = |authority: &AccountAuthority| InvocationContext {
+            owner: ResourceScope::Port(port),
+            generation: Arc::new(host.control().work().unwrap()),
+            requires_grant: false,
+            source: CommandSource::Management("operator".into()),
+            authorization: Some(access.command_authorization(
+                authority,
+                access.authority_revision(),
+                port,
+            )),
+        };
+        for (body, permission, site) in [
+            (
+                json!({"action":"phone_hangup"}),
+                Permission::LinkControl,
+                false,
+            ),
+            (
+                json!({"action":"message","message":"Testing","destination":"local"}),
+                Permission::PortConfiguration,
+                false,
+            ),
+            (
+                json!({"action":"set_telemetry_enabled","kind":"announcement","name":"net-id","enabled":true}),
+                Permission::AnnouncementManagement,
+                false,
+            ),
+            (
+                json!({"action":"set_telemetry_enabled","kind":"identifier","name":"net-id","enabled":true}),
+                Permission::PortConfiguration,
+                false,
+            ),
+            (
+                json!({"action":"reset_alarm","name":"door"}),
+                Permission::SiteAdministration,
+                true,
+            ),
+        ] {
+            let action = prepare_runtime_action(&body).unwrap();
+            assert!(action.admit(&context(&operator), false).is_err(), "{body}");
+            let mut permitted = operator.clone();
+            permitted.effective_grants.push(Grant {
+                permission,
+                port: Some(other.to_string()),
+            });
+            assert!(action.admit(&context(&permitted), false).is_err(), "{body}");
+            permitted.effective_grants.last_mut().unwrap().port = (!site).then(|| port.to_string());
+            assert!(action.admit(&context(&permitted), false).is_ok(), "{body}");
+        }
+        let status = prepare_runtime_action(&json!({"action":"link_status"})).unwrap();
+        let retained = context(&operator);
+        assert!(status.admit(&retained, false).is_ok());
+        access.revision.fetch_add(1, Ordering::Release);
+        assert!(status.admit(&retained, false).is_err());
+        assert!(status.admit(&context(&operator), false).is_ok());
+    }
+
+    #[test]
     fn uncertain_account_writes_invalidate_existing_authority() {
         let path = std::env::temp_dir().join(format!("rptadv-access-{}", fresh().unwrap()));
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
