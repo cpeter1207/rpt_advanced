@@ -28,6 +28,7 @@ fn authenticated_review_regressions() {
         "account-profile",
         "mailbox-plaintext-pin",
         "operation-contention",
+        "host-reload-lost-confirmation",
         "single-port-mode",
         "legacy-multiport-mode",
         "schemas",
@@ -382,6 +383,66 @@ fn legacy_multiport_mode(scenario: &mut Scenario<'_>) {
         let stored: Value = serde_json::from_slice(&fs::read(&working).unwrap()).unwrap();
         assert_eq!(stored["configuration"]["multiport"], true);
     });
+}
+
+fn host_reload_lost_confirmation(fixture: &Fixture) {
+    let key = KeyId::new("example").unwrap();
+    let runtime = Arc::new(RuntimeFixture::default());
+    runtime.hold.store(true, Ordering::Release);
+    let app = Coordinator::with_profile_inputs(
+        fixture.managed_store().unwrap(),
+        key.clone(),
+        "/api/v1",
+        Arc::clone(&runtime),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    let mut reload = app.host_reload();
+    reload.begin().unwrap();
+    assert_eq!(reload.begin(), Err(Fault::Conflict));
+    assert_eq!(reload.poll(), Ok(false));
+
+    let until = Instant::now() + Duration::from_secs(8);
+    let (revision, confirmation) = loop {
+        if let Some(pending) = runtime.terminal.lock().unwrap().take() {
+            break pending;
+        }
+        assert!(Instant::now() < until, "runtime never received the reload");
+        thread::sleep(Duration::from_millis(2));
+    };
+    drop(confirmation);
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let result = reload.poll();
+        if result != Ok(false) {
+            assert_eq!(result, Err(Fault::DurabilityUnknown));
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "reload never reported the lost confirmation"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(reload.poll(), Ok(true));
+    assert!(
+        runtime
+            .inhibit_history
+            .lock()
+            .unwrap()
+            .contains(&(Some(revision.clone()), Fault::DurabilityUnknown))
+    );
+    drop(app);
+    let files = WorkingFiles::open(&fixture.0).unwrap();
+    let guard = files.try_edit().unwrap();
+    let state = Transaction::new(&guard, LIMITS)
+        .with_write_key(&key)
+        .inspect()
+        .unwrap()
+        .state;
+    assert_eq!(state.desired.revision.as_str(), revision);
+    assert_eq!(state.activation, Activation::RecoveryRequired);
+    assert_eq!(state.last_known_good.unwrap().revision.as_str(), "first");
 }
 
 fn operation_contention(scenario: &mut Scenario<'_>) {
@@ -1616,6 +1677,7 @@ pub(super) fn run(
         "equipment-inventory" => scenario.serve(inputs(), |c, _| equipment_inventory::read(c)),
         "account-profile" => account_profile::run(&mut scenario),
         "operation-contention" => operation_contention(&mut scenario),
+        "host-reload-lost-confirmation" => host_reload_lost_confirmation(fixture),
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),
         "legacy-multiport-mode" => legacy_multiport_mode(&mut scenario),
         "schemas" => scenario.serve(inputs(), |c, _| schemas(c)),

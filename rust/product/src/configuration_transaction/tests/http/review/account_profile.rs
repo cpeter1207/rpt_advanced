@@ -621,6 +621,22 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         };
         let incoming_root = get_as_incoming("/api/v1/");
         assert_eq!((owner_root.code, incoming_root.code), (200, 200));
+        for username in [
+            "incoming".to_owned(),
+            format!("incoming+{OWNER}"),
+            format!("retired+{}", added.body["account_id"].as_str().unwrap()),
+        ] {
+            let denied = scenario.client.send_as_account(
+                "GET",
+                "/api/v1/",
+                None,
+                None,
+                Some("console-incoming"),
+                Some(&username),
+            );
+            assert_eq!(denied.code, 403, "{username}");
+            assert_eq!(denied.body["error"], "forbidden");
+        }
         assert_eq!(
             owner_root.body["permissions"],
             json!({
