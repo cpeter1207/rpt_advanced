@@ -86,14 +86,14 @@ Keep durable recordings in controller-owned storage with authenticated, scope-ch
 
 ## Node 524950 cutover
 
-During deployment of the new feature, manually associate existing mailbox **2742** with Linux account **asl3** on node **524950**. Preserve the mailbox number and PIN. Use the existing guarded configuration transaction to publish the association and confirm reverse-patch authentication. If the existing declaration is port-owned, move its registry binding to the site and re-seal the existing PIN hash for the site owner inside that transaction. Keep the previous configuration and credential versions available for rollback.
+The one-time manual cutover on node **524950** associated mailbox **2742** with Linux account **asl3**, preserving its number and PIN. The guarded configuration transaction moved the port-owned mailbox to the site and re-sealed its PIN hash. The cutover required confirmation of reverse-patch authentication with the existing PIN. Keep the pre-cutover configuration and credential versions available for rollback.
 
 ## Cutover procedure
 
 Keep the currently accepted configuration, sealed credentials, Linux account policy, and the service build available for rollback. Verify the selected revision, then handle each service during its approved cutover window.
 
 - On both nodes, the new controller builds and validates the radio-interface migration on its preflight path. Its first clean startup uses the ordinary guarded writer to publish the changed physical selectors. The accepted configuration uses `radio_interface` for the audio backend and `radio_interface_gpio` for GPIO signaling and equipment sources.
-- On 524950, mailbox 2742 is currently owned by a port. Start the cutover with `RPT_ADVANCED_CUTOVER_524950_MAILBOX_2742` set to the exact provisioned store UUID in a temporary systemd service drop-in. The guarded startup transaction moves the same mailbox ID to the site, binds it to the enrolled `asl3` account ID, and re-seals the current validated PIN hash to the new owner. Remove the drop-in after confirming the new configuration and testing the old PIN. Leave it unset on 524951.
+- The completed mailbox cutover on 524950 used the temporary store-bound systemd setting `RPT_ADVANCED_CUTOVER_524950_MAILBOX_2742`. The deployment procedure removed the drop-in after verification. Current builds load the migrated mailbox from the selected site configuration.
 - Compare updated effective interface, COS, and PTT settings to the pre-cutover readback. Verify physical pin and device assignments, credential configuration indicators, and the local service state before RF testing. Restore the pre-cutover selection before starting an earlier controller build during rollback.
 - On 524951, set the SA818 port’s TX Settle to at least 750 ms at cutover. The current port inherits 500 ms. Verify the first audio after a fresh key-up and a short transmission through the buffered playout path.
 - Optional retention belongs to the standalone service provisioning object. Set `voice_messaging.retention_days` to a positive number of days to expire unsaved recordings. Leave it unset or at zero to keep recordings until deleted.

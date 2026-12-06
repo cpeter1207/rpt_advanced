@@ -726,37 +726,7 @@ impl<R: Runtime> Backend<R> {
                 return Err(Fault::Unavailable);
             }
             let mut graph = Graph::selected(&selected.desired);
-            let mut credentials = Vec::new();
-            if let Some(expected) = std::env::var_os("RPT_ADVANCED_CUTOVER_524950_MAILBOX_2742") {
-                use rpt_advanced_core::management::patch::{PrivateChange, PrivateValue};
-                if expected.to_str() != Some(self.store.trusted.to_string().as_str()) {
-                    return Err(Fault::Invalid);
-                }
-                let access = self.access.as_ref().ok_or(Fault::Unavailable)?;
-                if let Some(id) =
-                    graph.migrate_asl3_mailbox(access.asl3_mailbox_cutover_owner()?)?
-                {
-                    let digest = selected
-                        .private
-                        .credentials()
-                        .map_err(|_| Fault::Unavailable)?
-                        .get(id, CredentialSlot::Pin)
-                        .ok_or(Fault::Unavailable)?;
-                    let digest =
-                        std::str::from_utf8(digest.expose_bytes()).map_err(|_| Fault::Storage)?;
-                    if !rpt_advanced_core::config::valid_mailbox_pin_hash(digest) {
-                        return Err(Fault::Invalid);
-                    }
-                    credentials.push(CredentialEdit {
-                        resource: id,
-                        slot: CredentialSlot::Pin,
-                        change: PrivateChange::Set(
-                            PrivateValue::from_string(digest).map_err(|_| Fault::Storage)?,
-                        ),
-                    });
-                }
-            }
-            if graph.migrate_radio_interface()? || !credentials.is_empty() {
+            if graph.migrate_radio_interface()? {
                 let revision = fresh()?;
                 let manifest = graph.manifest(revision)?;
                 let zone = crate::schedule_zone::capture();
@@ -764,7 +734,7 @@ impl<R: Runtime> Backend<R> {
                 let prepared = self.publish_graph(
                     (&tx, &selected),
                     (&graph, &manifest),
-                    &credentials,
+                    &[],
                     &progress,
                     zone.as_deref(),
                     || Ok(()),

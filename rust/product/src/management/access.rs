@@ -641,13 +641,6 @@ impl Access {
         self.browser_authority(principal)
     }
 
-    pub(super) fn asl3_mailbox_cutover_owner(&self) -> Result<Id, Fault> {
-        let authority: AccountAuthority =
-            serde_json::from_value(self.accounts(&json!({"op":"get","username":"asl3"}))?)
-                .map_err(|_| Fault::Unavailable)?;
-        Ok(authority.id)
-    }
-
     /// Resolve a current account identity from an authenticated mailbox owner.
     pub(crate) fn account_authority(&self, id: Id) -> Result<AccountAuthority, Fault> {
         serde_json::from_value(self.accounts(&json!({"op":"authority","id":id.to_string()}))?)

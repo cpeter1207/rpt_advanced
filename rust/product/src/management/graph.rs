@@ -351,57 +351,6 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
-    /// Preserve the exact legacy 2742 member during the expressly provisioned
-    /// node 524950 cutover. All other mailbox associations use account creation.
-    pub(super) fn migrate_asl3_mailbox(&mut self, owner: Id) -> Result<Option<Id>, Fault> {
-        let mut legacy = None;
-        for (id, key) in &self.members {
-            let row = &self.rows[id];
-            if row.binding.kind != Kind::Mailbox {
-                continue;
-            }
-            let mut data =
-                rptadv_json::decode_value(row.envelope.as_deref().ok_or(Fault::Storage)?)
-                    .map_err(|_| Fault::Storage)?;
-            let fields = data
-                .get_mut("configuration")
-                .and_then(Value::as_object_mut)
-                .ok_or(Fault::Storage)?;
-            let account = fields.get("owner_account").and_then(Value::as_str);
-            if key.as_str() != "2742" {
-                if account == Some(owner.to_string().as_str()) {
-                    return Err(Fault::Conflict);
-                }
-                continue;
-            }
-            if legacy.is_some() {
-                return Err(Fault::Conflict);
-            }
-            let result = if row.binding.scope == Scope::Site(self.site)
-                && account == Some(owner.to_string().as_str())
-            {
-                None
-            } else {
-                if account.is_some() {
-                    return Err(Fault::Conflict);
-                }
-                fields.insert("owner_account".into(), json!(owner.to_string()));
-                Some((row.binding, std::mem::take(fields)))
-            };
-            legacy = Some(result);
-        }
-        let Some((mut binding, fields)) = legacy.ok_or(Fault::Missing)? else {
-            return Ok(None);
-        };
-        binding.scope = Scope::Site(self.site);
-        self.rows
-            .get_mut(&binding.id)
-            .ok_or(Fault::Storage)?
-            .binding = binding;
-        self.replace(binding, fields)?;
-        Ok(Some(binding.id))
-    }
-
     /// Move pre-rename physical selectors into their new persisted vocabulary.
     pub fn migrate_radio_interface(&mut self) -> Result<bool, Fault> {
         let mut changes = Vec::new();
@@ -526,64 +475,6 @@ fn rename_radio_selectors(kind: Kind, fields: &mut Map<String, Value>) -> bool {
 #[cfg(test)]
 mod radio_interface_migration {
     use super::*;
-
-    #[test]
-    fn cutover_keeps_the_mailbox_id_and_moves_its_scope_only_once() {
-        let id = |tail| {
-            format!("00000000-0000-4000-8000-{tail:012}")
-                .parse::<Id>()
-                .unwrap()
-        };
-        let site = id(1);
-        let port = id(2);
-        let member = id(3);
-        let account = id(4);
-        let binding = Binding {
-            id: member,
-            scope: Scope::Port(port),
-            kind: Kind::Mailbox,
-        };
-        let mut graph = Graph {
-            site,
-            ports: vec![(port, PortKey::new("radio"))],
-            members: vec![(member, PortKey::new("2742"))],
-            rows: BTreeMap::from([(
-                member,
-                Row {
-                    binding,
-                    reference: None,
-                    envelope: Some(Cow::Owned(
-                        serde_json::to_vec(&json!({
-                            "id": member.to_string(), "kind": "mailbox", "key": "2742",
-                            "configuration": {"first_name": "Operator", "callsign": "N0CALL"}
-                        }))
-                        .unwrap(),
-                    )),
-                },
-            )]),
-        };
-        assert_eq!(graph.migrate_asl3_mailbox(account).unwrap(), Some(member));
-        assert_eq!(graph.migrate_asl3_mailbox(account).unwrap(), None);
-        assert_eq!(
-            graph.migrate_asl3_mailbox(id(5)).err(),
-            Some(Fault::Conflict)
-        );
-        assert!(graph.members(Scope::Port(port), Kind::Mailbox).is_empty());
-        assert_eq!(
-            graph.members(Scope::Site(site), Kind::Mailbox),
-            vec![member]
-        );
-        let changed = graph.changed();
-        assert_eq!(changed.len(), 1);
-        let migrated = rptadv_json::decode_value(changed[0].1).unwrap();
-        assert_eq!(migrated["key"], "2742");
-        assert_eq!(migrated["configuration"]["callsign"], "N0CALL");
-        assert_eq!(
-            migrated["configuration"]["owner_account"],
-            account.to_string()
-        );
-        assert!(migrated["configuration"].get("pin").is_none());
-    }
 
     #[test]
     fn radio_interface_migration_leaves_empty_registered_sections_unmaterialized() {
