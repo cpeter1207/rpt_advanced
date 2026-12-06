@@ -4594,6 +4594,23 @@ fn superseded_phone_dial_feedback_stays_silent_on_rf() {
         .controller
         .process_audio(false, false, &[], &mut audio);
     assert!(audio.iter().all(|&sample| sample == 0.0));
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let request = Arc::clone(&checks);
+    runtime
+        .queue_phone_dial_failure(PORT, 486, move || {
+            // The request remains current at admission and just before the first PCM render.
+            request.fetch_add(1, Ordering::Relaxed) < 2
+        })
+        .unwrap();
+    tx.acquire()
+        .unwrap()
+        .state()
+        .controller
+        .process_audio(false, false, &[], &mut audio);
+    assert!(checks.load(Ordering::Relaxed) >= 3);
+    assert!(audio.iter().all(|&sample| sample == 0.0));
+
     runtime
         .queue_phone_dial_failure(PORT, 486, || true)
         .unwrap();
