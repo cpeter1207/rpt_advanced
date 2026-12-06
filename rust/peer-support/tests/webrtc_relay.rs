@@ -488,6 +488,8 @@ mod rustls_lifecycle {
             client.poll(now),
             TurnPollRet::TcpClose { local_addr, remote_addr } if local_addr == local && remote_addr == remote
         ));
+        client.tcp_closed(local, remote, now);
+        assert!(client.poll_transmit(now).is_none());
         assert!(matches!(client.poll(now), TurnPollRet::Closed));
         assert!(client.relayed_addresses().next().is_none());
     }
@@ -587,6 +589,28 @@ mod rustls_lifecycle {
                 _ => panic!("expected TCP peer permission"),
             }
         });
+        // Keep this peer address reserved without a listener while coturn tries it.
+        let offline = tokio::net::TcpSocket::new_v4().unwrap();
+        offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let unavailable = offline.local_addr().unwrap();
+        client
+            .tcp_connect(unavailable, TurnTime::ZERO + start.elapsed())
+            .unwrap();
+        drive_until(&mut client, &mut control, start, |client, _| {
+            match client.poll_event()? {
+                TurnEvent::TcpConnectFailed(address) => {
+                    assert_eq!(address, unavailable);
+                    Some(())
+                }
+                event => panic!("expected the unavailable TCP peer, got {event:?}"),
+            }
+        });
+        assert!(client.have_permission(TCP, destination.ip()));
+        assert_eq!(
+            client.relayed_addresses().collect::<Vec<_>>(),
+            [(TCP, relay)]
+        );
+
         client
             .tcp_connect(destination, TurnTime::ZERO + start.elapsed())
             .unwrap();
