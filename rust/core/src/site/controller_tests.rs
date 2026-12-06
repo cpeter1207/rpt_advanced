@@ -134,9 +134,39 @@ fn site_reload_preserves_pulse_fan_alarm_and_measurement_state() {
     assert!(restored.alarms["high"].acknowledged);
     assert!(restored.transmit_inhibited);
     let unkeyed = BTreeMap::from([(node, false)]);
-    site.advance(1500, &readings, &unkeyed);
+    assert!(site.advance(1200, &readings, &unkeyed).is_empty());
+    site.retry_actuator_delivery(ResourceKind::Output, "relay");
+    assert_eq!(
+        site.advance(1201, &readings, &unkeyed),
+        [SiteEffect::Output {
+            name: "relay".into(),
+            on: true
+        }]
+    );
+    site.retry_actuator_delivery(ResourceKind::Fan, "cooling");
+    assert_eq!(
+        site.advance(1202, &readings, &unkeyed),
+        [SiteEffect::Fan {
+            name: "cooling".into(),
+            duty: 1.0
+        }]
+    );
+    assert!(site.advance(1203, &readings, &unkeyed).is_empty());
+    assert_eq!(
+        site.advance(1500, &readings, &unkeyed),
+        [SiteEffect::Output {
+            name: "relay".into(),
+            on: false
+        }]
+    );
     assert!(!site.snapshot(1500).outputs["relay"].requested_on);
-    site.advance(2100, &readings, &unkeyed);
+    assert_eq!(
+        site.advance(2100, &readings, &unkeyed),
+        [SiteEffect::Fan {
+            name: "cooling".into(),
+            duty: 0.0
+        }]
+    );
     assert_eq!(site.snapshot(2100).fans["cooling"].duty, 0.0);
 }
 
