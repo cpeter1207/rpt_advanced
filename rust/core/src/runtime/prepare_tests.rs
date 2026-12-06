@@ -434,6 +434,73 @@ fn empty_sources_are_skipped_and_receiver_and_peer_courtesy_are_owned() {
 }
 
 #[test]
+fn prepared_station_requests_the_courtesy_for_the_released_source() {
+    let courtesy = |key, body| (PORT, ResourceKind::Courtesy, key, body);
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[
+            (
+                PORT,
+                ResourceKind::RxSignaling,
+                "",
+                json!({"timing":{"kerchunk_max_ms":0}}),
+            ),
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"timing":{"courtesy_delay_ms":1}}),
+            ),
+            courtesy("local", json!({"input":"receiver","morse":{"text":"R"}})),
+            courtesy("browser", json!({"input":"webrtc","morse":{"text":"W"}})),
+            courtesy("generic", json!({"input":"link","morse":{"text":"L"}})),
+            courtesy(
+                "named",
+                json!({"input":"link","remote_node":"2000","morse":{"text":"P"}}),
+            ),
+            courtesy("empty", json!({"input":"link","remote_node":"3000"})),
+        ],
+    );
+    for (source, expected) in [
+        ("receiver", "local"),
+        ("webrtc", "browser"),
+        ("2000", "named"),
+        ("3000", "generic"),
+    ] {
+        let mut recipes = Vec::new();
+        let (mut station, mut control) = config
+            .prepare_station_controller(PORT.parse().unwrap(), 1, |_, key, _| {
+                recipes.push(key.to_owned());
+                Ok(recipes.len() - 1)
+            })
+            .unwrap();
+        match source {
+            "receiver" => {
+                station.process_audio(true, false, &[], &mut [0.25; 48]);
+            }
+            "webrtc" => {
+                let session = uuid::Uuid::from_u128(1);
+                station.update_webrtc_courtesy(session, false);
+                station.update_webrtc_courtesy(session, true);
+            }
+            peer => {
+                station.link_keyed(peer);
+                station.link_unkeyed(peer, "", false);
+            }
+        }
+        station.process_audio(false, false, &[], &mut [0.0; 96]);
+        let request = control
+            .take_message_request()
+            .expect("released source courtesy");
+        assert_eq!(
+            recipes[request.content_index.unwrap()],
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn unresolved_recurring_content_cannot_publish_and_a_valid_tail_prepares() {
     let good = (
         ResourceKind::Tail,
