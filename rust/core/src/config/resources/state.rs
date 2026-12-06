@@ -517,6 +517,48 @@ mod maintenance_tests {
     }
 
     #[test]
+    fn publication_journal_replays_only_distinct_changes_in_the_authorized_catalog() {
+        let port = "ports/27f0346b-a6c6-483a-a91e-b01ea8875d51";
+        let member = "20655f40-6524-4150-a912-e1e456f1268c";
+        let token = "A_3-".repeat(16);
+        let removed =
+            |path: String| json!({"path":path,"source_sha256":"44".repeat(32),"target":null});
+        let pointer = selected();
+        let mut wire = json!({
+            "format_version":1, "id":"11231232-0055-4675-a3c2-4e843b5192ef",
+            "store_uuid":pointer["store_uuid"], "desired":pointer["desired"],
+            "prior_state_sha256":"11".repeat(32), "source_working_sha256":"22".repeat(32),
+            "target_working_sha256":"33".repeat(32), "prune_directories":[],
+            "changes":[
+                removed(format!("site/inputs/new-{token}.json")),
+                removed(format!("{port}/inputs/{member}.json")),
+                removed(format!("{port}/alarms/new-temperature.json"))
+            ]
+        });
+        let decode =
+            |wire: &Value| PublicationJournal::decode(&serde_json::to_vec(wire).unwrap(), 3, 160);
+        let journal = decode(&wire).unwrap().value;
+        let encoded: Value = serde_json::from_slice(&journal.encode(3, 160).unwrap()).unwrap();
+        assert_eq!(encoded, wire);
+
+        for path in [
+            "site/inputs/new-.json".to_owned(),
+            format!("site/inputs/new-{token}x.json"),
+            "site/inputs/new-room.2.json".to_owned(),
+            "site//inputs/new-room.json".to_owned(),
+            format!("{port}/inputs/new-room.json"),
+            format!("{port}/inputs/{member}.json"),
+        ] {
+            let mut invalid = wire.clone();
+            invalid["changes"][0] = removed(path);
+            assert!(matches!(decode(&invalid), Err(InvalidState)));
+        }
+
+        wire["prune_directories"] = json!(["site/inputs"]);
+        assert!(matches!(decode(&wire), Err(InvalidState)));
+    }
+
+    #[test]
     fn publication_journal_validates_retired_port_order_and_replay_bounds() {
         let port = "ports/27f0346b-a6c6-483a-a91e-b01ea8875d51";
         let rx = format!("{port}/rx");
