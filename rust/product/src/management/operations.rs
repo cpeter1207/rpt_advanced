@@ -771,12 +771,7 @@ impl<R: Runtime> Backend<R> {
                         self.prepare_recovery(&tx, &selected, &body)?,
                     ))),
                     _ => {
-                        if selected.bookkeeping_fault
-                            || matches!(
-                                selected.status,
-                                StartupStatus::StorageFault | StartupStatus::SecretsUnavailable
-                            )
-                        {
+                        if selected.bookkeeping_fault {
                             return Err(Fault::Unavailable);
                         }
                         let grant = if body["action"]["action"] == "radio_maintenance" {

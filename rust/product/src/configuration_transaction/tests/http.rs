@@ -14,6 +14,8 @@ use rptadv_peer_support::https::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     process::{Command, Stdio},
     sync::{
@@ -23,6 +25,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(PartialEq, Eq)]
+enum WorkingEditPoint {
+    AfterPrepare,
+    BeforeFinalInspection,
+}
 
 #[derive(Default)]
 struct RuntimeFixture {
@@ -37,6 +45,7 @@ struct RuntimeFixture {
     rollback: AtomicBool,
     remove_key: AtomicBool,
     damage_working: Mutex<Option<std::path::PathBuf>>,
+    late_working_edit: Mutex<Option<(WorkingEditPoint, std::path::PathBuf)>>,
     fail_selector: AtomicBool,
     prepared_credentials: std::sync::atomic::AtomicUsize,
     final_inspections: std::sync::atomic::AtomicUsize,
@@ -62,6 +71,48 @@ struct RuntimeFixture {
     >,
     dispatched: std::sync::atomic::AtomicUsize,
 }
+
+impl RuntimeFixture {
+    fn write_late_working_edit(&self, point: WorkingEditPoint) {
+        let Some((_, path)) = self
+            .late_working_edit
+            .lock()
+            .unwrap()
+            .take_if(|(at, _)| *at == point)
+        else {
+            return;
+        };
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(
+                br#"{"kind":"macro","key":"late working edit","configuration":{"actions":[]}}"#,
+            )
+            .unwrap();
+    }
+
+    fn confirm_pending(&self) -> String {
+        let until = Instant::now() + Duration::from_secs(5);
+        let (revision, terminal) = loop {
+            if let Some(token) = self.terminal.lock().unwrap().take() {
+                break token;
+            }
+            assert!(
+                Instant::now() < until,
+                "runtime did not request confirmation"
+            );
+            thread::sleep(Duration::from_millis(2));
+        };
+        self.hold.store(false, Ordering::Release);
+        self.observed.lock().unwrap().active_revision = Some(revision.clone());
+        terminal.send(AdoptionOutcome::Confirmed).unwrap();
+        revision
+    }
+}
+
 impl Runtime for RuntimeFixture {
     fn supports_speech_model_uploads(&self) -> bool {
         true
@@ -136,6 +187,7 @@ impl Runtime for RuntimeFixture {
                 .ok_or(Fault::Invalid)?;
         }
         *self.prepared_domain.lock().unwrap() = Arc::downgrade(configuration.runtime());
+        self.write_late_working_edit(WorkingEditPoint::AfterPrepare);
         Ok(rev.to_owned())
     }
     fn prepare_credentials(
@@ -178,6 +230,7 @@ impl Runtime for RuntimeFixture {
         if let Some(path) = self.damage_working.lock().unwrap().take() {
             fs::rename(&path, path.with_file_name("test-held-working")).unwrap();
         }
+        self.write_late_working_edit(WorkingEditPoint::BeforeFinalInspection);
     }
     fn adopt(&self, revision: String) -> Adoption {
         self.adoptions.fetch_add(1, Ordering::AcqRel);
@@ -1478,17 +1531,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         assert_eq!(pending.code, 200);
         assert!(pending.body["status"]["active_revision"].is_null());
         assert_eq!(client.edit("POST", ports, Some(&add)).code, 409);
-        runtime.hold.store(false, Ordering::Release);
-        let until = Instant::now() + Duration::from_secs(5);
-        let (confirmed, terminal) = loop {
-            if let Some(token) = runtime.terminal.lock().unwrap().take() {
-                break token;
-            }
-            assert!(Instant::now() < until);
-            thread::sleep(Duration::from_millis(2));
-        };
-        runtime.observed.lock().unwrap().active_revision = Some(confirmed);
-        terminal.send(AdoptionOutcome::Confirmed).unwrap();
+        runtime.confirm_pending();
         client.ready();
         let port_id = port.trim_end_matches('/').rsplit('/').next().unwrap();
         for (scope, site_expected) in [
@@ -2189,6 +2232,23 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         fixture.put("working/site/metadata.json", changed.to_string().as_bytes());
         let dirty = client.get("/api/v1/status/");
         assert_eq!(dirty.body["status"]["storage"], "external_edit");
+        let apply = || {
+            json!({"configuration":{
+                "submitted":true, "action":{"action":"apply_configuration"},
+                "desired_etag":client.etag("/api/v1/status/desired/")
+            }})
+        };
+        let submit_apply = || {
+            client.send(
+                "PUT",
+                &new_probe(),
+                Some(("If-None-Match", "*")),
+                Some(&apply()),
+            )
+        };
+        let blocked = submit_apply();
+        assert_eq!(blocked.code, 409);
+        assert_eq!(blocked.body["error"], "conflict");
         let observed = dirty.body["status"]["working_fingerprint"]
             .as_str()
             .unwrap();
@@ -2241,6 +2301,53 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         )
         .unwrap();
         assert_eq!(disk["configuration"]["name"], "hand-edited");
+
+        let macro_dir = fixture.0.join("working/site/command/macros");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&macro_dir)
+            .unwrap();
+        let late = macro_dir.join("new-late-recovery.json");
+        let prior_active = runtime.observed().active_revision.unwrap();
+        let attempts = runtime.adoptions.load(Ordering::Acquire);
+        *runtime.late_working_edit.lock().unwrap() =
+            Some((WorkingEditPoint::AfterPrepare, late.clone()));
+        let rejected = submit_apply();
+        assert_eq!(
+            rejected.body["receipt"]["state"], "rejected",
+            "{}",
+            rejected.body
+        );
+        assert_eq!(
+            client.get("/api/v1/status/desired/").body["desired_revision"],
+            prior_active
+        );
+        assert!(late.is_file());
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), attempts);
+        fs::remove_file(&late).unwrap();
+
+        *runtime.late_working_edit.lock().unwrap() =
+            Some((WorkingEditPoint::BeforeFinalInspection, late.clone()));
+        let rename_site =
+            |name| json!([{"op":"replace","path":"/configuration/name","value":name}]);
+        let saved = client.edit(
+            "PATCH",
+            site,
+            Some(&rename_site("saved-before-external-edit")),
+        );
+        assert_eq!(saved.code, 503);
+        assert_eq!(saved.body["error"], "durability_unknown");
+        let status = client.get("/api/v1/status/").body["status"].clone();
+        assert_eq!(status["storage"], "external_edit");
+        assert_eq!(status["active_revision"], prior_active);
+        assert_ne!(status["desired_revision"], status["active_revision"]);
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), attempts);
+        assert!(late.is_file());
+        fs::remove_file(&late).unwrap();
+        assert_eq!(submit_apply().body["receipt"]["state"], "completed");
+        client.ready();
+
         let prior_active = runtime.observed().active_revision.unwrap();
         let attempts = runtime.adoptions.load(Ordering::Acquire);
         runtime.remove_key.store(true, Ordering::Release);
@@ -2269,7 +2376,6 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             failures.push("post-selector save adopted or hid a locked selection");
         }
         fixture_key_available(true);
-        let apply = || json!({"configuration":{"submitted":true,"action":{"action":"apply_configuration"},"desired_etag":client.etag("/api/v1/status/desired/")}});
         let attempts = runtime.adoptions.load(Ordering::Acquire);
         let attempt = new_probe();
         runtime.remove_key.store(true, Ordering::Release);
@@ -2286,6 +2392,9 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         {
             failures.push("explicit apply adopted or hid a locked selection");
         }
+        let blocked_apply = submit_apply();
+        assert_eq!(blocked_apply.code, 503);
+        assert_eq!(blocked_apply.body["error"], "unavailable");
         fixture_key_available(true);
         let working = fixture.0.join("working");
         let attempts = runtime.adoptions.load(Ordering::Acquire);
@@ -2308,6 +2417,13 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         {
             failures.push("explicit apply adopted or hid an unsafe working tree");
         }
+        let blocked_save = client.edit("PATCH", site, Some(&rename_site("unsafe-working")));
+        assert_eq!(blocked_save.code, 503);
+        assert_eq!(blocked_save.body["error"], "storage_fault");
+        let blocked_apply = submit_apply();
+        assert_eq!(blocked_apply.code, 503);
+        assert_eq!(blocked_apply.body["error"], "storage_fault");
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), attempts);
         fs::rename(working.with_file_name("test-held-working"), &working).unwrap();
         let recovered = client.send(
             "PUT",
@@ -2321,6 +2437,73 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             recovered.body
         );
         client.ready();
+
+        runtime.hold.store(true, Ordering::Release);
+        let saved = client.edit("PATCH", site, Some(&rename_site("bookkeeping-retry")));
+        assert_eq!(saved.code, 202, "{}", saved.body);
+        let state = fixture.0.join("state.json");
+        let held = fixture.0.join("test-held-selector");
+        fs::rename(&state, &held).unwrap();
+        let revision = runtime.confirm_pending();
+        assert_eq!(saved.body["desired_revision"], revision);
+        let until = Instant::now() + Duration::from_secs(5);
+        let inhibited = loop {
+            if runtime
+                .inhibit_history
+                .lock()
+                .unwrap()
+                .contains(&(Some(revision.clone()), Fault::DurabilityUnknown))
+            {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        fs::rename(&held, &state).unwrap();
+        assert!(
+            inhibited,
+            "failed bookkeeping did not inhibit the observed revision"
+        );
+        let status = client.get("/api/v1/status/").body["status"].clone();
+        assert_eq!(status["storage"], "storage_fault");
+        assert_eq!(status["historical_activation"], "pending");
+        assert_eq!(status["desired_revision"], revision);
+        assert_eq!(status["active_revision"], revision);
+
+        let reload = json!({"configuration":{
+            "submitted":true, "action":{"action":"reload_configuration"},
+            "desired_etag":client.etag("/api/v1/status/desired/"),
+            "working_fingerprint":status["working_fingerprint"]
+        }});
+        let refused = client.send(
+            "PUT",
+            &new_probe(),
+            Some(("If-None-Match", "*")),
+            Some(&reload),
+        );
+        assert_eq!(refused.code, 503);
+        assert_eq!(refused.body["error"], "storage_fault");
+        let command = json!({"configuration":{
+            "submitted":true, "targets":[SITE], "expected_active_revision":revision,
+            "action":{"action":"set_transmit_inhibit","enabled":true}
+        }});
+        let refused = client.send(
+            "PUT",
+            &new_probe(),
+            Some(("If-None-Match", "*")),
+            Some(&command),
+        );
+        assert_eq!(refused.code, 503);
+        assert_eq!(refused.body["error"], "unavailable");
+        assert_eq!(submit_apply().body["receipt"]["state"], "completed");
+        client.ready();
+        assert_eq!(
+            client.get("/api/v1/status/storage/").body["storage"],
+            "ready"
+        );
+
         let previous = runtime.observed().active_revision.unwrap();
         let before = runtime.inhibits.load(Ordering::Acquire);
         runtime.rollback.store(true, Ordering::Release);
@@ -2367,6 +2550,10 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             failures
                 .push("missing revision-specific inhibit after uncertain recovery selector rename");
         }
+        let blocked = submit_apply();
+        assert_eq!(blocked.code, 409);
+        assert_eq!(blocked.body["error"], "conflict");
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), attempts);
         assert!(failures.is_empty(), "{failures:?}");
         (frozen, effect)
     });

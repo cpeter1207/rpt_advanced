@@ -57,13 +57,8 @@ impl<R: Runtime> Backend<R> {
         if body["desired_etag"].as_str() != Some(&self.desired_validator(&snapshot)?) {
             return Err(Fault::PreconditionFailed);
         }
-        if selected.status == StartupStatus::StorageFault
-            || selected.bookkeeping_fault && body["action"]["action"] != "apply_configuration"
-        {
+        if selected.bookkeeping_fault && body["action"]["action"] != "apply_configuration" {
             return Err(Fault::Storage);
-        }
-        if selected.status == StartupStatus::SecretsUnavailable {
-            return Err(Fault::Unavailable);
         }
         let name = body["action"]["action"].as_str().ok_or(Fault::Invalid)?;
         if name == "apply_configuration" {
@@ -236,9 +231,7 @@ impl<R: Runtime> Backend<R> {
                     })?;
                 self.complete_publication(&tx, &receipt.desired, *save.compiled)?;
             } else {
-                if selected.status == StartupStatus::ExternalEdit
-                    || selected.state.journal.is_some()
-                {
+                if selected.status == StartupStatus::ExternalEdit {
                     return Err(Fault::Conflict);
                 }
                 self.runtime.prepare_credentials(

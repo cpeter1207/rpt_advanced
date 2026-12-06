@@ -718,11 +718,7 @@ impl<R: Runtime> Backend<R> {
                 })?;
             let tx = Transaction::new(&guard, self.store.limits).with_write_key(&self.key);
             let selected = tx.inspect()?;
-            if selected.status != StartupStatus::Ready
-                || selected.bookkeeping_fault
-                || selected.state.activation != Activation::Confirmed
-                || selected.state.journal.is_some()
-            {
+            if selected.status != StartupStatus::Ready || selected.bookkeeping_fault {
                 return Err(Fault::Unavailable);
             }
             let mut graph = Graph::selected(&selected.desired);
