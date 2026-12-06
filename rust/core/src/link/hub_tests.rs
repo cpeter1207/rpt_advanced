@@ -176,6 +176,53 @@ fn explicit_reconnect_resumes_only_a_matching_paused_permanent_retry() {
 }
 
 #[test]
+fn permanent_recovery_uses_group_ownership_when_another_peer_advertises_the_target() {
+    for grouped in [false, true] {
+        let mut hub = LinkManager::new("1000").unwrap();
+        let member = grouped.then(|| {
+            GroupMemberSelection::new(
+                "north",
+                std::num::NonZeroUsize::MIN,
+                crate::link::GroupSelection::new(),
+            )
+        });
+        hub.attach_member("2000", Mode::MONITOR, true, member)
+            .unwrap();
+        hub.attach("3000", Mode::TRANSCEIVE, false).unwrap();
+        let manual = if grouped {
+            &[][..]
+        } else {
+            &[("2000", Mode::MONITOR)][..]
+        };
+        assert_eq!(hub.manual_permanent_links().collect::<Vec<_>>(), manual);
+        assert_eq!(hub.active_permanent("2000", Mode::MONITOR), !grouped);
+
+        hub.end("2000");
+        assert!(!hub.active_permanent("2000", Mode::MONITOR));
+        hub.reclaim("2000", 10);
+        assert_eq!(hub.manual_permanent_links().collect::<Vec<_>>(), manual);
+        assert_eq!(hub.active_permanent("2000", Mode::MONITOR), !grouped);
+        let mut attempt = hub.take_retry(10).unwrap();
+        hub.update_topology("3000", b"L T2000").unwrap();
+        assert!(!hub.active_permanent("2000", Mode::MONITOR));
+        if !grouped {
+            assert_eq!(hub.publish_retry(&attempt), Err(AdmissionError::Loop));
+            hub.finish_retry(attempt, false, 10);
+            assert!(!hub.active_permanent("2000", Mode::MONITOR));
+            assert!(hub.take_retry(10_000).is_none());
+            hub.update_topology("3000", b"L T4000").unwrap();
+            assert!(hub.active_permanent("2000", Mode::MONITOR));
+            attempt = hub.take_retry(10_000).unwrap();
+        }
+        hub.publish_retry(&attempt).unwrap();
+        hub.finish_retry(attempt, true, 10_000);
+        assert_eq!(hub.attached_group_member("2000", "north"), grouped);
+        assert_eq!(hub.active_permanent("2000", Mode::MONITOR), !grouped);
+        assert_eq!(hub.manual_permanent_links().collect::<Vec<_>>(), manual);
+    }
+}
+
+#[test]
 fn ungrouped_permanent_recovery_only_satisfies_an_active_matching_link() {
     let mut hub = LinkManager::new("1000").unwrap();
     hub.retain_retry("2000", Mode::MONITOR, 1).unwrap();
