@@ -1394,11 +1394,9 @@ impl StatusProjection {
                         continue;
                     }
                     let api = &backend.api;
-                    let path = req.target.path();
-                    let Ok((route, _)) = api.lookup(path) else {
-                        req.respond(error_response(api, "/", "api", Fault::Missing, None));
-                        continue;
-                    };
+                    let rel = &req.target.path()[api.mount.len()..];
+                    // Coordinator::serve queues only literal status routes from this map.
+                    let route = &api.routes[rel];
                     let output = status.handle(&req, route, api, backend.boot);
                     if backend.stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -1410,7 +1408,6 @@ impl StatusProjection {
                         Ok(status::Output::Http(reply)) => req.respond(reply),
                         Ok(status::Output::Stream(stream)) => req.respond_status_stream(stream),
                         Err(fault) => {
-                            let rel = &path[api.mount.len()..];
                             let reply =
                                 error_response(api, rel, &route.profile, fault, Some(route));
                             req.respond(reply);
