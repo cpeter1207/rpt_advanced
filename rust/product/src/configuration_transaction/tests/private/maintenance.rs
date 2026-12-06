@@ -1893,6 +1893,22 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
     // A restart must use a receipt that still describes its own published
     // selector, immutable artifacts, and working-tree transition.
     let different_digest = "fe".repeat(32);
+    let reject = |pointer: &str, replacement: Value, context: &str| {
+        let mut edited = good.clone();
+        let field = edited.pointer_mut(pointer).unwrap();
+        assert_ne!(*field, replacement, "the fixture must change {context}");
+        *field = replacement;
+        let edited = serialize_receipt_fixture(&edited).expect("well-formed pending record");
+        dest.put("maintenance.json", &edited);
+        assert_eq!(
+            command(1, &request, None).unwrap()["maintenance"]["status"],
+            "invalid",
+            "{context}"
+        );
+        assert!(command(4, &request, None).is_err(), "{context}");
+        assert_eq!(fs::read(dest.0.join("state.json")).unwrap(), state_bytes);
+        assert_eq!(fs::read(&record_path).unwrap(), edited);
+    };
     for (pointer, replacement) in [
         (
             "/pending/restore/journal/path",
@@ -1903,6 +1919,8 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
             json!("manifests/unrelated.json"),
         ),
         ("/request/restore/observed", json!(different_digest)),
+        ("/request/restore/source", json!("")),
+        ("/request/restore/source", json!("a".repeat(4097))),
         ("/working/digest", json!(different_digest)),
         (
             "/pending/restore/target_working/digest",
@@ -1910,20 +1928,43 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
         ),
         ("/pending/restore/target_working/directories", json!([])),
     ] {
-        let mut edited = good.clone();
-        let field = edited.pointer_mut(pointer).unwrap();
-        assert_ne!(*field, replacement, "the fixture must change {pointer}");
-        *field = replacement;
-        let edited = serialize_receipt_fixture(&edited).expect("well-formed pending record");
-        dest.put("maintenance.json", &edited);
-        assert_eq!(
-            command(1, &request, None).unwrap()["maintenance"]["status"],
-            "invalid",
-            "{pointer}"
+        reject(pointer, replacement, pointer);
+    }
+
+    let embedded = |pointer: &str| -> Value {
+        serde_json::from_str(good.pointer(pointer).unwrap().as_str().unwrap()).unwrap()
+    };
+    let pending_document = "/pending/restore/pending_state";
+    let journal = "/pending/restore/journal/bytes";
+    let manifest = "/pending/restore/manifest/bytes";
+    // The embedded objects must describe the same transition. Legacy notes,
+    // different owners, or a different journal cannot be replayed as this one.
+    for (pointer, key, replacement) in [
+        (pending_document, "former_note", json!("pending pointer")),
+        (manifest, "former_note", json!("manifest")),
+        (journal, "former_note", json!("journal")),
+        (pending_document, "retained_recovery", json!([])),
+        (
+            journal,
+            "store_uuid",
+            json!("550e8400-e29b-41d4-a716-446655440000"),
+        ),
+        (journal, "prior_state_sha256", json!(different_digest)),
+        (journal, "id", json!("550e8400-e29b-41d4-a716-446655440000")),
+    ] {
+        let mut document = embedded(pointer);
+        assert_ne!(document[key], replacement);
+        document[key] = replacement;
+        reject(
+            pointer,
+            json!(document.to_string()),
+            &format!("{pointer}/{key}"),
         );
-        assert!(command(4, &request, None).is_err(), "{pointer}");
-        assert_eq!(fs::read(dest.0.join("state.json")).unwrap(), state_bytes);
-        assert_eq!(fs::read(&record_path).unwrap(), edited);
+    }
+    // Even a semantically identical export has different immutable bytes.
+    for pointer in [journal, manifest] {
+        let bytes = serde_json::to_string_pretty(&embedded(pointer)).unwrap();
+        reject(pointer, json!(bytes), &format!("{pointer} formatting"));
     }
     dest.put("maintenance.json", &good_bytes);
 
@@ -1981,6 +2022,24 @@ fn retain_resumes_before_pin_selection() {
     let pending = command(1, &fix3_request(&fixture), None).unwrap();
     assert_eq!(pending["maintenance"]["status"], "pending");
     assert_eq!(pending["state_sha256"], request["expected_state_sha256"]);
+
+    let state = fs::read(fixture.0.join("state.json")).unwrap();
+    let reservation = fs::read(fixture.0.join("maintenance.json")).unwrap();
+    let record: Value = serde_json::from_slice(&reservation).unwrap();
+    let pin = record["request"]["retain"]["pins"][0].clone();
+    let limit = rpt_advanced_core::config::resources::state::MAX_RETAINED_RECOVERY;
+    for count in [2, limit + 1] {
+        let mut invalid = record.clone();
+        invalid["request"]["retain"]["pins"] = json!(vec![pin.clone(); count]);
+        let bytes = serialize_receipt_fixture(&invalid).unwrap();
+        fixture.put("maintenance.json", &bytes);
+        let inspection = command(1, &fix3_request(&fixture), None).unwrap();
+        assert_eq!(inspection["maintenance"]["status"], "invalid");
+        assert!(command(6, &request, None).is_err());
+        assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), state);
+        assert_eq!(fs::read(fixture.0.join("maintenance.json")).unwrap(), bytes);
+    }
+    fixture.put("maintenance.json", &reservation);
 
     let resumed = command(6, &request, None).unwrap();
     expected.retained_recovery = vec![reference];
@@ -2426,6 +2485,19 @@ fn fix3_rotation_pointer_recovery_reauthenticates_delivered_keys() {
     let decoded = String::from_utf8(raw.clone()).unwrap();
     assert!(!decoded.contains("synthetic"));
     assert!(!raw.windows(32).any(|v| v == [9; 32] || v == [3; 32]));
+    let selected = fs::read(f.0.join("state.json")).unwrap();
+    let mut record: Value = serde_json::from_str(&decoded).unwrap();
+    let same_key = record["request"]["rotate"]["old_key"].clone();
+    record["request"]["rotate"]["new_key"] = same_key;
+    let invalid = serialize_receipt_fixture(&record).unwrap();
+    f.put("maintenance.json", &invalid);
+    let inspection = command(1, &fix3_request(&f), None).unwrap();
+    assert_eq!(inspection["maintenance"]["status"], "invalid");
+    assert!(command(5, &req, None).is_err());
+    assert_eq!(fs::read(f.0.join("state.json")).unwrap(), selected);
+    assert_eq!(fs::read(f.0.join("maintenance.json")).unwrap(), invalid);
+    f.put("maintenance.json", &raw);
+
     let path = std::path::PathBuf::from(std::env::var_os("CREDENTIALS_DIRECTORY").unwrap())
         .join("rpt-advanced.aead.alternate");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
