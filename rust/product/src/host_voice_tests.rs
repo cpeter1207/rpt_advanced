@@ -226,6 +226,42 @@ fn exercise_phone_ivr(edit_existing: bool) {
         host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
             .unwrap();
         let key = Source::Phone(source.clone());
+        if !edit_existing {
+            let replaced = host.voice.sessions[&key].prompt.clone().unwrap();
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+            assert!(!replaced.pending());
+            let exited = host.voice.sessions[&key].prompt.clone().unwrap();
+            host.voice_mode(LOCAL, Some(&reply), true, now.now_ms)
+                .unwrap();
+            assert!(!exited.pending());
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(!reply.phone_media_allowed());
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+
+            keypad(&mut host, &source, &mut now, "1#1#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Waiting(..)
+            ));
+            keypad(&mut host, &source, &mut now, "1#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Waiting(..)
+            ));
+            until(&mut host, &mut now, |host| {
+                matches!(host.voice.sessions[&key].stage, Stage::Inbox)
+            });
+            assert!(host.voice.sessions[&key].inbox.is_empty());
+            assert!(host.voice.sessions[&key].playing.is_none());
+
+            keypad(&mut host, &source, &mut now, "*0#*0#2#999#");
+            let missing_destination = &host.voice.sessions[&key];
+            assert!(matches!(missing_destination.stage, Stage::Menu));
+            assert!(missing_destination.followup.is_some());
+            assert!(store.list(mailbox, unix_ms()).unwrap().is_empty());
+        }
         let ready = |host: &Host| {
             host.voice
                 .sessions
@@ -563,7 +599,7 @@ fn exercise_phone_ivr(edit_existing: bool) {
             matches!(host.voice.sessions[&key].stage, Stage::Menu)
                 && store.list(mailbox, unix_ms()).unwrap().len() == MAX_MESSAGES
         });
-        let final_inbox = store.list(mailbox, unix_ms()).unwrap();
+        let mut final_inbox = store.list(mailbox, unix_ms()).unwrap();
         assert!(retained.iter().all(|entry| final_inbox.contains(entry)));
         assert!(
             final_inbox
@@ -572,9 +608,33 @@ fn exercise_phone_ivr(edit_existing: bool) {
         );
         assert!(!reply.phone_media_allowed());
 
+        if !edit_existing {
+            keypad(&mut host, &source, &mut now, "1#1#");
+            until(&mut host, &mut now, inbox);
+            let session = &host.voice.sessions[&key];
+            let stale = session.inbox[session.index].id;
+            keypad(&mut host, &source, &mut now, "9#");
+            let session = &host.voice.sessions[&key];
+            assert!(matches!(session.stage, Stage::Inbox));
+            assert_eq!(session.inbox[session.index].id, stale);
+            assert!(session.playing.is_none());
+
+            // The same mailbox can change through another reader while the phone retains a list.
+            store.delete(mailbox, stale, unix_ms()).unwrap();
+            final_inbox.retain(|entry| entry.id != stale);
+            keypad(&mut host, &source, &mut now, "1#");
+            until(&mut host, &mut now, |host| {
+                let session = &host.voice.sessions[&key];
+                matches!(session.stage, Stage::Menu) && session.followup.is_some()
+            });
+            assert!(host.voice.sessions[&key].playing.is_none());
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+            assert!(!reply.phone_media_allowed());
+        }
+
         keypad(&mut host, &source, &mut now, "2#100#");
         until(&mut host, &mut now, ready);
-        capture(&mut host, &mut now, 0.25, MAX_MESSAGES);
+        capture(&mut host, &mut now, 0.25, final_inbox.len());
         let draft = &host.voice.sessions[&key];
         assert!(matches!(draft.stage, Stage::Review(_)));
         let prompt = draft.prompt.clone().unwrap();
