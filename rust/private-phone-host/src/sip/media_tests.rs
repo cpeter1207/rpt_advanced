@@ -624,6 +624,71 @@ async fn rtp_keypad_maps_are_distinct_in_each_direction() {
 }
 
 #[tokio::test]
+async fn a_buffered_audio_handoff_requires_a_real_empty_observation() {
+    use std::{net::UdpSocket, time::Duration};
+    use webrtc_util::marshal::Marshal;
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut media = RtpEndpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        MediaDescription::parse(&sdp(
+            &format!("m=audio {} RTP/AVP 0", peer.local_addr().unwrap().port()),
+            "",
+        ))
+        .unwrap(),
+        7,
+        1,
+    )
+    .await
+    .unwrap();
+    let local = media.local_addr().unwrap();
+    let send_chunk = |sequence_number: u16| {
+        let mut wire = rtp::header::Header {
+            version: 2,
+            sequence_number,
+            timestamp: u32::from(sequence_number) * 160,
+            ssrc: 15,
+            ..Default::default()
+        }
+        .marshal()
+        .unwrap()
+        .to_vec();
+        wire.extend([0xff; 160]);
+        assert_eq!(peer.send_to(&wire, local).unwrap(), wire.len());
+    };
+    let mut output = [0; 160];
+    let inspect = |bytes: &[u8]| {
+        assert_eq!(bytes, &[0xff; 160]);
+        Ok(160)
+    };
+    send_chunk(0);
+    let first = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            media.socket.readable().await.unwrap();
+            if let Some(packet) = media.try_receive(&mut output, &inspect).unwrap() {
+                break packet;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(first.0, RtpEvent::Audio { sequence: 0, .. }));
+    let received_at = media.receipt_floor;
+
+    for sequence in 1..=65 {
+        send_chunk(sequence);
+    }
+    assert_eq!(media.discard_incoming(), Err(MediaError::Network));
+    assert_eq!(media.source, Some(15));
+    assert_eq!(media.receipt_floor, received_at);
+
+    media.discard_incoming().unwrap();
+    assert_eq!(media.source, None);
+    assert!(media.receipt_floor >= received_at);
+    assert!(media.try_receive(&mut output, &inspect).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn negotiated_udp_audio_preserves_receipt_floor_and_restarts_dtmf_on_answer() {
     use std::{net::UdpSocket, time::Duration};
     use webrtc_util::marshal::Marshal;
