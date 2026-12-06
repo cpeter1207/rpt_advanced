@@ -562,6 +562,56 @@ mod factory_seed_tests {
     use rpt_advanced_core::config::resources::candidate::{CapturedResource, ModularCandidate};
 
     #[test]
+    fn maintenance_descriptor_reports_size_and_request_errors() {
+        unsafe extern "C" fn collect(context: *mut c_void, text: *const c_char, len: usize) {
+            // SAFETY: run calls this sink synchronously with readable response bytes.
+            let response = unsafe { &mut *context.cast::<Vec<u8>>() };
+            response.extend_from_slice(unsafe { std::slice::from_raw_parts(text.cast(), len) });
+        }
+
+        let oversized = vec![b' '; 64 * 1024 + 1];
+        let unknown_operation =
+            br#"{"store_root":"/unused","store_uuid":"00000000-0000-4000-8000-000000000001"}"#;
+        let run = DESCRIPTOR.run.unwrap();
+        for (request, error) in [
+            (&b""[..], "limits"),
+            (oversized.as_slice(), "limits"),
+            (&br#"{"store_rooot":"/unused"}"#[..], "invalid_graph"),
+            (unknown_operation.as_slice(), "invalid_graph"),
+        ] {
+            let mut response = Vec::<u8>::new();
+            // SAFETY: the request and response buffer outlive the synchronous ABI call.
+            let status = unsafe {
+                run(
+                    0,
+                    request.as_ptr().cast(),
+                    request.len(),
+                    Some(collect),
+                    std::ptr::from_mut(&mut response).cast(),
+                )
+            };
+            assert_eq!(status, -1);
+            assert_eq!(
+                rptadv_json::decode_value(&response).unwrap(),
+                json!({"status":"failed","error":error})
+            );
+        }
+        // SAFETY: Same readable request span, with no response callback.
+        assert_eq!(
+            unsafe {
+                run(
+                    0,
+                    unknown_operation.as_ptr().cast(),
+                    unknown_operation.len(),
+                    None,
+                    std::ptr::null_mut(),
+                )
+            },
+            -1
+        );
+    }
+
+    #[test]
     fn seed_is_single_port_and_has_only_portable_site_configuration() {
         let id = |last| {
             format!("00000000-0000-4000-8000-{last:012}")
