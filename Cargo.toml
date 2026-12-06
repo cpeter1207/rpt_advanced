@@ -1,9 +1,13 @@
 [workspace]
 members = ["rust/core", "rust/json", "rust/product", "rust/asterisk", "rust/file-adapter", "rust/speech-adapter", "rust/control-asterisk-adapter", "rust/control-standalone-adapter", "rust/standalone", "rust/resolver-adapter", "rust/jitter-adapter", "rust/jitter-client", "rust/gpiod-adapter", "rust/hwmon-adapter", "rust/peer-support", "rust/store-maintenance", "rust/sip-adapter", "rust/private-phone-host", "rust/cli"]
 resolver = "3"
+exclude = ["rust/third_party/turn-client-rustls"]
 
 [workspace.package]
 edition = "2024"
 license = "GPL-2.0-or-later"
 rust-version = "1.88"
 version = "0.1.0-alpha25"
+
+[patch.crates-io]
+turn-client-rustls = { path = "rust/third_party/turn-client-rustls" }

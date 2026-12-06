@@ -2164,8 +2164,6 @@ dependencies = [
 [[package]]
 name = "turn-client-rustls"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb2cff58163c6dc31c4daae155581d974623cce39648b4c5cbe594d3cf5c137f"
 dependencies = [
  "rustls",
  "tracing",
