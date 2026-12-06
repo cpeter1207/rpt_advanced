@@ -608,8 +608,11 @@ async fn rejected_rtp_packets_leave_negotiated_audio_and_keypad_alive() {
 
     send(1, 160, 0, 87, &[0x99; 160]);
     tokio::time::timeout(Duration::from_secs(4), async {
-        while capture.original == 0 {
+        loop {
             read();
+            if capture.original != 0 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
