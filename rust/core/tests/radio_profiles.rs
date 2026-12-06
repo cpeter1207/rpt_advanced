@@ -1684,6 +1684,81 @@ fn active_tone_maps_keep_both_compatible_inherited_arrays_and_independent_siblin
 }
 
 #[test]
+fn invalid_port_dcs_codes_keep_the_site_decoder_and_apply_valid_encoder_polarity() {
+    use rpt_advanced_core::config::resources::{
+        ResourceWarning, candidate::CandidateWarning, profiles::radio::DigitalCode,
+    };
+
+    for invalid in ["125", "128I", "125X"] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::RxSignaling,
+                    Some(json!({"dcs":{"enabled":true,"code":"125I"}})),
+                ),
+                (
+                    false,
+                    Kind::TxSignaling,
+                    Some(json!({"dcs":{"enabled":true,"code":"047N"}})),
+                ),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    Some(json!({"dcs":{"code":invalid}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"dcs":{"code":"047I"}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let local_rx = profiles.local(id(5)).unwrap();
+                assert_eq!(
+                    profiles.warnings(),
+                    &[CandidateWarning {
+                        resource: local_rx.binding,
+                        warning: ResourceWarning::InvalidValue("code"),
+                    }]
+                );
+                assert!(
+                    local_rx
+                        .configuration
+                        .get("dcs")
+                        .and_then(|dcs| dcs.get("code"))
+                        .is_none()
+                );
+                let port = &profiles.port(id(2)).unwrap().signals;
+                assert!(port.rx.dcs.enabled && port.tx.dcs.enabled);
+                assert_eq!(
+                    port.rx.dcs.code,
+                    DigitalCode {
+                        code: 0o125,
+                        inverted: true
+                    }
+                );
+                assert_eq!(
+                    port.tx.dcs.code,
+                    DigitalCode {
+                        code: 0o47,
+                        inverted: true
+                    }
+                );
+                assert_eq!(
+                    profiles.site().signals.tx.dcs.code,
+                    DigitalCode {
+                        code: 0o47,
+                        inverted: false
+                    }
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn r1_both_tone_protocols_are_rejected_after_each_direction_inherits() {
     for kind in [Kind::RxSignaling, Kind::TxSignaling] {
         for (site, port) in [
