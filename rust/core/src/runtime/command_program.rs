@@ -642,3 +642,124 @@ impl<A: Send, C: Send> Runtime<A, C> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        command_language::prepare_runtime_action, runtime::aggregate_tests::command_runtime,
+        station_fixture::PORT,
+    };
+    use serde_json::json;
+
+    fn startup_runtime() -> Runtime<()> {
+        command_runtime(
+            json!({}),
+            &[
+                (
+                    "macro",
+                    "connect",
+                    json!({"actions":[{"action":"connect","parameter":"00200"}]}),
+                ),
+                (
+                    "event",
+                    "boot",
+                    json!({"start":{"at":"controller_start","macro":"connect"}}),
+                ),
+            ],
+        )
+    }
+
+    fn clock() -> RuntimeClock {
+        RuntimeClock {
+            now_ms: 1000,
+            wall_seconds: 100,
+            wall_subsecond_ms: 0,
+            civil: None,
+        }
+    }
+
+    fn finish_startup(runtime: &mut Runtime<()>) {
+        let Some((LinkEffect::Connect(attempt), receipt)) =
+            runtime.advance_commands(PORT, clock()).unwrap()
+        else {
+            panic!("startup dial");
+        };
+        assert_eq!(attempt.remote(), "00200");
+        runtime.node(PORT).unwrap().links().cancel_connect(attempt);
+        receipt.settle(true);
+        assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+        let node = runtime.node(PORT).unwrap();
+        let completion = node.take_command_completion().unwrap();
+        assert!(matches!(completion.source, CommandSource::Scheduler));
+        assert_eq!(completion.outcome, MacroOutcome::Completed);
+        assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+        assert!(
+            runtime
+                .node(PORT)
+                .unwrap()
+                .take_command_completion()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn full_command_queue_retries_startup_after_older_requests_finish() {
+        let mut runtime = startup_runtime();
+        let port = PORT.parse().unwrap();
+        let unknown =
+            prepare_runtime_action(&json!({"action":"call_macro","macro":"unknown"})).unwrap();
+        assert!(matches!(
+            runtime.management_action(port, "operator", &unknown, clock()),
+            Err(RuntimeError::Rejected)
+        ));
+
+        let unmatched =
+            prepare_runtime_action(&json!({"action":"execute_dtmf","digits":"123#"})).unwrap();
+        let mut pending = Vec::new();
+        for _ in 0..QUEUE_CAPACITY {
+            let (_, LinkEffect::CommandQueued(response)) = runtime
+                .management_action(port, "operator", &unmatched, clock())
+                .unwrap()
+            else {
+                panic!("queued management input");
+            };
+            pending.push(response);
+        }
+        assert!(matches!(
+            runtime.management_action(port, "operator", &unmatched, clock()),
+            Err(RuntimeError::Busy)
+        ));
+        for response in pending {
+            assert_eq!(response.outcome(), None);
+            assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+            assert_eq!(response.outcome(), Some(MacroOutcome::Completed));
+        }
+        finish_startup(&mut runtime);
+        assert!(runtime.stop(clock().now_ms));
+    }
+
+    #[test]
+    fn pending_startup_survives_an_unavailable_wall_clock_observation() {
+        let mut runtime = startup_runtime();
+        let unavailable = RuntimeClock {
+            wall_seconds: -1,
+            ..clock()
+        };
+        assert!(
+            runtime
+                .advance_commands(PORT, unavailable)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .node(PORT)
+                .unwrap()
+                .take_command_completion()
+                .is_none()
+        );
+        finish_startup(&mut runtime);
+        assert!(runtime.stop(clock().now_ms));
+    }
+}
