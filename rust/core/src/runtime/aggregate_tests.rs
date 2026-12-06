@@ -7764,6 +7764,75 @@ fn registered_receiver_holds_symbols_until_its_verified_target_selection_complet
 }
 
 #[test]
+fn lost_or_full_receiver_input_retires_the_pending_target_lookup() {
+    use crate::runtime::{dtmf::DigitEvent, links::LinkEffect};
+
+    let digit = DigitEvent::Digit {
+        digit: '5',
+        now_ms: 1002,
+    };
+    for (held, invalidating_event) in [(1, DigitEvent::Lost), (256, digit)] {
+        let mut runtime = command_runtime(json!({}), &[]);
+        let LinkEffect::VerifyCommandTarget(request) =
+            enter_mapping(&mut runtime, PORT, None, "*43000#", 1000).unwrap()
+        else {
+            panic!("receiver target lookup");
+        };
+        let links = runtime.node(PORT).unwrap().links();
+        let ticket = links.begin_command_selection(&request, 1001).unwrap();
+        assert!(links.begin_command_selection(&request, 1001).is_none());
+        for _ in 0..held {
+            assert!(runtime.digit(PORT, digit).is_none());
+        }
+        assert!(
+            runtime
+                .node(PORT)
+                .unwrap()
+                .links()
+                .command_selection_current(&request, &ticket, 1002)
+        );
+        assert!(runtime.digit(PORT, invalidating_event).is_none());
+        let links = runtime.node(PORT).unwrap().links();
+        assert!(!links.command_selection_current(&request, &ticket, 1002));
+        assert!(links.finish_command_selection(&request, &ticket).is_none());
+        assert!(matches!(
+            enter_mapping(&mut runtime, PORT, None, "*70#", 1003)
+                .unwrap()
+                .into_response(),
+            (LinkEffect::Telemetry(LinkAction::Status, None), true)
+        ));
+        assert!(runtime.stop(1004));
+    }
+}
+
+#[test]
+fn an_overlong_receiver_command_discards_its_valid_prefix_and_suffix() {
+    use crate::runtime::{dtmf::DigitEvent, links::LinkEffect};
+
+    let mut runtime = command_runtime(json!({"maximum_digits":3}), &[]);
+    for digit in "*700*70#".chars() {
+        assert!(
+            runtime
+                .digit(
+                    PORT,
+                    DigitEvent::Digit {
+                        digit,
+                        now_ms: 1000
+                    }
+                )
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        enter_mapping(&mut runtime, PORT, None, "*70#", 1001)
+            .unwrap()
+            .into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, None), true)
+    ));
+    assert!(runtime.stop(1002));
+}
+
+#[test]
 fn registered_receiver_replay_expiration_keeps_status_local() {
     use crate::{
         link::AdmissionError,
