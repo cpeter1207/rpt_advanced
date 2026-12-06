@@ -162,4 +162,63 @@ mod tests {
         control.isolate(false);
         assert!(!audio.suppress_public_rx(true, &[0.9]));
     }
+
+    #[test]
+    fn restarting_receiver_capture_excludes_unread_audio_from_the_stopped_recording() {
+        use crate::controller::{ControllerSettings, CourtesySettings, NodeController};
+        let (mut receiver, mut control) = NodeController::new(
+            ControllerSettings::default(),
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        control.set_voice_isolation(true);
+        control.start_voice_capture();
+        assert!(!receiver.public_qualified_rx(true, &[0.25, 0.5]));
+        control.stop_voice_capture();
+        assert!(!receiver.public_qualified_rx(false, &[]));
+
+        control.start_voice_capture();
+        assert!(!receiver.public_qualified_rx(true, &[-0.25, -0.5]));
+        assert!(!receiver.public_qualified_rx(false, &[]));
+        let mut samples = Vec::new();
+        assert!(matches!(
+            control.read_voice_capture(&mut samples, 2),
+            VoiceCaptureProgress::Complete
+        ));
+        assert_eq!(samples, [-0.25, -0.5]);
+        control.set_voice_isolation(false);
+        assert!(receiver.public_qualified_rx(true, &[0.75]));
+    }
+
+    #[test]
+    fn incomplete_receiver_recordings_fail_and_the_next_burst_can_be_captured() {
+        // Each callback contributes 20 ms of mono PCM at the station's 48 kHz sample rate.
+        let frame = [0.25; 960];
+        for (frames, recording_limit) in [(2, 960), (100, 96_000)] {
+            let (mut audio, mut control) = channel();
+            control.isolate(true);
+            control.start();
+            for _ in 0..frames {
+                assert!(audio.suppress_public_rx(true, &frame));
+            }
+            assert!(audio.suppress_public_rx(false, &[]));
+            let mut samples = Vec::new();
+            assert!(matches!(
+                control.drain(&mut samples, recording_limit),
+                VoiceCaptureProgress::Failed
+            ));
+
+            control.start();
+            assert!(audio.suppress_public_rx(true, &[-0.5]));
+            assert!(audio.suppress_public_rx(false, &[]));
+            samples.clear();
+            assert!(matches!(
+                control.drain(&mut samples, 1),
+                VoiceCaptureProgress::Complete
+            ));
+            assert_eq!(samples, [-0.5]);
+        }
+    }
 }
