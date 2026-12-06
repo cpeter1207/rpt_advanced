@@ -1339,4 +1339,97 @@ mod progress_tests {
             );
         });
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_g722_keeps_pcm_and_rtp_clocks_separate_after_local_reset() {
+        use webrtc_util::marshal::Unmarshal;
+
+        async fn receive(peer: &tokio::net::UdpSocket) -> (rtp::header::Header, Vec<u8>) {
+            let mut wire = [0; 2048];
+            let (length, _) =
+                tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut wire))
+                    .await
+                    .expect("timed-out receiving the negotiated RTP")
+                    .unwrap();
+            let mut payload = &wire[..length];
+            let header = rtp::header::Header::unmarshal(&mut payload).unwrap();
+            (header, payload.to_vec())
+        }
+
+        let (peer, family, host) = match tokio::net::UdpSocket::bind("[::1]:0").await {
+            Ok(peer) => (peer, "IP6", "::1"),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrNotAvailable
+                    || error.raw_os_error() == Some(libc::EAFNOSUPPORT) =>
+            {
+                let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                (peer, "IP4", "127.0.0.1")
+            }
+            Err(error) => panic!("private G.722 loopback bind failed: {error}"),
+        };
+        eprintln!("Testing incoming G.722 on {family} loopback");
+        let port = peer.local_addr().unwrap().port();
+        let offer = format!(
+            "v=0\r\no=peer 1 1 IN {family} {host}\r\ns=loopback\r\nc=IN {family} {host}\r\nt=0 0\r\n\
+             m=audio {port} RTP/AVP 9 101\r\na=rtpmap:9 G722/8000\r\n\
+             a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\n"
+        );
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: the native fixture loads the released jitter ABI.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let mut media = Media::new(offer.as_bytes(), 74, jitter, [20, 40, 80], &catalog)
+            .await
+            .unwrap();
+        assert_eq!((media.pcm_rate(), media.packet_frames()), (16_000, 320));
+        assert_eq!(media.packet_bytes(), 160);
+
+        // The host starts a transmit epoch before handing PCM to the encoder.
+        media.reset().unwrap();
+        let mut packet = [0; 160];
+        // SAFETY: the codec result is a sized C record with integer fields.
+        let mut encoded: abi::rptadv_codec_encode_result_v1 = unsafe { std::mem::zeroed() };
+        encoded.struct_size = size_of::<abi::rptadv_codec_encode_result_v1>() as u32;
+        assert_eq!(media.prepare(&[0.25; 320], &mut packet, 0, &mut encoded), 0);
+        let expired = media.elapsed_ms();
+        assert_eq!(media.send(&packet, 180, expired).unwrap(), 2);
+        media.reset().unwrap();
+
+        for (timestamp_ms, marker) in [(200, true), (220, false)] {
+            assert_eq!(media.prepare(&[0.25; 320], &mut packet, 0, &mut encoded), 0);
+            assert_eq!((encoded.source_frames, encoded.encoded_bytes), (320, 160));
+            let deadline = media.elapsed_ms() + 200;
+            loop {
+                match media.send(&packet, timestamp_ms, deadline).unwrap() {
+                    0 => break,
+                    1 => tokio::task::yield_now().await,
+                    result => panic!("fresh G.722 playback returned {result}"),
+                }
+            }
+            let (header, payload) = receive(&peer).await;
+            assert_eq!(header.payload_type, 9);
+            assert_eq!(header.timestamp, timestamp_ms * 8);
+            assert_eq!(header.marker, marker);
+            assert_eq!(payload, packet);
+        }
+
+        assert_eq!(media.send_digit(b'#'), 0);
+        let control = async {
+            loop {
+                // SAFETY: the result is a sized C record with integer fields.
+                let mut result = unsafe { std::mem::zeroed() };
+                // SAFETY: a null sink explicitly requests a control-only turn.
+                unsafe { media.read(0, std::ptr::null(), &mut result) }.unwrap();
+                tokio::task::yield_now().await;
+            }
+        };
+        let (header, payload) = tokio::select! {
+            packet = receive(&peer) => packet,
+            _ = control => unreachable!(),
+        };
+        assert_eq!(header.payload_type, 101);
+        assert!(header.marker);
+        assert_eq!(payload, [11, 12, 0, 160]);
+    }
 }

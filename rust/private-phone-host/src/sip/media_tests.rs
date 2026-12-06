@@ -204,6 +204,113 @@ fn audio_retry_is_identical_and_source_retirement_keeps_admitted_digits() {
     assert_eq!(body, &[11, 12, 0, 160]);
 }
 
+#[test]
+fn completed_keypad_reports_and_expired_audio_release_rtp_egress() {
+    use std::io::ErrorKind;
+    use webrtc_util::marshal::Unmarshal;
+
+    let mut egress = RtpEgress {
+        header: rtp::header::Header {
+            version: 2,
+            sequence_number: 10,
+            ssrc: 77,
+            ..Default::default()
+        },
+        wire: vec![0; 172].into_boxed_slice(),
+        pending: None,
+        epoch: 1,
+        digit: None,
+    };
+    assert_eq!(egress.begin_digit(b'#', 115, 8_000, 100), 0);
+    let mut reports = Vec::new();
+    for now in (100..=320).step_by(20) {
+        egress
+            .poll_digit(now, |wire| {
+                let mut payload = wire;
+                let header = rtp::header::Header::unmarshal(&mut payload).unwrap();
+                reports.push((header, <[u8; 4]>::try_from(payload).unwrap()));
+                Ok(wire.len())
+            })
+            .unwrap();
+        egress
+            .poll_digit(now + 1, |_| {
+                panic!("a keypad report was sent before its turn")
+            })
+            .unwrap();
+    }
+    assert_eq!(reports.len(), 12);
+    for (index, (header, payload)) in reports.iter().enumerate() {
+        assert_eq!(header.payload_type, 115);
+        assert_eq!(header.timestamp, 800);
+        assert_eq!(header.sequence_number, 10 + index as u16);
+        assert_eq!(header.marker, index == 0);
+        assert_eq!(payload[0], 11);
+        assert_eq!(payload[1], 12 | if index >= 9 { 0x80 } else { 0 });
+        assert_eq!(
+            u16::from_be_bytes([payload[2], payload[3]]),
+            (160 * (index as u16 + 1)).min(1_600)
+        );
+    }
+
+    egress
+        .poll_digit(369, |_| {
+            panic!("the final guard must not repeat an end report")
+        })
+        .unwrap();
+    assert_eq!(egress.begin_digit(b'1', 115, 8_000, 369), 1);
+    egress
+        .poll_digit(370, |_| panic!("releasing a completed digit must not send"))
+        .unwrap();
+    assert_eq!(egress.begin_digit(b'1', 115, 8_000, 370), 0);
+    egress
+        .poll_digit(370, |_| Err(ErrorKind::WouldBlock.into()))
+        .unwrap();
+    assert!(egress.pending.as_ref().is_some_and(|packet| !packet.audio));
+    egress
+        .poll_digit(820, |_| {
+            panic!("a deferred event past its deadline must not send")
+        })
+        .unwrap();
+    assert!(egress.digit.is_none());
+    assert!(egress.pending.is_none());
+
+    let late = TimedAudio {
+        payload: &[0xff; 160],
+        marker: true,
+        timestamp: 8_000,
+        deadline_ms: 900,
+        epoch: 1,
+    };
+    assert_eq!(
+        egress.send(late, 840, |_| Err(ErrorKind::WouldBlock.into())),
+        Ok(SendStatus::WouldBlock)
+    );
+    assert_eq!(
+        egress.send(late, 900, |_| panic!("obsolete audio must not reach UDP")),
+        Ok(SendStatus::Expired)
+    );
+    assert!(egress.pending.is_none());
+    let fresh = TimedAudio {
+        payload: &[0x80; 160],
+        timestamp: 8_160,
+        deadline_ms: 980,
+        epoch: egress.retire().unwrap(),
+        ..late
+    };
+    assert_eq!(
+        egress.send(fresh, 910, |wire| {
+            let mut payload = wire;
+            let header = rtp::header::Header::unmarshal(&mut payload).unwrap();
+            assert_eq!(header.sequence_number, 22);
+            assert_eq!(header.timestamp, fresh.timestamp);
+            assert!(header.marker);
+            assert_eq!(payload, fresh.payload);
+            Ok(wire.len())
+        }),
+        Ok(SendStatus::Sent)
+    );
+}
+
 #[tokio::test]
 async fn negotiated_udp_audio_preserves_receipt_floor_and_restarts_dtmf_on_answer() {
     use std::{net::UdpSocket, time::Duration};
