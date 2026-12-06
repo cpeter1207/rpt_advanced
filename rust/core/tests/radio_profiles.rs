@@ -935,6 +935,96 @@ fn site_serial_carrier_retains_named_pins_until_the_port_supplies_its_device() {
 }
 
 #[test]
+fn selected_port_devices_apply_shared_framing_without_changing_inherited_signals() {
+    use rpt_advanced_core::config::{
+        SiteBackend,
+        resources::profiles::{
+            devices::{EquipmentDevice, EquipmentDevices},
+            radio::{ParallelInput, ParallelOutput, Serial, SerialParity, SignalSource},
+        },
+    };
+    let serial = "/dev/ttyUSB1";
+    let parallel = "/dev/parport1";
+    let devices = EquipmentDevices::from([
+        (
+            (SiteBackend::Serial, serial.into()),
+            EquipmentDevice::Serial {
+                baud: 19200,
+                data_bits: 7,
+                parity: SerialParity::Odd,
+                stop_half_bits: 4,
+            },
+        ),
+        (
+            (SiteBackend::Parallel, parallel.into()),
+            EquipmentDevice::Parallel {
+                base_address: Some(632),
+            },
+        ),
+    ]);
+    with_port(
+        &[
+            (
+                false,
+                Kind::Interface,
+                Some(
+                    json!({"serial":{"device":"/dev/ttyUSB0"},"parallel":{"device":"/dev/parport0"}}),
+                ),
+            ),
+            (
+                false,
+                Kind::RxSignaling,
+                Some(json!({
+                    "squelch":{"source":"serial","pin":["CTS"],"inverted":true},
+                    "ctcss":{"enabled":true,"source":"parallel","pin":[12]}
+                })),
+            ),
+            (
+                false,
+                Kind::TxSignaling,
+                Some(json!({"ptt":{"source":"parallel","pin":[3]}})),
+            ),
+            (
+                true,
+                Kind::Interface,
+                Some(json!({"serial":{"device":serial},"parallel":{"device":parallel}})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate
+                .resolve_radio_profiles_with_devices(&devices, |a, b| a == b)
+                .unwrap();
+            assert!(profiles.warnings().is_empty());
+            let site = profiles.site();
+            let port = profiles.port(id(2)).unwrap();
+            let framing = |s: &Serial| (s.baud_rate, s.data_bits, s.parity, s.stop_bits);
+            assert_eq!(
+                framing(&site.interface.serial),
+                (9600, 8, SerialParity::None, 1.0)
+            );
+            assert_eq!(site.interface.parallel.base_address, 888);
+            assert_eq!(port.interface.serial.device.as_deref(), Some(serial));
+            assert_eq!(
+                framing(&port.interface.serial),
+                (19200, 7, SerialParity::Odd, 2.0)
+            );
+            assert_eq!(port.interface.parallel.device, parallel);
+            assert_eq!(port.interface.parallel.base_address, 632);
+            assert_eq!(port.signals, site.signals);
+            let carrier = &port.signals.rx.squelch.binding;
+            assert_eq!(carrier.source, SignalSource::Serial);
+            assert_eq!(carrier.serial_pins().collect::<Vec<_>>(), ["CTS"]);
+            assert!(carrier.inverted);
+            assert_eq!(port.interface.parallel.inputs[1], ParallelInput::Ctcss);
+            assert_eq!(
+                port.interface.parallel.outputs[1],
+                ParallelOutput::PushToTalk
+            );
+        },
+    );
+}
+
+#[test]
 fn enabled_ports_cannot_claim_the_same_exact_sound_card() {
     assert_shared_interface_conflict(
         json!({"audio":{"device_identifier":"shared ; serial"}}),
