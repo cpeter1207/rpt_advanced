@@ -766,4 +766,146 @@ mod tests {
         assert_eq!(malformed.events[0].start.warnings.len(), 1);
         assert!(malformed.local[&id(5)]["start"].get("warnings").is_none());
     }
+
+    fn utc_minute(minute: u8) -> crate::runtime::RuntimeClock {
+        crate::runtime::RuntimeClock {
+            wall_seconds: i64::from(minute) * 60,
+            now_ms: u64::from(minute) * 60_000,
+            wall_subsecond_ms: 0,
+            civil: None,
+        }
+    }
+    #[test]
+    fn invalid_port_identity_fields_preserve_the_site_window_name_and_replacement() {
+        use crate::config::resources::ResourceWarning;
+
+        let profiles = resolve(
+            json!({
+                "name":"Weekly net",
+                "start":{"at":"every day at 00:00 in UTC","macro":"notice"},
+                "end":{"at":"every day at 00:05 in UTC","macro":"notice"},
+                "replace_permanent":"first"
+            }),
+            json!({"name":"","replace_permanent":["second","second"]}),
+        )
+        .unwrap();
+        let event = &profiles.events[0];
+        assert_eq!(profiles.names[&id(5)], "Weekly net");
+        assert_eq!(
+            event.replace_permanent,
+            [(
+                ResourceBinding {
+                    id: id(6),
+                    scope: ResourceScope::Site(id(1)),
+                    kind: ResourceKind::PermanentGroup
+                },
+                PortKey::new("first")
+            )]
+        );
+        assert!(profiles.local[&id(5)].is_empty());
+        assert_eq!(profiles.warnings.len(), 2);
+        for field in ["name", "replace_permanent"] {
+            assert!(profiles.warnings.contains(&CandidateWarning {
+                resource: event.binding,
+                warning: ResourceWarning::InvalidValue(field),
+            }));
+        }
+    }
+
+    #[test]
+    fn port_end_override_closes_the_inherited_start_at_its_own_minute() {
+        use crate::{
+            command_language::MacroOutcome,
+            config::resources::ResourceWarning,
+            runtime::scheduler::{
+                BeginDecision, EventScheduler, EventWork, MacroAdmission, ReceiveActivity,
+            },
+        };
+
+        let profiles = resolve(
+            json!({
+                "start":{"at":"every day at 00:01 in UTC","macro":"notice"},
+                "end":{"at":"every day at 00:05 in UTC","macro":"notice"}
+            }),
+            json!({"start":false, "end":{"at":"every day at 00:02 in UTC","unexpected":1}}),
+        )
+        .unwrap();
+        let event = &profiles.events[0];
+        assert_eq!(
+            profiles.local[&id(5)],
+            *json!({"end":{"at":"every day at 00:02 in UTC"}})
+                .as_object()
+                .unwrap()
+        );
+        assert_eq!(profiles.warnings.len(), 2);
+        for warning in [
+            ResourceWarning::InvalidValue("start"),
+            ResourceWarning::UnknownField,
+        ] {
+            assert!(profiles.warnings.contains(&CandidateWarning {
+                resource: event.binding,
+                warning
+            }));
+        }
+
+        let mut scheduler = EventScheduler::from_profiles(1, &profiles, None).unwrap();
+        let idle = ReceiveActivity {
+            active: false,
+            last_active_ms: None,
+        };
+        scheduler.activate(utc_minute(0), idle).unwrap();
+        scheduler.observe(utc_minute(1), idle).unwrap();
+        let start = scheduler.offer().unwrap();
+        assert_eq!((start.kind, start.nominal), (EventWork::Start, 60));
+        assert!(scheduler.admission(&start, MacroAdmission::Queued));
+        assert_eq!(
+            scheduler.begin_at(&start, utc_minute(1), idle).unwrap(),
+            BeginDecision::Begin
+        );
+        assert!(scheduler.terminate(&start, MacroOutcome::Completed));
+        scheduler.observe(utc_minute(2), idle).unwrap();
+        let end = scheduler.offer().unwrap();
+        assert_eq!(
+            (end.kind, end.nominal, end.event, end.command.binding.id),
+            (EventWork::End, 120, id(5), id(3))
+        );
+    }
+
+    #[test]
+    fn clearing_replacements_allows_a_start_only_calendar_event() {
+        use crate::runtime::scheduler::{EventScheduler, EventWork, ReceiveActivity};
+
+        let site = json!({
+            "start":{"at":"every day at 00:01 in UTC","macro":"notice"},
+            "replace_permanent":"first"
+        });
+        assert!(matches!(
+            resolve(site.clone(), json!({})),
+            Err(EventError::Relationship)
+        ));
+        let profiles = resolve(site, json!({"replace_permanent":[]})).unwrap();
+        assert!(profiles.warnings.is_empty());
+        let event = &profiles.events[0];
+        assert!(event.replace_permanent.is_empty());
+        assert!(event.end.is_none());
+
+        let mut scheduler = EventScheduler::from_profiles(1, &profiles, None).unwrap();
+        let idle = ReceiveActivity {
+            active: false,
+            last_active_ms: None,
+        };
+        scheduler.activate(utc_minute(0), idle).unwrap();
+        assert!(scheduler.offer().is_none());
+        scheduler.observe(utc_minute(1), idle).unwrap();
+        let start = scheduler.offer().unwrap();
+        assert_eq!(
+            (
+                start.kind,
+                start.nominal,
+                start.event,
+                start.command.binding.id
+            ),
+            (EventWork::Start, 60, id(5), id(3))
+        );
+    }
 }
