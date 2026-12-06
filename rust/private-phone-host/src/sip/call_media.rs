@@ -1094,6 +1094,256 @@ mod progress_tests {
         time::{Duration, Instant},
     };
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct AudioOffer {
+        start: u64,
+        frames: usize,
+        epoch: u64,
+        born: u64,
+        original: bool,
+        audible: bool,
+    }
+
+    #[derive(Default)]
+    struct SourceCapture {
+        audio: Vec<AudioOffer>,
+        resets: u32,
+        gaps: u32,
+        digits: u32,
+        credit: usize,
+        overcredit: bool,
+    }
+
+    impl SourceCapture {
+        fn sink(&mut self) -> abi::rptadv_peer_source_sink_v1 {
+            use std::ffi::c_void;
+
+            unsafe extern "C" fn audio(
+                context: *mut c_void,
+                start: u64,
+                pcm: *const f32,
+                frames: usize,
+                concealed: u32,
+                birth: *const abi::rptadv_source_birth_v1,
+            ) -> usize {
+                // SAFETY: Media lends the capture context, PCM and receipt for this turn.
+                let capture = unsafe { &mut *context.cast::<SourceCapture>() };
+                let samples = unsafe { std::slice::from_raw_parts(pcm, frames) };
+                let birth = unsafe { &*birth };
+                capture.audio.push(AudioOffer {
+                    start,
+                    frames,
+                    epoch: birth.host_clock_epoch,
+                    born: birth.born_ns,
+                    original: concealed == 0,
+                    audible: samples.iter().any(|sample| sample.abs() > 0.01),
+                });
+                if capture.overcredit {
+                    frames + 1
+                } else {
+                    capture.credit.min(frames)
+                }
+            }
+
+            unsafe extern "C" fn discontinuity(context: *mut c_void) -> i32 {
+                unsafe { &mut *context.cast::<SourceCapture>() }.resets += 1;
+                0
+            }
+
+            unsafe extern "C" fn gap(context: *mut c_void, _: u64, frames: u32) -> u32 {
+                unsafe { &mut *context.cast::<SourceCapture>() }.gaps += frames;
+                frames
+            }
+
+            unsafe extern "C" fn digit(context: *mut c_void, _: u32) -> i32 {
+                unsafe { &mut *context.cast::<SourceCapture>() }.digits += 1;
+                0
+            }
+
+            abi::rptadv_peer_source_sink_v1 {
+                struct_size: size_of::<abi::rptadv_peer_source_sink_v1>() as u32,
+                abi_version: 1,
+                context: std::ptr::from_mut(self).cast(),
+                audio: None,
+                gap: Some(gap),
+                host_clock_epoch: 7,
+                reference_now_ns: crate::frontend::monotonic_ns(),
+                audio_timed: Some(audio),
+                source_discontinuity: Some(discontinuity),
+                digit: Some(digit),
+                source_adaptation: None,
+            }
+        }
+    }
+
+    async fn pcmu_source(
+        catalog: &CodecCatalog,
+        jitter: Arc<crate::JitterProvider>,
+    ) -> (UdpSocket, Media) {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let sdp = format!(
+            "v=0\r\no=caller 1 1 IN IP4 127.0.0.1\r\ns=pcmu\r\nc=IN IP4 127.0.0.1\r\n\
+             t=0 0\r\nm=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n"
+        );
+        let media = Media::new(sdp.as_bytes(), 74, jitter, [20, 40, 80], catalog)
+            .await
+            .unwrap();
+        (peer, media)
+    }
+
+    fn read_source(
+        media: &mut Media,
+        completion: u32,
+        sink: &abi::rptadv_peer_source_sink_v1,
+    ) -> (Result<(), MediaError>, u32, u32) {
+        // SAFETY: The capture and the complete owned sink and result records live
+        // through this synchronous call even when a case advertises an old prefix.
+        let mut output = unsafe { std::mem::zeroed() };
+        let result = unsafe { media.read(completion, sink, &mut output) };
+        (result, output.state, output.progress)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sip_source_retires_incompatible_sink_before_any_callback() {
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture provisions the released jitter adapter through the local SDK.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+
+        type Edit = fn(&mut abi::rptadv_peer_source_sink_v1);
+        let cases: [(&str, u32, Edit); 8] = [
+            ("unexpected completion", 1, |_| {}),
+            ("short digit prefix", 0, |sink| {
+                sink.struct_size = (DIGIT_TAIL_SIZE - 1) as u32
+            }),
+            ("unsupported ABI", 0, |sink| sink.abi_version = 2),
+            ("missing clock epoch", 0, |sink| sink.host_clock_epoch = 0),
+            ("missing timed PCM", 0, |sink| sink.audio_timed = None),
+            ("missing gap", 0, |sink| sink.gap = None),
+            ("missing digit", 0, |sink| sink.digit = None),
+            ("missing discontinuity", 0, |sink| {
+                sink.source_discontinuity = None
+            }),
+        ];
+        for (label, completion, edit) in cases {
+            let (_peer, mut media) = pcmu_source(&catalog, Arc::clone(&jitter)).await;
+            let mut capture = SourceCapture::default();
+            let mut sink = capture.sink();
+            edit(&mut sink);
+            assert_eq!(
+                read_source(&mut media, completion, &sink),
+                (Err(MediaError::SourceContract), 3, 0),
+                "{label}"
+            );
+
+            let valid = capture.sink();
+            assert_eq!(
+                read_source(&mut media, 0, &valid),
+                (Err(MediaError::SourceContract), 3, 0),
+                "{label}: terminal source accepted a new sink"
+            );
+            assert!(capture.audio.is_empty(), "{label}");
+            assert_eq!(
+                (capture.resets, capture.gaps, capture.digits),
+                (0, 0, 0),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sip_retained_pcm_retires_on_invalid_clock_or_credit() {
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            ChangedEpoch,
+            OldReference,
+            Overcredit,
+        }
+
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture provisions the released jitter adapter through the local SDK.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+
+        for fault in [Fault::ChangedEpoch, Fault::OldReference, Fault::Overcredit] {
+            let (peer, mut media) = pcmu_source(&catalog, Arc::clone(&jitter)).await;
+            let local = ("127.0.0.1", media.endpoint.local_addr().unwrap().port());
+            let mut packet = [0x99u8; 172];
+            packet[..2].copy_from_slice(&[0x80, 0]);
+            packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+            for sequence in 1..=4u16 {
+                packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+                packet[4..8].copy_from_slice(&(u32::from(sequence) * 160).to_be_bytes());
+                assert_eq!(peer.send_to(&packet, local).unwrap(), packet.len());
+            }
+
+            let mut capture = SourceCapture {
+                credit: 80,
+                ..Default::default()
+            };
+            let mut sink = capture.sink();
+            // The digit tail is a supported ABI prefix without source adaptation.
+            sink.struct_size = DIGIT_TAIL_SIZE as u32;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let progress = loop {
+                sink.reference_now_ns = crate::frontend::monotonic_ns();
+                let (status, state, progress) = read_source(&mut media, 0, &sink);
+                assert_eq!((status, state), (Ok(()), 1));
+                if !capture.audio.is_empty() {
+                    break progress;
+                }
+                assert!(Instant::now() < deadline, "native PCMU was not offered");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            };
+            let first = capture.audio[0];
+            assert_eq!((progress, first.frames, first.epoch), (2, 160, 7));
+            assert!(first.original && first.audible && first.born > 0);
+            assert_eq!((capture.resets, capture.gaps, capture.digits), (1, 0, 0));
+            assert_eq!(media.emitted_end, Some(first.start + 80));
+
+            sink.reference_now_ns = crate::frontend::monotonic_ns();
+            match fault {
+                Fault::ChangedEpoch => sink.host_clock_epoch += 1,
+                Fault::OldReference => sink.reference_now_ns = first.born - 1,
+                Fault::Overcredit => capture.overcredit = true,
+            }
+            assert_eq!(
+                read_source(&mut media, 0, &sink),
+                (Err(MediaError::SourceContract), 3, 0),
+                "{fault:?}"
+            );
+            if matches!(fault, Fault::Overcredit) {
+                assert_eq!(
+                    capture.audio.as_slice(),
+                    &[
+                        first,
+                        AudioOffer {
+                            start: first.start + 80,
+                            frames: 80,
+                            ..first
+                        }
+                    ]
+                );
+            } else {
+                assert_eq!(capture.audio.as_slice(), &[first]);
+            }
+            assert_eq!(media.emitted_end, Some(first.start + 80));
+
+            let offers = capture.audio.len();
+            capture.overcredit = false;
+            let valid = capture.sink();
+            assert_eq!(
+                read_source(&mut media, 0, &valid),
+                (Err(MediaError::SourceContract), 3, 0)
+            );
+            assert_eq!(capture.audio.len(), offers);
+            assert_eq!((capture.resets, capture.gaps, capture.digits), (1, 0, 0));
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn partial_ilbc_loss_keeps_its_gap_until_the_consumer_accepts_it() {
         #[derive(Default)]
