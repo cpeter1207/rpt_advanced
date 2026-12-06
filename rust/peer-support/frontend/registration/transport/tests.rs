@@ -190,33 +190,96 @@ fn tls_transport_checks_the_remaining_budget_for_read_write_and_flush() {
 
 #[test]
 fn frontend_remains_pinned_until_the_last_system_resolver_exits() {
+    const CHILD: &str = "RPTADV_TEST_SYSTEM_RESOLVER_CHILD";
+    // The shared resolver belongs to this test process alone.
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::frontend_remains_pinned_until_the_last_system_resolver_exits"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed;"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+
+    let budget = Duration::from_secs(12);
+    let resolve = |port| {
+        let netloc = format!("localhost:{port}");
+        let deadline = Instant::now() + budget;
+        let addresses = resolve_registration(
+            &netloc,
+            || deadline.saturating_duration_since(Instant::now()),
+            |host| system_addresses(host, deadline),
+        )
+        .unwrap();
+        assert!(!addresses.is_empty());
+        assert!(
+            addresses
+                .iter()
+                .all(|address| address.ip().is_loopback() && address.port() == port)
+        );
+        RESOLVER
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            ._thread
+            .thread()
+            .id()
+    };
+    let drain = || {
+        let deadline = Instant::now() + budget;
+        while !drain_resolver() {
+            assert!(Instant::now() < deadline, "system resolver did not drain");
+            thread::yield_now();
+        }
+    };
+
+    let first_worker = resolve(443);
+    assert_eq!(resolve(8443), first_worker);
+    drain();
+
     let (entered, ready) = mpsc::sync_channel(1);
     let (release, held) = mpsc::sync_channel(1);
-    let mut resolver = Resolver {
-        active: Some(
-            DnsWorker::start(move |_| {
-                entered.send(()).unwrap();
-                held.recv_timeout(Duration::from_secs(5)).unwrap();
-                Ok(Vec::new())
-            })
-            .unwrap(),
-        ),
-        retiring: None,
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let reply = resolver
-        .active
-        .as_ref()
-        .unwrap()
-        .submit("isolated.invalid:443", deadline)
-        .unwrap();
-    ready.recv_timeout(Duration::from_secs(5)).unwrap();
-    let held_while_busy = !resolver.drain();
+    let worker = DnsWorker::start(move |_| {
+        entered.send(()).unwrap();
+        held.recv_timeout(budget).unwrap();
+        Ok(Vec::new())
+    })
+    .unwrap();
+    let deadline = Instant::now() + budget;
+    let reply = worker.submit("localhost:443", deadline).unwrap();
+    RESOLVER.lock().unwrap().active = Some(worker);
+
+    ready.recv_timeout(budget).unwrap();
+    assert!(!drain_resolver());
+    assert_eq!(
+        system_addresses("localhost:8443", deadline)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
     release.send(()).unwrap();
-    assert!(receive_addresses(reply, deadline).is_ok());
-    while !resolver.drain() {
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
-    assert!(held_while_busy);
+    assert!(receive_addresses(reply, deadline).unwrap().is_empty());
+    drain();
+
+    assert_ne!(resolve(443), first_worker);
+    drain();
 }
