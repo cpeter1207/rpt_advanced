@@ -390,6 +390,7 @@ mod tests {
                 let context = table.context;
                 let mut observed: abi::UrpAstSiteSnapshot = std::mem::zeroed();
                 (*a.cast::<RadioHandle>()).active = Some(active);
+                check_feedback(table, a, b);
                 assert_eq!(bind(context, a, 1, ptr::null()), -1);
                 assert_eq!(publish(context, a, 1, ptr::null()), -1);
                 assert_eq!(snapshot(context, a, 1, ptr::null_mut()), -1);
@@ -458,6 +459,67 @@ mod tests {
             assert_eq!(physical_refs(), 0);
         }
     }
+    unsafe fn check_feedback(
+        table: &abi::rptadv_host_services_v11,
+        active: *mut c_void,
+        dormant: *mut c_void,
+    ) {
+        unsafe extern "C" fn publish(_: *mut c_void, _: *const abi::UrpRadioFeedback) {}
+
+        let control = table.radio_control.unwrap();
+        let invoke = |radio, request| {
+            // SAFETY: the fixture owns the two handles and the full borrowed control record.
+            unsafe { control(table.context, radio, request, None, ptr::null_mut()) }
+        };
+        // SAFETY: zero is valid for the scalar and nullable fields of this ABI wrapper.
+        let mut binding: abi::rptadv_radio_feedback_binding_v1 = unsafe { std::mem::zeroed() };
+        binding.request.struct_size = size_of_val(&binding) as u32;
+        binding.request.abi_version = 1;
+        binding.request.operation = abi::RPTADV_RADIO_CONTROL_BIND_FEEDBACK;
+        binding.port.struct_size = size_of_val(&binding.port) as u32;
+        binding.port.abi_version = abi::URP_RADIO_FEEDBACK_ABI_VERSION;
+        binding.port.publish = Some(publish);
+
+        let mut short = binding;
+        short.request.struct_size -= 4;
+        let mut reserved = binding;
+        reserved.reserved = 1;
+        let mut old_port = binding;
+        old_port.port.abi_version += 1;
+        for mut invalid in [short, reserved, old_port] {
+            assert_eq!(invoke(dormant, ptr::from_mut(&mut invalid).cast()), -1);
+            assert_eq!(invalid.accepted_abi_version, 0);
+        }
+        assert_eq!(invoke(active, ptr::from_mut(&mut binding).cast()), -1);
+        assert_eq!(invoke(dormant, ptr::from_mut(&mut binding).cast()), 0);
+        assert_eq!(binding.accepted_abi_version, 1);
+        assert_eq!(invoke(dormant, ptr::from_mut(&mut binding).cast()), -1);
+
+        // SAFETY: this separate status wrapper also contains only scalars and nullable fields.
+        let mut status: abi::rptadv_radio_physical_status_v1 = unsafe { std::mem::zeroed() };
+        status.request.struct_size = size_of_val(&status) as u32;
+        status.request.abi_version = 1;
+        status.request.operation = abi::RPTADV_RADIO_CONTROL_PHYSICAL_STATUS;
+        status.status.struct_size = size_of_val(&status.status) as u32;
+        status.status.abi_version = 1;
+        let mut wrong_size = status;
+        wrong_size.request.struct_size -= 4;
+        let mut short_status = status;
+        short_status.status.struct_size -= 4;
+        let mut wrong_version = status;
+        wrong_version.status.abi_version += 1;
+        for mut invalid in [wrong_size, short_status, wrong_version] {
+            assert_eq!(invoke(active, ptr::from_mut(&mut invalid).cast()), -1);
+            assert_eq!(invalid.accepted_abi_version, 0);
+        }
+        assert_eq!(invoke(dormant, ptr::from_mut(&mut status).cast()), -7);
+        assert_eq!(status.accepted_abi_version, 0);
+        assert_eq!(invoke(active, ptr::from_mut(&mut status).cast()), 0);
+        assert_eq!(status.accepted_abi_version, 1);
+        assert_eq!(status.status.running, 1);
+        assert_eq!(status.status.transmit_output_peak, 0.25);
+    }
+
     unsafe fn check_update(
         scenario: Scenario,
         table: &abi::rptadv_host_services_v11,

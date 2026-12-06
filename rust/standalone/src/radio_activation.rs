@@ -1196,9 +1196,21 @@ pub(crate) mod tests {
             unsafe { (*output).generation = 74 };
             0
         }
+        unsafe extern "C" fn read_physical(
+            handle: *mut c_void,
+            output: *mut abi::UrpNativePhysicalStatus,
+        ) -> i32 {
+            assert_eq!(handle, NonNull::<u8>::dangling().as_ptr().cast());
+            // SAFETY: the host lends a complete writable native status record.
+            let output = unsafe { &mut *output };
+            output.running = 1;
+            output.transmit_output_peak = 0.25;
+            0
+        }
         CALLS.with(|calls| calls.borrow_mut().clear());
         let mut radio = empty_active_radio();
         radio.handle = Some(NonNull::<u8>::dangling().cast());
+        radio.api.native_get_status = Some(read_physical);
         radio.site_bind = bind;
         radio.site_publish = publish;
         radio.site_snapshot = snapshot;
