@@ -17,8 +17,10 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
             std::thread::yield_now();
         }
     };
-    let stage = |attempt, wire, role, account, credential| {
-        let config = echo::AccountConfig {
+    type Row = host_abi::rptadv_managed_echo_row_v1;
+    type Edit = fn(&mut Row, &mut echo::AccountConfig);
+    let stage_row = |attempt, wire, role, account, credential, edit: Edit| {
+        let mut config = echo::AccountConfig {
             enabled: 1,
             node_number: wire,
             local_node: echo::ByteSpan {
@@ -34,7 +36,6 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         row.account_uuid = [account; 16];
         row.credential_version = [credential; 16];
         row.local_label = 524950;
-        row.settings = ptr::from_ref(&config).cast();
         row.minimum_ms = 20;
         row.initial_ms = 40;
         row.maximum_ms = 100;
@@ -43,7 +44,12 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
             data: b"fixture".as_ptr(),
             length: 7,
         };
+        edit(&mut row, &mut config);
+        row.settings = ptr::from_ref(&config).cast();
         unsafe { group.row.unwrap()(host.context, attempt, &row) }
+    };
+    let stage = |attempt, wire, role, account, credential| {
+        stage_row(attempt, wire, role, account, credential, |_, _| {})
     };
     let observe = |account| {
         let mut o: host_abi::rptadv_managed_echo_status_v1 = unsafe { std::mem::zeroed() };
@@ -83,6 +89,18 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         [(2, 2, 2, 3), (3, 0, 2, 3), (3, 2, 0, 3), (3, 2, 2, 0)]
     {
         assert_eq!(stage(attempt, original_wire, role, account, credential), -1);
+        assert_eq!(observe(2), (0, 4));
+    }
+    for edit in [
+        (|row: &mut Row, _: &mut echo::AccountConfig| row.abi_version = 0) as Edit,
+        |row, _| row.struct_size = 8,
+        |row, _| row.local_label = 0,
+        |row, _| row.local_label = 524951,
+        |row, _| row.directory_password.length = 0,
+        |_, config| config.abi_version = 0,
+        |_, config| config.struct_size = 8,
+    ] {
+        assert_eq!(stage_row(3, original_wire, 2, 2, 3, edit), -1);
         assert_eq!(observe(2), (0, 4));
     }
     assert_eq!(stage(3, original_wire, 2, 2, 3), 0);
