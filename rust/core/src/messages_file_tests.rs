@@ -1,4 +1,4 @@
-use super::{Message, MessageCatalog};
+use super::{InstalledMessageSources, Message, MessageCatalog};
 use std::{
     fs,
     path::PathBuf,
@@ -181,6 +181,43 @@ fn catalog_loader_prefers_admin_translation_and_uses_package_fallback() {
     )
     .unwrap();
     assert_eq!(package.format(&Message::NoLinks).unwrap().text, "PACKAGE");
+}
+
+#[test]
+fn installed_catalog_snapshot_keeps_package_and_admin_layers_after_files_change() {
+    let directories = TemporaryCatalogs::new();
+    let admin = directories.admin();
+    let package = directories.package();
+    let admin_locale = admin.join("fr-CA.ftl");
+    fs::write(&admin_locale, "no-links =\n    .text = ADMIN\n").unwrap();
+    fs::write(
+        package.join("fr-CA.ftl"),
+        "no-links =\n    .tts = PACKAGE\n",
+    )
+    .unwrap();
+    fs::write(admin.join("fr-CA.txt"), "not a catalog").unwrap();
+    fs::write(admin.join("bad locale.ftl"), "not a locale").unwrap();
+    fs::create_dir(admin.join("en-US.ftl")).unwrap();
+    let missing = admin.join("absent");
+    let captured = InstalledMessageSources::capture_from_catalog_dirs(
+        &[admin.as_path(), missing.as_path()],
+        &[package.as_path()],
+    );
+    assert_eq!(
+        captured.0.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["fr-CA"]
+    );
+
+    fs::remove_file(admin_locale).unwrap();
+    let forms = captured
+        .catalog("fr-CA")
+        .unwrap()
+        .format(&Message::NoLinks)
+        .unwrap();
+    assert_eq!(
+        (forms.text.as_str(), forms.tts.as_str()),
+        ("ADMIN", "PACKAGE")
+    );
 }
 
 #[test]

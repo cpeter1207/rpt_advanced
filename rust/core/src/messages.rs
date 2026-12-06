@@ -494,8 +494,12 @@ impl InstalledMessageSources {
     /// Capture the installed locale files once on the management/bootstrap thread.
     /// Missing optional translations use the same built-in English fallback as the runtime.
     pub fn capture() -> Self {
+        Self::capture_from_catalog_dirs(&ADMIN_DIRS.map(Path::new), &PACKAGE_DIRS.map(Path::new))
+    }
+
+    fn capture_from_catalog_dirs(admin_dirs: &[&Path], package_dirs: &[&Path]) -> Self {
         let mut layers = BTreeMap::<String, Vec<String>>::new();
-        for directory in PACKAGE_DIRS.iter().rev().chain(ADMIN_DIRS.iter().rev()) {
+        for directory in package_dirs.iter().rev().chain(admin_dirs.iter().rev()) {
             let Ok(entries) = fs::read_dir(directory) else {
                 continue;
             };
