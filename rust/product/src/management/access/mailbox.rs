@@ -8,8 +8,8 @@ use rpt_advanced_core::link::MailboxId;
 use rpt_advanced_core::management::patch::{PrivateChange, PrivateValue};
 use serde_json::{Value, json};
 
+/// A mailbox change to publish with the owning account edit.
 pub(super) enum Change {
-    Unchanged,
     Remove,
     Set {
         number: MailboxId,
@@ -26,24 +26,16 @@ impl Change {
         patch: bool,
         pin: Option<PrivateChange>,
         first_name_changed: bool,
-    ) -> Result<Self, Fault> {
+    ) -> Result<Option<Self>, Fault> {
         let Some(raw) = raw else {
-            return Ok(if patch && !previous.is_null() {
-                Self::Remove
-            } else {
-                Self::Unchanged
-            });
+            return Ok((patch && !previous.is_null()).then_some(Self::Remove));
         };
         if raw.is_null() {
-            return Ok(if previous.is_null() {
-                Self::Unchanged
-            } else {
-                Self::Remove
-            });
+            return Ok((!previous.is_null()).then_some(Self::Remove));
         }
         let fields = raw.as_object().ok_or(Fault::Invalid)?;
         if fields.is_empty() && previous.is_null() && pin.is_none() {
-            return Ok(Self::Unchanged);
+            return Ok(None);
         }
         if fields.keys().any(|key| {
             !matches!(
@@ -100,14 +92,14 @@ impl Change {
             && previous["callsign"] == callsign
             && previous["announcement_ports"] == raw["announcement_ports"]
         {
-            return Ok(Self::Unchanged);
+            return Ok(None);
         }
-        Ok(Self::Set {
+        Ok(Some(Self::Set {
             number,
             callsign,
             announcement_ports,
             pin,
-        })
+        }))
     }
 }
 
@@ -157,9 +149,6 @@ impl<R: Runtime> Backend<R> {
         change: Change,
         apply_account: impl FnOnce() -> Result<T, Fault>,
     ) -> Result<T, Fault> {
-        if matches!(change, Change::Unchanged) {
-            return apply_account();
-        }
         let progress = self.save_progress.track();
         let guard = self.store.files.try_edit().map_err(lock_error)?;
         self.admit_writer(&guard, None)?;
@@ -247,7 +236,6 @@ impl<R: Runtime> Backend<R> {
                     });
                 }
             }
-            Change::Unchanged => unreachable!("already handled"),
         }
         let revision = fresh()?;
         let manifest = graph.manifest(revision)?;
@@ -301,16 +289,16 @@ mod tests {
         let prior = json!({"number":"02742","callsign":"N0TEST","pin_configured":true});
         assert!(matches!(
             Change::read(None, &prior, false, None, false),
-            Ok(Change::Unchanged)
+            Ok(None)
         ));
         assert!(matches!(
             Change::read(None, &prior, true, None, false),
-            Ok(Change::Remove)
+            Ok(Some(Change::Remove))
         ));
         let moved = json!({"number":"02743","callsign":"N0TEST"});
         assert!(matches!(
             Change::read(Some(moved.clone()), &prior, false, None, false),
-            Ok(Change::Set { pin: None, .. })
+            Ok(Some(Change::Set { pin: None, .. }))
         ));
         assert!(matches!(
             Change::read(Some(moved), &Value::Null, false, None, false),
@@ -318,7 +306,7 @@ mod tests {
         ));
         assert!(matches!(
             Change::read(Some(prior.clone()), &prior, true, None, true),
-            Ok(Change::Set { number, pin: None, .. }) if number.as_str() == "02742"
+            Ok(Some(Change::Set { number, pin: None, .. })) if number.as_str() == "02742"
         ));
     }
 }

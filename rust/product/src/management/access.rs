@@ -965,7 +965,7 @@ impl Access {
             "revision":revision,
             "value":staged.authoring
         });
-        if !matches!(mailbox, mailbox::Change::Unchanged) && (!only_mailbox || !protected_owner) {
+        if mailbox.is_some() && (!only_mailbox || !protected_owner) {
             let mut preflight = operation.clone();
             preflight["validate_only"] = json!(true);
             self.accounts(&preflight)?;
@@ -976,9 +976,7 @@ impl Access {
             }
             serde_json::from_value(self.accounts(&operation)?).map_err(|_| Fault::Unavailable)
         };
-        let user = if matches!(mailbox, mailbox::Change::Unchanged) {
-            apply_account()?
-        } else {
+        let user = if let Some(mailbox) = mailbox {
             backend.write_account_mailbox(
                 identity,
                 if first_name.is_empty() {
@@ -990,6 +988,8 @@ impl Access {
                 mailbox,
                 apply_account,
             )?
+        } else {
+            apply_account()?
         };
         let latest = backend.cached.read().map_err(|_| Fault::Storage)?.clone();
         let snapshot = latest.as_deref();
