@@ -148,6 +148,7 @@ fn phone_recording_prompt_plays_its_ready_tone_after_speech() {
 fn phone_diagnostics_prepare_only_for_the_current_authenticated_call() {
     use crate::audio::PcmRead;
     use crate::link::{PhoneAccountId, PhoneSource};
+    use crate::messages::OperationResult;
     let messages = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = station_fixture::start(
@@ -168,20 +169,21 @@ fn phone_diagnostics_prepare_only_for_the_current_authenticated_call() {
     .unwrap();
     let signals = crate::link::PeerSignals::for_phone(source);
     let reply = signals.reply_target();
-    assert!(matches!(
-        runtime.prepare_phone_link_event(PORT, "2000", true, None, &reply),
-        Err(RuntimeError::Rejected)
-    ));
+    let ordinary_peer = crate::link::PeerSignals::new().reply_target();
+    for recipient in [&ordinary_peer, &reply] {
+        assert!(matches!(
+            runtime.prepare_phone_operation_result(PORT, OperationResult::Completed, recipient),
+            Err(RuntimeError::Rejected)
+        ));
+        assert!(matches!(
+            runtime.prepare_phone_link_event(PORT, "2000", true, None, recipient),
+            Err(RuntimeError::Rejected)
+        ));
+    }
     assert!(signals.authenticate_phone());
     let before = messages.lock().unwrap().clone();
     assert!(matches!(
-        runtime.prepare_phone_status(
-            PORT,
-            LinkAction::Status,
-            None,
-            clock(),
-            &crate::link::PeerSignals::new().reply_target(),
-        ),
+        runtime.prepare_phone_status(PORT, LinkAction::Status, None, clock(), &ordinary_peer,),
         Err(RuntimeError::Rejected)
     ));
     assert_eq!(
@@ -196,10 +198,12 @@ fn phone_diagnostics_prepare_only_for_the_current_authenticated_call() {
         runtime.queue_remote_command_unsupported(PORT, "2000", Some(reply.clone())),
         Err(RuntimeError::Rejected)
     );
-    assert_eq!(
-        runtime.queue_status(PORT, LinkAction::Status, None, clock(), Some(reply.clone())),
-        Err(RuntimeError::Rejected)
-    );
+    for action in [LinkAction::Status, LinkAction::Time] {
+        assert_eq!(
+            runtime.queue_status(PORT, action, None, clock(), Some(reply.clone())),
+            Err(RuntimeError::Rejected)
+        );
+    }
     assert_eq!(*messages.lock().unwrap(), before);
 
     let mut status = runtime
@@ -241,7 +245,17 @@ fn phone_diagnostics_prepare_only_for_the_current_authenticated_call() {
         ]
     );
     drop(spoken);
+    let mut result = runtime
+        .prepare_phone_operation_result(PORT, OperationResult::Completed, &reply)
+        .unwrap();
+    samples.fill(0.0);
+    assert_eq!(result.render(&mut samples), PcmRead::Samples(32));
+    assert_eq!(samples, [0.25; 32]);
     signals.end();
+    assert!(matches!(
+        runtime.prepare_phone_operation_result(PORT, OperationResult::Completed, &reply),
+        Err(RuntimeError::Rejected)
+    ));
     assert!(matches!(
         runtime.prepare_phone_status(PORT, LinkAction::Status, None, clock(), &reply),
         Err(RuntimeError::Rejected)
@@ -9706,6 +9720,58 @@ fn scheduled_link_warning_runtime(messages: Arc<Mutex<Vec<String>>>) -> Runtime<
         ],
         &CapturingMedia(messages),
     )
+}
+
+#[test]
+fn scheduled_speech_forecast_counts_pauses_and_nested_calls_against_the_macro_limits() {
+    for (max_actions, max_depth, include_nested) in [(3, 2, false), (4, 1, false), (4, 2, true)] {
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = command_runtime_media(
+            PORT,
+            json!({"macro_limits":{"max_actions":max_actions,"max_depth":max_depth}}),
+            &[
+                (
+                    "macro",
+                    "dispatch",
+                    json!({"actions":[
+                        {"action":"message","message":"Forecast first.","destination":"local"},
+                        {"action":"pause","timing":{"duration_ms":10}},
+                        {"action":"call_macro","macro":"nested"}
+                    ]}),
+                ),
+                (
+                    "macro",
+                    "nested",
+                    json!({"actions":[
+                        {"action":"message","message":"Forecast nested.","destination":"local"}
+                    ]}),
+                ),
+                (
+                    "event",
+                    "dawn",
+                    json!({"start":{"at":"every day at 0:02 in UTC","macro":"dispatch"}}),
+                ),
+            ],
+            &CapturingMedia(played.clone()),
+        );
+        let speech = runtime.forecast_clock_speech(event_clock(120));
+        let event_speech: Vec<_> = speech
+            .iter()
+            .map(|s| s.text.as_str())
+            .filter(|text| text.starts_with("Forecast "))
+            .collect();
+        let expected: &[&str] = if include_nested {
+            &["Forecast first.", "Forecast nested."]
+        } else {
+            &["Forecast first."]
+        };
+        assert_eq!(
+            event_speech, expected,
+            "{max_actions} actions, depth {max_depth}"
+        );
+        assert!(played.lock().unwrap().is_empty());
+        assert!(runtime.stop(event_clock(120).now_ms));
+    }
 }
 
 #[test]
