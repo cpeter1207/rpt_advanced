@@ -488,4 +488,30 @@ pub(super) fn source_fallback(client: &Client<'_>, rt: &RuntimeFixture) {
             && warning.warning
                 == rpt_advanced_core::config::resources::ResourceWarning::InvalidValue("pin")
     }));
+
+    let site_rx = format!("{SITE_PATH}rx/signaling/");
+    let rx = format!("{port}rx/signaling/");
+    put(
+        client,
+        &site_rx,
+        json!({"ctcss":{"source":"dsp","enabled":true,"frequency_hz":123.0}}),
+    );
+    let doc = client.get(&effective(&rx)).body;
+    assert_eq!(doc["effective"]["ctcss"]["tones_hz"], json!([123]));
+    source(&doc, "/ctcss/frequency_hz", &site_rx);
+    assert_eq!(
+        doc["meta"]["sources"]["/ctcss/tones_hz"],
+        json!({"kind":"derived","sources":[{"href":site_rx}]})
+    );
+
+    let desired = client.etag(DESIRED);
+    let conflicting = json!({"configuration":{"ctcss":{"tones_hz":[123.0,136.5]}}});
+    assert_eq!(client.edit("PUT", &rx, Some(&conflicting)).code, 409);
+    assert_eq!(client.etag(DESIRED), desired);
+
+    put(client, &rx, json!({"ctcss":{"tones_hz":[123.0]}}));
+    let doc = client.get(&effective(&rx)).body;
+    assert_eq!(doc["effective"]["ctcss"]["tones_hz"], json!([123]));
+    source(&doc, "/ctcss/frequency_hz", &site_rx);
+    source(&doc, "/ctcss/tones_hz", &rx);
 }
