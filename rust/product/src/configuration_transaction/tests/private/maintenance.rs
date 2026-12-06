@@ -788,6 +788,43 @@ fn fix1_restore_preserves_destination_confirmed_lkg_role() {
 }
 
 #[test]
+fn restore_rejects_a_plan_after_the_destination_selector_changes() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::restore_rejects_a_plan_after_the_destination_selector_changes",
+    ) {
+        return;
+    }
+    let (_source, source) = fix1_public("source-one");
+    let (_destination, dest) = fix1_public("target-one");
+    let guard = dest.try_edit().unwrap();
+    let lease = dest.provisioning_writer_lease().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+    let key = KeyId::new("example").unwrap();
+    let history =
+        crate::configuration_transaction::tests::maintenance::fix1_orphan(&guard, "target-history");
+    let previous = maintenance.capture().unwrap().digest();
+    let working = digest(&tx.inventory().unwrap());
+    let plan = maintenance
+        .prepare_restore(lease, fix1_capture(&source), Some(previous), working, &key)
+        .unwrap();
+
+    maintenance
+        .retain(lease, previous, &[history], &key)
+        .unwrap();
+    let current = maintenance.capture().unwrap().digest();
+    let inventory = guard.discover_artifacts(LIMITS).unwrap();
+    assert_ne!(previous, current);
+    assert_eq!(
+        maintenance.restore(lease, &plan).err(),
+        Some(MaintenanceError::Conflict)
+    );
+    assert_eq!(maintenance.capture().unwrap().digest(), current);
+    assert_eq!(digest(&tx.inventory().unwrap()), working);
+    assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+}
+
+#[test]
 fn rotation_preserves_distinct_retained_history() {
     if fix1_keys(
         "configuration_transaction::tests::private::maintenance::rotation_preserves_distinct_retained_history",
