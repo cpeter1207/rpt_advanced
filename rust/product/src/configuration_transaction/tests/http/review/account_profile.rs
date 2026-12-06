@@ -562,6 +562,21 @@ fn owned_mailbox_announcement_ports(
     let initial = send("GET", USER, None, None);
     assert_eq!(initial.code, 200);
     assert!(initial.body["mailbox"].get("announcement_ports").is_none());
+
+    let reserved = send("GET", other, None, None);
+    assert_eq!(reserved.code, 200);
+    let conflict = send(
+        "PATCH",
+        USER,
+        Some(&initial.headers["etag"]),
+        Some(json!([{"op":"replace","path":"/mailbox/number","value":"749"}])),
+    );
+    assert_eq!(conflict.code, 409, "{}", conflict.body);
+    let unchanged = send("GET", USER, None, None);
+    assert_eq!(unchanged.headers["etag"], initial.headers["etag"]);
+    assert_eq!(unchanged.body["mailbox"], initial.body["mailbox"]);
+    assert_eq!(send("GET", other, None, None).body, reserved.body);
+
     let set_ports = |basis: &Reply, ports: Value| {
         send(
             "PATCH",
