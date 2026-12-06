@@ -713,6 +713,72 @@ mod tests {
             Some(&BindingSource::Time)
         );
     }
+
+    #[test]
+    fn a_recording_replaces_installed_text_under_the_same_id() {
+        let source = format!(
+            "{}\n-name = Workshop\nnotice =\n    .text = {{ -name }}\n    .tts = Workshop\n    .morse = WORKSHOP",
+            super::super::ENGLISH
+        );
+        let installed = || MessageCatalog::from_sources("en-US", &source, None).unwrap();
+        let locale = "en-US".parse().unwrap();
+        let (text, _) = installed()
+            .project_locales(&locale, &BTreeMap::new())
+            .unwrap();
+        assert!(text.named_ids().any(|id| id == "notice"));
+        assert!(!text.named_ids().any(|id| id == "name"));
+
+        let (catalog, _, _) = installed()
+            .project_message_sources(
+                &locale,
+                &BTreeMap::new(),
+                &BTreeSet::from(["notice".into()]),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert!(!catalog.named_ids().any(|id| id == "notice"));
+        assert!(catalog.named_ids().any(|id| id == "no-links"));
+        assert!(catalog.format_named("notice", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn inline_fragment_uses_english_until_its_reference_is_translated() {
+        let message = localized(&[
+            ("en-US", "text", "Workshop"),
+            ("en-US", "tts", "Workshop"),
+            ("en-US", "morse", "WORKSHOP"),
+        ]);
+        let mut defs = BTreeMap::from([("notice".into(), message)]);
+        let lookup = |defs: &BTreeMap<String, LocalizedMessage>, source: &str| {
+            let (catalog, _) = projected(defs, "fr").unwrap();
+            let fragment = catalog
+                .compile_text(
+                    NativePattern::parse(source).unwrap(),
+                    &BTreeMap::new(),
+                    defs,
+                )
+                .unwrap();
+            let forms = catalog.format_text(&fragment, &BTreeMap::new()).unwrap();
+            (fragment, forms)
+        };
+        let source = "{ notice.text }";
+        let (original, forms) = lookup(&defs, source);
+        assert_eq!(forms.text, "Workshop");
+        assert!(original.pattern_for(&"fr".parse().unwrap()).is_none());
+        assert_eq!(original, lookup(&defs, source).0);
+        assert_ne!(original, lookup(&defs, "Today: { notice.text }").0);
+        assert_eq!(format!("{original:?}"), "CompiledText");
+
+        defs.get_mut("notice").unwrap().locales.insert(
+            "fr".parse().unwrap(),
+            BTreeMap::from([("text".into(), NativePattern::parse("Atelier").unwrap())]),
+        );
+        let (translated, forms) = lookup(&defs, source);
+        assert_eq!(forms.text, "Atelier");
+        assert!(translated.pattern_for(&"fr".parse().unwrap()).is_some());
+        assert_ne!(original, translated);
+    }
+
     #[test]
     fn review35_runtime_long_value_recovers_lower_same_locale() {
         let defs = BTreeMap::from([(
