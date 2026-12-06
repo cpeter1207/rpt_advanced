@@ -116,20 +116,24 @@ mod tests {
         let id = Ssrc::from(33);
         let opus = Frequency::FORTY_EIGHT_KHZ;
         let mut reports = SenderReports::default();
-        let mut record = |source, wire_rtp: u32, frequency, sender_ms, received_ms| {
-            let feedback = SenderFeedback {
-                mid: "audio".into(),
-                rid: None,
-                received_at: now + Duration::from_millis(received_ms),
-                sender_info: SenderInfo {
-                    ssrc: source,
-                    ntp_time: wall + Duration::from_millis(sender_ms),
-                    rtp_time: MediaTime::new(u64::from(wire_rtp), frequency),
-                    sender_packet_count: 0,
-                    sender_octet_count: 0,
-                },
-            };
-            reports.record(&feedback, source, crossing - 10)
+        let feedback = |source, wire_rtp: u32, frequency, sender_ms, received_ms| SenderFeedback {
+            mid: "audio".into(),
+            rid: None,
+            received_at: now + Duration::from_millis(received_ms),
+            sender_info: SenderInfo {
+                ssrc: source,
+                ntp_time: wall + Duration::from_millis(sender_ms),
+                rtp_time: MediaTime::new(u64::from(wire_rtp), frequency),
+                sender_packet_count: 0,
+                sender_octet_count: 0,
+            },
+        };
+        let mut record = |source, wire_rtp, frequency, sender_ms, received_ms| {
+            reports.record(
+                &feedback(source, wire_rtp, frequency, sender_ms, received_ms),
+                source,
+                crossing - 10,
+            )
         };
         assert!(record(id, u32::MAX - 14_399, opus, 0, 0).is_none());
         assert!(record(id, 9_600, Frequency::NINETY_KHZ, 500, 505).is_none());
@@ -141,6 +145,25 @@ mod tests {
         assert!(record(id, 33_600, opus, 1000, 1010).is_none());
         assert!(record(id, 81_600, opus, 9000, 2010).is_none());
         assert!(record(id, 129_600, opus, 10000, 3010).is_some());
-        assert!(record(Ssrc::from(34), 1, opus, 10000, 3010).is_none());
+        let next = Ssrc::from(34);
+        assert!(record(next, 1, opus, 10000, 3010).is_none());
+        let mut receive = |packet| reports.record(&packet, next, crossing + 1);
+        assert!(receive(feedback(id, 24_001, opus, 10500, 3510)).is_none());
+        let mut undated = feedback(next, 24_001, opus, 10500, 3510);
+        undated.sender_info.ntp_time = UNIX_EPOCH;
+        assert!(receive(undated).is_none());
+        assert!(receive(feedback(next, 0, opus, 10500, 3510)).is_none());
+
+        // All three discards leave the new source's first interval intact.
+        let rate = receive(feedback(next, 48_001, opus, 11000, 4010)).unwrap();
+        assert_eq!(rate.ssrc, *next);
+        assert_eq!(rate.rtp_ticks, Coordinate(48_000));
+        assert_eq!(rate.receiver_elapsed_ns, Coordinate(1_000_000_000));
+        assert!(receive(feedback(next, 96_001, opus, 11000, 5010)).is_none());
+        // RTP advanced while the sender clock stood still. The next interval
+        // starts at that report once the sender clock advances again.
+        let rate = receive(feedback(next, 144_001, opus, 12000, 6010)).unwrap();
+        assert_eq!(rate.rtp_ticks, Coordinate(48_000));
+        assert_eq!(rate.sender_elapsed_ns, Coordinate(1_000_000_000));
     }
 }
