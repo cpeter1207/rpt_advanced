@@ -91,6 +91,7 @@ fn exercise_phone_ivr(edit_existing: bool) {
         .unwrap(),
     );
     let shutdown = AtomicBool::new(false);
+    let voice_allowed = AtomicBool::new(true);
     thread::scope(|scope| {
         scope.spawn(|| {
             while !shutdown.load(Ordering::Acquire) {
@@ -101,16 +102,34 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 let mut input = Vec::new();
                 peer.read_to_end(&mut input).unwrap();
                 let request: serde_json::Value = serde_json::from_slice(&input).unwrap();
-                assert_eq!(request["id"], OWNER);
-                peer.write_all(
-                    &serde_json::to_vec(&json!({"result":{
-                        "account_id":OWNER, "username":"operator", "managed":true, "enabled":true,
-                        "effective_grants":[{"permission":"voice_messaging"},
-                            {"permission":"announcement_management","port":LOCAL}]
-                    }}))
-                    .unwrap(),
-                )
-                .unwrap();
+                let result = match request["op"].as_str().unwrap() {
+                    "authority" => {
+                        assert_eq!(request["id"], OWNER);
+                        let mut grants =
+                            vec![json!({"permission":"announcement_management","port":LOCAL})];
+                        if voice_allowed.load(Ordering::Acquire) {
+                            grants.push(json!({"permission":"voice_messaging"}));
+                        }
+                        json!({
+                            "account_id":OWNER, "username":"operator", "managed":true,
+                            "enabled":true, "effective_grants":grants
+                        })
+                    }
+                    "policy-edit" => {
+                        voice_allowed.store(
+                            request["value"]["grants"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|grant| grant["permission"] == "voice_messaging"),
+                            Ordering::Release,
+                        );
+                        json!({})
+                    }
+                    operation => panic!("unexpected account fixture operation: {operation}"),
+                };
+                peer.write_all(&serde_json::to_vec(&json!({"result":result})).unwrap())
+                    .unwrap();
             }
         });
         struct Stop<'a>(&'a AtomicBool);
@@ -190,7 +209,8 @@ fn exercise_phone_ivr(edit_existing: bool) {
             credentials,
         )
         .unwrap();
-        host.install_voice_services(Arc::clone(&store), Some(Arc::new(access)));
+        let access = Arc::new(access);
+        host.install_voice_services(Arc::clone(&store), Some(Arc::clone(&access)));
         let (published, announcements) = mpsc::channel();
         host.install_voice_announcement_publisher(Arc::new(
             move |owner, scope, member, minutes, audio| {
@@ -666,6 +686,25 @@ fn exercise_phone_ivr(edit_existing: bool) {
         let draft = &host.voice.sessions[&key];
         assert!(matches!(draft.stage, Stage::Review(_)));
         let prompt = draft.prompt.clone().unwrap();
+        if !edit_existing {
+            access
+                .fixture_policy_edit(json!([{"permission":"voice_messaging"}]))
+                .unwrap();
+            host.pump_voice(now);
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Review(_)));
+            assert_eq!(
+                host.voice.sessions[&key].authority_revision,
+                access.authority_revision()
+            );
+
+            access.fixture_policy_edit(json!([])).unwrap();
+            host.pump_voice(now);
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(!prompt.pending());
+            assert!(!reply.ended());
+            assert!(!reply.phone_media_allowed());
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+        }
         assert!(host.retire_phone(&source));
         assert!(!host.voice.sessions.contains_key(&key));
         assert!(!prompt.pending());

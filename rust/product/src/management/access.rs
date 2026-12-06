@@ -1174,6 +1174,17 @@ impl Access {
 }
 
 #[cfg(test)]
+impl Access {
+    pub(crate) fn fixture_policy_edit(&self, grants: Value) -> Result<Value, Fault> {
+        self.accounts(&json!({
+            "op": "policy-edit",
+            "kind": "roles",
+            "value": {"name": "Operator", "grants": grants}
+        }))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
