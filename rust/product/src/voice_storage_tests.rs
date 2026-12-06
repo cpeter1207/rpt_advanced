@@ -45,6 +45,30 @@ fn stores_mono_bounded_vbr_and_round_trips_exact_duration() {
 }
 
 #[test]
+fn stores_non_native_voice_rates_at_the_controller_playout_rate() {
+    for (source_rate, frames) in [(22_050, 221_usize), (44_100, 8_820)] {
+        let source: Vec<_> = (0..frames)
+            .map(|frame| (frame as f32 * 0.071).sin() * 0.45)
+            .collect();
+        let playout_frames = (frames * 48_000).div_ceil(source_rate as usize);
+        let voicemail = encode_clip(source_rate, &source).unwrap();
+        let cache_key = [0x42; 32];
+        let speech = encode_cache(source_rate, &source, &cache_key).unwrap();
+
+        for decoded in [
+            decode_clip(&voicemail, playout_frames).unwrap(),
+            decode_cache(&speech, playout_frames, &cache_key).unwrap(),
+        ] {
+            assert_eq!(decoded.rate, 48_000);
+            assert_eq!(decoded.samples.len(), playout_frames);
+            assert!(decoded.samples.iter().all(|sample| sample.abs() <= 1.0));
+            assert!(decoded.samples.iter().any(|sample| sample.abs() > 0.2));
+        }
+        assert!(decode_cache(&speech, playout_frames, &[0; 32]).is_err());
+    }
+}
+
+#[test]
 fn only_playback_completion_changes_unread_and_save_exempts_expiration() {
     let root = scratch();
     let limits = Limits {
