@@ -1465,8 +1465,75 @@ fn fix3_rotation_resumes_exact_sealed_versions_after_owner_is_dropped() {
 }
 
 #[test]
+fn gc_resumes_between_removing_a_forgotten_credential_leaf_and_its_index() {
+    use rpt_advanced_core::config::resources::manifest::PrivateReference;
+
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::gc_resumes_between_removing_a_forgotten_credential_leaf_and_its_index",
+    ) {
+        return;
+    }
+    let (fixture, store) = fix1_private();
+    let old = KeyId::new("example").unwrap();
+    let new = KeyId::new("alternate").unwrap();
+    let (leaf, index, manifest, selected) = {
+        let guard = store.try_edit().unwrap();
+        let lease = store.provisioning_writer_lease().unwrap();
+        let tx = Transaction::new(&guard, LIMITS).with_write_key(&old);
+        let before = tx.inspect().unwrap();
+        let credentials = before.private.credentials().unwrap();
+        let index = credentials.reference().unwrap();
+        let leaf = credentials.references().find(|r| *r != index).unwrap();
+        let path = |r: PrivateReference| format!("private/{}/{}.sealed.json", r.record, r.version);
+        let manifest = format!("manifests/{}.json", before.state.desired.manifest.as_str());
+        let m = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+        m.rotate(lease, &m.prepare_rotation(lease, &old, &new).unwrap())
+            .unwrap();
+        let rotated = m.capture().unwrap();
+        assert!(
+            rotated
+                .state()
+                .retained_recovery
+                .contains(&before.state.desired)
+        );
+        m.retain(lease, rotated.digest(), &[], &new).unwrap();
+        (path(leaf), path(index), manifest, m.capture().unwrap())
+    };
+    drop(store);
+    let mut request = fix3_request(&fixture);
+    request["expected_state_sha256"] = command(1, &request, None).unwrap()["state_sha256"].clone();
+
+    // Each request opens a fresh owner. Stop after each encrypted unlink and
+    // require its parent registration evidence to survive that interruption.
+    for (removed, parent) in [(&leaf, &index), (&index, &manifest)] {
+        let fail = |point| {
+            if point == Boundary::Garbage && !fixture.0.join(removed).exists() {
+                Err(TransactionError::StorageFault)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(command(2, &request, Some(&fail)).is_err());
+        assert!(!fixture.0.join(removed).exists());
+        assert!(fixture.0.join(parent).is_file());
+    }
+    let completed = command(2, &request, None).unwrap();
+    assert!(!fixture.0.join(manifest).exists());
+    assert_eq!(command(2, &request, None).unwrap(), completed);
+    assert_eq!(
+        fix1_capture(&WorkingFiles::open(&fixture.0).unwrap()).digest(),
+        selected.digest()
+    );
+    for (path, bytes) in selected.artifacts() {
+        assert_eq!(fs::read(fixture.0.join(path)).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
     let (fixture, store) = fix1_public("gc-selected");
+    let survivor = format!("objects/{SITE}/unregistered.json");
+    fixture.put(&survivor, b"unregistered survivor");
     let registered_paths = {
         let guard = store.try_edit().unwrap();
         crate::configuration_transaction::tests::maintenance::fix1_orphan(&guard, "gc-orphan");
@@ -1491,6 +1558,22 @@ fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
     };
     assert!(command(2, &request, Some(&fail)).is_err());
     assert!(!fixture.0.join(orphan_manifest).exists());
+    let receipt = fs::read(fixture.0.join("maintenance.json")).unwrap();
+    let added = format!("objects/{SITE}/added.json");
+    fixture.put(&added, b"new after interruption");
+    assert_eq!(command(2, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(
+        fs::read(fixture.0.join(&added)).unwrap(),
+        b"new after interruption"
+    );
+    fs::remove_file(fixture.0.join(added)).unwrap();
+    fs::remove_file(fixture.0.join(&survivor)).unwrap();
+    assert_eq!(command(2, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(
+        fs::read(fixture.0.join("maintenance.json")).unwrap(),
+        receipt
+    );
+    fixture.put(&survivor, b"unregistered survivor");
     let resumed = command(2, &request, None).unwrap();
     assert_eq!(
         resumed["removed"],
@@ -1504,6 +1587,10 @@ fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
         );
     }
     assert!(fixture.0.join("manifests/gc-selected.json").exists());
+    assert_eq!(
+        fs::read(fixture.0.join(survivor)).unwrap(),
+        b"unregistered survivor"
+    );
 
     assert_eq!(command(2, &request, None).unwrap(), resumed);
     let terminal_receipt = command(1, &request, None).unwrap()["maintenance"].clone();
