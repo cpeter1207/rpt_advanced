@@ -35,6 +35,60 @@ fn verified_backup_preserves_exact_graph_without_writer_downtime() {
     drop(writer);
 }
 #[test]
+fn backup_retry_repairs_the_same_snapshot_and_preserves_it_after_a_new_save() {
+    use crate::configuration_transaction::maintenance::execute_test_request;
+
+    let (source, store) = Fixture::new();
+    first(&Transaction::new(&store.try_edit().unwrap(), LIMITS));
+    let (destination, owner) = Fixture::new();
+    drop(owner);
+    let request = serde_json::json!({
+        "store_root": source.0, "store_uuid": STORE, "other_root": destination.0
+    });
+    let backup = || execute_test_request(3, &request, None);
+    let original = backup().unwrap();
+    let pointer = destination.0.join("state.json");
+    let selected = fs::read(&pointer).unwrap();
+    let object = destination.0.join(format!("objects/{SITE}/first.json"));
+    fs::remove_file(&object).unwrap();
+    destination.put("working/site/metadata.json", b"local draft");
+    assert_eq!(backup().unwrap(), original);
+    assert_eq!(fs::read(&object).unwrap(), prepared("first").1);
+    assert_eq!(fs::read(&pointer).unwrap(), selected);
+
+    {
+        let guard = store.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        let (manifest, bytes) = prepared("second");
+        tx.commit(
+            Admission::Save {
+                state: tx.inspect().unwrap().digest,
+            },
+            &tx.inventory().unwrap(),
+            &manifest,
+            &[(SITE.parse().unwrap(), &bytes)],
+            "3f08c9e7-d5a6-4881-b210-ef9a96d59db2".parse().unwrap(),
+        )
+        .unwrap();
+        tx.reconcile().unwrap();
+    }
+    assert_eq!(backup(), Err(MaintenanceError::Conflict));
+    assert_eq!(fs::read(pointer).unwrap(), selected);
+    assert_eq!(fs::read(object).unwrap(), prepared("first").1);
+    assert!(!destination.0.join("manifests/second.json").exists());
+    assert!(
+        !destination
+            .0
+            .join(format!("objects/{SITE}/second.json"))
+            .exists()
+    );
+    assert_eq!(
+        fs::read(destination.0.join("working/site/metadata.json")).unwrap(),
+        b"local draft"
+    );
+}
+
+#[test]
 fn gc_deletes_only_registered_unreachable_artifacts_and_rechecks_selector() {
     let (fixture, store) = Fixture::new();
     {
