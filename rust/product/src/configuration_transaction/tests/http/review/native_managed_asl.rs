@@ -116,11 +116,11 @@ impl Incoming for Remote {
 }
 
 fn originate(
-    client: &Client<'_>,
     directory: &Path,
-    station: &str,
     stats: &TcpListener,
     foreground: &mut Foreground,
+    begin: impl FnOnce(&mut Foreground),
+    verify: impl FnOnce(),
 ) {
     use std::sync::mpsc;
     let (bound, address) = mpsc::sync_channel(1);
@@ -183,18 +183,23 @@ fn originate(
             directory,
             address.recv_timeout(Duration::from_secs(5)).unwrap(),
         );
-        let outcome = operation_outcome(
-            client,
-            station,
-            json!({"action":"connect","mode":"transceive","parameter":REMOTE}),
-        );
-        assert_eq!(outcome, "admitted");
+        begin(foreground);
         received
             .recv_timeout(Duration::from_secs(16))
             .expect("actual outgoing call and nonzero PCM");
         reported(stats, &format!("T{REMOTE}"), foreground);
+        verify();
         drop(stay);
         worker.join().unwrap();
+    });
+}
+
+fn check_manual_links(path: &Path, ports: Value) {
+    let expected = json!({"version":1,"ports":ports});
+    wait_until(|| match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap() == expected,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => panic!("could not read the saved permanent links: {error}"),
     });
 }
 
@@ -285,11 +290,55 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
                     .is_some_and(|owner| owner != 0)
         });
         if std::env::var(CASE).as_deref() == Ok("standalone-managed-asl-originate") {
-            originate(&client, &directory, station, &stats, &mut process);
-            process.signal("-TERM");
-            wait_stopped(&mut process);
-            assert!(store.try_writer_lease().is_ok());
-            drop(UdpSocket::bind(iax).unwrap());
+            let record = scenario.fixture.0.join("permanent-links.json");
+            let drain = |foreground: &mut Foreground| {
+                foreground.signal("-TERM");
+                wait_stopped(foreground);
+                assert!(store.try_writer_lease().is_ok());
+                drop(
+                    UdpSocket::bind(iax).expect("standalone did not release the managed listener"),
+                );
+            };
+            originate(
+                &directory,
+                &stats,
+                &mut process,
+                |_| {
+                    assert_eq!(
+                        operation_outcome(
+                            &client,
+                            station,
+                            json!({"action":"connect_permanent","mode":"transceive","parameter":REMOTE}),
+                        ),
+                        "admitted"
+                    );
+                },
+                || check_manual_links(&record, json!({(station):{(REMOTE):"transceive"}})),
+            );
+            drain(&mut process);
+            originate(
+                &directory,
+                &stats,
+                &mut process,
+                |foreground| {
+                    // Only restored intent can dial the new fixture listener.
+                    *foreground = start(&document);
+                    wait_service(&client, address, foreground);
+                    confirmed(&client, revision, station);
+                },
+                || {
+                    assert_eq!(
+                        operation_outcome(
+                            &client,
+                            station,
+                            json!({"action":"disconnect_permanent","parameter":REMOTE}),
+                        ),
+                        "admitted"
+                    );
+                    check_manual_links(&record, json!({}));
+                },
+            );
+            drain(&mut process);
             break;
         }
         let provider = IaxClient::load(Path::new("librptadviax2.so.2")).unwrap();
