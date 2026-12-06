@@ -920,6 +920,27 @@ fn managed_asterisk_prepares_and_cancels_an_asl_account_before_opening_a_listene
 }
 
 #[test]
+fn module_unload_waits_for_a_captured_asl_handoff() {
+    with_running_asl(|_| {
+        let handoff =
+            asl_incoming("1000").expect("the active ASL account admits its first handoff");
+        UNLOAD_WARNING.with(|warning| *warning.borrow_mut() = None);
+
+        assert_eq!(super::unload(), -1);
+        assert_eq!(
+            UNLOAD_WARNING.with(|warning| warning.take()).as_deref(),
+            Some("AllStarLink ingress is still draining"),
+        );
+        assert!(STATE.lock().unwrap().is_some());
+        assert!(asl_incoming("1000").is_none());
+
+        drop(handoff);
+        assert_eq!(super::unload(), 0);
+        assert!(STATE.lock().unwrap().is_none());
+    });
+}
+
+#[test]
 fn one_module_unload_drains_the_active_asl_withdrawal() {
     thread_local! {
         static SAW_PENDING: Cell<bool> = const { Cell::new(false) };
