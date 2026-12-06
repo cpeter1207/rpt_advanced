@@ -2144,6 +2144,31 @@ fn parrot_epoch_rejects_delayed_preparation_and_rearms_after_unkey() {
 }
 
 #[test]
+fn an_unclaimed_parrot_capture_is_recycled_when_its_epoch_ends() {
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings {
+            parrot_enabled: true,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    node.observe_parrot_at_epoch(true, &[0.75], 0);
+    node.observe_parrot_at_epoch(false, &[], 0);
+    node.observe_parrot_at_epoch(false, &[], 1);
+    node.observe_parrot_at_epoch(false, &[], 2);
+    node.observe_parrot_at_epoch(true, &[0.125], 2);
+    node.observe_parrot_at_epoch(false, &[], 2);
+
+    let current = control.take_parrot_capture().unwrap();
+    assert_eq!(current.samples(), &[0.125]);
+    control.recycle_parrot_capture(current);
+    assert!(control.take_parrot_capture().is_none());
+}
+
+#[test]
 fn receive_activity_discards_a_queued_parrot_before_playback() {
     let (mut node, mut control) = NodeController::new(
         ControllerSettings {

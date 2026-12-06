@@ -554,6 +554,15 @@ fn telemetry_enable_retains_runtime_state_only_for_unchanged_saved_members() {
     old.register_automatic_telemetry(binding, "net", true);
     let mut next = make();
     let enabled = next.register_automatic_telemetry(binding, "net", false);
+    let announcement = next.register_automatic_telemetry(
+        ResourceBinding {
+            kind: ResourceKind::Announcement,
+            ..replacement
+        },
+        "net",
+        true,
+    );
     next.retain_automatic_telemetry(&old);
     assert!(!enabled.load(Ordering::Acquire));
+    assert!(announcement.load(Ordering::Acquire));
 }
