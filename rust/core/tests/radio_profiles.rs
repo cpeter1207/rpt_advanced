@@ -1435,7 +1435,7 @@ fn selected_port_devices_apply_shared_framing_without_changing_inherited_signals
                 false,
                 Kind::Interface,
                 Some(
-                    json!({"serial":{"device":"/dev/ttyUSB0"},"parallel":{"device":"/dev/parport0"}}),
+                    json!({"serial":{"device":"/dev/ttyUSB0","rtscts":false,"dsrdtr":false,"xonxoff":false},"parallel":{"device":"/dev/parport0"}}),
                 ),
             ),
             (
@@ -1454,14 +1454,33 @@ fn selected_port_devices_apply_shared_framing_without_changing_inherited_signals
             (
                 true,
                 Kind::Interface,
-                Some(json!({"serial":{"device":serial},"parallel":{"device":parallel}})),
+                Some(
+                    json!({"serial":{"device":serial,"rtscts":true,"dsrdtr":true,"xonxoff":true},"parallel":{"device":parallel}}),
+                ),
             ),
         ],
         |candidate| {
             let profiles = candidate
                 .resolve_radio_profiles_with_devices(&devices, |a, b| a == b)
                 .unwrap();
-            assert!(profiles.warnings().is_empty());
+            let warnings = profiles.warnings();
+            assert_eq!(warnings.len(), 3);
+            for field in ["rtscts", "dsrdtr", "xonxoff"] {
+                assert_eq!(
+                    profiles.local(id(3)).unwrap().configuration["serial"][field],
+                    false
+                );
+                assert!(
+                    profiles.local(id(6)).unwrap().configuration["serial"]
+                        .get(field)
+                        .is_none()
+                );
+                assert!(warnings.iter().any(|w| w.resource.id == id(6)
+                    && w.warning
+                        == rpt_advanced_core::config::resources::ResourceWarning::InvalidValue(
+                            field
+                        )));
+            }
             let site = profiles.site();
             let port = profiles.port(id(2)).unwrap();
             let framing = |s: &Serial| (s.baud_rate, s.data_bits, s.parity, s.stop_bits);
@@ -2028,7 +2047,16 @@ fn remote_projection_preserves_inherited_scan_order_and_native_memory_modes() {
                     "hamlib":{"model":"RIG_MODEL_DUMMY"}
                 })),
             ),
-            (true, Kind::Radio, Some(json!({"startup_memory":2}))),
+            (
+                false,
+                Kind::Radio,
+                Some(json!({"offset_magnitude_mhz":0.600001})),
+            ),
+            (
+                true,
+                Kind::Radio,
+                Some(json!({"startup_memory":2,"offset_magnitude_mhz":0.6000001})),
+            ),
             (
                 true,
                 Kind::Limits,
@@ -2053,6 +2081,17 @@ fn remote_projection_preserves_inherited_scan_order_and_native_memory_modes() {
             let profiles = c.resolve_radio_profiles().unwrap();
             let port = profiles.port(id(2)).unwrap();
             let dto = serde_json::to_value(port.remote_settings("376").unwrap()).unwrap();
+            let [warning] = profiles.warnings() else {
+                panic!("expected only the sub-hertz port offset warning");
+            };
+            assert_eq!(warning.resource.id, id(5));
+            assert_eq!(
+                warning.warning,
+                rpt_advanced_core::config::resources::ResourceWarning::InvalidValue(
+                    "offset_magnitude_mhz"
+                )
+            );
+            assert_eq!(dto["offset_magnitude_hz"], 600001);
             assert_eq!(dto["startup_memory"], 2);
             assert_eq!(dto["dtmf_access"], "disabled");
             assert_eq!(
@@ -2062,6 +2101,7 @@ fn remote_projection_preserves_inherited_scan_order_and_native_memory_modes() {
             );
             for (index, mode) in [2, 3, 4].into_iter().enumerate() {
                 assert_eq!(dto["memories"][index]["selector"], index + 1);
+                assert_eq!(dto["memories"][index]["state"]["offset_hz"], 0);
                 assert_eq!(dto["memories"][index]["state"]["mode"], mode);
             }
         },
