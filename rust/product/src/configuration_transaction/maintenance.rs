@@ -21,6 +21,12 @@ use rptadv_peer_support::{
     },
 };
 
+#[cfg(test)]
+pub(super) fn serialize_receipt_fixture(value: &serde_json::Value) -> Option<Vec<u8>> {
+    let record = serde_json::from_value::<Record>(value.clone()).ok()?;
+    serde_json::to_vec(&record).ok()
+}
+
 /// Value-free offline command failure; no supplied bytes are printable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaintenanceError {

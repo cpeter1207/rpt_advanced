@@ -1,6 +1,8 @@
 //! Ciphertext, separate delivered key IDs, exact retry and publication faults.
 use super::*;
-use crate::configuration_transaction::maintenance::{Maintenance, MaintenanceError};
+use crate::configuration_transaction::maintenance::{
+    Maintenance, MaintenanceError, serialize_receipt_fixture,
+};
 
 #[test]
 fn maintenance_descriptor_inspects_the_store_and_releases_borrowed_output() {
@@ -1882,6 +1884,49 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
         assert!(state.journal.is_some());
         state.desired
     };
+    let state_bytes = fs::read(dest.0.join("state.json")).unwrap();
+    let record_path = dest.0.join("maintenance.json");
+    let good_bytes = fs::read(&record_path).unwrap();
+    let good: Value = serde_json::from_slice(&good_bytes).unwrap();
+    assert_eq!(serialize_receipt_fixture(&good).unwrap(), good_bytes);
+
+    // A restart must use a receipt that still describes its own published
+    // selector, immutable artifacts, and working-tree transition.
+    let different_digest = "fe".repeat(32);
+    for (pointer, replacement) in [
+        (
+            "/pending/restore/journal/path",
+            json!("journals/550e8400-e29b-41d4-a716-446655440000.json"),
+        ),
+        (
+            "/pending/restore/manifest/path",
+            json!("manifests/unrelated.json"),
+        ),
+        ("/request/restore/observed", json!(different_digest)),
+        ("/working/digest", json!(different_digest)),
+        (
+            "/pending/restore/target_working/digest",
+            json!(different_digest),
+        ),
+        ("/pending/restore/target_working/directories", json!([])),
+    ] {
+        let mut edited = good.clone();
+        let field = edited.pointer_mut(pointer).unwrap();
+        assert_ne!(*field, replacement, "the fixture must change {pointer}");
+        *field = replacement;
+        let edited = serialize_receipt_fixture(&edited).expect("well-formed pending record");
+        dest.put("maintenance.json", &edited);
+        assert_eq!(
+            command(1, &request, None).unwrap()["maintenance"]["status"],
+            "invalid",
+            "{pointer}"
+        );
+        assert!(command(4, &request, None).is_err(), "{pointer}");
+        assert_eq!(fs::read(dest.0.join("state.json")).unwrap(), state_bytes);
+        assert_eq!(fs::read(&record_path).unwrap(), edited);
+    }
+    dest.put("maintenance.json", &good_bytes);
+
     let resumed = command(4, &request, None);
     assert!(
         resumed.is_ok(),
@@ -2131,6 +2176,62 @@ fn fix3_encoded_record_cap_and_unknown_metadata_stop_before_effects() {
     assert!(command(2, &req, None).is_err());
     assert_eq!(fs::read(f.0.join("state.json")).unwrap(), raw_state);
     assert!(f.0.join("manifests/orphan.json").exists());
+}
+
+#[test]
+fn corrupted_completed_receipts_leave_the_selected_store_untouched() {
+    let (fixture, owner) = fix1_public("selected");
+    let state_bytes = fs::read(fixture.0.join("state.json")).unwrap();
+    let selected = fix1_capture(&owner);
+    drop(owner);
+
+    let mut request = fix3_request(&fixture);
+    request["expected_state_sha256"] = command(1, &request, None).unwrap()["state_sha256"].clone();
+    let completed = command(2, &request, None).unwrap();
+    let record_path = fixture.0.join("maintenance.json");
+    let good_bytes = fs::read(&record_path).unwrap();
+    let good: Value = serde_json::from_slice(&good_bytes).unwrap();
+    assert_eq!(serialize_receipt_fixture(&good).unwrap(), good_bytes);
+    let survivor = good["gc"]["survivors"].as_array().unwrap()[0].clone();
+
+    // Each edit models a single inconsistent or over-limit durable receipt.
+    for (field, replacement) in [
+        ("/version", json!(2)),
+        ("/store", json!("550e8400-e29b-41d4-a716-446655440000")),
+        ("/bounds/file_bytes", json!(1)),
+        ("/bounds/path_bytes", json!(1)),
+        ("/gc/removed", json!(usize::MAX)),
+        ("/gc/survivors", json!([survivor, survivor])),
+        ("/gc", Value::Null),
+        ("/working/directories", json!("wrong type")),
+        ("/working/directories", json!(vec!["working/site"; 8193])),
+        ("/pending", json!("retain")),
+    ] {
+        let mut edited = good.clone();
+        *edited.pointer_mut(field).unwrap() = replacement;
+        let edited = if field == "/working/directories" {
+            // Invalid collection shapes must fail the decoder, before record validation.
+            assert!(serialize_receipt_fixture(&edited).is_none());
+            serde_json::to_vec(&edited).unwrap()
+        } else {
+            serialize_receipt_fixture(&edited).expect("well-formed completed record")
+        };
+        fixture.put("maintenance.json", &edited);
+        let inspection = command(1, &request, None).unwrap();
+        assert_eq!(inspection["maintenance"]["status"], "invalid", "{field}");
+        assert!(command(2, &request, None).is_err(), "{field}");
+        assert_eq!(fs::read(&record_path).unwrap(), edited, "{field}");
+        assert_eq!(
+            fs::read(fixture.0.join("state.json")).unwrap(),
+            state_bytes,
+            "{field}"
+        );
+        for (path, bytes) in selected.artifacts() {
+            assert_eq!(fs::read(fixture.0.join(path)).unwrap(), bytes, "{field}");
+        }
+    }
+    fixture.put("maintenance.json", &good_bytes);
+    assert_eq!(command(2, &request, None).unwrap(), completed);
 }
 
 #[test]
