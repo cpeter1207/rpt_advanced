@@ -17,6 +17,9 @@ from pathlib import Path
 
 PORT = 3478
 TLS_PORT = 5349
+TCP_PEER_TEST = (
+    "rustls_lifecycle::authenticated_tls_connects_a_tcp_peer_on_a_distinct_socket"
+)
 
 
 def openssl(*args, directory):
@@ -102,11 +105,12 @@ def pki(directory):
     )
 
 
-def start_configuration(directory):
+def start_configuration(directory, *, tcp_peer):
     os.umask(0o077)
     pki(directory)
     secret = secrets.token_hex(32)
     config = directory / "turnserver.conf"
+    peer_transport = "" if tcp_peer else "no-tcp-relay\n"
     config.write_text(
         f"listening-port={PORT}\n"
         f"tls-listening-port={TLS_PORT}\n"
@@ -117,7 +121,7 @@ def start_configuration(directory):
         "realm=turn-fixture.test\n"
         "no-cli\n"
         "no-dtls\n"
-        "no-tcp-relay\n"
+        f"{peer_transport}"
         "allow-loopback-peers\n"
         "no-multicast-peers\n"
         "relay-threads=1\n"
@@ -174,21 +178,11 @@ def report_failure(log_path):
     )
 
 
-def inside(turnserver, test):
-    interfaces = {
-        line.split(":", 1)[0].strip()
-        for line in Path("/proc/net/dev").read_text().splitlines()[2:]
-    }
-    if interfaces != {"lo"}:
-        raise RuntimeError("refusing to start coturn outside a loopback-only namespace")
-    link = subprocess.run(
-        ["ip", "-j", "link", "show", "dev", "lo"], capture_output=True, check=True
-    )
-    if "UP" not in json.loads(link.stdout)[0]["flags"]:
-        subprocess.run(["ip", "link", "set", "dev", "lo", "up"], check=True)
+def run_coturn(turnserver, test, *, tcp_peer):
+    selection = "--exact" if tcp_peer else "--skip"
     with tempfile.TemporaryDirectory(prefix="rpt-turn-probe-") as temporary:
         directory = Path(temporary)
-        config = start_configuration(directory)
+        config = start_configuration(directory, tcp_peer=tcp_peer)
         log_path = directory / "coturn.log"
         with log_path.open("wb") as log:
             server = subprocess.Popen(
@@ -200,7 +194,7 @@ def inside(turnserver, test):
             try:
                 wait_ready(server)
                 subprocess.run(
-                    [test, "--ignored", "--nocapture"],
+                    [test, "--ignored", "--nocapture", selection, TCP_PEER_TEST],
                     env={**os.environ, "RPTADV_TURN_FIXTURE_DIR": str(directory)},
                     check=True,
                     timeout=60,
@@ -216,6 +210,31 @@ def inside(turnserver, test):
                     except subprocess.TimeoutExpired:
                         server.kill()
                         server.wait(timeout=3)
+
+
+def inside(turnserver, test):
+    interfaces = {
+        line.split(":", 1)[0].strip()
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]
+    }
+    if interfaces != {"lo"}:
+        raise RuntimeError("refusing to start coturn outside a loopback-only namespace")
+    link = subprocess.run(
+        ["ip", "-j", "link", "show", "dev", "lo"], capture_output=True, check=True
+    )
+    if "UP" not in json.loads(link.stdout)[0]["flags"]:
+        subprocess.run(["ip", "link", "set", "dev", "lo", "up"], check=True)
+    ignored = subprocess.run(
+        [test, "--list", "--ignored"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    ).stdout.splitlines()
+    if f"{TCP_PEER_TEST}: test" not in ignored:
+        raise RuntimeError("the TURN test binary lacks the required TCP peer fixture")
+    run_coturn(turnserver, test, tcp_peer=False)
+    run_coturn(turnserver, test, tcp_peer=True)
 
 
 def coverage(cargo, runner):

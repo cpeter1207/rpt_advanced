@@ -267,17 +267,33 @@ mod rustls_lifecycle {
         crypto::ring::default_provider,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     };
-    use std::{io::Cursor, net::SocketAddr, sync::Arc};
+    use std::{
+        io::{Cursor, Read, Write},
+        net::{Shutdown, SocketAddr, TcpListener},
+        sync::Arc,
+    };
     use turn_client_proto::{
-        api::{TurnClientApi, TurnConfig, TurnEvent, TurnPeerData, TurnPollRet, TurnRecvRet},
+        api::{
+            SendError, TurnClientApi, TurnConfig, TurnEvent, TurnPeerData, TurnPollRet, TurnRecvRet,
+        },
         stun::agent::Transmit,
         types::{Instant as TurnTime, TransportType, TurnCredentials},
     };
     use turn_client_rustls::TurnClientRustls;
 
     const UDP: TransportType = TransportType::Udp;
+    const TCP: TransportType = TransportType::Tcp;
 
     fn client(directory: &Path, local: SocketAddr, remote: SocketAddr) -> TurnClientRustls {
+        client_for(directory, local, remote, UDP)
+    }
+
+    fn client_for(
+        directory: &Path,
+        local: SocketAddr,
+        remote: SocketAddr,
+        allocation: TransportType,
+    ) -> TurnClientRustls {
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from(
@@ -291,10 +307,11 @@ mod rustls_lifecycle {
             .with_no_client_auth();
         let credentials = std::fs::read_to_string(directory.join("tls.credentials")).unwrap();
         let mut credentials = credentials.lines();
-        let turn = TurnConfig::new(TurnCredentials::new(
+        let mut turn = TurnConfig::new(TurnCredentials::new(
             credentials.next().unwrap(),
             credentials.next().unwrap(),
         ));
+        turn.set_allocation_transport(allocation);
         TurnClientRustls::allocate(
             local,
             remote,
@@ -309,12 +326,17 @@ mod rustls_lifecycle {
         bytes: Vec<u8>,
         now: TurnTime,
     ) -> Option<TurnPeerData<Vec<u8>>> {
-        let wire = Transmit::new(
-            bytes,
-            client.transport(),
-            client.remote_addr(),
-            client.local_addr(),
-        );
+        let local = client.local_addr();
+        receive_on(client, local, bytes, now)
+    }
+
+    fn receive_on(
+        client: &mut TurnClientRustls,
+        local: SocketAddr,
+        bytes: Vec<u8>,
+        now: TurnTime,
+    ) -> Option<TurnPeerData<Vec<u8>>> {
+        let wire = Transmit::new(bytes, client.transport(), client.remote_addr(), local);
         match client.recv(wire, now) {
             TurnRecvRet::Handled => None,
             TurnRecvRet::PeerData(packet) => Some(packet),
@@ -468,6 +490,179 @@ mod rustls_lifecycle {
         ));
         assert!(matches!(client.poll(now), TurnPollRet::Closed));
         assert!(client.relayed_addresses().next().is_none());
+    }
+
+    fn write_tcp_record(sockets: &mut [Socket], from: SocketAddr, bytes: &[u8]) {
+        sockets
+            .iter_mut()
+            .find(|socket| socket.local() == from)
+            .expect("TURN writes on its owned TCP socket")
+            .write(bytes);
+    }
+
+    fn drive_tcp_peer<T>(
+        client: &mut TurnClientRustls,
+        sockets: &mut Vec<Socket>,
+        start: Instant,
+        peer: SocketAddr,
+        mut ready: impl FnMut(&mut TurnClientRustls, Option<TurnPeerData<Vec<u8>>>) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + WAIT;
+        let mut buffer = [0; 8192];
+        loop {
+            assert!(Instant::now() < deadline, "TCP peer lifecycle stalled");
+            let now = TurnTime::ZERO + start.elapsed();
+            match client.poll(now) {
+                TurnPollRet::AllocateTcpSocket {
+                    id,
+                    socket,
+                    peer_addr,
+                } => {
+                    assert_eq!(sockets.len(), 1);
+                    assert_eq!(peer_addr, peer);
+                    assert_eq!(socket.from, sockets[0].local());
+                    assert_eq!(socket.to, client.remote_addr());
+                    assert_eq!(socket.transport, TCP);
+                    let connection = Socket::connect(socket.to, false);
+                    let local = connection.local();
+                    assert_ne!(local, socket.from);
+                    client
+                        .allocated_tcp_socket(id, socket, peer, Some(local), now)
+                        .unwrap();
+                    sockets.push(connection);
+                }
+                TurnPollRet::WaitUntil(_) => {}
+                _ => panic!("TURN closed before the TCP peer exchange completed"),
+            }
+            while let Some(record) = client.poll_transmit(now) {
+                assert_eq!(record.to, client.remote_addr());
+                write_tcp_record(sockets, record.from, record.data.as_ref());
+            }
+            let pending = client.poll_recv(now);
+            if let Some(value) = ready(client, pending) {
+                return value;
+            }
+            for socket in &mut *sockets {
+                if let Some(length) = socket.read(&mut buffer) {
+                    let data = receive_on(client, socket.local(), buffer[..length].to_vec(), now);
+                    if let Some(value) = ready(client, data) {
+                        return value;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the separate loopback-only coturn TCP peer fixture"]
+    fn authenticated_tls_connects_a_tcp_peer_on_a_distinct_socket() {
+        let directory = fixture_directory();
+        let remote = "127.0.0.1:5349".parse().unwrap();
+        let mut control = Socket::connect(remote, false);
+        let mut client = client_for(&directory, control.local(), remote, TCP);
+        let start = Instant::now();
+        let relay = drive_until(&mut client, &mut control, start, |client, _| {
+            match client.poll_event()? {
+                TurnEvent::AllocationCreated(TCP, address) => Some(address),
+                _ => panic!("expected an authenticated TCP allocation"),
+            }
+        });
+        assert_eq!(
+            client.relayed_addresses().collect::<Vec<_>>(),
+            [(TCP, relay)]
+        );
+
+        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let destination = peer.local_addr().unwrap();
+        client
+            .create_permission(TCP, destination.ip(), TurnTime::ZERO + start.elapsed())
+            .unwrap();
+        drive_until(&mut client, &mut control, start, |client, _| {
+            match client.poll_event()? {
+                TurnEvent::PermissionCreated(TCP, ip) => {
+                    assert_eq!(ip, destination.ip());
+                    Some(())
+                }
+                _ => panic!("expected TCP peer permission"),
+            }
+        });
+        client
+            .tcp_connect(destination, TurnTime::ZERO + start.elapsed())
+            .unwrap();
+
+        let mut sockets = vec![control];
+        drive_tcp_peer(
+            &mut client,
+            &mut sockets,
+            start,
+            destination,
+            |client, _| match client.poll_event()? {
+                TurnEvent::TcpConnected(address) => {
+                    assert_eq!(address, destination);
+                    Some(())
+                }
+                _ => panic!("expected the bound TCP peer connection"),
+            },
+        );
+        let (mut peer_stream, source) = peer.accept().expect("coturn connected to the peer");
+        assert_eq!(source, relay);
+        peer_stream.set_nonblocking(false).unwrap();
+        peer_stream.set_read_timeout(Some(WAIT)).unwrap();
+        peer_stream.set_write_timeout(Some(WAIT)).unwrap();
+        let data_local = sockets[1].local();
+        let outgoing = b"on the bound TCP socket";
+        let record = client
+            .send_to(TCP, destination, outgoing, TurnTime::ZERO + start.elapsed())
+            .unwrap()
+            .expect("connected peer yields a TLS record")
+            .build();
+        assert_eq!((record.from, record.to), (data_local, remote));
+        write_tcp_record(&mut sockets, record.from, record.data.as_ref());
+        let mut received = [0; b"on the bound TCP socket".len()];
+        peer_stream.read_exact(&mut received).unwrap();
+        assert_eq!(&received, outgoing);
+
+        let reply = b"return on bound TCP socket";
+        peer_stream.write_all(reply).unwrap();
+        let mut received = Vec::new();
+        drive_tcp_peer(
+            &mut client,
+            &mut sockets,
+            start,
+            destination,
+            |_, packet| {
+                let packet = packet?;
+                assert_eq!((packet.transport, packet.peer), (TCP, destination));
+                received.extend_from_slice(packet.data());
+                assert!(reply.starts_with(&received));
+                (received.len() == reply.len()).then_some(())
+            },
+        );
+        assert_eq!(&received, reply);
+
+        let Socket::Tcp(data) = sockets.pop().unwrap() else {
+            unreachable!()
+        };
+        data.shutdown(Shutdown::Both).unwrap();
+        client.tcp_closed(data_local, remote, TurnTime::ZERO + start.elapsed());
+        assert!(matches!(
+            client.send_to(TCP, destination, outgoing, TurnTime::ZERO + start.elapsed()),
+            Err(SendError::NoTcpSocket)
+        ));
+        match peer_stream.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            _ => panic!("expected the closed data socket to terminate the peer stream"),
+        }
+        assert_eq!(
+            client.relayed_addresses().collect::<Vec<_>>(),
+            [(TCP, relay)]
+        );
+        let Socket::Tcp(control) = sockets.pop().unwrap() else {
+            unreachable!()
+        };
+        control.shutdown(Shutdown::Both).unwrap();
     }
 }
 
