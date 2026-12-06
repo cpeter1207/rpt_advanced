@@ -401,6 +401,45 @@ fn status_stream_divides_large_meter_batches_without_resync() {
 }
 
 #[test]
+fn status_stream_resyncs_when_a_single_observation_exceeds_its_frame_bound() {
+    let pki = Pki::new();
+    let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
+    let config = pki.client("backend", Some("cli"));
+    for oversized_meter in [false, true] {
+        let mut connection = connect(listener.local_addr(), config.clone(), "localhost");
+        send_status(&mut connection, "localhost", "");
+        let admitted = claim(&mut inbox);
+        let oversized = json!({"fixture": "x".repeat(5 * 1024 * 1024)});
+        let (publisher, stream) = if oversized_meter {
+            let (publisher, stream) =
+                StatusStream::new("boot".into(), vec![json!({"complete":true})], Some(10));
+            publisher.meters(&[meter("rx", oversized)]);
+            (publisher, stream)
+        } else {
+            StatusStream::new("boot".into(), vec![oversized], None)
+        };
+        admitted.respond_status_stream(stream);
+
+        let mut socket = status_socket(connection);
+        let sequence = if oversized_meter {
+            assert_eq!(
+                status_frame(&mut socket),
+                json!({"type":"snapshot","boot_id":"boot","seq":"1","data":{"complete":true}})
+            );
+            "2"
+        } else {
+            "1"
+        };
+        assert_eq!(
+            status_frame(&mut socket),
+            json!({"type":"resync_required","boot_id":"boot","seq":sequence,"reason":"producer_loss"})
+        );
+        expect_close(&mut socket, CloseCode::Again);
+        drop(publisher);
+    }
+}
+
+#[test]
 fn status_stream_reports_overflow_while_regular_get_remains_available() {
     let pki = Pki::new();
     let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
