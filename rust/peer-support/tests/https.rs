@@ -554,8 +554,62 @@ fn upgraded_status_stream_cannot_outlive_its_certificate() {
 }
 
 #[test]
-#[ignore = "runs the real 15-second idle and Pong deadlines"]
 fn status_stream_requires_pong_for_server_idle_ping() {
+    let pki = Pki::new();
+    let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
+    let config = pki.client("backend", Some("cli"));
+    let mut open = || {
+        let mut conn = connect(listener.local_addr(), Arc::clone(&config), "localhost");
+        conn.get_mut()
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(25)))
+            .unwrap();
+        send_status(&mut conn, "localhost", "");
+        let admitted = claim(&mut inbox);
+        let (publisher, stream) =
+            StatusStream::new("boot".into(), vec![json!({"complete":true})], None);
+        admitted.respond_status_stream(stream);
+        let mut socket = status_socket(conn);
+        assert_eq!(status_frame(&mut socket)["type"], "snapshot");
+        (socket, publisher)
+    };
+
+    let (mut unanswered, _unanswered_publisher) = open();
+    let (mut answered, publisher) = open();
+
+    let Message::Ping(unanswered_nonce) = unanswered.read().unwrap() else {
+        panic!("expected an idle Ping for the first viewer");
+    };
+    // A legal unsolicited Pong replaces tungstenite's queued automatic reply.
+    // It does not acknowledge the server's nonce.
+    let unsolicited = b"previous".to_vec().into();
+    assert_ne!(unanswered_nonce, unsolicited);
+    unanswered.send(Message::Pong(unsolicited)).unwrap();
+    let Message::Ping(answered_nonce) = answered.read().unwrap() else {
+        panic!("expected an idle Ping for the second viewer");
+    };
+    answered.flush().unwrap();
+
+    let Message::Close(Some(closed)) = unanswered.read().unwrap() else {
+        panic!("expected to close the viewer without a matching Pong");
+    };
+    assert_eq!(closed.code, CloseCode::Away);
+    assert_eq!(closed.reason, "heartbeat_timeout");
+
+    let Message::Ping(next_nonce) = answered.read().unwrap() else {
+        panic!("expected another idle Ping after acknowledging the first");
+    };
+    assert_ne!(next_nonce, answered_nonce);
+    answered.flush().unwrap();
+    assert!(publisher.event(Arc::new(json!({"kind":"port.changed"}))));
+    assert_eq!(
+        status_frame(&mut answered),
+        json!({"type":"event","boot_id":"boot","seq":"2","kind":"port.changed"})
+    );
+}
+
+#[test]
+fn status_stream_closes_when_the_publisher_retires() {
     let pki = Pki::new();
     let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
     let mut conn = connect(
@@ -563,26 +617,33 @@ fn status_stream_requires_pong_for_server_idle_ping() {
         pki.client("backend", Some("cli")),
         "localhost",
     );
-    conn.get_mut()
-        .sock
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
     send_status(&mut conn, "localhost", "");
     let admitted = claim(&mut inbox);
-    let (_publisher, stream) =
+    let connection = admitted.connection.clone();
+    let (publisher, stream) =
         StatusStream::new("boot".into(), vec![json!({"complete":true})], None);
     admitted.respond_status_stream(stream);
     let mut socket = status_socket(conn);
-    assert_eq!(status_frame(&mut socket)["type"], "snapshot");
+    assert_eq!(
+        status_frame(&mut socket),
+        json!({"type":"snapshot","boot_id":"boot","seq":"1","data":{"complete":true}})
+    );
+    assert!(connection.is_alive());
+    drop(publisher);
 
-    let idle = Instant::now();
-    assert!(matches!(socket.read().unwrap(), Message::Ping(_)));
-    assert!(idle.elapsed() >= Duration::from_millis(14_950));
-    // Never flush tungstenite's automatically queued Pong. The server should close.
-    let sent = Instant::now();
-    std::thread::sleep(Duration::from_millis(15_100));
-    expect_close(&mut socket, CloseCode::Away);
-    assert!(sent.elapsed() < Duration::from_secs(18));
+    let Message::Close(Some(closed)) = socket.read().unwrap() else {
+        panic!("expected normal closure after the producer retires");
+    };
+    assert_eq!(closed.code, CloseCode::Away);
+    assert_eq!(closed.reason, "publisher_stopped");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while connection.is_alive() {
+        assert!(
+            Instant::now() < deadline,
+            "retired status stream was not drained"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[test]
