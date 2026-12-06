@@ -135,7 +135,21 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
 
     let services = services();
     let mut participant = Participant::default();
-    let attempt = NonZeroU64::MIN;
+    let stage_prior = |participant: &mut Participant, serial| {
+        participant.stage(
+            serial,
+            services,
+            &prior.runtime().protocols,
+            |_| None,
+            |_| true,
+            MailboxChanges::default(),
+        )
+    };
+    let unused = NonZeroU64::MIN;
+    let attempt = NonZeroU64::new(2).unwrap();
+    let next = NonZeroU64::new(3).unwrap();
+    stage_prior(&mut participant, unused).unwrap();
+    stage_prior(&mut participant, unused).unwrap();
     let changed =
         MailboxChanges::between(prior.runtime(), candidate.runtime(), |id| id != pin_rotated);
     participant
@@ -153,23 +167,23 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
             .iter()
             .all(|&(port, id, _)| participant.admits_mailbox(port, id))
     );
+    assert_eq!(participant.finish(unused), Err(crate::Error::Admission));
     assert!(participant.apply(attempt).unwrap());
+    assert_eq!(
+        stage_prior(&mut participant, next),
+        Err(crate::Error::Reservation)
+    );
     check_fences(&participant);
     assert!(participant.abandon(attempt).unwrap());
     check_fences(&participant);
 
-    let next = NonZeroU64::new(2).unwrap();
-    participant
-        .stage(
-            next,
-            services,
-            &prior.runtime().protocols,
-            |_| None,
-            |_| true,
-            MailboxChanges::default(),
-        )
-        .unwrap();
+    stage_prior(&mut participant, next).unwrap();
     assert!(!participant.admits_mailbox(first, restricted));
+    assert!(participant.apply(next).unwrap());
+    assert_eq!(
+        stage_prior(&mut participant, next),
+        Err(crate::Error::Reservation)
+    );
     assert!(participant.apply(next).unwrap());
     participant.finish(next).unwrap();
     assert!(
@@ -177,8 +191,14 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
             .iter()
             .all(|&(port, id, _)| participant.admits_mailbox(port, id))
     );
+    let stopping = NonZeroU64::new(4).unwrap();
+    stage_prior(&mut participant, stopping).unwrap();
     assert!(participant.stop(services).unwrap());
     assert!(!participant.admits_mailbox(second, restricted));
+    assert_eq!(
+        stage_prior(&mut participant, stopping),
+        Err(crate::Error::Reservation)
+    );
 }
 
 #[test]
