@@ -3786,6 +3786,138 @@ pub(crate) fn with_ingress_mute(
 
 #[cfg(target_os = "linux")]
 #[test]
+fn playback_status_reports_media_failure_and_recovers_after_a_delayed_drain() {
+    use crate::management::status::edges::Payload;
+    use rpt_advanced_core::audio::{PcmRead, PcmStreamReader};
+
+    struct Recording {
+        fails: bool,
+    }
+    impl PcmStreamReader for Recording {
+        fn render(&mut self, output: &mut [f32]) -> PcmRead {
+            if self.fails {
+                return PcmRead::Failed;
+            }
+            let Some(sample) = output.first_mut() else {
+                return PcmRead::Pending;
+            };
+            *sample = 0.25;
+            PcmRead::FinalSamples(1)
+        }
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let station = host.handoff_owner(LOCAL).unwrap();
+    let port = LOCAL.parse().unwrap();
+    let lease = Arc::clone(&host.leases[0].1);
+    assert!(lease.lock().unwrap().quiesce());
+    let mut owners = lease.lock().unwrap().owners.take().unwrap();
+    let _ = host.status_edges.drain();
+
+    let mut now_ms = clock().now_ms;
+    let mut render = |host: &mut Host, fails| {
+        host.runtime
+            .queue_rf_voice(
+                LOCAL,
+                Box::new(Recording { fails }),
+                Some("Recorded notice"),
+            )
+            .unwrap();
+        let mut pcm = [0.0; 12_480];
+        owners
+            .1
+            .acquire()
+            .unwrap()
+            .state()
+            .controller
+            .process_audio(false, false, &[], &mut pcm);
+        now_ms += 260;
+        (now_ms, pcm.iter().any(|sample| *sample != 0.0))
+    };
+    let collect = |host: &mut Host, now_ms| {
+        host.collect_telemetry_status(LOCAL, now_ms);
+        let (lost, edges) = host.status_edges.drain();
+        let playback: Vec<_> = edges
+            .into_iter()
+            .filter_map(|edge| {
+                let Payload::Telemetry {
+                    id,
+                    playback_generation,
+                    kind,
+                    value,
+                    terminal,
+                } = edge.payload
+                else {
+                    return None;
+                };
+                assert_eq!(
+                    (edge.port, edge.generation, playback_generation),
+                    (port, station, station)
+                );
+                Some((id, kind, value, terminal))
+            })
+            .collect();
+        (lost, playback)
+    };
+
+    let (now, audible) = render(&mut host, true);
+    assert!(!audible);
+    let (lost, failed) = collect(&mut host, now);
+    assert!(!lost);
+    let [
+        (queued, "telemetry.queued", Some(waiting), None),
+        (retired, "telemetry.failed", None, Some(fault)),
+    ] = failed.as_slice()
+    else {
+        panic!("expected one admitted playback followed by a terminal media fault: {failed:?}");
+    };
+    assert_eq!(queued, retired);
+    assert_eq!(waiting["phase"], "queued");
+    assert_eq!(fault["phase"], "failed");
+    assert_eq!(fault["quality"], "fault");
+    assert_eq!(fault["reason"], "media_source");
+    assert!(fault.get("display_text").is_none());
+
+    // Finish normal clips faster than the observer drains its bounded callback trace.
+    let mut last = now;
+    for _ in 0..64 {
+        let (at, audible) = render(&mut host, false);
+        assert!(audible);
+        last = at;
+    }
+    let (lost, backlog) = collect(&mut host, last);
+    assert!(
+        lost,
+        "lost callback observations must request stream resynchronization"
+    );
+    assert!(!backlog.is_empty());
+
+    let (now, audible) = render(&mut host, false);
+    assert!(audible);
+    let (lost, fresh) = collect(&mut host, now);
+    assert!(!lost);
+    let [
+        (admitted, "telemetry.queued", Some(_), None),
+        (started, "telemetry.started", Some(playing), None),
+        (finished, "telemetry.finished", None, Some(complete)),
+    ] = fresh.as_slice()
+    else {
+        panic!("expected a new complete playback lifecycle after resynchronization: {fresh:?}");
+    };
+    assert_ne!(admitted, queued);
+    assert_eq!(admitted, started);
+    assert_eq!(admitted, finished);
+    assert_eq!(playing["display_text"], "Recorded notice");
+    assert_eq!(complete["quality"], "valid");
+    lease.lock().unwrap().owners = Some(owners);
+    assert!(host.fixture_stop(now));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn radio_status_overflow_reaches_stream_without_misattributing_edges() {
     use crate::management::status::edges::{Payload, RadioEdge, RadioSignal};
     use crate::worker::RadioStatus;
