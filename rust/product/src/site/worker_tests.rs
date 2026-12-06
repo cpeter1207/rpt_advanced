@@ -1,9 +1,18 @@
 //! Hardware-boundary fixtures keep queueing, lifecycle, and generation fencing real.
 use super::*;
-use crate::site::worker::{DeviceWorker, Outcome};
-use rpt_advanced_core::runtime::{GenerationSettings, GenerationWork, NodeHost, RuntimeGeneration};
+use crate::site::{
+    equipment_fixture::native_gpio_fixture,
+    worker::{DeviceWorker, Outcome},
+};
+use rpt_advanced_core::{
+    config::resources::profiles::devices::EquipmentDevice,
+    runtime::{GenerationSettings, GenerationWork, NodeHost, RuntimeGeneration},
+};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -487,4 +496,50 @@ fn site_worker_revalidates_generation_after_slow_open_before_reading() {
     assert!(host.reclaim());
     close(&mut worker);
     host_cleanup(&mut host, 2);
+}
+
+#[test]
+fn direct_device_worker_reopens_the_bank_after_a_failed_wiring_change() {
+    let (_cleanup, backends) = native_gpio_fixture("worker-handoff");
+    let mut host = NodeHost::new(generation(1));
+    let input = (
+        SiteEndpoint {
+            backend: SiteBackend::Cm119,
+            device: "3-1".into(),
+            channel: "1".into(),
+        },
+        Direction::Input { active_high: false },
+    );
+    let mut worker =
+        DeviceWorker::start(Arc::new(backends), vec![input.clone()], Instant::now()).unwrap();
+    assert!(worker.direct());
+    for _ in 0..2 {
+        assert!(worker.submit(0, None, permit(&mut host)));
+        assert_eq!(
+            read_result(&mut worker).outcome,
+            Ok(Outcome::Reading(Sample::Digital(true)))
+        );
+    }
+
+    let incompatible = EquipmentDevice::SoundChipGpio {
+        wiring_profile: Some("nhrc".into()),
+        clip_led_pin: None,
+    };
+    for (options, expected) in [
+        (Some(incompatible), Err(ReadingQuality::Unavailable)),
+        (None, Ok(Outcome::Reading(Sample::Digital(true)))),
+    ] {
+        worker.pause(false);
+        until(|| worker.barrier().is_some());
+        assert_eq!(worker.barrier(), Some(Ok(())));
+        assert!(worker.stage_configured(vec![input.clone()], options));
+        until(|| worker.barrier().is_some());
+        assert!(worker.commit());
+        until(|| worker.barrier().is_some());
+        assert!(worker.resume());
+        assert!(worker.submit(0, None, permit(&mut host)));
+        assert_eq!(read_result(&mut worker).outcome, expected);
+    }
+    close(&mut worker);
+    host_cleanup(&mut host, 1);
 }

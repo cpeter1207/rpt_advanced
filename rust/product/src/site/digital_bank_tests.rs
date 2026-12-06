@@ -1,6 +1,6 @@
 //! Shared bank owner behavior with only the serial transport replaced.
+use super::super::equipment_fixture::native_gpio_fixture;
 use super::*;
-use std::{fs, path::Path, process::Command};
 
 #[derive(Default)]
 struct Tty {
@@ -220,37 +220,7 @@ fn bank_layout_rejects_pin_aliases_and_exposes_only_supported_lines() {
 
 #[test]
 fn direct_banks_apply_wiring_and_safe_levels_through_the_native_fixture() {
-    let directory = std::env::temp_dir().join(format!("rptadv-direct-bank-{}", std::process::id()));
-    fs::create_dir(&directory).unwrap();
-    struct RemoveFixture(std::path::PathBuf);
-    impl Drop for RemoveFixture {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-    let _cleanup = RemoveFixture(directory.clone());
-    let provider = directory.join("gpio-fixture.so");
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/managed_station_fixture/gpio.c");
-    let mut compile = Command::new("cc");
-    compile.args([
-        "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-    ]);
-    if let Some(include) = std::env::var_os("URP_PRODUCT_INCLUDE") {
-        compile.arg("-I").arg(include);
-    }
-    let built = compile
-        .arg(source)
-        .arg("-o")
-        .arg(&provider)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let backends = SiteBackends::with_gpio_fixture(&provider).unwrap();
+    let (_cleanup, backends) = native_gpio_fixture("layout");
     let output = |backend, device: &str, channel: &str| {
         (
             SiteEndpoint {
