@@ -9049,6 +9049,79 @@ fn dispatch_link_rejection_cues_the_operator_without_dialing_or_forwarding() {
 }
 
 #[test]
+fn clock_forecast_uses_the_selected_port_message_and_captured_minute() {
+    use crate::command_language::prepare_runtime_action;
+
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({}),
+        &[
+            (
+                "message",
+                "station-clock",
+                json!({
+                    "speech":{"text":"Station clock { $time }."}, "morse":{"text":"TIME"}
+                }),
+            ),
+            (
+                "message",
+                "station-ready",
+                json!({
+                    "speech":{"text":"Station ready."}, "morse":{"text":"READY"}
+                }),
+            ),
+        ],
+        &CapturingMedia(played.clone()),
+    );
+    let first = clock();
+    let next = RuntimeClock {
+        now_ms: first.now_ms + 60_000,
+        wall_seconds: first.wall_seconds + 60,
+        civil: Some((
+            CivilTime::new(2026, 9, 15, Weekday::Tuesday, 9, 8).unwrap(),
+            0,
+        )),
+        ..first
+    };
+    let forecast = |at| {
+        runtime
+            .forecast_clock_speech(at)
+            .into_iter()
+            .map(|source| source.text)
+            .filter(|text| text.starts_with("Station "))
+            .collect::<Vec<_>>()
+    };
+    let earlier = forecast(first);
+    let later = forecast(next);
+    for speech in [&earlier, &later] {
+        assert_eq!(speech.len(), 1);
+        assert!(speech[0].starts_with("Station clock "));
+    }
+    assert_ne!(earlier, later);
+    assert_eq!(forecast(first), earlier);
+    assert!(
+        runtime
+            .forecast_clock_speech(RuntimeClock {
+                civil: None,
+                ..next
+            })
+            .is_empty()
+    );
+    assert!(played.lock().unwrap().is_empty());
+
+    let action = prepare_runtime_action(
+        &json!({"action":"message","message":"station-clock","destination":"local"}),
+    )
+    .unwrap();
+    runtime
+        .management_action(PORT.parse().unwrap(), "operator", &action, next)
+        .unwrap();
+    assert_eq!(*played.lock().unwrap(), later);
+    assert!(runtime.stop(next.now_ms));
+}
+
+#[test]
 fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
     use crate::runtime::links::LinkEffect;
 
