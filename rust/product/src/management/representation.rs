@@ -726,3 +726,80 @@ fn state(s: Option<&Snapshot>, o: &super::Observed) -> Value {
         "last_known_good":s.and_then(|s|s.last_good.as_ref()),"active_revision":o.active_revision,"owners":o.owners.iter().map(|(id,g)|(id.to_string(),json!(g))).collect::<serde_json::Map<_,_>>(),
         "working_fingerprint":s.and_then(|s|s.working.as_ref()),"historical_activation":s.map(|s|s.activation)})
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_without_snapshot(api: &Api, path: &str) -> Result<Value, Fault> {
+        let target = format!("{}{path}", api.mount);
+        let (route, parameters) = api.lookup(&target)?;
+        api.read(
+            route,
+            parameters,
+            path,
+            None,
+            &super::super::Observed::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn recovery_status_keeps_owner_and_revision_links_before_a_store_is_readable() {
+        let api = Api::new("/review/v1").unwrap();
+        let status = read_without_snapshot(&api, "/status/").unwrap();
+        assert_eq!(status["status"]["storage"], "storage_fault");
+        assert_eq!(status["_links"]["up"]["href"], "/review/v1/");
+        for (relation, field, expected) in [
+            ("active", "active_revision", Value::Null),
+            ("last-known-good", "last_known_good", Value::Null),
+            ("owners", "owners", json!({})),
+            ("storage", "storage", json!("storage_fault")),
+        ] {
+            let path = format!("/status/{relation}/");
+            assert_eq!(
+                status["_links"][format!("rpt:{relation}")]["href"],
+                format!("/review/v1{path}")
+            );
+            let leaf = read_without_snapshot(&api, &path).unwrap();
+            assert_eq!(leaf[field], expected);
+            assert_eq!(leaf["_links"]["up"]["href"], "/review/v1/status/");
+        }
+        assert_eq!(
+            status["_links"]["rpt:desired"]["href"],
+            "/review/v1/status/desired/"
+        );
+        assert!(matches!(
+            read_without_snapshot(&api, "/status/desired/"),
+            Err(Fault::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn discovery_advertises_only_the_available_voice_and_access_owners() {
+        for (voice, access) in [(false, false), (true, false), (false, true), (true, true)] {
+            let api = Api::with_service_owners("/review/v1", false, false, access, voice).unwrap();
+            let root = read_without_snapshot(&api, "/").unwrap();
+            let links = root["_links"].as_object().unwrap();
+            for (relation, path, available) in [
+                (
+                    "rpt:recorded-announcements",
+                    "/voice-messaging/announcements/",
+                    voice,
+                ),
+                ("rpt:voice-messaging", "/voice-messaging/sessions/", voice),
+                ("rpt:access-users", "/access/users/", access),
+                ("rpt:access-roles", "/access/roles/", access),
+                ("rpt:access-role-groups", "/access/role-groups/", access),
+                ("rpt:api-keys", "/access/api-keys/", access),
+            ] {
+                let target = format!("/review/v1{path}");
+                assert_eq!(api.lookup(&target).is_ok(), available);
+                assert_eq!(
+                    links.get(relation).and_then(|link| link["href"].as_str()),
+                    available.then_some(target.as_str())
+                );
+            }
+        }
+    }
+}

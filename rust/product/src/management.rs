@@ -2190,6 +2190,39 @@ mod request_validation_tests {
     use super::*;
 
     #[test]
+    fn configuration_faults_preserve_distinct_recovery_states() {
+        for (error, status, code) in [
+            (
+                TransactionError::ExternalEdit,
+                StatusCode::CONFLICT,
+                "conflict",
+            ),
+            (
+                TransactionError::InvalidCandidate,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_resource",
+            ),
+            (
+                TransactionError::SecretsUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+            ),
+            (
+                TransactionError::StorageFault,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_fault",
+            ),
+            (
+                TransactionError::DurabilityUnknown,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "durability_unknown",
+            ),
+        ] {
+            assert_eq!(Fault::from(error).wire(), (status, code), "{error:?}");
+        }
+    }
+
+    #[test]
     fn each_representation_accepts_only_its_own_media_ranges() {
         let api = Api::with_service_owners("/review/v1", false, false, false, true).unwrap();
         let (audio, _) = api

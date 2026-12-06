@@ -133,6 +133,51 @@ fn a_partial_callback_retires_the_old_epoch_before_the_next_block() {
 }
 
 #[test]
+fn invalid_meter_input_retires_measurements_without_fabricating_silence() {
+    assert!(Tap::at_rate(44_101).is_none());
+    let (mut tap, mut reader) = Tap::new();
+    tap.invalidate(Quality::Fault);
+    assert_eq!(reader.latest(), None);
+
+    let mut position = 0;
+    let samples = tone();
+    feed(&mut tap, &mut reader, &samples, &mut position, 1, 2);
+    let known = feed(&mut tap, &mut reader, &samples, &mut position, 1, 2);
+    assert!(known.peak_dbfs.is_some());
+    let span = Span {
+        graph_generation: 1,
+        source_generation: 2,
+        first_sample: known.end_sample,
+        end_ms: 101,
+    };
+    tap.observe(span, &[f32::NAN]);
+    let invalid = reader.latest().unwrap();
+    assert_eq!(invalid.quality, Quality::Fault);
+    assert_eq!(invalid.peak_dbfs, None);
+    assert_eq!(invalid.signal_state, SignalState::Unknown);
+    assert!(invalid.measurement_epoch > known.measurement_epoch);
+
+    let overflow_span = Span {
+        first_sample: u64::MAX,
+        end_ms: 160,
+        ..span
+    };
+    tap.observe(overflow_span, &[0.0]);
+    assert_eq!(reader.latest(), Some(invalid));
+
+    position = invalid.end_sample;
+    let recovered = feed(&mut tap, &mut reader, &samples, &mut position, 1, 2);
+    assert_eq!(recovered.quality, Quality::Warming);
+    assert!(recovered.peak_hold_dbfs.is_some());
+    tap.observe(overflow_span, &[0.0]);
+    let overflow = reader.latest().unwrap();
+    assert_eq!(overflow.quality, Quality::Fault);
+    assert_eq!(overflow.signal_state, SignalState::Unknown);
+    assert_eq!(overflow.end_sample, recovered.end_sample);
+    assert!(overflow.measurement_epoch > recovered.measurement_epoch);
+}
+
+#[test]
 fn negotiated_codec_rate_uses_actual_window_lengths_and_weighting() {
     let (mut tap, mut reader) = Tap::at_rate(8000).unwrap();
     let mut block = [0.0; 400];
