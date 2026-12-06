@@ -668,6 +668,18 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
                 Some(&browser),
             )
         };
+        let reject_html = |path: &str| {
+            let response = scenario.client.send_as_account(
+                "GET",
+                path,
+                Some(("Accept", "text/html")),
+                None,
+                Some("console-owner"),
+                Some(&browser),
+            );
+            assert_eq!(response.code, 406, "{path}: {}", response.body);
+            assert_eq!(response.body["error"], "not_acceptable");
+        };
         let mailbox_id = || {
             let collection = scenario.client.get(&format!("{SITE_PATH}mailboxes/"));
             let link = collection.body["_links"]["item"][0]["href"]
@@ -689,6 +701,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let original = send("GET", USER, None, None);
         assert_eq!(original.code, 200);
         assert_eq!(original.body["managed"], false);
+        reject_html(USER);
         let last = send("DELETE", USER, Some(&original.headers["etag"]), None);
         assert_eq!(last.code, 409);
         assert_eq!(last.body["error"], "last_account");
@@ -719,6 +732,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let opened = send("POST", VOICE, None, Some(json!({})));
         assert_eq!(opened.code, 201, "{}", opened.body);
         let original_session = &opened.headers["location"];
+        reject_html(original_session);
         assert_eq!(
             send("GET", original_session, None, None).body["number"],
             "2742"
