@@ -2181,6 +2181,11 @@ fn receive_activity_discards_a_queued_parrot_before_playback() {
     )
     .unwrap();
     assert!(control.queue_prepared_parrot(queued_parrot()));
+    let activity = node.activity();
+    control.set_site_inhibit(true);
+    assert!(!node.process_event(false, false));
+    assert!(activity.media_busy());
+    control.set_site_inhibit(false);
     let mut audio = [0.0; 1];
     let mut parrot = [0.0; 1];
     let mut parrot_active = false;
@@ -2204,6 +2209,7 @@ fn receive_activity_discards_a_queued_parrot_before_playback() {
     assert_eq!(parrot, [0.0]);
     assert!(!parrot_active);
     assert!(!node.parrot_playback_active());
+    assert!(!activity.media_busy());
     control.reclaim().for_each(drop);
 }
 
@@ -3429,7 +3435,8 @@ fn local_courtesy_delay_cancellation_and_short_receive_suppression() {
         receiver: Some(media(0.4, 1)),
         ..CourtesySettings::default()
     };
-    let (mut node, _) = NodeController::new(settings, vec![], vec![], courtesy).unwrap();
+    let (mut node, control) = NodeController::new(settings, vec![], vec![], courtesy).unwrap();
+    let activity = node.activity();
     node.process_audio(true, false, &[], &mut [0.0; 48]);
     node.process_audio(false, false, &[], &mut [0.0; 96]);
     assert!(!node.courtesy.pending());
@@ -3442,8 +3449,10 @@ fn local_courtesy_delay_cancellation_and_short_receive_suppression() {
     );
     assert_eq!(node.take_local_receive_release(), None);
     node.process_audio(true, false, &[], &mut [0.0; 49]);
-    node.process_event(false, false);
+    control.set_site_inhibit(true);
+    assert!(!node.process_event(false, false));
     assert!(node.courtesy.pending());
+    assert!(activity.media_busy());
     assert_eq!(
         node.take_local_receive_release(),
         Some(LocalReceiveRelease {
@@ -3453,6 +3462,8 @@ fn local_courtesy_delay_cancellation_and_short_receive_suppression() {
     );
     node.process_event(true, false);
     assert!(!node.courtesy.pending());
+    assert!(!activity.media_busy());
+    control.set_site_inhibit(false);
     node.process_audio(true, false, &[], &mut [0.0; 49]);
     let mut output = [0.0; 49];
     node.process_audio(false, false, &[], &mut output);
@@ -4262,6 +4273,7 @@ fn transmit_branch_taps_report_public_audio_before_the_sum() {
         let mut incoming_text = [0.03125];
         let mut regeneration = [f32::NAN];
         let mut preserve_timing = false;
+        let mut replies = [PeerReplySample::default()];
         node.process_audio_with_parrot(
             true,
             true,
@@ -4271,7 +4283,7 @@ fn transmit_branch_taps_report_public_audio_before_the_sum() {
             ParrotOutput {
                 samples: &mut [0.0],
                 active: &mut false,
-                replies: None,
+                replies: Some(&mut replies),
                 regeneration: Some(&[replacement]),
                 local_media: crate::link::LocalMedia {
                     samples: &[0.0625],
@@ -4291,9 +4303,14 @@ fn transmit_branch_taps_report_public_audio_before_the_sum() {
         assert_eq!(telemetry_input, [0.125]);
         assert!(preserve_timing);
         if let Some(replacement) = replacement {
+            assert!(replies[0].broadcast.is_none());
             assert_eq!((audio, voice, telemetry), ([replacement], [0.0], [0.0]));
             assert_eq!((incoming_text, regeneration), ([0.0], [replacement]));
         } else {
+            assert!(matches!(
+                replies[0].broadcast,
+                Some(PublicTelemetry::StationMonitor(sample)) if sample == telemetry[0]
+            ));
             assert_eq!((incoming_text, regeneration), ([0.03125], [0.0]));
             assert_eq!(voice, [0.25]);
             assert!(telemetry[0] > 0.124 && telemetry[0] < telemetry_input[0]);
