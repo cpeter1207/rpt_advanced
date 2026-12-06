@@ -543,3 +543,82 @@ fn direct_device_worker_reopens_the_bank_after_a_failed_wiring_change() {
     close(&mut worker);
     host_cleanup(&mut host, 1);
 }
+
+#[test]
+fn direct_device_worker_rejects_stale_work_and_reopens_only_for_changed_bindings() {
+    use std::sync::atomic::AtomicUsize;
+
+    type Open = unsafe extern "C" fn(
+        *const abi::rptadv_gpio_device_config,
+        *mut *mut abi::rptadv_gpio_device,
+    ) -> i32;
+    static ORIGINAL: Mutex<Option<Open>> = Mutex::new(None);
+    static OPEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn held_open(
+        config: *const abi::rptadv_gpio_device_config,
+        device: *mut *mut abi::rptadv_gpio_device,
+    ) -> i32 {
+        OPEN_COUNT.fetch_add(1, Ordering::AcqRel);
+        while BLOCK_OPEN.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let open = ORIGINAL.lock().unwrap().unwrap();
+        // SAFETY: the worker supplies valid arguments and still owns the fixture library.
+        unsafe { open(config, device) }
+    }
+
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (_cleanup, mut backends) = native_gpio_fixture("worker-generation");
+    let table = &mut backends.gpio.as_mut().unwrap().table;
+    *ORIGINAL.lock().unwrap() = table.device_open_without_ptt.replace(held_open);
+    OPEN_COUNT.store(0, Ordering::Release);
+    let bindings: Vec<_> = ["1", "2"]
+        .into_iter()
+        .map(|channel| {
+            (
+                crate::site::equipment_fixture::endpoint(SiteBackend::Cm119, "3-1", channel),
+                Direction::Input { active_high: false },
+            )
+        })
+        .collect();
+    let mut host = NodeHost::new(generation(1));
+    let mut worker =
+        DeviceWorker::start(Arc::new(backends), bindings.clone(), Instant::now()).unwrap();
+    let release = ReleaseInput;
+    BLOCK_OPEN.store(true, Ordering::Release);
+    assert!(worker.submit(0, None, permit(&mut host)));
+    until(|| OPEN_COUNT.load(Ordering::Acquire) == 1);
+    assert!(worker.submit(1, None, permit(&mut host)));
+    host.control().publish(generation(2), 1).unwrap();
+    drop(release);
+    for index in 0..2 {
+        let reply = read_result(&mut worker);
+        assert_eq!(reply.index, index);
+        assert!(!reply.work.is_current());
+        assert_eq!(reply.outcome, Err(ReadingQuality::Unavailable));
+    }
+    host.control().mark_detached(1).unwrap();
+    assert!(host.reclaim());
+
+    let mut changed = bindings.clone();
+    changed[0].1 = Direction::Input { active_high: true };
+    for (bindings, open_count, expected) in [(bindings, 1, true), (changed, 2, false)] {
+        worker.pause(false);
+        until(|| worker.barrier().is_some());
+        assert!(worker.stage(bindings));
+        until(|| worker.barrier().is_some());
+        assert!(worker.commit());
+        until(|| worker.barrier().is_some());
+        assert!(worker.resume());
+        assert!(worker.submit(0, None, permit(&mut host)));
+        assert_eq!(
+            read_result(&mut worker).outcome,
+            Ok(Outcome::Reading(Sample::Digital(expected)))
+        );
+        assert_eq!(OPEN_COUNT.load(Ordering::Acquire), open_count);
+    }
+    close(&mut worker);
+    *ORIGINAL.lock().unwrap() = None;
+    host_cleanup(&mut host, 2);
+}
