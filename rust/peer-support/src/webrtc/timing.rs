@@ -220,4 +220,58 @@ mod tests {
         new_burst.revoke();
         assert!(!new_burst.permits(tick(14), Some(1_000..1_100)));
     }
+
+    #[test]
+    fn delayed_timing_updates_leave_the_current_grant_and_deadline_intact() {
+        use super::super::channel::{Coordinate, Lease};
+
+        let now = Instant::now();
+        let tick = |millis| now + Duration::from_millis(millis);
+        let lease = |grant, sequence, samples: Range<u64>, expires_at| {
+            let wire = Lease {
+                grant: Coordinate(grant),
+                epoch: Coordinate(grant),
+                sequence: Coordinate(sequence),
+                start: Coordinate(samples.start),
+                end: Coordinate(samples.end),
+            }
+            .encode()
+            .unwrap();
+            Lease::decode(&wire)
+                .unwrap()
+                .with_local_expiry(expires_at)
+                .unwrap()
+        };
+        let mut gate = ReceiveGate::new(16, 16, Duration::from_millis(20));
+        assert!(gate.update(tick(0), lease(16, 1, 1_000..1_960, tick(12))));
+
+        let previous_grant = lease(15, 14, 40_000..40_960, tick(18));
+        assert!(!gate.update(tick(3), previous_grant));
+        let queued_renewal = lease(16, 2, 1_960..2_920, tick(5));
+        assert!(!gate.update(tick(5), queued_renewal));
+        assert_eq!(gate.deadline(), Some(tick(12)));
+        assert!(gate.permits(tick(5), Some(1_000..1_960)));
+        assert!(!gate.permits(tick(5), Some(1_960..2_920)));
+
+        assert!(gate.update(tick(6), lease(16, 3, 1_960..2_920, tick(18))));
+        assert_eq!(gate.deadline(), Some(tick(18)));
+        assert!(!gate.permits(tick(6), Some(1_000..1_960)));
+        assert!(gate.permits(tick(6), Some(1_960..2_920)));
+        assert!(!gate.current(tick(18)));
+    }
+
+    #[test]
+    fn empty_codec_capture_has_no_rtp_meter_window() {
+        let anchor = MediaAnchor {
+            source_generation: 4,
+            media_epoch: 7,
+            source_sample: 1_000,
+            rtp_timestamp: u64::from(u32::MAX) - 119,
+        };
+        assert_eq!(anchor.rtp_window(4, 7, 1_000..1_000), None);
+        assert_eq!(
+            anchor.rtp_window(4, 7, 1_000..1_480),
+            Some(anchor.rtp_timestamp..anchor.rtp_timestamp + 480)
+        );
+    }
 }
