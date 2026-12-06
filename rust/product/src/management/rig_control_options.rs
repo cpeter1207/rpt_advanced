@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn rig_control_options_uses_exact_provider_names_and_optional_loading() {
         extern "C" fn count() -> usize {
-            4
+            5
         }
         unsafe extern "C" fn read(index: usize, name: *mut ModelName) -> i32 {
             let text = [
@@ -505,6 +505,7 @@ mod tests {
                 "RIG_MODEL_IC7300",
                 "RIG_MODEL_",
                 "RIG_MODEL_UNAVAILABLE",
+                "RIG_MODEL_SA818",
             ][index];
             unsafe {
                 name.write(ModelName {
@@ -518,11 +519,11 @@ mod tests {
             if index == 3 {
                 -1001
             } else {
-                i32::from(index == 0)
+                i32::from(matches!(index, 0 | 4))
             }
         }
         unsafe extern "C" fn label(index: usize, name: *mut ModelName) -> i32 {
-            let text = ["Kenwood TM-V71", "Icom IC-7300", "Ignored"][index];
+            let text = ["Kenwood TM-V71", "Icom IC-7300", "Ignored", "", " "][index];
             unsafe {
                 name.write(ModelName {
                     data: text.as_ptr(),
@@ -604,13 +605,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             models.names.into_iter().collect::<Vec<_>>(),
-            ["RIG_MODEL_IC7300", "RIG_MODEL_TM_V71"]
+            ["RIG_MODEL_IC7300", "RIG_MODEL_SA818", "RIG_MODEL_TM_V71"]
         );
         assert_eq!(
             models.serial.into_iter().collect::<Vec<_>>(),
-            ["RIG_MODEL_TM_V71"]
+            ["RIG_MODEL_SA818", "RIG_MODEL_TM_V71"]
         );
         assert_eq!(models.labels["RIG_MODEL_IC7300"], "Icom IC-7300");
+        assert!(!models.labels.contains_key("RIG_MODEL_SA818"));
+        assert!(!models.controls.contains_key("RIG_MODEL_SA818"));
         assert_eq!(models.controls["RIG_MODEL_TM_V71"]["modes"], json!(["FM"]));
         assert_eq!(models.controls["RIG_MODEL_TM_V71"]["mode"], false);
         assert_eq!(models.controls["RIG_MODEL_TM_V71"]["scan"], true);
@@ -646,7 +649,7 @@ mod tests {
         assert!(read_serial_settings(read_options, 3).is_none());
         assert!(read_serial_settings(read_options, 4).is_none());
         let legacy = catalog_models(present, None, None, None, None).unwrap();
-        assert_eq!(legacy.names.len(), 3);
+        assert_eq!(legacy.names.len(), 4);
         assert!(
             legacy.labels.is_empty()
                 && legacy.serial.is_empty()
@@ -654,7 +657,28 @@ mod tests {
         );
         descriptor.struct_size -= 1;
         assert!(unsafe { admit_catalog(&descriptor) }.is_none());
+        descriptor.struct_size = size_of::<Catalog>();
+        descriptor.abi_version = 2;
+        assert!(unsafe { admit_catalog(&descriptor) }.is_none());
+        descriptor.abi_version = 1;
+        descriptor.reserved = 1;
+        assert!(unsafe { admit_catalog(&descriptor) }.is_none());
+        descriptor.reserved = 0;
+        descriptor.name = ptr::null();
+        assert!(unsafe { admit_catalog(&descriptor) }.is_none());
+        assert!(unsafe { admit_catalog(ptr::null()) }.is_none());
         assert!(read_models(Path::new("/missing/librptadv_hamlib_adapter.so.1")).is_none());
+    }
+
+    #[test]
+    fn rig_control_options_handles_missing_provider_names() {
+        unsafe extern "C" fn read(index: usize, _name: *mut ModelName) -> i32 {
+            // An unavailable catalog row and a successful call that did not supply a name.
+            i32::from(index == 0)
+        }
+
+        assert_eq!(read_model_name(read, 0), None);
+        assert_eq!(read_model_name(read, 1), None);
     }
 
     #[test]
