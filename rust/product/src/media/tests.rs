@@ -25,13 +25,22 @@ fn finite_source_count_preserves_the_shared_ring_api_limit() {
 #[test]
 fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     use crate::management::{Fault, speech_voices::probe};
+    use rpt_advanced_core::media::SpeechSource;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
 
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
     static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    static WARM_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static WARM_BLOCKED: AtomicUsize = AtomicUsize::new(0);
+    static WARM_CANCELLED: AtomicUsize = AtomicUsize::new(0);
     struct Stream {
         rate: u32,
         position: usize,
         emits_pcm: bool,
+        warm_attempt: usize,
     }
     unsafe extern "C" fn open(
         _: *const c_void,
@@ -42,13 +51,22 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         let request = unsafe { &*request };
         let model = unsafe { CStr::from_ptr(request.model) }.to_bytes();
         let text = unsafe { CStr::from_ptr(request.text) };
-        if model.starts_with(b"probe-") {
+        let warm_attempt = if model == b"scheduler.onnx" {
+            assert!(matches!(
+                text.to_bytes(),
+                b"tick" | b"expiry" | b"successor"
+            ));
+            assert_eq!(request.level_db, 0);
+            WARM_ATTEMPTS.fetch_add(1, Ordering::AcqRel) + 1
+        } else if model.starts_with(b"probe-") {
             assert_eq!(text, c"Test.");
             assert_eq!(request.level_db, 0);
+            0
         } else {
             assert_eq!(text, c"literal ${time}; $(not a command)");
             assert!(matches!(request.level_db, -6 | 0));
-        }
+            0
+        };
         assert_eq!(request.speed_percent, 100);
         if model == b"probe-rejected.onnx" {
             return -4;
@@ -63,6 +81,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
                 rate,
                 position: 0,
                 emits_pcm: model != b"probe-empty.onnx",
+                warm_attempt,
             }))
             .cast();
         }
@@ -80,6 +99,18 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
             return -6;
         }
         let stream = unsafe { &mut *handle.cast::<Stream>() };
+        if stream.position == 1 && matches!(stream.warm_attempt, 1 | 3) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            WARM_BLOCKED.store(stream.warm_attempt, Ordering::Release);
+            while unsafe { cancel.is_cancelled.unwrap()(cancel.context) } == 0 {
+                if Instant::now() >= deadline {
+                    return -4;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            WARM_CANCELLED.store(stream.warm_attempt, Ordering::Release);
+            return -6;
+        }
         let (kind, sample_rate_hz, samples) = match stream.position {
             0 => (1, stream.rate, 0),
             1 if stream.emits_pcm => {
@@ -118,7 +149,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         open_file: None,
         open_speech: Some(open),
     });
-    let warm = rpt_advanced_core::media::SpeechSource {
+    let warm = SpeechSource {
         text: "literal ${time}; $(not a command)".into(),
         model: "voice.onnx".into(),
         speed_percent: 100,
@@ -182,6 +213,70 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     assert_eq!(checks.load(Ordering::Relaxed), 3);
     assert_eq!(CLOSED.load(Ordering::Relaxed), before + 1);
 
+    let scheduler = prewarm::Prewarm::start(preparer.clone()).unwrap();
+    let source = |text| SpeechSource {
+        text: format!("\u{2067}{text}\u{2069}"),
+        model: "scheduler.onnx".into(),
+        speed_percent: 100,
+        level_db: 0,
+    };
+    let voice = speech_disk::DiskCache::voice_key(Path::new("scheduler.onnx"));
+    let cached = |text, window, now| {
+        let key = speech::Key::new(voice, 100, text, Some(window));
+        preparer.speech.pcm.lookup(key, now).is_some()
+    };
+    let until = |description: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{description}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    preparer.expire_speech(10);
+    scheduler.schedule(vec![(source("tick"), (0, 60))]);
+    until(
+        "scheduler did not begin warming the first clock clip",
+        &|| WARM_BLOCKED.load(Ordering::Acquire) == 1,
+    );
+    let foreground = preparer.activity.begin();
+    until(
+        "foreground activity did not cancel speculative speech",
+        &|| WARM_CANCELLED.load(Ordering::Acquire) == 1,
+    );
+    assert!(!cached("tick", (0, 60), 10));
+    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 1);
+    drop(foreground);
+    until(
+        "valid clock clip was not retried after foreground audio",
+        &|| cached("tick", (0, 60), 10),
+    );
+
+    preparer.expire_speech(60);
+    assert!(!cached("tick", (0, 60), 60));
+    assert!(!cached("tick", (0, 60), 10));
+    scheduler.schedule(vec![(source("expiry"), (60, 120))]);
+    until("scheduler did not begin the next clock clip", &|| {
+        WARM_BLOCKED.load(Ordering::Acquire) == 3
+    });
+    preparer.expire_speech(120);
+    until("invalid clock clip was not cancelled at expiry", &|| {
+        WARM_CANCELLED.load(Ordering::Acquire) == 3
+    });
+    assert!(!cached("expiry", (60, 120), 120));
+    assert!(!cached("expiry", (60, 120), 119));
+    scheduler.schedule(vec![(source("successor"), (120, 180))]);
+    until(
+        "scheduler did not advance past the expired clock clip",
+        &|| cached("successor", (120, 180), 120),
+    );
+    scheduler.request_stop();
+    until("speech warm worker did not stop", &|| {
+        scheduler.is_finished()
+    });
+    drop(scheduler);
+    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 4);
+
+    let before = CLOSED.load(Ordering::Relaxed);
     let mut stream = preparer
         .open_speech_stream(&SpeechRequest {
             text: "literal ${time}; $(not a command)",
@@ -207,7 +302,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         Err(MediaError::Cancelled)
     );
     drop(stream);
-    assert_eq!(CLOSED.load(Ordering::Relaxed), before + 2);
+    assert_eq!(CLOSED.load(Ordering::Relaxed), before + 1);
     assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
 }
 
