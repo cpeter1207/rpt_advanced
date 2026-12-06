@@ -45,8 +45,7 @@ impl From<crate::sip_provider::Error> for Error {
 }
 
 enum Command {
-    Prepare(Vec<Arc<PreparedAccount>>, Reply<()>),
-    Publish(bool, Reply<()>),
+    Apply(Vec<Arc<PreparedAccount>>, Reply<()>),
     Observe(Reply<(bool, Vec<(String, Status)>)>),
     Stop,
     Call(calls::Command),
@@ -126,8 +125,7 @@ impl Worker {
     /// Run only on adoption. Dormant product configuration owns immutable
     /// rows; allocating native Sofia contexts belongs to this reactor alone.
     pub(crate) fn apply(&self, accounts: Vec<Arc<PreparedAccount>>) -> Result<(), Error> {
-        self.request(|reply| Command::Prepare(accounts, reply))?;
-        self.request(|reply| Command::Publish(true, reply))
+        self.request(|reply| Command::Apply(accounts, reply))
     }
     pub(crate) fn observe(&self) -> Result<(bool, Vec<(String, Status)>), Error> {
         self.request(Command::Observe)
@@ -164,7 +162,6 @@ struct Reactor {
     catalog: Arc<rptadv_codec_client::CodecCatalog>,
     provider: Arc<Provider>,
     active: BTreeMap<String, Owner>,
-    candidate: Option<Candidate>,
     retiring: Vec<Owner>,
     activating: Vec<Owner>,
     selection_failed: bool,
@@ -185,7 +182,6 @@ impl Reactor {
             catalog,
             provider,
             active: BTreeMap::new(),
-            candidate: None,
             retiring: Vec::new(),
             activating: Vec::new(),
             selection_failed: false,
@@ -196,10 +192,7 @@ impl Reactor {
             continuing_calls: false,
         }
     }
-    fn prepare(&mut self, accounts: Vec<Arc<PreparedAccount>>) -> Result<(), Error> {
-        if self.candidate.is_some() {
-            return Err(Error::Owner);
-        }
+    fn prepare(&mut self, accounts: Vec<Arc<PreparedAccount>>) -> Result<Candidate, Error> {
         // Reserve both commit and abort retirement before product publication.
         self.retiring.reserve(self.active.len() + accounts.len());
         let mut candidate = Candidate {
@@ -245,8 +238,7 @@ impl Reactor {
                 candidate.removed.push(Rc::clone(old));
             }
         }
-        self.candidate = Some(candidate);
-        Ok(())
+        Ok(candidate)
     }
     fn retire(&mut self, entries: Vec<Owner>) {
         let now = Instant::now();
@@ -255,12 +247,8 @@ impl Reactor {
             self.retiring.push(entry);
         }
     }
-    fn publish(&mut self, committed: bool) -> Result<(), Error> {
-        let candidate = self.candidate.take().ok_or(Error::Owner)?;
-        if !committed {
-            self.retire(candidate.added);
-            return Ok(());
-        }
+    fn apply(&mut self, accounts: Vec<Arc<PreparedAccount>>) -> Result<(), Error> {
+        let candidate = self.prepare(accounts)?;
         for (index, (entry, _, delays_ms)) in candidate.retained.iter().enumerate() {
             let result = entry.borrow_mut().set_delays(*delays_ms);
             if let Err(error) = result {
@@ -279,7 +267,9 @@ impl Reactor {
         self.active = candidate.accounts;
         self.retire(candidate.removed);
         self.selection_failed = false;
-        self.activating = candidate.added;
+        // A retained account may still be waiting for an earlier registration to retire.
+        self.activating.retain(|entry| !entry.borrow().retiring);
+        self.activating.extend(candidate.added);
         Ok(())
     }
     async fn service(&mut self) {
@@ -350,8 +340,7 @@ impl Reactor {
                 _ = ticker.tick() => self.service().await,
                 _ = wake.notified() => self.service().await,
                 command = receiver.recv(), if !stopping => match command {
-                    Some(Command::Prepare(accounts, reply)) => { let _ = reply.send(self.prepare(accounts)); }
-                    Some(Command::Publish(committed, reply)) => { let _ = reply.send(self.publish(committed)); }
+                    Some(Command::Apply(accounts, reply)) => { let _ = reply.send(self.apply(accounts)); }
                     Some(Command::Observe(reply)) => {
                         let state = if self.failed { Err(Error::Shutdown) } else if self.selection_failed { Err(Error::Call) } else {
                             Ok((self.activating.is_empty() && self.retiring.is_empty(),
@@ -364,7 +353,6 @@ impl Reactor {
                         for entry in self.active.values().chain(&self.retiring) { entry.borrow_mut().stop_callbacks(); }
                         stopping = true;
                         receiver.close();
-                        if self.candidate.is_some() { let _ = self.publish(false); }
                         let entries = std::mem::take(&mut self.active).into_values().collect();
                         self.activating.clear();
                         self.retire(entries);

@@ -290,3 +290,46 @@ fn removing_a_pending_registration_fences_its_late_success() {
     assert!(worker.incoming().is_none());
     stop_registered(&mut worker, &[(&healthy, healthy_contact)]);
 }
+
+#[test]
+fn a_new_selection_retains_registration_waiting_for_old_withdrawal() {
+    let retiring = socket();
+    let replacement = socket();
+    let added = socket();
+    let original = route(&retiring, 5, 1);
+    let pending = route(&replacement, 5, 2);
+    let new = route(&added, 6, 1);
+    let mut worker = worker();
+    worker.apply(vec![Arc::clone(&original)]).unwrap();
+    let old_contact = accept_registration(&retiring);
+    wait_for_state(&worker, &original, 2);
+
+    worker.apply(vec![Arc::clone(&pending)]).unwrap();
+    let mut wire = [0; 8192];
+    let (withdrawal, source) = registrar::receive_register(&retiring, &mut wire).unwrap();
+    assert_eq!(source, old_contact);
+    assert_eq!(registrar::header(&withdrawal, "Expires"), "0");
+
+    // The replacement is still dormant while the old registrar owns its binding.
+    worker
+        .apply(vec![Arc::clone(&pending), Arc::clone(&new)])
+        .unwrap();
+    let (quiescent, rows) = worker.observe().unwrap();
+    assert!(!quiescent);
+    assert!(rows.iter().all(|(_, status)| status.registrations == 0));
+
+    retiring
+        .send_to(
+            registrar::response(&withdrawal, 200, false).as_bytes(),
+            source,
+        )
+        .unwrap();
+    let replacement_contact = accept_registration(&replacement);
+    let added_contact = accept_registration(&added);
+    assert_eq!(wait_for_state(&worker, &pending, 2).registrations, 1);
+    assert_eq!(wait_for_state(&worker, &new, 2).registrations, 1);
+    stop_registered(
+        &mut worker,
+        &[(&replacement, replacement_contact), (&added, added_contact)],
+    );
+}
