@@ -134,6 +134,148 @@ mod tests {
     }
 
     #[test]
+    fn reversing_a_registrar_change_restarts_the_published_registrar() {
+        use std::{
+            io::ErrorKind,
+            net::{Ipv4Addr, TcpListener, UdpSocket},
+            time::Instant,
+        };
+
+        unsafe extern "C" fn authorize(
+            _: *const abi::rptadv_asl_identity_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn complete(_: *mut c_void, peer: *mut c_void) -> i32 {
+            i32::from(!peer.is_null())
+        }
+        fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{description}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(authorize),
+            complete: Some(complete),
+        };
+        let reserved = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = reserved.local_addr().unwrap();
+        let incumbent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let candidate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for listener in [&incumbent, &candidate] {
+            listener.set_nonblocking(true).unwrap();
+        }
+        let local = Authority {
+            station: [1; 16],
+            account: [2; 16],
+            port: NonZeroU16::new(address.port()).unwrap(),
+            wire: NonZeroU64::new(716703).unwrap(),
+            generation: NonZeroU64::MIN,
+        };
+        let mut host = HostServicesOwner::new(None).unwrap();
+        host.install_asl().unwrap();
+        let context = host.descriptor().context;
+        let prepare = |basis, attempt, rows: &[abi::rptadv_asl_account_v2]| {
+            let mut token = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    OPERATIONS.prepare_with_codecs.unwrap()(
+                        context,
+                        basis,
+                        attempt,
+                        rows.as_ptr(),
+                        rows.len(),
+                        &admission,
+                        ptr::null(),
+                        0,
+                        &mut token,
+                    )
+                },
+                0
+            );
+            assert!(!token.is_null());
+            token
+        };
+        let span = |bytes: &[u8]| abi::rptadv_peer_bytes_v1 {
+            data: bytes.as_ptr(),
+            length: bytes.len(),
+        };
+        let prepare_registrar = |basis, attempt, listener: &TcpListener, record_version| {
+            let url = format!("https://{}/", listener.local_addr().unwrap());
+            prepare(
+                basis,
+                attempt,
+                &[abi::rptadv_asl_account_v2 {
+                    struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
+                    abi_version: 2,
+                    id: identity(local),
+                    jitter_min_ms: 20,
+                    jitter_initial_ms: 40,
+                    jitter_max_ms: 100,
+                    registration_interval_s: 600,
+                    registration_url: span(url.as_bytes()),
+                    record_version,
+                    registration_credential: span(b"fixture-only"),
+                    admission_changed: 0,
+                    jitter_authored: 0,
+                }],
+            )
+        };
+        let step = |token, phases: &[u32]| {
+            for &phase in phases {
+                wait_for("managed ASL phase timed out", || {
+                    let result = unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
+                    assert!(matches!(result, 0 | 1), "phase {phase} returned {result}");
+                    result == 0
+                });
+            }
+        };
+        let observe = || {
+            let mut state = 0;
+            let result =
+                unsafe { OPERATIONS.observe.unwrap()(context, &identity(local), &mut state) };
+            (result, state)
+        };
+        let witness = |listener: &TcpListener| {
+            wait_for("registrar did not attempt its HTTPS connection", || {
+                match listener.accept() {
+                    // Closing the loopback stream makes the real HTTPS attempt fail.
+                    Ok((stream, _)) => {
+                        drop(stream);
+                        true
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+                    Err(error) => panic!("registrar witness failed: {error}"),
+                }
+            });
+            wait_for("published registrar did not report Retry", || {
+                observe() == (0, 4)
+            });
+        };
+
+        let first = prepare_registrar(0, 1, &incumbent, [3; 16]);
+        drop(reserved);
+        step(first, &[1, 2, 4]);
+        witness(&incumbent);
+        let replacement = prepare_registrar(1, 2, &candidate, [4; 16]);
+        step(replacement, &[1, 2]);
+        witness(&candidate);
+        step(replacement, &[3, 4]);
+        witness(&incumbent);
+        step(prepare(1, 3, &[]), &[1, 2, 4]);
+        assert_eq!(observe(), (-1, 0));
+        assert!(host.join_asl());
+    }
+
+    #[test]
     fn registrar_observation_leaves_publication_available_to_reversal() {
         let mut host = HostServicesOwner::new(None).unwrap();
         let shared = Arc::new(Shared {
