@@ -531,12 +531,12 @@ mod tests {
         finish(dormant, &[3, 4]);
         host.open_asl();
         let endpoint = address.to_string();
-        let dial = || {
+        let dial = |caller: &abi::rptadv_asl_identity_v1| {
             let mut peer = ptr::null_mut();
             let status = unsafe {
                 originate(
                     context,
-                    &rows[0].id,
+                    caller,
                     span("716702"),
                     span(&endpoint),
                     960,
@@ -555,20 +555,26 @@ mod tests {
                 COMPLETED.load(Ordering::Acquire) == count
             });
         };
-        let (status, outgoing) = dial();
+        CURRENT.store(false, Ordering::Release);
+        let (status, cancelled) = dial(&rows[0].id);
+        assert!(status == -1 && cancelled.is_none());
+        assert_eq!(COMPLETED.load(Ordering::Acquire), 0);
+        CURRENT.store(true, Ordering::Release);
+
+        let (status, outgoing) = dial(&rows[0].id);
         assert!(status == -1 && outgoing.is_none());
         completed(1);
         drop(take_accepted().unwrap());
 
         CURRENT.store(true, Ordering::Release);
-        let (status, outgoing) = dial();
+        let (status, outgoing) = dial(&rows[0].id);
         assert_eq!(status, 0);
         let outgoing = outgoing.unwrap();
         completed(2);
 
         // Call setup may observe the busy recipient before or after reaching the wire.
         // In either case the declined inbound wrapper must be destroyed by the frontend.
-        drop(dial().1);
+        drop(dial(&rows[0].id).1);
         completed(3);
         let shared = &host.context.asl.as_ref().unwrap().shared;
         wait_for("declined peer remained registered", || {
@@ -610,8 +616,80 @@ mod tests {
         finish(update, &[3, 3, 4]);
         assert_eq!(shared.lock().committed, NonZeroU64::new(1));
 
-        finish(prepare(1, 4, &[], &[]), &[1, 2, 4]);
-        let (status, retired) = dial();
+        // Leave the caller's offer to the native default. The receiver still selects PCMU.
+        let receiver_only = &policies[1..];
+        finish(prepare(1, 4, &rows, receiver_only), &[1, 2, 4]);
+        let (status, outgoing) = dial(&rows[0].id);
+        assert_eq!(status, 0);
+        let mut outgoing = outgoing.unwrap();
+        completed(4);
+        let incoming = take_accepted().unwrap();
+        for peer in [&outgoing, &incoming] {
+            let PeerHandle::Iax(handle) = peer.as_ref() else {
+                panic!("expected the negotiated IAX peer");
+            };
+            assert_eq!(handle.peer.codec().as_deref(), Some("ulaw"));
+        }
+
+        // Publish withdrawal first, while the managed caller's unique wrapper remains live.
+        let withdraw = prepare(4, 5, &rows[1..], receiver_only);
+        finish(withdraw, &[1, 2]);
+        assert_eq!(step(withdraw, 4), 1);
+        wait_for("finish did not wait for the withdrawn wrapper", || {
+            shared.lock().pending.as_ref().and_then(|p| p.reply) == Some((4, 1))
+        });
+        assert_eq!(shared.lock().committed, NonZeroU64::new(4));
+
+        unsafe extern "C" fn unused_step(_: *mut c_void) -> i32 {
+            0
+        }
+        let table = host.descriptor();
+        let mut token = ptr::null_mut();
+        // SAFETY: the unique peer and callback remain live through any resulting registration.
+        let attached = unsafe {
+            table.peer_step_attach.unwrap()(
+                context,
+                ptr::from_mut(outgoing.as_mut()).cast(),
+                Some(unused_step),
+                ptr::null_mut(),
+                &mut token,
+            )
+        };
+        let rejected = token.is_null();
+        if !rejected {
+            // SAFETY: this unexpected registration still belongs to this test.
+            unsafe {
+                table.peer_step_stop.unwrap()(context, token);
+                table.peer_step_detach.unwrap()(context, token);
+            }
+        }
+        assert_eq!((attached, rejected), (-1, true));
+        drop(outgoing);
+
+        finish(withdraw, &[4]);
+        {
+            let state = shared.lock();
+            assert_eq!(state.committed, NonZeroU64::new(5));
+            assert_eq!(state.peers.entries.len(), 1);
+            let survivor = state.peers.entries.values().next().unwrap();
+            assert_eq!(survivor.authority.wire.get(), RECEIVER);
+        }
+        drop(incoming);
+
+        let mut reopened = [account(CALLER, 1, 2), account(RECEIVER, 3, 4)];
+        reopened[0].id.generation = 2;
+        finish(prepare(5, 6, &reopened, receiver_only), &[1, 2, 4]);
+        let (status, retired) = dial(&rows[0].id);
+        assert!(status == -1 && retired.is_none());
+        let (status, recovered) = dial(&reopened[0].id);
+        assert_eq!(status, 0);
+        let recovered = recovered.unwrap();
+        completed(5);
+        drop(take_accepted().unwrap());
+        drop(recovered);
+
+        finish(prepare(6, 7, &[], &[]), &[1, 2, 4]);
+        let (status, retired) = dial(&reopened[0].id);
         assert!(status == -1 && retired.is_none());
         assert!(host.join_asl());
         drop(UdpSocket::bind(address).unwrap());
