@@ -370,6 +370,125 @@ fn site_host_status_separates_requested_submitted_and_unavailable_readback() {
 }
 
 #[test]
+fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() {
+    use rpt_advanced_core::{config::resources::PortKey, site::SiteCommand};
+    use std::collections::BTreeMap;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let site = ResourceScope::Site(station::SITE.parse().unwrap());
+    let allowed = ResourceScope::Port(LOCAL.parse().unwrap());
+    let denied = ResourceScope::Port(SECOND_LOCAL.parse().unwrap());
+    let (_, _, _, mut contact) = door();
+    contact["deny_ports"] = json!(["2000"]);
+    let (_, _, _, mut relay) = pin(Kind::Output, "relay", 7);
+    relay["startup_state"] = json!("on");
+    let config = station::prepare(
+        &[
+            (LOCAL, "1000", json!({})),
+            (SECOND_LOCAL, "2000", json!({})),
+        ],
+        &[
+            (LOCAL, Kind::Interface, "", bridge_interface("3-1")),
+            (SECOND_LOCAL, Kind::Interface, "", bridge_interface("3-2")),
+            (station::SITE, Kind::Input, "door", contact),
+            (LOCAL, Kind::Input, "door", json!({"active_level":"low"})),
+            (station::SITE, Kind::Output, "relay", relay),
+            (
+                station::SITE,
+                Kind::Alarm,
+                "open",
+                json!({"enabled":true,"source":"door","condition":"inactive"}),
+            ),
+            (
+                station::SITE,
+                Kind::Fan,
+                "cooling",
+                json!({"enabled":true,"output":"relay","mode":"ptt"}),
+            ),
+        ],
+    );
+    let binding = |scope, kind, name| {
+        config
+            .runtime()
+            .registry
+            .named_binding(scope, kind, &PortKey::new(name))
+            .unwrap()
+            .id
+    };
+    let site_door = binding(site, Kind::Input, "door");
+    let port_door = binding(allowed, Kind::Input, "door");
+    let relay = binding(site, Kind::Output, "relay");
+    let alarm = binding(site, Kind::Alarm, "open");
+    let fan = binding(site, Kind::Fan, "cooling");
+    let mut host = bank_host_with_publish(config, bank_publish);
+    let owners = BTreeMap::from(
+        [LOCAL, SECOND_LOCAL]
+            .map(|local| (local.parse().unwrap(), host.handoff_owner(local).unwrap())),
+    );
+    host.advance_sites(clock());
+    host.site_command(
+        LOCAL,
+        SiteCommand::Fan {
+            name: "cooling".into(),
+            duty: Some(1.0),
+        },
+        clock(),
+    )
+    .unwrap();
+    host.poll_sites(11);
+    host.poll_sites(12);
+    let status = host
+        .live_domain(
+            &owners,
+            RuntimeClock {
+                now_ms: 12,
+                ..clock()
+            },
+        )
+        .unwrap();
+    let site_contact = &status.resources[&(site, site_door)];
+    let port_contact = &status.resources[&(allowed, port_door)];
+    assert_eq!(site_contact["value"], json!(false));
+    assert_eq!(port_contact["value"], json!(true));
+    assert_eq!(site_contact["quality"], "valid");
+    assert_eq!(port_contact["quality"], "valid");
+    assert!(site_contact["observed_at_ms"].is_number());
+    assert_eq!(
+        site_contact["observed_at_ms"],
+        port_contact["observed_at_ms"]
+    );
+    assert!(!status.resources.contains_key(&(denied, site_door)));
+
+    for resource in [relay, alarm, fan] {
+        assert_eq!(
+            status.resources[&(site, resource)],
+            status.resources[&(allowed, resource)]
+        );
+    }
+    assert_eq!(status.resources[&(allowed, alarm)]["active"], true);
+    assert_eq!(
+        status.resources[&(allowed, fan)]["requested_duty"],
+        json!(1.0)
+    );
+    assert_eq!(
+        status.resources[&(allowed, relay)]["submitted"]["level"],
+        json!(1.0)
+    );
+    assert!(status.resources[&(allowed, relay)]["readback"].is_null());
+    let text = host.status_text(LOCAL).unwrap();
+    for observation in [
+        "alarm open active=true",
+        "fan cooling requested-duty=1",
+        "output relay requested-on=",
+    ] {
+        assert!(text.contains(observation), "{observation}: {text}");
+    }
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn site_host_shutdown_acknowledges_safe_release_before_destroying_radio() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
