@@ -67,8 +67,12 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         (result, o.generation)
     };
     assert_eq!(begin(0, 1), 0);
+    assert_eq!(stage(1, 9, 4, 4, 4), -1, "a replacement needs an incumbent");
     assert_eq!(stage(1, 42, 1, 2, 3), 0);
+    assert_eq!(stage(1, 9, 1, 4, 4), -1, "one staged addition per station");
+    assert_eq!(phase(1, 2), -1, "a dormant addition cannot publish");
     assert_eq!(phase(1, 1), -1);
+    assert_eq!(phase(1, 4), -1, "failed apply still requires reversal");
     assert_eq!(phase(1, 3), 0);
     assert_eq!(phase(1, 4), 0);
     assert_eq!(observe(2).0, -1);
@@ -103,10 +107,27 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(stage_row(3, original_wire, 2, 2, 3, edit), -1);
         assert_eq!(observe(2), (0, 4));
     }
+    // These otherwise valid rows cannot borrow or overwrite the incumbent's ownership.
+    for (role, account, credential) in [
+        (1, 2, 3), // Added to an already occupied station.
+        (2, 2, 4), // Live edit from another credential generation.
+        (3, 2, 4), // Backup from another credential generation.
+        (4, 2, 3), // An unchanged owner is a live edit, not a replacement.
+        (4, 4, 4), // A changed owner requires a backup first.
+    ] {
+        assert_eq!(stage(3, original_wire, role, account, credential), -1);
+    }
+    assert_eq!(observe(2), (0, 4));
     assert_eq!(stage(3, original_wire, 2, 2, 3), 0);
     assert_eq!(stage(3, original_wire, 2, 2, 3), -1);
+    assert_eq!(
+        stage(3, original_wire, 3, 2, 3),
+        -1,
+        "the live row already owns this edit"
+    );
     assert_eq!(phase(3, 0), -1);
     assert_eq!(phase(3, 1), 0);
+    assert_eq!(stage(3, original_wire, 2, 2, 3), -1, "apply closes staging");
     assert_eq!(observe(2).0, -1);
     for step in [2, 4] {
         assert_eq!(phase(3, step), 0);
@@ -147,7 +168,22 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     for (attempt, replacement_wire, rollback) in [(6, 9, true), (7, wire, false)] {
         assert_eq!(begin(3, attempt), 0);
         assert_eq!(stage(attempt, original_wire, 3, 2, 3), 0);
+        assert_eq!(
+            stage(attempt, original_wire, 3, 2, 3),
+            -1,
+            "one backup per station"
+        );
+        assert_eq!(
+            stage(attempt, original_wire, 2, 2, 3),
+            -1,
+            "the backup reserves a replacement"
+        );
         assert_eq!(stage(attempt, replacement_wire, 4, 4, 4), 0);
+        assert_eq!(
+            stage(attempt, 9, 4, 4, 4),
+            -1,
+            "one replacement per station"
+        );
         assert_eq!(observe(2), (0, 4));
         assert_eq!(observe(4).0, -1);
 
@@ -221,8 +257,13 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     unsafe { host.peer_destroy.unwrap()(host.context, peer) };
 
     if prepare_drain {
+        // Cancel a dormant edit before apply. The last committed basis remains selected.
         assert_eq!(begin(7, 8), 0);
         assert_eq!(stage(8, wire, 2, 4, 4), 0);
+        assert_eq!(phase(8, 4), 0);
+        assert_eq!(observe(4), (0, 4));
+        assert_eq!(begin(7, 9), 0);
+        assert_eq!(stage(9, wire, 2, 4, 4), 0);
         assert_eq!(observe(4), (0, 4));
     }
 }
