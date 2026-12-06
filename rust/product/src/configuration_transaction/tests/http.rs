@@ -833,12 +833,18 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
     write(&tx, json!({}));
     let memories = format!("{port}memories/");
     let memory = |freq: Value| json!({"frequency":freq,"mode":"FM","offset":{"enabled":false,"direction":"plus","frequency":0.6},"rx_ctcss":{"enabled":false,"frequency":100},"tx_ctcss":{"enabled":false,"frequency":100}});
-    let rows = json!([memory(json!(146.520001)), memory(json!(444.987654))]);
+    let mut repeater = memory(json!(444.987654));
+    repeater["offset"] = json!({"enabled":true,"direction":"minus","frequency":5});
+    let rows = json!([memory(json!(146.520001)), repeater]);
     write(&memories, json!({"entries":rows}));
     let mv = client.get(&effective(&memories));
     assert_eq!(
         mv.body["effective"]["entries"][1]["frequency"],
         json!(444.987654)
+    );
+    assert_eq!(
+        mv.body["effective"]["entries"][1]["offset"],
+        json!({"enabled":true,"direction":"minus","frequency":5})
     );
     assert_eq!(mv.body["meta"]["sources"]["/entries"]["href"], memories);
     let scans = format!("{site}scan-lists/");
@@ -866,7 +872,29 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
         409
     );
     assert_eq!(client.etag(&memories), tag);
+    let local_scans = format!("{port}scan-lists/");
+    write(&local_scans, json!({"a/b~c":{"selector":1,"members":[2]}}));
+    write(&scans, json!({"a/b~c":{"timing":{"dwell_ms":750}}}));
+    let template = client.get(&effective(&scans)).body;
+    let row = &template["effective"]["a/b~c"];
+    assert_eq!(row["timing"]["dwell_ms"], 750);
+    let deferred = template["meta"]["deferred_relationships"]
+        .as_array()
+        .unwrap();
+    for field in ["selector", "members"] {
+        assert!(row.get(field).is_none());
+        assert!(deferred.contains(&json!(field)));
+    }
+    let completed = client.get(&effective(&local_scans)).body;
+    let row = &completed["effective"]["a/b~c"];
+    assert_eq!(row["selector"], 1);
+    assert_eq!(row["members"], json!([2]));
+    assert_eq!(row["timing"]["dwell_ms"], 750);
+    let sources = &completed["meta"]["sources"];
+    assert_eq!(sources["/a~1b~0c/timing/dwell_ms"]["href"], scans);
+    assert_eq!(sources["/a~1b~0c/members"]["href"], local_scans);
     write(&scans, json!({}));
+    write(&local_scans, json!({}));
     let messages = format!("{site}telemetry/messages/");
     let msg = create(&messages, "hal-note", json!({"content":"Station ready"}));
     let alternate = create(
