@@ -545,6 +545,79 @@ mod tests {
     }
 
     #[test]
+    fn restart_recovers_the_inherited_window_when_port_overrides_are_invalid() {
+        use crate::{
+            command_language::MacroOutcome,
+            runtime::{
+                RuntimeClock,
+                scheduler::{
+                    BeginDecision, EventOrigin, EventScheduler, EventWork, MacroAdmission,
+                    ReceiveActivity,
+                },
+            },
+        };
+        let profiles = resolve(
+            json!({
+                "start":{"at":"every day at 00:00 in UTC","macro":"notice"},
+                "end":{"at":"every day at 00:05 in UTC","macro":"notice"},
+                "restart_recovery":true
+            }),
+            json!({"start":{"macro":"","politeness_minutes":-1},"end":false,"restart_recovery":"off"}),
+        )
+        .unwrap();
+        assert_eq!(profiles.warnings.len(), 4);
+        assert_eq!(
+            profiles.local[&id(5)],
+            *json!({"start":{}}).as_object().unwrap()
+        );
+        let mut scheduler = EventScheduler::from_profiles(1, &profiles, None).unwrap();
+        let idle = ReceiveActivity {
+            active: false,
+            last_active_ms: None,
+        };
+        let restart = RuntimeClock {
+            now_ms: 0,
+            wall_seconds: 120,
+            wall_subsecond_ms: 0,
+            civil: None,
+        };
+        scheduler.activate(restart, idle).unwrap();
+        let start = scheduler.offer().unwrap();
+        assert_eq!(
+            (start.kind, start.origin, start.nominal),
+            (EventWork::Start, EventOrigin::Recovery, 0)
+        );
+        assert_eq!((start.event, start.command.binding.id), (id(5), id(3)));
+        assert!(scheduler.admission(&start, MacroAdmission::Queued));
+        assert_eq!(
+            scheduler.begin_at(&start, restart, idle).unwrap(),
+            BeginDecision::Begin
+        );
+        assert!(scheduler.terminate(&start, MacroOutcome::Completed));
+        scheduler.observe(restart, idle).unwrap();
+        assert!(scheduler.offer().is_none());
+        scheduler
+            .observe(
+                RuntimeClock {
+                    now_ms: 180_000,
+                    wall_seconds: 300,
+                    ..restart
+                },
+                idle,
+            )
+            .unwrap();
+        let end = scheduler.offer().unwrap();
+        assert_eq!(
+            (end.kind, end.origin, end.nominal),
+            (EventWork::End, EventOrigin::Calendar, 300)
+        );
+        assert_eq!(
+            (end.event, end.command.binding.id),
+            (start.event, start.command.binding.id)
+        );
+    }
+
+    #[test]
     fn validates_required_relationships_after_site_port_inheritance() {
         let site = json!({"start":{"at":"every day at 00:00 in UTC","macro":"notice"},"end":{"at":"every day at 01:00 in UTC","macro":"notice"}});
         assert!(matches!(
