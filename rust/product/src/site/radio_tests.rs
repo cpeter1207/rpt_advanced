@@ -138,6 +138,86 @@ fn public_capability_uses_exact_port_mask_and_published_pin_name() {
 }
 
 #[test]
+fn declared_site_pins_keep_radio_signaling_and_general_io_separate() {
+    use crate::fixture::station::{LOCAL, prepare};
+    use rpt_advanced_core::config::resources::{
+        PortKey,
+        candidate::ResourceKind,
+        profiles::{
+            equipment::{BoundInterface, InterfaceCapability},
+            radio::RadioPortProfile,
+        },
+    };
+    use serde_json::json;
+
+    let port = LOCAL.parse().unwrap();
+    let declared = |profile: &RadioPortProfile, property: &str, kind| {
+        let owner = BoundInterface {
+            port,
+            key: PortKey::new("local"),
+            property: property.into(),
+        };
+        declared_pin_capability(profile, &owner, kind)
+    };
+    for encoder in [None, Some("ctcss"), Some("dcs")] {
+        let mut tx = json!({"ptt":{"source":"parallel","pin":[4]}});
+        if let Some(encoder) = encoder {
+            tx[encoder] = json!({"enabled":true,"source":"external",
+                "output":{"source":"radio_interface_gpio","pin":[1],"inverted":true}});
+        }
+        let config = prepare(
+            &[(LOCAL, "local", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({
+                        "audio":{"device_identifier":"fixture-radio"},
+                        "gpio":{"pins":{"1":"out1"}},
+                        "parallel":{"outputs":{"2":"out0","3":"out1","4":"ptt"},
+                            "inputs":{"10":"in","12":"cor","13":"ctcss"}}
+                    }),
+                ),
+                (LOCAL, ResourceKind::TxSignaling, "", tx),
+            ],
+        );
+        let profile = config.runtime().radio.port(port).unwrap();
+        let input = ResourceKind::Input;
+        let output = ResourceKind::Output;
+        let writable = Some(InterfaceCapability::DigitalOutput);
+        assert_eq!(profile.signals.tx.ctcss.enabled, encoder == Some("ctcss"));
+        assert_eq!(profile.signals.tx.dcs.enabled, encoder == Some("dcs"));
+        assert_eq!(
+            declared(profile, "/gpio/pins/1", output),
+            encoder
+                .is_none()
+                .then_some(InterfaceCapability::DigitalOutput)
+        );
+        for pin in ["/parallel/pins/2", "/parallel/pins/3"] {
+            assert_eq!(declared(profile, pin, output), writable);
+        }
+        assert_eq!(declared(profile, "/parallel/pins/4", output), None);
+        assert_eq!(
+            declared(profile, "/parallel/pins/10", input),
+            Some(InterfaceCapability::Boolean)
+        );
+        for pin in [
+            "/parallel/pins/12",
+            "/parallel/pins/13",
+            "/parallel/pins/15",
+            "/serial/pins/4",
+        ] {
+            assert_eq!(declared(profile, pin, input), None);
+        }
+        let mut without_bank = profile.clone();
+        without_bank.settings.interface.parallel.device.clear();
+        without_bank.settings.interface.parallel.base_address = 0;
+        assert_eq!(declared(&without_bank, "/parallel/pins/2", output), None);
+    }
+}
+
+#[test]
 fn modular_interface_observes_registered_uuid_and_preserves_logical_owner() {
     use rpt_advanced_core::config::{
         InputSettings, ResolvedSiteSettings,
