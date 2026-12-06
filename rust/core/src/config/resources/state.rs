@@ -458,4 +458,138 @@ mod maintenance_tests {
             assert!(StatePointer::decode(&serde_json::to_vec(&v).unwrap()).is_err());
         }
     }
+
+    #[test]
+    fn retained_history_and_pending_publication_preserve_exact_recovery_roots() {
+        let mut state = StatePointer::decode(&serde_json::to_vec(&selected()).unwrap())
+            .unwrap()
+            .value;
+        // An old logical revision can retain different immutable copies after rotation.
+        let mut history = (0..=MAX_RETAINED_RECOVERY)
+            .map(|index| ManifestRef {
+                manifest: format!("retained-{index}").parse().unwrap(),
+                revision: "r1".parse().unwrap(),
+                sha256: ContentHash::from_bytes([index as u8; 32]),
+            })
+            .collect::<Vec<_>>();
+        let extra = history.pop().unwrap();
+        state.retained_recovery = history;
+        state.activation = Activation::Pending;
+        state.clean_working = None;
+        state.journal = Some(JournalRef {
+            id: "11231232-0055-4675-a3c2-4e843b5192ef".parse().unwrap(),
+            sha256: ContentHash::from_bytes([81; 32]),
+        });
+
+        let encoded = state.encode().unwrap();
+        let decoded = StatePointer::decode(&encoded).unwrap();
+        assert!(decoded.warnings.is_empty());
+        assert_eq!(decoded.value, state);
+        assert_eq!(decoded.value.retained_recovery.len(), MAX_RETAINED_RECOVERY);
+
+        let mut handoff: Value = serde_json::from_slice(&encoded).unwrap();
+        handoff["retained_recovery"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra.value());
+        assert!(matches!(
+            StatePointer::decode(&serde_json::to_vec(&handoff).unwrap()),
+            Err(InvalidState)
+        ));
+        let mut overflow = state.clone();
+        overflow.retained_recovery.push(extra);
+        assert!(matches!(overflow.encode(), Err(InvalidState)));
+
+        let mut duplicate = state.clone();
+        duplicate.retained_recovery[1] = duplicate.retained_recovery[0].clone();
+        assert!(matches!(duplicate.encode(), Err(InvalidState)));
+
+        let mut wrong_phase = state.clone();
+        wrong_phase.activation = Activation::Failed;
+        assert!(matches!(wrong_phase.encode(), Err(InvalidState)));
+
+        let mut ambiguous = state;
+        ambiguous.last_known_good = Some(ManifestRef {
+            manifest: "different-physical-manifest".parse().unwrap(),
+            ..ambiguous.desired.clone()
+        });
+        assert!(matches!(ambiguous.encode(), Err(InvalidState)));
+    }
+
+    #[test]
+    fn publication_journal_validates_retired_port_order_and_replay_bounds() {
+        let port = "ports/27f0346b-a6c6-483a-a91e-b01ea8875d51";
+        let rx = format!("{port}/rx");
+        let path = format!("{rx}/audio.json");
+        let file_hash = "44".repeat(32);
+        let selected = selected();
+        let wire = json!({
+            "format_version": 1,
+            "id": "11231232-0055-4675-a3c2-4e843b5192ef",
+            "store_uuid": selected["store_uuid"],
+            "prior_state_sha256": "11".repeat(32),
+            "desired": selected["desired"],
+            "source_working_sha256": "22".repeat(32),
+            "target_working_sha256": "33".repeat(32),
+            "prune_directories": [&rx, port],
+            "changes": [{"path": &path, "source_sha256": &file_hash, "target": null}]
+        });
+        let decode = |wire: &Value, max_paths, max_path_bytes| {
+            PublicationJournal::decode(
+                &serde_json::to_vec(wire).unwrap(),
+                max_paths,
+                max_path_bytes,
+            )
+        };
+        let decoded = decode(&wire, 2, path.len()).unwrap();
+        assert!(decoded.warnings.is_empty());
+        let mut journal = decoded.value;
+        assert_eq!(journal.prune_directories, [rx.clone(), port.to_owned()]);
+        assert_eq!(journal.changes[0].path, path);
+        assert!(journal.changes[0].source.is_some() && journal.changes[0].target.is_none());
+        let encoded: Value =
+            serde_json::from_slice(&journal.encode(2, path.len()).unwrap()).unwrap();
+        assert_eq!(encoded, wire);
+
+        for (max_paths, max_path_bytes) in [(1, path.len()), (2, rx.len() - 1), (2, rx.len())] {
+            assert!(matches!(
+                decode(&wire, max_paths, max_path_bytes),
+                Err(InvalidState)
+            ));
+            assert!(matches!(
+                journal.encode(max_paths, max_path_bytes),
+                Err(InvalidState)
+            ));
+        }
+        journal.prune_directories.reverse();
+        assert!(matches!(journal.encode(2, path.len()), Err(InvalidState)));
+
+        for (field, value, limit) in [
+            ("changes", json!({}), 2),
+            ("changes", json!([]), 1),
+            ("prune_directories", json!(null), 2),
+            ("prune_directories", json!([1, port]), 2),
+            ("prune_directories", json!([&rx, &rx]), 2),
+            ("prune_directories", json!([&path, port]), 2),
+        ] {
+            let mut invalid = wire.clone();
+            invalid[field] = value;
+            assert!(matches!(
+                decode(&invalid, limit, path.len()),
+                Err(InvalidState)
+            ));
+        }
+        let mut invalid = wire.clone();
+        invalid["changes"][0]["path"] = json!(false);
+        assert!(matches!(decode(&invalid, 2, path.len()), Err(InvalidState)));
+        invalid["changes"][0]["path"] = json!(&rx);
+        assert!(matches!(decode(&invalid, 2, path.len()), Err(InvalidState)));
+        invalid["changes"][0]["path"] = json!(&path);
+        invalid["changes"][0]["target"] = json!({
+            "resource_uuid": "20655f40-6524-4150-a912-e1e456f1268c",
+            "version": "v1",
+            "sha256": file_hash,
+        });
+        assert!(matches!(decode(&invalid, 2, path.len()), Err(InvalidState)));
+    }
 }
