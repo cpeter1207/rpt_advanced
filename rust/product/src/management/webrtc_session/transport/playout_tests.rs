@@ -20,8 +20,13 @@ use webrtc::{
 const FRAMES: usize = PACKET_FRAMES as usize;
 
 fn browser_audio_offer(direction: webrtc::Direction) -> (Rtc, Mid, SdpOffer, SdpPendingOffer) {
-    let now = Instant::now();
-    let mut browser = webrtc::transport(now);
+    audio_offer(webrtc::transport(Instant::now()), direction)
+}
+
+fn audio_offer(
+    mut browser: Rtc,
+    direction: webrtc::Direction,
+) -> (Rtc, Mid, SdpOffer, SdpPendingOffer) {
     let mut change = browser.sdp_api();
     let mid = change.add_media(MediaKind::Audio, direction, None, None, None);
     change.add_channel_with_config(ChannelConfig {
@@ -36,7 +41,11 @@ fn browser_audio_offer(direction: webrtc::Direction) -> (Rtc, Mid, SdpOffer, Sdp
 }
 
 pub(super) async fn connected_audio() -> (UdpDriver, UdpDriver, Mid) {
-    let (mut browser, mid, offer, pending) = browser_audio_offer(webrtc::Direction::SendRecv);
+    connected_audio_with(webrtc::transport(Instant::now())).await
+}
+
+pub(super) async fn connected_audio_with(browser: Rtc) -> (UdpDriver, UdpDriver, Mid) {
+    let (mut browser, mid, offer, pending) = audio_offer(browser, webrtc::Direction::SendRecv);
     let (station, answer) = webrtc::accept_offer(Instant::now(), offer).unwrap();
     browser.sdp_api().accept_answer(pending, answer).unwrap();
     let socket = || UdpSocket::bind(("127.0.0.1", 0));

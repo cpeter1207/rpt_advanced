@@ -646,11 +646,20 @@ mod tests {
 
     #[tokio::test]
     async fn opus_concealment_waits_for_original_audio_and_then_counts_as_a_gap() {
-        use super::super::playout_tests::{connected_audio, test_provider};
+        use super::super::playout_tests::{connected_audio_with, test_provider};
+        use webrtc::Rtc;
 
         const RTP_START: u32 = 96_000;
         let frames = u64::from(PACKET_FRAMES);
-        let (mut station, mut browser, mid) = connected_audio().await;
+        let browser = Rtc::builder()
+            .set_ice_lite(false)
+            .set_fingerprint_verification(true)
+            .set_rtp_mode(true)
+            .clear_codecs()
+            .enable_opus(true, false)
+            .set_rtcp_report_interval_audio(Duration::from_millis(30))
+            .build(Instant::now());
+        let (mut station, mut browser, mid) = connected_audio_with(browser).await;
         let payload = station.opus_payload(mid).unwrap();
         let provider = test_provider();
         let (mut receiver, key) = test_receiver(&provider);
@@ -770,6 +779,39 @@ mod tests {
                 expected_writer.is_some()
             );
         }
+        let sender = receiver.source.unwrap().0;
+        let observation = Arc::clone(&receiver.observation);
+        let (feedback, rate) = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut renewals = interval(Duration::from_millis(20));
+            loop {
+                tokio::select! {
+                    _ = renewals.tick() => renew(&mut receiver, &endpoint, Instant::now()),
+                    event = browser.next_event() => { event.unwrap(); }
+                    event = station.next_event() => {
+                        if let Event::SenderFeedback(feedback) = event.unwrap()
+                            && feedback.mid == mid
+                            && feedback.sender_info.ssrc == sender
+                        {
+                            receiver.sender_feedback(&feedback);
+                            if let Some(rate) = observation.lock().unwrap().sender_rate {
+                                break (feedback, rate);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("successive native sender reports publish one rate for the active RTP source");
+        assert_eq!(rate.ssrc, *sender);
+        assert!(rate.rtp_ticks.0 > 0 && rate.sender_elapsed_ns.0 > 0);
+        assert!(rate.receiver_elapsed_ns.0 > 0);
+
+        let mut previous_source = feedback;
+        previous_source.sender_info.ssrc = Ssrc::from(if *sender == 33 { 34 } else { 33 });
+        receiver.sender_feedback(&previous_source);
+        assert_eq!(observation.lock().unwrap().sender_rate, Some(rate));
+
         assert_eq!(receiver.keys.key(), Some(true));
         receiver
             .control(
@@ -786,6 +828,63 @@ mod tests {
             .unwrap();
         assert_eq!(receiver.keys.key(), Some(false));
         assert!(receiver.deadline().is_none());
+        receiver.sender_feedback(&feedback);
+        assert!(observation.lock().unwrap().sender_rate.is_none());
+    }
+
+    #[tokio::test]
+    async fn retired_ice_control_cannot_reopen_or_release_the_current_receive_grant() {
+        use super::super::playout_tests::{connected_audio, test_provider};
+
+        let (mut station, _browser, _) = connected_audio().await;
+        let (mut receiver, key) = test_receiver(&test_provider());
+        let (_, egress) = LinkAudioQueue::new(PACKET_FRAMES as usize, 2)
+            .unwrap()
+            .into_endpoints();
+        let endpoint = Endpoint::for_playout_test(Arc::new(SourceClock::default()), egress);
+        let now = Instant::now();
+        let request = |generation| Control::RequestObservedTalk {
+            ice_generation: Coordinate(generation),
+        };
+        let mut send = |receiver: &mut Receiver, message: Control| {
+            receiver
+                .control(&message.encode().unwrap(), &endpoint, &mut station, now)
+                .unwrap();
+        };
+
+        send(&mut receiver, request(key.ice_generation));
+        let retired = Coordinate(receiver.talk.as_ref().unwrap().id);
+        let next = WorkKey {
+            ice_generation: key.ice_generation + 1,
+            ..key
+        };
+        receiver
+            .restart(next, Arc::new(ReceiveStatus::unkeyed()))
+            .unwrap();
+        send(&mut receiver, request(key.ice_generation));
+        assert!(receiver.deadline().is_none());
+
+        send(&mut receiver, request(next.ice_generation));
+        let current = Coordinate(receiver.talk.as_ref().unwrap().id);
+        assert!(current.0 > retired.0);
+        send(&mut receiver, request(next.ice_generation));
+        assert_eq!(receiver.talk.as_ref().unwrap().id, current.0);
+        for grant in [retired, current] {
+            send(
+                &mut receiver,
+                Control::ReleaseTalk {
+                    grant,
+                    epoch: retired,
+                },
+            );
+            assert_eq!(receiver.talk.as_ref().unwrap().id, current.0);
+            assert_eq!(receiver.deadline(), Some(now + INITIAL_KEY_WAIT));
+        }
+
+        endpoint.ingress.signals().end();
+        send(&mut receiver, request(next.ice_generation));
+        assert!(receiver.deadline().is_none());
+        assert_eq!(receiver.keys.key(), Some(false));
     }
 
     #[tokio::test]
