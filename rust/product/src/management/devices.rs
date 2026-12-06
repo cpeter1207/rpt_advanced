@@ -61,45 +61,53 @@ fn device(kind: &'static str, selector: String, pins: Vec<Pin>) -> Device {
     }
 }
 
+/// Project enumerated adapters and their known aliases for the equipment editor.
+fn direct_devices(
+    parallel: Vec<String>,
+    mut serial: Vec<String>,
+    configured: Option<&EquipmentDevices>,
+    identify: impl Fn(&str) -> Option<u64>,
+) -> impl Iterator<Item = Device> {
+    let present: BTreeSet<_> = serial.iter().filter_map(|path| identify(path)).collect();
+    if let Some(configured) = configured {
+        for (backend, path) in configured.keys() {
+            if *backend == SiteBackend::Serial
+                && !serial.contains(path)
+                && identify(path).is_some_and(|number| present.contains(&number))
+            {
+                serial.push(path.clone());
+            }
+        }
+    }
+    parallel
+        .into_iter()
+        .map(|selector| {
+            let pins = (2..=9)
+                .map(|n| pin(n, OUTPUT))
+                .chain([10, 12, 13, 15].into_iter().map(|n| pin(n, INPUT)))
+                .collect();
+            device("parallel", selector, pins)
+        })
+        .chain(serial.into_iter().map(|selector| {
+            let pins = ["CTS", "DSR", "DCD", "RI"]
+                .into_iter()
+                .map(|n| pin(n, INPUT))
+                .chain(["RTS", "DTR"].into_iter().map(|n| pin(n, OUTPUT)))
+                .collect();
+            device("serial", selector, pins)
+        }))
+}
+
 /// Read product-supported device identities without requesting or driving lines.
 pub(super) fn inventory(configured: Option<&EquipmentDevices>) -> serde_json::Value {
-    let mut devices = Vec::new();
     let mut parallel = parallel_devices();
     if cfg!(any(target_arch = "x86", target_arch = "x86_64"))
         && fs::metadata("/dev/port").is_ok_and(|m| m.file_type().is_char_device())
     {
         parallel.push("/dev/port".into());
     }
-    devices.extend(parallel.into_iter().map(|selector| {
-        let pins = (2..=9)
-            .map(|n| pin(n, OUTPUT))
-            .chain([10, 12, 13, 15].into_iter().map(|n| pin(n, INPUT)))
-            .collect();
-        device("parallel", selector, pins)
-    }));
-    let mut serial = serial_devices();
-    let present: BTreeSet<_> = serial
-        .iter()
-        .filter_map(|path| device_number(path))
-        .collect();
-    if let Some(configured) = configured {
-        for (backend, path) in configured.keys() {
-            if *backend == SiteBackend::Serial
-                && !serial.contains(path)
-                && device_number(path).is_some_and(|number| present.contains(&number))
-            {
-                serial.push(path.clone());
-            }
-        }
-    }
-    devices.extend(serial.into_iter().map(|selector| {
-        let pins = ["CTS", "DSR", "DCD", "RI"]
-            .into_iter()
-            .map(|n| pin(n, INPUT))
-            .chain(["RTS", "DTR"].into_iter().map(|n| pin(n, OUTPUT)))
-            .collect();
-        device("serial", selector, pins)
-    }));
+    let mut devices: Vec<_> =
+        direct_devices(parallel, serial_devices(), configured, device_number).collect();
     devices.extend(gpio_chips(Path::new("/dev")));
     devices.extend(
         crate::site::backends::sound_chip_devices()
@@ -280,6 +288,99 @@ mod tests {
     use super::*;
     use rpt_advanced_core::config::{InputSettings, OutputSettings, SiteEndpoint};
 
+    #[test]
+    fn direct_inventory_keeps_present_serial_aliases_and_describes_pin_directions() {
+        use rpt_advanced_core::config::resources::profiles::devices::SerialParity;
+        use serde_json::json;
+
+        let preferred = "/dev/serial/by-id/USB-Monitor";
+        let configured_alias = "/dev/ttyUSB0";
+        let settings = EquipmentDevice::Serial {
+            baud: 9600,
+            data_bits: 8,
+            parity: SerialParity::None,
+            stop_half_bits: 2,
+        };
+        let configured = EquipmentDevices::from([
+            ((SiteBackend::Serial, preferred.into()), settings.clone()),
+            (
+                (SiteBackend::Serial, configured_alias.into()),
+                settings.clone(),
+            ),
+            (
+                (SiteBackend::Serial, "/dev/ttyUSB1".into()),
+                settings.clone(),
+            ),
+            ((SiteBackend::Serial, "/dev/ttyUSB9".into()), settings),
+            (
+                (SiteBackend::Parallel, "/dev/parport0".into()),
+                EquipmentDevice::Parallel { base_address: None },
+            ),
+        ]);
+        let identify = |candidate: &str| match candidate {
+            path if path == preferred || path == configured_alias => Some(1),
+            "/dev/ttyUSB1" => Some(2),
+            _ => None,
+        };
+        let detected =
+            direct_devices(Vec::new(), vec![preferred.into()], None, identify).collect::<Vec<_>>();
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].device, preferred);
+
+        let devices = direct_devices(
+            vec!["/dev/parport0".into()],
+            vec![preferred.into()],
+            Some(&configured),
+            identify,
+        )
+        .collect::<Vec<_>>();
+        let document = serde_json::to_value(devices).unwrap();
+        let rows = document.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+
+        let render_pins = |pins: &[(&str, &str)]| {
+            pins.iter()
+                .map(|(pin, direction)| json!({"pin":pin,"directions":[direction]}))
+                .collect::<Vec<_>>()
+        };
+        let parallel_pins = render_pins(&[
+            ("2", "output"),
+            ("3", "output"),
+            ("4", "output"),
+            ("5", "output"),
+            ("6", "output"),
+            ("7", "output"),
+            ("8", "output"),
+            ("9", "output"),
+            ("10", "input"),
+            ("12", "input"),
+            ("13", "input"),
+            ("15", "input"),
+        ]);
+        assert_eq!(
+            rows[0],
+            json!({"type":"parallel","device":"/dev/parport0",
+            "name":"parport0","available":true,"pins":parallel_pins})
+        );
+        let serial_pins = render_pins(&[
+            ("CTS", "input"),
+            ("DSR", "input"),
+            ("DCD", "input"),
+            ("RI", "input"),
+            ("RTS", "output"),
+            ("DTR", "output"),
+        ]);
+        for (row, path, name) in [
+            (&rows[1], preferred, "USB-Monitor"),
+            (&rows[2], configured_alias, "ttyUSB0"),
+        ] {
+            assert_eq!(
+                row,
+                &json!({"type":"serial","device":path,
+                "name":name,"available":true,"pins":serial_pins})
+            );
+        }
+    }
     const SITE_ID: &str = "00000000-0000-4000-8000-000000000001";
     const PORT_ID: &str = "00000000-0000-4000-8000-000000000002";
 
