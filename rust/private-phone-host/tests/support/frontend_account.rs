@@ -7,7 +7,7 @@ use rptadv_private_phone_host::abi;
 use std::{
     ffi::c_void,
     mem::size_of,
-    net::UdpSocket,
+    net::{SocketAddr, UdpSocket},
     ptr, thread,
     time::{Duration, Instant},
 };
@@ -120,6 +120,109 @@ pub(crate) unsafe fn while_registered(
     assert_ne!(observe(), (0, 2, 7));
 }
 
+/// Cancel an outbound SIP dialog after the provider reports real remote ringing.
+unsafe fn cancel_ringing(
+    context: *mut c_void,
+    provider: &abi::rptadv_phone_provider_v2,
+    server: &UdpSocket,
+    registered: SocketAddr,
+) -> String {
+    use registrar::{header, receive_register, response};
+
+    let dial = abi::rptadv_peer_bytes_v1 {
+        data: b"741".as_ptr(),
+        length: 3,
+    };
+    let mut pending = ptr::null_mut();
+    let mut peer = ptr::null_mut();
+    let mut progress = abi::rptadv_phone_progress_v1 {
+        struct_size: size_of::<abi::rptadv_phone_progress_v1>() as u32,
+        abi_version: 1,
+        ringing: 0,
+        final_status: 0,
+        pcm: ptr::null_mut(),
+        capacity: 0,
+        frames: 0,
+        sample_rate: 0,
+        reserved: 0,
+    };
+    let begin = provider.begin.unwrap();
+    let poll = provider.poll.unwrap();
+    let cancel = provider.cancel.unwrap();
+    assert_eq!(
+        unsafe {
+            begin(
+                context,
+                [1u8; 16].as_ptr(),
+                [2u8; 16].as_ptr(),
+                7,
+                dial,
+                160,
+                &mut pending,
+            )
+        },
+        0
+    );
+    assert!(!pending.is_null());
+    assert_eq!(
+        unsafe { poll(context, pending, &mut progress, &mut peer) },
+        1
+    );
+
+    let mut wire = [0; 8192];
+    let (invite, source) = receive_register(server, &mut wire).unwrap();
+    assert_eq!(source, registered);
+    assert!(invite.starts_with("INVITE sip:741@"));
+    let dialog = header(&invite, "Call-ID").to_owned();
+    server
+        .send_to(response(&invite, 180, false).as_bytes(), registered)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        assert_eq!(
+            unsafe { poll(context, pending, &mut progress, &mut peer) },
+            1
+        );
+        assert!(peer.is_null());
+        assert_eq!(
+            (progress.final_status, progress.frames, progress.sample_rate),
+            (0, 0, 0)
+        );
+        if progress.ringing == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the pending call did not report ringing"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    unsafe { cancel(context, pending) };
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let cancelled = loop {
+        let (request, source) = receive_register(server, &mut wire).unwrap();
+        assert_eq!(source, registered);
+        assert_eq!(header(&request, "Call-ID"), dialog);
+        if request.starts_with("CANCEL ") {
+            break request;
+        }
+        // An in-flight retransmission can precede CANCEL on a slow runner.
+        assert!(request.starts_with("INVITE sip:741@"));
+        assert!(Instant::now() < deadline, "the ringing call did not cancel");
+    };
+    for (request, status) in [(&cancelled, 200), (&invite, 487)] {
+        server
+            .send_to(response(request, status, false).as_bytes(), registered)
+            .unwrap();
+    }
+    let (ack, source) = receive_register(server, &mut wire).unwrap();
+    assert_eq!(source, registered);
+    assert!(ack.starts_with("ACK "));
+    assert_eq!(header(&ack, "Call-ID"), dialog);
+    dialog
+}
+
 /// Originate and retire the same real loopback SIP dialog through either frontend.
 ///
 /// `context` and the provider and peer callbacks must belong to the same live host.
@@ -140,6 +243,7 @@ pub(crate) unsafe fn originate_and_release(
     let mut outcome = None;
     unsafe {
         while_registered(context, raw, |server, registered| {
+            let cancelled_dialog = cancel_ringing(context, provider, server, registered);
             let authority = server.local_addr().unwrap();
             let media = UdpSocket::bind("127.0.0.1:0").unwrap();
             outcome = Some(std::thread::scope(|scope| {
@@ -171,6 +275,7 @@ pub(crate) unsafe fn originate_and_release(
                         }
                         assert_eq!(decoded, b"18*52#");
                         let dialog = header(&invite, "Call-ID").to_owned();
+                        assert_ne!(dialog, cancelled_dialog);
                         let answer = format!("v=0\r\no=test 1 1 IN IP4 127.0.0.1\r\ns=private\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n", media.local_addr().unwrap().port());
                         let reply = response(&invite, 200, false).replace("Content-Length: 0\r\n\r\n",
                             &format!("Contact: <sip:recipient@{authority}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()));
