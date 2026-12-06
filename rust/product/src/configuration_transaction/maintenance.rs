@@ -632,11 +632,13 @@ impl<'a, 's> Maintenance<'a, 's> {
                 limits,
             ) {
                 Ok(artifact) => Ok(artifact.into_bytes()),
-                Err(ReadError::Store(CaptureError::Missing)) if missing.contains_key(path) => {
-                    let bytes = missing[path].as_bytes();
-                    if bytes.len() as u64 > limits.max_file_bytes
-                        || path.len() > limits.max_path_bytes
-                    {
+                Err(error @ ReadError::Store(CaptureError::Missing)) => {
+                    let bytes = missing
+                        .get(path)
+                        .ok_or(PublicLoadError::Read(error))?
+                        .as_bytes();
+                    // The native read checks the path limit before looking for a file.
+                    if bytes.len() as u64 > limits.max_file_bytes {
                         return Err(PublicLoadError::Read(CaptureError::Limits.into()));
                     }
                     if hash(bytes) != *expected {
@@ -1366,12 +1368,8 @@ impl<'a, 's> Maintenance<'a, 's> {
         }
         let mut state = backup.state.clone();
         state.retained_recovery = retained;
-        if state
-            .encode()
-            .map_err(|_| MaintenanceError::InvalidGraph)?
-            .len() as u64
-            > self.tx.limits.max_file_bytes
-        {
+        let state_bytes = state.encode().map_err(|_| MaintenanceError::InvalidGraph)?;
+        if state_bytes.len() as u64 > self.tx.limits.max_file_bytes {
             return Err(MaintenanceError::Limits);
         }
         let record = Record::new(
@@ -1379,7 +1377,7 @@ impl<'a, 's> Maintenance<'a, 's> {
             self.tx.limits,
             Self::pin_request(expected, references, key),
             Working::capture(&working)?,
-            &state.encode().map_err(|_| MaintenanceError::InvalidGraph)?,
+            &state_bytes,
             None,
             Work::Retain,
         )?;

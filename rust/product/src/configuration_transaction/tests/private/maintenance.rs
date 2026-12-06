@@ -788,6 +788,76 @@ fn fix1_restore_preserves_destination_confirmed_lkg_role() {
 }
 
 #[test]
+fn rotation_preserves_distinct_retained_history() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::rotation_preserves_distinct_retained_history",
+    ) {
+        return;
+    }
+    let (fixture, store) = fix1_private();
+    let guard = store.try_edit().unwrap();
+    let lease = store.provisioning_writer_lease().unwrap();
+    let old = KeyId::new("example").unwrap();
+    let new = KeyId::new("alternate").unwrap();
+    let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+    let history =
+        crate::configuration_transaction::tests::maintenance::fix1_orphan(&guard, "history");
+    let before = maintenance.capture().unwrap();
+    let desired = before.state().desired.clone();
+    maintenance
+        .retain(
+            lease,
+            before.digest(),
+            &[desired.clone(), history.clone(), history.clone()],
+            &old,
+        )
+        .unwrap();
+    let retained = maintenance.capture().unwrap();
+    assert_eq!(retained.state().desired, desired);
+    assert_eq!(retained.state().last_known_good.as_ref(), Some(&desired));
+    assert_eq!(
+        retained.state().retained_recovery,
+        [desired.clone(), history.clone()]
+    );
+
+    let inventory = guard.discover_artifacts(LIMITS).unwrap();
+    let receipt = guard.read_maintenance(LIMITS.max_file_bytes).unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let working = digest(&tx.inventory().unwrap());
+    assert_eq!(
+        maintenance.prepare_rotation(lease, &old, &old).err(),
+        Some(MaintenanceError::Conflict)
+    );
+    assert_eq!(maintenance.capture().unwrap().digest(), retained.digest());
+    assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+    assert_eq!(
+        guard.read_maintenance(LIMITS.max_file_bytes).unwrap(),
+        receipt
+    );
+    assert_eq!(digest(&tx.inventory().unwrap()), working);
+    for (path, bytes) in retained.artifacts() {
+        assert_eq!(fs::read(fixture.0.join(path)).unwrap(), bytes);
+    }
+
+    let plan = maintenance.prepare_rotation(lease, &old, &new).unwrap();
+    maintenance.rotate(lease, &plan).unwrap();
+    let after = maintenance.capture().unwrap();
+    let state = after.state();
+    assert_eq!(state.desired.revision, desired.revision);
+    assert_ne!(state.desired.manifest, desired.manifest);
+    assert_eq!(state.last_known_good.as_ref(), Some(&state.desired));
+    let [previous, original_history, rotated_history] = state.retained_recovery.as_slice() else {
+        panic!("expected the previous selection and both physical versions of explicit history");
+    };
+    assert_eq!(previous, &desired);
+    assert_eq!(original_history, &history);
+    assert_eq!(rotated_history.revision, history.revision);
+    assert_ne!(rotated_history.manifest, history.manifest);
+    assert!(after.required_keys().contains(&old));
+    assert!(after.required_keys().contains(&new));
+}
+
+#[test]
 fn fix1_rotation_preflights_full_selected_graph_path_and_byte_union() {
     if fix1_keys(
         "configuration_transaction::tests::private::maintenance::fix1_rotation_preflights_full_selected_graph_path_and_byte_union",
