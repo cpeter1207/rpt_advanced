@@ -137,6 +137,16 @@ fn resource_clock_and_cgroup_mount_resolution_preserve_meaning() {
     assert_eq!(utc_timestamp(0, 42).unwrap(), "1970-01-01T00:00:00.042Z");
     assert!(utc_timestamp(-1, 0).is_none());
     assert!(utc_timestamp(0, 1000).is_none());
+    assert!(utc_timestamp(i64::MAX, 0).is_none());
+    assert_eq!(
+        utc_timestamp(253_402_300_799, 999).as_deref(),
+        Some("9999-12-31T23:59:59.999Z")
+    );
+    assert!(utc_timestamp(253_402_300_800, 0).is_none());
+    assert_eq!(
+        cpu_counters("cpu 10 20 30\ncpu0 10 20 30\n"),
+        (None, Some(1))
+    );
     let mounts = "31 28 0:28 / /wrong rw - tmpfs tmpfs rw\n\
                   32 28 0:29 /other /wrong2 rw - cgroup2 cgroup rw\n\
                   33 28 0:30 /a /sys/fs/cgroup\\040test rw - cgroup2 cgroup rw\n";
@@ -144,6 +154,7 @@ fn resource_clock_and_cgroup_mount_resolution_preserve_meaning() {
     assert_eq!(mount, Path::new("/sys/fs/cgroup test"));
     assert_eq!(leaf, Path::new("/sys/fs/cgroup test/service"));
     assert!(cgroup_location("0::/a/../service\n", mounts).is_none());
+    assert!(cgroup_location("0::a/service\n", mounts).is_none());
     let seen = [Some("max"), Some("300"), Some("100"), Some("max")];
     assert_eq!(effective_memory_limit(seen), Some(Some(100)));
     assert_eq!(effective_memory_limit([Some("max")]), Some(None));
