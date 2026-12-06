@@ -123,6 +123,69 @@ fn a_private_dialog_refuses_unsupported_media_and_invalid_packet_time() {
 }
 
 #[test]
+fn private_sip_requires_one_audio_stream_with_a_unicast_media_address() {
+    let media = "m=audio 9000 RTP/AVP 0";
+    let session = |connection: &str, streams: &str| {
+        format!(
+            "v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=loopback\r\n{connection}t=0 0\r\n{streams}"
+        )
+    };
+    let local = "c=IN IP4 127.0.0.1\r\n";
+    let stream = format!("{media}\r\n");
+    let valid = session(local, &stream);
+    assert_eq!(
+        MediaDescription::parse(valid.as_bytes()).unwrap().remote,
+        "127.0.0.1:9000".parse().unwrap()
+    );
+
+    for (connection, streams) in [
+        (local, String::new()),
+        (local, format!("{stream}m=audio 9010 RTP/AVP 0\r\n")),
+        (local, "m=video 9000 RTP/AVP 96\r\n".to_owned()),
+        ("", stream.clone()),
+        ("c=IN IP4 0.0.0.0\r\n", stream.clone()),
+        ("c=IN IP4 239.255.0.1/12\r\n", stream.clone()),
+        ("c=IN IP6 ff02::1\r\n", stream.clone()),
+        ("c=IN IP6 127.0.0.1\r\n", stream),
+    ] {
+        let description = session(connection, &streams);
+        assert_eq!(
+            MediaDescription::parse(description.as_bytes()),
+            Err(MediaError::UnsupportedDescription),
+            "{connection:?} {streams:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_sip_payload_definitions_do_not_select_an_audio_format() {
+    let media = "m=audio 9000 RTP/AVP 0 101 102";
+    let maps = "a=rtpmap:101 telephone-event/8000\r\na=rtpmap:102 telephone-event/16000\r\n";
+    let answer = sdp(media, maps);
+    let accepted = MediaDescription::parse_answer(&answer).unwrap();
+    assert_eq!(
+        accepted.telephone_events,
+        [
+            Some(TelephoneEvent::symmetric(101, 8000)),
+            Some(TelephoneEvent::symmetric(102, 16000)),
+        ]
+    );
+
+    for extra in [
+        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=rtpmap:102 telephone-event/8000\r\n",
+        "a=rtpmap:0 PCMU/8000\r\na=rtpmap:0 PCMA/8000\r\n",
+    ] {
+        let duplicated = sdp(media, &format!("{maps}{extra}"));
+        assert_eq!(
+            MediaDescription::parse_answer(&duplicated),
+            Err(MediaError::UnsupportedDescription),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
 fn media_direction_and_address_override_the_session_defaults() {
     let description = sdp(
         "a=sendonly\r\nm=audio 9000 RTP/AVP 0",
