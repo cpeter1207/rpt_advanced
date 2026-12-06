@@ -960,3 +960,72 @@ impl Reactor {
 pub(super) fn empty() -> BTreeMap<u64, Slot> {
     BTreeMap::new()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sip::route_tests::{route, socket};
+
+    #[test]
+    fn pending_dial_survives_queue_pressure_and_can_be_cancelled() {
+        let upstream = socket();
+        let route = route(&upstream, 4, 7);
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The test harness provides the pinned jitter adapter.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (sender, mut owner) = mpsc::channel(1);
+        let client = Client::new(sender.clone());
+        let destination = format!("sip:742@{}", route.remote());
+        let originate = || {
+            client.originate(
+                &route,
+                "fixture-radio",
+                destination.clone(),
+                Arc::clone(&jitter),
+                Arc::default(),
+            )
+        };
+        assert!(sender.try_send(OwnerCommand::Stop).is_ok());
+        let mut dial = originate().unwrap();
+        assert!(matches!(dial.try_complete(), Ok(None)));
+        assert!(matches!(owner.try_recv(), Ok(OwnerCommand::Stop)));
+        assert!(matches!(dial.try_complete(), Ok(None)));
+        let Ok(OwnerCommand::Call(Command::Originate(
+            account,
+            generation,
+            local,
+            target,
+            _,
+            _,
+            close,
+            reply,
+        ))) = owner.try_recv()
+        else {
+            panic!("expected the pending original SIP dial");
+        };
+        assert_eq!(account, route.account.account_id().to_string());
+        assert_eq!(generation, route.generation());
+        assert_eq!(local, "fixture-radio");
+        assert_eq!(target, destination);
+        assert!(!close.load(Ordering::Acquire));
+        drop(reply);
+        assert!(matches!(dial.try_complete(), Err(Error::Owner)));
+        assert!(matches!(dial.try_complete(), Err(Error::Call)));
+
+        let cancelling = originate().unwrap();
+        let close = Arc::clone(&cancelling.close);
+        drop(cancelling);
+        assert!(close.load(Ordering::Acquire));
+        let Ok(OwnerCommand::Call(Command::Originate(_, _, _, _, _, _, signal, _))) =
+            owner.try_recv()
+        else {
+            panic!("expected the independently submitted SIP dial");
+        };
+        assert!(Arc::ptr_eq(&signal, &close));
+        drop(owner);
+        assert!(matches!(originate(), Err(Error::Owner)));
+        client.owner.set(std::thread::current().id()).unwrap();
+        assert!(matches!(originate(), Err(Error::Owner)));
+    }
+}
