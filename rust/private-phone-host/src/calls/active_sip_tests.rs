@@ -605,21 +605,11 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let registrar = socket.local_addr().unwrap();
-    let row = PreparedAccount::copy(AccountRow {
-        port_id: [1; 16],
-        account_id: [2; 16],
-        generation: 7,
-        protocol: Protocol::Sip,
-        server: "127.0.0.1",
-        port: registrar.port(),
-        username: "desk",
-        credential: b"fixture-only",
-        jitter_ms: [20, 40, 100],
-    })
-    .unwrap();
-    phones
-        .select(&[Arc::new(Route::new(Arc::new(row), registrar).unwrap())])
-        .unwrap();
+    let route = |address| {
+        Arc::new(Route::new(Arc::new(sip_account(address, [20, 40, 100])), address).unwrap())
+    };
+    let selected = route(registrar);
+    phones.select(std::slice::from_ref(&selected)).unwrap();
     let mut bytes = [0; 8192];
     let (first, peer) = registrar::receive_register(&socket, &mut bytes).unwrap();
     socket
@@ -660,6 +650,25 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
         );
     }
     wait(|| full.load(Ordering::Acquire));
+    // Selection errors must preserve the account owning the pending incoming calls.
+    let other_registrar = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(
+        phones.select(&[route(other_registrar.local_addr().unwrap())]),
+        Err(Error::Input)
+    );
+    assert_eq!(
+        phones.select(&[Arc::clone(&selected), Arc::clone(&selected)]),
+        Err(Error::Input)
+    );
+    let account = selected.account.account_id().to_string();
+    let port = selected.account.port_id().to_string();
+    let other_port = uuid::Uuid::from_bytes([3; 16]).to_string();
+    for (owner, generation) in [(&other_port, 7), (&port, 6)] {
+        assert!(matches!(
+            phones.originate(owner, &account, generation, "741"),
+            Err(Error::Retired)
+        ));
+    }
     let mut calls = Vec::new();
     wait(|| {
         if let Some(call) = phones.incoming().unwrap() {
