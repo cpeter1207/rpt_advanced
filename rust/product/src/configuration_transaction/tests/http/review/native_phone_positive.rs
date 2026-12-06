@@ -312,25 +312,23 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         proxy: None,
     };
     client.ready();
-    if matches!(
+    let request =
+        json!({"key":"call","configuration":{"name":"Call","inherit_from":"site","enabled":false}});
+    let created = if matches!(
         case.as_deref(),
         Ok("native-private-authorized" | "native-private-retained-vad")
     ) {
-        edit(
+        first_edit(
             &client,
             "PATCH",
             SITE_PATH,
             json!([{"op":"replace","path":"/configuration/multiport","value":true}]),
         );
-    }
-    let path = edit(
-        &client,
-        "POST",
-        PORTS,
-        json!({"key":"call","configuration":{"name":"Call","inherit_from":"site","enabled":false}}),
-    )
-    .headers["location"]
-        .clone();
+        edit(&client, "POST", PORTS, request)
+    } else {
+        first_edit(&client, "POST", PORTS, request)
+    };
+    let path = created.headers["location"].clone();
     let port = path.trim_end_matches('/').rsplit('/').next().unwrap();
     let id = port.parse().unwrap();
     let station = &managed.owners.as_ref().unwrap().station;

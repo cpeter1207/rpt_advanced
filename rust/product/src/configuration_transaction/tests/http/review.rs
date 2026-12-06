@@ -220,34 +220,40 @@ fn edit(client: &Client<'_>, method: &str, path: &str, body: Value) -> Reply {
 fn put(client: &Client<'_>, path: &str, fields: Value) {
     edit(client, "PUT", path, json!({"configuration":fields}));
 }
-/// The published active revision can precede release of the cold-start writer.
 fn port(client: &Client<'_>) -> String {
-    let validator = client.etag(PORTS);
-    let request = json!({"key":"radio","configuration":{
-        "name":"Radio","inherit_from":"site","enabled":false
-    }});
+    first_edit(
+        client,
+        "POST",
+        PORTS,
+        json!({"key":"radio","configuration":{
+            "name":"Radio","inherit_from":"site","enabled":false
+        }}),
+    )
+    .headers["location"]
+        .clone()
+}
+
+/// The published active revision can precede release of the cold-start writer.
+fn first_edit(client: &Client<'_>, method: &str, path: &str, request: Value) -> Reply {
+    let validator = client.etag(path);
+    let expected = if method == "POST" { 201 } else { 202 };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let reply = client.send(
-            "POST",
-            PORTS,
-            Some(("If-Match", &validator)),
-            Some(&request),
-        );
-        if reply.code == 201 {
+        let reply = client.send(method, path, Some(("If-Match", &validator)), Some(&request));
+        if reply.code == expected {
             client.ready();
-            return reply.headers["location"].clone();
+            return reply;
         }
         assert!(
             reply.code == 409 && reply.body["error"] == "conflict" && Instant::now() < deadline,
-            "initial managed port creation returned {} {}",
+            "first {method} {path} returned {} {}",
             reply.code,
             reply.body
         );
         assert_eq!(
-            client.etag(PORTS),
+            client.etag(path),
             validator,
-            "an unrelated edit changed the cold-start fixture collection"
+            "an unrelated edit changed the cold-start fixture at {path}"
         );
         thread::sleep(Duration::from_millis(25));
     }

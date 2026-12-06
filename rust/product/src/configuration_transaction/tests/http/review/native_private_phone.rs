@@ -70,7 +70,7 @@ fn probe_unpublished_call(socket: &UdpSocket, source: SocketAddr) {
 }
 
 pub(super) fn check(scenario: &Scenario<'_>, client: &Client<'_>, process: &mut Foreground) {
-    edit(
+    first_edit(
         client,
         "PATCH",
         SITE_PATH,
