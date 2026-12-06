@@ -1,5 +1,5 @@
 //! Drive Sofia's actual registrar and pending call queue from two distinct UDP sources.
-use super::registration::Worker;
+use super::registration::{Error, Worker};
 use crate::accounts::Route;
 use crate::test_sip_registrar as registrar;
 use crate::{
@@ -119,6 +119,31 @@ fn accept_invite(
     assert!(Arc::ptr_eq(route, &receipt.account));
 }
 
+fn expect_dial_refusal(worker: &Worker, route: &Route) {
+    let jitter = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+        .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+    // SAFETY: The fixture provisions the pinned jitter provider shared library.
+    let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&jitter)) }.unwrap();
+    let mut dial = worker
+        .client()
+        .originate(
+            route,
+            "fixture-radio",
+            format!("sip:742@{}", route.remote()),
+            jitter,
+            Arc::default(),
+        )
+        .unwrap();
+    wait_for("SIP dial refusal never reached the caller", || {
+        match dial.try_complete() {
+            Err(Error::Call) => Some(()),
+            Ok(None) => None,
+            _ => panic!("an unavailable SIP route acquired a dial owner"),
+        }
+    });
+    assert!(matches!(dial.try_complete(), Err(Error::Call)));
+}
+
 fn stop_registered(worker: &mut Worker, registrars: &[(&UdpSocket, SocketAddr)]) {
     thread::scope(|scope| {
         let retirer = scope.spawn(|| {
@@ -199,6 +224,7 @@ fn denied_registration_only_retires_its_own_generation() {
         .unwrap();
     let terminal = wait_for_state(&worker, &rejected, 7);
     assert_eq!((terminal.registrations, terminal.accepted_expires), (0, 0));
+    expect_dial_refusal(&worker, &rejected);
     wait_for_state(&worker, &retained, 2);
     accept_invite(&worker, &healthy, healthy_contact, &retained, "retained");
 
@@ -320,6 +346,8 @@ fn a_new_selection_retains_registration_waiting_for_old_withdrawal() {
     let (quiescent, rows) = worker.observe().unwrap();
     assert!(!quiescent);
     assert!(rows.iter().all(|(_, status)| status.registrations == 0));
+    expect_dial_refusal(&worker, &original);
+    expect_dial_refusal(&worker, &pending);
 
     retiring
         .send_to(
