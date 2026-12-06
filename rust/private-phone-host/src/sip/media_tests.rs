@@ -123,6 +123,70 @@ fn a_private_dialog_refuses_unsupported_media_and_invalid_packet_time() {
 }
 
 #[test]
+fn media_direction_and_address_override_the_session_defaults() {
+    let description = sdp(
+        "a=sendonly\r\nm=audio 9000 RTP/AVP 0",
+        "c=IN IP6 ::1\r\na=sendrecv\r\na=rtpmap:0 PCMU/8000\r\n",
+    );
+
+    let selected = MediaDescription::parse(&description).unwrap();
+    assert_eq!(selected.remote, "[::1]:9000".parse().unwrap());
+    assert_eq!(selected.codec, AudioProfile::Mulaw);
+    assert_eq!((selected.receive_payload, selected.send_payload), (0, 0));
+    assert_eq!(
+        MediaDescription::offer("0.0.0.0:9000".parse().unwrap(), 7),
+        Err(MediaError::UnsupportedDescription)
+    );
+}
+
+#[test]
+fn offers_ignore_unknown_formats_and_keep_the_first_keypad_map_per_clock() {
+    let offered = sdp(
+        "m=audio 9000 RTP/AVP 0 130 110 111",
+        "a=rtpmap:110 telephone-event/8000\r\na=rtpmap:111 telephone-event/8000\r\n",
+    );
+    let selected = MediaDescription::parse(&offered).unwrap();
+    assert_eq!(selected.codec, AudioProfile::Mulaw);
+    assert_eq!(
+        selected.transmit_event(),
+        Some(TelephoneEvent::symmetric(110, 8000))
+    );
+    assert_eq!(
+        MediaDescription::parse_answer(&offered),
+        Err(MediaError::UnsupportedDescription)
+    );
+}
+
+#[test]
+fn packet_time_and_ilbc_parameters_are_checked_before_admission() {
+    for attributes in [
+        "a=ptime:.5\r\n",
+        "a=ptime:20.\r\n",
+        "a=maxptime:9x\r\n",
+        "a=fmtp:107 mode=40\r\n",
+        "a=fmtp:107 mode=20;mode=30\r\n",
+    ] {
+        let description = sdp(
+            "m=audio 9000 RTP/AVP 107",
+            &format!("a=rtpmap:107 iLBC/8000\r\n{attributes}"),
+        );
+        assert_eq!(
+            MediaDescription::parse(&description),
+            Err(MediaError::UnsupportedDescription),
+            "{attributes}"
+        );
+    }
+    let description = sdp(
+        "m=audio 9000 RTP/AVP 107",
+        "a=rtpmap:107 iLBC/8000\r\na=maxptime:99999999999999999999999.25\r\n",
+    );
+    assert_eq!(
+        MediaDescription::parse(&description).unwrap().codec,
+        AudioProfile::Ilbc30
+    );
+}
+
+#[test]
 fn audio_retry_is_identical_and_source_retirement_keeps_admitted_digits() {
     use std::io::ErrorKind;
     use webrtc_util::marshal::Unmarshal;
