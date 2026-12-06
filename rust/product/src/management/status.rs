@@ -936,10 +936,11 @@ mod tests {
     }
 
     #[test]
-    fn dependent_meters_cannot_return_after_a_peer_retires() {
+    fn dependent_graphs_and_meters_cannot_return_after_a_peer_retires() {
         let port: Id = PORT.parse().unwrap();
         let owners = BTreeMap::from([(port, 7)]);
         let public_peer = "allstarlink:9182";
+        let chain = format!("link:{public_peer}:ingress");
         let owner = Owner::Port(port);
         let mut capture = capture(port);
         capture.records.insert(
@@ -957,17 +958,38 @@ mod tests {
             RecordKey::new(
                 owner,
                 Some(query::Topic::Meters),
-                &["meters", "sample"],
-                "meter",
-                "sample".to_owned(),
+                &["graphs", &chain],
+                "graph",
+                chain.clone(),
                 Some(64),
             )
             .depends_on("link", public_peer, 3),
-            Arc::new(json!({"peak_dbfs":-4})),
+            Arc::new(json!({"chain_id":chain,"graph_generation":"64"})),
         );
+        let meter = RecordKey::new(
+            owner,
+            Some(query::Topic::Meters),
+            &["meters", "sample"],
+            "meter",
+            "sample".to_owned(),
+            Some(64),
+        )
+        .depends_on("link", public_peer, 3);
+        capture
+            .records
+            .insert(meter.clone(), Arc::new(json!({"peak_dbfs":-4})));
         let mut hub = Published::default();
         hub.publish(capture.clone(), &owners);
-        assert_eq!(hub.latest.as_ref().unwrap().records.len(), 2);
+        let mut selection = scope(port);
+        selection.topics.insert(query::Topic::Meters);
+        let (sink, _stream) = StatusStream::new(PORT.to_owned(), Vec::new(), Some(10));
+        let subscribed = hub.subscribe(selection.clone(), sink).unwrap();
+        assert_eq!(subscribed.records.len(), 3);
+        let mut pending = capture.clone();
+        pending
+            .records
+            .insert(meter, Arc::new(json!({"peak_dbfs":-2})));
+        hub.publish(pending, &owners);
         hub.apply(
             vec![Edge {
                 port,
@@ -984,10 +1006,75 @@ mod tests {
             None,
             false,
         );
-        assert!(hub.latest.as_ref().unwrap().records.is_empty());
+        let retired = hub.capture(&selection).unwrap();
+        assert!(retired.records.is_empty());
+        assert_eq!(retired.cursor, subscribed.cursor + 2);
         // The latest polling view has yet to see the retirement.
         hub.publish(capture, &owners);
-        assert!(hub.latest.as_ref().unwrap().records.is_empty());
+        let polled = hub.capture(&selection).unwrap();
+        assert!(polled.records.is_empty());
+        assert_eq!(polled.cursor, retired.cursor);
+    }
+
+    #[test]
+    fn device_fault_clears_radio_source_indications_until_the_next_observation() {
+        let port: Id = PORT.parse().unwrap();
+        let owners = BTreeMap::from([(port, 7)]);
+        let mut hub = Published::default();
+        hub.publish(capture(port), &owners);
+        let apply = |hub: &mut Published, at_ms, signal| {
+            hub.apply(
+                vec![Edge {
+                    port,
+                    generation: 7,
+                    at_ms,
+                    payload: Payload::Radio(signal),
+                }],
+                &owners,
+                None,
+                false,
+            );
+        };
+        let source = |active| RadioSignal::Source {
+            raw: active,
+            carrier: active,
+            vad_mode: 1,
+            voice: active,
+        };
+        let selection = scope(port);
+
+        apply(&mut hub, 101, source(true));
+        let keyed = hub.capture(&selection).unwrap();
+        assert_eq!(
+            keyed.records.values().next().unwrap()["qualified_carrier"],
+            true
+        );
+
+        apply(&mut hub, 102, RadioSignal::Fault);
+        let failed = hub.capture(&selection).unwrap();
+        assert_eq!(failed.cursor, keyed.cursor + 1);
+        let reading = failed.records.values().next().unwrap();
+        assert_eq!(reading["quality"], "fault");
+        assert_eq!(reading["monotonic_ms"], "102");
+        for field in [
+            "physical_cos",
+            "raw_keyed",
+            "qualified_carrier",
+            "ctcss",
+            "dcs",
+            "vad",
+        ] {
+            assert_eq!(reading.get(field), Some(&Value::Null), "{field}");
+        }
+
+        apply(&mut hub, 103, source(false));
+        let recovered = hub.capture(&selection).unwrap();
+        assert_eq!(recovered.cursor, failed.cursor + 1);
+        let reading = recovered.records.values().next().unwrap();
+        assert_eq!(reading["quality"], "valid");
+        assert_eq!(reading["raw_keyed"], false);
+        assert_eq!(reading["qualified_carrier"], false);
+        assert_eq!(reading["vad"], json!({"mode":"continuous","speech":false}));
     }
 
     #[test]
