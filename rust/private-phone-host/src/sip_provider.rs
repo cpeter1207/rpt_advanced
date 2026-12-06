@@ -273,9 +273,9 @@ pub struct Provider {
     _library: Library,
 }
 impl Provider {
-    /// The modular participant requires both incoming and outgoing native calls.
+    /// Every loaded v2 provider supports originating and acknowledging calls.
     pub fn can_originate(&self) -> bool {
-        self.api.originate_call.is_some() && self.api.acknowledge_call.is_some()
+        true
     }
     /// Load the complete neutral ABI without creating a socket, context or thread.
     /// # Safety
@@ -444,7 +444,7 @@ impl Account {
     }
     /// Originate one exact call using the retained local offer.
     pub fn originate_call(&self, destination: &str, offer: &[u8]) -> Result<u64, Error> {
-        let action = self.provider.api.originate_call.ok_or(Error::Contract)?;
+        let action = self.provider.api.originate_call.unwrap();
         let context = self.context.get().ok_or(Error::Contract)?;
         let mut call = 0;
         let code = unsafe {
@@ -469,10 +469,7 @@ impl Account {
     }
     /// ACK a final answer only after the consumer has validated its media contract.
     pub fn acknowledge_call(&self, call: u64) -> Result<(), Error> {
-        self.call_action(
-            self.provider.api.acknowledge_call.ok_or(Error::Contract)?,
-            call,
-        )
+        self.call_action(self.provider.api.acknowledge_call.unwrap(), call)
     }
     fn call_action(&self, action: CallAction, call: u64) -> Result<(), Error> {
         let context = self.context.get().ok_or(Error::Contract)?;
@@ -644,6 +641,50 @@ mod tests {
             "incoming admission requires an offer"
         );
     }
+    #[test]
+    fn v2_validates_call_identity_and_exact_transport_source() {
+        let mut call = Call {
+            generation: 7,
+            call: 1,
+            state: 1,
+            offer_length: 1,
+            source_family: 6,
+            source_port: 5060,
+            source: std::net::Ipv6Addr::LOCALHOST.octets(),
+            ..Call::default()
+        };
+        assert_eq!(call.validate(7), Ok(()));
+        assert_eq!(call.source(), Ok("[::1]:5060".parse().unwrap()));
+        assert_eq!(call.validate(8), Err(Error::Contract));
+
+        let invalid: [fn(&mut Call); 7] = [
+            |record| record.struct_size -= 1,
+            |record| record.call = 0,
+            |record| record.state = 6,
+            |record| record.source_port = 0,
+            |record| record.offer_length = record.offer.len() as u32 + 1,
+            |record| record.alerting_seen = 1,
+            |record| record.invite_failure_status = 486,
+        ];
+        for change in invalid {
+            let mut invalid = call.clone();
+            change(&mut invalid);
+            assert_eq!(invalid.validate(7), Err(Error::Contract));
+        }
+
+        // Only an outgoing call with no answer and an entirely empty source
+        // may omit its transport. Partial source records are inconsistent.
+        call.direction = 1;
+        call.offer_length = 0;
+        assert_eq!(call.validate(7), Err(Error::Contract));
+        call.source_family = 0;
+        assert_eq!(call.validate(7), Err(Error::Contract));
+        call.source_port = 0;
+        assert_eq!(call.validate(7), Err(Error::Contract));
+        call.source = [0; 16];
+        assert_eq!(call.validate(7), Ok(()));
+    }
+
     #[test]
     fn v2_rejects_short_tables_and_invalid_progress() {
         assert_eq!(size_of::<Call>(), 4160);

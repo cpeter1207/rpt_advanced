@@ -37,9 +37,6 @@ impl Providers {
                 Protocol::Sip if self.sip.is_none() => {
                     let provider =
                         unsafe { Provider::load(&paths.sip) }.map_err(|_| Error::Provider)?;
-                    if !provider.can_originate() {
-                        return Err(Error::Provider);
-                    }
                     self.sip = Some(provider);
                 }
                 Protocol::Iax2 => {

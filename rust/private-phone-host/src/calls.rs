@@ -24,9 +24,6 @@ pub struct SipPhones {
 impl SipPhones {
     /// Start one serial reactor for this frontend. No registrar is contacted here.
     pub fn new(provider: Arc<Provider>, jitter: Arc<JitterProvider>) -> Result<Self, Error> {
-        if !provider.can_originate() {
-            return Err(Error::Provider);
-        }
         let worker = registration::Worker::from_provider(provider).map_err(|_| Error::Provider)?;
         Ok(Self {
             worker,
