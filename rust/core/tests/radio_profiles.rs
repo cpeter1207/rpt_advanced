@@ -1099,6 +1099,149 @@ fn remote_projection_applies_offset_once_and_carries_safe_unestablished_power() 
 }
 
 #[test]
+fn remote_projection_preserves_inherited_scan_order_and_native_memory_modes() {
+    let memories = [(146.94, "AM"), (146.52, "USB"), (147.3, "LSB")].map(|(frequency, mode)| {
+        json!({
+            "frequency":frequency,"mode":mode,
+            "offset":{"enabled":false,"direction":"minus","frequency":0.6},
+            "tx_ctcss":{"enabled":false,"frequency":100},
+            "rx_ctcss":{"enabled":false,"frequency":100}
+        })
+    });
+    with_port(
+        &[
+            (
+                true,
+                Kind::Control,
+                Some(json!({
+                    "enabled":true,"backend":"hamlib","access":"disabled",
+                    "hamlib":{"model":"RIG_MODEL_DUMMY"}
+                })),
+            ),
+            (true, Kind::Radio, Some(json!({"startup_memory":2}))),
+            (
+                true,
+                Kind::Limits,
+                Some(json!({"modes":["AM","USB","LSB"],"rx_ranges_mhz":[[144,148]]})),
+            ),
+            (true, Kind::Memories, Some(json!({"entries":memories}))),
+            (
+                false,
+                Kind::ScanLists,
+                Some(json!({"simplex":{
+                    "selector":7,"members":[3,1,2],"priority":2,
+                    "timing":{"dwell_ms":610,"resume_delay_ms":642}
+                }})),
+            ),
+            (
+                true,
+                Kind::ScanLists,
+                Some(json!({"simplex":{"timing":{"settle_ms":19}}})),
+            ),
+        ],
+        |c| {
+            let profiles = c.resolve_radio_profiles().unwrap();
+            let port = profiles.port(id(2)).unwrap();
+            let dto = serde_json::to_value(port.remote_settings("376").unwrap()).unwrap();
+            assert_eq!(dto["startup_memory"], 2);
+            assert_eq!(dto["dtmf_access"], "disabled");
+            assert_eq!(
+                dto["scan_lists"],
+                json!([{"selector":7,"name":"simplex","members":[3,1,2],"priority":2,
+                    "dwell_ms":610,"resume_delay_ms":642,"settle_ms":19}])
+            );
+            for (index, mode) in [2, 3, 4].into_iter().enumerate() {
+                assert_eq!(dto["memories"][index]["selector"], index + 1);
+                assert_eq!(dto["memories"][index]["state"]["mode"], mode);
+            }
+        },
+    );
+}
+
+#[test]
+fn remote_projection_preserves_independent_ptt_carrier_and_external_encoder_bindings() {
+    for (encoder, output, expected_output, ptt, expected_ptt, squelch, expected_carrier) in [
+        (
+            "ctcss",
+            json!({"source":"radio_interface_gpio","pin":[4],"inverted":true}),
+            json!({"usb":4}),
+            json!({"source":"serial","pin":["RTS"]}),
+            "serial",
+            json!({"enabled":false}),
+            "open",
+        ),
+        (
+            "dcs",
+            json!({"source":"serial","pin":["RTS","DTR"],"inverted":true}),
+            json!({"serial":3}),
+            json!({"source":"hamlib"}),
+            "hamlib",
+            json!({"source":"serial","pin":["CTS"]}),
+            "serial",
+        ),
+        (
+            "dcs",
+            json!({"source":"parallel","pin":[4],"inverted":true}),
+            json!({"parallel":4}),
+            json!({"source":"hamlib"}),
+            "hamlib",
+            json!({"source":"parallel","pin":[10]}),
+            "parallel",
+        ),
+    ] {
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Control,
+                    Some(
+                        json!({"enabled":true,"backend":"hamlib","hamlib":{"model":"RIG_MODEL_DUMMY"}}),
+                    ),
+                ),
+                (true, Kind::Radio, Some(json!({"startup_memory":1}))),
+                (
+                    true,
+                    Kind::Limits,
+                    Some(json!({"modes":["FM"],"rx_ranges_mhz":[[144,148]]})),
+                ),
+                (
+                    true,
+                    Kind::Memories,
+                    Some(json!({"entries":[{"frequency":146.52,"mode":"FM",
+                    "offset":{"enabled":false,"direction":"minus","frequency":0.6},
+                    "tx_ctcss":{"enabled":false,"frequency":100},
+                    "rx_ctcss":{"enabled":false,"frequency":100}}]})),
+                ),
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({
+                        "serial":{"device":"/dev/serial/by-id/example"},
+                        "parallel":{"device":"/dev/parport7"}
+                    })),
+                ),
+                (true, Kind::RxSignaling, Some(json!({"squelch":squelch}))),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ptt":ptt,
+                    (encoder):{"enabled":true,"source":"external","output":output}})),
+                ),
+            ],
+            |c| {
+                let profiles = c.resolve_radio_profiles().unwrap();
+                let port = profiles.port(id(2)).unwrap();
+                let dto = serde_json::to_value(port.remote_settings("376").unwrap()).unwrap();
+                assert_eq!(dto["ptt_source"], expected_ptt);
+                assert_eq!(dto["cor_source"], expected_carrier);
+                assert_eq!(dto["external_encode_output"], expected_output);
+                assert_eq!(dto["external_encode_inverted"], true);
+            },
+        );
+    }
+}
+
+#[test]
 fn invalid_startup_selection_falls_back_to_valid_ancestor_and_fractional_rx_output_gain_is_rejected()
  {
     with_port(
