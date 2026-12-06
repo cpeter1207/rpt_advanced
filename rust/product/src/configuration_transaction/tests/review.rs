@@ -289,6 +289,69 @@ fn review_identical_edited_bytes_and_external_deletion_need_durable_baseline() {
         tx.reconcile().unwrap();
     }
 }
+
+#[test]
+fn review_late_working_edit_preserves_the_selected_journal() {
+    use std::cell::Cell;
+
+    const SITE_FILE: &str = "working/site/metadata.json";
+    let (fx, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let (initial_manifest, initial_objects) = graph("initial", &[(PORT1, "retired")], None);
+    install(&tx, &initial_manifest, &initial_objects, initial(), JOURNAL).unwrap();
+    confirmed(&tx);
+    let original_site = fs::read(fx.0.join(SITE_FILE)).unwrap();
+    let retired = fx.0.join(format!("working/ports/{PORT1}"));
+    assert!(retired.join("metadata.json").exists());
+
+    let (next_manifest, next_site) = prepared("next");
+    let next_objects = [(SITE.parse().unwrap(), next_site)];
+    let admission = Admission::Save {
+        state: tx.inspect().unwrap().digest,
+    };
+    install(&tx, &next_manifest, &next_objects, admission, NEXT).unwrap();
+    let pending = tx.inspect().unwrap();
+    assert_eq!(pending.status, StartupStatus::Interrupted);
+    assert!(pending.state.journal.is_some());
+
+    let (_, external_site) = prepared("edited-later");
+    let edited = Cell::new(false);
+    let checkpoint = |point| {
+        if point == Boundary::Working {
+            assert!(
+                !edited.replace(true),
+                "only the port removal should publish"
+            );
+            assert!(!retired.join("metadata.json").exists());
+            fx.put(SITE_FILE, &external_site);
+        }
+        Ok(())
+    };
+    assert_eq!(
+        Transaction::new(&guard, LIMITS)
+            .with_checkpoint(&checkpoint)
+            .reconcile(),
+        Err(TransactionError::ExternalEdit)
+    );
+    assert!(edited.get());
+    assert!(!retired.exists());
+    assert_eq!(fs::read(fx.0.join(SITE_FILE)).unwrap(), external_site);
+    let retained = tx.inspect().unwrap();
+    assert_eq!(retained.status, StartupStatus::ExternalEdit);
+    assert_eq!(retained.digest, pending.digest);
+    assert_eq!(retained.state.journal, pending.state.journal);
+
+    fx.put(SITE_FILE, &original_site);
+    confirmed(&tx);
+    let recovered = tx.inspect().unwrap();
+    assert_eq!(recovered.status, StartupStatus::Ready);
+    assert!(recovered.state.journal.is_none());
+    assert_eq!(recovered.state.desired, pending.state.desired);
+    assert_eq!(fs::read(fx.0.join(SITE_FILE)).unwrap(), next_objects[0].1);
+    assert!(!retired.exists());
+}
+
 #[test]
 fn review_retired_port_directories_free_space_for_the_next_port() {
     let (fx, store) = Fixture::new();
