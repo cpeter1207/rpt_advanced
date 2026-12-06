@@ -170,6 +170,86 @@ fn modular_equipment_loads_only_the_selected_serial_and_radio_interface_tables()
 }
 
 #[test]
+fn modular_site_providers_require_every_callback_for_each_selected_backend() {
+    let settings = ResolvedSiteSettings {
+        inputs: vec![
+            input("gpio", endpoint(SiteBackend::Cm119, "/unbound-gpio", "1")),
+            input(
+                "parallel",
+                endpoint(SiteBackend::Parallel, "/unbound-parallel", "10"),
+            ),
+            input(
+                "serial",
+                endpoint(SiteBackend::Serial, "/unbound-serial", "dcd"),
+            ),
+        ],
+        ..Default::default()
+    };
+    let mut providers =
+        SiteBackends::load_modular([&settings], EquipmentDevices::default()).unwrap();
+    let valid = required([&settings]);
+    assert!(providers.validate_required(valid.clone()).is_ok());
+
+    macro_rules! check_required_callbacks {
+        ($provider:ident, $backend:expr, $($callback:ident),+ $(,)?) => {
+            let complete = providers.$provider.as_ref().unwrap().table;
+            $(
+                providers.$provider.as_mut().unwrap().table.$callback = None;
+                assert!(
+                    matches!(
+                        providers.validate_required(BTreeSet::from([$backend])),
+                        Err(RuntimeError::Preparation)
+                    ),
+                    "{}",
+                    stringify!($callback)
+                );
+                providers.$provider.as_mut().unwrap().table = complete;
+            )+
+        };
+    }
+    check_required_callbacks!(
+        gpio,
+        SiteBackend::Cm119,
+        device_open_without_ptt,
+        device_publish_outputs,
+        device_service,
+        device_get_inputs,
+        device_close,
+    );
+    check_required_callbacks!(
+        gpio,
+        SiteBackend::Parallel,
+        parallel_open,
+        parallel_publish_outputs,
+        parallel_service,
+        parallel_get_inputs,
+        parallel_close,
+        parallel_close_outputs,
+    );
+    check_required_callbacks!(
+        serial,
+        SiteBackend::Serial,
+        open,
+        open_retiring,
+        service_outputs,
+        close,
+        quarantine,
+    );
+
+    let serial = providers.serial.as_ref().unwrap().table;
+    let selected = || BTreeSet::from([SiteBackend::Serial]);
+    for name in [std::ptr::null(), c"rptadv.unrelated-device".as_ptr()] {
+        providers.serial.as_mut().unwrap().table.capability_name = name;
+        assert!(matches!(
+            providers.validate_required(selected()),
+            Err(RuntimeError::Preparation)
+        ));
+    }
+    providers.serial.as_mut().unwrap().table = serial;
+    assert!(providers.validate_required(valid).is_ok());
+}
+
+#[test]
 fn enabled_port_adds_its_provider_and_poll_demand_to_the_shared_site_sensor() {
     use crate::fixture::station::{LOCAL, SITE, prepare};
     use rpt_advanced_core::config::resources::candidate::{ResourceKind, ResourceScope};
