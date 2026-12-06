@@ -33,6 +33,7 @@ struct Turn {
     next: Instant,
     encoded: [u8; 160],
     pending: Option<(usize, u32, u32)>,
+    digit: Option<u8>,
     latest: Option<(u32, u32, u64, u64, u64, SocketAddr)>,
     error: bool,
 }
@@ -48,9 +49,15 @@ impl Echo {
             next,
             encoded,
             pending,
+            digit,
             latest,
             ..
         } = &mut *turn;
+        if let Some(symbol) = digit.take()
+            && self.call.send_digit(symbol)? != 0
+        {
+            return Err(Error::Provider);
+        }
         if pending.is_none() && Instant::now() >= *next {
             let pcm: [f32; 160] = std::array::from_fn(|i| if i % 32 < 16 { 0.25 } else { -0.25 });
             let mut result: abi::rptadv_codec_encode_result_v1 = unsafe { std::mem::zeroed() };
@@ -220,6 +227,7 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
             next: Instant::now(),
             encoded: [0; 160],
             pending: None,
+            digit: None,
             latest: None,
             error: false,
         }),
@@ -384,6 +392,7 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
             next: Instant::now(),
             encoded: [0; 160],
             pending: None,
+            digit: None,
             latest: None,
             error: false,
         }),
@@ -396,6 +405,10 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
     }
     .unwrap();
     wait_for(&echo, |turn| turn.latest.is_some());
+    pbx_step("wait-digit");
+    echo.turn.lock().unwrap().digit = Some(b'9');
+    registration.wake();
+    pbx_step("heard-digit");
     pbx_step("wrong");
     pbx_step("beforeauth");
     wait_for(&echo, |turn| {
@@ -564,6 +577,7 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
             next: Instant::now(),
             encoded: [0; 160],
             pending: None,
+            digit: None,
             latest: None,
             error: false,
         }),

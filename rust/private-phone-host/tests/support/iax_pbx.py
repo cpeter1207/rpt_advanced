@@ -29,6 +29,12 @@ def managed_dialplan(root):
             f"same => n,Set(PHONE_FIXTURE_STEP={name})",
             "same => n,Goto(park,1)",
         ])
+    lines.extend([
+        "exten => collect,1,WaitExten(5)",
+        "same => n,Goto(park,1)",
+        "exten => 9,1,Set(PHONE_FIXTURE_STEP=heard-digit)",
+        "same => n,Goto(park,1)",
+    ])
     return "\n".join(lines) + "\n"
 
 
@@ -69,6 +75,17 @@ def inbound_commands(command, dropped=None):
             cli(f"channel redirect {channel} managed,{step},1")
             until(lambda: any(row.strip() == f"PHONE_FIXTURE_STEP={step}"
                               for row in cli(f"core show channel {channel}").splitlines()))
+        elif step == "wait-digit" and channel:
+            cli(f"channel redirect {channel} managed,collect,1")
+            until(lambda: any(
+                row.split("!")[:6] == [channel, "managed", "collect", "1", "Up", "WaitExten"]
+                for row in cli("core show channels concise").splitlines()
+            ))
+        elif step == "heard-digit" and channel:
+            until(lambda: any(
+                row.strip() == "PHONE_FIXTURE_STEP=heard-digit"
+                for row in cli(f"core show channel {channel}").splitlines()
+            ))
         elif step in ("hangup", "channel-ended") and channel:
             if step == "hangup":
                 cli(f"channel request hangup {channel}")
