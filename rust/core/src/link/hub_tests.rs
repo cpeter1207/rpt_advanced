@@ -223,12 +223,51 @@ fn permanent_recovery_uses_group_ownership_when_another_peer_advertises_the_targ
 }
 
 #[test]
+fn scoped_disconnect_cancels_temporary_recovery_and_preserves_permanent_intent() {
+    let mut hub = LinkManager::new("1000").unwrap();
+    let asl = Some(ProtocolId::AllStarLink);
+    hub.attach("2000", Mode::MONITOR, true).unwrap();
+    hub.attach("3000", Mode::TRANSCEIVE, false).unwrap();
+    assert_eq!(hub.disconnect_all(), ["2000", "3000"]);
+
+    hub.resume_permanent_filtered(10, asl);
+    let pending = hub.take_retry(10).unwrap();
+    assert_eq!(pending.name(), "2000");
+    assert!(hub.take_retry(10).is_none());
+
+    assert!(hub.disconnect_filtered(false, asl).is_empty());
+    assert_eq!(hub.publish_retry(&pending), Err(AdmissionError::Stale));
+    let status = hub.snapshot();
+    let [remaining] = status.as_slice() else {
+        panic!("only the permanent retry should remain");
+    };
+    assert_eq!(remaining.name, "2000");
+    assert!(remaining.permanent && remaining.retrying && remaining.paused);
+
+    hub.resume_permanent_filtered(20, asl);
+    let retry = hub.take_retry(20).unwrap();
+    assert_eq!((retry.name(), retry.mode()), ("2000", Mode::MONITOR));
+    hub.publish_retry(&retry).unwrap();
+    hub.finish_retry(retry, true, 20);
+    assert!(hub.active_permanent("2000", Mode::MONITOR));
+    assert!(hub.take_retry(20).is_none());
+}
+
+#[test]
 fn ungrouped_permanent_recovery_only_satisfies_an_active_matching_link() {
     let mut hub = LinkManager::new("1000").unwrap();
     hub.retain_retry("2000", Mode::MONITOR, 1).unwrap();
     assert!(hub.active_permanent("2000", Mode::MONITOR));
     assert!(!hub.active_permanent("2000", Mode::TRANSCEIVE));
     assert!(!hub.active_permanent("3000", Mode::MONITOR));
+
+    hub.attach("5000", Mode::TRANSCEIVE, false).unwrap();
+    hub.update_topology("5000", b"L T2000").unwrap();
+    assert!(!hub.active_permanent("5000", Mode::TRANSCEIVE));
+    assert!(!hub.active_permanent("2000", Mode::MONITOR));
+    hub.end("5000");
+    assert!(hub.active_permanent("2000", Mode::MONITOR));
+    hub.reclaim("5000", 2);
 
     hub.disconnect_permanent_all();
     assert!(!hub.active_permanent("2000", Mode::MONITOR));
