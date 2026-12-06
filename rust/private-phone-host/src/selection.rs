@@ -559,15 +559,13 @@ impl PhoneHost {
                 return Err(Error::Input);
             }
         }
-        if state.worker.is_none() {
-            state.worker = Some(Worker::open(&self.paths, Arc::clone(&self.incoming))?);
-        }
-        state
-            .worker
-            .as_mut()
-            .ok_or(Error::Provider)?
-            .providers
-            .require(&self.paths, &next)?;
+        let worker = match &mut state.worker {
+            Some(worker) => worker,
+            None => state
+                .worker
+                .insert(Worker::open(&self.paths, Arc::clone(&self.incoming))?),
+        };
+        worker.providers.require(&self.paths, &next)?;
         let id = LAST
             .fetch_update(
                 std::sync::atomic::Ordering::Relaxed,
@@ -761,6 +759,87 @@ impl PhoneHost {
 #[cfg(test)]
 mod dial_tests {
     use super::*;
+    use crate::phone::AccountRow;
+
+    fn account(server: &str, port: u16, jitter_ms: [u32; 3]) -> PreparedAccount {
+        PreparedAccount::copy(AccountRow {
+            port_id: [1; 16],
+            account_id: [2; 16],
+            generation: 1,
+            protocol: Protocol::Sip,
+            server,
+            port,
+            username: "desk",
+            credential: b"fixture-only",
+            jitter_ms,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_dormant_selection_can_be_reversed_without_registering() {
+        use std::{io::ErrorKind, net::UdpSocket};
+
+        let registrar = UdpSocket::bind("127.0.0.1:0").unwrap();
+        registrar.set_nonblocking(true).unwrap();
+        let address = registrar.local_addr().unwrap();
+        let provider = |variable, soname| {
+            std::env::var_os(variable).map_or_else(|| PathBuf::from(soname), PathBuf::from)
+        };
+        let host = PhoneHost::new(
+            NativePaths {
+                sip: provider("RPTADV_SIP_TEST_PROVIDER", "librptadv_sip_adapter.so.2"),
+                jitter: provider(
+                    "RPTADV_JITTER_TEST_PROVIDER",
+                    "librptadv_jitter_adapter.so.1",
+                ),
+                iax: PathBuf::new(),
+                g711: PathBuf::new(),
+            },
+            Arc::new(|_| panic!("no incoming call is expected")),
+        );
+        let row = || account("127.0.0.1", address.port(), [20, 40, 100]);
+        assert_eq!(host.prepare(vec![row(), row()]), Err(Error::Input));
+        let ticket = host.prepare(vec![row()]).unwrap();
+        assert_eq!(host.prepare(Vec::new()), Err(Error::Retired));
+        assert_eq!(host.stop(), Ok(false));
+        assert_eq!(host.drive(ticket, true), Ok(true));
+        assert_eq!(host.observe(&[1; 16], &[2; 16], 1), Err(Error::Retired));
+        assert_eq!(host.release(ticket), Ok(()));
+        assert_eq!(host.release(ticket), Err(Error::Retired));
+        assert_eq!(host.stop_within(Duration::from_secs(2)), Ok(true));
+        assert_eq!(host.prepare(Vec::new()), Err(Error::Retired));
+        assert_eq!(
+            registrar.recv(&mut [0; 512]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn a_retained_registrar_keeps_its_resolved_address_on_jitter_change() {
+        let id = String::from("account");
+        let rows = |server, jitter| {
+            BTreeMap::from([(id.clone(), Arc::new(account(server, 5060, jitter)))])
+        };
+        let original = rows("localhost", [20, 40, 100]);
+        let retained = resolve(&original, &BTreeMap::new()).unwrap();
+        let address = retained[&id].remote();
+        assert!(address.ip().is_loopback());
+        assert_eq!(address.port(), 5060);
+        let unchanged = resolve(&original, &retained).unwrap();
+        assert!(Arc::ptr_eq(&unchanged[&id], &retained[&id]));
+        let changed = rows("localhost", [20, 60, 100]);
+        let updated = resolve(&changed, &retained).unwrap();
+        assert_eq!(updated[&id].remote(), address);
+        assert_eq!(updated[&id].account.jitter_ms(), [20, 60, 100]);
+        let different = rows("127.0.0.1", [20, 60, 100]);
+        assert!(matches!(resolve(&different, &retained), Err(Error::Input)));
+        let unspecified = rows("0.0.0.0", [20, 40, 100]);
+        assert!(matches!(
+            resolve(&unspecified, &BTreeMap::new()),
+            Err(Error::Input)
+        ));
+    }
 
     #[test]
     fn a_full_handoff_retries_the_same_request_and_cancels_only_its_owner() {
