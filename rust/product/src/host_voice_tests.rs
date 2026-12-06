@@ -287,6 +287,20 @@ fn exercise_phone_ivr(edit_existing: bool) {
             host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
                 .unwrap();
 
+            // The periodic service turn must also execute an expired Exit
+            // when the caller does not send another digit.
+            keypad(&mut host, &source, &mut now, "*88");
+            now.now_ms += timeout - 1;
+            host.pump_voice(now);
+            assert!(host.voice.sessions.contains_key(&key));
+            now.now_ms += 1;
+            host.pump_voice(now);
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(reply.phone_authenticated());
+            assert!(!reply.phone_media_allowed());
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+
             keypad(&mut host, &source, &mut now, "1#*37");
             assert!(matches!(host.voice.sessions[&key].stage, Stage::Folders));
             assert!(!reply.phone_media_allowed());
@@ -739,6 +753,13 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert!(matches!(draft.stage, Stage::Review(_)));
         let prompt = draft.prompt.clone().unwrap();
         if !edit_existing {
+            // The same operator can manage announcements over RF while the
+            // telephone session holds a voicemail draft.
+            radio_keypad(&mut host, &mut now, "4#");
+            assert!(matches!(
+                host.voice.sessions[&rf].stage,
+                Stage::Announcement
+            ));
             access
                 .fixture_policy_edit(json!([{"permission":"voice_messaging"}]))
                 .unwrap();
@@ -756,6 +777,15 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert!(!reply.ended());
             assert!(!reply.phone_media_allowed());
             assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+            assert!(matches!(
+                host.voice.sessions[&rf].stage,
+                Stage::Announcement
+            ));
+            assert_eq!(
+                host.voice.sessions[&rf].authority_revision,
+                access.authority_revision()
+            );
+            host.voice_mode(LOCAL, None, true, now.now_ms).unwrap();
         }
         assert!(host.retire_phone(&source));
         assert!(!host.voice.sessions.contains_key(&key));
