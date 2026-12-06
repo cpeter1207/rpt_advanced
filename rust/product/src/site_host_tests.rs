@@ -56,12 +56,16 @@ struct BankFixture {
     generation: u64,
     mask: u32,
     high: u32,
+    input_high: u32,
+    observed_at_ms: u64,
     writes: Vec<(u32, u32)>,
 }
 static BANK: Mutex<BankFixture> = Mutex::new(BankFixture {
     generation: 7,
     mask: 0,
     high: 0,
+    input_high: 0,
+    observed_at_ms: 0,
     writes: Vec::new(),
 });
 unsafe extern "C" fn bank_snapshot(
@@ -75,7 +79,10 @@ unsafe extern "C" fn bank_snapshot(
         (*result).generation = state.generation;
         (*result).output_mask = 0xff;
         (*result).input_mask = 0xff;
+        (*result).input_high_mask = state.input_high;
         (*result).input_quality = 1;
+        (*result).observed_at_ms = state.observed_at_ms;
+        (*result).snapshot_at_ms = state.observed_at_ms;
         (*result).observed_at_valid = 1;
         (*result).claimed_mask = state.mask;
         (*result).requested_high_mask = state.high;
@@ -136,6 +143,8 @@ fn bank_host_with_publish(
         generation: 7,
         mask: 0,
         high: 0,
+        input_high: 0,
+        observed_at_ms: 0,
         writes: Vec::new(),
     };
     let mut table = unsafe { crate::fixture::host_descriptor().read() };
@@ -243,6 +252,105 @@ fn site_host_alarm_actions_do_not_wait_for_full_telemetry_queue() {
         }
     }
     assert!(host.fixture_stop(28));
+}
+
+#[test]
+fn reset_alarm_notice_uses_the_originating_macro_deadline() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (delay_ms, expired) in [(100, false), (101, true)] {
+        let mut contact = door();
+        contact.3["timing"] = json!({"debounce_ms":0});
+        let mut host = bank_host_with(
+            &[
+                contact,
+                notice(),
+                (
+                    LOCAL,
+                    Kind::Command,
+                    "",
+                    json!({"macro_limits":{"timing":{"max_duration_ms":100}}}),
+                ),
+                (
+                    LOCAL,
+                    Kind::Macro,
+                    "reset",
+                    json!({"actions":[{"action":"reset_alarm","name":"open"}]}),
+                ),
+                (
+                    LOCAL,
+                    Kind::Alarm,
+                    "open",
+                    json!({"enabled":true,"source":"door","condition":"inactive","latched":true,"clear_message":"notice"}),
+                ),
+            ],
+            false,
+            500,
+        );
+        let mut now = clock();
+        host.advance_sites(now);
+        assert!(
+            host.runtime
+                .node(LOCAL)
+                .unwrap()
+                .site()
+                .snapshot(now.now_ms)
+                .alarms["open"]
+                .active
+        );
+        now.now_ms += 1;
+        {
+            let mut bank = BANK.lock().unwrap();
+            bank.input_high = 0x80;
+            bank.observed_at_ms = now.now_ms;
+        }
+        host.advance_sites(now);
+        assert!(
+            host.runtime
+                .node(LOCAL)
+                .unwrap()
+                .site()
+                .snapshot(now.now_ms)
+                .alarms["open"]
+                .reset_ready
+        );
+        host.runtime
+            .equipment_macro(LOCAL, "reset", None, now)
+            .unwrap();
+        let (effect, receipt) = host.runtime.advance_commands(LOCAL, now).unwrap().unwrap();
+        host.immediate(LOCAL, effect, now).unwrap();
+        receipt.settle(true);
+        assert!(host.runtime.advance_commands(LOCAL, now).unwrap().is_none());
+        assert!(
+            !host
+                .runtime
+                .node(LOCAL)
+                .unwrap()
+                .site()
+                .snapshot(now.now_ms)
+                .alarms["open"]
+                .active
+        );
+
+        now.now_ms += delay_ms;
+        host.advance_sites(now);
+        assert_eq!(
+            host.status_text(LOCAL)
+                .unwrap()
+                .contains("site-action open fault=Unavailable"),
+            expired
+        );
+        // The on-time clear notice occupies one of the four local notification slots.
+        for _ in 0..3 {
+            assert!(host.runtime.queue_named_message(LOCAL, "notice").unwrap());
+        }
+        assert_eq!(
+            host.runtime.queue_named_message(LOCAL, "notice").unwrap(),
+            expired
+        );
+        assert!(host.fixture_stop(now.now_ms));
+    }
 }
 
 #[test]
@@ -1061,6 +1169,8 @@ fn site_engine_shutdown_drives_safe_barriers_before_stopping_radio() {
         generation: 7,
         mask: 0,
         high: 0,
+        input_high: 0,
+        observed_at_ms: 0,
         writes: Vec::new(),
     };
     let mut table = unsafe { crate::fixture::host_descriptor().read() };
