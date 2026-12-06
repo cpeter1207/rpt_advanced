@@ -1326,13 +1326,7 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
     );
 }
 
-#[test]
-fn fix3_retain_resumes_its_own_visible_pin_selection() {
-    if fix1_keys(
-        "configuration_transaction::tests::private::maintenance::fix3_retain_resumes_its_own_visible_pin_selection",
-    ) {
-        return;
-    }
+fn fix3_retain_request() -> (Fixture, Value, ManifestRef) {
     let (fixture, store) = fix1_public("retained");
     let reference = {
         let guard = store.try_edit().unwrap();
@@ -1344,6 +1338,51 @@ fn fix3_retain_resumes_its_own_visible_pin_selection() {
     request["write_key_id"] = json!("example");
     request["retained_recovery"] = json!([{"manifest":reference.manifest.as_str(),"revision":reference.revision.as_str(),
         "sha256":reference.sha256.as_bytes().iter().map(|b|format!("{b:02x}")).collect::<String>()}]);
+    (fixture, request, reference)
+}
+
+#[test]
+fn retain_resumes_before_pin_selection() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::retain_resumes_before_pin_selection",
+    ) {
+        return;
+    }
+    let (fixture, request, reference) = fix3_retain_request();
+    let capture = || fix1_capture(&WorkingFiles::open(&fixture.0).unwrap());
+    let mut expected = capture().state().clone();
+    let fail = |point| {
+        if point == Boundary::IntentRename {
+            Err(TransactionError::StorageFault)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(
+        command(6, &request, Some(&fail)),
+        Err(MaintenanceError::DurabilityUnknown)
+    );
+    let pending = command(1, &fix3_request(&fixture), None).unwrap();
+    assert_eq!(pending["maintenance"]["status"], "pending");
+    assert_eq!(pending["state_sha256"], request["expected_state_sha256"]);
+
+    let resumed = command(6, &request, None).unwrap();
+    expected.retained_recovery = vec![reference];
+    assert_eq!(capture().state(), &expected);
+    let completed = command(1, &fix3_request(&fixture), None).unwrap();
+    assert_eq!(completed["maintenance"]["status"], "completed");
+    assert_eq!(completed["state_sha256"], resumed["state_sha256"]);
+    assert_eq!(command(6, &request, None).unwrap(), resumed);
+}
+
+#[test]
+fn fix3_retain_resumes_its_own_visible_pin_selection() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::fix3_retain_resumes_its_own_visible_pin_selection",
+    ) {
+        return;
+    }
+    let (fixture, request, _) = fix3_retain_request();
     let fail = |point| {
         if point == Boundary::FinalSync {
             Err(TransactionError::StorageFault)
