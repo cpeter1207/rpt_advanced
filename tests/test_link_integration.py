@@ -261,7 +261,9 @@ def rate_adapter(modules):
     """
     for codec in ("ulaw", "slin16"):
         with (
-            tempfile.TemporaryDirectory(prefix="rpt-advanced-rate-adapter-") as temporary,
+            tempfile.TemporaryDirectory(
+                prefix="rpt-advanced-rate-adapter-"
+            ) as temporary,
             reserve_udp_port() as (first_listener, first_port),
             reserve_udp_port() as (second_listener, second_port),
         ):
