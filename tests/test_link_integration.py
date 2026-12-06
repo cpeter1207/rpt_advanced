@@ -28,13 +28,14 @@ def cli(configuration, command):
     return asterisk_cli(configuration, command)
 
 
-def port():
-    """! @brief Select an unused loopback UDP port.
-    @return Ephemeral port number.
+@contextlib.contextmanager
+def reserve_udp_port():
+    """! @brief Reserve an IPv4 loopback UDP port until the server launches.
+    @return Context yielding the bound socket and its port number.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as endpoint:
         endpoint.bind(("127.0.0.1", 0))
-        return endpoint.getsockname()[1]
+        yield endpoint, endpoint.getsockname()[1]
 
 
 def reverse_ready(channels: str, status: str, node: str) -> bool:
@@ -65,7 +66,7 @@ def server(
     modules,
     node,
     peer,
-    local_port,
+    listener,
     peer_port,
     codec,
     radio,
@@ -77,7 +78,7 @@ def server(
     @param modules Staged installed module directory.
     @param node Local node identity.
     @param peer Remote node identity.
-    @param local_port Local IAX UDP port.
+    @param listener Reserved local IAX UDP socket, released immediately before launch.
     @param peer_port Remote IAX UDP port.
     @param codec Permitted IAX codec.
     @param radio Phased synthetic receiver name.
@@ -87,6 +88,7 @@ def server(
     Channel reservation precedes activation and owner publication. Require the
     fixture's callback-ready marker plus installed-controller status before yielding.
     """
+    local_port = listener.getsockname()[1]
     directory.mkdir()
     configuration = directory / "asterisk.conf"
     configuration.write_text(
@@ -135,6 +137,7 @@ def server(
     stores[configuration] = store
     logfile = directory / "console.log"
     with logfile.open("w", encoding="utf-8") as output:
+        listener.close()
         process = subprocess.Popen(
             ["asterisk", "-f", "-C", str(configuration)],
             stdin=subprocess.DEVNULL,
@@ -167,6 +170,11 @@ def server(
                 time.sleep(0.1)
             yield configuration, logfile
         except BaseException:
+            print(
+                f"Asterisk fixture {radio} codec={codec} local_port={local_port} "
+                f"peer_port={peer_port} pid={process.pid}",
+                flush=True,
+            )
             print(logfile.read_text(encoding="utf-8", errors="replace"))
             raise
         finally:
@@ -184,15 +192,17 @@ def same_server(modules):
     @param modules Staged module directory.
     @return None; assertions require both node endpoints and complete cleanup.
     """
-    with tempfile.TemporaryDirectory(prefix="rpt-advanced-same-server-") as temporary:
+    with (
+        tempfile.TemporaryDirectory(prefix="rpt-advanced-same-server-") as temporary,
+        reserve_udp_port() as (listener, endpoint),
+    ):
         directory = Path(temporary) / "server"
-        endpoint = port()
         with server(
             directory,
             modules,
             "524950",
             "508422",
-            endpoint,
+            listener,
             endpoint,
             "ulaw",
             "network-a",
@@ -250,18 +260,19 @@ def rate_adapter(modules):
     @return None; assertions require bidirectional peer audio at native local rate.
     """
     for codec in ("ulaw", "slin16"):
-        with tempfile.TemporaryDirectory(
-            prefix="rpt-advanced-rate-adapter-"
-        ) as temporary:
+        with (
+            tempfile.TemporaryDirectory(prefix="rpt-advanced-rate-adapter-") as temporary,
+            reserve_udp_port() as (first_listener, first_port),
+            reserve_udp_port() as (second_listener, second_port),
+        ):
             directory = Path(temporary)
-            first_port, second_port = port(), port()
             with (
                 server(
                     directory / "a",
                     modules,
                     "524950",
                     "508422",
-                    first_port,
+                    first_listener,
                     second_port,
                     codec,
                     "network-a",
@@ -272,7 +283,7 @@ def rate_adapter(modules):
                     modules,
                     "508422",
                     "524950",
-                    second_port,
+                    second_listener,
                     first_port,
                     codec,
                     "network-b",
@@ -336,16 +347,19 @@ def dtmf_links(modules):
     @param modules Staged module directory.
     @return None; both actions must arise from the synthetic receiver's tones.
     """
-    with tempfile.TemporaryDirectory(prefix="rpt-advanced-dtmf-") as temporary:
+    with (
+        tempfile.TemporaryDirectory(prefix="rpt-advanced-dtmf-") as temporary,
+        reserve_udp_port() as (first_listener, first_port),
+        reserve_udp_port() as (second_listener, second_port),
+    ):
         directory = Path(temporary)
-        first_port, second_port = port(), port()
         with (
             server(
                 directory / "b",
                 modules,
                 "508422",
                 "524950",
-                second_port,
+                second_listener,
                 first_port,
                 "ulaw",
                 "network-b",
@@ -355,7 +369,7 @@ def dtmf_links(modules):
                 modules,
                 "524950",
                 "508422",
-                first_port,
+                first_listener,
                 second_port,
                 "ulaw",
                 "network-dtmf",
@@ -434,16 +448,19 @@ def main():
         if not destination.exists():
             destination.symlink_to(library)
     for codec in ("ulaw", "slin16"):
-        with tempfile.TemporaryDirectory(prefix="rpt-advanced-iax-") as temporary:
+        with (
+            tempfile.TemporaryDirectory(prefix="rpt-advanced-iax-") as temporary,
+            reserve_udp_port() as (first_listener, first_port),
+            reserve_udp_port() as (second_listener, second_port),
+        ):
             directory = Path(temporary)
-            first_port, second_port = port(), port()
             with (
                 server(
                     directory / "a",
                     modules,
                     "524950",
                     "508422",
-                    first_port,
+                    first_listener,
                     second_port,
                     codec,
                     "network-a",
@@ -453,7 +470,7 @@ def main():
                     modules,
                     "508422",
                     "524950",
-                    second_port,
+                    second_listener,
                     first_port,
                     codec,
                     "network-b",
