@@ -1148,6 +1148,79 @@ fn parallel_control_preserves_saved_backends_and_projects_the_selected_device_an
 }
 
 #[test]
+fn parallel_rig_claims_preserve_compatible_wiring_and_report_the_conflicting_resource() {
+    use rpt_advanced_core::config::resources::profiles::radio::{
+        ParallelOutput, RadioProfileError,
+    };
+
+    let rig_device = "/dev/parport4";
+    for (interface_device, mut wiring, conflict_field) in [
+        ("/dev/parport7", json!({"outputs":{"2":"out0"}}), None),
+        (
+            "/dev/parport7",
+            json!({"outputs":{"4":"out1"}}),
+            Some("parallel_device"),
+        ),
+        (
+            "/dev/parport7",
+            json!({"inputs":{"10":"in"}}),
+            Some("parallel_device"),
+        ),
+        (rig_device, json!({"outputs":{"2":"out1"}}), Some("pin")),
+    ] {
+        wiring["device"] = json!(interface_device);
+        with_port(
+            &[
+                (true, Kind::Interface, Some(json!({"parallel":wiring}))),
+                (
+                    true,
+                    Kind::Control,
+                    Some(json!({"enabled":true,"backend":"parallel",
+                    "parallel":{"model":"rbi-1","device":rig_device}})),
+                ),
+                (true, Kind::Radio, Some(json!({"startup_memory":1}))),
+                (
+                    true,
+                    Kind::Limits,
+                    Some(json!({"modes":["FM"],"rx_ranges_mhz":[[144,148]]})),
+                ),
+                (
+                    true,
+                    Kind::Memories,
+                    Some(json!({"entries":[{"frequency":146.52,"mode":"FM",
+                    "offset":{"enabled":false,"direction":"minus","frequency":0.6},
+                    "tx_ctcss":{"enabled":false,"frequency":100},
+                    "rx_ctcss":{"enabled":false,"frequency":100}}]})),
+                ),
+            ],
+            |candidate| {
+                let result = candidate.resolve_radio_profiles();
+                if let Some(field) = conflict_field {
+                    let owner = candidate
+                        .registry()
+                        .binding(ResourceScope::Port(id(2)), Kind::Metadata)
+                        .unwrap();
+                    assert_eq!(
+                        result.unwrap_err(),
+                        RadioProfileError {
+                            resource: owner,
+                            conflicting: None,
+                            field
+                        }
+                    );
+                } else {
+                    let profiles = result.unwrap();
+                    let port = &profiles.port(id(2)).unwrap().interface.parallel;
+                    assert_eq!(port.device, rig_device);
+                    assert_eq!(port.base_address, u32::from(u16::MAX));
+                    assert_eq!(port.outputs[..2], [ParallelOutput::Low; 2]);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn remote_projection_applies_offset_once_and_carries_safe_unestablished_power() {
     with_port(
         &[
