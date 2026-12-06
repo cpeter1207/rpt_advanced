@@ -253,6 +253,85 @@ fn registered_same_batch_unlock_protected_and_select_forward_use_own_ingress() {
 }
 
 #[test]
+fn protected_rf_service_actions_require_a_live_permit_and_hand_off_once() {
+    use crate::service_request::rptadv_product_take_service_request_v1 as take;
+
+    const CASE: &str = "RPTADV_TEST_RF_SERVICE_HANDOFF";
+    const TEST: &str = "host::tests::commands::protected_rf_service_actions_require_a_live_permit_and_hand_off_once";
+    let mode = match std::env::var(CASE).ok().as_deref() {
+        Some("restart") => ("*802#", 1),
+        Some("reboot") => ("*803#", 2),
+        _ => {
+            // The supervisor mailbox is process-wide. Each fixture consumes only its own request.
+            for action in ["restart", "reboot"] {
+                assert!(
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", TEST, "--nocapture"])
+                        .env(CASE, action)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            return;
+        }
+    };
+    let (digits, expected) = mode;
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = command_host(json!({}));
+    let hash =
+        "$argon2id$v=19$m=1024,t=2,p=1$Zml4dHVyZTE$B1VnpG+RsPUNLprBqRc964o5W2vBdnP8VyhbqpcwHyE";
+    host.runtime
+        .node(LOCAL)
+        .unwrap()
+        .links()
+        .configure_admin(hash, hash, 100);
+    let enter = |host: &mut Host, text: &str, now_ms| {
+        let mut outcome = None;
+        for digit in text.chars() {
+            outcome = host
+                .runtime
+                .digit(LOCAL, DigitEvent::Digit { digit, now_ms });
+        }
+        let Some(DigitOutcome::Mapped(input)) = outcome else {
+            panic!("fixture expected a mapped DTMF command");
+        };
+        host.runtime
+            .dispatch_mapping(LOCAL, input, at(now_ms))
+            .unwrap()
+    };
+    enter(&mut host, "*8001234#", 10);
+    let unavailable = enter(&mut host, digits, 11);
+    assert!(matches!(unavailable, LinkEffect::Service(..)));
+    assert!(matches!(
+        host.immediate(LOCAL, unavailable, at(11)),
+        Err(RuntimeError::Unavailable)
+    ));
+
+    assert_eq!(take(), 0);
+    let expired = enter(&mut host, digits, 12);
+    assert!(matches!(
+        host.immediate(LOCAL, expired, at(111)),
+        Err(RuntimeError::Rejected)
+    ));
+    assert_eq!(take(), 0);
+
+    enter(&mut host, "*8001234#", 112);
+    let valid = enter(&mut host, digits, 113);
+    host.immediate(LOCAL, valid, at(113)).unwrap();
+    assert_eq!(take(), expected);
+    let duplicate = enter(&mut host, digits, 114);
+    assert!(matches!(
+        host.immediate(LOCAL, duplicate, at(114)),
+        Err(RuntimeError::Unavailable)
+    ));
+    assert_eq!(take(), 0);
+    assert!(host.fixture_stop(115));
+}
+
+#[test]
 fn registered_delayed_transport_batch_expires_at_exact_digit_and_addressed_envelope_time() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
