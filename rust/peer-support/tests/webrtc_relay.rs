@@ -448,6 +448,72 @@ async fn wait_for_secure_pair(caller: &mut UdpDriver, remote: &mut UdpDriver) {
     .expect("relayed ICE and DTLS");
 }
 
+#[test]
+#[ignore = "requires the loopback-only coturn fixture"]
+fn turn_tls_read_shutdown_retires_the_authenticated_relay_only_driver() {
+    let directory = fixture_directory();
+    let issuer = CertificateDer::from(std::fs::read(directory.join("ca.der")).unwrap());
+    let credentials = std::fs::read_to_string(directory.join("tls.credentials")).unwrap();
+    let mut credentials = credentials.lines();
+    let username = credentials.next().unwrap();
+    let password = credentials.next().unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let now = Instant::now();
+            let mut caller = webrtc::transport(now);
+            let mut change = caller.sdp_api();
+            change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+            let (offer, pending) = change.apply().unwrap();
+            let (remote, answer) = webrtc::accept_offer(now, offer).unwrap();
+            caller.sdp_api().accept_answer(pending, answer).unwrap();
+            let stream = tokio::net::TcpStream::connect("127.0.0.1:5349")
+                .await
+                .unwrap()
+                .into_std()
+                .unwrap();
+            let shutdown = stream.try_clone().unwrap();
+            let mut caller = UdpDriver::new_relay(
+                caller,
+                RelaySocket::Tcp(tokio::net::TcpStream::from_std(stream).unwrap()),
+                RelayTransport::tls("localhost".into(), issuer).unwrap(),
+                username,
+                password,
+                Instant::now() + WAIT,
+            )
+            .await
+            .unwrap();
+            let mut remote = relay_driver(remote, &directory, "tls", None).await;
+            caller.add_remote_candidate(remote.candidate()).unwrap();
+            remote.add_remote_candidate(caller.candidate()).unwrap();
+            wait_for_secure_pair(&mut caller, &mut remote).await;
+            assert!(caller.relay_candidate().is_some());
+
+            shutdown.shutdown(std::net::Shutdown::Read).unwrap();
+            drop(shutdown);
+            let error = tokio::time::timeout(WAIT, async {
+                loop {
+                    if let Err(error) = caller.next_event().await {
+                        break error;
+                    }
+                }
+            })
+            .await
+            .expect("read shutdown reaches the relay owner");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(caller.relay_candidate().is_none());
+            assert_eq!(
+                caller.connection_state().ice,
+                webrtc::IceConnectionState::Disconnected
+            );
+            assert!(!caller.connection_state().dtls_authenticated);
+            assert!(remote.relay_candidate().is_some());
+            remote.close_relay(Instant::now() + WAIT).await.unwrap();
+        });
+}
+
 async fn verify_relay_rtp(
     caller: &mut UdpDriver,
     remote: &mut UdpDriver,
