@@ -538,6 +538,7 @@ fn real_echo_account_failures_preserve_the_running_lifecycle_owner() {
         crate::services::echo_tests::accounts::check(
             &host,
             if mode == "rollback-stop" { 99 } else { 7 },
+            false,
         );
         let library =
             unsafe { libloading::Library::new(directory.join("librptadv_echolink.so.1")) }.unwrap();

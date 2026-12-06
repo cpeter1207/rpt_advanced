@@ -3,7 +3,7 @@ use super::host_abi;
 use rptadv_peer_support::echolink::abi as echo;
 use std::{ffi::c_void, mem::size_of, ptr};
 
-pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
+pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepare_drain: bool) {
     let group = unsafe { host.managed_echo_provider.as_ref() }.unwrap();
     let begin = |basis, attempt| unsafe { group.begin.unwrap()(host.context, basis, attempt) };
     let phase = |attempt, phase| {
@@ -107,7 +107,26 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
     }
     assert_eq!(observe(2), (0, 4));
 
-    for (attempt, replacement_wire, rollback) in [(5, 9, true), (6, wire, false)] {
+    // Reversing an applied same-wire exchange restores the old native owner
+    // and leaves the last committed transaction as the basis.
+    let provider = unsafe { libloading::Library::new("librptadv_echolink.so.1") }.unwrap();
+    let updates =
+        unsafe { provider.get::<unsafe extern "C" fn() -> usize>(b"fixture_update_count\0") }
+            .unwrap();
+    let before = unsafe { updates() };
+    assert_eq!(begin(3, 5), 0);
+    assert_eq!(stage(5, original_wire, 2, 2, 3), 0);
+    assert_eq!(phase(5, 1), 0);
+    assert_eq!(unsafe { updates() }, before + 1);
+    assert_eq!(observe(2).0, -1);
+    assert_eq!(phase(5, 2), 0);
+    assert_eq!(phase(5, 3), 0);
+    assert_eq!(unsafe { updates() }, before + 2);
+    assert_eq!(observe(2).0, -1);
+    assert_eq!(phase(5, 4), 0);
+    assert_eq!(observe(2), (0, 4));
+
+    for (attempt, replacement_wire, rollback) in [(6, 9, true), (7, wire, false)] {
         assert_eq!(begin(3, attempt), 0);
         assert_eq!(stage(attempt, original_wire, 3, 2, 3), 0);
         assert_eq!(stage(attempt, replacement_wire, 4, 4, 4), 0);
@@ -182,4 +201,10 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
     );
     assert!(!peer.is_null());
     unsafe { host.peer_destroy.unwrap()(host.context, peer) };
+
+    if prepare_drain {
+        assert_eq!(begin(7, 8), 0);
+        assert_eq!(stage(8, wire, 2, 4, 4), 0);
+        assert_eq!(observe(4), (0, 4));
+    }
 }

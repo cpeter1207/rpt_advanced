@@ -111,7 +111,7 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
         owner.context.managed_echo =
             Some(managed_echo::Frontend::new(control.cast(), incoming, None));
         owner.descriptor.managed_echo_provider = &managed_echo::OPERATIONS;
-        accounts::check(owner.descriptor(), 7);
+        accounts::check(owner.descriptor(), 7, true);
         let read = || read_status(owner.descriptor(), LOCAL);
         let (result, lines) = read();
         assert_eq!(result, 0);
@@ -134,6 +134,13 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
         unsafe { set_fault(0) };
         assert_eq!(read(), (0, lines));
 
+        let native_accounts =
+            unsafe { fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_accounts\0") }
+                .unwrap();
+        let native_contexts =
+            unsafe { fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_contexts\0") }
+                .unwrap();
+        assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (2, 1));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let code =
@@ -145,6 +152,12 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
             assert!(std::time::Instant::now() < until);
             std::thread::yield_now();
         }
+        assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (0, 0));
+        assert_eq!(read(), (0, Vec::new()));
+        assert_eq!(
+            unsafe { managed_echo::OPERATIONS.shutdown.unwrap()(owner.descriptor.context) },
+            0
+        );
         return;
     }
     let fixture = support::Fixture::new("managed");
