@@ -1564,6 +1564,95 @@ fn parallel_rig_claims_preserve_compatible_wiring_and_report_the_conflicting_res
 }
 
 #[test]
+fn rtx_requires_its_fixed_ptt_and_an_independent_encoder_output_on_the_selected_device() {
+    use rpt_advanced_core::config::resources::profiles::radio::{
+        ParallelOutput, RadioProfileError,
+    };
+
+    let rig = "/dev/parport4";
+    for (device, ptt_source, ptt_pin, inverted, encoder_pin, expected_error) in [
+        (rig, "parallel", 5, false, 7, None),
+        (rig, "radio_interface_gpio", 3, false, 7, Some("pin")),
+        (rig, "parallel", 7, false, 8, Some("pin")),
+        (rig, "parallel", 5, true, 7, Some("pin")),
+        (rig, "parallel", 5, false, 4, Some("pin")),
+        (
+            "/dev/parport7",
+            "parallel",
+            5,
+            false,
+            7,
+            Some("parallel_device"),
+        ),
+    ] {
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Control,
+                    Some(
+                        json!({"enabled":true,"backend":"parallel","parallel":{"model":"rtx","device":rig}}),
+                    ),
+                ),
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({"parallel":{"device":device}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({
+                        "ptt":{"source":ptt_source,"pin":[ptt_pin],"inverted":inverted},
+                        "ctcss":{"enabled":true,"source":"external","output":{"source":"parallel","pin":[encoder_pin]}}
+                    })),
+                ),
+                (true, Kind::Radio, Some(json!({"startup_memory":1}))),
+                (
+                    true,
+                    Kind::Limits,
+                    Some(json!({"modes":["FM"],"rx_ranges_mhz":[[144,148]]})),
+                ),
+                (
+                    true,
+                    Kind::Memories,
+                    Some(json!({"entries":[{"frequency":146.94,"mode":"FM",
+                    "offset":{"enabled":false,"direction":"plus","frequency":0},
+                    "tx_ctcss":{"enabled":true,"frequency":100},"rx_ctcss":{"enabled":false,"frequency":100}}]})),
+                ),
+            ],
+            |candidate| {
+                let result = candidate.resolve_radio_profiles();
+                if let Some(field) = expected_error {
+                    let resource = candidate
+                        .registry()
+                        .binding(ResourceScope::Port(id(2)), Kind::Metadata)
+                        .unwrap();
+                    assert_eq!(
+                        result.unwrap_err(),
+                        RadioProfileError {
+                            resource,
+                            conflicting: None,
+                            field
+                        }
+                    );
+                } else {
+                    let profiles = result.unwrap();
+                    let port = profiles.port(id(2)).unwrap();
+                    assert_eq!(port.interface.parallel.device, rig);
+                    assert_eq!(
+                        port.interface.parallel.outputs[3],
+                        ParallelOutput::PushToTalk
+                    );
+                    assert_eq!(port.interface.parallel.outputs[5], ParallelOutput::Low);
+                    assert_eq!(port.signals.tx.ctcss.output.as_ref().unwrap().pins, [7]);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn remote_projection_applies_offset_once_and_carries_safe_unestablished_power() {
     with_port(
         &[
