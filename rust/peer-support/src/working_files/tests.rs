@@ -773,3 +773,72 @@ fn voice_model_append_is_guarded_and_publishes_only_the_complete_pair() {
     assert!(!model.exists());
     assert!(guard.voice_uploads(128).unwrap().is_empty());
 }
+
+#[test]
+fn voice_draft_recovers_its_prefix_and_hides_an_interrupted_initializer() {
+    use super::{
+        immutable::InstallError,
+        transaction::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, new_identity},
+    };
+
+    let fixture = Fixture::new();
+    let id = new_identity().unwrap();
+    let interrupted_id = new_identity().unwrap();
+    let voice_root = fixture.root.join(VOICE_DIRECTORY);
+    let draft_dir = voice_root.join(id.to_string());
+    let interrupted = voice_root.join(interrupted_id.to_string());
+    let model = draft_dir.join(VOICE_MODEL);
+    let config = b"{\"sample_rate\":22050}";
+    {
+        let store = fixture.open();
+        let lease = store.try_writer_lease().unwrap();
+        let guard = store.try_edit().unwrap();
+        guard
+            .create_voice(&lease, id, b"voice metadata", config)
+            .unwrap();
+        assert!(!guard.append_voice(&lease, id, 0, 6, b"abc").unwrap());
+
+        // Initialization writes files before publishing the upload metadata.
+        directory(&interrupted);
+        write(&interrupted.join(STAGED_VOICE_MODEL), b"");
+        write(&interrupted.join("voice.onnx.json"), config);
+    }
+
+    let store = fixture.open();
+    let lease = store.try_writer_lease().unwrap();
+    let guard = store.try_edit().unwrap();
+    let uploads = guard.voice_uploads(128).unwrap();
+    let [draft] = uploads.as_slice() else {
+        panic!("expected one registered draft after reopening");
+    };
+    assert_eq!((draft.id, draft.offset, draft.ready), (id, 3, false));
+    assert_eq!(draft.metadata, b"voice metadata");
+    assert!(guard.voice_upload(interrupted_id, 128).unwrap().is_none());
+    assert_eq!(
+        guard.create_voice(&lease, id, b"different metadata", b"{}"),
+        Err(InstallError::Conflict)
+    );
+    assert_eq!(
+        guard.append_voice(&lease, id, draft.offset, 6, b""),
+        Err(InstallError::Conflict)
+    );
+    assert_eq!(
+        guard.commit_voice(&lease, id, 6),
+        Err(InstallError::Conflict)
+    );
+    assert!(!model.exists());
+    assert_eq!(
+        fs::read(draft_dir.join(STAGED_VOICE_MODEL)).unwrap(),
+        b"abc"
+    );
+
+    assert!(
+        guard
+            .append_voice(&lease, id, draft.offset, 6, b"def")
+            .unwrap()
+    );
+    guard.commit_voice(&lease, id, 6).unwrap();
+    assert_eq!(fs::read(&model).unwrap(), b"abcdef");
+    assert_eq!(fs::read(model.with_extension("onnx.json")).unwrap(), config);
+    assert_eq!(fs::read(interrupted.join(STAGED_VOICE_MODEL)).unwrap(), b"");
+}
