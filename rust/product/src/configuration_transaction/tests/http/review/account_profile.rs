@@ -405,8 +405,19 @@ fn recorded_private_announcement(
     assert_eq!(files(), before);
 
     let selected = fs::read(selector).unwrap();
-    let replacement = encode_clip(8_000, &samples[..640]).unwrap();
     let prepared = runtime.prepared_credentials.load(Ordering::Acquire);
+    assert_eq!(
+        submit(scope, Some(member_id), 11, &clip[..clip.len() - 1]),
+        Err(VoiceError::Invalid)
+    );
+    assert_eq!(
+        runtime.prepared_credentials.load(Ordering::Acquire),
+        prepared
+    );
+    assert_eq!(fs::read(selector).unwrap(), selected);
+    assert_eq!(files(), before);
+
+    let replacement = encode_clip(8_000, &samples[..640]).unwrap();
     runtime.reject_credentials.store(true, Ordering::Release);
     assert_eq!(
         submit(scope, Some(member_id), 11, &replacement),

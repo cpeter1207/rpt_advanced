@@ -161,10 +161,7 @@ impl<R: Runtime> Backend<R> {
             return Err(Fault::Invalid);
         }
         if !edit.data.is_empty() {
-            let audio = decode_clip(&edit.data, 48_000 * 120).map_err(|_| Fault::Invalid)?;
-            if audio.samples.is_empty() {
-                return Err(Fault::Invalid);
-            }
+            decode_clip(&edit.data, 48_000 * 120).map_err(|_| Fault::Invalid)?;
         }
         let progress = self.save_progress.track();
         let guard = self.store.files.try_edit().map_err(lock_error)?;
