@@ -557,8 +557,19 @@ mod tests {
     };
     use std::{
         io::ErrorKind,
+        net::{SocketAddr, UdpSocket},
         time::{Duration, Instant},
     };
+
+    fn receive_pending(socket: &UdpSocket, wire: &mut [u8]) -> Option<(String, SocketAddr)> {
+        match registrar::receive_register(socket, wire) {
+            Ok(packet) => Some(packet),
+            Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                None
+            }
+            Err(error) => panic!("SIP registrar: {error}"),
+        }
+    }
 
     #[test]
     fn unanswered_registration_and_expired_binding_shut_down_independently() {
@@ -569,20 +580,12 @@ mod tests {
             let started = Instant::now();
             registration.activate(started).unwrap();
             let mut wire = [0; 8192];
+            registrar
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
             let mut poll_registrar = |registration: &mut Entry, now| {
                 registration.service(now);
-                registrar
-                    .set_read_timeout(Some(Duration::from_millis(20)))
-                    .unwrap();
-                match registrar::receive_register(&registrar, &mut wire) {
-                    Ok(packet) => Some(packet),
-                    Err(error)
-                        if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
-                    {
-                        None
-                    }
-                    Err(error) => panic!("SIP registrar: {error}"),
-                }
+                receive_pending(&registrar, &mut wire)
             };
             let (initial, contact) = wait_for("SIP provider did not send REGISTER", || {
                 poll_registrar(&mut registration, Instant::now())
@@ -645,5 +648,84 @@ mod tests {
             assert!(!registration.abandoned);
             assert!(registration.expired(deadline));
         }
+    }
+
+    #[test]
+    fn unanswered_withdrawal_leaves_native_owner_until_shutdown_completes() {
+        let provider = provider();
+        let registrar = socket();
+        registrar
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut registration = Entry::new(&provider, route(&registrar, 3, 7)).unwrap();
+        registration.activate(Instant::now()).unwrap();
+        let mut wire = [0; 8192];
+        let mut exchange = || {
+            registration.service(Instant::now());
+            receive_pending(&registrar, &mut wire)
+        };
+        let (initial, contact) = wait_for("SIP provider did not send REGISTER", &mut exchange);
+        assert!(initial.starts_with("REGISTER "));
+        registrar
+            .send_to(registrar::response(&initial, 401, true).as_bytes(), contact)
+            .unwrap();
+        let (authenticated, source) =
+            wait_for("SIP provider did not answer the challenge", exchange);
+        assert_eq!(source, contact);
+        assert!(registrar::header(&authenticated, "Authorization").contains("username=\"desk\""));
+        registrar
+            .send_to(
+                registrar::response(&authenticated, 200, false).as_bytes(),
+                contact,
+            )
+            .unwrap();
+        wait_for("initial SIP binding did not register", || {
+            registration.service(Instant::now());
+            (registration.last.state == 2).then_some(())
+        });
+
+        registration.retire(Instant::now());
+        let (withdrawal, source) = wait_for("native SIP withdrawal was not sent", || {
+            registration.service(Instant::now());
+            receive_pending(&registrar, &mut wire)
+        });
+        assert_eq!(source, contact);
+        assert_eq!(registrar::header(&withdrawal, "Expires"), "0");
+        let expires = registration.authentication.unwrap();
+        registration.retire(expires - Duration::from_secs(1));
+        assert_eq!(registration.authentication, Some(expires));
+
+        // Withhold the withdrawal response, then advance the registration owner's clock.
+        registration.service(expires);
+        let shutdown_deadline = expires + SHUTDOWN_LIMIT;
+        assert_eq!(registration.shutdown, Some(shutdown_deadline));
+        assert_eq!(registration.account.status().unwrap().state, 6);
+        assert!(!registration.expired(shutdown_deadline - Duration::from_millis(1)));
+        registration.service(shutdown_deadline);
+        assert!(registration.done && registration.abandoned);
+        assert!(registration.account.destroy().is_err());
+
+        // Drain that same native context explicitly because the owner retained it.
+        registrar
+            .send_to(
+                registrar::response(&withdrawal, 200, false).as_bytes(),
+                contact,
+            )
+            .unwrap();
+        wait_for(
+            "SIP provider did not drain after the held withdrawal",
+            || {
+                registration.account.service().unwrap();
+                if let Some((packet, source)) = receive_pending(&registrar, &mut wire) {
+                    assert_eq!(source, contact);
+                    assert_eq!(registrar::header(&packet, "Expires"), "0");
+                    registrar
+                        .send_to(registrar::response(&packet, 200, false).as_bytes(), source)
+                        .unwrap();
+                }
+                (registration.account.status().unwrap().state == 7).then_some(())
+            },
+        );
+        registration.account.destroy().unwrap();
     }
 }
