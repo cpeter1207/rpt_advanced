@@ -455,8 +455,24 @@ fn exercise_phone_ivr(edit_existing: bool) {
         host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
         radio_keypad(&mut host, &mut now, "9");
         assert!(host.private_voice_rf_digit(LOCAL, DigitEvent::Lost, now));
+        let digit_timeout = host.runtime.modular_configuration().unwrap().scopes[&scope]
+            .commands
+            .language
+            .inactivity_timeout_ms;
         for attempt in 1..=3 {
-            radio_keypad(&mut host, &mut now, "100#4321#");
+            if attempt == 1 {
+                radio_keypad(&mut host, &mut now, "100");
+                now.now_ms += digit_timeout - 1;
+                host.pump_voice(now);
+                assert!(matches!(host.voice.sessions[&rf].stage, Stage::Login));
+                now.now_ms += 1;
+                host.pump_voice(now);
+                assert!(matches!(host.voice.sessions[&rf].stage, Stage::Pin(_)));
+                assert!(host.voice.sessions[&rf].digits.symbols().is_empty());
+                radio_keypad(&mut host, &mut now, "4321#");
+            } else {
+                radio_keypad(&mut host, &mut now, "100#4321#");
+            }
             if attempt < 3 {
                 let session = &host.voice.sessions[&rf];
                 assert!(matches!(session.stage, Stage::Login));
@@ -555,6 +571,17 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 .any(|entry| entry.unread && !retained.contains(entry))
         );
         assert!(!reply.phone_media_allowed());
+
+        keypad(&mut host, &source, &mut now, "2#100#");
+        until(&mut host, &mut now, ready);
+        capture(&mut host, &mut now, 0.25, MAX_MESSAGES);
+        let draft = &host.voice.sessions[&key];
+        assert!(matches!(draft.stage, Stage::Review(_)));
+        let prompt = draft.prompt.clone().unwrap();
+        assert!(host.retire_phone(&source));
+        assert!(!host.voice.sessions.contains_key(&key));
+        assert!(!prompt.pending());
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
         assert!(host.fixture_stop(now.now_ms));
     });
     drop(store);
