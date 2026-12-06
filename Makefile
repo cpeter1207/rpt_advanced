@@ -187,6 +187,9 @@ rust-coverage: | build
 			python3 rust/peer-support/tests/fixtures/run-webrtc-turn.py \
 				--coverage "$(CARGO)" "$$RPTADV_TURN_COVERAGE_RUNNER" || integration_status=$$?; \
 		fi; \
+		if [ -n "$${RPTADV_ECHO_COVERAGE_RUNNER:-}" ]; then \
+			sh "$$RPTADV_ECHO_COVERAGE_RUNNER" "$(CARGO)" || integration_status=$$?; \
+		fi; \
 		if [ "$$integration_status" -ne 0 ]; then echo "Exporting partial coverage after integration failure" >&2; fi; \
 		python3 tests/export_rust_coverage.py $(CARGO) llvm-cov report --release \
 			--ignore-filename-regex '(/tests[/.]|_tests\.rs$$|/fixture\.rs$$|/build\.rs$$)' \
