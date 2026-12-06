@@ -169,30 +169,6 @@ impl DeviceHandoff for Device {
                 RuntimeError::Device
             })
     }
-    fn update(&mut self, _: &GenerationSettings) -> Result<bool, RuntimeError> {
-        self.lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .worker
-            .as_mut()
-            .ok_or(RuntimeError::Device)?
-            .configuration_update(0)
-            .map_err(|_| RuntimeError::Device)
-    }
-
-    fn finish_update(&mut self, commit: bool) -> Result<(), RuntimeError> {
-        self.lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .worker
-            .as_mut()
-            .ok_or(RuntimeError::Restore)?
-            .configuration_update(if commit { 1 } else { 2 })
-            .map_err(|_| RuntimeError::Restore)?
-            .then_some(())
-            .ok_or(RuntimeError::Restore)
-    }
-
     fn quiesce(&mut self) -> bool {
         self.lease
             .lock()
@@ -216,51 +192,36 @@ impl DeviceHandoff for Device {
     #[cfg(target_os = "linux")]
     fn poll_update(
         &mut self,
-        settings: &GenerationSettings,
+        _: &GenerationSettings,
     ) -> Result<rpt_advanced_core::runtime::DeviceUpdate, RuntimeError> {
         use rpt_advanced_core::runtime::DeviceUpdate;
         let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(binding) = lease.binding.next.clone() {
-            let worker = lease.worker.as_mut().ok_or(RuntimeError::Device)?;
-            return Ok(
-                match worker
-                    .stage_station_binding(&binding)
-                    .map_err(|_| RuntimeError::Device)?
-                {
-                    crate::services::StationStage::Staged => DeviceUpdate::Staged,
-                    crate::services::StationStage::Handoff => DeviceUpdate::Handoff,
-                    crate::services::StationStage::Pending => DeviceUpdate::Pending,
-                },
-            );
-        }
-        if lease.binding.active.is_some() {
-            return Err(RuntimeError::Rejected);
-        }
-        drop(lease);
-        self.update(settings).map(|staged| {
-            if staged {
-                DeviceUpdate::Staged
-            } else {
-                DeviceUpdate::Handoff
-            }
+        // Managed adoption retains the prepared binding until commit or rollback.
+        let binding = lease.binding.next.clone().ok_or(RuntimeError::Rejected)?;
+        let worker = lease.worker.as_mut().ok_or(RuntimeError::Device)?;
+        let staged = worker
+            .stage_station_binding(&binding)
+            .map_err(|_| RuntimeError::Device)?;
+        Ok(match staged {
+            crate::services::StationStage::Staged => DeviceUpdate::Staged,
+            crate::services::StationStage::Handoff => DeviceUpdate::Handoff,
+            crate::services::StationStage::Pending => DeviceUpdate::Pending,
         })
     }
 
     #[cfg(target_os = "linux")]
     fn poll_finish_update(&mut self, commit: bool) -> Result<bool, RuntimeError> {
         let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
-        if lease.binding.next.is_some() {
-            let worker = lease.worker.as_mut().ok_or(RuntimeError::Restore)?;
-            return worker
-                .finish_station_binding(commit)
-                .map(|r| r == crate::services::StationFinish::Complete)
-                .map_err(|_| RuntimeError::Restore);
-        }
-        if lease.binding.active.is_some() {
+        if lease.binding.next.is_none() {
             return Err(RuntimeError::Restore);
         }
-        drop(lease);
-        self.finish_update(commit).map(|()| true)
+        lease
+            .worker
+            .as_mut()
+            .ok_or(RuntimeError::Restore)?
+            .finish_station_binding(commit)
+            .map(|result| result == crate::services::StationFinish::Complete)
+            .map_err(|_| RuntimeError::Restore)
     }
 }
 

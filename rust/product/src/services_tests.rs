@@ -580,32 +580,27 @@ fn host_services(configure: impl FnOnce(&mut abi::rptadv_host_services_v11)) -> 
 }
 
 #[test]
-fn radio_update_is_optional_and_preserves_stage_results_and_finish_errors() {
+fn station_binding_finish_preserves_pending_commit_rollback_and_provider_errors() {
     let mut radio = test_station::radio(host_services(|_| {}), 8);
-    // The typed station opener requires an update callback, while an already owned
-    // radio can exercise the radio client against an otherwise complete table without it.
     radio.services = host_services(|table| table.radio_update = None);
-    assert_eq!(radio.configuration_update(0), Ok(false));
-    assert_eq!(radio.configuration_update(1), Err(-7));
-    thread_local! { static MODE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
+    assert_eq!(radio.finish_station_binding(true), Err(-7));
+    thread_local! { static MODE: std::cell::Cell<(u32, i32)> = const { std::cell::Cell::new((0, 0)) }; }
     unsafe extern "C" fn update(_: *mut c_void, radio: *mut c_void, phase: u32) -> i32 {
+        let (expected, code) = MODE.get();
         assert!(!radio.is_null());
-        assert!(phase <= 2);
-        MODE.get()
+        assert_eq!(phase, expected);
+        code
     }
     let services = host_services(|table| table.radio_update = Some(update));
     let mut radio = test_station::radio(services, 8);
-    for phase in 0..=2 {
-        for code in [0, 1, -5, -9] {
-            MODE.set(code);
-            assert_eq!(
-                radio.configuration_update(phase),
-                match code {
-                    0 => Ok(true),
-                    1 if phase == 0 => Ok(false),
-                    _ => Err(code),
-                }
-            );
+    for (commit, phase) in [(true, 1), (false, 2)] {
+        for (code, expected) in [
+            (0, Ok(StationFinish::Complete)),
+            (2, Ok(StationFinish::Pending)),
+            (-5, Err(-5)),
+        ] {
+            MODE.set((phase, code));
+            assert_eq!(radio.finish_station_binding(commit), expected);
         }
     }
 }

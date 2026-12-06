@@ -1028,19 +1028,6 @@ impl Radio {
             preroll_frames: request.command.flags,
         })
     }
-    /// Stage, commit, or restore a same-device edit on the retained native owner.
-    pub(crate) fn configuration_update(&mut self, phase: u32) -> Result<bool, i32> {
-        let Some(update) = self.services.0.radio_update else {
-            return if phase == 0 { Ok(false) } else { Err(-7) };
-        };
-        // SAFETY: the unique radio lease serializes control and destruction.
-        match unsafe { update(self.services.0.context, self.handle.as_ptr(), phase) } {
-            0 => Ok(true),
-            1 if phase == 0 => Ok(false),
-            code => Err(code),
-        }
-    }
-
     /// Dispatch bounded physical maintenance through the existing host radio owner.
     pub(crate) fn maintenance(
         &mut self,

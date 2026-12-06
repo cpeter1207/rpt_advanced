@@ -255,6 +255,11 @@ directory-feed decoding and USBRadioPlus's public INI format. Reuse typed native
 fields and extend checked preparation inputs only where needed; never serialize
 controller JSON back through provider INI as a hidden compatibility layer.
 
+Standalone and Asterisk prepare a typed station binding before managed radio
+adoption. The lease retains that candidate through staging and commit or
+rollback. The provider's existing radio update callback completes or continues
+the typed commit or rollback while the radio remains owned.
+
 Typed action preparation shares the audited command inventory across macros
 and DTMF mappings. It preserves exact parameter text and fixed setting types,
 resolves the longest mapping before argument/grant checks, and rejects known

@@ -1561,11 +1561,6 @@ impl RadioWorker {
             .finish_station_binding(commit)
     }
 
-    /// Retain the current stream while the shared native owner replaces its plan.
-    pub(crate) fn configuration_update(&mut self, phase: u32) -> Result<bool, i32> {
-        self.radio.as_mut().ok_or(-7)?.configuration_update(phase)
-    }
-
     /// Borrow the current physical radio for one serialized maintenance request.
     pub(crate) fn maintenance(
         &mut self,
