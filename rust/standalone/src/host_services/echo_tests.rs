@@ -128,10 +128,28 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
         let set_fault =
             unsafe { fixture.get::<unsafe extern "C" fn(usize)>(b"fixture_record_fault\0") }
                 .unwrap();
-        // The selected fixture provider can temporarily refuse its account snapshot.
-        unsafe { set_fault(39) };
-        assert_eq!(read(), (-1, Vec::new()));
+        for fault in [39, 40, 41] {
+            unsafe { set_fault(fault) };
+            assert_eq!(read(), (-1, Vec::new()), "provider observation {fault}");
+        }
         unsafe { set_fault(0) };
+        let report_state = unsafe {
+            fixture.get::<unsafe extern "C" fn(u32, u64, u64)>(b"fixture_account_event\0")
+        }
+        .unwrap();
+        unsafe { report_state(3, 4, 4) };
+        let (result, retrying) = read();
+        assert_eq!(result, 0);
+        assert!(retrying[0].contains(" generation=4 state=retrying "));
+        for (state, generation) in [(4, 4), (2, 0), (2, 5)] {
+            unsafe { report_state(state, generation, 4) };
+            assert_eq!(
+                read(),
+                (-1, Vec::new()),
+                "state {state}, generation {generation}"
+            );
+        }
+        unsafe { report_state(2, 4, 4) };
         assert_eq!(read(), (0, lines));
 
         let native_accounts =

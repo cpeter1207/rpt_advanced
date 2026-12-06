@@ -177,7 +177,10 @@ unsafe extern "C" fn account_observe(account: *const abi::Account, out: *mut abi
         32 => out.struct_size = 0, 33 => out.abi_version = 0,
         34 => out.state = 8, 35 => out.transport = 2,
         36 => out.fresh = 2, 37 => out.registered = 2, 38 => out.available = 2,
-        39 => return abi::Status::Failed, _ => (),
+        39 => return abi::Status::Failed,
+        40 => out.transport = 1,
+        41 => out.node_number = 9000,
+        _ => (),
     }
     abi::Status::Ok
 }
