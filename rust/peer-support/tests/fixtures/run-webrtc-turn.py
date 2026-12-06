@@ -193,12 +193,25 @@ def run_coturn(turnserver, test, *, tcp_peer):
             )
             try:
                 wait_ready(server)
+                environment = {**os.environ, "RPTADV_TURN_FIXTURE_DIR": str(directory)}
+                profile = None
+                if profiles := environment.get("RPTADV_TURN_COVERAGE_DIRECTORY"):
+                    transport = "tcp" if tcp_peer else "udp"
+                    profile = Path(profiles) / f"webrtc-relay-{transport}.profraw"
+                    profile.unlink(missing_ok=True)
+                    environment["LLVM_PROFILE_FILE"] = str(profile)
                 subprocess.run(
                     [test, "--ignored", "--nocapture", selection, TCP_PEER_TEST],
-                    env={**os.environ, "RPTADV_TURN_FIXTURE_DIR": str(directory)},
+                    env=environment,
                     check=True,
                     timeout=60,
                 )
+                if profile is not None and (
+                    not profile.is_file() or profile.stat().st_size == 0
+                ):
+                    raise RuntimeError(
+                        f"TURN suite produced no coverage profile: {profile.name}"
+                    )
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 report_failure(log_path)
                 raise
