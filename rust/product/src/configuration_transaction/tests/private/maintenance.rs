@@ -816,12 +816,107 @@ fn restore_rejects_a_plan_after_the_destination_selector_changes() {
     let inventory = guard.discover_artifacts(LIMITS).unwrap();
     assert_ne!(previous, current);
     assert_eq!(
+        maintenance
+            .prepare_restore(lease, fix1_capture(&source), Some(previous), working, &key)
+            .err(),
+        Some(MaintenanceError::Conflict)
+    );
+    assert_eq!(
         maintenance.restore(lease, &plan).err(),
         Some(MaintenanceError::Conflict)
     );
     assert_eq!(maintenance.capture().unwrap().digest(), current);
     assert_eq!(digest(&tx.inventory().unwrap()), working);
     assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+}
+
+#[test]
+fn restore_rechecks_working_files_and_directories_before_publication() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::restore_rechecks_working_files_and_directories_before_publication",
+    ) {
+        return;
+    }
+    let (source_fixture, source) = fix1_public("restore-source");
+    let (fixture, dest) = fix1_public("restore-destination");
+    let guard = dest.try_edit().unwrap();
+    let lease = dest.provisioning_writer_lease().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+    let key = KeyId::new("example").unwrap();
+    let before = maintenance.capture().unwrap();
+    let approved = tx.inventory().unwrap();
+    let working = digest(&approved);
+    let selector = guard.read_state(LIMITS.max_file_bytes).unwrap();
+    let artifacts = guard.discover_artifacts(LIMITS).unwrap();
+    let intent = guard.read_maintenance(LIMITS.max_file_bytes).unwrap();
+    let plan = maintenance
+        .prepare_restore(
+            lease,
+            fix1_capture(&source),
+            Some(before.digest()),
+            working,
+            &key,
+        )
+        .unwrap();
+    let assert_unpublished = || {
+        assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
+        assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), artifacts);
+        assert_eq!(
+            guard.read_maintenance(LIMITS.max_file_bytes).unwrap(),
+            intent
+        );
+    };
+
+    let metadata = "working/site/metadata.json";
+    let original = fs::read(fixture.0.join(metadata)).unwrap();
+    let mut edited: Value = serde_json::from_slice(&original).unwrap();
+    edited["configuration"]["name"] = json!("Edited offline after restore approval");
+    let edited = serde_json::to_vec(&edited).unwrap();
+    fixture.put(metadata, &edited);
+    assert_eq!(
+        maintenance
+            .prepare_restore(
+                lease,
+                fix1_capture(&source),
+                Some(before.digest()),
+                working,
+                &key
+            )
+            .err(),
+        Some(MaintenanceError::ExternalEdit)
+    );
+    assert_eq!(
+        maintenance.restore(lease, &plan).err(),
+        Some(MaintenanceError::ExternalEdit)
+    );
+    assert_unpublished();
+    assert_eq!(fs::read(fixture.0.join(metadata)).unwrap(), edited);
+    fixture.put(metadata, &original);
+
+    let directory = fixture.0.join("working/ports");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let changed = tx.inventory().unwrap();
+    assert_eq!(digest(&changed), working);
+    assert_ne!(changed.directories(), approved.directories());
+    assert_eq!(
+        maintenance.restore(lease, &plan).err(),
+        Some(MaintenanceError::ExternalEdit)
+    );
+    assert_unpublished();
+    assert!(directory.is_dir());
+    fs::remove_dir(&directory).unwrap();
+
+    let restored = maintenance.restore(lease, &plan).unwrap();
+    assert_eq!(restored.activation, Activation::Pending);
+    assert_eq!(restored.last_known_good, before.state().last_known_good);
+    assert_eq!(
+        fs::read(fixture.0.join(metadata)).unwrap(),
+        fs::read(source_fixture.0.join(metadata)).unwrap()
+    );
 }
 
 #[test]
