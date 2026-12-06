@@ -6453,10 +6453,18 @@ fn authenticated_reverse_phone_connects_and_pauses_permanent_links_while_muted()
 fn reverse_phone_zero_returns_only_the_attached_caller_to_the_private_menu() {
     use crate::{
         link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
-        runtime::{dtmf::DigitOutcome, links::LinkEffect},
+        runtime::{
+            dtmf::{DigitEvent, DigitOutcome},
+            links::LinkEffect,
+        },
     };
 
-    let mut runtime = command_runtime(json!({"terminator":"D","inactivity_timeout_ms":5000}), &[]);
+    let mut runtime = command_runtime(
+        json!({"terminator":"D","inactivity_timeout_ms":5000,"mappings":{
+            "voice_menu":{"command":"A"},"exit_voice_menu":{"command":"B"}
+        }}),
+        &[],
+    );
     let mut now = clock();
     let source = PhoneSource::new(
         PhoneAccountId::new("account").unwrap(),
@@ -6483,6 +6491,36 @@ fn reverse_phone_zero_returns_only_the_attached_caller_to_the_private_menu() {
         None
     };
     call.set_reverse_phone_attachment(false);
+    for (digits, private) in [
+        ("AD", true),
+        ("BD", true),
+        ("*3D", true),
+        ("*32000D", false),
+    ] {
+        let Some(DigitOutcome::Mapped(input)) = collect(&mut runtime, digits, &mut now) else {
+            panic!("expected a completed caller command for {digits}");
+        };
+        assert_eq!(input.phone_reply(), Some(&reply));
+        assert_eq!(input.private_phone_control(), private, "{digits}");
+    }
+    assert!(
+        runtime
+            .digit(
+                PORT,
+                DigitEvent::Digit {
+                    digit: 'A',
+                    now_ms: now.now_ms
+                }
+            )
+            .is_none()
+    );
+    let Some(DigitOutcome::Mapped(receiver)) =
+        runtime.digit(PORT, DigitEvent::Unkey { now_ms: now.now_ms })
+    else {
+        panic!("expected the same remapped menu command from the receiver");
+    };
+    assert!(receiver.local_receiver());
+    assert!(!receiver.private_phone_control());
     assert!(collect(&mut runtime, "*0D", &mut now).is_none());
     call.set_reverse_phone_attachment(true);
     assert!(collect(&mut runtime, "*01D", &mut now).is_none());
