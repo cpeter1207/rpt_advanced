@@ -467,6 +467,16 @@ fn exercise_phone_ivr(edit_existing: bool) {
             inbox(host) && phone.prompt.is_none() && phone.followup.is_none()
         });
 
+        if !edit_existing {
+            // Save moves the reviewed message out of the inbox and into Saved.
+            keypad(&mut host, &source, &mut now, "*0#2#");
+            until(&mut host, &mut now, inbox);
+            let saved = &host.voice.sessions[&key].inbox;
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].id, messages[0].id);
+            assert!(saved[0].saved);
+            assert!(!saved[0].unread);
+        }
         keypad(&mut host, &source, &mut now, "*0#");
         assert!(matches!(host.voice.sessions[&key].stage, Stage::Folders));
         keypad(&mut host, &source, &mut now, "*0#");
@@ -657,7 +667,18 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert_eq!(login.mailbox, None);
         assert_eq!(login.failures, 0);
 
-        radio_keypad(&mut host, &mut now, "100#1234#2#100#");
+        radio_keypad(&mut host, &mut now, "100#12#");
+        let pin_wait = &host.voice.sessions[&rf];
+        assert!(matches!(&pin_wait.stage, Stage::Pin(number) if number == "100"));
+        assert_eq!(pin_wait.mailbox, None);
+        radio_keypad(&mut host, &mut now, "1234#");
+        assert!(matches!(host.voice.sessions[&rf].stage, Stage::Menu));
+        // Back has no parent here, and reverse patch is a phone-only choice.
+        radio_keypad(&mut host, &mut now, "*0#3#");
+        assert!(matches!(host.voice.sessions[&rf].stage, Stage::Menu));
+        assert!(!reply.phone_media_allowed());
+        assert!(host.phone_calls.pending_radio_attachments().is_empty());
+        radio_keypad(&mut host, &mut now, "2#100#");
         let recording = |host: &Host| {
             matches!(
                 host.voice.sessions[&rf].stage,
@@ -728,7 +749,15 @@ fn exercise_phone_ivr(edit_existing: bool) {
         until(&mut host, &mut now, inbox);
         let session = &host.voice.sessions[&key];
         assert_eq!(session.inbox.len(), 2);
+        let skipped = session.inbox[0].id;
+        let next = session.inbox[1].id;
+        keypad(&mut host, &source, &mut now, "2#");
+        let session = &host.voice.sessions[&key];
+        assert_eq!(session.index, 1);
         let removed = session.inbox[session.index].id;
+        assert_eq!(removed, next);
+        assert_ne!(removed, skipped);
+        assert_eq!(store.list(mailbox, unix_ms()).unwrap(), full);
         keypad(&mut host, &source, &mut now, "4#");
         until(&mut host, &mut now, inbox);
         let retained: Vec<_> = full
@@ -738,7 +767,9 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert_eq!(store.list(mailbox, unix_ms()).unwrap(), retained);
         let session = &host.voice.sessions[&key];
         assert_eq!(session.inbox.len(), 1);
-        assert!(session.inbox[session.index].unread);
+        assert_eq!(session.index, session.inbox.len());
+        assert_eq!(session.inbox[0].id, skipped);
+        assert!(session.inbox[0].unread);
 
         keypad(&mut host, &source, &mut now, "*0#*0#2#100#");
         until(&mut host, &mut now, ready);
