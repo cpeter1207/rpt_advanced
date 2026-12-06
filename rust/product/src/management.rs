@@ -264,31 +264,23 @@ pub trait Runtime: Send + Sync + 'static {
         None
     }
     /// Whether this host implements acknowledged volatile station updates.
-    fn supports_radio_preview(&self) -> bool {
-        false
-    }
+    fn supports_radio_preview(&self) -> bool;
     /// Apply one same-radio update, or restore the accepted binding with no candidate.
     fn apply_radio_preview(
         &self,
-        _port: Id,
-        _expected_revision: &str,
-        _owner_generation: u64,
-        _configuration: Option<&PreparedConfiguration>,
-    ) -> Result<(), Fault> {
-        Err(Fault::Unavailable)
-    }
+        port: Id,
+        expected_revision: &str,
+        owner_generation: u64,
+        configuration: Option<&PreparedConfiguration>,
+    ) -> Result<(), Fault>;
     /// Whether the installed speech provider can check uploaded models.
-    fn supports_speech_model_uploads(&self) -> bool {
-        false
-    }
+    fn supports_speech_model_uploads(&self) -> bool;
     /// Verify a draft speech model through the current native adapter without keying.
     fn verify_speech_model(
         &self,
-        _model: &std::path::Path,
-        _cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), Fault> {
-        Err(Fault::Unavailable)
-    }
+        model: &std::path::Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), Fault>;
     /// Whether this process can authorize an ordinary save against this selected revision.
     /// Recovery operations retain their own explicit authorization and preconditions.
     fn permits_save(&self, revision: &str) -> bool;
