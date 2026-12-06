@@ -9462,12 +9462,8 @@ fn clock_forecast_uses_the_selected_port_message_and_captured_minute() {
     assert!(runtime.stop(next.now_ms));
 }
 
-#[test]
-fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
-    use crate::runtime::links::LinkEffect;
-
-    let messages = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = command_runtime_media(
+fn scheduled_link_warning_runtime(messages: Arc<Mutex<Vec<String>>>) -> Runtime<()> {
+    command_runtime_media(
         PORT,
         json!({}),
         &[
@@ -9492,13 +9488,17 @@ fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
                 json!({"start":{"at":"every day at 0:04 in UTC","macro":"connect","warnings":[{"at":"every day at 0:02 in UTC","macro":"warning"}]}}),
             ),
         ],
-        &CapturingMedia(messages.clone()),
-    );
-    let at = |s: i64| RuntimeClock {
-        wall_seconds: s,
-        now_ms: 1000 + ((s - 100) as u64) * 1000,
-        ..clock()
-    };
+        &CapturingMedia(messages),
+    )
+}
+
+#[test]
+fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
+    use crate::runtime::links::LinkEffect;
+
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = scheduled_link_warning_runtime(messages.clone());
+    let at = event_clock;
     let forecasts = |runtime: &Runtime, seconds| {
         runtime
             .forecast_clock_speech(at(seconds))
@@ -9525,4 +9525,49 @@ fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
     assert!(forecasts(&runtime, 120).is_empty());
     assert!(runtime.advance_commands(PORT, at(121)).unwrap().is_none());
     assert!(runtime.stop(at(122).now_ms));
+}
+
+#[test]
+fn scheduled_warning_uses_the_playback_clock_before_its_first_sample() {
+    for (playback_second, refreshed, audible) in
+        [(120, false, true), (130, true, true), (240, false, false)]
+    {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = scheduled_link_warning_runtime(messages.clone());
+        let (_, mut audio) = runtime.node(PORT).unwrap().register_audio().unwrap();
+        let mut generation = audio.acquire().unwrap();
+        let controller = &mut generation.state().controller;
+        // Establish the controller's normal quarter-second idle interval before admission.
+        controller.process_audio(false, false, &[], &mut [0.0; 12_000]);
+        let Some((links::LinkEffect::None, receipt)) =
+            runtime.advance_commands(PORT, event_clock(120)).unwrap()
+        else {
+            panic!("scheduled warning was not queued");
+        };
+        receipt.settle(true);
+        let initial = messages.lock().unwrap().clone();
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].contains("2 minutes"));
+
+        let mut output = [0.0; 960];
+        controller.process_audio(false, false, &[], &mut output);
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        runtime.prepare_messages(event_clock(playback_second));
+        controller.process_audio(false, false, &[], &mut output);
+        assert!(
+            output
+                .iter()
+                .all(|sample| *sample == if audible { 0.25 } else { 0.0 }),
+            "playback at {playback_second}"
+        );
+        if refreshed {
+            let prepared = messages.lock().unwrap();
+            assert_eq!(prepared.len(), 2);
+            assert!(prepared[1].contains("1 minute, and 50 seconds"));
+        } else {
+            assert_eq!(*messages.lock().unwrap(), initial);
+        }
+        drop(generation);
+        assert!(runtime.stop(event_clock(playback_second).now_ms));
+    }
 }
