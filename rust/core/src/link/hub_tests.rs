@@ -185,7 +185,7 @@ fn ungrouped_permanent_recovery_only_satisfies_an_active_matching_link() {
 
     hub.disconnect_permanent_all();
     assert!(!hub.active_permanent("2000", Mode::MONITOR));
-    hub.resume_permanent_filtered(10, None);
+    hub.resume_permanent_retries(10);
     assert!(hub.active_permanent("2000", Mode::MONITOR));
 
     hub.retain_retry_group("3000", Mode::MONITOR, 10, Some("north"))
