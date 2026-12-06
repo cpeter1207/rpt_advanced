@@ -9,6 +9,7 @@ use rpt_advanced_core::config::{
     resources::profiles::credentials::CredentialSlot, verify_mailbox_pin,
 };
 use std::{
+    collections::BTreeSet,
     io::{Read, Write},
     os::unix::net::UnixListener,
 };
@@ -321,9 +322,11 @@ fn recorded_media(
 
 fn recorded_private_announcement(
     app: &Coordinator<RuntimeFixture>,
+    runtime: &RuntimeFixture,
     client: &Client<'_>,
     port: ResourceId,
     voice_root: &Path,
+    selector: &Path,
 ) {
     let publish = app.announcement_publisher();
     let owner = OWNER.parse().unwrap();
@@ -332,12 +335,15 @@ fn recorded_private_announcement(
         .map(|sample| (std::f32::consts::TAU * 440.0 * sample as f32 / 8_000.0).sin() * 0.25)
         .collect();
     let clip = encode_clip(8_000, &samples).unwrap();
-    let submit = |scope, minutes| {
+    let submit = |scope, member, minutes, data: &[u8]| {
         // The writer replies before releasing its busy flag.
+        let expects_refusal = runtime.reject_credentials.load(Ordering::Acquire);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let result = publish(owner, scope, None, minutes, clip.clone());
-            if result != Err(VoiceError::Unavailable) {
+            let result = publish(owner, scope, member, minutes, data.to_vec());
+            if result != Err(VoiceError::Unavailable)
+                || expects_refusal && !runtime.reject_credentials.load(Ordering::Acquire)
+            {
                 return result;
             }
             assert!(
@@ -348,13 +354,22 @@ fn recorded_private_announcement(
         }
     };
 
-    let files = || fs::read_dir(voice_root).unwrap().count();
+    let files = || {
+        fs::read_dir(voice_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
     let before = files();
-    assert_eq!(submit(scope, 0), Err(VoiceError::Invalid));
+    assert_eq!(submit(scope, None, 0, &clip), Err(VoiceError::Invalid));
+    assert_eq!(submit(scope, None, 7, &[]), Err(VoiceError::Invalid));
     let unknown_port = ResourceScope::Port(SITE.parse().unwrap());
-    assert_eq!(submit(unknown_port, 7), Err(VoiceError::NotFound));
+    assert_eq!(
+        submit(unknown_port, None, 7, &clip),
+        Err(VoiceError::NotFound)
+    );
     assert_eq!(files(), before);
-    assert_eq!(submit(scope, 7), Ok(()));
+    assert_eq!(submit(scope, None, 7, &clip), Ok(()));
 
     let collection = client.get(&format!("{PORTS}{port}/telemetry/announcements/"));
     assert_eq!(collection.code, 200);
@@ -365,7 +380,8 @@ fn recorded_private_announcement(
     else {
         panic!("expected one recorded announcement in the port scope");
     };
-    let stored = client.get(member["href"].as_str().unwrap());
+    let location = member["href"].as_str().unwrap();
+    let stored = client.get(location);
     assert_eq!(stored.code, 200);
     let config = &stored.body["configuration"];
     assert_eq!(config["timing"]["interval_ms"], 420_000);
@@ -375,6 +391,39 @@ fn recorded_private_announcement(
     assert_eq!(stored_clip, clip);
     let decoded = decode_clip(&stored_clip, 48_000).unwrap();
     assert!(decoded.samples.iter().any(|sample| sample.abs() > 0.1));
+
+    let member_id = stored.body["id"].as_str().unwrap().parse().unwrap();
+    let before = files();
+    assert_eq!(submit(scope, Some(member_id), 9, &[]), Ok(()));
+    let updated = client.get(location);
+    assert_eq!(updated.code, 200);
+    assert_eq!(updated.body["id"], stored.body["id"]);
+    let mut expected = config.clone();
+    expected["timing"]["interval_ms"] = json!(540_000);
+    assert_eq!(updated.body["configuration"], expected);
+    assert_eq!(fs::read(file).unwrap(), stored_clip);
+    assert_eq!(files(), before);
+
+    let selected = fs::read(selector).unwrap();
+    let replacement = encode_clip(8_000, &samples[..640]).unwrap();
+    let prepared = runtime.prepared_credentials.load(Ordering::Acquire);
+    runtime.reject_credentials.store(true, Ordering::Release);
+    assert_eq!(
+        submit(scope, Some(member_id), 11, &replacement),
+        Err(VoiceError::Unavailable)
+    );
+    assert_eq!(
+        runtime.prepared_credentials.load(Ordering::Acquire),
+        prepared + 1
+    );
+    assert!(!runtime.reject_credentials.load(Ordering::Acquire));
+    let retained = client.get(location);
+    assert_eq!(retained.code, 200);
+    assert_eq!(retained.headers["etag"], updated.headers["etag"]);
+    assert_eq!(retained.body["configuration"], expected);
+    assert_eq!(fs::read(selector).unwrap(), selected);
+    assert_eq!(fs::read(file).unwrap(), stored_clip);
+    assert_eq!(files(), before);
 }
 
 fn machine_credentials(
@@ -491,10 +540,11 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
     let voice_root = store.voice_root();
     let voice = VoiceStore::open(voice_root.clone(), Default::default()).unwrap();
     let _cleanup = RemoveVoiceRoot(voice_root.clone());
+    let runtime = Arc::new(RuntimeFixture::default());
     let app = Coordinator::for_service_with_access(
         store,
         KeyId::new("example").unwrap(),
-        Arc::new(RuntimeFixture::default()),
+        Arc::clone(&runtime),
         Arc::new(inputs()),
         None,
         Some(Arc::new(Access::new(config))),
@@ -740,7 +790,14 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         let registered = port(scenario.client);
         let port_id = registered.trim_end_matches('/').rsplit('/').next().unwrap();
-        recorded_private_announcement(&app, scenario.client, port_id.parse().unwrap(), &voice_root);
+        recorded_private_announcement(
+            &app,
+            &runtime,
+            scenario.client,
+            port_id.parse().unwrap(),
+            &voice_root,
+            &scenario.fixture.0.join("state.json"),
+        );
         role_collection(&send, port_id);
         let created_group = send(
             "POST",
