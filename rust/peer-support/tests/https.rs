@@ -480,8 +480,14 @@ fn status_stream_viewers_do_not_consume_regular_http_capacity() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(!publisher.is_open());
-    viewers.push(open(&mut inbox));
+    let (mut replacement, publisher, proof) = open(&mut inbox);
+    // Stopping admission clears the trust snapshot before the listener's stop
+    // notification can be observed. The stream should report normal shutdown.
+    drop(inbox);
+    expect_close(&mut replacement, CloseCode::Away);
     drop(listener);
+    assert!(!publisher.is_open());
+    assert!(!proof.is_alive());
     for (mut socket, publisher, proof) in viewers {
         expect_close(&mut socket, CloseCode::Away);
         assert!(!publisher.is_open());

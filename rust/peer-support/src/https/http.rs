@@ -394,24 +394,31 @@ impl Connection {
         }
     }
 
-    fn stream_authorization<'a>(&'a self, actor: &'a ServiceId) -> impl FnMut() -> bool + 'a {
+    fn stream_authorization<'a>(
+        &'a self,
+        actor: &'a ServiceId,
+    ) -> impl FnMut() -> status::Authorization + 'a {
+        use status::Authorization;
+
         let mut verified = None;
         move || {
             let Some(trust) = self.state.lock().expect("management state").trust() else {
-                return false;
+                // Closing the listener or its coordinator withdraws the snapshot
+                // before the stream observes the listener's stop signal.
+                return Authorization::Stopped;
             };
             let now = rustls::pki_types::UnixTime::now();
             if verified
                 .as_ref()
                 .is_some_and(|(previous, second)| Arc::ptr_eq(previous, &trust) && *second == now)
             {
-                return true;
+                return Authorization::Allowed;
             }
             if trust.identify(&self.chain, now).as_ref() != Some(actor) {
-                return false;
+                return Authorization::Denied;
             }
             verified = Some((trust, now));
-            true
+            Authorization::Allowed
         }
     }
 

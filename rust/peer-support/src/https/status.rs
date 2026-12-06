@@ -642,6 +642,13 @@ impl Outgoing {
 
 type Socket = WebSocketStream<TokioIo<upgrade::Upgraded>>;
 
+/// Authorization against the listener's current trust snapshot.
+pub(super) enum Authorization {
+    Allowed,
+    Denied,
+    Stopped,
+}
+
 async fn close(socket: &mut Socket, code: CloseCode, reason: &'static str) {
     let _ = timeout(
         FINISH_TIME,
@@ -653,12 +660,22 @@ async fn close(socket: &mut Socket, code: CloseCode, reason: &'static str) {
     .await;
 }
 
+async fn close_if_unauthorized(socket: &mut Socket, authorization: Authorization) -> bool {
+    let (code, reason) = match authorization {
+        Authorization::Allowed => return false,
+        Authorization::Denied => (CloseCode::Policy, "authorization_expired"),
+        Authorization::Stopped => (CloseCode::Away, "shutdown"),
+    };
+    close(socket, code, reason).await;
+    true
+}
+
 /// Keep the socket and subscription on the exact TLS listener connection owner.
 pub(super) async fn run(
     upgraded: upgrade::OnUpgrade,
     mut stream: StatusStream,
     compressed: bool,
-    mut authorized: impl FnMut() -> bool,
+    mut authorization: impl FnMut() -> Authorization,
     mut stop: watch::Receiver<bool>,
 ) {
     let Ok(Ok(upgraded)) = timeout(WRITE_TIME, upgraded).await else {
@@ -686,8 +703,7 @@ pub(super) async fn run(
                 break;
             }
             _ = policy.tick() => {
-                if !authorized() {
-                    close(&mut socket, CloseCode::Policy, "authorization_expired").await;
+                if close_if_unauthorized(&mut socket, authorization()).await {
                     break;
                 }
             }
@@ -743,8 +759,7 @@ pub(super) async fn run(
                     break;
                 }
                 let encoded = outgoing.encode(&stream.boot_id, seq);
-                if !authorized() {
-                    close(&mut socket, CloseCode::Policy, "authorization_expired").await;
+                if close_if_unauthorized(&mut socket, authorization()).await {
                     break;
                 }
                 if let Outgoing::Meters(batch, _) = &outgoing
