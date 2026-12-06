@@ -1100,6 +1100,13 @@ mod progress_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn missing_ilbc_packet_preserves_timed_concealment_and_resumes_original_audio() {
+        #[derive(Debug, PartialEq)]
+        struct OfferedAudio {
+            start: u64,
+            receipt: Option<(u64, u64)>,
+            pcm: Vec<f32>,
+        }
+
         struct Block {
             start: u64,
             frames: usize,
@@ -1112,6 +1119,8 @@ mod progress_tests {
         struct Capture {
             blocks: Vec<Block>,
             gaps: u32,
+            originals: Vec<OfferedAudio>,
+            concealment: Vec<OfferedAudio>,
         }
 
         unsafe extern "C" fn audio(
@@ -1127,14 +1136,40 @@ mod progress_tests {
             let samples = unsafe { std::slice::from_raw_parts(pcm, frames) };
             let receipt =
                 unsafe { birth.as_ref() }.map(|birth| (birth.born_ns, birth.host_clock_epoch));
+            let offers = if concealed != 0 {
+                Some(&mut capture.concealment)
+            } else if capture.originals.len() < 3 {
+                Some(&mut capture.originals)
+            } else {
+                None
+            };
+            let accepted = if let Some(offers) = offers {
+                let index = offers.len();
+                offers.push(OfferedAudio {
+                    start,
+                    receipt,
+                    pcm: samples.to_vec(),
+                });
+                // Refuse the first original offer, then accept both frames in prefixes.
+                match (concealed != 0, index) {
+                    (false, 0) => 0,
+                    (false, 1) | (true, 0) => frames.min(120),
+                    _ => frames,
+                }
+            } else {
+                frames
+            };
+            if accepted == 0 {
+                return 0;
+            }
             capture.blocks.push(Block {
                 start,
-                frames,
+                frames: accepted,
                 concealed: concealed != 0,
                 receipt,
-                audible: samples.iter().any(|sample| sample.abs() > 0.01),
+                audible: samples[..accepted].iter().any(|sample| sample.abs() > 0.01),
             });
-            frames
+            accepted
         }
 
         unsafe extern "C" fn gap(context: *mut std::ffi::c_void, _: u64, frames: u32) -> u32 {
@@ -1185,6 +1220,7 @@ mod progress_tests {
             source_discontinuity: Some(discontinuity),
             ..unsafe { std::mem::zeroed() }
         };
+        let mut first = None;
         for sequence in 1..=24u16 {
             packet[2..4].copy_from_slice(&sequence.to_be_bytes());
             packet[4..8].copy_from_slice(&(u32::from(sequence) * 240).to_be_bytes());
@@ -1194,9 +1230,17 @@ mod progress_tests {
                 0
             );
             assert_eq!(encoded.encoded_bytes, 50);
+            if sequence == 1 {
+                first = Some(packet);
+                continue;
+            }
             // Keep the encoder, RTP timestamp and source continuous across one loss.
             if sequence != 13 {
                 assert_eq!(peer.send_to(&packet, local).unwrap(), packet.len());
+            }
+            if let Some(earlier) = first.take() {
+                // Reorder the first two packets before the initial playout deadline.
+                assert_eq!(peer.send_to(&earlier, local).unwrap(), earlier.len());
             }
             let due = Instant::now() + Duration::from_millis(30);
             loop {
@@ -1214,28 +1258,46 @@ mod progress_tests {
         assert_eq!(observed.native_plc_frames, 240);
         assert_eq!(observed.fallback_frames, 0);
         assert_eq!(capture.gaps, 0);
+        let [blocked, retried, original_tail] = capture.originals.as_slice() else {
+            panic!("expected an original block, an identical retry and its retained suffix");
+        };
+        let [concealed, concealed_tail] = capture.concealment.as_slice() else {
+            panic!("expected a concealed block and its retained suffix");
+        };
+        assert_eq!(blocked, retried);
         assert_eq!(
-            capture
-                .blocks
-                .iter()
-                .filter(|block| block.concealed)
-                .count(),
-            1
+            blocked.start as u32, 240,
+            "playout must start with the earlier RTP packet"
         );
+        for (full, suffix) in [(retried, original_tail), (concealed, concealed_tail)] {
+            assert_eq!((full.pcm.len(), suffix.pcm.len()), (240, 120));
+            assert_eq!(suffix.start, full.start + 120);
+            assert_eq!(suffix.receipt, full.receipt);
+            assert_eq!(suffix.pcm, full.pcm[120..]);
+        }
         let surrounding = capture
             .blocks
-            .windows(3)
-            .find(|blocks| blocks[1].concealed)
+            .windows(4)
+            .find(|blocks| {
+                !blocks[0].concealed
+                    && blocks[1].concealed
+                    && blocks[2].concealed
+                    && !blocks[3].concealed
+            })
             .expect("genuine RTP must precede and follow the concealed unit");
-        let (before, missed, after) = (&surrounding[0], &surrounding[1], &surrounding[2]);
+        let [before, missed, tail, after] = surrounding else {
+            unreachable!()
+        };
         let (before_birth, epoch) = before.receipt.unwrap();
         let (after_birth, after_epoch) = after.receipt.unwrap();
         assert!(before.audible && after.audible);
-        assert_eq!(missed.frames, 240);
+        assert_eq!((missed.frames, tail.frames), (120, 120));
         assert_eq!(missed.start, before.start + before.frames as u64);
-        assert_eq!(after.start, missed.start + missed.frames as u64);
+        assert_eq!(tail.start, missed.start + missed.frames as u64);
+        assert_eq!(after.start, tail.start + tail.frames as u64);
         assert_eq!((epoch, after_epoch), (7, 7));
         assert_eq!(missed.receipt, before.receipt);
+        assert_eq!(tail.receipt, before.receipt);
         assert!(before_birth > 0 && after_birth > 0);
     }
 
