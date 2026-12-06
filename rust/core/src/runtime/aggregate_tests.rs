@@ -5067,6 +5067,62 @@ fn priority_group_announces_initial_selection_and_total_outage_only() {
 }
 
 #[test]
+fn scheduled_group_outage_expires_when_the_permanent_group_resumes() {
+    let at = |elapsed_minutes: u8| RuntimeClock {
+        now_ms: clock().now_ms + u64::from(elapsed_minutes) * 60_000,
+        wall_seconds: clock().wall_seconds + i64::from(elapsed_minutes) * 60,
+        civil: Some((
+            CivilTime::new(2026, 9, 15, Weekday::Tuesday, 9, 7 + elapsed_minutes).unwrap(),
+            0,
+        )),
+        ..clock()
+    };
+    for (elapsed, active_group, audible_samples) in [(0, "Morning Net", 4), (1, "Primary", 0)] {
+        let mut runtime = link_notice_runtime(
+            station_fixture::single_port(true),
+            Arc::new(AtomicBool::new(false)),
+        );
+        attach_windows(
+            &mut runtime,
+            "Primary",
+            &[("morning", "Morning Net", "09:00", "09:08", 0, 0, 0)],
+        );
+        let now = at(0);
+        runtime.tick_links(now);
+        let (local, links::LinkEffect::Connect(attempt)) = runtime.next_link().unwrap() else {
+            panic!("expected the morning group dial");
+        };
+        assert_eq!(attempt.remote(), "3000");
+        assert_eq!(
+            runtime.finish_connect(&local, attempt, false, now),
+            Ok(false)
+        );
+        runtime.queue_priority_group_events().unwrap();
+
+        let now = at(elapsed);
+        runtime.tick_links(now);
+        let groups = runtime.node(PORT).unwrap().links().priority_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, active_group);
+        runtime.queue_priority_group_events().unwrap();
+
+        let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+        let mut output = vec![0.0; 12_016];
+        tx.acquire()
+            .unwrap()
+            .state()
+            .controller
+            .process_audio(false, false, &[], &mut output);
+        assert_eq!(
+            output.iter().filter(|&&sample| sample != 0.0).count(),
+            audible_samples,
+            "{active_group}"
+        );
+        assert!(runtime.stop(now.now_ms));
+    }
+}
+
+#[test]
 fn scheduled_group_telemetry_uses_only_the_active_same_peer_schedule_once() {
     use super::links::LinkEffect;
 
