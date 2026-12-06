@@ -275,6 +275,28 @@ fn attached_phone_destinations_receive_mix_minus_without_expanding_public_forwar
         .is_err()
     );
 
+    let first = source(1);
+    let first_signals = PeerSignals::for_phone(first.clone());
+    let second_signals = PeerSignals::for_phone(source(2));
+    assert!(first_signals.authenticate_phone());
+    assert!(second_signals.authenticate_phone());
+    let first_reply = first_signals.reply_target();
+    let second_reply = second_signals.reply_target();
+    for (reply, input) in [(first_reply, second_signals), (second_reply, first_signals)] {
+        let (writer, _) = queue();
+        assert!(matches!(
+            AudioPeer::for_phone(
+                &first,
+                &reply,
+                Mode::phone(false),
+                active_input(input, A),
+                writer,
+                4,
+            ),
+            Err(AdmissionError::Invalid)
+        ));
+    }
+
     // Prove the already-supported forwarding mode before exercising local-only policy.
     for forward_public in [true, false] {
         let phone = |id, samples| {
