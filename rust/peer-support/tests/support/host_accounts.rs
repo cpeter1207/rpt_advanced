@@ -5,6 +5,7 @@ use std::{ffi::c_void, mem::size_of, ptr};
 
 pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
     let group = unsafe { host.managed_echo_provider.as_ref() }.unwrap();
+    let begin = |basis, attempt| unsafe { group.begin.unwrap()(host.context, basis, attempt) };
     let phase = |attempt, phase| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -59,7 +60,7 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
         };
         (result, o.generation)
     };
-    assert_eq!(unsafe { group.begin.unwrap()(host.context, 0, 1) }, 0);
+    assert_eq!(begin(0, 1), 0);
     assert_eq!(stage(1, 42, 1, 2, 3), 0);
     assert_eq!(phase(1, 1), -1);
     assert_eq!(phase(1, 3), 0);
@@ -67,15 +68,40 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32) {
     assert_eq!(observe(2).0, -1);
 
     let original_wire = 8;
-    assert_eq!(unsafe { group.begin.unwrap()(host.context, 0, 2) }, 0);
+    assert_eq!(begin(0, 2), 0);
     assert_eq!(stage(2, original_wire, 1, 2, 3), 0);
     for step in [1, 2, 4] {
         assert_eq!(phase(2, step), 0);
     }
     assert_eq!(observe(2), (0, 4));
 
-    for (attempt, replacement_wire, rollback) in [(3, 9, true), (4, wire, false)] {
-        assert_eq!(unsafe { group.begin.unwrap()(host.context, 2, attempt) }, 0);
+    // A same-account update briefly withdraws observations and keeps its generation.
+    assert_eq!(begin(2, 3), 0);
+    assert_eq!(begin(2, 4), -1);
+    assert_eq!(stage(3, original_wire, 2, 2, 3), 0);
+    assert_eq!(stage(3, original_wire, 2, 2, 3), -1);
+    assert_eq!(phase(3, 0), -1);
+    assert_eq!(phase(3, 1), 0);
+    assert_eq!(observe(2).0, -1);
+    for step in [2, 4] {
+        assert_eq!(phase(3, step), 0);
+    }
+    assert_eq!(observe(2), (0, 4));
+
+    // A failed live exchange leaves its prior generation available after rollback.
+    assert_eq!(begin(2, 4), -1);
+    assert_eq!(begin(3, 4), 0);
+    assert_eq!(phase(3, 1), -1);
+    assert_eq!(stage(4, 42, 2, 2, 3), 0);
+    assert_eq!(phase(4, 1), -1);
+    assert_eq!(observe(2).0, -1);
+    for step in [3, 4] {
+        assert_eq!(phase(4, step), 0);
+    }
+    assert_eq!(observe(2), (0, 4));
+
+    for (attempt, replacement_wire, rollback) in [(5, 9, true), (6, wire, false)] {
+        assert_eq!(begin(3, attempt), 0);
         assert_eq!(stage(attempt, original_wire, 3, 2, 3), 0);
         assert_eq!(stage(attempt, replacement_wire, 4, 4, 4), 0);
         assert_eq!(observe(2), (0, 4));
