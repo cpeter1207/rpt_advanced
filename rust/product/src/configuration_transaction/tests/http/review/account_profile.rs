@@ -436,6 +436,48 @@ fn machine_credentials(
     assert_eq!(revoked.headers["www-authenticate"], "Bearer");
 }
 
+fn browser_reload(client: &Client<'_>, browser: &str) {
+    let send = |method, path, condition, body| {
+        client.send_as_account(
+            method,
+            path,
+            condition,
+            body,
+            Some("console-owner"),
+            Some(browser),
+        )
+    };
+    let configuration = send("GET", SITE_PATH, None, None).body["configuration"].clone();
+    let desired = send("GET", DESIRED, None, None);
+    assert_eq!(desired.code, 200);
+    let working = send("GET", STORAGE, None, None);
+    assert_eq!(working.code, 200);
+    let operations = send("GET", "/api/v1/operations/", None, None);
+    assert_eq!(operations.code, 200);
+    let boot = operations.body["boot_id"].as_str().unwrap();
+    let id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+    let path = format!("/api/v1/operations/{boot}/{id}/");
+    let request = json!({"configuration":{
+        "submitted":true, "action":{"action":"reload_configuration"},
+        "desired_etag":desired.headers["etag"],
+        "working_fingerprint":working.body["working_fingerprint"]
+    }});
+    let submitted = send("PUT", &path, Some(("If-None-Match", "*")), Some(&request));
+    assert_eq!(submitted.code, 200, "{}", submitted.body);
+    assert_eq!(submitted.body["receipt"]["state"], "completed");
+    let stored = send("GET", &path, None, None);
+    assert_eq!(stored.code, 200);
+    assert_eq!(stored.body["receipt"], submitted.body["receipt"]);
+    client.ready();
+    let selected = send("GET", DESIRED, None, None);
+    assert_eq!(selected.code, 200);
+    assert_ne!(selected.headers["etag"], desired.headers["etag"]);
+    assert_eq!(
+        send("GET", SITE_PATH, None, None).body["configuration"],
+        configuration
+    );
+}
+
 pub(super) fn run(scenario: &mut Scenario<'_>) {
     let account_socket = scenario.fixture.0.join("acct.sock");
     let account_listener = UnixListener::bind(&account_socket).unwrap();
@@ -722,5 +764,6 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(edited_group.code, 200, "{}", edited_group.body);
         assert_eq!(edited_group.body["users"], json!([]));
+        browser_reload(scenario.client, &browser);
     });
 }

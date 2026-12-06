@@ -499,6 +499,20 @@ fn operation_contention(scenario: &mut Scenario<'_>) {
         }});
         let submit = || client.send("PUT", &path, Some(("If-None-Match", "*")), Some(&body));
 
+        for (condition, code, error) in [
+            (None, 428, "precondition_required"),
+            (
+                Some(("If-None-Match", "\"stale\"")),
+                412,
+                "precondition_failed",
+            ),
+        ] {
+            let refused = client.send("PUT", &path, condition, Some(&body));
+            assert_eq!(refused.code, code, "{}", refused.body);
+            assert_eq!(refused.body["error"], error);
+        }
+        assert_eq!(client.get(&path).code, 404);
+
         let guard = files.try_edit().unwrap();
         let busy = submit();
         assert_eq!(

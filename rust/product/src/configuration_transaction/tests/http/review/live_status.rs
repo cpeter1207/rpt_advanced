@@ -275,9 +275,22 @@ pub(super) fn paging(client: &Client<'_>, runtime: &RuntimeFixture) {
     let read_as = |path, principal| client.send_as("GET", path, None, None, Some(principal));
     let target = format!("/api/v1/status/snapshot/?port={station}&topics=links,meters");
     assert!(wait_for(client, &target, |body| body["complete"] == false));
-    let first = read_as(&target, "first");
+    let mut first = read_as(&target, "first");
     assert_eq!(first.code, 200);
     assert_eq!(first.body["complete"], false);
+    let old_cursor = first.body["_links"]["next"]["href"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Six captures at just over 6 MiB each exceed the byte budget before the capture count limit.
+    for _ in 0..5 {
+        first = read_as(&target, "first");
+        assert_eq!(first.code, 200);
+        assert_eq!(first.body["complete"], false);
+    }
+    let evicted = read_as(&old_cursor, "first");
+    assert_eq!(evicted.code, 410);
+    assert_eq!(evicted.body["error"], "expired_snapshot");
     let first_port = &first.body["status"]["ports"][station];
     let first_peers = first_port["links"].as_object().unwrap().len();
     let next = first.body["_links"]["next"]["href"].as_str().unwrap();
