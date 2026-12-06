@@ -199,6 +199,70 @@ fn gc_deletes_only_registered_unreachable_artifacts_and_rechecks_selector() {
 }
 
 #[test]
+fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let lease = store.provisioning_writer_lease().unwrap();
+    let id = STORE.parse().unwrap();
+    let maintenance = Maintenance::new(&guard, id, LIMITS);
+    let plan = maintenance.plan_gc(&lease).unwrap();
+    maintenance.collect(&lease, &plan).unwrap();
+    let path = fixture.0.join("maintenance.json");
+    let receipt = fs::read(&path).unwrap();
+    let state = guard.read_state(LIMITS.max_file_bytes).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+    let terminal = document["final_state"].as_str().unwrap();
+    let before = maintenance.capture().unwrap().digest();
+    let write_key = KeyId::new("example").unwrap();
+    for limits in [
+        CaptureLimits {
+            max_total_bytes: receipt.len() as u64 - 1,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_file_bytes: terminal.len() as u64 - 1,
+            ..LIMITS
+        },
+    ] {
+        assert_eq!(
+            Maintenance::new(&guard, id, limits).retain(&lease, before, &[], &write_key),
+            Err(MaintenanceError::Limits)
+        );
+    }
+
+    let mut moved = document.clone();
+    let mut pointer = StatePointer::decode(terminal.as_bytes()).unwrap().value;
+    pointer.store = "31271e86-b1d8-490a-b576-008d69fa0430".parse().unwrap();
+    moved["final_state"] = serde_json::json!(String::from_utf8(pointer.encode().unwrap()).unwrap());
+    for edited in [
+        serde_json::to_vec_pretty(&document).unwrap(),
+        serde_json::to_vec(&moved).unwrap(),
+    ] {
+        fs::write(&path, edited).unwrap();
+        assert_eq!(
+            maintenance.collect(&lease, &plan),
+            Err(MaintenanceError::InvalidGraph)
+        );
+        assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), state);
+    }
+
+    let saved = fixture.0.join("maintenance-receipt-copy");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        maintenance.collect(&lease, &plan),
+        Err(MaintenanceError::InvalidGraph)
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+    fs::write(&path, &receipt).unwrap();
+    maintenance.collect(&lease, &plan).unwrap();
+    assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), state);
+}
+
+#[test]
 fn gc_requires_an_archived_journal_to_match_its_store_and_graph() {
     let (fixture, store) = Fixture::new();
     let guard = store.try_edit().unwrap();
