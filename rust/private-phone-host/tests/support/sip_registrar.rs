@@ -27,6 +27,15 @@ pub(crate) fn header<'a>(packet: &'a str, name: &str) -> &'a str {
         })
 }
 pub(crate) fn response(packet: &str, code: u16, challenge: bool) -> String {
+    response_with_expiry(packet, code, challenge, None)
+}
+
+pub(crate) fn response_with_expiry(
+    packet: &str,
+    code: u16,
+    challenge: bool,
+    accepted_expires: Option<u16>,
+) -> String {
     let mut reply = format!(
         "SIP/2.0 {code} Fixture\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=fixture\r\nCall-ID: {}\r\nCSeq: {}\r\n",
         header(packet, "Via"),
@@ -43,10 +52,12 @@ pub(crate) fn response(packet: &str, code: u16, challenge: bool) -> String {
             .filter(|part| !part.starts_with("expires="))
             .collect::<Vec<_>>()
             .join(";");
+        let expires = accepted_expires.map_or_else(
+            || header(packet, "Expires").to_owned(),
+            |seconds| seconds.to_string(),
+        );
         reply.push_str(&format!(
-            "Contact: {contact};expires={}\r\nExpires: {}\r\n",
-            header(packet, "Expires"),
-            header(packet, "Expires")
+            "Contact: {contact};expires={expires}\r\nExpires: {expires}\r\n"
         ));
     }
     reply.push_str("Content-Length: 0\r\n\r\n");

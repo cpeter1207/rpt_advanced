@@ -21,7 +21,12 @@ const ACCOUNT: [u8; 16] = [2; 16];
 
 #[test]
 fn shared_account_worker_requires_regack_and_withdraws_the_exact_authenticated_socket() {
-    verify_registration(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    verify_registration(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(), None);
+}
+
+#[test]
+fn an_unanswered_refresh_cannot_extend_an_authenticated_sip_binding() {
+    verify_registration(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(), Some(4));
 }
 
 #[test]
@@ -37,10 +42,10 @@ fn shared_account_worker_registers_dials_and_withdraws_on_native_ipv6_loopback()
         }
         Err(error) => panic!("IPv6 registrar bind failed: {error}"),
     };
-    verify_registration(server);
+    verify_registration(server, None);
 }
 
-fn verify_registration(server: UdpSocket) {
+fn verify_registration(server: UdpSocket, accepted_expires: Option<u16>) {
     server
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
@@ -97,9 +102,10 @@ fn verify_registration(server: UdpSocket) {
     let (response, same_source) = registrar::receive_register(&server, &mut input).unwrap();
     assert_eq!(source, same_source);
     digest::check(registrar::header(&response, "Authorization"));
+    let accepted_at = Instant::now();
     server
         .send_to(
-            registrar::response(&response, 200, false).as_bytes(),
+            registrar::response_with_expiry(&response, 200, false, accepted_expires).as_bytes(),
             source,
         )
         .unwrap();
@@ -118,6 +124,76 @@ fn verify_registration(server: UdpSocket) {
     assert!(owner.observe(&[3; 16], &ACCOUNT, 7).is_err());
     assert!(owner.observe(&PORT, &ACCOUNT, 8).is_err());
     owner.release(ticket).unwrap();
+    if let Some(seconds) = accepted_expires {
+        let timeout = Duration::from_secs(u64::from(seconds) + 4);
+        server.set_read_timeout(Some(timeout)).unwrap();
+        let (refresh, same_source) = registrar::receive_register(&server, &mut input).unwrap();
+        assert!(refresh.starts_with("REGISTER "));
+        assert_eq!(same_source, source);
+        assert_eq!(
+            registrar::header(&refresh, "Call-ID"),
+            registrar::header(&response, "Call-ID")
+        );
+        assert_ne!(
+            registrar::header(&refresh, "CSeq"),
+            registrar::header(&response, "CSeq")
+        );
+        assert_ne!(registrar::header(&refresh, "Expires"), "0");
+        let deadline = Instant::now() + timeout;
+        while owner.observe(&PORT, &ACCOUNT, 7).unwrap() == 2 {
+            assert!(
+                Instant::now() < deadline,
+                "unanswered refresh prolonged the binding"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(accepted_at.elapsed() >= Duration::from_secs(u64::from(seconds)));
+        assert!(matches!(
+            owner.begin_dial(PORT, ACCOUNT, 7, "741"),
+            Err(rptadv_private_phone_host::Error::Retired)
+        ));
+        // A belated success for the old refresh cannot reopen this registration.
+        server
+            .send_to(registrar::response(&refresh, 200, false).as_bytes(), source)
+            .unwrap();
+        loop {
+            let state = owner.observe(&PORT, &ACCOUNT, 7).unwrap();
+            if state == 0 {
+                break;
+            }
+            assert_eq!(state, 3);
+            assert!(
+                Instant::now() < deadline,
+                "registration shutdown did not finish"
+            );
+            server
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            match registrar::receive_register(&server, &mut input) {
+                Ok((request, from)) => {
+                    assert_eq!(from, source);
+                    assert!(request.starts_with("REGISTER "));
+                    server
+                        .send_to(registrar::response(&request, 200, false).as_bytes(), from)
+                        .unwrap();
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("registrar receive: {error}"),
+            }
+        }
+        assert!(matches!(
+            owner.begin_dial(PORT, ACCOUNT, 7, "741"),
+            Err(rptadv_private_phone_host::Error::Retired)
+        ));
+        let remove = owner.prepare(vec![]).unwrap();
+        wait(remove);
+        owner.release(remove).unwrap();
+        return;
+    }
     assert!(
         owner
             .prepare(vec![account([20, 40, 100], b"other-fixture-secret")])
