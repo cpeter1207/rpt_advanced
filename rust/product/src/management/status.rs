@@ -53,7 +53,6 @@ pub(super) fn profile(stream: bool) -> Value {
 
 const PAGE_TTL: Duration = Duration::from_secs(20);
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
-const CACHE_CAPTURES: usize = 8;
 const FAST_RECORDS: usize = 4096;
 const LINK_DIAGNOSTIC_INTERVAL_MS: u64 = 1_000;
 
@@ -400,14 +399,13 @@ impl Published {
 
     fn retain_capture(&mut self, id: Id, reader: Reader, pages: Pages, now: Instant) {
         self.prune(now);
-        while self.cache.len() >= CACHE_CAPTURES
-            || self
-                .cache
-                .iter()
-                .map(|entry| entry.pages.bytes())
-                .sum::<usize>()
-                + pages.bytes()
-                > CACHE_BYTES
+        while self
+            .cache
+            .iter()
+            .map(|entry| entry.pages.bytes())
+            .sum::<usize>()
+            + pages.bytes()
+            > CACHE_BYTES
         {
             self.cache.pop_front();
         }
@@ -1296,5 +1294,76 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn default_site_snapshot_retires_only_the_oldest_paged_continuation() {
+        let port: Id = PORT.parse().unwrap();
+        let mut captured = capture(port);
+        let payload = Arc::new(json!({"text": "x".repeat(pages::PAGE_BYTES / 2)}));
+        for name in ["first", "second"] {
+            let key = RecordKey::new(
+                Owner::Site,
+                Some(query::Topic::Diagnostics),
+                &["diagnostics", name],
+                "diagnostic",
+                name.to_owned(),
+                None,
+            );
+            captured.records.insert(key, Arc::clone(&payload));
+        }
+        let captured = Arc::new(captured);
+        let selection = Query::parse(None, false).unwrap().selection;
+        assert_eq!(selection.query(), "site=true");
+        let id = |index| {
+            format!("361c602c-7664-4600-990d-{index:012}")
+                .parse()
+                .unwrap()
+        };
+        let reader = || Reader {
+            service: ServiceId::new("cli").unwrap(),
+            browser: None,
+        };
+        let mut hub = Published::default();
+        let now = Instant::now();
+        let first = Pages::new(Arc::clone(&captured), selection.clone(), id(0)).unwrap();
+        assert_eq!(first.len(), 2);
+        let retained = CACHE_BYTES / first.bytes();
+        assert!(retained > 1);
+        hub.retain_capture(id(0), reader(), first, now);
+        for index in 1..=retained {
+            let pages = Pages::new(Arc::clone(&captured), selection.clone(), id(index)).unwrap();
+            assert_eq!(pages.len(), 2);
+            hub.retain_capture(id(index), reader(), pages, now);
+        }
+        assert!(
+            hub.continuation(id(0), &reader(), &selection, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            hub.continuation(id(1), &reader(), &selection, now)
+                .unwrap()
+                .is_some()
+        );
+        let newest = hub
+            .continuation(id(retained), &reader(), &selection, now)
+            .unwrap()
+            .unwrap();
+        let api = Api::new("/api/v1").unwrap();
+        let page = newest.document(&api, port, 0, false).unwrap();
+        assert_eq!(
+            page["_links"]["next"]["href"],
+            format!(
+                "/api/v1/status/snapshot/?site=true&cursor={}&page=1",
+                id(retained)
+            )
+        );
+        let stream = newest.document(&api, port, 1, true).unwrap();
+        assert_eq!(
+            stream["_links"]["self"]["href"],
+            "/api/v1/status/snapshot/?site=true"
+        );
+        assert!(stream["_links"].get("next").is_none());
     }
 }

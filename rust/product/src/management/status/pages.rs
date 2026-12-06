@@ -136,14 +136,10 @@ impl Pages {
     }
 
     fn continuation(&self, index: usize) -> String {
-        let prefix = if self.selector.is_empty() {
-            String::new()
-        } else {
-            format!("{}&", self.selector)
-        };
+        // Normalized queries always include the site or at least one port.
         scoped(
             SNAPSHOT,
-            &format!("{prefix}cursor={}&page={index}", self.id),
+            &format!("{}&cursor={}&page={index}", self.selector, self.id),
         )
     }
 }
@@ -175,4 +171,66 @@ fn map_at<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Stri
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .expect("disjoint public record keys")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::query::{Query, Topic};
+    use super::*;
+
+    #[test]
+    fn snapshots_enforce_both_individual_row_and_total_capture_budgets() {
+        let port = "361c602c-7664-4600-990d-6bd6cae4b32c".parse().unwrap();
+        let capture = || {
+            Capture::fixture(
+                port,
+                Stamp {
+                    utc: None,
+                    monotonic_ms: 0,
+                },
+            )
+        };
+        let selection = Query::parse(None, false).unwrap().selection;
+        let add = |capture: &mut Capture, index: usize, value: &Arc<Value>| {
+            let name = index.to_string();
+            let key = RecordKey::new(
+                Owner::Site,
+                Some(Topic::Diagnostics),
+                &["diagnostics", &name],
+                "diagnostic",
+                name.clone(),
+                None,
+            );
+            capture.records.insert(key, Arc::clone(value));
+        };
+
+        let mut oversized = capture();
+        add(
+            &mut oversized,
+            0,
+            &Arc::new(json!({"text": "x".repeat(PAGE_BYTES)})),
+        );
+        assert!(matches!(
+            Pages::new(Arc::new(oversized), selection.clone(), port),
+            Err(Fault::TooLarge)
+        ));
+
+        let chunk = Arc::new(json!({"text": "x".repeat(PAGE_BYTES - 128)}));
+        let mut paged = capture();
+        add(&mut paged, 0, &chunk);
+        assert_eq!(
+            Pages::new(Arc::new(paged), selection.clone(), port)
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut oversized = capture();
+        for index in 0..=CAPTURE_BYTES / PAGE_BYTES {
+            add(&mut oversized, index, &chunk);
+        }
+        assert!(matches!(
+            Pages::new(Arc::new(oversized), selection, port),
+            Err(Fault::TooLarge)
+        ));
+    }
 }
