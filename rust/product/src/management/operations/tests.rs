@@ -250,3 +250,90 @@ fn ordinary_draft_validation_keeps_canonical_unique_targets_and_bounded_metadata
         Err(Fault::Invalid)
     );
 }
+
+#[test]
+fn configuration_submissions_require_revision_and_restore_snapshot() {
+    let fingerprint = "ab".repeat(32);
+    let apply = json!({
+        "action":{"action":"apply_configuration"}, "desired_etag":"revision-1"
+    });
+    let reload = json!({
+        "action":{"action":"reload_configuration"}, "desired_etag":"revision-1",
+        "working_fingerprint":fingerprint
+    });
+    let restore = json!({
+        "action":{"action":"restore_configuration"}, "desired_etag":"revision-1",
+        "working_fingerprint":fingerprint, "restore":"last_known_good"
+    });
+    for body in [&apply, &reload, &restore] {
+        assert_eq!(validate(body, "fixture", true), Ok(()), "{body}");
+    }
+    assert_eq!(validate(&reload, HOST_RELOAD, true), Ok(()));
+    assert_eq!(validate(&reload, HOST_RELOAD, false), Err(Fault::Forbidden));
+    assert_eq!(validate(&apply, HOST_RELOAD, true), Err(Fault::Forbidden));
+
+    for (body, field) in [
+        (&apply, "desired_etag"),
+        (&reload, "working_fingerprint"),
+        (&restore, "restore"),
+    ] {
+        let mut draft = body.clone();
+        draft.as_object_mut().unwrap().remove(field);
+        assert_eq!(validate(&draft, "fixture", false), Ok(()), "{draft}");
+        assert_eq!(
+            validate(&draft, "fixture", true),
+            Err(Fault::Invalid),
+            "{draft}"
+        );
+    }
+
+    let mut wrong_snapshot = apply.clone();
+    wrong_snapshot["working_fingerprint"] = restore["working_fingerprint"].clone();
+    assert_eq!(
+        validate(&wrong_snapshot, "fixture", true),
+        Err(Fault::Invalid)
+    );
+    let mut targeted_reload = reload.clone();
+    targeted_reload["targets"] = json!([TARGET]);
+    assert_eq!(
+        validate(&targeted_reload, "fixture", true),
+        Err(Fault::Invalid)
+    );
+    let mut wrong_restore = reload;
+    wrong_restore["restore"] = json!("desired");
+    assert_eq!(
+        validate(&wrong_restore, "fixture", true),
+        Err(Fault::Invalid)
+    );
+}
+
+#[test]
+fn radio_maintenance_submissions_require_an_active_revision_and_target() {
+    let complete = json!({
+        "action":{"action":"radio_maintenance","operation":"get_mixer","target":"receive"},
+        "targets":[TARGET], "expected_active_revision":"revision-1",
+        "maintenance_lease":"/maintenance/fixture/"
+    });
+    assert_eq!(validate(&complete, "fixture", true), Ok(()));
+    for (field, value) in [
+        ("targets", json!([])),
+        ("maintenance_lease", json!("maintenance/fixture/")),
+        ("desired_etag", json!("revision-1")),
+        ("restore", json!("unsupported")),
+    ] {
+        let mut invalid = complete.clone();
+        invalid[field] = value;
+        assert_eq!(
+            validate(&invalid, "fixture", true),
+            Err(Fault::Invalid),
+            "{invalid}"
+        );
+    }
+    let mut draft = complete;
+    draft
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_active_revision");
+    assert_eq!(validate(&draft, "fixture", false), Ok(()));
+    assert_eq!(validate(&draft, "fixture", true), Err(Fault::Invalid));
+}
