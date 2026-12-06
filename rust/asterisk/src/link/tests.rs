@@ -397,11 +397,18 @@ unsafe extern "C" fn ast_request_and_dial(
     _name: *const std::ffi::c_char,
 ) -> *mut crate::bindings::ast_channel {
     assert_eq!(unsafe { std::ffi::CStr::from_ptr(kind) }, c"IAX2");
-    assert_eq!(
-        unsafe { std::ffi::CStr::from_ptr(destination) },
-        c"radio@host/200"
-    );
-    assert_eq!(unsafe { std::ffi::CStr::from_ptr(local) }, c"100");
+    let destination = unsafe { std::ffi::CStr::from_ptr(destination) }.to_bytes();
+    let local = unsafe { std::ffi::CStr::from_ptr(local) }.to_bytes();
+    crate::fixture::host(|state| {
+        let (expected_destination, expected_local) = state
+            .dial_target
+            .as_ref()
+            .map_or(("radio@host/200", "100"), |(destination, local)| {
+                (destination.as_str(), local.as_str())
+            });
+        assert_eq!(destination, expected_destination.as_bytes());
+        assert_eq!(local, expected_local.as_bytes());
+    });
     assert!((1..=20000).contains(&timeout));
     if crate::fixture::host(|state| state.failure == 39) {
         // Exercise the real shared dial deadline after one call consumes its allowance.

@@ -535,7 +535,8 @@ mod policy_tests {
             })
         };
 
-        let first = prepare(0, 1, &account(&incumbent, 1000, 1));
+        let original = account(&incumbent, 1000, 1);
+        let first = prepare(0, 1, &original);
         assert_eq!(apply(first, &incumbent, true), 0);
         assert_eq!(finish(first, 2), 0);
         assert_eq!(finish(first, 4), 0);
@@ -590,6 +591,112 @@ mod policy_tests {
         assert_eq!(finish(retry, 4), 0);
         assert!(host.asl_incoming("1000").is_none());
         assert!(host.asl_incoming("1200").is_some());
+        check_originate_retirement(&host, &original.id, &next.id, &replacement);
+    }
+
+    fn check_originate_retirement(
+        host: &HostServicesOwner,
+        previous: &abi::rptadv_asl_identity_v1,
+        selected: &abi::rptadv_asl_identity_v1,
+        replacement: &UdpSocket,
+    ) {
+        enum AfterNegotiation<'a> {
+            Keep,
+            Cancel,
+            Retire(&'a HostServicesOwner, &'a Cell<Option<bool>>),
+        }
+
+        unsafe extern "C" fn current(context: *mut c_void) -> u32 {
+            // SAFETY: the originate call synchronously borrows the retained permit.
+            let action = unsafe { &*context.cast::<AfterNegotiation<'_>>() };
+            let negotiated = crate::fixture::host(|state| !state.write_rates.is_empty());
+            if !negotiated {
+                return 1;
+            }
+            match action {
+                AfterNegotiation::Keep => 1,
+                AfterNegotiation::Cancel => 0,
+                AfterNegotiation::Retire(host, ready) => {
+                    ready.set(Some(host.close_asl_ingress()));
+                    1
+                }
+            }
+        }
+
+        let endpoint = replacement.local_addr().unwrap().to_string();
+        let bytes = |value: &str| abi::rptadv_peer_bytes_v1 {
+            data: value.as_ptr(),
+            length: value.len(),
+        };
+        let dial = |id, action: &AfterNegotiation<'_>| {
+            crate::fixture::host(|state| state.write_rates.clear());
+            let mut raw = ptr::null_mut();
+            // SAFETY: the call borrows live identity, route and callback state synchronously.
+            let code = unsafe {
+                OPERATIONS.originate.unwrap()(
+                    host.descriptor().context,
+                    id,
+                    bytes("2000"),
+                    bytes(&endpoint),
+                    960,
+                    Some(current),
+                    ptr::from_ref(action).cast_mut().cast(),
+                    &mut raw,
+                )
+            };
+            // SAFETY: a non-null result transfers one unique Asterisk peer wrapper.
+            let peer = (!raw.is_null()).then(|| unsafe { Box::from_raw(raw.cast::<PeerHandle>()) });
+            (code, peer)
+        };
+        let refused = |(code, peer): (i32, Option<Box<PeerHandle>>)| {
+            assert_eq!(code, -1);
+            assert!(peer.is_none());
+            crate::fixture::host(|state| state.clean());
+        };
+
+        crate::fixture::host(|state| {
+            state.dial_target = Some((format!("radio@{endpoint}/2000"), "1200".into()));
+            state.native = 3;
+        });
+        refused(dial(previous, &AfterNegotiation::Keep));
+        crate::fixture::host(|state| {
+            assert!(state.write_rates.is_empty());
+            state.failure = 20;
+        });
+        refused(dial(selected, &AfterNegotiation::Keep));
+        crate::fixture::host(|state| {
+            assert!(state.write_rates.is_empty());
+            state.failure = 0;
+        });
+        refused(dial(selected, &AfterNegotiation::Cancel));
+        crate::fixture::host(|state| assert_eq!(state.write_rates.len(), 1));
+
+        let (code, peer) = dial(selected, &AfterNegotiation::Keep);
+        assert_eq!(code, 0);
+        let peer = peer.unwrap();
+        let PeerHandle::Iax(call) = peer.as_ref() else {
+            panic!("expected negotiated IAX peer");
+        };
+        assert_eq!(
+            (call.local.as_str(), call.remote.as_str()),
+            ("1200", "2000")
+        );
+        assert_eq!(call.io.rate(), 8_000);
+        drop(peer);
+        crate::fixture::host(|state| state.clean());
+
+        let ready = Cell::new(None);
+        refused(dial(selected, &AfterNegotiation::Retire(host, &ready)));
+        assert_eq!(ready.get(), Some(false));
+        assert!(host.asl_incoming("1200").is_none());
+        let until = Instant::now() + Duration::from_secs(5);
+        while !host.close_asl_ingress() {
+            assert!(
+                Instant::now() < until,
+                "retired dial did not release its admission"
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[test]
