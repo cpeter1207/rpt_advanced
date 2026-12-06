@@ -837,6 +837,126 @@ fn signal_bindings_ignore_unneeded_input_pins_and_require_owned_encoder_outputs(
 }
 
 #[test]
+fn external_ctcss_encoder_cannot_share_the_serial_ptt_line() {
+    for (encoder_pin, compatible) in [("DTR", true), ("RTS", false)] {
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({"serial":{"device":"/dev/serial/by-id/fixture"}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({
+                        "ptt":{"source":"serial","pin":["RTS"]},
+                        "ctcss":{"enabled":true,"source":"external",
+                            "output":{"source":"serial","pin":[encoder_pin]}}
+                    })),
+                ),
+            ],
+            |candidate| {
+                let result = candidate.resolve_radio_profiles();
+                if compatible {
+                    let profiles = result.unwrap();
+                    assert!(profiles.warnings().is_empty());
+                    let tx = &profiles.port(id(2)).unwrap().signals.tx;
+                    assert!(tx.ctcss.enabled);
+                    assert_eq!(tx.ptt.serial_pins().collect::<Vec<_>>(), ["RTS"]);
+                    assert_eq!(
+                        tx.ctcss
+                            .output
+                            .as_ref()
+                            .unwrap()
+                            .serial_pins()
+                            .collect::<Vec<_>>(),
+                        ["DTR"]
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().field, "pin");
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn external_ctcss_encoder_respects_parallel_output_idle_polarity() {
+    use rpt_advanced_core::config::resources::profiles::radio::ParallelOutput;
+
+    for (outputs, compatible) in [
+        (json!({}), true),
+        (json!({"5":"out1"}), true),
+        (json!({"5":"out0"}), false),
+    ] {
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({"parallel":{"outputs":outputs}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ctcss":{"enabled":true,"source":"external",
+                        "output":{"source":"parallel","pin":[5],"inverted":true}}})),
+                ),
+            ],
+            |candidate| {
+                let result = candidate.resolve_radio_profiles();
+                if compatible {
+                    let profiles = result.unwrap();
+                    assert!(profiles.warnings().is_empty());
+                    let port = profiles.port(id(2)).unwrap();
+                    assert!(port.signals.tx.ctcss.enabled);
+                    assert_eq!(port.interface.parallel.outputs[3], ParallelOutput::High);
+                } else {
+                    assert_eq!(result.unwrap_err().field, "pin");
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn external_ctcss_encoder_respects_radio_interface_output_and_clip_indicator() {
+    use rpt_advanced_core::config::resources::profiles::radio::GpioMode;
+
+    for (gpio, compatible) in [
+        (json!({}), true),
+        (json!({"pins":{"1":"out1"}}), true),
+        (json!({"pins":{"1":"out0"}}), false),
+        (json!({"pins":{"1":"out1"},"clip_led_pin":1}), false),
+    ] {
+        with_port(
+            &[
+                (true, Kind::Interface, Some(json!({"gpio":gpio}))),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ctcss":{"enabled":true,"source":"external",
+                        "output":{"source":"radio_interface_gpio","pin":[1],"inverted":true}}})),
+                ),
+            ],
+            |candidate| {
+                let result = candidate.resolve_radio_profiles();
+                if compatible {
+                    let profiles = result.unwrap();
+                    assert!(profiles.warnings().is_empty());
+                    let port = profiles.port(id(2)).unwrap();
+                    assert!(port.signals.tx.ctcss.enabled);
+                    assert_eq!(port.interface.gpio.pins[0], GpioMode::High);
+                } else {
+                    assert_eq!(result.unwrap_err().field, "pin");
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn non_sphusb_ptt_and_custom_tone_pins_preserve_dsp_inversion_rules() {
     use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::SignalSource};
 
