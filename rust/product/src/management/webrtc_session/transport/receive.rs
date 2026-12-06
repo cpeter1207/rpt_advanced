@@ -788,6 +788,101 @@ mod tests {
         assert!(receiver.deadline().is_none());
     }
 
+    #[tokio::test]
+    async fn sender_clock_anchor_qualifies_lease_until_expiry_or_source_change() {
+        use super::super::playout_tests::{connected_audio, test_provider};
+        use webrtc::channel::TimeBasis;
+
+        let (mut station, _browser, _) = connected_audio().await;
+        let (mut receiver, key) = test_receiver(&test_provider());
+        let (_, egress) = LinkAudioQueue::new(PACKET_FRAMES as usize, 2)
+            .unwrap()
+            .into_endpoints();
+        let endpoint = Endpoint::for_playout_test(Arc::new(SourceClock::default()), egress);
+        let now = Instant::now();
+        let request = Control::RequestTalk {
+            ice_generation: Coordinate(key.ice_generation),
+        }
+        .encode()
+        .unwrap();
+        receiver
+            .control(&request, &endpoint, &mut station, now)
+            .unwrap();
+        let grant = Coordinate(receiver.talk.as_ref().unwrap().id);
+        let lease = Lease {
+            grant,
+            epoch: grant,
+            sequence: Coordinate(1),
+            start: Coordinate(96_000),
+            end: Coordinate(96_960),
+        };
+        let renew = |receiver: &mut Receiver, lease: Lease, at| {
+            receiver
+                .timing(&lease.encode().unwrap(), &endpoint, at)
+                .unwrap();
+        };
+        renew(&mut receiver, lease, now);
+        assert_eq!(receiver.deadline(), Some(now + INITIAL_KEY_WAIT));
+
+        let reference = Reference {
+            binding: receiver.binding.clone(),
+            ssrc: 33,
+            epoch: grant,
+            source_generation: Coordinate(key.ice_generation),
+            source_sample: lease.start,
+            rtp_timestamp: lease.start,
+            time_basis: Some(TimeBasis::SessionMonotonic),
+            time_ns: Some(Coordinate(2_000_000_000)),
+            uncertainty_ns: Some(Coordinate(50_000)),
+        };
+        let mut anchor = |receiver: &mut Receiver, reference: Reference, at| {
+            let message = Control::Anchor { reference }.encode().unwrap();
+            receiver
+                .control(&message, &endpoint, &mut station, at)
+                .unwrap();
+        };
+        anchor(&mut receiver, reference.clone(), now);
+        anchor(&mut receiver, reference.clone(), now);
+        assert_eq!(
+            receiver.talk.as_ref().unwrap().reference,
+            Some(reference.clone())
+        );
+        for end in [
+            lease.start,
+            Coordinate(lease.start.0 + u64::from(CLOCK_HZ) + 1),
+        ] {
+            renew(&mut receiver, Lease { end, ..lease }, now);
+            assert_eq!(receiver.deadline(), Some(now + INITIAL_KEY_WAIT));
+        }
+        renew(&mut receiver, lease, now);
+        let expiry = now + KEY_LIFETIME;
+        assert_eq!(receiver.deadline(), Some(expiry));
+        let later = now + Duration::from_millis(20);
+        renew(&mut receiver, lease, later);
+        assert_eq!(receiver.deadline(), Some(expiry));
+
+        anchor(
+            &mut receiver,
+            Reference {
+                ssrc: 34,
+                ..reference
+            },
+            later,
+        );
+        assert_eq!(receiver.deadline(), None);
+        assert_eq!(receiver.keys.key(), Some(false));
+
+        receiver
+            .control(&request, &endpoint, &mut station, later)
+            .unwrap();
+        assert_eq!(receiver.deadline(), Some(later + INITIAL_KEY_WAIT));
+        receiver
+            .expire(later + INITIAL_KEY_WAIT, &endpoint)
+            .unwrap();
+        assert_eq!(receiver.deadline(), None);
+        assert_eq!(receiver.keys.key(), Some(false));
+    }
+
     #[test]
     fn observations_follow_the_exact_capture_lease_and_latest_window() {
         let (mut receiver, key) = test_receiver(&super::super::playout_tests::test_provider());

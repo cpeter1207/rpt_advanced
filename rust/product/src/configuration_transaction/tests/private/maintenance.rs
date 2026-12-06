@@ -685,12 +685,19 @@ fn fix1_restore_plan_cannot_cross_trusted_store_uuid() {
     let b = Fixture(path);
     let store = WorkingFiles::provision(&b.0, id.parse().unwrap()).unwrap();
     let g = store.try_edit().unwrap();
-    assert!(
-        Maintenance::new(&g, id.parse().unwrap(), LIMITS)
-            .restore(store.provisioning_writer_lease().unwrap(), &plan)
-            .is_err(),
-        "restore accepted a plan prepared for a different trusted store UUID"
+    let lease = store.provisioning_writer_lease().unwrap();
+    let m = Maintenance::new(&g, id.parse().unwrap(), LIMITS);
+    let working = digest(&Transaction::new(&g, LIMITS).inventory().unwrap());
+    let backup = fix1_capture(&source);
+    assert_eq!(
+        m.prepare_restore(lease, backup, None, working, &key).err(),
+        Some(MaintenanceError::InvalidGraph)
     );
+    assert_eq!(
+        fix1_capture(&source).write_to(&g, lease),
+        Err(MaintenanceError::Conflict)
+    );
+    assert_eq!(m.restore(lease, &plan), Err(MaintenanceError::Conflict));
     assert!(g.read_state(10000).unwrap().is_none());
     assert!(g.discover_artifacts(LIMITS).unwrap().is_empty());
 }
@@ -987,6 +994,152 @@ fn rotation_preserves_distinct_retained_history() {
     assert_ne!(rotated_history.manifest, history.manifest);
     assert!(after.required_keys().contains(&old));
     assert!(after.required_keys().contains(&new));
+}
+
+#[test]
+fn rotation_rechecks_working_directories_and_retained_roots() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "rotation_rechecks_working_directories_and_retained_roots"
+    )) {
+        return;
+    }
+    let (fixture, store) = fix1_private();
+    let guard = store.try_edit().unwrap();
+    let lease = store.provisioning_writer_lease().unwrap();
+    let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+    let old_key = KeyId::new("example").unwrap();
+    let new_key = KeyId::new("alternate").unwrap();
+    let history =
+        crate::configuration_transaction::tests::maintenance::fix1_orphan(&guard, "history");
+    let before = maintenance.capture().unwrap();
+    let plan = maintenance
+        .prepare_rotation(lease, &old_key, &new_key)
+        .unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let working = tx.inventory().unwrap();
+    let persisted = || {
+        (
+            guard.read_state(LIMITS.max_file_bytes).unwrap(),
+            guard.read_maintenance(LIMITS.max_total_bytes).unwrap(),
+            guard.discover_artifacts(LIMITS).unwrap(),
+        )
+    };
+    let saved = persisted();
+
+    let directory = fixture.0.join("working/ports");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let changed = tx.inventory().unwrap();
+    assert_eq!(digest(&changed), digest(&working));
+    assert_ne!(changed.directories(), working.directories());
+    assert_eq!(
+        maintenance.rotate(lease, &plan),
+        Err(MaintenanceError::ExternalEdit)
+    );
+    assert!(directory.is_dir());
+    assert_eq!(persisted(), saved);
+    fs::remove_dir(&directory).unwrap();
+
+    maintenance
+        .retain(
+            lease,
+            before.digest(),
+            std::slice::from_ref(&history),
+            &old_key,
+        )
+        .unwrap();
+    let retained = maintenance.capture().unwrap();
+    let pinned = persisted();
+    assert_ne!(retained.digest(), before.digest());
+    assert_eq!(
+        maintenance.rotate(lease, &plan),
+        Err(MaintenanceError::Conflict)
+    );
+    assert_eq!(persisted(), pinned);
+
+    let plan = maintenance
+        .prepare_rotation(lease, &old_key, &new_key)
+        .unwrap();
+    maintenance.rotate(lease, &plan).unwrap();
+    let rotated = maintenance.capture().unwrap();
+    assert_eq!(
+        rotated.state().desired.revision,
+        retained.state().desired.revision
+    );
+    assert_ne!(
+        rotated.state().desired.manifest,
+        retained.state().desired.manifest
+    );
+    assert!(rotated.state().retained_recovery.contains(&history));
+    assert!(rotated.required_keys().contains(&new_key));
+    assert_eq!(digest(&tx.inventory().unwrap()), digest(&working));
+}
+
+#[test]
+fn retention_and_rotation_respect_distinct_history_limits() {
+    use rpt_advanced_core::config::resources::state::MAX_RETAINED_RECOVERY;
+
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "retention_and_rotation_respect_distinct_history_limits"
+    )) {
+        return;
+    }
+    let (_fixture, store) = fix1_public("selected");
+    let guard = store.try_edit().unwrap();
+    let lease = store.provisioning_writer_lease().unwrap();
+    let id = STORE.parse().unwrap();
+    let maintenance = Maintenance::new(&guard, id, LIMITS);
+    let old_key = KeyId::new("example").unwrap();
+    let new_key = KeyId::new("alternate").unwrap();
+    let history = (0..MAX_RETAINED_RECOVERY / 2)
+        .map(|i| {
+            crate::configuration_transaction::tests::maintenance::fix1_orphan(
+                &guard,
+                &format!("history-{i}"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let before = maintenance.capture().unwrap();
+    let mut next = before.state().clone();
+    next.retained_recovery.clone_from(&history);
+    let narrowed = CaptureLimits {
+        max_file_bytes: next.encode().unwrap().len() as u64 - 1,
+        ..LIMITS
+    };
+    let inventory = guard.discover_artifacts(LIMITS).unwrap();
+    let receipt = || guard.read_maintenance(LIMITS.max_total_bytes).unwrap();
+
+    assert_eq!(
+        Maintenance::new(&guard, id, narrowed).retain(lease, before.digest(), &history, &old_key),
+        Err(MaintenanceError::Limits)
+    );
+    assert_eq!(maintenance.capture().unwrap().digest(), before.digest());
+    assert!(receipt().is_none());
+    assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+
+    maintenance
+        .retain(lease, before.digest(), &history, &old_key)
+        .unwrap();
+    let retained = maintenance.capture().unwrap();
+    let pinned = receipt();
+    assert_eq!(retained.state(), &next);
+    assert_eq!(
+        maintenance.retain(lease, before.digest(), &[], &old_key),
+        Err(MaintenanceError::Conflict)
+    );
+    assert_eq!(
+        maintenance
+            .prepare_rotation(lease, &old_key, &new_key)
+            .err(),
+        Some(MaintenanceError::Limits)
+    );
+    assert_eq!(maintenance.capture().unwrap().digest(), retained.digest());
+    assert_eq!(receipt(), pinned);
+    assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
 }
 
 #[test]

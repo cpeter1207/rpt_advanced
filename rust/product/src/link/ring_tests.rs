@@ -50,6 +50,40 @@ fn timed_consumer_rejects_failed_or_malformed_provider_results() {
 }
 
 #[test]
+fn tone_origin_waits_for_control_to_reclaim_the_finished_source() {
+    let first = PeerSignals::new();
+    let second = PeerSignals::new();
+    let (mut publish, next) = rtrb::RingBuffer::new(3);
+    let (retired, mut reclaim) = rtrb::RingBuffer::new(1);
+    let mut markers = MarkerReader {
+        next,
+        retired,
+        current: None,
+    };
+    for (start, origin) in [
+        (5, None),
+        (10, first.reply_target().regeneration_origin()),
+        (20, second.reply_target().regeneration_origin()),
+    ] {
+        assert!(publish.push(OriginMarker { start, origin }).is_ok());
+    }
+    assert!(!markers.permits(4));
+    assert!(markers.permits(5));
+    assert!(markers.permits(10));
+    assert!(!markers.permits(20));
+    assert_eq!(
+        markers.current.as_ref().map(|marker| marker.start),
+        Some(10)
+    );
+
+    assert_eq!(reclaim.pop().unwrap().start, 5);
+    assert!(markers.permits(20));
+    assert_eq!(reclaim.pop().unwrap().start, 10);
+    second.end();
+    assert!(!markers.permits(21));
+}
+
+#[test]
 fn tagged_source_muting_follows_finite_resets_without_becoming_loss_or_plc() {
     let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Echo).unwrap();
     for (start, interval_only, current_mute, expected_audible) in [

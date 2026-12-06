@@ -2188,6 +2188,41 @@ fn pagination(
 #[cfg(test)]
 mod request_validation_tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn host_reload_releases_admission_when_its_worker_cannot_accept_work() {
+        let (writer, requests) = mpsc::sync_channel(1);
+        let writer = Arc::new(writer);
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut reload = HostReload {
+            writer: Arc::downgrade(&writer),
+            busy: Arc::clone(&busy),
+            receipt: None,
+        };
+        assert_eq!(reload.poll(), Ok(true));
+
+        assert_eq!(reload.begin(), Ok(()));
+        assert_eq!(reload.begin(), Err(Fault::Conflict));
+        assert_eq!(reload.poll(), Ok(false));
+        let WriteRequest::HostReload(receipt) = requests.try_recv().unwrap() else {
+            panic!("expected a host reload request");
+        };
+        busy.store(false, Ordering::Release);
+        receipt.send(Err(Fault::Storage)).unwrap();
+        assert_eq!(reload.poll(), Err(Fault::Storage));
+        assert_eq!(reload.poll(), Ok(true));
+
+        assert_eq!(reload.begin(), Ok(()));
+        drop(requests);
+        assert_eq!(reload.poll(), Err(Fault::DurabilityUnknown));
+        busy.store(false, Ordering::Release);
+        assert_eq!(reload.begin(), Err(Fault::Unavailable));
+        assert!(!busy.load(Ordering::Acquire));
+        assert_eq!(reload.poll(), Ok(true));
+        drop(writer);
+        assert_eq!(reload.begin(), Err(Fault::Unavailable));
+    }
 
     #[test]
     fn configuration_faults_preserve_distinct_recovery_states() {
