@@ -35,7 +35,7 @@ fn browser_audio_offer(direction: webrtc::Direction) -> (Rtc, Mid, SdpOffer, Sdp
     (browser, mid, offer, pending)
 }
 
-async fn connected_audio() -> (UdpDriver, UdpDriver, Mid) {
+pub(super) async fn connected_audio() -> (UdpDriver, UdpDriver, Mid) {
     let (mut browser, mid, offer, pending) = browser_audio_offer(webrtc::Direction::SendRecv);
     let (station, answer) = webrtc::accept_offer(Instant::now(), offer).unwrap();
     browser.sdp_api().accept_answer(pending, answer).unwrap();

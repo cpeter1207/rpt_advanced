@@ -607,10 +607,15 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webrtc::quality::{Measurement, Quantity};
+    use crate::link::source_clock::SourceClock;
+    use rpt_advanced_core::audio::LinkAudioQueue;
+    use webrtc::{
+        RtpWrite, SeqNo,
+        opus::PACKET_FRAMES,
+        quality::{Measurement, Quantity},
+    };
 
-    #[test]
-    fn observations_follow_the_exact_capture_lease_and_latest_window() {
+    fn test_receiver(provider: &OpusProvider) -> (Receiver, WorkKey) {
         let key = WorkKey {
             session: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
             port: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
@@ -633,15 +638,161 @@ mod tests {
             JitterProvider::load(&Path::new(env!("RPT_ADVANCED_LIBDIR")).join(JITTER_LIBRARY_NAME))
         }
         .unwrap();
-        let mut receiver = Receiver::new(
-            &super::super::playout_tests::test_provider(),
-            &jitter,
+        (
+            Receiver::new(provider, &jitter, key, binding, observation, Arc::default()).unwrap(),
             key,
-            binding,
-            observation.clone(),
-            Arc::default(),
         )
-        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn opus_concealment_waits_for_original_audio_and_then_counts_as_a_gap() {
+        use super::super::playout_tests::{connected_audio, test_provider};
+
+        const RTP_START: u32 = 96_000;
+        let frames = u64::from(PACKET_FRAMES);
+        let (mut station, mut browser, mid) = connected_audio().await;
+        let payload = station.opus_payload(mid).unwrap();
+        let provider = test_provider();
+        let (mut receiver, key) = test_receiver(&provider);
+        let mut encoder = provider.encoder().unwrap();
+        let mut encoded = vec![0; provider.encoder_bytes()];
+        let pcm: Vec<_> = (0..PACKET_FRAMES)
+            .map(|i| (i as f32 * 0.13).sin() * 0.2)
+            .collect();
+        let (_, egress) = LinkAudioQueue::new(PACKET_FRAMES as usize, 2)
+            .unwrap()
+            .into_endpoints();
+        let mut endpoint = Endpoint::for_playout_test(Arc::new(SourceClock::default()), egress);
+
+        receiver
+            .control(
+                &Control::RequestObservedTalk {
+                    ice_generation: Coordinate(key.ice_generation),
+                }
+                .encode()
+                .unwrap(),
+                &endpoint,
+                &mut station,
+                Instant::now(),
+            )
+            .unwrap();
+        let grant = Coordinate(receiver.talk.as_ref().unwrap().id);
+        let mut lease = Lease {
+            grant,
+            epoch: grant,
+            sequence: Coordinate(0),
+            start: Coordinate(u64::from(RTP_START) + frames),
+            end: Coordinate(u64::from(RTP_START) + 5 * frames),
+        };
+        let mut renew = |receiver: &mut Receiver, endpoint: &Endpoint, now| {
+            lease.sequence.0 += 1;
+            receiver
+                .timing(&lease.encode().unwrap(), endpoint, now)
+                .unwrap();
+        };
+        let phases = [
+            (false, None, 0), // The first packet establishes the observed RTP reference.
+            (true, None, 0),
+            (false, Some(frames), 1),
+            (true, Some(2 * frames), 1),
+            (false, Some(3 * frames), 2),
+        ];
+        for (index, (concealed, expected_writer, pcm_publications)) in (0_u64..).zip(phases) {
+            let start = RTP_START + u32::try_from(index * frames).unwrap();
+            let bytes = if concealed {
+                // This valid 20 ms TOC-only Opus packet asks the decoder to conceal the unit.
+                vec![0xf8]
+            } else {
+                let result = encoder.encode(&pcm, &mut encoded, false).unwrap();
+                assert_eq!(result.packet_frames, PACKET_FRAMES);
+                encoded[..result.encoded_bytes].to_vec()
+            };
+            if index != 0 {
+                renew(&mut receiver, &endpoint, Instant::now());
+            }
+            let ssrc = browser
+                .write_rtp(
+                    mid,
+                    RtpWrite::new(
+                        payload,
+                        SeqNo::from(103 + index),
+                        start,
+                        Instant::now(),
+                        bytes,
+                    ),
+                )
+                .unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        event = browser.next_event() => { event.unwrap(); }
+                        event = station.next_event() => {
+                            if let Event::RtpPacket(packet) = event.unwrap() {
+                                break packet;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the test coding unit reached the negotiated receiver");
+            assert_eq!((packet.header.ssrc, packet.header.timestamp), (ssrc, start));
+            receiver
+                .packet(&packet, &mut station, payload, &endpoint, Instant::now())
+                .unwrap();
+            if index == 0 {
+                let reference = receiver.talk.as_ref().unwrap().reference.as_ref().unwrap();
+                assert_eq!(
+                    (reference.ssrc, reference.rtp_timestamp.0),
+                    (*ssrc, u64::from(start))
+                );
+            } else {
+                let end = u64::from(start) + frames;
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut playout = interval(Duration::from_millis(4));
+                    while receiver.last_timestamp_end != Some(end) {
+                        playout.tick().await;
+                        let now = Instant::now();
+                        renew(&mut receiver, &endpoint, now);
+                        receiver.tick(now, &mut endpoint).unwrap();
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("receiver did not play RTP unit at {start}"));
+            }
+            assert_eq!(
+                receiver.writer_frame, expected_writer,
+                "RTP unit at {start}"
+            );
+            assert_eq!(endpoint.ingress.signals().pcm_epoch(), pcm_publications);
+            assert_eq!(
+                endpoint.ingress.signals().radio_keyed(),
+                expected_writer.is_some()
+            );
+        }
+        assert_eq!(receiver.keys.key(), Some(true));
+        receiver
+            .control(
+                &Control::ReleaseTalk {
+                    grant,
+                    epoch: grant,
+                }
+                .encode()
+                .unwrap(),
+                &endpoint,
+                &mut station,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(receiver.keys.key(), Some(false));
+        assert!(receiver.deadline().is_none());
+    }
+
+    #[test]
+    fn observations_follow_the_exact_capture_lease_and_latest_window() {
+        let (mut receiver, key) = test_receiver(&super::super::playout_tests::test_provider());
+        let observation = Arc::clone(&receiver.observation);
+        let binding = observation.lock().unwrap().binding;
         let now = Instant::now();
         let record = ReceiverQuality {
             binding: binding.to_string(),
