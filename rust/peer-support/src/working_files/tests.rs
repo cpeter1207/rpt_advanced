@@ -578,6 +578,105 @@ fn explicit_provisioning_and_guarded_pointer_replace_preserve_unexpected_data() 
 }
 
 #[test]
+fn immutable_inventory_and_removal_respect_caller_bounds() {
+    use super::immutable::{ArtifactLimits, InstallError, maintenance::ArtifactPath};
+
+    let fixture = Fixture::new();
+    for namespace in ["objects", "manifests", "journals", "private"] {
+        directory(&fixture.root.join(namespace));
+    }
+    let store = fixture.open();
+    let lease = store.try_writer_lease().unwrap();
+    let guard = store.try_edit().unwrap();
+    let bounds = CaptureLimits {
+        max_paths: 5,
+        max_path_bytes: 128,
+        ..LIMITS
+    };
+    let artifact_bounds = ArtifactLimits {
+        max_path_bytes: bounds.max_path_bytes,
+        max_file_bytes: bounds.max_file_bytes,
+    };
+    let shard = "objects/00000000-0000-0000-0000-000000000123";
+    let object = format!("{shard}/version-1.json");
+    let manifest = "manifests/current.json";
+    let provisioned = b"{\"name\":\"retired-profile\"}";
+    guard
+        .install_public_copy(&object, provisioned, artifact_bounds)
+        .unwrap();
+    guard
+        .install_public_copy(manifest, b"{\"objects\":[]}", artifact_bounds)
+        .unwrap();
+    let notes = [
+        fixture.root.join(shard).join("README.txt"),
+        fixture
+            .root
+            .join("manifests/retained-notes-before-offline-maintenance-snapshot-rotation.txt"),
+    ];
+    for note in &notes {
+        write(note, b"operator notes");
+    }
+
+    let expected = [manifest.to_owned(), object.clone()];
+    assert_eq!(guard.discover_artifacts(bounds).unwrap(), expected);
+    // Both unregistered notes count toward the inventory budget.
+    for limited in [
+        CaptureLimits {
+            max_paths: 2,
+            ..bounds
+        },
+        CaptureLimits {
+            max_paths: 4,
+            ..bounds
+        },
+        CaptureLimits {
+            max_path_bytes: shard.len(),
+            ..bounds
+        },
+        CaptureLimits {
+            max_path_bytes: object.len(),
+            ..bounds
+        },
+    ] {
+        assert!(matches!(
+            guard.discover_artifacts(limited),
+            Err(CaptureError::Limits)
+        ));
+    }
+
+    let captured = guard
+        .capture_artifact(ArtifactPath::parse(&object).unwrap(), artifact_bounds)
+        .unwrap();
+    assert_eq!(captured.bytes(), provisioned);
+    assert!(matches!(
+        guard.remove_artifact_checked(
+            &lease,
+            &object,
+            captured.sha256(),
+            ArtifactLimits {
+                max_path_bytes: object.len() - 1,
+                ..artifact_bounds
+            },
+            || panic!("over-budget removal must stop before rechecking the selection"),
+        ),
+        Err(InstallError::Limits)
+    ));
+    assert_eq!(guard.discover_artifacts(bounds).unwrap(), expected);
+    guard
+        .remove_artifact_checked(&lease, &object, captured.sha256(), artifact_bounds, || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        guard.discover_artifacts(bounds).unwrap(),
+        [manifest.to_owned()]
+    );
+    for note in notes {
+        assert_eq!(fs::read(note).unwrap(), b"operator notes");
+    }
+}
+
+#[test]
 fn manual_permanent_links_require_expected_record_and_store_writer() {
     use super::immutable::artifact_sha256;
 
