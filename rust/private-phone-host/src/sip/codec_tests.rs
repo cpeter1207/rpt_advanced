@@ -175,14 +175,8 @@ fn ilbc_distinguishes_native_recovery_from_fallback_and_bad_framing() {
         Ok(DecodeProvenance::Concealed)
     );
     assert_eq!(codec.decoded_spans()[0].frame_count, 240);
-    assert_eq!(
-        codec.conceal(240, &mut decoded),
-        Ok(DecodeProvenance::Concealed)
-    );
-    assert_eq!(
-        codec.conceal(160, &mut decoded),
-        Ok(DecodeProvenance::Missing)
-    );
+    assert_eq!(codec.conceal(240, &mut decoded), Ok(true));
+    assert_eq!(codec.conceal(160, &mut decoded), Ok(false));
     assert_eq!(
         codec.conceal(240, &mut decoded[..239]),
         Err(MediaError::Codec)

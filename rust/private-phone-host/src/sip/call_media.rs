@@ -123,7 +123,7 @@ struct Loss {
     count: usize,
     offset: usize,
     born: u64,
-    provenance: DecodeProvenance,
+    native_concealment: bool,
 }
 
 /// One pre-answer socket/offer, never an incoming receipt or a usable media handle.
@@ -794,27 +794,23 @@ impl Media {
         if self.loss.is_none() {
             let count = remaining.min(self.pcm.len());
             // The released provider decides native-unit support, including partial
-            // negotiated packets. Unsupported returns Missing without advancing PLC.
-            let provenance = self.codec.conceal(count as u32, &mut self.pcm[..count])?;
-            match provenance {
-                DecodeProvenance::Concealed => {
-                    self.native_plc_frames = self.native_plc_frames.saturating_add(count as u64)
-                }
-                DecodeProvenance::Missing => {
-                    self.fallback_frames = self.fallback_frames.saturating_add(count as u64)
-                }
-                DecodeProvenance::Original => return Err(MediaError::Codec),
+            // negotiated packets. Unsupported recovery leaves a gap and preserves PLC state.
+            let native_concealment = self.codec.conceal(count as u32, &mut self.pcm[..count])?;
+            if native_concealment {
+                self.native_plc_frames = self.native_plc_frames.saturating_add(count as u64);
+            } else {
+                self.fallback_frames = self.fallback_frames.saturating_add(count as u64);
             }
             self.loss = Some(Loss {
                 count,
                 offset: 0,
                 born,
-                provenance,
+                native_concealment,
             });
         }
         let loss = self.loss.as_mut().expect("prepared missing unit");
         let count = loss.count - loss.offset;
-        let accepted = if loss.provenance == DecodeProvenance::Concealed {
+        let accepted = if loss.native_concealment {
             let birth = abi::rptadv_source_birth_v1 {
                 struct_size: size_of::<abi::rptadv_source_birth_v1>() as u32,
                 abi_version: 1,
@@ -1097,6 +1093,73 @@ mod progress_tests {
         net::UdpSocket,
         time::{Duration, Instant},
     };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn partial_ilbc_loss_keeps_its_gap_until_the_consumer_accepts_it() {
+        #[derive(Default)]
+        struct Capture {
+            gaps: Vec<(u64, u32)>,
+            audio_offers: usize,
+            credit: u32,
+        }
+
+        unsafe extern "C" fn gap(context: *mut std::ffi::c_void, start: u64, frames: u32) -> u32 {
+            let capture = unsafe { &mut *context.cast::<Capture>() };
+            capture.gaps.push((start, frames));
+            capture.credit.min(frames)
+        }
+
+        unsafe extern "C" fn audio(
+            context: *mut std::ffi::c_void,
+            _: u64,
+            _: *const f32,
+            _: usize,
+            _: u32,
+            _: *const abi::rptadv_source_birth_v1,
+        ) -> usize {
+            let capture = unsafe { &mut *context.cast::<Capture>() };
+            capture.audio_offers += 1;
+            0
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = peer.local_addr().unwrap();
+        let catalog = Arc::new(super::super::codec::load_catalog().unwrap());
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let offer = Offer::new(remote, 74, catalog).await.unwrap();
+        let answer = MediaDescription {
+            remote,
+            codec: super::super::media::AudioProfile::Ilbc30,
+            receive_payload: 100,
+            send_payload: 100,
+            telephone_events: [None, None],
+        };
+        let mut media = offer
+            .accept_description(answer, jitter, [20, 40, 100])
+            .await
+            .unwrap();
+        // A partial loss after an original packet is smaller than the native 240-frame PLC unit.
+        media.last_birth = Some(1_000_000_000);
+        let mut capture = Capture::default();
+        let mut sink: abi::rptadv_peer_source_sink_v1 = unsafe { std::mem::zeroed() };
+        sink.context = std::ptr::from_mut(&mut capture).cast();
+        sink.host_clock_epoch = 1;
+        sink.audio_timed = Some(audio);
+        sink.gap = Some(gap);
+        for (credit, start, requested, accepted) in
+            [(0, 960, 160, 0), (40, 960, 160, 40), (160, 1000, 120, 120)]
+        {
+            capture.credit = credit;
+            assert_eq!(media.read_loss(&sink, start, requested), Ok(accepted));
+            assert_eq!(media.fallback_frames, 160);
+            assert_eq!(media.native_plc_frames, 0);
+        }
+        assert_eq!(capture.gaps, [(960, 160), (960, 160), (1000, 120)]);
+        assert_eq!(capture.audio_offers, 0);
+        assert!(media.loss.is_none());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn missing_ilbc_packet_preserves_timed_concealment_and_resumes_original_audio() {

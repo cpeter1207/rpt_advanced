@@ -70,8 +70,6 @@ pub enum DecodeProvenance {
     Original,
     /// NativeRecovered coding unit or explicit PLC; neither initiates speech.
     Concealed,
-    /// Native recovery supplied no PCM; use the existing fallback instead.
-    Missing,
 }
 
 /// One negotiated profile with independent encoder and decoder contexts.
@@ -384,21 +382,13 @@ impl AudioCodec {
     pub(crate) fn decoded_spans(&self) -> &[DecodeSpan] {
         &self.decode_spans[..self.decode_span_count]
     }
-    /// Request native PLC exactly once. Missing means the caller must use fallback.
-    pub fn conceal(
-        &mut self,
-        frames: u32,
-        pcm: &mut [f32],
-    ) -> Result<DecodeProvenance, MediaError> {
-        match self
-            .decoder
+    /// Request native PLC once. Report whether the provider supplied the full unit.
+    pub(super) fn conceal(&mut self, frames: u32, pcm: &mut [f32]) -> Result<bool, MediaError> {
+        // The codec client rejects partial recovery before returning.
+        self.decoder
             .conceal(frames, pcm)
-            .map_err(|_| MediaError::Codec)?
-        {
-            0 => Ok(DecodeProvenance::Missing),
-            // The codec client rejects partial recovery before returning.
-            _ => Ok(DecodeProvenance::Concealed),
-        }
+            .map(|recovered| recovered != 0)
+            .map_err(|_| MediaError::Codec)
     }
 }
 
