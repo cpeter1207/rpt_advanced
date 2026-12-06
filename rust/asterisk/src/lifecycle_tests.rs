@@ -740,11 +740,27 @@ fn frontend_phone_group_authenticates_and_withdraws_the_actual_sip_socket() {
 
 #[test]
 fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog() {
+    use std::sync::mpsc;
+
+    unsafe extern "C" fn notify_step(context: *mut c_void) -> i32 {
+        // SAFETY: the sender outlives the callback registration and its detach barrier.
+        let notify = unsafe { &*context.cast::<mpsc::SyncSender<()>>() };
+        let _ = notify.try_send(());
+        0
+    }
+
+    let (notify, stepped) = mpsc::sync_channel::<()>(1);
     let mut host = crate::services::HostServicesOwner::new();
     host.install_private(&DESCRIPTOR);
     let table = host.descriptor();
     let peer_info = table.peer_info.unwrap();
+    let attach = table.peer_step_attach.unwrap();
+    let set_deadline = table.peer_set_deadline.unwrap();
+    let wake = table.peer_step_wake.unwrap();
+    let stop = table.peer_step_stop.unwrap();
+    let detach = table.peer_step_detach.unwrap();
     let mut media = None;
+    let mut step_result = None;
     // SAFETY: both callback tables belong to the live frontend through confirmed shutdown.
     unsafe {
         test_phone_group::originate_and_release(
@@ -762,13 +778,36 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 };
                 media = Some((table.peer_rate.unwrap()(table.context, peer), established));
-                peer_info(table.context, peer, info.cast())
+                let info_result = peer_info(table.context, peer, info.cast());
+                let mut registration = ptr::null_mut();
+                let attached = attach(
+                    table.context,
+                    peer,
+                    Some(notify_step),
+                    ptr::from_ref(&notify).cast_mut().cast(),
+                    &mut registration,
+                );
+                let (scheduled, ran) = if registration.is_null() {
+                    (None, false)
+                } else {
+                    let scheduled = set_deadline(table.context, peer, 0);
+                    wake(table.context, registration);
+                    let ran = stepped
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .is_ok();
+                    stop(table.context, registration);
+                    detach(table.context, registration);
+                    (Some(scheduled), ran)
+                };
+                step_result = Some((attached, scheduled, ran));
+                info_result
             },
             table.peer_destroy.unwrap(),
             || host.private_stopped(),
         )
     };
     assert_eq!(media, Some((8000, 1)));
+    assert_eq!(step_result, Some((0, Some(0), true)));
 }
 
 #[test]
