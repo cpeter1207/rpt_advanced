@@ -1937,6 +1937,68 @@ fn active_tone_maps_keep_both_compatible_inherited_arrays_and_independent_siblin
 }
 
 #[test]
+fn port_tone_map_keeps_valid_encoder_values_when_decoder_keys_or_turnoff_values_are_unusable() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    for keys in [
+        json!([]),
+        json!(vec![100; 64]),
+        json!([100, 69.3]),
+        json!([100, 100]),
+    ] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::RxSignaling,
+                    Some(json!({"ctcss":{"enabled":true,"tones_hz":[100,103.5]}})),
+                ),
+                (
+                    false,
+                    Kind::TxSignaling,
+                    Some(json!({"ctcss":{"enabled":true,"tones_hz":[123,127.3],
+                "turnoff":{"phase_shift_degrees":150,"tail_tone_hz":50}}})),
+                ),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    Some(json!({"ctcss":{"tones_hz":keys}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ctcss":{"tones_hz":[114.8,114.8],
+                "turnoff":{"phase_shift_degrees":0,"tail_tone_hz":1e100,"timing":{"duration_ms":250}}}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let signals = &profiles.port(id(2)).unwrap().signals;
+                assert_eq!(signals.rx.ctcss.tones.ordered, [1000, 1035]);
+                assert_eq!(signals.tx.ctcss.tones.ordered, [1148, 1148]);
+                assert_eq!(signals.tx.ctcss.phase_shift_degrees, 150.0);
+                assert_eq!(signals.tx.ctcss.tail_tone_hz, 50.0);
+                assert_eq!(signals.tx.ctcss.duration_ms, 250);
+                assert_eq!(profiles.warnings().len(), 3);
+                for (owner, field) in [
+                    (5, "tones_hz"),
+                    (6, "phase_shift_degrees"),
+                    (6, "tail_tone_hz"),
+                ] {
+                    assert!(
+                        profiles
+                            .warnings()
+                            .iter()
+                            .any(|w| w.resource.id == id(owner)
+                                && w.warning == ResourceWarning::InvalidValue(field))
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn invalid_port_dcs_codes_keep_the_site_decoder_and_apply_valid_encoder_polarity() {
     use rpt_advanced_core::config::resources::{
         ResourceWarning, candidate::CandidateWarning, profiles::radio::DigitalCode,
