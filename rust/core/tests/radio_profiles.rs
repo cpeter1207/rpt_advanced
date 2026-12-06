@@ -1339,6 +1339,50 @@ fn hamlib_controls_keep_data_lossless_and_limits_use_integral_hz_and_milliwatts(
 }
 
 #[test]
+fn invalid_local_receive_limits_inherit_site_values_while_empty_transmit_ranges_clear() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    let site = json!({
+        "modes":["FM","AM"],
+        "rx_ranges_mhz":[[144,148],[420,450]],
+        "tx_ranges_mhz":[[144,148]]
+    });
+    for (modes, bad_range) in [
+        (json!([]), json!([146])),
+        (json!(["USB", "NFM"]), json!([0, 146])),
+        (json!(["USB", "USB"]), json!([148, 144])),
+    ] {
+        with_port(
+            &[
+                (false, Kind::Limits, Some(site.clone())),
+                (
+                    true,
+                    Kind::Limits,
+                    Some(json!({
+                        "modes":modes,"rx_ranges_mhz":[[145,146],bad_range],"tx_ranges_mhz":[]
+                    })),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let remote = &profiles.port(id(2)).unwrap().remote;
+                assert_eq!(remote.mode_names().collect::<Vec<_>>(), ["FM", "AM"]);
+                assert_eq!(
+                    remote.receive_ranges,
+                    [[144_000_000, 148_000_000], [420_000_000, 450_000_000]]
+                );
+                assert!(remote.transmit_ranges.is_empty());
+                assert_eq!(profiles.warnings().len(), 2);
+                for field in ["modes", "rx_ranges_mhz"] {
+                    assert!(profiles.warnings().iter().any(|w| w.resource.id == id(4)
+                        && w.warning == ResourceWarning::InvalidValue(field)));
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn parallel_control_preserves_saved_backends_and_projects_the_selected_device_and_model() {
     use rpt_advanced_core::config::resources::profiles::radio::{
         ParallelOutput::{High, Low, PushToTalk, Unassigned},
