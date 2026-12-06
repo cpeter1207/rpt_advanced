@@ -1671,6 +1671,69 @@ fn application_audio_requires_qualified_key_and_preserves_listen_only_mix_minus(
 }
 
 #[test]
+fn webrtc_ptt_holds_across_one_concealed_frame() {
+    const FRAME: usize = 960;
+    let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(1));
+    signals.publish_pcm();
+    signals.set_radio_keyed(true);
+    signals.set_webrtc_deadline(1_000_000_000);
+    let reply = signals.reply_target();
+    let (writer, _output) = LinkAudioQueue::new(FRAME, 64).unwrap().into_endpoints();
+    let talker = AudioPeer::for_application(
+        &reply,
+        true,
+        Arc::new(AtomicBool::new(true)),
+        FiniteInput {
+            signals,
+            samples: vec![0.125; 13 * FRAME].into(),
+        },
+        writer,
+        FRAME,
+    )
+    .unwrap();
+    let (mut graph, _dispatcher) = LinkAudio::new(vec![talker], FRAME).unwrap();
+    let (mut node, _control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut born_ns = 0;
+    let mut tick = |graph: &mut LinkAudio<FiniteInput>, expected_ptt, expected_sample| {
+        let mut rf = [0.0; FRAME];
+        let keyed = graph
+            .process(
+                &mut node,
+                false,
+                &mut rf,
+                SourcePosition {
+                    born_ns: Some(born_ns),
+                    ..SourcePosition::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(keyed, expected_ptt, "RF PTT at {born_ns} ns");
+        assert_eq!(graph.peer_source_active(), expected_ptt);
+        assert!(rf.iter().all(|sample| *sample == expected_sample));
+        born_ns += 20_000_000;
+    };
+
+    for _ in 0..13 {
+        tick(&mut graph, true, 0.125);
+    }
+    // The empty renderer returns Some(0) for one native block, with no new PCM epoch.
+    assert!(graph.peers[0].input.samples.is_empty());
+    tick(&mut graph, true, 0.0);
+    let input = &mut graph.peers[0].input;
+    input.samples.extend([0.25; 2 * FRAME]);
+    input.signals.publish_pcm();
+    tick(&mut graph, true, 0.25);
+    graph.peers[0].input.signals.set_radio_keyed(false);
+    tick(&mut graph, false, 0.0);
+}
+
+#[test]
 fn webrtc_courtesy_follows_a_released_admitted_key() {
     struct ReleasingInput {
         inner: FiniteInput,
