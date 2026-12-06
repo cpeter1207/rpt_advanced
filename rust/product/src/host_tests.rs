@@ -3398,6 +3398,10 @@ fn failed_device_restoration_leaves_inactive_generations_safe_to_pump_and_stop()
     drop(held);
     lease.lock().unwrap().owners = Some(owners);
     assert_eq!(host.runtime.status(10)[0].1.protected_owners, 0);
+    // The regular pump can finish a failed restore before the adoption owner polls.
+    host.pump(clock()).unwrap();
+    assert!(!host.runtime.reload_pending());
+    assert_eq!(host.poll_reload(clock()), Err(RuntimeError::Restore));
     assert_eq!(
         adoption.poll(&mut host, clock()),
         Err(RuntimeError::Restore)
