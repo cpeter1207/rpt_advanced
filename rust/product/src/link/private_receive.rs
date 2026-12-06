@@ -221,3 +221,92 @@ impl Receive {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telephone_events_wait_for_control_credit_and_settle_the_exact_revision() {
+        let (queue, mut pending) = rtrb::RingBuffer::new(1);
+        let released = Arc::new(AtomicU64::new(0));
+        let mut receive = Receive::new(8000, PhoneDigits::Events, queue, released.clone()).unwrap();
+
+        assert_eq!(receive.input(Input::Digit('7'), None, 12, 1, 10), Ok(1));
+        assert_eq!(receive.revision(), Some(1));
+        assert!(receive.ingress.muted());
+        receive.settle(None);
+        assert!(receive.ingress.muted());
+
+        assert_eq!(receive.input(Input::Digit('#'), None, 22, 2, 20), Ok(0));
+        assert_eq!(receive.revision(), Some(1));
+        let event = pending.pop().unwrap();
+        assert_eq!((event.symbol, event.revision, event.received), ('7', 1, 10));
+        assert_eq!(receive.input(Input::Digit('#'), None, 23, 2, 20), Ok(1));
+        let event = pending.pop().unwrap();
+        assert_eq!((event.symbol, event.revision, event.received), ('#', 2, 20));
+
+        released.store(1, Ordering::Release);
+        receive.settle(None);
+        assert!(receive.ingress.muted());
+        released.store(2, Ordering::Release);
+        receive.settle(None);
+        assert!(!receive.ingress.muted());
+    }
+
+    #[test]
+    fn pcm_only_caller_retries_unanalyzed_audio_and_keeps_timing_before_attachment() {
+        let (queue, mut pending) = rtrb::RingBuffer::new(1);
+        let mut receive = Receive::new(8000, PhoneDigits::InBand, queue, Arc::default()).unwrap();
+        assert_eq!(receive.input(Input::Digit('7'), None, 11, 1, 9), Ok(1));
+        assert!(pending.pop().is_err());
+
+        let silence = [0.0; 128];
+        let audio = |start, pcm| Input::Audio {
+            start,
+            pcm,
+            born_ns: None,
+            concealed: false,
+        };
+        assert_eq!(receive.input(audio(0, &[]), None, 12, 2, 10), Ok(0));
+        assert_eq!(receive.input(audio(0, &silence), None, 12, 2, 10), Ok(0));
+        assert_eq!(
+            receive.input(audio(0, &silence[..64]), None, 13, 2, 10),
+            Ok(64)
+        );
+        assert_eq!(
+            receive.input(audio(64, &silence[64..]), None, 14, 2, 10),
+            Ok(64)
+        );
+
+        assert_eq!(
+            receive.input(
+                Input::Gap {
+                    start: 128,
+                    count: 64
+                },
+                None,
+                23,
+                3,
+                20
+            ),
+            Ok(64)
+        );
+        assert_eq!(
+            receive.input(
+                Input::Adaptation {
+                    start: 192,
+                    count: 64
+                },
+                None,
+                24,
+                3,
+                20
+            ),
+            Ok(1)
+        );
+        assert_eq!(receive.input(Input::Discontinuity, None, 31, 4, 30), Ok(1));
+        assert_eq!(receive.revision(), Some(0));
+        assert!(pending.pop().is_err());
+    }
+}

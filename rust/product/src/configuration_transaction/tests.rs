@@ -215,6 +215,99 @@ fn commit_rejects_duplicate_and_mismatched_objects_before_publication() {
 }
 
 #[test]
+fn publication_rechecks_late_working_additions_before_committing_and_activating() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let previous = tx.inspect().unwrap();
+    let source = tx.inventory().unwrap();
+    let (manifest, bytes) = prepared("next");
+    let journal_id = "51000000-0000-4000-8000-000000000002".parse().unwrap();
+    let submit = |tx: &Transaction<'_, '_>| {
+        tx.commit(
+            Admission::Save {
+                state: previous.digest,
+            },
+            &source,
+            &manifest,
+            &[(SITE.parse().unwrap(), bytes.as_slice())],
+            journal_id,
+        )
+    };
+    let ports = fixture.0.join("working/ports");
+    let create_ports = || fs::DirBuilder::new().mode(0o700).create(&ports).unwrap();
+    let late_directory = |point| {
+        if point == Boundary::Journal {
+            create_ports();
+        }
+        Ok(())
+    };
+    assert_eq!(
+        submit(&Transaction::new(&guard, LIMITS).with_checkpoint(&late_directory)),
+        Err(TransactionError::ExternalEdit)
+    );
+    assert!(ports.is_dir());
+    assert_eq!(tx.inspect().unwrap().digest, previous.digest);
+    fs::remove_dir(&ports).unwrap();
+
+    submit(&tx).unwrap();
+    let pending = tx.inspect().unwrap();
+    assert!(pending.state.journal.is_some());
+    assert_eq!(submit(&tx), Err(TransactionError::Conflict));
+    let err = tx
+        .record_activation(&pending, Activation::Confirmed)
+        .unwrap_err();
+    assert_eq!(err.error, TransactionError::Conflict);
+    assert_eq!(err.observed, Activation::Confirmed);
+    assert_eq!(tx.inspect().unwrap().digest, pending.digest);
+
+    // Add a new catalog entry while syncing the captured files. The inodes
+    // already being synced are unchanged, so only a full inventory finds it.
+    let extra_profile = "working/site/radio.json";
+    let profile = br#"{"kind":"radio","configuration":{}}"#;
+    for add_directory in [false, true] {
+        let late_entry = |point| {
+            if point == Boundary::WorkingFileSync {
+                if add_directory {
+                    create_ports();
+                } else {
+                    fixture.put(extra_profile, profile);
+                }
+            }
+            Ok(())
+        };
+        assert_eq!(
+            Transaction::new(&guard, LIMITS)
+                .with_checkpoint(&late_entry)
+                .reconcile(),
+            Err(TransactionError::ExternalEdit)
+        );
+        assert_eq!(tx.inspect().unwrap().digest, pending.digest);
+        if add_directory {
+            assert!(ports.is_dir());
+            fs::remove_dir(&ports).unwrap();
+        } else {
+            let path = fixture.0.join(extra_profile);
+            assert_eq!(fs::read(&path).unwrap(), profile);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    tx.reconcile().unwrap();
+    tx.record_activation(&tx.inspect().unwrap(), Activation::Confirmed)
+        .unwrap();
+    let active = tx.inspect().unwrap();
+    assert_eq!(active.status, StartupStatus::Ready);
+    assert!(!active.bookkeeping_fault);
+    assert_eq!(active.state.desired, pending.state.desired);
+    assert_eq!(
+        fs::read(fixture.0.join("working/site/metadata.json")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
 fn restart_after_each_durable_boundary_selects_only_the_committed_graph() {
     for boundary in [
         Boundary::Objects,
@@ -495,7 +588,8 @@ fn import_new_tokens_canonicalizes_exact_keys_and_rejects_unassigned_ids() {
             .join(catalog::relative_path(removed)),
     )
     .unwrap();
-    let scope = ResourceScope::Port(reg.port_keys().next().unwrap().1);
+    let port = reg.port_keys().next().unwrap().1;
+    let scope = ResourceScope::Port(port);
     let ordinary = reg.binding(scope, ResourceKind::Radio).unwrap();
     let protocol = reg.binding(scope, ResourceKind::Echolink).unwrap();
     for b in [ordinary, protocol] {
@@ -523,7 +617,41 @@ fn import_new_tokens_canonicalizes_exact_keys_and_rejects_unassigned_ids() {
     altered["id"] = serde_json::json!(SITE);
     fs::write(&first_path, altered.to_string()).unwrap();
     assert!(import_working(&tx.inventory().unwrap(), reg).is_err());
-    fs::write(&first_path, before).unwrap();
+    fs::write(&first_path, &before).unwrap();
+    for wrong_path in [
+        format!("working/ports/{port}/command/macros/{first_id}.json"),
+        format!("working/site/telemetry/messages/{first_id}.json"),
+        "working/site/command/macros/new-existing-id.json".to_owned(),
+    ] {
+        fixture.put(&wrong_path, &before);
+        assert_eq!(
+            import_working(&tx.inventory().unwrap(), reg).err(),
+            Some(TransactionError::InvalidCandidate),
+            "{wrong_path}"
+        );
+        fs::remove_file(fixture.0.join(wrong_path)).unwrap();
+    }
+
+    let port_metadata = reg.binding(scope, ResourceKind::Metadata).unwrap();
+    let radio_path = format!("working/{}", catalog::relative_path(ordinary));
+    fixture.put(&radio_path, br#"{"kind":"radio","configuration":{}}"#);
+    fs::remove_file(
+        fixture
+            .0
+            .join("working")
+            .join(catalog::relative_path(port_metadata)),
+    )
+    .unwrap();
+    assert_eq!(
+        import_working(&tx.inventory().unwrap(), reg).err(),
+        Some(TransactionError::InvalidCandidate)
+    );
+    fs::remove_file(fixture.0.join(radio_path)).unwrap();
+    let retired = import_working(&tx.inventory().unwrap(), reg).unwrap();
+    assert_eq!(retired.registry().port_keys().count(), 0);
+    assert!(retired.registry().by_id(ordinary.id).is_none());
+    assert!(retired.envelope(first_id).is_some());
+
     fixture.put(
         "working/site/command/macros/88fd4be5-3118-4465-9098-a11df9860c79.json",
         b"{}",
