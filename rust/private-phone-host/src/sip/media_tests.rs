@@ -475,14 +475,19 @@ async fn inadmissible_rtp_endpoints_fail_before_starting_media() {
     ))
     .unwrap();
     for address in ["127.0.0.1:0", "0.0.0.0:9000", "224.0.0.1:9000"] {
+        let address = address.parse().unwrap();
         let invalid = MediaDescription {
-            remote: address.parse().unwrap(),
+            remote: address,
             ..description.clone()
         };
         assert!(matches!(
             RtpEndpoint::bind(local, invalid, 1, 0).await,
             Err(MediaError::UnsupportedDescription)
         ));
+        assert_eq!(
+            description.answer(address, 1),
+            Err(MediaError::UnsupportedDescription)
+        );
     }
     let unusable_mapping = MediaDescription {
         send_payload: 128,
@@ -507,6 +512,49 @@ async fn inadmissible_rtp_endpoints_fail_before_starting_media() {
             .unwrap();
         assert!(matches!(
             early.select_answer(answer).await,
+            Err(MediaError::UnsupportedDescription)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn rtp_keypad_maps_are_distinct_in_each_direction() {
+    let local = "127.0.0.1:0".parse().unwrap();
+    let remote = std::net::UdpSocket::bind(local).unwrap();
+    let keypad = |receive_payload, send_payload, clock_rate_hz| TelephoneEvent {
+        receive_payload,
+        send_payload,
+        clock_rate_hz,
+    };
+    let narrowband = keypad(101, 111, 8_000);
+    let wideband = keypad(102, 112, 16_000);
+    let selected = MediaDescription {
+        remote: remote.local_addr().unwrap(),
+        codec: AudioProfile::Mulaw,
+        receive_payload: 110,
+        send_payload: 119,
+        telephone_events: [Some(narrowband), Some(wideband)],
+    };
+    let endpoint = RtpEndpoint::bind(local, selected.clone(), 1, 0)
+        .await
+        .unwrap();
+    assert_ne!(endpoint.local_addr().unwrap(), selected.remote);
+
+    for (first, second) in [
+        (keypad(101, 111, 16_000), wideband),
+        (keypad(95, 111, 8_000), wideband),
+        (keypad(101, 128, 8_000), wideband),
+        (keypad(110, 111, 8_000), wideband),
+        (keypad(101, 119, 8_000), wideband),
+        (narrowband, keypad(101, 112, 16_000)),
+        (narrowband, keypad(102, 111, 16_000)),
+    ] {
+        let invalid = MediaDescription {
+            telephone_events: [Some(first), Some(second)],
+            ..selected.clone()
+        };
+        assert!(matches!(
+            RtpEndpoint::bind(local, invalid, 1, 0).await,
             Err(MediaError::UnsupportedDescription)
         ));
     }
