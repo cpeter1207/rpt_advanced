@@ -717,6 +717,46 @@ pub(crate) mod tests {
         CALLS
             .with(|calls| assert_eq!(&*calls.borrow(), &["quiesce", "quiesce", "stop", "destroy"]));
     }
+
+    #[test]
+    fn failed_native_update_acceptance_requires_rollback() {
+        thread_local! {
+            static ACCEPT_STATUS: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+            static FINISH_STATUS: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+        }
+        unsafe extern "C" fn accept(_: *mut c_void) -> i32 {
+            ACCEPT_STATUS.get()
+        }
+        unsafe extern "C" fn finish(_: *mut c_void, commit: u32) -> i32 {
+            assert_eq!(commit, 0);
+            FINISH_STATUS.get()
+        }
+
+        let mut radio = empty_active_radio();
+        radio.handle = Some(NonNull::<u8>::dangling().cast());
+        radio.api.native_accept_update = Some(accept);
+        radio.api.native_finish_update = Some(finish);
+        for (provider_status, expected) in [(-23, -23), (3, -7)] {
+            radio.update = UpdatePhase::AwaitingAcceptance;
+            ACCEPT_STATUS.set(1);
+            assert_eq!(radio.poll_typed_stage(), 2);
+            ACCEPT_STATUS.set(provider_status);
+            assert_eq!(radio.poll_typed_stage(), expected);
+            assert_eq!(radio.update, UpdatePhase::Recovery);
+            assert_eq!(radio.finish_typed(true), -7);
+
+            FINISH_STATUS.set(provider_status);
+            assert_eq!(radio.finish_typed(false), expected);
+            assert_eq!(radio.update, UpdatePhase::Recovery);
+            FINISH_STATUS.set(1);
+            assert_eq!(radio.finish_typed(false), 2);
+            assert_eq!(radio.update, UpdatePhase::Finishing(false));
+            FINISH_STATUS.set(0);
+            assert_eq!(radio.finish_typed(false), 0);
+            assert!(!radio.has_typed_update());
+        }
+    }
+
     unsafe extern "C" fn destroy(_: *mut c_void) {
         CALLS.with(|calls| calls.borrow_mut().push("destroy"));
     }
@@ -1330,6 +1370,15 @@ pub(crate) mod tests {
             });
             assert_eq!(status, expected_status);
             if scenario == (0, true, -8) {
+                let error = result.as_ref().unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "shared radio startup failed (-8); retirement pending"
+                );
+                let RadioActivationError::Retained { active, .. } = error else {
+                    panic!("partially started radio lost its owner");
+                };
+                assert!(format!("{active:?}").contains("open: true"));
                 CALLS.with(|calls| {
                     assert_eq!(
                         &*calls.borrow(),
@@ -1337,6 +1386,11 @@ pub(crate) mod tests {
                         "a failed startup retains its callback owner until checked cleanup"
                     )
                 });
+            } else if let Some(status) = expected_status {
+                assert_eq!(
+                    result.as_ref().unwrap_err().to_string(),
+                    format!("shared radio product failed ({status})")
+                );
             }
             drop(result);
             CALLS.with(|calls| assert_eq!(&*calls.borrow(), expected_calls));
@@ -1375,10 +1429,12 @@ pub(crate) mod tests {
             fixture_open(&api, &providers, 128, missing_transmit),
             Err(RadioActivationError::InvalidCallbacks)
         ));
-        assert!(matches!(
-            fixture_open(&api, &providers, 0, callbacks()),
-            Err(RadioActivationError::InvalidCallbacks)
-        ));
+        let error = fixture_open(&api, &providers, 0, callbacks()).unwrap_err();
+        assert!(matches!(error, RadioActivationError::InvalidCallbacks));
+        assert_eq!(
+            error.to_string(),
+            "invalid native radio callbacks or frame bound"
+        );
         api.native_start = None;
         assert!(matches!(
             fixture_open(&api, &providers, 128, callbacks()),
