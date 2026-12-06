@@ -8454,14 +8454,16 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
             }
             station_fixture::configuration(&ports, &resources)
         };
+        let original = configuration(0, false);
+        let replacement = configuration(-6, false);
         let mut runtime = devices
-            .start(configuration(0, false), &Media, adapter, device, clock())
+            .start(original.clone(), &Media, adapter, device, clock())
             .unwrap();
         let previous = runtime.revision();
         devices
             .reload(
                 &mut runtime,
-                configuration(-6, false),
+                replacement.clone(),
                 &Media,
                 adapter,
                 device,
@@ -8470,6 +8472,10 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
             .unwrap();
         assert!(runtime.reload_pending());
         assert_eq!(runtime.revision(), previous);
+        assert_eq!(
+            runtime.confirm_station_replacements(&original),
+            Err(RuntimeError::Rejected)
+        );
         state.lock().unwrap().staged = true;
         assert_eq!(runtime.poll_reload(clock()), Ok(false));
         assert_eq!(runtime.revision(), previous);
@@ -8477,6 +8483,11 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
         state.lock().unwrap().finish = true;
         assert_eq!(runtime.poll_reload(clock()), Ok(true));
         assert!(runtime.revision() > previous);
+        assert_eq!(
+            runtime.confirm_station_replacements(&original),
+            Err(RuntimeError::Rejected)
+        );
+        assert_eq!(runtime.confirm_station_replacements(&replacement), Ok(()));
         assert!(runtime.detached(PORT, previous));
         let incumbent = runtime.revision();
         {
@@ -8503,6 +8514,10 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
         assert!(runtime.reload_pending());
         if shutdown {
             assert!(!runtime.stop(0));
+            assert_eq!(
+                runtime.confirm_station_replacements(&replacement),
+                Err(RuntimeError::Rejected)
+            );
             state.lock().unwrap().drained = true;
             assert!(runtime.stop(0));
             continue;
