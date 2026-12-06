@@ -365,7 +365,7 @@ fn protocol_web_url(value: &str, https_only: bool) -> Option<url::Url> {
 }
 
 #[cfg(test)]
-mod codec_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -416,5 +416,67 @@ mod codec_tests {
                 .iter()
                 .any(|codec| codec.starts_with("slin@"))
         );
+    }
+
+    #[test]
+    fn account_fields_ignore_invalid_urls_and_overlong_directory_contents() {
+        use crate::config::resources::{
+            ResourceWarning,
+            candidate::{ResourceBinding, ResourceKind},
+            profiles::normalize::normalize,
+        };
+
+        let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let binding = ResourceBinding {
+            id,
+            scope: ResourceScope::Port(id),
+            kind: ResourceKind::Allstarlink,
+        };
+        let authored = json!({
+            "callsign":"W1TEST",
+            "directory_file_contents":"x".repeat(AllStarLinkProfileSettings::DIRECTORY_FILE_BYTES + 1),
+            "iax":{"registration_url":"http://registration.example.invalid/","local_port":4569},
+            "status_post":{"url":"http://status.example.invalid/update#temporary"},
+        });
+        let mut warnings = Vec::new();
+        let result = normalize(
+            binding,
+            authored.as_object().unwrap(),
+            FIELDS,
+            &mut warnings,
+        );
+        assert_eq!(
+            Value::Object(result),
+            json!({
+                "callsign":"W1TEST",
+                "iax":{"local_port":4569},
+                "status_post":{"url":"http://status.example.invalid/update"}
+            })
+        );
+        for field in ["directory_file_contents", "registration_url"] {
+            assert!(warnings.iter().any(
+                |w| w.resource == binding && w.warning == ResourceWarning::InvalidValue(field)
+            ));
+        }
+        for url in [
+            "https://operator@status.example.invalid/",
+            "https://:fixture@status.example.invalid/",
+        ] {
+            assert_eq!(endpoint(&json!(url), false), None);
+        }
+    }
+
+    #[test]
+    fn configured_node_lists_and_callsigns_reject_invalid_values() {
+        for node in ["".to_owned(), "5".repeat(64), "5A5".to_owned()] {
+            assert_eq!(node_list(&json!(["524950", node])), None);
+        }
+        assert_eq!(
+            node_list(&json!(["524950", "524950", "524951"])),
+            Some(json!(["524950", "524951"]))
+        );
+        assert_eq!(callsign(&json!("W".repeat(64))), None);
+        assert_eq!(callsign(&json!("W1TEST\n")), None);
+        assert_eq!(callsign(&json!("W1TEST")), Some(json!("W1TEST")));
     }
 }
