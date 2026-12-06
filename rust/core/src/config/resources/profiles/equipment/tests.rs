@@ -596,17 +596,20 @@ fn input_and_alarm_actions_use_the_fan_instead_of_driving_its_output() {
     assert_eq!(site.alarms[0].on_clear, automatic);
 
     for (index, field) in [(0, "on_inactive"), (3, "on_clear")] {
-        let mut conflict = rows.clone();
-        conflict[index].4[field] = json!(["output:blower:off"]);
         let binding = ResourceBinding {
             id: identity(rows[index].0),
             scope: owner(1),
             kind: rows[index].2,
         };
-        assert_eq!(
-            projected(&conflict).err(),
-            Some(EquipmentError::Relationship(binding))
-        );
+        for output in ["blower", "unregistered"] {
+            let mut conflict = rows.clone();
+            conflict[index].4[field] = json!([format!("output:{output}:off")]);
+            assert_eq!(
+                projected(&conflict).err(),
+                Some(EquipmentError::Relationship(binding)),
+                "{output}"
+            );
+        }
     }
 }
 
@@ -844,9 +847,23 @@ fn switched_fan_requires_a_known_sensor_and_usable_temperature_thresholds() {
         (fan.on_temperature, fan.off_temperature),
         (Some(40.0), Some(40.0))
     );
+    let key = PortKey::new("cooler");
+    assert_eq!(
+        accepted[1]
+            .source(Fan, &key, &["on_temperature"])
+            .map(|binding| binding.id),
+        Some(identity(12))
+    );
+    assert_eq!(
+        accepted[1]
+            .source(Fan, &key, &["off_temperature"])
+            .map(|binding| binding.id),
+        Some(identity(13))
+    );
     for invalid in [
         json!({"temperature_sensor":"unregistered"}),
         json!({"off_temperature":41}),
+        json!({"rpm_sensor":"unregistered","minimum_rpm":300}),
     ] {
         rows[3].4 = invalid;
         assert_eq!(
@@ -858,6 +875,44 @@ fn switched_fan_requires_a_known_sensor_and_usable_temperature_thresholds() {
             }))
         );
     }
+    let mut rows = rows.to_vec();
+    rows.push((
+        14,
+        1,
+        Sensor,
+        "tach",
+        json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"fan1_input"}}),
+    ));
+    rows[3].4 = json!({"rpm_sensor":"tach"});
+    assert_eq!(
+        projected(&rows).err(),
+        Some(EquipmentError::Relationship(ResourceBinding {
+            id: identity(13),
+            kind: Fan,
+            scope: owner(2),
+        }))
+    );
+    rows[3].4["minimum_rpm"] = json!(300);
+    assert_eq!(
+        projected(&rows).unwrap()[1].settings.fans[0].minimum_rpm,
+        Some(300.0)
+    );
+
+    rows.push((
+        15,
+        1,
+        Fan,
+        "spare",
+        json!({"enabled":true,"output":"blower"}),
+    ));
+    assert_eq!(
+        projected(&rows).err(),
+        Some(EquipmentError::Relationship(ResourceBinding {
+            id: identity(15),
+            kind: Fan,
+            scope: owner(1),
+        }))
+    );
 }
 
 #[test]

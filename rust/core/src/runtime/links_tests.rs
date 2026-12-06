@@ -2056,6 +2056,7 @@ fn temporary_outgoing_link_recovers_after_transport_loss_until_disconnected() {
         let retained = links.manager().snapshot();
         assert_eq!(retained.len(), 1);
         assert!(retained[0].retrying && !retained[0].permanent);
+        assert!(links.manual_permanent_links().is_empty());
         assert_eq!(links.finish_retry(retry, false, 2), Ok(false));
         assert!(
             links
@@ -2096,6 +2097,94 @@ fn temporary_outgoing_link_recovers_after_transport_loss_until_disconnected() {
         );
         assert!(links.manager().snapshot().is_empty());
     }
+}
+
+#[test]
+fn permanent_peer_recovery_honors_hangup_and_transfers_restart_ownership_on_reload() {
+    use super::super::link_schedule::RouteSpec;
+    use crate::link::PeerSignals;
+
+    let mut host = NodeHost::new(generation(1));
+    let mut links = links();
+    let remote = "2000";
+    let LinkEffect::Connect(attempt) = links
+        .command(
+            operation(LinkAction::PermanentTransceive, remote),
+            host.control().work().unwrap(),
+            0,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("manual permanent connect");
+    };
+    assert!(
+        links
+            .finish_connect_at(attempt, true, 0, None, |_| None)
+            .unwrap()
+    );
+    let id = PeerIdentity::from_operator(remote).unwrap();
+    for (now, hangup) in [(1, false), (4, true)] {
+        let peer = PeerSignals::new();
+        links
+            .attach_ingress(id.clone(), peer.reply_target())
+            .unwrap();
+        if hangup {
+            assert!(matches!(
+                links.peer_text(remote, b"!!DISCONNECT!!", peer.reply_target(), false, 0, now),
+                Ok(LinkEffect::Detach(names)) if names == [remote]
+            ));
+        } else {
+            links.ended(remote);
+        }
+        assert_eq!(
+            links.attach_ingress(id.clone(), PeerSignals::new().reply_target()),
+            Err(AdmissionError::Denied)
+        );
+        peer.end();
+        links.reclaimed(remote, now);
+        if hangup {
+            assert!(
+                links
+                    .take_retry(now, host.control().work().unwrap())
+                    .is_none()
+            );
+            assert!(matches!(
+                links.command(
+                    operation(LinkAction::ReconnectPermanentAll, ""),
+                    host.control().work().unwrap(),
+                    now + 1,
+                    false,
+                ),
+                Ok(LinkEffect::None)
+            ));
+        }
+        let retry = links
+            .take_retry(now + 1, host.control().work().unwrap())
+            .unwrap();
+        assert_eq!((retry.remote(), retry.mode()), (remote, Mode::TRANSCEIVE));
+        assert!(links.finish_retry(retry, true, now + 2).unwrap());
+    }
+
+    assert_eq!(
+        links.manual_permanent_links(),
+        [(remote.to_owned(), Mode::TRANSCEIVE)]
+    );
+    let route = RouteSpec {
+        local: "524950".into(),
+        remote: remote.into(),
+        permanent: true,
+        group_label: Some("net".into()),
+        group_name: None,
+        group_priority: Some(0),
+    };
+    links.reconfigure(
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        Some(LinkScheduler::new(2, vec![route], vec![], None).unwrap()),
+    );
+    assert!(links.manager().owns_permanent(remote));
+    assert!(links.manual_permanent_links().is_empty());
 }
 
 #[test]
@@ -3184,6 +3273,16 @@ fn reconnect_permanent_all_detaches_scheduled_route_outside_its_window() {
     )
     .unwrap();
     let mut host = NodeHost::new(generation(1));
+    links.tick(clock(11), 0, 0, |_| None);
+    assert!(matches!(
+        links.command(
+            operation(LinkAction::ReconnectPermanentAll, ""),
+            host.control().work().unwrap(),
+            0,
+            false,
+        ),
+        Ok(LinkEffect::None)
+    ));
     links.tick(clock(12), 0, 0, |_| None);
     let LinkEffect::Connect(attempt) = links
         .next_scheduled(host.control().work().unwrap())
