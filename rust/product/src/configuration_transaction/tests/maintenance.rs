@@ -40,28 +40,7 @@ fn gc_deletes_only_registered_unreachable_artifacts_and_rechecks_selector() {
     {
         let guard = store.try_edit().unwrap();
         first(&Transaction::new(&guard, LIMITS));
-        let (old, bytes) = prepared("orphan");
-        guard.prepare_object_parent(SITE.parse().unwrap()).unwrap();
-        guard
-            .install_immutable(
-                &ImmutableTarget::public_object(SITE, "orphan").unwrap(),
-                &bytes,
-                ArtifactLimits {
-                    max_file_bytes: 10000,
-                    max_path_bytes: 256,
-                },
-            )
-            .unwrap();
-        guard
-            .install_immutable(
-                &ImmutableTarget::manifest("orphan").unwrap(),
-                &old.encode(),
-                ArtifactLimits {
-                    max_file_bytes: 10000,
-                    max_path_bytes: 256,
-                },
-            )
-            .unwrap();
+        fix1_orphan(&guard, "orphan");
     }
     drop(store);
     fixture.put("objects/unregistered.txt", b"third-party");
@@ -78,7 +57,34 @@ fn gc_deletes_only_registered_unreachable_artifacts_and_rechecks_selector() {
     assert_eq!(m.collect(&lease, &plan), Err(MaintenanceError::Conflict));
     assert!(fixture.0.join("manifests/orphan.json").exists());
     let plan = m.plan_gc(&lease).unwrap();
+    let loose = format!("objects/{SITE}/unreferenced.json");
+    fixture.put(&loose, b"unreferenced immutable bytes");
+    assert_eq!(m.collect(&lease, &plan), Err(MaintenanceError::Conflict));
+    let plan = m.plan_gc(&lease).unwrap();
+    assert!(!plan.paths().any(|path| path == loose));
+    fs::remove_file(fixture.0.join(&loose)).unwrap();
+    assert_eq!(m.collect(&lease, &plan), Err(MaintenanceError::Conflict));
+    fixture.put(&loose, b"unreferenced immutable bytes");
+
+    let orphan = format!("objects/{SITE}/orphan.json");
+    let original = fs::read(fixture.0.join(&orphan)).unwrap();
+    fixture.put(&orphan, b"replacement after planning");
+    assert_eq!(m.collect(&lease, &plan), Err(MaintenanceError::Conflict));
+    assert_eq!(
+        fs::read(fixture.0.join(&orphan)).unwrap(),
+        b"replacement after planning"
+    );
+    assert!(fixture.0.join("manifests/orphan.json").exists());
+    assert!(
+        guard
+            .read_maintenance(LIMITS.max_file_bytes)
+            .unwrap()
+            .is_none()
+    );
+    fixture.put(&orphan, &original);
     m.collect(&lease, &plan).unwrap();
+    assert!(fixture.0.join(loose).exists());
+    assert!(!fixture.0.join(orphan).exists());
     assert!(!fixture.0.join("manifests/orphan.json").exists());
     assert!(fixture.0.join("manifests/first.json").exists());
     assert_eq!(
@@ -86,6 +92,47 @@ fn gc_deletes_only_registered_unreachable_artifacts_and_rechecks_selector() {
         b"third-party"
     );
     assert!(fixture.0.join("manifests/.editor-backup").exists());
+}
+
+#[test]
+fn gc_requires_an_archived_journal_to_match_its_store_and_graph() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    first(&Transaction::new(&guard, LIMITS));
+    let lease = store.provisioning_writer_lease().unwrap();
+    let m = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+    let path = format!("journals/{JOURNAL}.json");
+    let original = fs::read(fixture.0.join(&path)).unwrap();
+    let journal: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let selector = guard.read_state(LIMITS.max_file_bytes).unwrap();
+    for (field, value) in [
+        ("/id", SITE.to_owned()),
+        ("/store_uuid", SITE.to_owned()),
+        ("/target_working_sha256", "ff".repeat(32)),
+        ("/changes/0/target/sha256", "ff".repeat(32)),
+    ] {
+        let mut changed = journal.clone();
+        *changed.pointer_mut(field).unwrap() = value.into();
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fixture.put(&path, &bytes);
+        assert_eq!(
+            m.plan_gc(lease).err(),
+            Some(MaintenanceError::InvalidGraph),
+            "{field}"
+        );
+        assert_eq!(fs::read(fixture.0.join(&path)).unwrap(), bytes);
+        assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
+    }
+    fixture.put(&path, &original);
+    let plan = m.plan_gc(lease).unwrap();
+    assert!(plan.paths().any(|candidate| candidate == path));
+    m.collect(lease, &plan).unwrap();
+    assert!(!fixture.0.join(path).exists());
+    assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
+    assert_eq!(
+        m.capture().unwrap().state().desired.manifest.as_str(),
+        "first"
+    );
 }
 #[test]
 fn corrupt_history_unknown_graph_and_wrong_root_proof_preserve_bytes() {

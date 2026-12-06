@@ -358,3 +358,115 @@ impl Host {
         Ok(routes)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpt_advanced_core::{access::AccessPolicy, command::DtmfCommandMap};
+
+    fn routes(binding: ResourceId) -> (MediaRoutes, SyncSender<Endpoint>) {
+        let grant =
+            PeerSignals::for_revocable_webrtc(binding.uuid(), Arc::default()).reply_target();
+        let (next, receive) = mpsc::sync_channel(1);
+        (
+            MediaRoutes {
+                grant,
+                next: receive,
+                current: None,
+            },
+            next,
+        )
+    }
+
+    fn redirect(binding: ResourceId, grant: &PeerReply, next: &SyncSender<Endpoint>) -> Redirect {
+        let PeerAudio {
+            inbound: ingress,
+            outbound: egress,
+            ..
+        } = PeerAudio::prepare(48_000, InboundPolicy::Peer, grant, None, false, 9_600).unwrap();
+        let installed = Arc::new(AtomicBool::new(false));
+        let admitted = Arc::new(AtomicBool::new(false));
+        Redirect {
+            binding,
+            observer: ingress.observer(),
+            observation: Arc::new(Mutex::new(WebRtcObservation {
+                binding,
+                connection_generation: 1,
+                transceive: false,
+                graph_generation: 0,
+                anchor: None,
+                codec_input: None,
+                decoded: None,
+                ingress: None,
+                sender_rate: None,
+                receiver_quality: Vec::new(),
+            })),
+            installed: Arc::clone(&installed),
+            admitted: Arc::clone(&admitted),
+            endpoint: Some(Endpoint {
+                ingress,
+                egress,
+                clock: Arc::new(SourceClock::new(Instant::now())),
+                isolation: Arc::default(),
+                installed,
+                admitted,
+            }),
+            next: next.clone(),
+        }
+    }
+
+    #[test]
+    fn full_webrtc_handoff_retries_and_retires_only_the_replaced_graph() {
+        let binding = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+        let (mut routes, next) = routes(binding);
+        let mut first = redirect(binding, &routes.grant, &next);
+        let mut replacement = redirect(binding, &routes.grant, &next);
+
+        assert!(matches!(first.submit(), RedirectState::Waiting));
+        assert!(matches!(replacement.submit(), RedirectState::Waiting));
+        let previous = routes.take().expect("queued graph reaches its media owner");
+        assert!(matches!(first.submit(), RedirectState::Installed(_)));
+        assert!(!previous.ingress.signals().ended());
+
+        assert!(matches!(replacement.submit(), RedirectState::Waiting));
+        let current = routes
+            .take()
+            .expect("replacement retries after the slot opens");
+        assert!(matches!(replacement.submit(), RedirectState::Installed(_)));
+        assert!(previous.ingress.signals().ended());
+        assert!(!current.ingress.signals().ended());
+        assert!(routes.live());
+        assert!(routes.take().is_none());
+    }
+
+    #[test]
+    fn closed_webrtc_session_discards_queued_graph_and_pending_admission() {
+        let binding = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+        let (mut routes, next) = routes(binding);
+        let mut first = redirect(binding, &routes.grant, &next);
+        assert!(matches!(first.submit(), RedirectState::Waiting));
+        let endpoint = routes
+            .take()
+            .expect("media owner acknowledged the first graph");
+        let RedirectState::Installed(receipt) = first.submit() else {
+            panic!("first graph awaits admission after installation");
+        };
+        let mut replacement = redirect(binding, &routes.grant, &next);
+        assert!(matches!(replacement.submit(), RedirectState::Waiting));
+
+        routes.grant.close_webrtc_session();
+        assert!(!routes.live());
+        assert!(routes.take().is_none());
+        assert!(matches!(replacement.submit(), RedirectState::Closed));
+        assert!(!replacement.installed.load(Ordering::Acquire));
+        let mut links = NodeLinkControl::new(
+            crate::fixture::station::LOCAL,
+            AccessPolicy::new("", "").unwrap(),
+            DtmfCommandMap::standard(),
+            None,
+        )
+        .unwrap();
+        assert!(receipt.admit(&mut links, 1).unwrap().is_none());
+        assert!(!endpoint.admitted());
+    }
+}
