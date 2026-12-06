@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn withdrawing_one_peer_under_a_retained_authority_waits_for_wrapper_destruction() {
+    fn peer_update_waits_for_an_in_flight_attach_and_retired_wrapper_destruction() {
         unsafe extern "C" fn setter(_: *mut c_void, _: u32, _: u32, _: u32) -> i32 {
             0
         }
@@ -466,37 +466,55 @@ mod tests {
             },
         )]);
         let (media_owner, control) = crate::iax::playout::Owner::new(setter);
+        let (_prepared_owner, prepared_control) = crate::iax::playout::Owner::new(setter);
         let id = NonZeroU64::MIN;
         let member = Member {
             id,
+            shared: shared.clone(),
+        };
+        let prepared = Member {
+            id: NonZeroU64::new(2).unwrap(),
             shared: shared.clone(),
         };
         {
             let mut state = shared.lock();
             state.published = selected.clone();
             state.ingress = true;
-            state.peers.entries.insert(
-                id,
-                Entry {
-                    authority,
-                    delays,
-                    phase: Attachment::Prepared,
-                    control,
-                    queued: None,
-                },
-            );
+            for (peer, control) in [(id, control), (prepared.id, prepared_control)] {
+                state.peers.entries.insert(
+                    peer,
+                    Entry {
+                        authority,
+                        delays,
+                        phase: Attachment::Prepared,
+                        control,
+                        queued: None,
+                    },
+                );
+            }
         }
         let registration = member.attaching().unwrap();
+        assert!(member.attaching().is_none());
+        let mut adjusted = selected.clone();
+        adjusted.get_mut(&authority.station).unwrap().delays = Delays::new(20, 50, 100).unwrap();
+        {
+            let mut state = shared.lock();
+            state.peers.fence(&BTreeSet::from([authority.station]));
+            assert_eq!(state.peers.adjust(&selected, false), Ok(false));
+            assert!(state.peers.entries[&prepared.id].phase == Attachment::Prepared);
+            assert_eq!(state.peers.adjust(&adjusted, false), Ok(false));
+            assert!(state.peers.entries[&prepared.id].phase == Attachment::Retiring);
+            assert!(!state.peers.drained(&adjusted));
+        }
+        drop(prepared);
         registration.completed(true);
-        shared
-            .lock()
-            .peers
-            .fence(&BTreeSet::from([authority.station]));
+        assert_eq!(shared.lock().peers.adjust(&selected, true), Ok(true));
         assert!(
             shared.lock().peers.drained(&selected),
             "a permitted retained peer may keep carrying audio"
         );
         registration.retiring();
+        assert_eq!(shared.lock().peers.adjust(&selected, true), Ok(true));
         assert!(
             !shared.lock().peers.drained(&selected),
             "the same authority is selected but the ACL-retired wrapper is still owned"
