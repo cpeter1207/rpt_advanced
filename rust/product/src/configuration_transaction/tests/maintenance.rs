@@ -34,6 +34,56 @@ fn verified_backup_preserves_exact_graph_without_writer_downtime() {
     assert_eq!(store.try_writer_lease().unwrap_err(), CaptureError::Busy);
     drop(writer);
 }
+
+#[test]
+fn backup_limits_account_for_both_saved_and_active_graphs() {
+    let (_fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let active = tx.inspect().unwrap();
+    let (manifest, bytes) = prepared("second");
+    tx.commit(
+        Admission::Save {
+            state: active.digest,
+        },
+        &tx.inventory().unwrap(),
+        &manifest,
+        &[(SITE.parse().unwrap(), &bytes)],
+        "3f08c9e7-d5a2-4881-b210-ef9a96d59db2".parse().unwrap(),
+    )
+    .unwrap();
+    tx.reconcile().unwrap();
+    let capture = |limits| Maintenance::new(&guard, STORE.parse().unwrap(), limits).capture();
+    let backup = capture(LIMITS).unwrap();
+    assert_eq!(backup.state().desired.manifest.as_str(), "second");
+    assert!(backup.artifacts().count() > 2);
+
+    let state = guard.read_state(LIMITS.max_file_bytes).unwrap();
+    let exact = CaptureLimits {
+        max_paths: backup.artifacts().count(),
+        max_total_bytes: state.as_ref().unwrap().len() as u64
+            + backup
+                .artifacts()
+                .map(|(_, bytes)| bytes.len() as u64)
+                .sum::<u64>(),
+        ..LIMITS
+    };
+    assert_eq!(capture(exact).unwrap().digest(), backup.digest());
+    for limits in [
+        CaptureLimits {
+            max_paths: exact.max_paths - 1,
+            ..exact
+        },
+        CaptureLimits {
+            max_total_bytes: exact.max_total_bytes - 1,
+            ..exact
+        },
+    ] {
+        assert_eq!(capture(limits).err(), Some(MaintenanceError::Limits));
+    }
+    assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), state);
+}
 #[test]
 fn backup_retry_repairs_the_same_snapshot_and_preserves_it_after_a_new_save() {
     use crate::configuration_transaction::maintenance::execute_test_request;
