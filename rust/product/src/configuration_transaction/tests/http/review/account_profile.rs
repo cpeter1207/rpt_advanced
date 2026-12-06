@@ -538,6 +538,90 @@ fn browser_reload(client: &Client<'_>, browser: &str) {
     );
 }
 
+fn owned_mailbox_announcement_ports(
+    send: &impl Fn(&str, &str, Option<&str>, Option<Value>) -> Reply,
+    client: &Client<'_>,
+    id: ResourceId,
+    port: &str,
+) {
+    let mailboxes = format!("{SITE_PATH}mailboxes/");
+    let collection = send("GET", &mailboxes, None, None);
+    assert_eq!(collection.code, 200, "{}", collection.body);
+    let other = send(
+        "POST",
+        &mailboxes,
+        Some(&collection.headers["etag"]),
+        Some(json!({"key":"749","configuration":{
+            "first_name":"Test","callsign":"N0TEST","pin":PIN
+        }})),
+    );
+    assert_eq!(other.code, 201, "{}", other.body);
+    client.ready();
+    let other = &other.headers["location"];
+    let owned = format!("{mailboxes}{id}/");
+    let initial = send("GET", USER, None, None);
+    assert_eq!(initial.code, 200);
+    assert!(initial.body["mailbox"].get("announcement_ports").is_none());
+    let set_ports = |basis: &Reply, ports: Value| {
+        send(
+            "PATCH",
+            USER,
+            Some(&basis.headers["etag"]),
+            Some(json!([{"op":"add","path":"/mailbox/announcement_ports","value":ports}])),
+        )
+    };
+
+    let allowed = set_ports(&initial, json!([port]));
+    assert_eq!(allowed.code, 200, "{}", allowed.body);
+    client.ready();
+    assert_eq!(allowed.body["mailbox"]["announcement_ports"], json!([port]));
+    for ports in [json!([port, port]), json!([OWNER])] {
+        let rejected = set_ports(&allowed, ports);
+        assert_eq!(rejected.code, 422, "{}", rejected.body);
+        let saved = send("GET", USER, None, None);
+        assert_eq!(saved.headers["etag"], allowed.headers["etag"]);
+        assert_eq!(saved.body["mailbox"], allowed.body["mailbox"]);
+    }
+
+    let empty = set_ports(&allowed, json!([]));
+    assert_eq!(empty.code, 200, "{}", empty.body);
+    client.ready();
+    assert_eq!(empty.body["mailbox"]["announcement_ports"], json!([]));
+    let unchanged = set_ports(&empty, json!([]));
+    assert_eq!(unchanged.code, 200, "{}", unchanged.body);
+    assert_eq!(unchanged.headers["etag"], empty.headers["etag"]);
+    assert_eq!(unchanged.body["mailbox"], empty.body["mailbox"]);
+    let saved = send("GET", &owned, None, None);
+    assert_eq!(saved.code, 200, "{}", saved.body);
+    assert_eq!(saved.body["configuration"]["announcement_ports"], json!([]));
+    assert_eq!(saved.body["meta"]["credentials"]["pin_configured"], true);
+
+    let removed = send(
+        "PATCH",
+        USER,
+        Some(&empty.headers["etag"]),
+        Some(json!([{"op":"replace","path":"/mailbox","value":null}])),
+    );
+    assert_eq!(removed.code, 200, "{}", removed.body);
+    client.ready();
+    let saved = send("GET", USER, None, None);
+    assert_eq!(saved.code, 200);
+    assert!(saved.body["mailbox"].is_null());
+    for field in [
+        "account_id",
+        "enabled",
+        "first_name",
+        "roles",
+        "role_groups",
+    ] {
+        assert_eq!(saved.body[field], initial.body[field], "{field}");
+    }
+    assert_eq!(send("GET", &owned, None, None).code, 404);
+    let retained = send("GET", other, None, None);
+    assert_eq!(retained.code, 200, "{}", retained.body);
+    assert_eq!(retained.body["configuration"]["callsign"], "N0TEST");
+}
+
 pub(super) fn run(scenario: &mut Scenario<'_>) {
     let account_socket = scenario.fixture.0.join("acct.sock");
     let account_listener = UnixListener::bind(&account_socket).unwrap();
@@ -833,5 +917,6 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(edited_group.code, 200, "{}", edited_group.body);
         assert_eq!(edited_group.body["users"], json!([]));
         browser_reload(scenario.client, &browser);
+        owned_mailbox_announcement_ports(&send, scenario.client, id, port_id);
     });
 }
