@@ -1144,6 +1144,126 @@ fn site_serial_carrier_retains_named_pins_until_the_port_supplies_its_device() {
 }
 
 #[test]
+fn selected_sound_chip_device_overrides_only_its_declared_gpio_settings() {
+    use rpt_advanced_core::config::{
+        SiteBackend,
+        resources::profiles::{
+            devices::{EquipmentDevice, EquipmentDevices},
+            radio::WiringProfile,
+        },
+    };
+
+    let devices = EquipmentDevices::from([
+        (
+            (SiteBackend::Cm119, "North radio".into()),
+            EquipmentDevice::SoundChipGpio {
+                wiring_profile: Some("dudeusb".into()),
+                clip_led_pin: None,
+            },
+        ),
+        (
+            (SiteBackend::Cm119, "CM119-A".into()),
+            EquipmentDevice::SoundChipGpio {
+                wiring_profile: None,
+                clip_led_pin: Some(1),
+            },
+        ),
+    ]);
+    for (identifier, serial, gpio, profile, clip) in [
+        (
+            "North radio",
+            "CM119-A",
+            json!({}),
+            WiringProfile::DudeUsb,
+            Some(1),
+        ),
+        (
+            "Renamed radio",
+            "CM119-A",
+            json!({"clip_led_pin":null}),
+            WiringProfile::Custom,
+            Some(1),
+        ),
+        (
+            "Other radio",
+            "CM119-B",
+            json!({"clip_led_pin":null}),
+            WiringProfile::Custom,
+            None,
+        ),
+    ] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::Interface,
+                    Some(json!({"gpio":{
+                        "wiring_profile":"custom","pins":{"1":"out1"},"clip_led_pin":1
+                    }})),
+                ),
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({
+                        "audio":{"device_identifier":identifier,"usb_serial":serial},"gpio":gpio
+                    })),
+                ),
+            ],
+            |candidate| {
+                let radio = candidate
+                    .resolve_radio_profiles_with_devices(&devices, |a, b| a == b)
+                    .unwrap();
+                let site = &radio.site().interface.gpio;
+                let port = &radio.port(id(2)).unwrap().interface.gpio;
+                assert_eq!(
+                    (site.wiring_profile, site.clip_led_pin),
+                    (WiringProfile::Custom, Some(1))
+                );
+                assert_eq!(
+                    (port.wiring_profile, port.clip_led_pin),
+                    (profile, clip),
+                    "{identifier}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn only_exact_numeric_alsa_pcm_selection_defaults_to_no_ptt_actuator() {
+    use rpt_advanced_core::config::resources::profiles::radio::SignalSource::{
+        NoActuator, SoundChipGpio,
+    };
+
+    for (selection, identifier, expected) in [
+        ("exact", "hw:3", NoActuator),
+        ("exact", "hw:3,0", NoActuator),
+        ("exact", "plughw:3,0", SoundChipGpio),
+        ("exact", "hw:PCH,0", SoundChipGpio),
+        ("exact", "hw:3,DEV=0", SoundChipGpio),
+        ("automatic_lowest_alsa_card", "hw:3,0", SoundChipGpio),
+    ] {
+        with_port(
+            &[(
+                true,
+                Kind::Interface,
+                Some(json!({"audio":{
+                    "backend":"alsa", "device_selection":selection, "device_identifier":identifier
+                }})),
+            )],
+            |candidate| {
+                let radio = candidate.resolve_radio_profiles().unwrap();
+                assert_eq!(
+                    radio.port(id(2)).unwrap().signals.tx.ptt.source,
+                    expected,
+                    "{selection} {identifier}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn selected_port_devices_apply_shared_framing_without_changing_inherited_signals() {
     use rpt_advanced_core::config::{
         SiteBackend,
