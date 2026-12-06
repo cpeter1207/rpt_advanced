@@ -1098,6 +1098,145 @@ mod progress_tests {
         time::{Duration, Instant},
     };
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn missing_ilbc_packet_preserves_timed_concealment_and_resumes_original_audio() {
+        struct Block {
+            start: u64,
+            frames: usize,
+            concealed: bool,
+            receipt: Option<(u64, u64)>,
+            audible: bool,
+        }
+
+        #[derive(Default)]
+        struct Capture {
+            blocks: Vec<Block>,
+            gaps: u32,
+        }
+
+        unsafe extern "C" fn audio(
+            context: *mut std::ffi::c_void,
+            start: u64,
+            pcm: *const f32,
+            frames: usize,
+            concealed: u32,
+            birth: *const abi::rptadv_source_birth_v1,
+        ) -> usize {
+            // The synchronous reader supplies this test's capture and valid PCM.
+            let capture = unsafe { &mut *context.cast::<Capture>() };
+            let samples = unsafe { std::slice::from_raw_parts(pcm, frames) };
+            let receipt =
+                unsafe { birth.as_ref() }.map(|birth| (birth.born_ns, birth.host_clock_epoch));
+            capture.blocks.push(Block {
+                start,
+                frames,
+                concealed: concealed != 0,
+                receipt,
+                audible: samples.iter().any(|sample| sample.abs() > 0.01),
+            });
+            frames
+        }
+
+        unsafe extern "C" fn gap(context: *mut std::ffi::c_void, _: u64, frames: u32) -> u32 {
+            unsafe { (*context.cast::<Capture>()).gaps += frames };
+            frames
+        }
+
+        unsafe extern "C" fn digit(_: *mut std::ffi::c_void, _: u32) -> i32 {
+            0
+        }
+
+        unsafe extern "C" fn discontinuity(_: *mut std::ffi::c_void) -> i32 {
+            0
+        }
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let offer = format!(
+            "v=0\r\no=fixture 1 1 IN IP4 127.0.0.1\r\ns=fixture\r\nc=IN IP4 127.0.0.1\r\n\
+             t=0 0\r\nm=audio {port} RTP/AVP 100\r\na=rtpmap:100 iLBC/8000\r\n\
+             a=fmtp:100 mode=30\r\na=ptime:30\r\na=sendrecv\r\n"
+        );
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let mut media = Media::new(offer.as_bytes(), 74, jitter, [90, 90, 150], &catalog)
+            .await
+            .unwrap();
+        let local = ("127.0.0.1", media.endpoint.local_addr().unwrap().port());
+        let mut encoder =
+            AudioCodec::from_catalog(&catalog, super::super::media::AudioProfile::Ilbc30).unwrap();
+        let samples: [f32; 240] =
+            std::array::from_fn(|index| if index % 20 < 10 { 0.25 } else { -0.25 });
+        let mut packet = [0u8; 62];
+        packet[..2].copy_from_slice(&[0x80, 100]);
+        packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+
+        let mut capture = Capture::default();
+        let mut sink = abi::rptadv_peer_source_sink_v1 {
+            struct_size: size_of::<abi::rptadv_peer_source_sink_v1>() as u32,
+            abi_version: 1,
+            context: std::ptr::from_mut(&mut capture).cast(),
+            host_clock_epoch: 7,
+            audio_timed: Some(audio),
+            gap: Some(gap),
+            digit: Some(digit),
+            source_discontinuity: Some(discontinuity),
+            ..unsafe { std::mem::zeroed() }
+        };
+        let start = Instant::now();
+        for sequence in 1..=24u16 {
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+            packet[4..8].copy_from_slice(&(u32::from(sequence) * 240).to_be_bytes());
+            let mut encoded = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                encoder.prepare(&samples, &mut packet[12..], 0, &mut encoded),
+                0
+            );
+            assert_eq!(encoded.encoded_bytes, 50);
+            // Keep the encoder, RTP timestamp and source continuous across one loss.
+            if sequence != 13 {
+                assert_eq!(peer.send_to(&packet, local).unwrap(), packet.len());
+            }
+            let due = start + Duration::from_millis(30 * u64::from(sequence));
+            while Instant::now() < due {
+                sink.reference_now_ns = crate::frontend::monotonic_ns();
+                let mut output = unsafe { std::mem::zeroed() };
+                unsafe { media.read(0, &sink, &mut output) }.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let observed = media.observe().unwrap();
+        assert_eq!(observed.native_plc_frames, 240);
+        assert_eq!(observed.fallback_frames, 0);
+        assert_eq!(capture.gaps, 0);
+        assert_eq!(
+            capture
+                .blocks
+                .iter()
+                .filter(|block| block.concealed)
+                .count(),
+            1
+        );
+        let surrounding = capture
+            .blocks
+            .windows(3)
+            .find(|blocks| blocks[1].concealed)
+            .expect("genuine RTP must precede and follow the concealed unit");
+        let (before, missed, after) = (&surrounding[0], &surrounding[1], &surrounding[2]);
+        let (before_birth, epoch) = before.receipt.unwrap();
+        let (after_birth, after_epoch) = after.receipt.unwrap();
+        assert!(before.audible && after.audible);
+        assert_eq!(missed.frames, 240);
+        assert_eq!(missed.start, before.start + before.frames as u64);
+        assert_eq!(after.start, missed.start + missed.frames as u64);
+        assert_eq!((epoch, after_epoch), (7, 7));
+        assert_eq!(missed.receipt, before.receipt);
+        assert!(after_birth > before_birth);
+    }
+
     #[test]
     fn genuine_provisional_pcm_survives_240_ms_jitter_and_the_answer_cuts_pending_audio() {
         let runtime = tokio::runtime::Builder::new_current_thread()
