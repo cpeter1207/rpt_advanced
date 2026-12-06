@@ -2783,6 +2783,7 @@ impl Foreground {
         );
     }
 
+    #[track_caller]
     fn running(&mut self, deadline: Instant) {
         assert!(
             self.0.try_wait().unwrap().is_none(),
@@ -3012,7 +3013,8 @@ fn check_frontend_reload(
     let path = "working/site/metadata.json";
     let mut edited: Value =
         serde_json::from_slice(&fs::read(scenario.fixture.0.join(path)).unwrap()).unwrap();
-    edited["configuration"]["name"] = json!("Frontend working reload");
+    let name = "Frontend working reload";
+    edited["configuration"]["name"] = json!(name);
     scenario
         .fixture
         .put(path, &serde_json::to_vec(&edited).unwrap());
@@ -3021,6 +3023,10 @@ fn check_frontend_reload(
     }
     reload(process, &client);
     let deadline = Instant::now() + Duration::from_secs(12);
+    // Configuration reads use the published snapshot while reload claims the writer.
+    while client.get(SITE_PATH).body["configuration"]["name"] != name {
+        process.running(deadline);
+    }
     loop {
         let status = client.get("/api/v1/health/").body;
         let active = &status["status"]["active_revision"];
@@ -3032,10 +3038,7 @@ fn check_frontend_reload(
         }
         process.running(deadline);
     }
-    assert_eq!(
-        client.get(SITE_PATH).body["configuration"]["name"],
-        "Frontend working reload"
-    );
+    assert_eq!(client.get(SITE_PATH).body["configuration"]["name"], name);
 }
 
 fn wait_stopped(process: &mut Foreground) {
