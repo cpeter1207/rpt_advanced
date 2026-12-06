@@ -189,6 +189,7 @@ mod tests {
     enum Scenario {
         Dormant,
         SiteBridge,
+        ControlLifecycle,
         Ticket,
         Pending,
         FailedPrepare,
@@ -203,6 +204,10 @@ mod tests {
     #[test]
     fn standalone_station_site_bank_updates_use_the_current_radio_owner() {
         exercise(Scenario::SiteBridge);
+    }
+    #[test]
+    fn standalone_radio_controls_follow_admission_of_the_native_owner() {
+        exercise(Scenario::ControlLifecycle);
     }
     #[test]
     fn standalone_station_ticket_retains_lazy_group_after_quiesced_radio_destroy() {
@@ -417,6 +422,10 @@ mod tests {
                 assert_eq!(publish(context, a, 1, &request), -4);
                 assert_eq!(snapshot(context, a, 1, &mut observed), 0);
                 assert_eq!(observed.generation, request.generation);
+            } else if scenario == Scenario::ControlLifecycle {
+                let handle = &*a.cast::<RadioHandle>();
+                let providers = handle.reservation.plan.providers.clone();
+                check_control_lifecycle(table, a, providers);
             } else if scenario != Scenario::Dormant {
                 let mut api = crate::radio_activation::tests::remote_fixture_api();
                 api.native_begin_update = Some(begin);
@@ -505,6 +514,102 @@ mod tests {
             assert_eq!(physical_refs(), 0);
         }
     }
+
+    unsafe fn check_control_lifecycle(
+        table: &abi::rptadv_host_services_v11,
+        radio: *mut c_void,
+        providers: crate::providers::PhysicalProviders,
+    ) {
+        unsafe extern "C" fn metadata(_: *mut c_void, controls: u32, flags: *mut u32) -> i32 {
+            unsafe { flags.write(controls) };
+            0
+        }
+        unsafe extern "C" fn processing_status(
+            _: *mut c_void,
+            sink: abi::UrpNativeProcessingDiagnostic,
+            context: *mut c_void,
+        ) -> i32 {
+            let text = b"processing=active\n";
+            unsafe { sink.unwrap()(context, text.as_ptr(), text.len() as u32) };
+            0
+        }
+        unsafe extern "C" fn collect(
+            context: *mut c_void,
+            data: *const std::ffi::c_char,
+            length: usize,
+        ) {
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
+            unsafe { &mut *context.cast::<Vec<u8>>() }.extend_from_slice(bytes);
+        }
+
+        // SAFETY: the fixture retains the exact dormant reservation, its initialized
+        // requests, and the synchronous diagnostic sink until the callbacks return.
+        unsafe {
+            let context = table.context;
+            let bind = table.radio_metadata_bind.unwrap();
+            let control = table.radio_control.unwrap();
+            let mut processing: abi::rptadv_radio_control_v1 = std::mem::zeroed();
+            processing.struct_size = size_of_val(&processing) as u32;
+            processing.abi_version = 1;
+            processing.operation = 5;
+            let mut report = Vec::<u8>::new();
+            assert_eq!(bind(context, radio, Some(metadata)), 0);
+            assert_eq!(table.radio_update.unwrap()(context, radio, 2), -7);
+            assert_eq!(
+                control(
+                    context,
+                    radio,
+                    &mut processing,
+                    Some(collect),
+                    ptr::from_mut(&mut report).cast()
+                ),
+                -7
+            );
+            assert!(report.is_empty());
+
+            let mut api = crate::radio_activation::tests::remote_fixture_api();
+            api.native_processing_status_text = Some(processing_status);
+            let active = crate::radio_activation::tests::fixture_station_radio(api, providers);
+            let radio_handle = &mut *radio.cast::<RadioHandle>();
+            assert_eq!(super::super::finish_activation(radio_handle, Ok(active)), 0);
+            assert_eq!(bind(context, radio, None), -1);
+            let mut flags = 0;
+            let retained = (*radio.cast::<RadioHandle>()).metadata.unwrap();
+            assert_eq!(retained(ptr::null_mut(), 3, &mut flags), 0);
+            assert_eq!(flags, 3);
+
+            assert_eq!(
+                control(
+                    context,
+                    radio,
+                    &mut processing,
+                    Some(collect),
+                    ptr::from_mut(&mut report).cast()
+                ),
+                0
+            );
+            assert_eq!(report, b"processing=active\n");
+
+            let mut physical: abi::rptadv_radio_physical_status_v1 = std::mem::zeroed();
+            physical.request.struct_size = size_of_val(&physical) as u32;
+            physical.request.abi_version = 1;
+            physical.request.operation = abi::RPTADV_RADIO_CONTROL_PHYSICAL_STATUS;
+            physical.status.struct_size = size_of_val(&physical.status) as u32;
+            physical.status.abi_version = 1;
+            assert_eq!(
+                control(
+                    context,
+                    radio,
+                    ptr::from_mut(&mut physical).cast(),
+                    None,
+                    ptr::null_mut()
+                ),
+                -7
+            );
+            assert_eq!(physical.accepted_abi_version, 0);
+        }
+    }
+
     unsafe fn check_feedback(
         table: &abi::rptadv_host_services_v11,
         active: *mut c_void,
