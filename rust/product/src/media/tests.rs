@@ -24,8 +24,15 @@ fn finite_source_count_preserves_the_shared_ring_api_limit() {
 
 #[test]
 fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
+    use crate::management::{Fault, speech_voices::probe};
+
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
     static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    struct Stream {
+        rate: u32,
+        position: usize,
+        emits_pcm: bool,
+    }
     unsafe extern "C" fn open(
         _: *const c_void,
         request: *const ffi::rptadv_media_speech_request,
@@ -33,19 +40,31 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         stream: *mut *mut c_void,
     ) -> i32 {
         let request = unsafe { &*request };
-        assert_eq!(
-            unsafe { CStr::from_ptr(request.text) },
-            c"literal ${time}; $(not a command)"
-        );
-        assert_eq!(request.speed_percent, 100);
-        assert!(matches!(request.level_db, -6 | 0));
-        let rate = if unsafe { CStr::from_ptr(request.model) } == c"invalid.onnx" {
-            0u32
+        let model = unsafe { CStr::from_ptr(request.model) }.to_bytes();
+        let text = unsafe { CStr::from_ptr(request.text) };
+        if model.starts_with(b"probe-") {
+            assert_eq!(text, c"Test.");
+            assert_eq!(request.level_db, 0);
         } else {
-            22050u32
+            assert_eq!(text, c"literal ${time}; $(not a command)");
+            assert!(matches!(request.level_db, -6 | 0));
+        }
+        assert_eq!(request.speed_percent, 100);
+        if model == b"probe-rejected.onnx" {
+            return -4;
+        }
+        let rate = if matches!(model, b"invalid.onnx" | b"probe-invalid-rate.onnx") {
+            0
+        } else {
+            22050
         };
         unsafe {
-            *stream = Box::into_raw(Box::new((rate, 0usize))).cast();
+            *stream = Box::into_raw(Box::new(Stream {
+                rate,
+                position: 0,
+                emits_pcm: model != b"probe-empty.onnx",
+            }))
+            .cast();
         }
         0
     }
@@ -60,10 +79,10 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         if unsafe { cancel.is_cancelled.unwrap()(cancel.context) } != 0 {
             return -6;
         }
-        let (rate, position) = unsafe { &mut *handle.cast::<(u32, usize)>() };
-        let (kind, sample_rate_hz, samples) = match *position {
-            0 => (1, *rate, 0),
-            1 => {
+        let stream = unsafe { &mut *handle.cast::<Stream>() };
+        let (kind, sample_rate_hz, samples) = match stream.position {
+            0 => (1, stream.rate, 0),
+            1 if stream.emits_pcm => {
                 unsafe {
                     *out = 0.25;
                 }
@@ -78,11 +97,11 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
                 samples,
             };
         }
-        *position += 1;
+        stream.position += 1;
         0
     }
     unsafe extern "C" fn close(handle: *mut c_void) {
-        drop(unsafe { Box::from_raw(handle.cast::<(u32, usize)>()) });
+        drop(unsafe { Box::from_raw(handle.cast::<Stream>()) });
         CLOSED.fetch_add(1, Ordering::Relaxed);
     }
     unsafe extern "C" fn destroy(_: *mut c_void) {
@@ -135,6 +154,34 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         }),
         Err(MediaError::InvalidOutput)
     ));
+    for (model, expected, closes) in [
+        ("probe-ready.onnx", Ok(()), 1),
+        ("probe-empty.onnx", Err(Fault::Invalid), 1),
+        ("probe-invalid-rate.onnx", Err(Fault::Invalid), 1),
+        ("probe-rejected.onnx", Err(Fault::Invalid), 0),
+    ] {
+        let before = CLOSED.load(Ordering::Relaxed);
+        assert_eq!(
+            probe(&preparer, Path::new(model), &|| false),
+            expected,
+            "{model}"
+        );
+        assert_eq!(CLOSED.load(Ordering::Relaxed) - before, closes, "{model}");
+    }
+    let model = Path::new("probe-ready.onnx");
+    let before = CLOSED.load(Ordering::Relaxed);
+    assert_eq!(probe(&preparer, model, &|| true), Err(Fault::Unavailable));
+    assert_eq!(CLOSED.load(Ordering::Relaxed), before);
+    let checks = AtomicUsize::new(0);
+    assert_eq!(
+        probe(&preparer, model, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 2
+        }),
+        Err(Fault::Invalid)
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 3);
+    assert_eq!(CLOSED.load(Ordering::Relaxed), before + 1);
+
     let mut stream = preparer
         .open_speech_stream(&SpeechRequest {
             text: "literal ${time}; $(not a command)",
@@ -160,7 +207,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         Err(MediaError::Cancelled)
     );
     drop(stream);
-    assert_eq!(CLOSED.load(Ordering::Relaxed), 4);
+    assert_eq!(CLOSED.load(Ordering::Relaxed), before + 2);
     assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
 }
 
