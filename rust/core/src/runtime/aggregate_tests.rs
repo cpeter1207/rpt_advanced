@@ -7106,6 +7106,82 @@ fn registered_account_rejects_numeric_self_aliases_under_a_private_owner() {
 }
 
 #[test]
+fn receiver_message_routing_follows_the_outbound_link_through_loss_and_retry() {
+    use crate::runtime::links::LinkEffect;
+
+    let spoken = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({"mappings":{
+            "peer-report":{"command":"A","action":"message","message":"Link report","destination":"peers","protected":false},
+            "all-report":{"command":"B","action":"message","message":"Station report","destination":"local_and_links","protected":false}
+        }}),
+        &[],
+        &CapturingMedia(spoken.clone()),
+    );
+    let dial = crate::command_language::prepare_runtime_action(
+        &json!({"action":"connect","parameter":"2000"}),
+    )
+    .unwrap();
+    let (_, LinkEffect::Connect(attempt)) = runtime
+        .management_action(PORT.parse().unwrap(), "operator", &dial, clock())
+        .unwrap()
+    else {
+        panic!("expected a transceive dial");
+    };
+    assert!(
+        runtime
+            .finish_connect(PORT, attempt, true, clock())
+            .unwrap()
+    );
+    let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+    let mut owner = tx.acquire().unwrap();
+    let mut rf_hears_report = || {
+        let mut output = vec![0.0; 48_000];
+        owner
+            .state()
+            .controller
+            .process_audio(false, false, &[], &mut output);
+        output.iter().any(|sample| (*sample - 0.25).abs() < 0.001)
+    };
+    let peer_report = |runtime: &mut Runtime, now_ms| {
+        assert!(matches!(
+            enter_mapping(runtime, PORT, None, "A#", now_ms),
+            Ok(LinkEffect::None)
+        ));
+    };
+
+    peer_report(&mut runtime, 1001);
+    assert_eq!(*spoken.lock().unwrap(), ["Link report"]);
+    assert!(!rf_hears_report());
+
+    runtime.node(PORT).unwrap().links().ended("2000");
+    peer_report(&mut runtime, 1002);
+    runtime.peer_detached(PORT, "2000", 1003);
+    assert!(
+        runtime
+            .node(PORT)
+            .unwrap()
+            .links()
+            .manager()
+            .snapshot()
+            .iter()
+            .any(|peer| peer.name == "2000" && peer.retrying)
+    );
+    peer_report(&mut runtime, 1004);
+    assert_eq!(*spoken.lock().unwrap(), ["Link report"]);
+
+    assert!(matches!(
+        enter_mapping(&mut runtime, PORT, None, "B#", 1005),
+        Ok(LinkEffect::None)
+    ));
+    assert_eq!(*spoken.lock().unwrap(), ["Link report", "Station report"]);
+    assert!(rf_hears_report());
+    drop(owner);
+    assert!(runtime.stop(1006));
+}
+
+#[test]
 fn registered_command_message_uses_the_port_recipe_and_queue_before_the_next_dial() {
     use crate::{command_language::prepare_runtime_action, runtime::links::LinkEffect};
     use serde_json::json;
