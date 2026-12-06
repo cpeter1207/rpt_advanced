@@ -426,6 +426,68 @@ mod tests {
     }
 
     #[test]
+    fn skips_a_busy_cache_writer_and_publishes_on_the_next_idle_pass() {
+        let dir = Scratch::new();
+        let root = dir.0.join("cache");
+        fs::create_dir(&root).unwrap();
+        let cache = DiskCache::new(root.clone());
+        let voice = dir.0.join("voice.sherpa.onnx");
+        let cache_key = key(&voice, 100, "Ready");
+        let held = File::create(root.join(".write-lock")).unwrap();
+        // SAFETY: the test holds this local descriptor through the attempted write.
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        cache.store(cache_key, &clip(&[0.2, 0.3]));
+        assert!(!root.join(".pending").exists());
+        assert!(cache.get(cache_key).is_none());
+        drop(held);
+
+        cache.store(cache_key, &clip(&[0.2, 0.3]));
+        assert_eq!(cache.get(cache_key).unwrap().samples.len(), 2);
+        assert!(!root.join(".pending").exists());
+    }
+
+    #[test]
+    fn ignores_non_record_files_and_evicts_until_the_cache_fits() {
+        let dir = Scratch::new();
+        let root = dir.0.join("cache");
+        fs::create_dir(&root).unwrap();
+        let cache = DiskCache::new(root.clone());
+        let voice = dir.0.join("voice.sherpa.onnx");
+        let records = [
+            cache
+                .path(&key(&voice, 100, "oldest"))
+                .with_extension("pcm"),
+            cache.path(&key(&voice, 100, "older")),
+            cache.path(&key(&voice, 100, "newest")),
+        ];
+        for (offset, record) in records.iter().enumerate() {
+            let file = File::create(record).unwrap();
+            file.set_len((MAX_BYTES / 2 + 1) as u64).unwrap();
+            let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(offset as u64 + 1);
+            file.set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+        let stray = root.join("operator-note.opus");
+        fs::write(&stray, b"preserve").unwrap();
+        let non_record = cache.path(&key(&voice, 100, "directory"));
+        fs::create_dir(&non_record).unwrap();
+        assert!(cache.get(key(&voice, 100, "directory")).is_none());
+        assert!(cache.get(key(&voice, 100, "newest")).is_none());
+
+        let published = key(&voice, 100, "new recording");
+        cache.store(published, &clip(&[0.3]));
+        assert!(!records[0].exists());
+        assert!(!records[1].exists());
+        assert!(records[2].is_file());
+        assert_eq!(fs::read(&stray).unwrap(), b"preserve");
+        assert!(non_record.is_dir());
+        assert!(cache.get(published).is_some());
+    }
+
+    #[test]
     fn evicts_old_records_to_keep_the_total_file_budget() {
         let dir = Scratch::new();
         let root = dir.0.join("cache");
