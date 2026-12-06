@@ -208,27 +208,28 @@ mod tests {
             data: bytes.as_ptr(),
             length: bytes.len(),
         };
-        let prepare_registrar = |basis, attempt, listener: &TcpListener, record_version| {
-            let url = format!("https://{}/", listener.local_addr().unwrap());
-            prepare(
-                basis,
-                attempt,
-                &[abi::rptadv_asl_account_v2 {
-                    struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
-                    abi_version: 2,
-                    id: identity(local),
-                    jitter_min_ms: 20,
-                    jitter_initial_ms: 40,
-                    jitter_max_ms: 100,
-                    registration_interval_s: 600,
-                    registration_url: span(url.as_bytes()),
-                    record_version,
-                    registration_credential: span(b"fixture-only"),
-                    admission_changed: 0,
-                    jitter_authored: 0,
-                }],
-            )
-        };
+        let prepare_registrar =
+            |basis, attempt, listener: &TcpListener, record_version, initial| {
+                let url = format!("https://{}/", listener.local_addr().unwrap());
+                prepare(
+                    basis,
+                    attempt,
+                    &[abi::rptadv_asl_account_v2 {
+                        struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
+                        abi_version: 2,
+                        id: identity(local),
+                        jitter_min_ms: 20,
+                        jitter_initial_ms: initial,
+                        jitter_max_ms: 100,
+                        registration_interval_s: 600,
+                        registration_url: span(url.as_bytes()),
+                        record_version,
+                        registration_credential: span(b"fixture-only"),
+                        admission_changed: 0,
+                        jitter_authored: 0,
+                    }],
+                )
+            };
         let step = |token, phases: &[u32]| {
             for &phase in phases {
                 wait_for("managed ASL phase timed out", || {
@@ -279,12 +280,22 @@ mod tests {
             assert_eq!(observe(), (0, 5));
         };
 
-        let first = prepare_registrar(0, 1, &incumbent, [3; 16]);
+        let first = prepare_registrar(0, 1, &incumbent, [3; 16], 40);
         drop(reserved);
         step(first, &[1, 2, 4]);
         let incumbent_stream = connect(&incumbent);
         assert_eq!(observe(), (0, 2));
-        let interrupted = prepare_registrar(1, 2, &candidate, [4; 16]);
+
+        // A delay-only change leaves the unchanged registration in flight.
+        let retained = prepare_registrar(1, 2, &incumbent, [3; 16], 60);
+        step(retained, &[1, 2, 4]);
+        assert_eq!(observe(), (0, 2));
+        assert_eq!(
+            shared.lock().published[&local.station].delays,
+            Delays::new(20, 60, 100).unwrap()
+        );
+
+        let interrupted = prepare_registrar(2, 3, &candidate, [4; 16], 60);
         // HTTPS is still in flight when apply withdraws the published owner.
         wait_pending(interrupted, 1);
         wait_pending(interrupted, 3);
@@ -292,12 +303,12 @@ mod tests {
         step(interrupted, &[3, 4]);
         witness(&incumbent);
 
-        let replacement = prepare_registrar(1, 3, &candidate, [4; 16]);
+        let replacement = prepare_registrar(2, 4, &candidate, [4; 16], 60);
         step(replacement, &[1, 2]);
         witness(&candidate);
         step(replacement, &[3, 4]);
         witness(&incumbent);
-        step(prepare(1, 4, &[]), &[1, 2, 4]);
+        step(prepare(2, 5, &[]), &[1, 2, 4]);
         assert_eq!(observe(), (-1, 0));
         assert!(host.join_asl());
     }

@@ -479,34 +479,56 @@ mod tests {
             remote: span(""),
             codecs: span("ulaw"),
         });
-        let publish = |basis, attempt, rows: &[abi::rptadv_asl_account_v2], policies: &[_]| {
+        let try_prepare = |basis, attempt, rows: &[abi::rptadv_asl_account_v2], policies: &[_]| {
             let mut token = ptr::null_mut();
-            assert_eq!(
-                unsafe {
-                    OPERATIONS.prepare_with_codecs.unwrap()(
-                        context,
-                        basis,
-                        attempt,
-                        rows.as_ptr(),
-                        rows.len(),
-                        &admission,
-                        policies.as_ptr(),
-                        policies.len(),
-                        &mut token,
-                    )
-                },
-                0
-            );
-            for phase in [1, 2, 4] {
+            let status = unsafe {
+                OPERATIONS.prepare_with_codecs.unwrap()(
+                    context,
+                    basis,
+                    attempt,
+                    rows.as_ptr(),
+                    rows.len(),
+                    &admission,
+                    policies.as_ptr(),
+                    policies.len(),
+                    &mut token,
+                )
+            };
+            (status, token)
+        };
+        let prepare = |basis, attempt, rows: &[_], policies: &[_]| {
+            let (status, token) = try_prepare(basis, attempt, rows, policies);
+            assert_eq!(status, 0);
+            assert!(!token.is_null());
+            token
+        };
+        let step = |token, phase| unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
+        let finish = |token, phases: &[u32]| {
+            for &phase in phases {
                 wait_for("ASL selection did not finish", || {
-                    let status = unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
+                    let status = step(token, phase);
                     assert!(matches!(status, 0 | 1), "phase {phase} returned {status}");
                     status == 0
                 });
             }
         };
         drop(reserved);
-        publish(0, 1, &rows, &policies);
+        finish(prepare(0, 1, &rows, &policies), &[1, 2, 4]);
+
+        // Conflicting selections must leave the same committed accounts dialable.
+        let refused = (-1, ptr::null_mut());
+        assert_eq!(try_prepare(0, 2, &rows, &policies), refused);
+        assert_eq!(try_prepare(1, 1, &rows, &policies), refused);
+        let duplicate_station = [account(CALLER, 1, 2), account(RECEIVER, 1, 4)];
+        let duplicate_node = [account(CALLER, 1, 2), account(CALLER, 3, 4)];
+        assert_eq!(try_prepare(1, 2, &duplicate_station, &[]), refused);
+        assert_eq!(try_prepare(1, 2, &duplicate_node, &[]), refused);
+        assert_eq!(try_prepare(1, 2, &rows[..1], &policies), refused);
+
+        // An aggregate abort can reverse a dormant selection before it touches listeners.
+        let dormant = prepare(1, 2, &rows, &policies);
+        assert_eq!(try_prepare(1, 3, &rows, &policies), refused);
+        finish(dormant, &[3, 4]);
         host.open_asl();
         let endpoint = address.to_string();
         let dial = || {
@@ -553,14 +575,42 @@ mod tests {
             shared.lock().peers.entries.len() == 2
         });
         let incoming = take_accepted().unwrap();
-        for peer in [outgoing, incoming] {
+        for peer in [&outgoing, &incoming] {
             let PeerHandle::Iax(handle) = peer.as_ref() else {
                 panic!("expected the negotiated IAX peer");
             };
             assert_eq!(handle.peer.codec().as_deref(), Some("ulaw"));
             assert_eq!(handle.peer.sample_rate_hz(), 8_000);
         }
-        publish(1, 2, &[], &[]);
+
+        let PeerHandle::Iax(handle) = outgoing.as_ref() else {
+            panic!("expected the outgoing IAX peer");
+        };
+        let attaching = handle.managed.as_ref().unwrap().attaching().unwrap();
+        let mut changed = [account(CALLER, 1, 2), account(RECEIVER, 3, 4)];
+        changed[0].jitter_initial_ms = 60;
+        changed[0].jitter_authored = 1;
+        let update = prepare(1, 3, &changed, &policies);
+        for phase in [1, 3] {
+            assert_eq!(step(update, phase), 1);
+            wait_for("the change did not wait for the attaching peer", || {
+                shared.lock().pending.as_ref().and_then(|p| p.reply) == Some((phase, 1))
+            });
+            let state = shared.lock();
+            assert_eq!(state.committed, NonZeroU64::new(1));
+            assert_eq!(
+                state.published[&rows[0].id.station_uuid].delays,
+                Delays::new(20, 40, 100).unwrap()
+            );
+        }
+        attaching.completed(false);
+        drop(outgoing);
+        drop(incoming);
+        // The owner can repeat reverse while another participant is still finishing.
+        finish(update, &[3, 3, 4]);
+        assert_eq!(shared.lock().committed, NonZeroU64::new(1));
+
+        finish(prepare(1, 4, &[], &[]), &[1, 2, 4]);
         let (status, retired) = dial();
         assert!(status == -1 && retired.is_none());
         assert!(host.join_asl());
