@@ -136,6 +136,40 @@ fn site_backends_absent_unselected_is_allowed_selected_is_required() {
 }
 
 #[test]
+fn modular_equipment_loads_only_the_selected_serial_and_radio_interface_tables() {
+    let mut settings = ResolvedSiteSettings {
+        inputs: vec![input(
+            "serial",
+            endpoint(SiteBackend::Serial, "/unbound-serial", "dcd"),
+        )],
+        ..Default::default()
+    };
+    let serial = SiteBackends::load_modular([&settings], EquipmentDevices::default()).unwrap();
+    assert!(serial.serial().is_some());
+    assert!(serial.gpio().is_none());
+
+    settings.inputs = vec![input(
+        "parallel",
+        endpoint(SiteBackend::Parallel, "/unbound-parallel", "10"),
+    )];
+    let parallel = SiteBackends::load_modular([&settings], EquipmentDevices::default()).unwrap();
+    let table = parallel.gpio().unwrap();
+    assert!(table.parallel_open.is_some());
+    assert!(table.device_open_without_ptt.is_none());
+    assert!(parallel.serial().is_none());
+
+    settings.inputs.push(input(
+        "radio-interface",
+        endpoint(SiteBackend::Cm119, "/unbound-radio-interface", "1"),
+    ));
+    let combined = SiteBackends::load_modular([&settings], EquipmentDevices::default()).unwrap();
+    let table = combined.gpio().unwrap();
+    assert!(table.parallel_open.is_some());
+    assert!(table.device_open_without_ptt.is_some());
+    assert!(combined.serial().is_none());
+}
+
+#[test]
 fn enabled_port_adds_its_provider_and_poll_demand_to_the_shared_site_sensor() {
     use crate::fixture::station::{LOCAL, SITE, prepare};
     use rpt_advanced_core::config::resources::candidate::{ResourceKind, ResourceScope};
