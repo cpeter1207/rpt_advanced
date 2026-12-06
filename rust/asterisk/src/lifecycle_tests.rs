@@ -772,6 +772,7 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
     let detach = table.peer_step_detach.unwrap();
     let mut media = None;
     let mut prepared_audio = None;
+    let mut transport = None;
     let mut step_result = None;
     // SAFETY: both callback tables belong to the live frontend through confirmed shutdown.
     unsafe {
@@ -816,6 +817,39 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
                 samples[80..].fill(-0.25);
                 let full = encode(&samples);
                 prepared_audio = Some((start, half, discard, full, encoded));
+
+                let elapsed = table.peer_elapsed_ms.unwrap();
+                let before = elapsed(table.context, peer);
+                let mut source: ffi::rptadv_peer_source_result_v1 = std::mem::zeroed();
+                source.struct_size = size_of_val(&source) as u32;
+                source.abi_version = 1;
+                let observed = table.peer_read_source.unwrap()(
+                    table.context,
+                    peer,
+                    0,
+                    ptr::null(),
+                    None,
+                    ptr::null_mut(),
+                    &mut source,
+                );
+                let digit = table.peer_send_digit.unwrap()(table.context, peer, b'1');
+                let packet = table.peer_send_prepared.unwrap()(
+                    table.context,
+                    peer,
+                    encoded.as_ptr(),
+                    encoded.len(),
+                    160,
+                    0,
+                );
+                transport = Some((
+                    before,
+                    elapsed(table.context, peer),
+                    observed,
+                    source,
+                    digit,
+                    packet,
+                ));
+
                 let mut registration = ptr::null_mut();
                 let attached = attach(
                     table.context,
@@ -824,9 +858,22 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
                     ptr::from_ref(&notify).cast_mut().cast(),
                     &mut registration,
                 );
-                let (scheduled, ran) = if registration.is_null() {
-                    (None, false)
+                let (scheduled, ran, duplicate) = if registration.is_null() {
+                    (None, false, None)
                 } else {
+                    let mut second = ptr::null_mut();
+                    let duplicate = attach(
+                        table.context,
+                        peer,
+                        Some(notify_step),
+                        ptr::from_ref(&notify).cast_mut().cast(),
+                        &mut second,
+                    );
+                    let refused = second.is_null();
+                    if !refused {
+                        stop(table.context, second);
+                        detach(table.context, second);
+                    }
                     let scheduled = set_deadline(table.context, peer, 0);
                     wake(table.context, registration);
                     let ran = stepped
@@ -834,9 +881,9 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
                         .is_ok();
                     stop(table.context, registration);
                     detach(table.context, registration);
-                    (Some(scheduled), ran)
+                    (Some(scheduled), ran, Some((duplicate, refused)))
                 };
-                step_result = Some((attached, scheduled, ran));
+                step_result = Some((attached, scheduled, ran, duplicate));
                 info_result
             },
             table.peer_destroy.unwrap(),
@@ -858,7 +905,19 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
     assert_ne!(encoded[0], encoded[80]);
     assert_ne!(encoded[0], 0xff);
     assert_ne!(encoded[80], 0xff);
-    assert_eq!(step_result, Some((0, Some(0), true)));
+    let (before, after, observed, source, digit, packet) = transport.unwrap();
+    assert!(before <= after && after != u32::MAX);
+    assert_eq!(
+        (
+            observed,
+            source.state,
+            source.progress,
+            source.finish_pending
+        ),
+        (0, 1, 0, 0)
+    );
+    assert_eq!((digit, packet), (-1, -1));
+    assert_eq!(step_result, Some((0, Some(0), true, Some((-1, true)))));
 }
 
 #[test]

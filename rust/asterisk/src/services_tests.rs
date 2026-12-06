@@ -852,6 +852,16 @@ fn peer_services_validate_buffers_dispatch_borrowed_events_and_release_once() {
         assert_eq!(peer_write(null, peer, ptr::null(), 1), -1);
         assert_eq!(peer_write(null, peer, ptr::null(), 0), 0);
         assert_eq!(peer_write(null, peer, [0.5].as_ptr(), 1), 0);
+
+        // A transport ending without its own channel's hangup source is a failure.
+        host(|state| state.failure = 31);
+        for (source, expected) in [(c"", -1), (c"IAX2/test", ffi::RPTADV_PEER_REMOTE_HANGUP)] {
+            host(|state| state.hangup_source = source);
+            assert_eq!(peer_ready(null, peer), expected);
+            assert_eq!(peer_read(null, peer, Some(event), context), expected);
+        }
+        assert_eq!(received, [(3, 2), (2, 1), (1, 4)]);
+        host(|state| state.failure = 0);
         peer_destroy(null, peer);
         peer_destroy(null, null);
     }
