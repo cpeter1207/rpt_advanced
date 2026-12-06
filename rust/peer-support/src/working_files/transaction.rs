@@ -734,6 +734,14 @@ mod tests {
         guard.prune_directory(&retired).unwrap();
         assert!(!parent.exists());
 
+        write(&parent, b"operator contents");
+        assert_eq!(
+            guard.prune_directory(&retired),
+            Err(InstallError::Store(CaptureError::UnsafeFile))
+        );
+        assert_eq!(std::fs::read(&parent).unwrap(), b"operator contents");
+        std::fs::remove_file(&parent).unwrap();
+
         let leaf = parent.join("retired");
         directory(&parent);
         directory(&leaf);
@@ -776,6 +784,66 @@ mod tests {
         );
         assert_eq!(guard.reconcile_file(&path, None, None, 64), Ok(()));
         assert!(!fixture.root.join("working/ports").exists());
+    }
+
+    #[test]
+    fn working_file_recovery_preserves_operator_edits_and_retries_its_selection() {
+        let fixture = Fixture::new();
+        directory(&fixture.root.join("objects"));
+        let port = fixture.root.join("working/ports");
+        directory(&port);
+        let port = port.join("radio");
+        directory(&port);
+        let path =
+            CapturePath::new("ports/radio/metadata.json", FileRequirement::Optional).unwrap();
+        let file = port.join("metadata.json");
+        let previous = br#"{"name":"Previous station"}"#;
+        let selected = br#"{"name":"Selected station"}"#;
+        let external = br#"{"name":"Offline operator edit"}"#;
+        let source = artifact_sha256(previous);
+        let limit = 128;
+        let artifact = {
+            let store = fixture.open();
+            let guard = store.try_edit().unwrap();
+            let id = new_identity().unwrap();
+            let target = ImmutableTarget::public_object(&id.to_string(), "selected").unwrap();
+            let limits = ArtifactLimits {
+                max_path_bytes: 128,
+                max_file_bytes: limit,
+            };
+            guard.prepare_object_parent(id).unwrap();
+            let installed = guard.install_immutable(&target, selected, limits).unwrap();
+            let artifact = guard
+                .read_immutable(&target, installed.sha256(), limits)
+                .unwrap();
+
+            write(&file, external);
+            assert_eq!(
+                guard.reconcile_file(&path, Some(&source), Some(&artifact), limit),
+                Err(InstallError::Conflict)
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), external);
+
+            write(&file, previous);
+            guard
+                .reconcile_file(&path, Some(&source), Some(&artifact), limit)
+                .unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), selected);
+            artifact
+        };
+
+        let store = fixture.open();
+        let guard = store.try_edit().unwrap();
+        guard
+            .reconcile_file(&path, Some(&source), Some(&artifact), limit)
+            .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), selected);
+        for _ in 0..2 {
+            guard
+                .reconcile_file(&path, Some(artifact.sha256()), None, limit)
+                .unwrap();
+            assert!(!file.exists());
+        }
     }
 
     #[test]
