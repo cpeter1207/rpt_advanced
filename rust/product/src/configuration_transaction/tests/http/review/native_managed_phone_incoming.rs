@@ -361,11 +361,28 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
                     authenticated_privately,
                     "mailbox login must keep the caller private before Reverse Patch"
                 );
+                let call_id = client.get(&calls).body["_embedded"]["item"][0]["call_id"].clone();
+                assert!(call_id.is_string());
+                let same_private_call = |doc: &serde_json::Value| {
+                    let call = &doc["_embedded"]["item"][0];
+                    call["call_id"] == call_id
+                        && call["phase"] == "authenticated"
+                        && call["attached"] == false
+                };
+                // Bare 3 selects Reverse Patch only while the private menu is open.
+                caller.digits("*88#3#");
+                assert!(
+                    !caller.during(true, || {
+                        live_status::wait_for(&client, &calls, |doc| !same_private_call(doc))
+                    }) && same_private_call(&client.get(&calls).body),
+                    "leaving the private menu must preserve the detached authenticated call"
+                );
                 caller.digits("*3#");
                 let initially_muted = caller.during(true, || {
                     live_status::wait_for(&client, &calls, |doc| {
                         let call = &doc["_embedded"]["item"][0];
-                        call["attached"] == true
+                        call["call_id"] == call_id
+                            && call["attached"] == true
                             && call["phase"] == "attached"
                             && call["muted"] == true
                             && call["active"] == false
