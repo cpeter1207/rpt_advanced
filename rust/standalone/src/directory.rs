@@ -408,6 +408,12 @@ mod tests {
         let providers = Box::leak(Box::new(crate::providers::ProviderSet::load().unwrap()));
         let owner = crate::host_services::HostServicesOwner::new(Some(providers)).unwrap();
         let host = owner.descriptor();
+        let incumbent = unsafe { resolver(host.context) }.unwrap();
+        let _client = owner.managed_iax_client().unwrap();
+        assert!(ptr::eq(
+            unsafe { resolver(host.context) }.unwrap(),
+            incumbent
+        ));
         let mut results = Vec::<String>::new();
         let context = ptr::from_mut(&mut results).cast();
         assert_eq!(
@@ -456,6 +462,43 @@ mod tests {
             unsafe { directory_notice(ptr::null_mut(), reason) };
         }
     }
+
+    #[test]
+    fn directory_callbacks_reuse_the_lazily_opened_managed_resolver() {
+        let owner = crate::host_services::HostServicesOwner::new(None).unwrap();
+        let host = owner.descriptor();
+        let resolve_loopback = |results: &mut Vec<String>| {
+            // SAFETY: the retained host lends its callbacks and the result sink borrows the vector.
+            unsafe {
+                host.directory_addresses.unwrap()(
+                    host.context,
+                    c"127.0.0.1".as_ptr(),
+                    9,
+                    4569,
+                    Some(collect),
+                    ptr::from_mut(results).cast(),
+                )
+            }
+        };
+        let mut results = Vec::new();
+        assert_eq!(resolve_loopback(&mut results), -1);
+        assert!(results.is_empty());
+
+        let _client = owner.managed_iax_client().unwrap();
+        let selected = unsafe { resolver(host.context) }.unwrap();
+        assert_eq!(resolve_loopback(&mut results), 0);
+        assert_eq!(results, ["127.0.0.1"]);
+
+        let _reopened = owner.managed_iax_client().unwrap();
+        assert!(ptr::eq(
+            unsafe { resolver(host.context) }.unwrap(),
+            selected
+        ));
+        results.clear();
+        assert_eq!(resolve_loopback(&mut results), 0);
+        assert_eq!(results, ["127.0.0.1"]);
+    }
+
     #[test]
     fn callbacks_reject_missing_contexts_sinks_and_bad_borrows() {
         let null = ptr::null_mut();
