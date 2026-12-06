@@ -7605,6 +7605,17 @@ fn registered_mixed_route_warning_preserves_kind_and_deadline_without_inventing_
         wall_seconds: 120,
         ..clock()
     };
+    let ordinary: Vec<_> = runtime
+        .forecast_clock_speech(event_clock(119))
+        .into_iter()
+        .map(|source| source.text)
+        .collect();
+    let forecast: Vec<_> = runtime
+        .forecast_clock_speech(at)
+        .into_iter()
+        .map(|source| source.text)
+        .filter(|text| !ordinary.contains(text))
+        .collect();
     let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, at).unwrap() else {
         panic!("captured event bindings")
     };
@@ -7623,6 +7634,7 @@ fn registered_mixed_route_warning_preserves_kind_and_deadline_without_inventing_
         log.lock().unwrap().as_slice(),
         ["\u{2066}start_warning\u{2069} in \u{2068}2 minutes\u{2069}"]
     );
+    assert_eq!(*log.lock().unwrap(), forecast);
     assert!(runtime.stop(at.now_ms));
 }
 
@@ -9846,6 +9858,58 @@ fn scheduled_speech_forecast_counts_pauses_and_nested_calls_against_the_macro_li
         assert!(played.lock().unwrap().is_empty());
         assert!(runtime.stop(event_clock(120).now_ms));
     }
+}
+
+#[test]
+fn warning_at_its_start_boundary_is_silent_in_forecast_and_playback() {
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({}),
+        &[
+            (
+                "macro",
+                "start",
+                json!({"actions":[{"action":"message","message":"Event started.","destination":"local"}]}),
+            ),
+            (
+                "macro",
+                "warning",
+                json!({"actions":[{"action":"message","message":"Event starts soon.","destination":"local"}]}),
+            ),
+            (
+                "event",
+                "dawn",
+                json!({"start":{"at":"every day at 0:02 in UTC","macro":"start","warnings":[{"at":"every day at 0:02 in UTC","macro":"warning"}]}}),
+            ),
+        ],
+        &CapturingMedia(played.clone()),
+    );
+    let due = event_clock(120);
+    assert!(
+        runtime
+            .forecast_clock_speech(RuntimeClock { civil: None, ..due })
+            .is_empty()
+    );
+    let forecast: Vec<_> = runtime
+        .forecast_clock_speech(due)
+        .into_iter()
+        .map(|source| source.text)
+        .filter(|text| text.starts_with("Event "))
+        .collect();
+    assert_eq!(forecast, ["Event started."]);
+    assert!(played.lock().unwrap().is_empty());
+
+    for _ in 0..2 {
+        let Some((links::LinkEffect::None, receipt)) = runtime.advance_commands(PORT, due).unwrap()
+        else {
+            panic!("expected a scheduled message action");
+        };
+        receipt.settle(true);
+        assert!(runtime.advance_commands(PORT, due).unwrap().is_none());
+    }
+    assert_eq!(*played.lock().unwrap(), forecast);
+    assert!(runtime.stop(due.now_ms));
 }
 
 #[test]
