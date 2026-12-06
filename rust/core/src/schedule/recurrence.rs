@@ -265,6 +265,50 @@ mod tests {
     }
 
     #[test]
+    fn recurrence_retains_native_text_errors_and_rejects_invalid_results() {
+        for source in [
+            "".to_owned(),
+            "x".repeat(4097),
+            "every day at 00:00\0".into(),
+        ] {
+            assert_eq!(Recurrence::compile(&source, Some("UTC")), Err(Error::Text));
+        }
+
+        unsafe extern "C" fn no_zone(_: *const c_void) -> *const c_char {
+            ptr::null()
+        }
+        unsafe extern "C" fn rejected_clone(_: *const c_void, _: *mut Handle) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn rejected_comparison(
+            _: *const c_void,
+            _: *const c_void,
+            _: *mut u32,
+        ) -> i32 {
+            -1
+        }
+
+        let mut original = Recurrence::compile("every day at 0:00", Some("UTC")).unwrap();
+        let good = original.try_clone().unwrap();
+        assert_eq!(format!("{original:?}"), "Recurrence");
+
+        // Keep the real owner and its destroy callback. Each altered operation
+        // returns a failure without taking ownership or touching the native handle.
+        static INVALID_RESULTS: OnceLock<&'static Descriptor> = OnceLock::new();
+        original.descriptor = INVALID_RESULTS.get_or_init(|| {
+            Box::leak(Box::new(Descriptor {
+                zone: Some(no_zone),
+                clone_handle: Some(rejected_clone),
+                equal: Some(rejected_comparison),
+                ..*original.descriptor
+            }))
+        });
+        assert_eq!(original.effective_zone(), Err(Error::Provider));
+        assert_eq!(original.try_clone(), Err(Error::Provider));
+        assert_ne!(original, good);
+    }
+
+    #[test]
     fn rejects_incompatible_recurrence_prefix_identity_range_and_operations() {
         let production = api().unwrap();
         assert!(unsafe { validate(ptr::null()) }.is_err());
@@ -281,6 +325,10 @@ mod tests {
             },
             Descriptor {
                 name: c"rptadv.schedule".as_ptr(),
+                ..*production
+            },
+            Descriptor {
+                min_second: 0,
                 ..*production
             },
             Descriptor {
