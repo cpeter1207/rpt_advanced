@@ -657,6 +657,97 @@ fn exact_device_spans_mixer_intention_and_audio_enables_survive_resource_inherit
 }
 
 #[test]
+fn receiver_kerchunk_vad_requires_an_independent_closing_qualifier() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::VadMode};
+
+    for (enabled, qualifier, expected) in [
+        (true, None, VadMode::Continuous),
+        (true, Some("squelch"), VadMode::Kerchunk),
+        (true, Some("ctcss"), VadMode::Kerchunk),
+        (true, Some("dcs"), VadMode::Kerchunk),
+        (false, None, VadMode::Kerchunk),
+    ] {
+        let mut port = json!({"vad":{"enabled":enabled,"mode":"kerchunk"}});
+        if let Some(qualifier) = qualifier {
+            port[qualifier] = json!({"enabled":true});
+        }
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::RxSignaling,
+                    Some(json!({
+                        "squelch":{"enabled":false},"vad":{"mode":"continuous","timing":{"hang_ms":340}}
+                    })),
+                ),
+                (true, Kind::RxSignaling, Some(port)),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let rx = &profiles.port(id(2)).unwrap().signals.rx;
+                assert_eq!(
+                    (rx.vad_enabled, rx.vad_mode, rx.vad_hang_ms),
+                    (enabled, expected, 340)
+                );
+                if expected == VadMode::Continuous {
+                    let [warning] = profiles.warnings() else {
+                        panic!("expected one VAD warning")
+                    };
+                    assert_eq!(warning.resource.id, id(4));
+                    assert_eq!(warning.warning, ResourceWarning::InvalidValue("mode"));
+                } else {
+                    assert!(profiles.warnings().is_empty());
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn receiver_ctcss_frequency_fallback_depends_on_the_selected_decoder() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::SignalSource};
+
+    for (source, expected, frequency) in [
+        ("dsp", SignalSource::Dsp, 1230),
+        ("external", SignalSource::External, 1012),
+    ] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::RxSignaling,
+                    Some(json!({"ctcss":{"enabled":true,"frequency_hz":123.0}})),
+                ),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    Some(json!({"ctcss":{"source":source,"frequency_hz":101.2}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let decoder = &profiles.port(id(2)).unwrap().signals.rx.ctcss;
+                assert_eq!(decoder.binding.source, expected);
+                assert_eq!(decoder.tones.frequency, frequency);
+                if expected == SignalSource::Dsp {
+                    assert_eq!(decoder.tones.ordered, [frequency]);
+                    let [warning] = profiles.warnings() else {
+                        panic!("expected one decoder warning")
+                    };
+                    assert_eq!(warning.resource.id, id(4));
+                    assert_eq!(
+                        warning.warning,
+                        ResourceWarning::InvalidValue("frequency_hz")
+                    );
+                } else {
+                    assert!(profiles.warnings().is_empty());
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn unavailable_serial_acquisition_falls_back_to_domain_correct_inherited_squelch() {
     with_port(
         &[
