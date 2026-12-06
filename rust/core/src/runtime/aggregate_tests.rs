@@ -8746,6 +8746,169 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
 }
 
 #[test]
+fn receiver_and_equipment_commands_stay_with_their_confirmed_port_owner() {
+    use crate::{
+        command_language::{
+            CommandSource, InvocationContext, MacroOutcome, prepare_runtime_action,
+        },
+        config::resources::candidate::ResourceScope,
+        runtime::{
+            dtmf::{DigitEvent, DigitOutcome},
+            links::LinkEffect,
+        },
+        site::SiteCommand,
+    };
+
+    let configuration = |digit| {
+        station_fixture::configuration(
+            &[(PORT, "north"), (SECOND, "south")],
+            &[
+                (
+                    SITE,
+                    ResourceKind::Command,
+                    "",
+                    json!({"mappings":{"mute":{"command":digit,"protected":false,
+                        "action":"rx_mute_toggle","target":"port"}}}),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Macro,
+                    "local-mute",
+                    json!({"actions":[{"action":"rx_mute_toggle","target":"port"}]}),
+                ),
+            ],
+        )
+    };
+    let device = |_: &str, _: &ResolvedNodeSettings| {
+        Ok(Box::new(Device(Arc::new(Mutex::new(Vec::new())))) as Box<dyn DeviceHandoff>)
+    };
+    let mut runtime =
+        station_fixture::start(configuration("A"), &Media, adapter, device, clock()).unwrap();
+    let collect = |runtime: &mut Runtime<()>, digit, now: RuntimeClock| {
+        assert!(
+            runtime
+                .digit(
+                    PORT,
+                    DigitEvent::Digit {
+                        digit,
+                        now_ms: now.now_ms,
+                    },
+                )
+                .is_none()
+        );
+        let Some(DigitOutcome::Mapped(input)) =
+            runtime.digit(PORT, DigitEvent::Unkey { now_ms: now.now_ms })
+        else {
+            panic!("completed receiver mapping on unkey");
+        };
+        input
+    };
+    let port = PORT.parse().unwrap();
+    let inhibit =
+        prepare_runtime_action(&json!({"action":"set_transmit_inhibit","enabled":true})).unwrap();
+    let permit = |runtime: &mut Runtime<()>, now| {
+        let (_, LinkEffect::SiteCommand(SiteCommand::Inhibit(true), permit)) = runtime
+            .management_action(port, "operator", &inhibit, now)
+            .unwrap()
+        else {
+            panic!("equipment command from an admitted port");
+        };
+        permit
+    };
+    let muted = |runtime: &mut Runtime<()>, local| {
+        runtime.node(local).unwrap().radio_receive_status().muted
+    };
+    let incumbent = runtime.node(PORT).unwrap().command_work().unwrap();
+    let sibling = runtime.node(SECOND).unwrap().command_work().unwrap();
+    assert_eq!(incumbent.id(), sibling.id());
+
+    // A shared revision number does not make the two active command owners interchangeable.
+    let wrong_port = collect(&mut runtime, 'A', clock());
+    assert!(matches!(
+        runtime.dispatch_mapping(SECOND, wrong_port, clock()),
+        Err(RuntimeError::Rejected)
+    ));
+    let pending = permit(&mut runtime, clock());
+    assert!(pending.current(Some(clock().now_ms)));
+    assert!(matches!(
+        runtime.equipment_macro(SECOND, "local-mute", Some(&pending), clock()),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(runtime.advance_commands(SECOND, clock()).unwrap().is_none());
+    assert!(!muted(&mut runtime, PORT) && !muted(&mut runtime, SECOND));
+
+    let buffered = collect(&mut runtime, 'A', clock());
+    let action =
+        prepare_runtime_action(&json!({"action":"rx_mute_toggle","target":"port"})).unwrap();
+    let admitted = action
+        .admit(
+            &InvocationContext {
+                owner: ResourceScope::Port(port),
+                source: CommandSource::Management("operator".into()),
+                generation: incumbent.clone(),
+                requires_grant: false,
+                authorization: None,
+            },
+            false,
+        )
+        .unwrap();
+    let later = RuntimeClock {
+        now_ms: clock().now_ms + 1,
+        ..clock()
+    };
+    station_fixture::reload(
+        &mut runtime,
+        configuration("B"),
+        &Media,
+        adapter,
+        device,
+        later,
+    )
+    .unwrap();
+    assert_ne!(
+        runtime.node(PORT).unwrap().command_work().unwrap().id(),
+        incumbent.id()
+    );
+    assert!(!pending.current(Some(later.now_ms)));
+    assert!(matches!(
+        runtime.dispatch_mapping(PORT, buffered, later),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(matches!(
+        runtime.management_invocation(admitted, later),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(matches!(
+        runtime.equipment_macro(PORT, "local-mute", Some(&pending), later),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(runtime.advance_commands(PORT, later).unwrap().is_none());
+    assert!(!muted(&mut runtime, PORT) && !muted(&mut runtime, SECOND));
+
+    let fresh = collect(&mut runtime, 'B', later);
+    assert!(matches!(
+        runtime.dispatch_mapping(PORT, fresh, later),
+        Ok(LinkEffect::None)
+    ));
+    assert!(muted(&mut runtime, PORT) && !muted(&mut runtime, SECOND));
+    let pending = permit(&mut runtime, later);
+    let LinkEffect::CommandQueued(completion) = runtime
+        .equipment_macro(PORT, "local-mute", Some(&pending), later)
+        .unwrap()
+    else {
+        panic!("replacement owner admits its own equipment continuation");
+    };
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, later).unwrap() else {
+        panic!("expected the local receiver mute command");
+    };
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, later).unwrap().is_none());
+    assert_eq!(completion.outcome(), Some(MacroOutcome::Completed));
+    assert!(!muted(&mut runtime, PORT) && !muted(&mut runtime, SECOND));
+    assert!(runtime.stop(later.now_ms));
+}
+
+#[test]
 fn equipment_macro_retains_callers_deadline_after_a_wait() {
     use crate::command_language::{MacroOutcome, prepare_runtime_action};
     use serde_json::json;
