@@ -508,3 +508,146 @@ async fn negotiated_udp_audio_preserves_receipt_floor_and_restarts_dtmf_on_answe
         .expect("valid loopback RTP did not reach the negotiating endpoint")
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejected_rtp_packets_leave_negotiated_audio_and_keypad_alive() {
+    use crate::{abi, sip::call_media::Media};
+    use std::{ffi::c_void, net::UdpSocket, time::Duration};
+    use webrtc_util::marshal::Marshal;
+
+    #[derive(Default)]
+    struct Capture {
+        original: usize,
+        marked: usize,
+        gaps: u32,
+        digits: Vec<u8>,
+    }
+
+    unsafe extern "C" fn audio(
+        context: *mut c_void,
+        _: u64,
+        pcm: *const f32,
+        frames: usize,
+        concealed: u32,
+        _: *const abi::rptadv_source_birth_v1,
+    ) -> usize {
+        let capture = unsafe { &mut *context.cast::<Capture>() };
+        if concealed == 0 {
+            capture.original += frames;
+            let samples = unsafe { std::slice::from_raw_parts(pcm, frames) };
+            capture.marked += samples.iter().filter(|&&sample| sample > 0.01).count();
+        }
+        frames
+    }
+
+    unsafe extern "C" fn gap(context: *mut c_void, _: u64, frames: u32) -> u32 {
+        unsafe { &mut *context.cast::<Capture>() }.gaps += frames;
+        frames
+    }
+
+    unsafe extern "C" fn digit(context: *mut c_void, symbol: u32) -> i32 {
+        let capture = unsafe { &mut *context.cast::<Capture>() };
+        capture.digits.push(symbol as u8);
+        i32::from(capture.digits.len() == 1)
+    }
+
+    unsafe extern "C" fn reset(_: *mut c_void) -> i32 {
+        0
+    }
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let offer = sdp(
+        &format!("m=audio {port} RTP/AVP 0 110"),
+        "a=rtpmap:110 telephone-event/8000\r\na=fmtp:110 0-15\r\n",
+    );
+    let catalog = super::super::codec::load_catalog().unwrap();
+    let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+        .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+    let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+    let mut media = Media::new(&offer, 87, jitter, [40, 60, 100], &catalog)
+        .await
+        .unwrap();
+    let local = MediaDescription::parse_answer(media.answer())
+        .unwrap()
+        .remote;
+    let send = |sequence_number, timestamp, payload_type, ssrc, payload: &[u8]| {
+        let header = rtp::header::Header {
+            version: 2,
+            sequence_number,
+            timestamp,
+            payload_type,
+            ssrc,
+            ..Default::default()
+        };
+        let mut wire = header.marshal().unwrap().to_vec();
+        wire.extend_from_slice(payload);
+        assert_eq!(peer.send_to(&wire, local).unwrap(), wire.len());
+    };
+
+    let mut capture = Capture::default();
+    let mut sink = abi::rptadv_peer_source_sink_v1 {
+        struct_size: std::mem::size_of::<abi::rptadv_peer_source_sink_v1>() as u32,
+        abi_version: 1,
+        context: std::ptr::from_mut(&mut capture).cast(),
+        host_clock_epoch: 7,
+        audio_timed: Some(audio),
+        gap: Some(gap),
+        source_discontinuity: Some(reset),
+        digit: Some(digit),
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut read = || {
+        sink.reference_now_ns = crate::frontend::monotonic_ns();
+        let mut result = unsafe { std::mem::zeroed() };
+        // SAFETY: the sink borrows the captured audio and digit records for this turn.
+        unsafe { media.read(0, &sink, &mut result) }.unwrap();
+        assert_eq!(result.state, 1);
+        result.progress
+    };
+
+    send(1, 160, 0, 87, &[0x99; 160]);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while capture.original == 0 {
+            read();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(capture.original, 160);
+
+    assert_eq!(peer.send_to(&[0x80, 0], local).unwrap(), 2);
+    send(2, 320, 8, 87, &[0x19; 160]);
+    send(3, 320, 0, 88, &[0x19; 160]);
+    send(4, 320, 0, 87, &[0x19; 241]);
+    send(5, 320, 110, 87, &[11, 0x8c, 1]);
+    send(6, 320, 110, 87, &[11, 0x8c, 0, 0]);
+    send(7, 320, 110, 87, &[11, 12, 0, 160]);
+    send(8, 320, 110, 87, &[11, 0x8c, 1, 64]);
+    send(9, 320, 110, 87, &[11, 0x8c, 1, 64]);
+    send(10, 320, 0, 87, &[0x99; 160]);
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while capture.original < 320 || capture.digits.len() < 2 {
+            let offered = capture.digits.len();
+            let progress = read();
+            if offered == 0 && capture.digits.len() == 1 {
+                assert_eq!(progress, 2, "the sink refused the first completed digit");
+                assert_eq!(capture.original, 160, "later audio overtook the held digit");
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (capture.original, capture.marked, capture.gaps),
+        (320, 320, 0)
+    );
+    assert_eq!(
+        capture.digits,
+        [b'#', b'#'],
+        "one digit offered twice on backpressure"
+    );
+}
