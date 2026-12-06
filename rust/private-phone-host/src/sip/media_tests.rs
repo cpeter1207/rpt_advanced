@@ -455,6 +455,9 @@ fn failed_audio_and_expired_keypad_events_do_not_poison_the_sender() {
     assert_eq!(egress.retire(), Err(MediaError::Retired));
     assert!(egress.digit.is_none() && egress.pending.is_none());
     assert_eq!(egress.begin_digit(b'1', 115, 8_000, 331), -1);
+    egress
+        .poll_digit(331, |_| panic!("a retired keypad event cannot reach UDP"))
+        .unwrap();
     assert_eq!(
         egress.send(audio, 331, |_| panic!("a retired source cannot reach UDP")),
         Ok(SendStatus::Expired)

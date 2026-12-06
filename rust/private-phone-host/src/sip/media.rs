@@ -1124,9 +1124,6 @@ impl RtpEgress {
         send: impl FnOnce(&[u8]) -> std::io::Result<usize>,
     ) -> Result<SendStatus, MediaError> {
         use webrtc_util::marshal::Marshal;
-        if self.epoch == 0 {
-            return Ok(SendStatus::Expired);
-        }
         if let Some(pending) = &self.pending {
             if pending.audio != packet.audio {
                 return Ok(SendStatus::WouldBlock);
