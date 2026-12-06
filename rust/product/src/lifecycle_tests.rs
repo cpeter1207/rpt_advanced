@@ -315,10 +315,14 @@ fn startup_waits_for_the_radio_activation_acknowledgement() {
 
 #[test]
 fn activation_reload_poll_stays_admitted_until_commit_or_safe_rollback() {
-    use std::sync::atomic::AtomicI32;
+    use std::sync::atomic::{AtomicBool, AtomicI32};
     static ACTIVATION: AtomicI32 = AtomicI32::new(0);
+    static PENDING_OBSERVED: AtomicBool = AtomicBool::new(false);
     unsafe extern "C" fn ready(_: *mut c_void, _: *mut c_void) -> i32 {
         let status = ACTIVATION.load(Ordering::Acquire);
+        if status > 0 {
+            PENDING_OBSERVED.store(true, Ordering::Release);
+        }
         if status < 0 {
             ACTIVATION.store(0, Ordering::Release);
         }
@@ -334,29 +338,42 @@ fn activation_reload_poll_stays_admitted_until_commit_or_safe_rollback() {
     table.radio_ready = Some(ready);
     table.asl_provider = &crate::fixture::asl::PROVIDER;
     SKIP_TICKER_THREAD.store(true, Ordering::Release);
-    for (device, terminal, expected) in [
-        ("new", 0, AdoptionOutcome::Confirmed),
-        ("rejected", -123, AdoptionOutcome::RolledBack),
+    for (device, terminal, loses_storage, expected) in [
+        ("new", 0, false, Ok(AdoptionOutcome::Confirmed)),
+        ("rejected", -123, false, Ok(AdoptionOutcome::RolledBack)),
+        ("unconfirmed", 0, true, Err(RuntimeError::Restore)),
     ] {
         ACTIVATION.store(0, Ordering::Release);
+        PENDING_OBSERVED.store(false, Ordering::Release);
         SKIP_TICKER_THREAD.store(true, Ordering::Release);
         assert_eq!(
             unsafe { start_table(active_configuration(&[radio("old")]), &table) },
             0
         );
         let (engine, call) = selected().unwrap();
+        let incumbent = engine.modular_observed().active_revision.unwrap();
+        clear_scheduler_notices();
         ACTIVATION.store(1, Ordering::Release);
         std::thread::scope(|threads| {
             let applying =
                 threads.spawn(|| reload(&engine, active_configuration(&[radio(device)])));
             let deadline = Instant::now() + Duration::from_secs(3);
-            while !engine.reloading.load(Ordering::Acquire) {
-                assert!(!applying.is_finished() && Instant::now() < deadline);
+            while !engine.reloading.load(Ordering::Acquire)
+                || !PENDING_OBSERVED.load(Ordering::Acquire)
+            {
+                if applying.is_finished() || Instant::now() >= deadline {
+                    ACTIVATION.store(0, Ordering::Release);
+                    panic!("replacement radio never reported pending readiness");
+                }
                 std::thread::yield_now();
             }
-            assert!(engine.enter().is_err());
+            let blocked = engine.enter().is_err();
+            if loses_storage {
+                engine.inhibit_modular();
+            }
             ACTIVATION.store(terminal, Ordering::Release);
-            assert_eq!(applying.join().unwrap(), Ok(expected));
+            assert!(blocked);
+            assert_eq!(applying.join().unwrap(), expected);
         });
         let retained = engine
             .run(|host| {
@@ -374,9 +391,114 @@ fn activation_reload_poll_stays_admitted_until_commit_or_safe_rollback() {
             })
             .unwrap();
         assert_eq!(retained, if terminal == 0 { device } else { "old" });
+        if loses_storage {
+            let observed = engine.modular_observed();
+            assert_eq!(
+                observed.active_revision.as_deref(),
+                Some(incumbent.as_str())
+            );
+            assert!(!observed.status_ready);
+            assert!(!engine.permits_modular_save(&incumbent));
+            assert!(scheduler_notices().iter().any(|line| {
+                line == "configuration adoption failed during owner confirmation: restore"
+            }));
+        }
         drop(call);
         assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
     }
+}
+
+#[test]
+fn stale_registered_actions_cannot_change_the_live_receiver() {
+    use crate::management::{Effect, Fault};
+    use rpt_advanced_core::command_language::{
+        CommandSource, InvocationContext, prepare_runtime_action,
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    assert_eq!(unsafe { start(active_configuration(&[])) }, 0);
+    let (engine, call) = selected().unwrap();
+    let port = LOCAL.parse().unwrap();
+    let action =
+        prepare_runtime_action(&json!({"action":"rx_mute_toggle","target":"port"})).unwrap();
+    let admit = |revision: &str| {
+        let owner = engine.command_owner(port, revision, &action).unwrap();
+        action
+            .admit(
+                &InvocationContext {
+                    owner: owner.scope,
+                    generation: owner.generation,
+                    requires_grant: owner.requires_grant,
+                    source: CommandSource::Management("operator".into()),
+                    authorization: None,
+                },
+                false,
+            )
+            .unwrap()
+    };
+    let muted = || {
+        engine
+            .run(|host| {
+                Ok(host
+                    .runtime
+                    .node(LOCAL)
+                    .unwrap()
+                    .radio_receive_status()
+                    .muted)
+            })
+            .unwrap()
+    };
+
+    let initial = engine.modular_observed().active_revision.unwrap();
+    let previous = admit(&initial);
+    assert!(!muted());
+    assert_eq!(
+        reload(
+            &engine,
+            active_configuration(&[(
+                LOCAL,
+                Kind::Command,
+                "",
+                json!({"mappings":{"mute":{"command":"5","protected":false,"action":"rx_mute_toggle","target":"port"}}}),
+            )]),
+        ),
+        Ok(AdoptionOutcome::Confirmed)
+    );
+    let current = engine.modular_observed().active_revision.unwrap();
+    assert_ne!(initial, current);
+    assert!(matches!(
+        engine.command_owner(port, &initial, &action),
+        Err(Fault::Conflict)
+    ));
+    assert!(matches!(
+        engine.dispatch_registered(&initial, previous),
+        Effect::Rejected
+    ));
+    assert!(!muted(), "retired work must leave the receiver untouched");
+
+    assert!(matches!(
+        engine.dispatch_registered(&current, admit(&current)),
+        Effect::Admitted
+    ));
+    assert!(muted());
+    let ready = admit(&current);
+    engine.inhibit_modular();
+    assert!(matches!(
+        engine.command_owner(port, &current, &action),
+        Err(Fault::Conflict)
+    ));
+    assert!(matches!(
+        engine.dispatch_registered(&current, ready),
+        Effect::Rejected
+    ));
+    assert!(muted(), "inhibited work must leave the receiver untouched");
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
+    assert!(!engine.permits_modular_save(&current));
 }
 
 #[test]
