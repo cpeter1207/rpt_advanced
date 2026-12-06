@@ -233,6 +233,8 @@ impl Recurrence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schedule::tests::{fail_equal, fail_recurrence_clone, missing_recurrence_zone};
+
     #[test]
     fn resolves_real_matched_recurrence_descriptor() {
         assert_eq!(provider_ready(), Ok(()));
@@ -274,20 +276,6 @@ mod tests {
             assert_eq!(Recurrence::compile(&source, Some("UTC")), Err(Error::Text));
         }
 
-        unsafe extern "C" fn no_zone(_: *const c_void) -> *const c_char {
-            ptr::null()
-        }
-        unsafe extern "C" fn rejected_clone(_: *const c_void, _: *mut Handle) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn rejected_comparison(
-            _: *const c_void,
-            _: *const c_void,
-            _: *mut u32,
-        ) -> i32 {
-            -1
-        }
-
         let mut original = Recurrence::compile("every day at 0:00", Some("UTC")).unwrap();
         let good = original.try_clone().unwrap();
         assert_eq!(format!("{original:?}"), "Recurrence");
@@ -297,9 +285,9 @@ mod tests {
         static INVALID_RESULTS: OnceLock<&'static Descriptor> = OnceLock::new();
         original.descriptor = INVALID_RESULTS.get_or_init(|| {
             Box::leak(Box::new(Descriptor {
-                zone: Some(no_zone),
-                clone_handle: Some(rejected_clone),
-                equal: Some(rejected_comparison),
+                zone: Some(missing_recurrence_zone),
+                clone_handle: Some(fail_recurrence_clone),
+                equal: Some(fail_equal),
                 ..*original.descriptor
             }))
         });
