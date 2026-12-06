@@ -2128,6 +2128,7 @@ fn parrot_epoch_rejects_delayed_preparation_and_rearms_after_unkey() {
     assert!(control.queue_captured_parrot(&prior, queued_parrot()));
 
     node.observe_parrot_at_epoch(true, &[0.875], 1);
+    assert!(!control.queue_prepared_parrot(queued_parrot()));
     node.observe_parrot_at_epoch(true, &[0.875], 2);
     node.observe_parrot_at_epoch(true, &[0.875], 2);
     node.observe_parrot_at_epoch(false, &[], 2);
