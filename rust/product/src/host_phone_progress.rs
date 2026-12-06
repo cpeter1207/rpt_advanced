@@ -271,7 +271,7 @@ impl Input {
 
     fn append(&mut self, pcm: &[f32], rate: u32, polled_at: Instant) {
         let limit = rate as usize / 5;
-        if pcm.is_empty() || pcm.len() > limit || polled_at.elapsed() > PRESENTATION_LIMIT {
+        if pcm.len() > limit || polled_at.elapsed() > PRESENTATION_LIMIT {
             return;
         }
         while self.held + pcm.len() > limit {
@@ -490,21 +490,27 @@ pub(crate) fn fixture_cut_progress(
 mod tests {
     use super::*;
 
+    fn progress_ring(rate: u32) -> (Writer, TimedInput) {
+        let (pcm, reader) = InboundRing::open_receiver(rate, InboundPolicy::Media).unwrap();
+        let (stamps, incoming) = rtrb::RingBuffer::new(32);
+        (
+            Writer {
+                pcm,
+                stamps,
+                last: None,
+                frame: 0,
+            },
+            TimedInput {
+                pcm: reader,
+                incoming,
+                stamp: None,
+            },
+        )
+    }
+
     #[test]
     fn full_pcm_ring_coalesces_unwritten_timestamps_and_resumes_fresh_audio() {
-        let (pcm, reader) = InboundRing::open_receiver(48_000, InboundPolicy::Media).unwrap();
-        let (stamps, incoming) = rtrb::RingBuffer::new(32);
-        let mut writer = Writer {
-            pcm,
-            stamps,
-            last: None,
-            frame: 0,
-        };
-        let mut reader = TimedInput {
-            pcm: reader,
-            incoming,
-            stamp: None,
-        };
+        let (mut writer, mut reader) = progress_ring(48_000);
         let old = Instant::now() - Duration::from_secs(2);
         let old_pcm = [-0.5; 1024];
         for _ in 0..32 {
@@ -552,5 +558,80 @@ mod tests {
             waiting_stamps, 2,
             "one accepted origin and one unwritten position"
         );
+    }
+
+    #[test]
+    fn deferred_progress_evicts_old_audio_before_the_reader_is_installed() {
+        const RATE: u32 = 48_000;
+        let (writer, mut reader) = progress_ring(RATE);
+        let mut input = Input::default();
+        let first = Instant::now();
+        input.append(&[-0.5; 960], RATE, first);
+        for _ in 0..10 {
+            input.append(&[-0.25; 960], RATE, Instant::now());
+            input.pump();
+        }
+        assert_eq!(input.held, 9_600);
+        assert_eq!(input.waiting.front().unwrap().pcm[0], -0.25);
+
+        // No audio owner consumed the pending blocks during this delay.
+        std::thread::sleep(PRESENTATION_LIMIT + Duration::from_millis(1));
+        input.pump();
+        assert!(input.waiting.is_empty());
+        input.append(&[-0.5; 960], RATE, first);
+        assert_eq!(input.held, 0, "an expired offer must never reach the ring");
+        input.append(&[0.5; 960], RATE, Instant::now());
+        input.writer = Some(writer);
+        input.pump();
+
+        assert_eq!(input.held, 0);
+        assert_eq!(input.writer.as_ref().unwrap().frame, 960);
+        let mut audio = [0.0; 480];
+        assert!(reader.render(&mut audio));
+        assert!(audio.iter().all(|sample| *sample > -0.1));
+        assert!(audio.iter().filter(|&&sample| sample > 0.25).count() > 240);
+    }
+
+    #[test]
+    fn progress_resumes_after_pcm_or_timestamp_backpressure() {
+        // 48 kHz fills the native PCM ring first. At 8 kHz the 32 timestamps fill first.
+        for (rate, frames, offers, accepted) in [(48_000, 960, 9, 8192), (8_000, 160, 33, 5120)] {
+            let (writer, mut reader) = progress_ring(rate);
+            let mut input = Input {
+                writer: Some(writer),
+                ..Input::default()
+            };
+            let queued = vec![0.25; frames];
+            let newest = vec![-0.5; frames];
+            let first = Instant::now() - Duration::from_millis(1);
+            for i in 0..offers {
+                let samples = if i + 1 == offers { &newest } else { &queued };
+                input.append(samples, rate, first + Duration::from_micros(i as u64));
+                input.pump();
+            }
+            let pending = input.waiting.front().unwrap();
+            assert_eq!(input.waiting.len(), 1);
+            assert_eq!(pending.used, accepted - (offers - 1) * frames);
+            assert_eq!(input.held, offers * frames - accepted);
+            assert_eq!(input.writer.as_ref().unwrap().frame, accepted as u64);
+            assert_eq!(reader.incoming.slots(), offers.min(32));
+
+            let mut rendered_latest = false;
+            for _ in 0..128 {
+                let mut audio = [0.0; 480];
+                let audible = reader.render(&mut audio);
+                input.pump();
+                if audible && audio.iter().any(|&sample| sample < -0.25) {
+                    rendered_latest = true;
+                    break;
+                }
+            }
+            assert!(rendered_latest, "{rate} Hz discarded the deferred PCM");
+            assert_eq!(input.held, 0);
+            assert_eq!(
+                input.writer.as_ref().unwrap().frame,
+                (offers * frames) as u64
+            );
+        }
     }
 }
