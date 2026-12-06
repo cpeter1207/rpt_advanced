@@ -9620,6 +9620,80 @@ fn dispatch_link_rejection_cues_the_operator_without_dialing_or_forwarding() {
 }
 
 #[test]
+fn link_rejection_feedback_follows_the_requesting_peer_or_injected_digits() {
+    use crate::{
+        command_language::MacroOutcome,
+        link::{PeerIdentity, PeerSignals},
+        runtime::{dtmf::DigitOutcome, links::LinkEffect},
+    };
+
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({"mappings":{"test_loop":{"command":"A","action":"call_macro","macro":"test_loop","protected":false}}}),
+        &[
+            ("echolink", "", json!({"telemetry":"demand"})),
+            (
+                "macro",
+                "test_loop",
+                json!({"actions":[{"action":"execute_dtmf","digits":"*31000#"}]}),
+            ),
+        ],
+        &CapturingMedia(messages.clone()),
+    );
+    let caller = PeerSignals::new().reply_target();
+    let other = PeerSignals::new().reply_target();
+    for (remote, reply) in [("3002000", &caller), ("3002001", &other)] {
+        runtime.incoming(PORT, remote, true).unwrap();
+        runtime
+            .node(PORT)
+            .unwrap()
+            .links()
+            .attach_ingress(PeerIdentity::from_operator(remote).unwrap(), reply.clone())
+            .unwrap();
+        assert!(!runtime.echo_telemetry_allows(PORT, reply, clock().now_ms));
+    }
+
+    let links = runtime.node(PORT).unwrap().links();
+    let input = "*31000#"
+        .chars()
+        .find_map(|digit| {
+            match links.peer_digit("3002000", digit, clock().now_ms, caller.clone()) {
+                Some(DigitOutcome::Mapped(input)) => Some(input),
+                _ => None,
+            }
+        })
+        .expect("self-connect command from the active EchoLink peer");
+    assert!(matches!(
+        runtime.dispatch_mapping(PORT, input, clock()),
+        Ok(LinkEffect::None)
+    ));
+    assert!(runtime.echo_telemetry_allows(PORT, &caller, clock().now_ms));
+    assert!(!runtime.echo_telemetry_allows(PORT, &other, clock().now_ms));
+    let rejection = "Connection to node,1,0,0,0 rejected because it would create a link loop";
+    assert_eq!(*messages.lock().unwrap(), [rejection]);
+
+    let LinkEffect::CommandQueued(response) =
+        enter_mapping(&mut runtime, PORT, None, "A#", clock().now_ms).unwrap()
+    else {
+        panic!("queued local self-connect macro");
+    };
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, clock()).unwrap() else {
+        panic!("specific rejection already queued for the injected command");
+    };
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+    assert_eq!(response.outcome(), Some(MacroOutcome::Completed));
+    assert_eq!(*messages.lock().unwrap(), [rejection, rejection]);
+    assert!(runtime.next_link().is_none());
+    for remote in ["3002000", "3002001"] {
+        runtime.node(PORT).unwrap().links().ended(remote);
+        runtime.peer_detached(PORT, remote, clock().now_ms);
+    }
+    assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
 fn clock_forecast_uses_the_selected_port_message_and_captured_minute() {
     use crate::command_language::prepare_runtime_action;
 
