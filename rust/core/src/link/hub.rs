@@ -681,13 +681,6 @@ impl LinkManager {
             .iter()
             .any(|retry| retry.name == remote && retry.outage_observed)
     }
-    /// Pause retained intent without cancelling it.
-    pub fn pause_retries(&mut self) {
-        for retry in &mut self.retries {
-            retry.paused = true;
-            retry.outage_observed = false;
-        }
-    }
     /// Resume retained intent with immediate first attempts.
     pub fn resume_retries(&mut self, now_ms: u64) {
         for retry in &mut self.retries {
@@ -716,11 +709,7 @@ impl LinkManager {
         true
     }
 
-    /// Resume only automatic permanent recovery records.
-    pub fn resume_permanent_retries(&mut self, now_ms: u64) {
-        self.resume_permanent_filtered(now_ms, None);
-    }
-
+    /// Resume automatic permanent recovery for the selected protocol.
     pub(crate) fn resume_permanent_filtered(&mut self, now_ms: u64, protocol: Option<ProtocolId>) {
         for retry in self.retries.iter_mut().filter(|retry| {
             retry.automatic && PeerIdentity::matches_protocol(&retry.name, protocol)

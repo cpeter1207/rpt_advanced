@@ -162,14 +162,33 @@ fn explicit_reconnect_resumes_only_a_matching_paused_permanent_retry() {
     assert!(!hub.resume_permanent_retry("3000", Mode::TRANSCEIVE, 10));
     assert!(!hub.resume_permanent_retry("2000", Mode::TRANSCEIVE, 10));
     assert!(hub.snapshot().iter().any(|peer| peer.name == "2000"));
+    assert!(!hub.active_permanent("2000", Mode::MONITOR));
 
     hub.retain_retry("4000", Mode::TRANSCEIVE, 0).unwrap();
     assert!(!hub.resume_permanent_retry("4000", Mode::TRANSCEIVE, 10));
-    hub.pause_retries();
+    hub.disconnect_permanent_all();
     assert!(hub.resume_permanent_retry("4000", Mode::MONITOR, 20));
     let attempt = hub.take_retry(20).unwrap();
     assert_eq!(
         (attempt.name.as_str(), attempt.mode),
         ("4000", Mode::MONITOR)
     );
+}
+
+#[test]
+fn ungrouped_permanent_recovery_only_satisfies_an_active_matching_link() {
+    let mut hub = LinkManager::new("1000").unwrap();
+    hub.retain_retry("2000", Mode::MONITOR, 1).unwrap();
+    assert!(hub.active_permanent("2000", Mode::MONITOR));
+    assert!(!hub.active_permanent("2000", Mode::TRANSCEIVE));
+    assert!(!hub.active_permanent("3000", Mode::MONITOR));
+
+    hub.disconnect_permanent_all();
+    assert!(!hub.active_permanent("2000", Mode::MONITOR));
+    hub.resume_permanent_filtered(10, None);
+    assert!(hub.active_permanent("2000", Mode::MONITOR));
+
+    hub.retain_retry_group("3000", Mode::MONITOR, 10, Some("north"))
+        .unwrap();
+    assert!(!hub.active_permanent("3000", Mode::MONITOR));
 }
