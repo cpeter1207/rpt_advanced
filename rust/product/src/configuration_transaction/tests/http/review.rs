@@ -860,6 +860,77 @@ fn equipment_devices(client: &Client<'_>) {
     assert_eq!(authored["configuration"]["allow_ports"], json!([port_key]));
     assert!(client.edit("DELETE", path, None).code < 300);
     assert_eq!(client.get(path).code, 404);
+
+    let serial = edit(
+        client,
+        "POST",
+        &format!("{SITE_PATH}inputs/"),
+        json!({"key":"serial-monitor","configuration":{"enabled":true,
+            "source":{"type":"serial","device":"/dev/ttyUSB-rptadv-fixture","pin":"CTS"}}}),
+    );
+    let serial = &serial.headers["location"];
+    put(
+        client,
+        &format!("{port}memories/"),
+        json!({"entries":[{
+            "frequency":146.52,"mode":"FM",
+            "offset":{"enabled":false,"direction":"plus","frequency":0.6},
+            "rx_ctcss":{"enabled":false,"frequency":100},
+            "tx_ctcss":{"enabled":false,"frequency":100}
+        }]}),
+    );
+    put(
+        client,
+        &format!("{port}radio/"),
+        json!({"startup_memory":1}),
+    );
+    put(
+        client,
+        &format!("{port}limits/"),
+        json!({"rx_ranges_mhz":[[144,148]],"modes":["FM"]}),
+    );
+    edit(
+        client,
+        "PATCH",
+        &port,
+        json!([{"op":"add","path":"/configuration/enabled","value":true}]),
+    );
+    let control = format!("{port}control/");
+    let rig = |model: &str, device: Option<&str>| {
+        let mut setting = json!({"enabled":true,"backend":"hamlib","hamlib":{"model":model}});
+        if let Some(path) = device {
+            setting["hamlib"]["device"] = json!(path);
+        }
+        setting
+    };
+    put(
+        client,
+        &control,
+        rig("RIG_MODEL_NETRIGCTL", Some("127.0.0.1:4532")),
+    );
+    let current = client.get(&effective(&control)).body["effective"].clone();
+    assert_eq!(current["enabled"], true);
+    assert_eq!(current["hamlib"]["device"], "127.0.0.1:4532");
+    let desired = client.etag(DESIRED);
+    for device in [
+        None,
+        Some("/dev/ttyUSB-rptadv-missing"),
+        Some("127.0.0.1:0"),
+    ] {
+        let fields = rig("RIG_MODEL_IC7300", device);
+        let rejected = client.edit("PUT", &control, Some(&json!({"configuration":fields})));
+        assert_eq!(rejected.code, 409, "{:?} {}", device, rejected.body);
+        assert_eq!(client.etag(DESIRED), desired);
+        assert_eq!(client.get(&effective(&control)).body["effective"], current);
+    }
+    put(client, &control, rig("RIG_MODEL_DUMMY", None));
+    let dummy = client.get(&effective(&control)).body;
+    assert_eq!(dummy["effective"]["enabled"], true);
+    assert_eq!(dummy["effective"]["hamlib"]["model"], "RIG_MODEL_DUMMY");
+    assert_eq!(
+        client.get(&effective(serial)).body["effective"]["source"]["pin"],
+        "CTS"
+    );
 }
 
 pub(super) fn mailbox_plaintext_pin(client: &Client<'_>, fixture: &Fixture) {
