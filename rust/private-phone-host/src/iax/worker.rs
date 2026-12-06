@@ -425,6 +425,90 @@ impl Bank {
 #[cfg(test)]
 mod dial_tests {
     use super::*;
+    use crate::phone::{AccountRow, PreparedAccount, Protocol};
+
+    #[test]
+    fn group_policy_failure_requires_repair_before_reporting_ready() {
+        let saved_delays = [20, 60, 120];
+        let requested_delays = [30, 80, 160];
+        let route = |id, jitter_ms| {
+            let account = PreparedAccount::copy(AccountRow {
+                port_id: [1; 16],
+                account_id: [id; 16],
+                generation: 7,
+                protocol: Protocol::Iax2,
+                server: "127.0.0.1",
+                port: 4569,
+                username: "fixture",
+                credential: b"fixture-only",
+                jitter_ms,
+            })
+            .unwrap();
+            Arc::new(Route::new(Arc::new(account), "127.0.0.1:4569".parse().unwrap()).unwrap())
+        };
+        let mut bank = Bank::default();
+        let mut saved = BTreeMap::new();
+        let mut requested = BTreeMap::new();
+        let mut owners = Vec::new();
+        for id in [2, 3] {
+            let current = route(id, saved_delays);
+            let name = current.account.account_id().to_string();
+            let (commands, owner) = mpsc::sync_channel(1);
+            bank.accounts.insert(
+                name.clone(),
+                Account {
+                    route: Arc::clone(&current),
+                    observed: Arc::new(AtomicU32::new(2)),
+                    commands,
+                    retiring: false,
+                    policy_uncertain: false,
+                    thread: None,
+                },
+            );
+            saved.insert(name.clone(), current);
+            requested.insert(name, route(id, requested_delays));
+            owners.push(owner);
+        }
+        bank.desired = saved.clone();
+        assert!(bank.states().0);
+
+        let receive_policy = |owner: &mpsc::Receiver<Request>, expected, result| {
+            let Request::Policy(delays, reply) =
+                owner.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected an IAX policy command");
+            };
+            assert_eq!(delays, expected);
+            reply.send(result).unwrap();
+        };
+        let [first, second] = <[_; 2]>::try_from(owners).ok().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                receive_policy(&first, requested_delays, Ok(()));
+                receive_policy(&first, saved_delays, Err(Error::Provider));
+                receive_policy(&first, saved_delays, Ok(()));
+            });
+            scope.spawn(move || {
+                receive_policy(&second, requested_delays, Err(Error::Input));
+                receive_policy(&second, saved_delays, Ok(()));
+            });
+
+            assert_eq!(bank.select(requested), Err(Error::Provider));
+            assert!(!bank.states().0);
+            for (name, previous) in &saved {
+                assert!(Arc::ptr_eq(&bank.desired[name], previous));
+                assert!(bank.accounts[name].policy_uncertain);
+            }
+
+            bank.select(saved).unwrap();
+            assert!(bank.states().0);
+            assert!(
+                bank.accounts
+                    .values()
+                    .all(|account| !account.policy_uncertain)
+            );
+        });
+    }
 
     #[test]
     fn full_iax_account_handoff_retains_one_exact_dial_and_rechecks_registration() {
