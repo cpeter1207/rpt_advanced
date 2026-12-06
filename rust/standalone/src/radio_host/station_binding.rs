@@ -240,6 +240,7 @@ mod tests {
     use std::cell::Cell;
     thread_local! {
         static PREPARE_STATUS: Cell<i32> = const { Cell::new(0) };
+        static PREPARE_TRANSFERS_TOKEN: Cell<bool> = const { Cell::new(true) };
         static ACCEPT_STATUS: Cell<i32> = const { Cell::new(0) };
         static FINISH_STATUS: Cell<i32> = const { Cell::new(0) };
         static BEGIN_STATUS: Cell<i32> = const { Cell::new(0) };
@@ -251,7 +252,7 @@ mod tests {
         _: *const abi::UrpNativeCreateArgs,
         out: *mut *mut c_void,
     ) -> i32 {
-        if PREPARE_STATUS.get() == 0 {
+        if PREPARE_STATUS.get() == 0 && PREPARE_TRANSFERS_TOKEN.get() {
             // SAFETY: caller supplies unique writable storage. This test token has no backing state.
             unsafe { *out = ptr::dangling_mut::<u32>().cast() };
         }
@@ -774,6 +775,7 @@ mod tests {
                 Scenario::RequiresHandoff => -3,
                 _ => 0,
             });
+            PREPARE_TRANSFERS_TOKEN.set(true);
             ACCEPT_STATUS.set(1);
             FINISH_STATUS.set(1);
             if matches!(
@@ -808,7 +810,15 @@ mod tests {
                 assert_eq!(finish_update(table.context, radio, 2), 0);
                 assert_eq!(policy(), 0);
             } else {
-                assert_eq!(ops.stage_update.unwrap()(table.context, radio, next), 2);
+                let stage = ops.stage_update.unwrap();
+                PREPARE_TRANSFERS_TOKEN.set(false);
+                assert_eq!(stage(table.context, radio, next), -1);
+                assert_eq!(BEGINS.get(), 0);
+                assert_eq!(policy(), 0);
+                assert_eq!(finish_update(table.context, radio, 1), -7);
+                PREPARE_TRANSFERS_TOKEN.set(true);
+
+                assert_eq!(stage(table.context, radio, next), 2);
                 assert_eq!(policy(), 0);
                 assert_eq!(table.radio_service.unwrap()(table.context, radio), -31);
                 assert_ne!(finish_update(table.context, radio, 1), 0);
@@ -821,8 +831,27 @@ mod tests {
                 );
                 assert_eq!(policy(), 0);
                 assert_eq!(BEGINS.get(), 1);
-                assert_eq!(ops.stage_update.unwrap()(table.context, radio, next), 0);
+                assert_eq!(stage(table.context, radio, next), 0);
                 assert_eq!(BEGINS.get(), 1);
+                assert_eq!(policy(), 2);
+
+                // The acknowledged plan stays ready without consuming another native receipt.
+                ACCEPT_STATUS.set(-11);
+                assert_eq!(stage(table.context, radio, next), 0);
+                assert_eq!(policy(), 2);
+
+                assert_eq!(finish_update(table.context, radio, 2), 2);
+                assert_eq!(policy(), 0);
+                assert_eq!(finish_update(table.context, radio, 1), -7);
+                FINISH_STATUS.set(0);
+                assert_eq!(finish_update(table.context, radio, 2), 0);
+                assert_eq!(policy(), 0);
+                assert_eq!(table.radio_ready.unwrap()(table.context, radio), 1);
+
+                ACCEPT_STATUS.set(0);
+                FINISH_STATUS.set(1);
+                assert_eq!(stage(table.context, radio, next), 0);
+                assert_eq!(BEGINS.get(), 2);
                 assert_eq!(policy(), 2);
                 assert_eq!(finish_update(table.context, radio, 1), 2);
                 assert_eq!(table.radio_service.unwrap()(table.context, radio), -31);
