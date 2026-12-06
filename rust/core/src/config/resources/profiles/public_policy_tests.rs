@@ -138,3 +138,122 @@ fn command_and_mailbox_public_profiles_follow_exact_scopes_and_warn_without_priv
         assert_eq!(pin.affinity, Some(json!(["001"])));
     }
 }
+
+#[test]
+fn site_inboxes_keep_one_owner_and_only_announce_on_selected_known_ports() {
+    let site = ResourceScope::Site(id(1));
+    let port = ResourceScope::Port(id(2));
+    let owner = id(99).to_string();
+    let records = [
+        (
+            3,
+            site,
+            "001",
+            json!({"owner_account": owner, "announcement_ports": [id(2).to_string(), id(2).to_string(), id(90).to_string()]}),
+        ),
+        (4, site, "002", json!({"owner_account": owner})),
+        (
+            5,
+            site,
+            "003",
+            json!({"owner_account": 1, "announcement_ports": "unknown"}),
+        ),
+        (6, port, "001", json!({})),
+        (7, port, "004", json!({"owner_account": owner})),
+    ];
+    let members = records
+        .iter()
+        .map(|(n, scope, number, _)| {
+            (
+                ResourceBinding {
+                    id: id(*n),
+                    scope: *scope,
+                    kind: ResourceKind::Mailbox,
+                },
+                PortKey::new(*number),
+            )
+        })
+        .collect::<Vec<_>>();
+    let registry =
+        ResourceRegistry::with_members(id(1), &[(id(2), PortKey::new("radio"))], &[], &members)
+            .unwrap();
+    let mut docs = [site, port]
+        .into_iter()
+        .map(|scope| {
+            let binding = registry.binding(scope, ResourceKind::Metadata).unwrap();
+            let inherit = (scope == port).then_some("site");
+            let doc = json!({
+                "id": binding.id.to_string(),
+                "kind": binding.kind.as_str(),
+                "configuration": {"inherit_from": inherit, "name": "Test station"}
+            });
+            (binding, serde_json::to_vec(&doc).unwrap())
+        })
+        .collect::<Vec<_>>();
+    docs.extend(records.into_iter().zip(&members).map(
+        |((_, _, number, mut body), (binding, _))| {
+            body["first_name"] = json!("Ada");
+            body["callsign"] = json!("N0TEST");
+            let doc = json!({
+                "id": binding.id.to_string(),
+                "kind": binding.kind.as_str(),
+                "key": number,
+                "configuration": body
+            });
+            (*binding, serde_json::to_vec(&doc).unwrap())
+        },
+    ));
+    let captures = docs
+        .iter()
+        .map(|(binding, json)| CapturedResource {
+            binding: *binding,
+            json,
+        })
+        .collect::<Vec<_>>();
+    let candidate = ModularCandidate::assemble(&registry, &captures).unwrap();
+    assert!(matches!(
+        candidate.mailbox_profiles(ResourceScope::Site(id(90))),
+        Err(MailboxError::MissingScope)
+    ));
+    assert!(matches!(
+        candidate.mailbox_profiles(ResourceScope::Port(id(90))),
+        Err(MailboxError::MissingScope)
+    ));
+
+    let site_boxes = candidate.mailbox_profiles(site).unwrap();
+    let port_boxes = candidate.mailbox_profiles(port).unwrap();
+    let key = PortKey::new("001");
+    assert_eq!(site_boxes.effective[&key], port_boxes.effective[&key]);
+    assert_eq!(port_boxes.effective[&key].owner_account, Some(id(99)));
+    assert_eq!(
+        port_boxes.effective[&key].announcement_ports,
+        Some(vec![id(2)])
+    );
+    assert!(!port_boxes.effective.contains_key(&PortKey::new("002")));
+    let malformed = &port_boxes.effective[&PortKey::new("003")];
+    assert_eq!(malformed.owner_account, None);
+    assert_eq!(malformed.announcement_ports, Some(Vec::new()));
+    assert_eq!(
+        port_boxes.effective[&PortKey::new("004")].owner_account,
+        None
+    );
+    let warnings = |boxes: &mailbox::ScopedMailboxes| {
+        boxes
+            .warnings
+            .iter()
+            .map(|warning| (warning.resource.id, warning.warning))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![
+        (id(3), ResourceWarning::InvalidValue("announcement_ports")),
+        (id(4), ResourceWarning::InvalidValue("owner_account")),
+        (id(5), ResourceWarning::InvalidValue("owner_account")),
+        (id(5), ResourceWarning::InvalidValue("announcement_ports")),
+    ];
+    assert_eq!(warnings(&site_boxes), expected);
+    expected.extend([
+        (id(6), ResourceWarning::InvalidValue("owner_account")),
+        (id(7), ResourceWarning::InvalidValue("owner_account")),
+    ]);
+    assert_eq!(warnings(&port_boxes), expected);
+}
