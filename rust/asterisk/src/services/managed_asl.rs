@@ -405,41 +405,191 @@ pub(super) fn bound_endpoint(port: NonZeroU16) -> bool {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use std::{
+        cell::Cell,
+        net::{Ipv4Addr, UdpSocket},
+        time::Instant,
+    };
+
+    fn loopback_listener() -> UdpSocket {
+        let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        listener
+    }
+
+    fn answer_probe(listener: &UdpSocket, matching: bool) {
+        let mut poke = [0u8; 64];
+        let (length, from) = listener.recv_from(&mut poke).unwrap();
+        assert!(from.ip().is_loopback());
+        assert_eq!(length, 12);
+        assert_eq!(&poke[10..12], &[6, 30]);
+        let request_call = u16::from_be_bytes([poke[0], poke[1]]) & 0x7fff;
+        let response_call = if matching {
+            request_call
+        } else {
+            request_call ^ 1
+        };
+        let mut pong = [0u8; 12];
+        pong[..2].copy_from_slice(&0x8001u16.to_be_bytes());
+        pong[2..4].copy_from_slice(&response_call.to_be_bytes());
+        pong[4..8].copy_from_slice(&poke[4..8]);
+        pong[10..12].copy_from_slice(&[6, 3]);
+        assert_eq!(listener.send_to(&pong, from).unwrap(), pong.len());
+    }
 
     #[test]
     fn local_iax_listener_must_return_a_matching_pong_before_adoption() {
-        use std::net::{Ipv4Addr, UdpSocket};
-
         for matching in [false, true] {
-            let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            listener
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            let listener = loopback_listener();
             let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
             std::thread::scope(|scope| {
-                let responder = scope.spawn(|| {
-                    let mut poke = [0u8; 64];
-                    let (length, from) = listener.recv_from(&mut poke).unwrap();
-                    assert!(from.ip().is_loopback());
-                    assert_eq!(length, 12);
-                    assert_eq!(&poke[10..12], &[6, 30]);
-                    let request_call = u16::from_be_bytes([poke[0], poke[1]]) & 0x7fff;
-                    let response_call = if matching {
-                        request_call
-                    } else {
-                        request_call ^ 1
-                    };
-                    let mut pong = [0u8; 12];
-                    pong[..2].copy_from_slice(&0x8001u16.to_be_bytes());
-                    pong[2..4].copy_from_slice(&response_call.to_be_bytes());
-                    pong[4..8].copy_from_slice(&poke[4..8]);
-                    pong[10..12].copy_from_slice(&[6, 3]);
-                    assert_eq!(listener.send_to(&pong, from).unwrap(), pong.len());
-                });
+                let responder = scope.spawn(|| answer_probe(&listener, matching));
                 assert_eq!(bound_endpoint(port), matching);
                 responder.join().unwrap();
             });
         }
+    }
+
+    #[test]
+    fn listener_replacement_reverses_on_failed_probe_and_drains_the_old_peer() {
+        thread_local! {
+            static PEER: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+        }
+        unsafe extern "C" fn authorize(
+            _: *const abi::rptadv_asl_identity_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            proof: *mut *mut c_void,
+        ) -> i32 {
+            // SAFETY: this fixture is registered for the one permitted incoming call.
+            unsafe { proof.write(ptr::dangling_mut::<u8>().cast()) };
+            0
+        }
+        unsafe extern "C" fn complete(_: *mut c_void, peer: *mut c_void) -> i32 {
+            PEER.set(peer);
+            0
+        }
+
+        crate::fixture::reset();
+        let mut host = HostServicesOwner::new();
+        host.install_asl().unwrap();
+        let context = host.descriptor().context;
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(authorize),
+            complete: Some(complete),
+        };
+        let incumbent = loopback_listener();
+        let replacement = loopback_listener();
+        let account = |listener: &UdpSocket, wire, generation| {
+            // SAFETY: absent registration uses empty spans and no version.
+            let mut row: abi::rptadv_asl_account_v2 = unsafe { std::mem::zeroed() };
+            row.struct_size = size_of::<abi::rptadv_asl_account_v2>() as u32;
+            row.abi_version = 2;
+            row.id = identity(Authority {
+                station: [1; 16],
+                account: [2; 16],
+                generation: NonZeroU64::new(generation).unwrap(),
+                wire: NonZeroU64::new(wire).unwrap(),
+                port: NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap(),
+            });
+            row.jitter_min_ms = 20;
+            row.jitter_initial_ms = 40;
+            row.jitter_max_ms = 100;
+            row
+        };
+        let prepare = |basis, attempt, row: &abi::rptadv_asl_account_v2| {
+            let mut token = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    OPERATIONS.prepare.unwrap()(
+                        context, basis, attempt, row, 1, &admission, &mut token,
+                    )
+                },
+                0
+            );
+            assert!(!token.is_null());
+            token
+        };
+        let step = |token, phase| unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
+        let finish = |token, phase| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = step(token, phase);
+                if status != 1 {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "phase {phase} did not finish");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let apply = |token, listener: &UdpSocket, matching| {
+            std::thread::scope(|scope| {
+                let responder = scope.spawn(|| answer_probe(listener, matching));
+                let result = finish(token, 1);
+                responder.join().unwrap();
+                result
+            })
+        };
+
+        let first = prepare(0, 1, &account(&incumbent, 1000, 1));
+        assert_eq!(apply(first, &incumbent, true), 0);
+        assert_eq!(finish(first, 2), 0);
+        assert_eq!(finish(first, 4), 0);
+        let handoff = host.asl_incoming("1000").unwrap();
+        let source = crate::application::IncomingIdentity {
+            local: "1000".into(),
+            remote: "2000".into(),
+            address: "127.0.0.1".into(),
+        };
+        let answer = handoff.answer(&source, ptr::dangling_mut::<u8>().cast());
+        let raw = PEER.replace(ptr::null_mut());
+        // SAFETY: the completed handoff transfers one owned wrapper to this fixture.
+        let peer = (!raw.is_null()).then(|| unsafe { Box::from_raw(raw.cast::<PeerHandle>()) });
+        assert!(answer.is_ok());
+        let peer = peer.expect("accepted incumbent peer");
+        drop(handoff);
+        crate::fixture::host(|state| assert_eq!(state.channels, 1));
+
+        let next = account(&replacement, 1200, 2);
+        let failed = prepare(1, 2, &next);
+        assert_eq!(apply(failed, &replacement, false), -1);
+        assert!(host.asl_incoming("1000").is_none());
+        assert!(host.asl_incoming("1200").is_none());
+        assert_eq!(finish(failed, 3), 0);
+        assert_eq!(finish(failed, 4), 0);
+        assert!(host.asl_incoming("1000").is_some());
+        assert!(host.asl_incoming("1200").is_none());
+        crate::fixture::host(|state| assert_eq!(state.channels, 1));
+
+        let retry = prepare(1, 3, &next);
+        assert_eq!(apply(retry, &replacement, true), 0);
+        assert_eq!(finish(retry, 2), 0);
+        assert_eq!(step(retry, 4), 1);
+        let frontend = frontend(context).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while frontend
+            .shared
+            .lock()
+            .pending
+            .as_ref()
+            .and_then(|p| p.reply)
+            != Some((4, 1))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "old peer did not defer listener finalization"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(peer);
+        crate::fixture::host(|state| state.clean());
+        assert_eq!(finish(retry, 4), 0);
+        assert!(host.asl_incoming("1000").is_none());
+        assert!(host.asl_incoming("1200").is_some());
     }
 
     #[test]
