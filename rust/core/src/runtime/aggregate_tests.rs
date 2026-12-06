@@ -5750,7 +5750,7 @@ fn device_reload_rejects_outstanding_work_and_drains_in_flight_callbacks() {
     }
 }
 
-fn command_runtime(
+pub(super) fn command_runtime(
     settings: serde_json::Value,
     definitions: &[(&str, &str, serde_json::Value)],
 ) -> Runtime<()> {

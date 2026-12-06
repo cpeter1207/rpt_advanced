@@ -1149,3 +1149,57 @@ impl<A: Send, C: Send> Runtime<A, C> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        command::Command, command_language::Destination, runtime::aggregate_tests::command_runtime,
+        station_fixture::PORT,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn pending_command_uses_the_configured_reply_destination_for_rf_wait() {
+        let mut runtime = command_runtime(
+            json!({}),
+            &[
+                (
+                    "message",
+                    "local-notice",
+                    json!({"dtmf_id":"1","content":"Local notice","playback":{"destination":"local"}}),
+                ),
+                (
+                    "message",
+                    "peer-notice",
+                    json!({"dtmf_id":"2","content":"Peer notice","playback":{"destination":"peers"}}),
+                ),
+            ],
+        );
+        let station = runtime.node(PORT).unwrap();
+        let receiver = CommandSource::Receiver;
+        let link = |action, node: &str| {
+            Action::Link(Command {
+                action,
+                node: node.into(),
+            })
+        };
+        for (selector, heard_locally) in [("1", true), ("2", false), ("3", false)] {
+            assert_eq!(
+                station.action_expects_rf_reply(&link(LinkAction::Message, selector), &receiver),
+                heard_locally
+            );
+        }
+        assert!(station.action_expects_rf_reply(&link(LinkAction::SiteStatus, "3"), &receiver));
+        assert!(station.action_expects_rf_reply(&link(LinkAction::Status, ""), &receiver));
+        assert!(!station.action_expects_rf_reply(&link(LinkAction::ParrotEnable, ""), &receiver));
+        let peer_message = Action::Message("Peer notice".into(), Destination::Peers);
+        assert!(!station.action_expects_rf_reply(&peer_message, &receiver));
+        let dial = Action::PhoneDial("5550123".into());
+        assert!(station.action_expects_rf_reply(&dial, &receiver));
+        assert!(
+            !station.action_expects_rf_reply(&dial, &CommandSource::Management("operator".into()))
+        );
+        assert!(runtime.stop(0));
+    }
+}
