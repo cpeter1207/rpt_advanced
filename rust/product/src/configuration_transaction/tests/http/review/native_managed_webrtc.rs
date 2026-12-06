@@ -918,7 +918,13 @@ async fn exercise_observed_talk(
     let mut heard_before_gap = false;
     let mut heard_after_gap = false;
     let mut last_observed = first_stamp.0;
+    let started = tokio::time::Instant::now();
+    let mut trace_len = idle.len();
+    let mut key_edges = Vec::new();
     for frame in 0..2 * PHASE_FRAMES {
+        // Renew and service both peers within each media slot so control traffic
+        // does not stretch the simulated sender's packet interval.
+        let deadline = started + PACKET_INTERVAL * u32::try_from(frame + 1).unwrap();
         if frame == PHASE_FRAMES {
             assert!(heard_before_gap, "the monitor heard media before the gap");
             assert_eq!(fs::read(ptt).unwrap().last(), Some(&b'1'));
@@ -953,7 +959,7 @@ async fn exercise_observed_talk(
         service(
             talker,
             listener,
-            PACKET_INTERVAL,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
             |event| {
                 if let Event::ChannelData(data) = event
                     && let Some(Control::ObservedRtp {
@@ -979,6 +985,12 @@ async fn exercise_observed_talk(
             },
         )
         .await;
+        let trace = fs::read(ptt).unwrap();
+        if trace.len() != trace_len {
+            let changed = trace.get(trace_len..).unwrap_or(&trace);
+            key_edges.push((frame, started.elapsed(), changed.to_vec()));
+            trace_len = trace.len();
+        }
     }
     assert!(
         heard_after_gap,
@@ -988,7 +1000,11 @@ async fn exercise_observed_talk(
         last_observed > gap_at,
         "the receiver refreshed the source coordinate past the RTP gap"
     );
-    assert_eq!(fs::read(ptt).unwrap().last(), Some(&b'1'));
+    assert_eq!(
+        fs::read(ptt).unwrap().get(idle.len()..),
+        Some(&b"1"[..]),
+        "PTT changed before explicit release; media-slot key edges: {key_edges:?}"
+    );
     talker.send(
         ChannelKind::Control,
         &Control::ReleaseTalk { grant, epoch }.encode().unwrap(),
