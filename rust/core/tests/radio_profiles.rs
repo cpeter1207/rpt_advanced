@@ -106,6 +106,51 @@ fn memories_are_one_based_and_decimal_exact_while_absent_empty_and_invalid_overr
 }
 
 #[test]
+fn unusable_port_memory_row_preserves_the_whole_site_bank() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+    let site = json!({"frequency":146.52,"mode":"FM",
+        "offset":{"enabled":false,"direction":"plus","frequency":0},
+        "rx_ctcss":{"enabled":false,"frequency":100},"tx_ctcss":{"enabled":false,"frequency":100}});
+    let mut repeater = site.clone();
+    repeater["frequency"] = json!(147.12);
+    repeater["offset"] = json!({"enabled":true,"direction":"plus","frequency":0.6});
+    let mut unusable = repeater.clone();
+    unusable["offset"]["frequency"] = json!(0);
+    with_port(
+        &[
+            (false, Kind::Memories, Some(json!({"entries":[site]}))),
+            (
+                true,
+                Kind::Memories,
+                Some(json!({"entries":[repeater,unusable],"startup_memory":2})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let memories = &profiles.port(id(2)).unwrap().memories;
+            assert_eq!(memories, &profiles.site().memories);
+            assert_eq!(memories.len(), 1);
+            assert_eq!(
+                (memories[0].selector, memories[0].transmit_hz),
+                (1, 146_520_000)
+            );
+            assert!(profiles.local(id(4)).unwrap().configuration.is_empty());
+            for expected in [
+                ResourceWarning::InvalidValue("entries"),
+                ResourceWarning::UnknownField,
+            ] {
+                assert!(
+                    profiles
+                        .warnings()
+                        .iter()
+                        .any(|w| w.resource.id == id(4) && w.warning == expected)
+                );
+            }
+        },
+    );
+}
+
+#[test]
 fn named_scans_inherit_members_and_keep_priority_and_dwell_with_their_owner() {
     let memory = json!({"frequency":146.52,"offset":{"enabled":false,"direction":"plus","frequency":0},
         "rx_ctcss":{"enabled":false,"frequency":100},"tx_ctcss":{"enabled":false,"frequency":100},"mode":"FM"});
@@ -145,6 +190,58 @@ fn named_scans_inherit_members_and_keep_priority_and_dwell_with_their_owner() {
                 (7, Some(2), 610, 19, 2000)
             );
             assert!(profiles.warnings().is_empty());
+        },
+    );
+}
+
+#[test]
+fn port_scan_members_resolve_the_site_priority_after_an_invalid_override() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+    let memory = json!({"frequency":146.52,"mode":"FM",
+        "offset":{"enabled":false,"direction":"plus","frequency":0},
+        "rx_ctcss":{"enabled":false,"frequency":100},"tx_ctcss":{"enabled":false,"frequency":100}});
+    let mut second = memory.clone();
+    second["frequency"] = json!(147.0);
+    with_port(
+        &[
+            (
+                false,
+                Kind::Memories,
+                Some(json!({"entries":[memory,second]})),
+            ),
+            (
+                false,
+                Kind::ScanLists,
+                Some(json!({"north":{"selector":7,"priority":2}})),
+            ),
+            (
+                true,
+                Kind::ScanLists,
+                Some(json!({"north":{"members":[2,1],"priority":3}})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let site = &profiles.partial_site_scans()["north"];
+            assert_eq!(
+                (site.selector, site.members.as_deref(), site.priority),
+                (Some(7), None, Some(2))
+            );
+            for field in ["members", "priority"] {
+                assert!(
+                    profiles
+                        .site_diagnostics()
+                        .iter()
+                        .any(|d| d.resource.id == id(4) && d.field == field)
+                );
+            }
+            let scan = &profiles.port(id(2)).unwrap().scan_lists["north"];
+            assert_eq!(
+                (scan.selector, scan.members.as_slice(), scan.priority),
+                (7, [2, 1].as_slice(), Some(2))
+            );
+            assert!(profiles.warnings().iter().any(|w| w.resource.id == id(5)
+                && w.warning == ResourceWarning::InvalidValue("priority")));
         },
     );
 }
