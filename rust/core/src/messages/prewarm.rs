@@ -324,6 +324,26 @@ mod tests {
     }
 
     #[test]
+    fn warms_independent_sentences_once_when_a_localized_term_is_incomplete() {
+        let english = format!("{ENGLISH}\nnet-location = Main hall\n");
+        let bulletin = "net-bulletin =\n    .tts = Bienvenue. { -net-summary } Merci. { -net-summary }\n\
+                        -net-type = Réseau\n\
+                        -net-summary = { -net-type } ouvert. { net-location }.\n";
+
+        for (location, expected) in [
+            (
+                "net-location = Salle nord",
+                &["Bienvenue.", "Réseau ouvert.", "Salle nord.", "Merci."][..],
+            ),
+            ("", &["Bienvenue.", "Réseau ouvert.", "Merci."][..]),
+        ] {
+            let french = format!("{bulletin}{location}\n");
+            let catalog = MessageCatalog::from_sources("fr-CA", &english, Some(&french)).unwrap();
+            assert_eq!(catalog.experimental_static_tts("net-bulletin"), expected);
+        }
+    }
+
+    #[test]
     fn resolves_each_real_daypart_for_the_selected_port_language() {
         let french = "\
 greeting-evening =\n    .tts = Bonsoir\n\
