@@ -618,3 +618,207 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
         "second IAX NEW must complete while the first waits, and cancellation must retire only the first"
     );
 }
+
+/// Retry ordinary registration and release without replacing the uncertain listener.
+#[test]
+fn iax_registration_and_withdrawal_recover_on_the_same_socket_after_outage() {
+    use crate::{
+        JitterProvider,
+        accounts::Route,
+        iax::{Bank, IaxClient},
+        selection::Incoming,
+    };
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        io::ErrorKind,
+        net::UdpSocket,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+    };
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/iax_pbx.py");
+    let mut pbx = Pbx(Command::new("python3")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap());
+    let mut line = String::new();
+    assert_ne!(
+        BufReader::new(pbx.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap(),
+        0
+    );
+    let upstream = SocketAddr::from(([127, 0, 0, 1], line.trim().parse::<u16>().unwrap()));
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_millis(30)))
+        .unwrap();
+    let endpoint = relay.local_addr().unwrap();
+    let forwarding = AtomicBool::new(false);
+    let stopped = AtomicBool::new(false);
+    let client_sockets = Mutex::new(BTreeSet::new());
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let client = IaxClient::open(
+        &test_provider("RPTADV_TEST_PRIVATE_IAX", "librptadviax2.so.2"),
+        &test_provider("RPTADV_TEST_PRIVATE_G711", "librptadv_codec_g711.so.1"),
+    )
+    .unwrap();
+    let jitter = test_provider(
+        "RPTADV_JITTER_TEST_PROVIDER",
+        "librptadv_jitter_adapter.so.1",
+    );
+    // SAFETY: The fixture uses the pinned native jitter adapter from the local SDK.
+    let jitter = unsafe { JitterProvider::load(&jitter) }.unwrap();
+    let incoming: Incoming = Arc::new(|_| panic!("registration recovery should not admit a call"));
+
+    let route = |generation, remote: SocketAddr| {
+        let account = PreparedAccount::copy(AccountRow {
+            port_id: [1; 16],
+            account_id: [2; 16],
+            generation,
+            protocol: Protocol::Iax2,
+            server: "127.0.0.1",
+            port: remote.port(),
+            username: "club-account",
+            credential: b"fixture-only",
+            jitter_ms: [20, 40, 100],
+        })
+        .unwrap();
+        Arc::new(Route::new(Arc::new(account), remote).unwrap())
+    };
+    let initial = route(17, endpoint);
+    let id = initial.account.account_id().to_string();
+    let port = initial.account.port_id().to_string();
+    let rows = |row| BTreeMap::from([(id.clone(), row)]);
+    let drive = |bank: &mut Bank, label, ready: &dyn Fn(&Bank) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            bank.service(Some(&client), &jitter, &incoming).unwrap();
+            if ready(bank) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{label}: {:?}", bank.states());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let dial = |bank: &Bank, port: &str, generation| {
+        let (reply, _) = mpsc::sync_channel(1);
+        bank.dial(
+            port,
+            &id,
+            generation,
+            "999".into(),
+            Arc::new(AtomicBool::new(false)),
+            reply,
+        )
+    };
+
+    thread::scope(|scope| {
+        let _stop = Stop(&stopped);
+        scope.spawn(|| {
+            let mut bytes = [0; 4096];
+            let mut controller = None;
+            while !stopped.load(Ordering::Acquire) {
+                match relay.recv_from(&mut bytes) {
+                    Ok((length, address)) if address == upstream => {
+                        if let Some(controller) =
+                            controller.filter(|_| forwarding.load(Ordering::Acquire))
+                        {
+                            relay.send_to(&bytes[..length], controller).unwrap();
+                        }
+                    }
+                    Ok((length, address)) if address.ip().is_loopback() => {
+                        client_sockets.lock().unwrap().insert(address);
+                        controller = Some(address);
+                        if forwarding.load(Ordering::Acquire) {
+                            relay.send_to(&bytes[..length], upstream).unwrap();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => panic!("IAX loopback relay failed: {error}"),
+                }
+            }
+        });
+
+        let mut bank = Bank::default();
+        let failed = |bank: &Bank| bank.states() == (false, vec![(id.clone(), 17, 4)]);
+        bank.select(rows(Arc::clone(&initial))).unwrap();
+        drive(
+            &mut bank,
+            "first registration must expire without a registrar response",
+            &failed,
+        );
+        assert!(matches!(dial(&bank, &port, 17), Err(Error::Retired)));
+        let socket = {
+            let observed = client_sockets.lock().unwrap();
+            assert_eq!(observed.len(), 1);
+            *observed.iter().next().unwrap()
+        };
+
+        forwarding.store(true, Ordering::Release);
+        bank.select(rows(Arc::clone(&initial))).unwrap();
+        let registered = |bank: &Bank| bank.states() == (true, vec![(id.clone(), 17, 2)]);
+        drive(
+            &mut bank,
+            "registration must recover on the original account",
+            &registered,
+        );
+        let alternate = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_eq!(
+            bank.select(rows(route(17, alternate.local_addr().unwrap()))),
+            Err(Error::Input)
+        );
+        assert!(registered(&bank));
+        assert!(matches!(dial(&bank, &port, 16), Err(Error::Retired)));
+        let other_port = uuid::Uuid::from_bytes([3; 16]).to_string();
+        assert!(matches!(dial(&bank, &other_port, 17), Err(Error::Retired)));
+        let mut retained_dial = dial(&bank, &port, 17).unwrap();
+
+        forwarding.store(false, Ordering::Release);
+        bank.select(BTreeMap::new()).unwrap();
+        drive(
+            &mut bank,
+            "unanswered withdrawal must keep the uncertain owner",
+            &failed,
+        );
+        assert!(!bank.empty());
+        assert!(matches!(dial(&bank, &port, 17), Err(Error::Retired)));
+        assert_eq!(retained_dial.submit(), Err(Error::Retired));
+
+        forwarding.store(true, Ordering::Release);
+        bank.select(BTreeMap::new()).unwrap();
+        drive(
+            &mut bank,
+            "withdrawal must join after a valid retry",
+            &Bank::empty,
+        );
+        assert_eq!(*client_sockets.lock().unwrap(), BTreeSet::from([socket]));
+
+        bank.select(rows(route(18, endpoint))).unwrap();
+        drive(
+            &mut bank,
+            "a later generation must register after cleanup",
+            &|bank| bank.states() == (true, vec![(id.clone(), 18, 2)]),
+        );
+        assert!(matches!(dial(&bank, &port, 17), Err(Error::Retired)));
+        assert!(dial(&bank, &port, 18).is_ok());
+        bank.select(BTreeMap::new()).unwrap();
+        drive(&mut bank, "new generation must withdraw", &Bank::empty);
+    });
+}
