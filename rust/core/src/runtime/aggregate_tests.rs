@@ -743,6 +743,61 @@ fn site_report_captures_after_unkey_and_answers_only_the_requesting_peer() {
 }
 
 #[test]
+fn sensor_status_uses_the_associated_port_and_link_snapshot() {
+    use crate::config::resources::candidate::ResourceScope;
+
+    let sensor = |label| {
+        json!({
+            "enabled": true,
+            "source": {"type": "hwmon", "device": "/sys/selected", "channel": "in1_input"},
+            "label": label
+        })
+    };
+    let configuration = station_fixture::configuration(
+        &[(PORT, "ridge")],
+        &[
+            (SITE, ResourceKind::Sensor, "supply", sensor("Power supply")),
+            (
+                PORT,
+                ResourceKind::Sensor,
+                "battery",
+                sensor("Port { $node-key }: { $link-status }"),
+            ),
+        ],
+    );
+    let mut runtime = station_fixture::start(
+        Arc::clone(&configuration),
+        &Media,
+        adapter,
+        |_, _| Ok(Box::new(Device(Arc::new(Mutex::new(Vec::new())))) as Box<dyn DeviceHandoff>),
+        clock(),
+    )
+    .unwrap();
+    let site_scope = &configuration.scopes[&ResourceScope::Site(SITE.parse().unwrap())];
+    let port_scope = &configuration.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
+    let node = runtime.node(PORT).unwrap();
+    let snapshot = node.site().snapshot(clock().now_ms);
+    assert_eq!(
+        site_scope.sensor_display_name::<(), ()>("supply", &snapshot, clock(), None),
+        Some("Power supply".into())
+    );
+    assert_eq!(
+        site_scope.sensor_display_name::<(), ()>("missing", &snapshot, clock(), None),
+        None
+    );
+    assert_eq!(
+        port_scope.sensor_display_name::<(), ()>("battery", &snapshot, clock(), None),
+        None
+    );
+    let label = port_scope
+        .sensor_display_name("battery", &snapshot, clock(), Some(node))
+        .unwrap();
+    assert!(label.contains("ridge"), "{label}");
+    assert!(label.contains("NO LINKS"), "{label}");
+    assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
 fn site_report_rejects_empty_and_noncanonical_selectors_before_admission() {
     let mut runtime = station_fixture::start(
         station_fixture::single_port(true),
