@@ -170,6 +170,51 @@ fn first(tx: &Transaction<'_, '_>) {
 }
 
 #[test]
+fn commit_rejects_duplicate_and_mismatched_objects_before_publication() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let old = tx.inspect().unwrap();
+    let working = tx.inventory().unwrap();
+    let working_path = fixture.0.join("working/site/metadata.json");
+    let old_bytes = fs::read(&working_path).unwrap();
+    let (manifest, bytes) = prepared("verified");
+    let (_, mismatched) = prepared("different");
+    let site = SITE.parse().unwrap();
+    let journal: ResourceId = "51000000-0000-4000-8000-000000000001".parse().unwrap();
+    let duplicate = [(site, bytes.as_slice()), (site, bytes.as_slice())];
+    let wrong_hash = [(site, mismatched.as_slice())];
+    let submit = |objects: &[(ResourceId, &[u8])]| {
+        tx.commit(
+            Admission::Save { state: old.digest },
+            &working,
+            &manifest,
+            objects,
+            journal,
+        )
+    };
+    let unpublished = [
+        fixture.0.join(format!("objects/{SITE}/verified.json")),
+        fixture.0.join("manifests/verified.json"),
+        fixture.0.join(format!("journals/{journal}.json")),
+    ];
+
+    for objects in [duplicate.as_slice(), wrong_hash.as_slice()] {
+        assert_eq!(submit(objects), Err(TransactionError::InvalidCandidate));
+        let selected = tx.inspect().unwrap();
+        assert_eq!(selected.digest, old.digest);
+        assert_eq!(selected.status, StartupStatus::Ready);
+        assert_eq!(fs::read(&working_path).unwrap(), old_bytes);
+        assert!(unpublished.iter().all(|path| !path.try_exists().unwrap()));
+    }
+
+    submit(&[(site, bytes.as_slice())]).unwrap();
+    tx.reconcile().unwrap();
+    assert_eq!(fs::read(&working_path).unwrap(), bytes);
+}
+
+#[test]
 fn restart_after_each_durable_boundary_selects_only_the_committed_graph() {
     for boundary in [
         Boundary::Objects,
