@@ -188,6 +188,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Scenario {
         Dormant,
+        SiteBridge,
         Ticket,
         Pending,
         FailedPrepare,
@@ -196,6 +197,10 @@ mod tests {
     #[test]
     fn standalone_dormant_plans_survive_source_release_and_open_only_their_own_ports() {
         exercise(Scenario::Dormant);
+    }
+    #[test]
+    fn standalone_station_site_bank_updates_use_the_current_radio_owner() {
+        exercise(Scenario::SiteBridge);
     }
     #[test]
     fn standalone_station_ticket_retains_lazy_group_after_quiesced_radio_destroy() {
@@ -376,7 +381,27 @@ mod tests {
                 0
             );
             let mut ticket: abi::rptadv_remote_ticket_v1 = std::mem::zeroed();
-            if scenario != Scenario::Dormant {
+            if scenario == Scenario::SiteBridge {
+                let (active, binding, request) =
+                    crate::radio_activation::tests::fixture_site_bridge();
+                let bind = table.radio_site_bind.unwrap();
+                let publish = table.radio_site_publish.unwrap();
+                let snapshot = table.radio_site_snapshot.unwrap();
+                let context = table.context;
+                let mut observed: abi::UrpAstSiteSnapshot = std::mem::zeroed();
+                (*a.cast::<RadioHandle>()).active = Some(active);
+                assert_eq!(bind(context, a, 1, ptr::null()), -1);
+                assert_eq!(publish(context, a, 1, ptr::null()), -1);
+                assert_eq!(snapshot(context, a, 1, ptr::null_mut()), -1);
+                assert_eq!(bind(context, b, 1, &binding), -1);
+                assert_eq!(publish(context, b, 1, &request), -1);
+                assert_eq!(snapshot(context, b, 1, &mut observed), -1);
+                assert_eq!(observed.generation, 0);
+                assert_eq!(bind(context, a, 1, &binding), -3);
+                assert_eq!(publish(context, a, 1, &request), -4);
+                assert_eq!(snapshot(context, a, 1, &mut observed), 0);
+                assert_eq!(observed.generation, request.generation);
+            } else if scenario != Scenario::Dormant {
                 let mut api = crate::radio_activation::tests::remote_fixture_api();
                 api.native_begin_update = Some(begin);
                 api.native_accept_update = Some(accept);

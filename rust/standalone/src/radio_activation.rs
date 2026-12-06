@@ -1158,8 +1158,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn site_bridge_forwards_on_the_same_native_owner() {
+    pub(crate) fn fixture_site_bridge()
+    -> (ActiveRadio, abi::UrpAstSiteBinding, abi::UrpAstSiteRequest) {
         unsafe extern "C" fn bind(
             handle: *mut c_void,
             bank: u32,
@@ -1217,6 +1217,12 @@ pub(crate) mod tests {
             output_mask: 4,
             high_mask: 4,
         };
+        (radio, binding, request)
+    }
+
+    #[test]
+    fn site_bridge_forwards_on_the_same_native_owner() {
+        let (mut radio, binding, request) = fixture_site_bridge();
         let mut observed: abi::UrpAstSiteSnapshot = unsafe { std::mem::zeroed() };
         assert_eq!(radio.site_bind(1, &binding), -3);
         assert_eq!(radio.site_publish(1, &request), -4);
