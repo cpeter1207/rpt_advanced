@@ -338,6 +338,8 @@ fn gpio(line: &str) -> Value {
 
 #[test]
 fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
+    use crate::config::resources::ResourceWarning;
+
     let views = projected(&[
         (10, 1, ResourceKind::Input, "door", gpio("1")),
         (
@@ -353,6 +355,27 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
             ResourceKind::Input,
             "local",
             json!({"enabled":true,"source":{"type":"interface","property":"/gpio/pins/1"}}),
+        ),
+        (
+            13,
+            1,
+            ResourceKind::Input,
+            "gate",
+            json!({"enabled":true,"source":{"type":"gpiod","device":"gpiochip0","pin":"10"}}),
+        ),
+        (
+            14,
+            2,
+            ResourceKind::Input,
+            "gate",
+            json!({"source":{"line":"11","channel":"unused"}}),
+        ),
+        (
+            15,
+            3,
+            ResourceKind::Input,
+            "gate",
+            json!({"source":{"line":"invalid-line"}}),
         ),
     ])
     .unwrap();
@@ -372,6 +395,24 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
     let observed = local.interface.as_ref().unwrap();
     assert_eq!(observed.port, identity(2));
     assert_eq!(observed.key.as_str(), "a");
+    let gate = (ResourceKind::Input, PortKey::new("gate"));
+    assert_eq!(
+        views[1].effective[&gate].1["source"],
+        json!({"type":"gpiod","device":"gpiochip0","line":"11"})
+    );
+    assert_eq!(
+        views[2].effective[&gate].1["source"],
+        views[0].effective[&gate].1["source"]
+    );
+    assert!(
+        views[1]
+            .warnings
+            .iter()
+            .any(|w| w.resource.id == identity(14) && w.warning == ResourceWarning::UnknownField)
+    );
+    assert!(views[2].warnings.iter().any(
+        |w| w.resource.id == identity(15) && w.warning == ResourceWarning::InvalidValue("line")
+    ));
     assert!(
         matches!(projected(&[(13, 1, ResourceKind::Input, "unbound", json!({"enabled":true,"source":{"type":"interface","property":"/gpio/pins/1"}}))]), Err(EquipmentError::Relationship(resource)) if resource.id==identity(13))
     );
