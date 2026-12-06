@@ -1375,6 +1375,78 @@ fn preparation_and_empty_graph_reject_invalid_shapes_without_dispatch() {
 }
 
 #[test]
+fn an_undersized_observation_span_leaves_radio_playout_unchanged() {
+    let prepare = || {
+        let (graph, _) = LinkAudio::<Input>::new(vec![], 4).unwrap();
+        let (controller, _) = NodeController::new(
+            ControllerSettings {
+                full_duplex: true,
+                ..ControllerSettings::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        (graph, controller)
+    };
+    let source = SourcePosition::default();
+    let (mut graph, mut controller) = prepare();
+    let received = [0.125; 4];
+    let mut expected = received;
+    let keyed = graph
+        .process(&mut controller, true, &mut expected, source)
+        .unwrap();
+    assert!(keyed);
+
+    for shorter_span in (0..6).map(Some).chain([None]) {
+        let (mut graph, mut controller) = prepare();
+        let mut lengths = [4; 6];
+        if let Some(index) = shorter_span {
+            lengths[index] = 3;
+        }
+        let mut scratch = [[-0.25; 4]; 6];
+        let [
+            station,
+            voice,
+            telemetry_input,
+            telemetry,
+            text,
+            regeneration,
+        ] = &mut scratch;
+        let mut preserve_timing = true;
+        let observations = crate::controller::LocalTransmitBranches {
+            station_input: &mut station[..lengths[0]],
+            voice: &mut voice[..lengths[1]],
+            public_telemetry_input: &mut telemetry_input[..lengths[2]],
+            public_telemetry: &mut telemetry[..lengths[3]],
+            incoming_text: &mut text[..lengths[4]],
+            regeneration: &mut regeneration[..lengths[5]],
+            preserve_timing: &mut preserve_timing,
+        };
+        let mut audio = received;
+        let observed_key = graph
+            .process_with_branches(
+                &mut controller,
+                true,
+                &mut audio,
+                source,
+                Some(observations),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(observed_key, keyed);
+        assert_eq!(audio, expected);
+        if shorter_span.is_some() {
+            assert_eq!(scratch, [[-0.25; 4]; 6]);
+            assert!(preserve_timing);
+        } else {
+            assert_eq!(scratch[0], received);
+        }
+    }
+}
+
+#[test]
 fn grouped_member_selection_and_last_keyed_status_follow_callback_edges() {
     let selection = GroupSelection::new();
     let slot = std::num::NonZeroUsize::new(1).unwrap();
@@ -1596,6 +1668,35 @@ fn operator_mute_drains_each_input_and_gates_its_pcm_and_key_only() {
         assert!(tokens.iter().all(|t| t.active()), "raw qualifier survives");
     }
     assert!(mixer.peers.iter().all(|p| p.input.samples == 288));
+}
+
+#[test]
+fn application_audio_requires_the_live_reply_from_its_own_input() {
+    let first = Arc::new(PeerSignals::for_webrtc(uuid::Uuid::from_u128(1)));
+    let second = Arc::new(PeerSignals::for_webrtc(uuid::Uuid::from_u128(2)));
+    let direct = Arc::new(PeerSignals::new());
+    let retired = Arc::new(PeerSignals::for_webrtc(uuid::Uuid::from_u128(3)));
+    let retired_reply = retired.reply_target();
+    retired.end();
+
+    for (reply, signals) in [
+        (retired_reply, retired),
+        (direct.reply_target(), direct),
+        (first.reply_target(), second),
+    ] {
+        let (writer, _) = LinkAudioQueue::new(4, 4).unwrap().into_endpoints();
+        assert!(matches!(
+            AudioPeer::for_application(
+                &reply,
+                true,
+                Arc::new(AtomicBool::new(true)),
+                Input { signals },
+                writer,
+                4,
+            ),
+            Err(AdmissionError::Invalid)
+        ));
+    }
 }
 
 #[test]

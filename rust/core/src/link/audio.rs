@@ -780,12 +780,7 @@ impl<P: PeerInput> LinkAudio<P> {
         let outgoing_isolation = isolation_epoch & 1 != 0;
         self.local[..count].copy_from_slice(audio);
         let mut branches = branches.filter(|output| {
-            output.station_input.len() == count
-                && output.voice.len() == count
-                && output.public_telemetry.len() == count
-                && output.incoming_text.len() == count
-                && output.regeneration.len() == count
-                && output.public_telemetry_input.len() == count
+            output.station_input.len() == count && output.matches_transmit_len(count)
         });
         if let Some(output) = &mut branches {
             output.incoming_text.fill(0.0);

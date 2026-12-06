@@ -141,6 +141,20 @@ pub struct LocalTransmitBranches<'a> {
     pub preserve_timing: &'a mut bool,
 }
 
+impl LocalTransmitBranches<'_> {
+    pub(crate) fn matches_transmit_len(&self, frames: usize) -> bool {
+        [
+            self.voice.len(),
+            self.public_telemetry_input.len(),
+            self.public_telemetry.len(),
+            self.incoming_text.len(),
+            self.regeneration.len(),
+        ]
+        .into_iter()
+        .all(|len| len == frames)
+    }
+}
+
 /// Callback-owned parrot fanout and per-sample addressed command replies.
 pub(crate) struct ParrotOutput<'a> {
     pub samples: &'a mut [f32],
@@ -772,13 +786,7 @@ impl NodeController {
         let mut branches = parrot_output
             .as_mut()
             .and_then(|output| output.branches.take())
-            .filter(|branch| {
-                branch.voice.len() == audio.len()
-                    && branch.public_telemetry_input.len() == audio.len()
-                    && branch.public_telemetry.len() == audio.len()
-                    && branch.incoming_text.len() == audio.len()
-                    && branch.regeneration.len() == audio.len()
-            });
+            .filter(|branch| branch.matches_transmit_len(audio.len()));
         if let Some(branches) = &mut branches {
             *branches.preserve_timing = false;
         }
