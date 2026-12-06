@@ -2,7 +2,7 @@
 #[path = "sip_digest.rs"]
 mod digest;
 #[path = "sip_registrar.rs"]
-mod registrar;
+pub(crate) mod registrar;
 use rptadv_private_phone_host::abi;
 use std::{
     ffi::c_void,
@@ -16,7 +16,7 @@ pub(crate) unsafe fn register(context: *mut c_void, raw: *const abi::rptadv_phon
     unsafe { while_registered(context, raw, |_, _| {}) }
 }
 
-unsafe fn while_registered(
+pub(crate) unsafe fn while_registered(
     context: *mut c_void,
     raw: *const abi::rptadv_phone_provider_v2,
     checkpoint: impl FnOnce(&UdpSocket, std::net::SocketAddr),

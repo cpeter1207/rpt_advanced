@@ -750,6 +750,177 @@ fn frontend_phone_group_authenticates_and_withdraws_the_actual_sip_socket() {
 }
 
 #[test]
+fn incoming_phone_releases_declined_offers_and_accepts_the_next_on_the_same_registration() {
+    use std::{
+        net::UdpSocket,
+        time::{Duration, Instant},
+    };
+    use test_phone_group::registrar::{header, receive_register, response};
+
+    struct Peer(*mut c_void);
+    // SAFETY: The native frontend transfers the unique peer only when the callback returns zero.
+    unsafe impl Send for Peer {}
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            // SAFETY: This fixture consumes its accepted peer exactly once.
+            unsafe { crate::services::destroy_raw(self.0) };
+        }
+    }
+
+    struct Offers {
+        count: u32,
+        accepted: Option<Peer>,
+    }
+    static OFFERS: Mutex<Offers> = Mutex::new(Offers {
+        count: 0,
+        accepted: None,
+    });
+    unsafe extern "C" fn select(
+        request: *const ffi::rptadv_incoming_peer_v1,
+        peer: *mut c_void,
+    ) -> i32 {
+        // SAFETY: Native admission lends its complete request through this callback.
+        if peer.is_null() || !unsafe { request.as_ref() }.is_some_and(|req| req.protocol == 3) {
+            return 1;
+        }
+        let mut offers = OFFERS.lock().unwrap();
+        offers.count += 1;
+        match offers.count {
+            1 => 1, // A busy owner leaves the offer with the frontend.
+            2 => {
+                drop(offers);
+                // A terminal refusal consumes the peer before returning.
+                drop(Peer(peer));
+                -1
+            }
+            _ => {
+                offers.accepted = Some(Peer(peer));
+                0
+            }
+        }
+    }
+
+    let product = ffi::rptadv_product_descriptor_v1 {
+        incoming: Some(select),
+        ..DESCRIPTOR
+    };
+    let mut host = crate::services::HostServicesOwner::new();
+    host.install_private(&product);
+    let table = host.descriptor();
+    // SAFETY: The registered fixture and its checkpoint borrow the live frontend.
+    unsafe {
+        test_phone_group::while_registered(
+            table.context,
+            table.phone_provider.cast(),
+            |server, registered| {
+                let media = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+                let local = server.local_addr().unwrap();
+                let sdp = format!(
+                    "v=0\r\no=caller 1 1 IN IP4 127.0.0.1\r\ns=fixture\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n",
+                    media.local_addr().unwrap().port()
+                );
+                let send = |method: &str, dialog: &str, branch: &str, to: &str, body: &str| {
+                    let content = if body.is_empty() {
+                        ""
+                    } else {
+                        "Content-Type: application/sdp\r\n"
+                    };
+                    let message = format!(
+                        "{method} sip:desk@{registered} SIP/2.0\r\nVia: SIP/2.0/UDP {local};branch=z9hG4bK-{dialog}-{branch};rport\r\nMax-Forwards: 70\r\nFrom: <sip:caller@fixture.invalid>;tag={dialog}\r\nTo: {to}\r\nCall-ID: {dialog}@fixture.invalid\r\nCSeq: 1 {method}\r\nContact: <sip:caller@{local}>\r\n{content}Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    server.send_to(message.as_bytes(), registered).unwrap();
+                };
+                let invite = |dialog, status, ack_branch| {
+                    send(
+                        "INVITE",
+                        dialog,
+                        "invite",
+                        "<sip:desk@fixture.invalid>",
+                        &sdp,
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(6);
+                    let mut bytes = [0u8; 8192];
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "SIP offer did not complete");
+                        server.set_read_timeout(Some(remaining)).unwrap();
+                        let (reply, source) = receive_register(server, &mut bytes).unwrap();
+                        assert_eq!(source, registered);
+                        assert_eq!(
+                            header(&reply, "Call-ID"),
+                            format!("{dialog}@fixture.invalid")
+                        );
+                        if reply.starts_with("SIP/2.0 1") {
+                            continue;
+                        }
+                        assert_eq!(
+                            reply.split_whitespace().nth(1),
+                            Some(status),
+                            "{}",
+                            reply.lines().next().unwrap()
+                        );
+                        send("ACK", dialog, ack_branch, header(&reply, "To"), "");
+                        break;
+                    }
+                };
+
+                for (count, dialog) in [(1, "busy"), (2, "retired")] {
+                    invite(dialog, "480", "invite");
+                    let offers = OFFERS.lock().unwrap();
+                    assert_eq!(offers.count, count, "one delivery per declined offer");
+                    assert!(offers.accepted.is_none());
+                }
+
+                invite("accepted", "200", "ack");
+                let (count, peer) = {
+                    let mut offers = OFFERS.lock().unwrap();
+                    (offers.count, offers.accepted.take().unwrap())
+                };
+                assert_eq!(count, 3);
+                let ready = table.peer_ready.unwrap();
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while ready(table.context, peer.0) == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "accepted offer did not establish"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(ready(table.context, peer.0), 1);
+                let mut info: ffi::rptadv_peer_info_v1 = std::mem::zeroed();
+                info.struct_size = size_of_val(&info) as u32;
+                info.abi_version = 1;
+                assert_eq!(
+                    table.peer_info.unwrap()(table.context, peer.0, &mut info),
+                    0
+                );
+                assert_eq!(info.account_generation, 7);
+                assert_ne!(info.qso_generation, 0);
+                drop(peer);
+
+                let mut bytes = [0u8; 8192];
+                server
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let (bye, source) = receive_register(server, &mut bytes).unwrap();
+                assert_eq!(source, registered);
+                assert!(bye.starts_with("BYE "));
+                assert_eq!(header(&bye, "Call-ID"), "accepted@fixture.invalid");
+                server
+                    .send_to(response(&bye, 200, false).as_bytes(), source)
+                    .unwrap();
+            },
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !host.private_stopped() {
+        assert!(Instant::now() < deadline, "phone owner did not stop");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
 fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog() {
     use std::sync::mpsc;
 
