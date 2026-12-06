@@ -246,6 +246,65 @@ fn relay_adapter_uses_udp_tcp_and_verified_tls() {
     );
 }
 
+#[test]
+#[ignore = "requires the loopback-only coturn fixture"]
+fn wrong_turn_tls_identity_preserves_the_direct_candidate_and_allows_retry() {
+    let directory = fixture_directory();
+    let issuer = CertificateDer::from(std::fs::read(directory.join("ca.der")).unwrap());
+    let credentials = std::fs::read_to_string(directory.join("tls.credentials")).unwrap();
+    let mut credentials = credentials.lines();
+    let username = credentials.next().unwrap();
+    let password = credentials.next().unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let direct = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut driver = UdpDriver::new(webrtc::transport(Instant::now()), direct).unwrap();
+            let direct_candidate = driver.candidate().to_owned();
+            let connect = || async {
+                RelaySocket::Tcp(
+                    tokio::net::TcpStream::connect("127.0.0.1:5349")
+                        .await
+                        .unwrap(),
+                )
+            };
+            let tls = |name: &str| RelayTransport::tls(name.to_owned(), issuer.clone()).unwrap();
+
+            // The fixture certificate covers localhost, and the listener accepts loopback by IP.
+            let denied = driver
+                .add_relay(
+                    connect().await,
+                    tls("127.0.0.1"),
+                    username,
+                    password,
+                    Instant::now() + WAIT,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(denied.kind(), io::ErrorKind::ConnectionAborted, "{denied}");
+            assert_eq!(driver.candidate(), direct_candidate);
+            assert!(driver.relay_candidate().is_none());
+
+            driver
+                .add_relay(
+                    connect().await,
+                    tls("localhost"),
+                    username,
+                    password,
+                    Instant::now() + WAIT,
+                )
+                .await
+                .unwrap();
+            assert!(driver.relay_candidate().unwrap().contains(" typ relay"));
+            assert_eq!(driver.candidate(), direct_candidate);
+            driver.close_relay(Instant::now() + WAIT).await.unwrap();
+            assert!(driver.relay_candidate().is_none());
+            assert_eq!(driver.candidate(), direct_candidate);
+        });
+}
+
 async fn relay_driver(
     rtc: webrtc::Rtc,
     directory: &Path,
