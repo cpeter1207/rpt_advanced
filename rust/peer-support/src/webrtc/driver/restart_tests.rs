@@ -400,6 +400,10 @@ fn mdns_candidate_preserves_candidate_syntax_and_restart_fences() {
             for candidate in [
                 "candidate:1 1 udp 1 peer.local 50000 typ host ufrag previous",
                 "candidate:1 1 udp 1 -peer.local 50000 typ host ufrag current",
+                "candidate:1 1 udp 1 peer-.local 50000 typ host ufrag current",
+                "candidate:1 1 udp 1 .local 50000 typ host ufrag current",
+                "candidate:1 1 udp 1 peer_name.local 50000 typ host ufrag current",
+                "candidate:1 1 udp 1 peer.local 50000 kind host ufrag current",
                 "candidate:1 1 udp 1 peer..local 50000 typ host ufrag current",
                 "candidate:1 1 udp 1 peer.room.local 50000 typ host ufrag current",
                 "candidate:1 1 udp 1 peer.local. 50000 typ host ufrag current",
@@ -416,5 +420,21 @@ fn mdns_candidate_preserves_candidate_syntax_and_restart_fences() {
             driver
                 .add_remote_candidate("candidate:1 1 udp 1 peer.LOCAL 50000 typ host ufrag current")
                 .unwrap();
+
+            let candidate = |label: &str| {
+                format!("candidate:1 1 udp 1 {label}.local 50000 typ host ufrag current")
+            };
+            assert!(
+                driver
+                    .add_remote_candidate(&candidate(&"a".repeat(63)))
+                    .is_ok()
+            );
+            assert_eq!(
+                driver
+                    .add_remote_candidate(&candidate(&"a".repeat(64)))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
         });
 }
