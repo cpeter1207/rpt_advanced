@@ -1200,7 +1200,7 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
     );
 }
 
-fn speech_voices(client: &Client<'_>) {
+fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Path) {
     let root = client.get("/api/v1/").body;
     let catalogue = root["_links"]["rpt:speech-voices"]["href"]
         .as_str()
@@ -1348,19 +1348,56 @@ fn speech_voices(client: &Client<'_>) {
     );
     assert_eq!(client.edit("DELETE", member, None).code, 409);
     put(client, &general, json!({}));
+    let alias = store_root.join("voice-model-alias.sherpa.onnx");
+    std::os::unix::fs::symlink(model, &alias).unwrap();
     let port = port(client);
     let part = edit(
         client,
         "POST",
         &format!("{port}telemetry/messages/"),
         json!({
-            "key":"model-use","configuration":{"speech":{"model":model},"morse":{"text":"TEST"}}
+            "key":"model-use","configuration":{"speech":{"model":alias},"morse":{"text":"TEST"}}
         }),
     )
     .headers["location"]
         .clone();
+    assert_eq!(
+        client.get(&part).body["configuration"]["speech"]["model"],
+        alias.to_str().unwrap()
+    );
     assert_eq!(client.edit("DELETE", member, None).code, 409);
+
+    let prior = client.get(DESIRED).body["desired_revision"].clone();
+    runtime.rollback.store(true, Ordering::Release);
     assert_eq!(client.edit("DELETE", &part, None).code, 202);
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let status = client.get("/api/v1/health/").body;
+        if status["status"]["historical_activation"] == "failed" {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "replacement did not roll back: {status}"
+        );
+        thread::sleep(Duration::from_millis(4));
+    }
+    assert_ne!(client.get(DESIRED).body["desired_revision"], prior);
+    assert_eq!(client.get(&part).code, 404);
+    assert_eq!(
+        client.get("/api/v1/status/last-known-good/").body["last_known_good"],
+        prior
+    );
+    assert_eq!(client.edit("DELETE", member, None).code, 409);
+    assert_eq!(client.get(member).body["ready"], true);
+    assert_eq!(fs::read(model).unwrap(), b"abcdef");
+
+    let applied = operation(
+        client,
+        json!({"submitted":true,"action":{"action":"apply_configuration"},"desired_etag":client.etag(DESIRED)}),
+    );
+    assert_eq!(applied.code, 200, "{}", applied.body);
+    assert_eq!(applied.body["receipt"]["state"], "completed");
     client.ready();
     assert_eq!(client.edit("DELETE", member, None).code, 204);
     assert_eq!(client.get(member).code, 404);
@@ -1882,7 +1919,12 @@ pub(super) fn run(
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),
         "legacy-multiport-mode" => legacy_multiport_mode(&mut scenario),
         "schemas" => scenario.serve(inputs(), |c, _| schemas(c)),
-        "speech-voices" => scenario.serve(inputs(), |client, _| speech_voices(client)),
+        "speech-voices" => {
+            let root = scenario.fixture.0.clone();
+            scenario.serve(inputs(), |client, runtime| {
+                speech_voices(client, runtime, &root)
+            })
+        }
         "event-timezones" => scenario.serve(inputs(), |c, _| event_timezones(c)),
         "message-sound-upload" => scenario.serve(inputs(), message_sound_upload),
         "recorded-announcement-retention" => recorded_announcement_retention(&mut scenario),
