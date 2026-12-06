@@ -1971,6 +1971,29 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
            {"op":"add","path":"/configuration/expected_active_revision","value":active},
            {"op":"replace","path":"/configuration/submitted","value":true}]);
         let draft_etag = client.etag(&unrelated);
+        for (patch, code, error) in [
+            (
+                json!({"op":"test","path":"/configuration/submitted","value":false}),
+                400,
+                "malformed",
+            ),
+            (
+                json!([{"op":"test","path":"/configuration/submitted","value":true}]),
+                409,
+                "conflict",
+            ),
+        ] {
+            let refused = client.send(
+                "PATCH",
+                &unrelated,
+                Some(("If-Match", &draft_etag)),
+                Some(&patch),
+            );
+            assert_eq!(refused.code, code, "{}", refused.body);
+            assert_eq!(refused.body["error"], error);
+            assert_eq!(client.etag(&unrelated), draft_etag);
+        }
+        assert_eq!(runtime.dispatched.load(Ordering::Acquire), 1);
         for _ in 0..2 {
             assert_eq!(
                 client
@@ -1984,6 +2007,50 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
                 "completed"
             );
         }
+        let completed = client.get(&unrelated);
+        let mut changed_retry = append;
+        changed_retry.as_array_mut().unwrap().push(json!({
+            "op":"replace","path":"/configuration/action/enabled","value":false
+        }));
+        let refused = client.send(
+            "PATCH",
+            &unrelated,
+            Some(("If-Match", &draft_etag)),
+            Some(&changed_retry),
+        );
+        assert_eq!(refused.code, 409, "{}", refused.body);
+        assert_eq!(refused.body["error"], "conflict");
+        let retained = client.get(&unrelated);
+        assert_eq!(retained.headers["etag"], completed.headers["etag"]);
+        assert_eq!(retained.body, completed.body);
+
+        let retired_alarm = new_probe();
+        let acknowledge = json!({"configuration":{
+            "submitted":true,
+            "targets":[SITE],
+            "expected_active_revision":active,
+            "action":{"action":"acknowledge_alarm","name":"retired-alarm"}
+        }});
+        let submit = || {
+            client.send(
+                "PUT",
+                &retired_alarm,
+                Some(("If-None-Match", "*")),
+                Some(&acknowledge),
+            )
+        };
+        let rejected = submit();
+        assert_eq!(rejected.code, 200, "{}", rejected.body);
+        assert_eq!(
+            rejected.body["receipt"],
+            json!({"state":"rejected","outcomes":[{"target":SITE,"outcome":"rejected"}]})
+        );
+        let readback = client.get(&retired_alarm);
+        assert_eq!(readback.code, 200, "{}", readback.body);
+        assert_eq!(readback.body, rejected.body);
+        let repeated = submit();
+        assert_eq!(repeated.code, 200, "{}", repeated.body);
+        assert_eq!(repeated.body, readback.body);
         assert_eq!(runtime.dispatched.load(Ordering::Acquire), 2);
         let protected = format!(
             "/api/v1/operations/{boot}/{}/",
