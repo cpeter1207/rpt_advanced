@@ -216,6 +216,56 @@ mod tests {
     }
 
     #[test]
+    fn status_queries_enforce_canonical_paging_and_meter_selection() {
+        assert!(matches!(
+            Query::parse(Some("topics=meters&meter_hz=05"), true),
+            Err(Fault::Malformed)
+        ));
+
+        let cursor = format!("cursor={PORT}");
+        assert!(matches!(
+            Query::parse(Some(&cursor), false),
+            Err(Fault::Malformed)
+        ));
+        for query in [
+            format!("{cursor}&page=0"),
+            format!("{cursor}&page=01"),
+            format!("{cursor}&page=1&page=2"),
+        ] {
+            assert!(matches!(
+                Query::parse(Some(&query), false),
+                Err(Fault::Malformed)
+            ));
+        }
+        let page = format!("{cursor}&page=1");
+        assert_eq!(
+            Query::parse(Some(&page), false).unwrap().page,
+            Some((PORT.parse().unwrap(), 1))
+        );
+        assert!(matches!(
+            Query::parse(Some("page=1"), true),
+            Err(Fault::Malformed)
+        ));
+
+        let mut ports = (1..=128)
+            .map(|index| format!("port=361c602c-7664-4600-990d-{index:012}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            Query::parse(Some(&ports.join("&")), true)
+                .unwrap()
+                .selection
+                .ports
+                .len(),
+            128
+        );
+        ports.push(format!("port={PORT}"));
+        assert!(matches!(
+            Query::parse(Some(&ports.join("&")), true),
+            Err(Fault::Malformed)
+        ));
+    }
+
+    #[test]
     fn unsupported_or_ambiguous_status_queries_are_rejected() {
         for query in [
             "site=false",

@@ -3783,6 +3783,103 @@ fn radio_status_overflow_reaches_stream_without_misattributing_edges() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn status_keeps_a_calendar_issue_separate_from_an_independent_startup_event() {
+    use rpt_advanced_core::{
+        config::resources::{PortKey, candidate::ResourceScope},
+        schedule::{CivilTime, Weekday},
+    };
+    use std::collections::BTreeMap;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let configuration = configuration(
+        "usb",
+        &[
+            (
+                Kind::Macro,
+                "report",
+                json!({"actions": [{"action": "link_status"}]}),
+            ),
+            (
+                Kind::Event,
+                "bounded-calendar",
+                json!({"start": {
+                    "at": "every month on the 31st at 09:00 except 9998-05-01 during feb",
+                    "macro": "report"
+                }}),
+            ),
+            (
+                Kind::Event,
+                "startup",
+                json!({"start": {"at": "controller_start", "macro": "report"}}),
+            ),
+        ],
+    );
+    let port = LOCAL.parse().unwrap();
+    let scope = ResourceScope::Port(port);
+    let resource_id = |name| {
+        configuration
+            .runtime()
+            .registry
+            .named_binding(scope, Kind::Event, &PortKey::new(name))
+            .unwrap()
+            .id
+    };
+    let recurrence = resource_id("bounded-calendar");
+    let startup = resource_id("startup");
+    let clock = RuntimeClock {
+        wall_seconds: 1_770_638_400,
+        civil: Some((
+            CivilTime::new(2026, 2, 9, Weekday::Monday, 12, 0).unwrap(),
+            0,
+        )),
+        ..clock()
+    };
+    let mut host =
+        Host::fixture_start(configuration, media(), services(), Instant::now(), clock).unwrap();
+    let owners = BTreeMap::from([(port, host.handoff_owner(LOCAL).unwrap())]);
+    let before = host.live_domain(&owners, clock).unwrap();
+    assert_eq!(
+        before.resources[&(scope, recurrence)],
+        json!({"issue": "limit"})
+    );
+    assert_eq!(before.resources[&(scope, startup)], json!({"issue": null}));
+
+    let (effect, receipt) = host
+        .runtime
+        .advance_commands(LOCAL, clock)
+        .unwrap()
+        .unwrap();
+    host.immediate(LOCAL, effect, clock).unwrap();
+    receipt.settle(true);
+    assert!(
+        host.runtime
+            .advance_commands(LOCAL, clock)
+            .unwrap()
+            .is_none()
+    );
+    let after = host.live_domain(&owners, clock).unwrap();
+    assert_eq!(
+        after.resources[&(scope, recurrence)],
+        before.resources[&(scope, recurrence)]
+    );
+    assert_eq!(
+        after.resources[&(scope, startup)],
+        json!({
+            "issue": null,
+            "last_start": {
+                "nominal_wall_seconds": clock.wall_seconds,
+                "observed_wall_seconds": clock.wall_seconds,
+                "outcome": "completed"
+            }
+        })
+    );
+    assert!(host.fixture_stop(20));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn status_keeps_network_connect_and_disconnect_between_captures() {
     use crate::management::status::edges::Payload;
 

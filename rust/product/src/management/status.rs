@@ -1078,6 +1078,74 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_receiver_admission_replaces_the_last_carrier_observation() {
+        let port: Id = PORT.parse().unwrap();
+        let owners = BTreeMap::from([(port, 7)]);
+        let mut hub = Published::default();
+        let selection = scope(port);
+        hub.publish(capture(port), &owners);
+        let mut cursor = hub.capture(&selection).unwrap().cursor;
+
+        for (generation, at_ms, signal, quality, qualified) in [
+            (
+                7,
+                101,
+                RadioSignal::Receive {
+                    qualified: true,
+                    duration_ms: None,
+                },
+                "valid",
+                Some(true),
+            ),
+            (7, 102, RadioSignal::ReceiveUnknown, "unavailable", None),
+            (
+                6,
+                103,
+                RadioSignal::Receive {
+                    qualified: true,
+                    duration_ms: None,
+                },
+                "unavailable",
+                None,
+            ),
+            (
+                7,
+                104,
+                RadioSignal::Receive {
+                    qualified: false,
+                    duration_ms: None,
+                },
+                "valid",
+                Some(false),
+            ),
+        ] {
+            hub.apply(
+                vec![Edge {
+                    port,
+                    generation,
+                    at_ms,
+                    payload: Payload::Radio(signal),
+                }],
+                &owners,
+                None,
+                false,
+            );
+            let selected = hub.capture(&selection).unwrap();
+            cursor += u64::from(generation == 7);
+            assert_eq!(selected.cursor, cursor);
+            assert_eq!(selected.records.len(), 1);
+            let row = selected.records.values().next().unwrap();
+            assert_eq!(row["quality"], quality);
+            assert_eq!(row["qualified"], json!(qualified));
+            assert_eq!(row["duration_ms"], Value::Null);
+            assert_eq!(
+                row["monotonic_ms"],
+                if generation == 7 { at_ms } else { 102 }.to_string()
+            );
+        }
+    }
+
+    #[test]
     fn edge_loss_invalidates_fast_rows_and_never_rewinds_the_cursor() {
         let port: Id = PORT.parse().unwrap();
         let owners = BTreeMap::from([(port, 7)]);
