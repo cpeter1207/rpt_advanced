@@ -160,7 +160,23 @@ fn exercise_phone_ivr(edit_existing: bool) {
             ),
         ];
         if edit_existing {
+            let commands = rpt_advanced_core::command_language::CommandLanguage::standard();
+            let optional = ["disconnect_links", "reconnect_links", "echo_telemetry"];
+            let disabled = commands
+                .mappings
+                .into_iter()
+                .filter(|(key, mapping)| {
+                    mapping.command.contains('7') && !optional.contains(&key.as_str())
+                })
+                .map(|(key, _)| (key, json!({"binding_enabled":false})))
+                .collect::<serde_json::Map<_, _>>();
             rows.extend([
+                (
+                    LOCAL,
+                    ResourceKind::Command,
+                    "",
+                    json!({"terminator":"7","mappings":disabled}),
+                ),
                 (
                     LOCAL,
                     ResourceKind::Announcement,
@@ -246,6 +262,16 @@ fn exercise_phone_ivr(edit_existing: bool) {
         host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
             .unwrap();
         let key = Source::Phone(source.clone());
+        if edit_existing {
+            keypad(&mut host, &source, &mut now, "*88#");
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
+            keypad(&mut host, &source, &mut now, "*887");
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(!reply.ended());
+            assert!(!reply.phone_media_allowed());
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+        }
         if !edit_existing {
             let replaced = host.voice.sessions[&key].prompt.clone().unwrap();
             host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
