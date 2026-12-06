@@ -424,6 +424,32 @@ fn exercise_phone_ivr(edit_existing: bool) {
         until(&mut host, &mut now, inbox);
         keypad(&mut host, &source, &mut now, "1#");
         assert!(store.list(mailbox, unix_ms()).unwrap()[0].unread);
+        if !edit_existing {
+            until(&mut host, &mut now, |host| {
+                host.voice.sessions[&key]
+                    .playing
+                    .as_ref()
+                    .is_some_and(|(_, receipt)| receipt.pending())
+            });
+            let receipt = host.voice.sessions[&key]
+                .playing
+                .as_ref()
+                .unwrap()
+                .1
+                .clone();
+
+            // Starting to dial Skip must stop playback before its terminator.
+            keypad(&mut host, &source, &mut now, "2");
+            assert!(!receipt.pending());
+            assert!(!receipt.played());
+            assert!(host.voice.sessions[&key].playing.is_none());
+            keypad(&mut host, &source, &mut now, "#");
+            assert!(store.list(mailbox, unix_ms()).unwrap()[0].unread);
+
+            keypad(&mut host, &source, &mut now, "*0#1#");
+            until(&mut host, &mut now, inbox);
+            keypad(&mut host, &source, &mut now, "1#");
+        }
         until(&mut host, &mut now, |_| {
             !store.list(mailbox, unix_ms()).unwrap()[0].unread
         });
@@ -466,7 +492,16 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 host.voice.sessions[&key].stage,
                 Stage::AnnouncementChoice(0)
             ));
-            keypad(&mut host, &source, &mut now, "1#1#");
+            keypad(&mut host, &source, &mut now, "*0#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Announcement
+            ));
+            assert!(matches!(
+                announcements.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            keypad(&mut host, &source, &mut now, "1#1#1#");
             assert!(matches!(
                 host.voice.sessions[&key].stage,
                 Stage::AnnouncementChoice(0)
