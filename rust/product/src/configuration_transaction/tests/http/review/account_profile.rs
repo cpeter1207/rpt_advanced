@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     management::access::{Access, AccessProvisioning},
-    voice_storage::{VoiceStore, decode_clip},
+    voice_storage::{Error as VoiceError, VoiceStore, decode_clip, encode_clip},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rpt_advanced_core::config::{
@@ -319,6 +319,64 @@ fn recorded_media(
     assert!(decoded.samples.iter().any(|value| value.abs() > 0.1));
 }
 
+fn recorded_private_announcement(
+    app: &Coordinator<RuntimeFixture>,
+    client: &Client<'_>,
+    port: ResourceId,
+    voice_root: &Path,
+) {
+    let publish = app.announcement_publisher();
+    let owner = OWNER.parse().unwrap();
+    let scope = ResourceScope::Port(port);
+    let samples: Vec<_> = (0..800)
+        .map(|sample| (std::f32::consts::TAU * 440.0 * sample as f32 / 8_000.0).sin() * 0.25)
+        .collect();
+    let clip = encode_clip(8_000, &samples).unwrap();
+    let submit = |scope, minutes| {
+        // The writer replies before releasing its busy flag.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let result = publish(owner, scope, None, minutes, clip.clone());
+            if result != Err(VoiceError::Unavailable) {
+                return result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "private announcement writer stayed unavailable"
+            );
+            thread::sleep(Duration::from_millis(4));
+        }
+    };
+
+    let files = || fs::read_dir(voice_root).unwrap().count();
+    let before = files();
+    assert_eq!(submit(scope, 0), Err(VoiceError::Invalid));
+    let unknown_port = ResourceScope::Port(SITE.parse().unwrap());
+    assert_eq!(submit(unknown_port, 7), Err(VoiceError::NotFound));
+    assert_eq!(files(), before);
+    assert_eq!(submit(scope, 7), Ok(()));
+
+    let collection = client.get(&format!("{PORTS}{port}/telemetry/announcements/"));
+    assert_eq!(collection.code, 200);
+    let [member] = collection.body["_links"]["item"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one recorded announcement in the port scope");
+    };
+    let stored = client.get(member["href"].as_str().unwrap());
+    assert_eq!(stored.code, 200);
+    let config = &stored.body["configuration"];
+    assert_eq!(config["timing"]["interval_ms"], 420_000);
+    let file = Path::new(config["file"].as_str().unwrap());
+    assert_eq!(file.parent(), Some(voice_root));
+    let stored_clip = fs::read(file).unwrap();
+    assert_eq!(stored_clip, clip);
+    let decoded = decode_clip(&stored_clip, 48_000).unwrap();
+    assert!(decoded.samples.iter().any(|sample| sample.abs() > 0.1));
+}
+
 fn machine_credentials(
     send: &impl Fn(&str, &str, Option<&str>, Option<Value>) -> Reply,
     client: &Client<'_>,
@@ -624,6 +682,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         let registered = port(scenario.client);
         let port_id = registered.trim_end_matches('/').rsplit('/').next().unwrap();
+        recorded_private_announcement(&app, scenario.client, port_id.parse().unwrap(), &voice_root);
         role_collection(&send, port_id);
         let created_group = send(
             "POST",
