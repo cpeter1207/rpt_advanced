@@ -18,6 +18,7 @@ TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
 MAINTENANCE_CASE = "native-maintenance-session"
 CASES = (
     MANAGED_CASE,
+    "standalone-private-pending",
     "standalone-managed-asl-activation",
     "standalone-managed-asl-originate",
     "standalone-managed-webrtc-receive-only",
