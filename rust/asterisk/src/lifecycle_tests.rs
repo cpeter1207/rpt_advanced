@@ -10,6 +10,7 @@ thread_local! {
     static REENTRANT_UNLOAD: Cell<Option<i32>> = const { Cell::new(None) };
     static RELOAD_RESULT: Cell<i32> = const { Cell::new(0) };
     static POLLS: Cell<usize> = const { Cell::new(0) };
+    static CANCELLED_ASL_PROOFS: Cell<usize> = const { Cell::new(0) };
     static UNLOAD_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -256,6 +257,7 @@ fn with_running_asl(operation: impl FnOnce(&ffi::rptadv_asl_admission_v1)) {
     }
     unsafe extern "C" fn complete(_: *mut c_void, peer: *mut c_void) -> i32 {
         if peer.is_null() {
+            CANCELLED_ASL_PROOFS.set(CANCELLED_ASL_PROOFS.get() + 1);
             0
         } else {
             unsafe { incoming(ptr::null(), peer) }
@@ -982,6 +984,18 @@ fn module_unload_waits_for_a_captured_asl_handoff() {
         assert!(STATE.lock().unwrap().is_some());
         assert!(asl_incoming("1000").is_none());
 
+        CANCELLED_ASL_PROOFS.set(0);
+        let source = crate::application::IncomingIdentity {
+            local: "1000".into(),
+            remote: "2000".into(),
+            address: "192.0.2.1".into(),
+        };
+        assert!(matches!(
+            handoff.answer(&source, ptr::dangling_mut::<u8>().cast()),
+            Err(crate::Error::Admission)
+        ));
+        assert_eq!(CANCELLED_ASL_PROOFS.get(), 1);
+
         drop(handoff);
         assert_eq!(super::unload(), 0);
         assert!(STATE.lock().unwrap().is_none());
@@ -992,10 +1006,14 @@ fn module_unload_waits_for_a_captured_asl_handoff() {
 fn one_module_unload_drains_the_active_asl_withdrawal() {
     thread_local! {
         static SAW_PENDING: Cell<bool> = const { Cell::new(false) };
+        static RELOAD_DURING_STOP: Cell<Option<i32>> = const { Cell::new(None) };
         static WITHDRAWAL: Cell<(*mut c_void, usize)> = const { Cell::new((ptr::null_mut(), 0)) };
     }
     // The fixture Product's stop callback consumes the actual ASL owner's phase receipts.
     unsafe extern "C" fn stop_withdrawing() -> i32 {
+        if RELOAD_DURING_STOP.get().is_none() {
+            RELOAD_DURING_STOP.set(Some(super::reload()));
+        }
         let Ok(selected) = STATE.try_lock() else {
             return -1;
         };
@@ -1046,6 +1064,8 @@ fn one_module_unload_drains_the_active_asl_withdrawal() {
             assert_eq!(code, 0);
             assert!(!token.is_null());
             SAW_PENDING.set(false);
+            RELOAD_DURING_STOP.set(None);
+            REENTRANT_UNLOAD.set(None);
             WITHDRAWAL.set((token, 0));
             state.product = unsafe { Product::open(&WITHDRAWING_PRODUCT) }.unwrap();
         }
@@ -1067,6 +1087,8 @@ fn one_module_unload_drains_the_active_asl_withdrawal() {
             "Product stop saw the pending ASL phase"
         );
         assert_eq!(WITHDRAWAL.get(), (ptr::null_mut(), 3));
+        assert_eq!(RELOAD_DURING_STOP.get(), Some(-1));
+        assert_eq!(REENTRANT_UNLOAD.get(), None);
         eprintln!("ASL_PBX_UNLOAD first={first} retained={retained} withdrew=true empty=true");
         assert_eq!(
             (first, retained),
