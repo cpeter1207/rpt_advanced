@@ -672,15 +672,27 @@ mod tests {
         let port = address.port().try_into().unwrap();
         let a = account(1, port);
         let b = account(2, port);
-        let c = account(3, occupied.local_addr().unwrap().port().try_into().unwrap());
+        let contested = occupied.local_addr().unwrap();
+        let c = account(3, contested.port().try_into().unwrap());
         let mut listeners = Listeners::default();
         listeners.prepare(None, number(1), &[a, b]).unwrap();
         listeners.reverse(number(1)).unwrap();
         assert!(listeners.sockets.is_empty());
         drop(first);
+        assert_eq!(
+            listeners.prepare(Some(number(1)), number(2), &[a, b]),
+            Err(IaxError::Operation)
+        );
         listeners.prepare(None, number(2), &[a, b]).unwrap();
+        assert_eq!(
+            listeners.prepare(None, number(3), &[a, c]),
+            Err(IaxError::Operation)
+        );
         assert_eq!(listeners.publish(number(1)), Err(IaxError::Operation));
         listeners.apply(number(2), &client, |_| Ok(())).unwrap();
+        listeners
+            .apply(number(2), &client, |_| panic!("already applied"))
+            .unwrap();
         assert_eq!(listeners.finish(number(2)), Err(IaxError::Operation));
         assert!(listeners.authority(port, a.wire).is_none());
         listeners.publish(number(2)).unwrap();
@@ -696,11 +708,21 @@ mod tests {
         assert!(listeners.apply(number(3), &client, |_| Ok(())).is_err());
         assert_eq!(listeners.authority(a.port, a.wire), Some(a));
         assert_ne!(listeners.authority(b.port, b.wire), Some(b));
+        drop(occupied);
+        assert_eq!(
+            listeners.apply(number(3), &client, |_| Ok(())),
+            Err(IaxError::Operation)
+        );
+        drop(UdpSocket::bind(contested).unwrap());
         listeners.reverse(number(3)).unwrap();
         listeners.reverse(number(3)).unwrap();
         assert_eq!(listeners.authority(b.port, b.wire), Some(b));
         assert_eq!(listeners.basis(), Some(number(2)));
         check_wire(&mut listeners, client.clone(), b, None);
+        assert_eq!(
+            listeners.prepare(Some(number(2)), number(3), &[a, c]),
+            Err(IaxError::Operation)
+        );
         let changed = Authority {
             account: [99; 16],
             generation: number(4),
