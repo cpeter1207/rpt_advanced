@@ -255,6 +255,13 @@ fn owner(n: u8) -> ResourceScope {
     }
 }
 fn projected(rows: &[Row]) -> Result<Vec<ScopedEquipment>, EquipmentError> {
+    projected_with_capabilities(rows, |_, _| Some(InterfaceCapability::Boolean))
+}
+
+fn projected_with_capabilities(
+    rows: &[Row],
+    capability: impl Fn(ResourceKind, &BoundInterface) -> Option<InterfaceCapability>,
+) -> Result<Vec<ScopedEquipment>, EquipmentError> {
     let bind = |id, scope, kind| ResourceBinding {
         id: identity(id),
         scope: owner(scope),
@@ -323,12 +330,7 @@ fn projected(rows: &[Row]) -> Result<Vec<ScopedEquipment>, EquipmentError> {
                     },
                 )
                 .unwrap();
-            candidate.equipment_profiles(
-                scope,
-                |_, _| Some(InterfaceCapability::Boolean),
-                &commands,
-                &messages,
-            )
+            candidate.equipment_profiles(scope, &capability, &commands, &messages)
         })
         .collect()
 }
@@ -342,6 +344,13 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
 
     let views = projected(&[
         (10, 1, ResourceKind::Input, "door", gpio("1")),
+        (
+            16,
+            3,
+            ResourceKind::Input,
+            "door",
+            json!({"source":{"device":"gpiochip1"}}),
+        ),
         (
             11,
             2,
@@ -383,7 +392,17 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
     assert_eq!(views[0].effective[&door].1["source"]["line"], "1");
     assert!(views[1].effective[&door].1["source"].get("line").is_none());
     assert_eq!(views[1].effective[&door].1["source"]["pin"], "2");
-    assert_eq!(views[2].effective[&door].1["source"]["line"], "1");
+    assert_eq!(
+        views[2].effective[&door].1["source"],
+        json!({"type":"gpiod","device":"gpiochip1","line":"1"})
+    );
+    assert_eq!(
+        views[2]
+            .acquisition_owner(ResourceKind::Input, &door.1)
+            .unwrap()
+            .id,
+        identity(16)
+    );
     let (binding, _) = &views[1].effective[&door];
     assert_eq!(binding.id, identity(11));
     let local = views[1]
@@ -1133,6 +1152,125 @@ fn round_one_shared_fan_prohibits_sibling_fan_and_direct_action() {
     .unwrap();
     assert!(ScopedEquipment::validate_owners(&shared).is_ok());
 }
+#[test]
+fn equipment_keys_preserve_the_limit_and_reject_ambiguous_action_names() {
+    const MAXIMUM: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789a";
+    const OVER_LIMIT: &str = concat!(
+        "abcdefghijklmnopqrstuvwxyz",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "0123456789aa"
+    );
+
+    let binding = ResourceBinding {
+        id: identity(10),
+        scope: owner(1),
+        kind: ResourceKind::Input,
+    };
+    let rows = |name| [(10, 1, ResourceKind::Input, name, gpio("1"))];
+    let views = projected(&rows(MAXIMUM)).unwrap();
+    let plan = ScopedEquipment::acquisition_plan(&views).unwrap();
+    assert_eq!(plan[&owner(1)].inputs[0].name, MAXIMUM);
+
+    for invalid in ["", OVER_LIMIT, "door contact", "door[inner]", "door:inner"] {
+        assert_eq!(
+            projected(&rows(invalid)).err(),
+            Some(EquipmentError::Relationship(binding)),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn site_fan_rejects_a_ptt_target_absent_from_the_current_registry() {
+    use ResourceKind::{Fan, Output};
+
+    let mut rows = [
+        (10, 1, Output, "blower", gpio("1")),
+        (
+            11,
+            1,
+            Fan,
+            "cooler",
+            json!({"enabled":true,"output":"blower","ptt_nodes":["a","b"]}),
+        ),
+    ];
+    let selected = projected(&rows).unwrap();
+    let plan = ScopedEquipment::acquisition_plan(&selected).unwrap();
+    assert_eq!(
+        plan[&owner(1)].fans[0].ptt_nodes,
+        [PortKey::new("a"), PortKey::new("b")]
+    );
+    assert!(plan[&owner(2)].fans.is_empty() && plan[&owner(3)].fans.is_empty());
+
+    rows[1].4["ptt_nodes"] = json!(["a", "retired"]);
+    assert_eq!(
+        projected(&rows).err(),
+        Some(EquipmentError::Relationship(ResourceBinding {
+            id: identity(11),
+            scope: owner(1),
+            kind: Fan,
+        }))
+    );
+    rows[1].4["ptt_nodes"] = json!(["a"]);
+    let revised = projected(&rows).unwrap();
+    assert_eq!(revised[0].settings.fans[0].ptt_nodes, [PortKey::new("a")]);
+}
+
+#[test]
+fn aliased_radio_interface_outputs_require_one_active_declaration_per_pin() {
+    let output =
+        |pin: &str| json!({"enabled":true,"source":{"type":"interface","node":"a","property":pin}});
+    let mut rows = [
+        (
+            10,
+            1,
+            ResourceKind::Output,
+            "blower",
+            output("/gpio/pins/7"),
+        ),
+        (11, 1, ResourceKind::Output, "relay", output("/gpio/pins/7")),
+    ];
+    let capabilities = |kind, _: &BoundInterface| {
+        (kind == ResourceKind::Output).then_some(InterfaceCapability::DigitalOutput)
+    };
+    assert_eq!(
+        projected_with_capabilities(&rows, capabilities).err(),
+        Some(EquipmentError::Relationship(ResourceBinding {
+            id: identity(11),
+            scope: owner(1),
+            kind: ResourceKind::Output,
+        }))
+    );
+    rows[1].4["enabled"] = json!(false);
+    let views = projected_with_capabilities(&rows, capabilities).unwrap();
+    let site_outputs = &views[0].settings.outputs;
+    assert_eq!(
+        site_outputs
+            .iter()
+            .filter(|output| output.enabled)
+            .map(|output| output.name.as_str())
+            .collect::<Vec<_>>(),
+        ["blower"]
+    );
+
+    rows[1].4 = output("/gpio/pins/8");
+    let views = projected_with_capabilities(&rows, capabilities).unwrap();
+    let plan = ScopedEquipment::acquisition_plan(&views).unwrap();
+    let bound_outputs: Vec<_> = plan[&owner(1)]
+        .outputs
+        .iter()
+        .filter(|output| output.enabled)
+        .map(|output| {
+            let source = output.interface.as_ref().unwrap();
+            (source.port, source.property.as_str())
+        })
+        .collect();
+    assert_eq!(
+        bound_outputs,
+        [(identity(2), "/gpio/pins/7"), (identity(2), "/gpio/pins/8")]
+    );
+}
+
 #[test]
 fn round_one_gpio_aliases_match_physical_line_within_and_between_scopes() {
     use ResourceKind::*;
