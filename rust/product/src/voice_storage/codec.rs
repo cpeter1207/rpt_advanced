@@ -3,7 +3,11 @@
 use super::Error;
 use libloading::Library;
 use rpt_advanced_core::{audio::PeakGuard, media::Cancellation};
-use std::{ffi::c_void, ptr::NonNull, sync::OnceLock};
+use std::{
+    ffi::c_void,
+    ptr::{NonNull, null_mut},
+    sync::OnceLock,
+};
 
 const CLOCK: usize = 48_000;
 const CLOCK_FRAME: usize = CLOCK / 50; // 20 ms
@@ -115,10 +119,10 @@ fn encode(rate: u32, samples: &[f32], key: Option<&[u8; 32]>) -> Result<Vec<u8>,
     let frame_len = encode_rate as usize / 50;
     let scale = CLOCK / encode_rate as usize;
     let api = Api::load()?;
-    let mut error = 0;
-    // SAFETY: rate and channel count are valid and the status pointer is writable.
+    // SAFETY: rate and channel count are valid. Libopus accepts a null status pointer
+    // and reports constructor failures through the returned pointer.
     let pointer =
-        unsafe { (api.create_encoder)(encode_rate as i32, 1, APPLICATION_AUDIO, &mut error) };
+        unsafe { (api.create_encoder)(encode_rate as i32, 1, APPLICATION_AUDIO, null_mut()) };
     let encoder = Instance {
         handle: NonNull::new(pointer).ok_or(Error::Unavailable)?,
         destroy: api.destroy_encoder,
@@ -126,14 +130,12 @@ fn encode(rate: u32, samples: &[f32], key: Option<&[u8; 32]>) -> Result<Vec<u8>,
     let handle = encoder.handle.as_ptr();
     let mut delay: i32 = 0;
     // SAFETY: these stable requests take the indicated C int or a writable C int pointer.
-    if error != 0
-        || unsafe {
-            (api.encoder_ctl)(handle, SET_BITRATE, TARGET_BITRATE) != 0
-                || (api.encoder_ctl)(handle, SET_VBR, 1i32) != 0
-                || (api.encoder_ctl)(handle, SET_VBR_CONSTRAINT, 1i32) != 0
-                || (api.encoder_ctl)(handle, GET_LOOKAHEAD, &mut delay as *mut i32) != 0
-        }
-    {
+    if unsafe {
+        (api.encoder_ctl)(handle, SET_BITRATE, TARGET_BITRATE) != 0
+            || (api.encoder_ctl)(handle, SET_VBR, 1i32) != 0
+            || (api.encoder_ctl)(handle, SET_VBR_CONSTRAINT, 1i32) != 0
+            || (api.encoder_ctl)(handle, GET_LOOKAHEAD, &mut delay as *mut i32) != 0
+    } {
         return Err(Error::Unavailable);
     }
     let delay = usize::try_from(delay).map_err(|_| Error::Invalid)?;
@@ -249,16 +251,12 @@ fn decode(data: &[u8], max_frames: usize, key: Option<&[u8; 32]>) -> Result<Deco
         return Err(Error::Invalid);
     }
     let api = Api::load()?;
-    let mut error = 0;
-    // SAFETY: rate is a native libopus rate and the status pointer is writable.
-    let pointer = unsafe { (api.create_decoder)(rate as i32, 1, &mut error) };
+    // SAFETY: rate is a native libopus rate and the optional status pointer is unused.
+    let pointer = unsafe { (api.create_decoder)(rate as i32, 1, null_mut()) };
     let decoder = Instance {
         handle: NonNull::new(pointer).ok_or(Error::Unavailable)?,
         destroy: api.destroy_decoder,
     };
-    if error != 0 {
-        return Err(Error::Unavailable);
-    }
     let max_frames = max_frames.min(CLOCK * MAX_SECONDS);
     let mut decoded = Vec::new();
     let mut frame = [0.0f32; CLOCK_FRAME];
