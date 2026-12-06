@@ -485,6 +485,95 @@ fn preserving_dirty_or_corrupt_working_and_selecting_inputs() {
 }
 
 #[test]
+fn readback_refuses_publication_records_for_a_different_selection() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let old = tx.inspect().unwrap();
+    let source = tx.inventory().unwrap();
+    let (manifest, bytes) = prepared("second");
+    let journal = "3f08c9e7-d5a6-4881-b210-ef9a96d59db2".parse().unwrap();
+    tx.commit(
+        Admission::Save { state: old.digest },
+        &source,
+        &manifest,
+        &[(SITE.parse().unwrap(), bytes.as_slice())],
+        journal,
+    )
+    .unwrap();
+
+    let selected = tx.inspect().unwrap();
+    assert_eq!(selected.status, StartupStatus::Interrupted);
+    let journal_path = fixture.0.join(format!("journals/{journal}.json"));
+    let state_path = fixture.0.join("state.json");
+    let working_path = fixture.0.join("working/site/metadata.json");
+    let original_journal = fs::read(&journal_path).unwrap();
+    let original_state = fs::read(&state_path).unwrap();
+    let previous_working = fs::read(&working_path).unwrap();
+
+    let check_journal = |part: &str, alter: &dyn Fn(&mut PublicationJournal)| {
+        let mut journal =
+            PublicationJournal::decode(&original_journal, LIMITS.max_paths, LIMITS.max_path_bytes)
+                .unwrap()
+                .value;
+        alter(&mut journal);
+        let journal_bytes = journal
+            .encode(LIMITS.max_paths, LIMITS.max_path_bytes)
+            .unwrap();
+        let mut state = selected.state.clone();
+        state.journal.as_mut().unwrap().sha256 = hash(&journal_bytes);
+        let state_bytes = state.encode().unwrap();
+        fs::write(&journal_path, &journal_bytes).unwrap();
+        fs::write(&state_path, &state_bytes).unwrap();
+        assert!(
+            matches!(tx.inspect(), Err(TransactionError::StorageFault)),
+            "{part}"
+        );
+        assert_eq!(
+            tx.reconcile(),
+            Err(TransactionError::StorageFault),
+            "{part}"
+        );
+        assert_eq!(fs::read(&working_path).unwrap(), previous_working, "{part}");
+        assert_eq!(fs::read(&state_path).unwrap(), state_bytes, "{part}");
+        assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes, "{part}");
+    };
+    check_journal("identity", &|journal| journal.id = JOURNAL.parse().unwrap());
+    check_journal("prior selection", &|journal| journal.prior = None);
+    check_journal("desired manifest", &|journal| {
+        journal.desired = old.state.desired.clone();
+    });
+    check_journal("target inventory", &|journal| {
+        journal.target_working = digest(&source);
+    });
+    check_journal("target object", &|journal| {
+        let change = journal
+            .changes
+            .iter_mut()
+            .find(|change| change.path == "site/metadata.json")
+            .unwrap();
+        change.target.as_mut().unwrap().reference =
+            ObjectReference::new("first".parse().unwrap(), hash(&bytes));
+    });
+
+    fs::write(&journal_path, original_journal).unwrap();
+    fs::write(&state_path, original_state).unwrap();
+    tx.reconcile().unwrap();
+    assert_eq!(fs::read(&working_path).unwrap(), bytes);
+    let published = tx.inspect().unwrap();
+    assert_eq!(published.state.desired, selected.state.desired);
+    assert_eq!(
+        published.state.last_known_good.as_ref(),
+        Some(&old.state.desired)
+    );
+    assert!(published.journal.is_none());
+    tx.record_activation(&published, Activation::Confirmed)
+        .unwrap();
+    assert_eq!(tx.inspect().unwrap().status, StartupStatus::Ready);
+}
+
+#[test]
 fn import_new_tokens_canonicalizes_exact_keys_and_rejects_unassigned_ids() {
     use import::import_working;
     let (fixture, store) = Fixture::new();
