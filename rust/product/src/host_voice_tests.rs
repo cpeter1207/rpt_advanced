@@ -271,6 +271,32 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert!(!reply.phone_media_allowed());
             host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
                 .unwrap();
+
+            // A keypad digit that arrives before the next service turn first
+            // completes the expired command, even with a remapped terminator.
+            let timeout = host.runtime.modular_configuration().unwrap().scopes[&scope]
+                .commands
+                .language
+                .inactivity_timeout_ms;
+            keypad(&mut host, &source, &mut now, "*88");
+            now.now_ms += timeout;
+            keypad(&mut host, &source, &mut now, "1");
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(reply.phone_authenticated());
+            assert!(!reply.phone_media_allowed());
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+
+            keypad(&mut host, &source, &mut now, "1#*37");
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Folders));
+            assert!(!reply.phone_media_allowed());
+            keypad(&mut host, &source, &mut now, "*0#*37");
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(reply.phone_media_allowed());
+            assert!(!host.phone_calls.pending_radio_attachments().is_empty());
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+            assert!(!reply.phone_media_allowed());
         }
         if !edit_existing {
             let replaced = host.voice.sessions[&key].prompt.clone().unwrap();
