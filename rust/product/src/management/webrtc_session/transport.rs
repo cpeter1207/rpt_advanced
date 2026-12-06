@@ -67,11 +67,16 @@ enum Command {
     },
 }
 
+struct Authorization {
+    until: Instant,
+    ice_generation: u64,
+}
+
 struct Running {
     key: WorkKey,
     closed: Arc<AtomicBool>,
     media_closed: Arc<AtomicBool>,
-    authorization: watch::Sender<Instant>,
+    authorization: watch::Sender<Authorization>,
     commands: mpsc::Sender<Command>,
     receipts: mpsc::Receiver<Receipt>,
     worker: JoinHandle<()>,
@@ -188,7 +193,10 @@ impl Transport for Sessions {
             .map_err(|_| Fault::Unavailable)?;
         let closed = Arc::new(AtomicBool::new(false));
         let media_closed = Arc::new(AtomicBool::new(false));
-        let (authorization, grant) = watch::channel(until);
+        let (authorization, grant) = watch::channel(Authorization {
+            until,
+            ice_generation: key.ice_generation,
+        });
         let binding = work.binding;
         let progress = Arc::new(AtomicU8::new(0));
         let observation = Arc::new(Mutex::new(WebRtcObservation {
@@ -263,7 +271,13 @@ impl Transport for Sessions {
             .commands
             .try_reserve()
             .map_err(|_| Fault::Unavailable)?;
-        running.authorization.send(until).map_err(|_| Fault::Gone)?;
+        running
+            .authorization
+            .send(Authorization {
+                until,
+                ice_generation: work.key.ice_generation,
+            })
+            .map_err(|_| Fault::Gone)?;
         let media_closed = Arc::new(AtomicBool::new(false));
         // Retire the RF gate before the actor can process either the offer or more RTP.
         running.media_closed.store(true, Ordering::Release);
@@ -287,7 +301,10 @@ impl Transport for Sessions {
     fn renew(&mut self, key: WorkKey, until: Instant) -> Result<(), Fault> {
         self.current(key)?
             .authorization
-            .send(until)
+            .send(Authorization {
+                until,
+                ice_generation: key.ice_generation,
+            })
             .map_err(|_| Fault::Gone)
     }
 
@@ -332,7 +349,7 @@ struct Start {
     opus: Arc<OpusProvider>,
     direction: Direction,
     jitter: Option<Arc<JitterProvider>>,
-    authorization: watch::Receiver<Instant>,
+    authorization: watch::Receiver<Authorization>,
     binding: Id,
     epochs: Arc<AtomicU64>,
     observation: Arc<Mutex<WebRtcObservation>>,
@@ -462,7 +479,7 @@ async fn media(
     let mut pace = interval(Duration::from_millis(10));
     pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        let until = *session.authorization.borrow_and_update();
+        let until = session.authorization.borrow_and_update().until;
         let until = relay_expiry.map_or(until, |expiry| expiry.min(until));
         let wake = if announced {
             until
@@ -539,6 +556,10 @@ async fn media(
             _ = pace.tick(), if !session.media_closed.load(Ordering::Acquire) => {
                 if let Some(routes) = &mut routes {
                     if !routes.live() {
+                        // The tick may have been selected just as restart retired this route.
+                        if session.authorization.borrow().ice_generation > key.ice_generation {
+                            continue;
+                        }
                         return Ok(());
                     }
                     if let Some(next) = routes.take() {

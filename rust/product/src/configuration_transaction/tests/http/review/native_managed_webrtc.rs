@@ -274,7 +274,14 @@ impl Browser {
         let (answer, remote) = loop {
             let reply = browser(client, "GET", &self.session, None);
             let ice = browser(client, "GET", candidates, None);
-            assert_eq!((reply.code, ice.code), (200, 200));
+            assert_eq!(
+                (reply.code, ice.code),
+                (200, 200),
+                "restart phase {} at generation {}, candidate fault {}",
+                reply.body["phase"],
+                reply.body["ice_generation"],
+                ice.body["error"]
+            );
             assert_eq!(reply.body["phase"], "pending");
             assert_eq!(reply.body["ice_generation"], "2");
             if let Some(sdp) = reply.body["answer"].as_str()
