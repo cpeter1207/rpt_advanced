@@ -213,6 +213,12 @@ fn composition_configuration_retains_inherited_media_defaults_and_registered_bin
     for s in ["sensor:", "input:a:b", "sensor:two names", "unknown:name"] {
         assert!(BindingSource::from_public_path(s).is_none());
     }
+    let maximum_key = "é".repeat(63);
+    assert_eq!(
+        BindingSource::from_public_path(&format!("sensor:{maximum_key}")),
+        Some(BindingSource::Sensor(maximum_key.clone()))
+    );
+    assert!(BindingSource::from_public_path(&format!("sensor:{maximum_key}x")).is_none());
     assert!(!BindingSource::TimeRemaining.available_in_context(false));
     assert!(BindingSource::TimeRemaining.available_in_context(true));
 }

@@ -4,7 +4,7 @@ use crate::{
     controller::{PlaybackPolicy, PoliteDelivery},
     media::MediaSource,
 };
-use std::{collections::BTreeMap, str::FromStr};
+use std::collections::BTreeMap;
 
 /// Allowlisted source of a per-attempt value; never an executable expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,38 +153,6 @@ impl BindingSource {
     /// Reject deadline bindings at callers without a deadline; no invented zero.
     pub fn available_in_context(&self, has_deadline: bool) -> bool {
         !matches!(self, Self::TimeRemaining) || has_deadline
-    }
-}
-
-impl FromStr for BindingSource {
-    type Err = ();
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(match value {
-            "callsign" => Self::Callsign,
-            "node" => Self::Node,
-            "date" => Self::Date,
-            "time" => Self::Time,
-            "time_with_seconds" => Self::TimeWithSeconds,
-            "day_of_week" => Self::DayOfWeek,
-            "greeting" => Self::Greeting,
-            "link_status" => Self::LinkStatus,
-            "time_remaining" => Self::TimeRemaining,
-            _ => {
-                let (family, name) = value.split_once(':').ok_or(())?;
-                if name.is_empty()
-                    || name.len() > 63
-                    || name.chars().any(|c| c.is_whitespace() || "[]:".contains(c))
-                {
-                    return Err(());
-                }
-                match family {
-                    "sensor" => Self::Sensor(name.into()),
-                    "input" => Self::Input(name.into()),
-                    _ => return Err(()),
-                }
-            }
-        })
     }
 }
 
