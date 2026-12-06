@@ -159,6 +159,17 @@ struct ExplicitAttachment {
     caller_remuted: bool,
 }
 
+fn call(document: &serde_json::Value) -> &serde_json::Value {
+    &document["_embedded"]["item"][0]
+}
+
+fn status_calls(port: &str) -> String {
+    format!(
+        "{}calls/?limit=1",
+        port.replacen("/configuration/", "/status/", 1)
+    )
+}
+
 /// Prove login, attachment and mute with real caller digits and the station's
 /// carrier held false. Keep the missing-attachment baseline able to close.
 fn explicit_attachment(
@@ -168,14 +179,7 @@ fn explicit_attachment(
     contact: SocketAddr,
     output: &fixture::ReviewOutput,
 ) -> ExplicitAttachment {
-    fn call(document: &serde_json::Value) -> &serde_json::Value {
-        &document["_embedded"]["item"][0]
-    }
-
-    let calls = format!(
-        "{}calls/?limit=1",
-        port.replacen("/configuration/", "/status/", 1)
-    );
+    let calls = status_calls(port);
     let count = |counter: &std::sync::atomic::AtomicUsize| counter.load(Ordering::Acquire);
     let station = || (count(&output.keyed), count(&output.audible));
     let quiet = station();
@@ -451,8 +455,36 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
             "private prompt escaped to RF"
         );
         caller.digits("741#1234#");
+        let calls = status_calls(&path);
+        let identity = caller.during(true, || {
+            assert!(live_status::wait_for(&client, &calls, |document| {
+                call(document)["phase"] == "authenticated"
+            }));
+            call(&client.get(&calls).body)["call_id"].clone()
+        });
+        assert!(
+            identity.is_string(),
+            "the admitted caller needs an exact status identity"
+        );
+        let muted = |expected: bool| {
+            live_status::wait_for(&client, &calls, |document| {
+                let observed = call(document);
+                observed["call_id"] == identity
+                    && observed["attached"] == true
+                    && observed["muted"] == expected
+                    && (!expected || observed["active"] == false)
+            })
+        };
         caller.digits("*3#");
+        assert!(
+            caller.during(true, || muted(true)),
+            "the admitted caller never attached muted"
+        );
         caller.digits("*99#");
+        assert!(
+            caller.during(true, || muted(false)),
+            "the admitted caller never unmuted"
+        );
         caller.audio(18, false);
         assert!(
             output.keyed.load(Ordering::Acquire) > keys,
@@ -479,18 +511,33 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
             "actual PCMU never reached station callback"
         );
         caller.digits("*99#");
-        wait_until(|| output.value.load(Ordering::Acquire) == 0);
-        let muted = output.keyed.load(Ordering::Acquire);
+        caller.during(true, || {
+            assert!(muted(true), "the admitted caller never muted again");
+            wait_until(|| output.value.load(Ordering::Acquire) == 0);
+        });
+        let keyed_while_muted = output.keyed.load(Ordering::Acquire);
         let quiet = output.audible.load(Ordering::Acquire);
         // The old bare attach command is an idempotent same-port operation.
+        let digits = fixture::PHONE_COMMAND_DIGITS.load(Ordering::Acquire);
         caller.digits("*3#");
+        caller.during(true, || {
+            wait_until(|| fixture::PHONE_COMMAND_DIGITS.load(Ordering::Acquire) >= digits + 3);
+            assert!(
+                muted(true),
+                "attaching the existing route changed its mute state"
+            );
+        });
         caller.audio(18, false);
-        assert_eq!(output.keyed.load(Ordering::Acquire), muted);
+        assert_eq!(output.keyed.load(Ordering::Acquire), keyed_while_muted);
         assert_eq!(output.audible.load(Ordering::Acquire), quiet);
         caller.digits("*99#");
+        assert!(
+            caller.during(true, || muted(false)),
+            "the muted caller never reported itself unmuted"
+        );
         caller.audio(18, false);
         assert!(
-            output.keyed.load(Ordering::Acquire) > muted,
+            output.keyed.load(Ordering::Acquire) > keyed_while_muted,
             "muted caller lost its digit path"
         );
         assert!(output.audible.load(Ordering::Acquire) > quiet);
