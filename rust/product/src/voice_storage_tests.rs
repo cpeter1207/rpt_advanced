@@ -124,9 +124,48 @@ fn failed_publish_and_full_quota_keep_existing_mail() {
         store.deposit(owner, owner, 48000, &[0.3; 960], 2),
         Err(Error::Full)
     );
+    let audio = store.audio(owner, first.id, 2).unwrap();
+    drop(store);
+
+    let store = VoiceStore::open(
+        root.clone(),
+        Limits {
+            max_bytes: audio.len() as u64,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store.deposit(owner, owner, 48000, &[0.3; 960], 2),
+        Err(Error::Full)
+    );
+    drop(store);
+
+    let store = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    let index = root.join(INDEX);
+    let published = fs::read(&index).unwrap();
     fs::create_dir(root.join(".pending-index")).unwrap();
+    assert_eq!(
+        store.deposit(owner, owner, 48000, &[0.3; 960], 2),
+        Err(Error::Storage)
+    );
     assert_eq!(store.delete(owner, first.id, 2), Err(Error::Storage));
-    assert!(store.audio(owner, first.id, 2).is_ok());
+    assert_eq!(fs::read(index).unwrap(), published);
+    assert_eq!(
+        store.list(owner, 2).unwrap().as_slice(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(store.audio(owner, first.id, 2).unwrap(), audio);
+    let recordings = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "opus")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(recordings, [root.join(format!("{}.opus", first.id))]);
+    drop(store);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -145,10 +184,12 @@ fn startup_reclaims_interrupted_writes_only_after_the_previous_writer_exits() {
     let pending_audio = root.join(format!("{PENDING_PREFIX}{}", next_id().unwrap()));
     let orphan = root.join(format!("{}.opus", next_id().unwrap()));
     let announcement = root.join(format!("announcement-{}.opus", next_id().unwrap()));
+    let subdirectory = root.join("announcements");
     fs::write(&pending_index, b"{").unwrap();
     fs::write(&pending_audio, &audio).unwrap();
     fs::write(&orphan, &audio).unwrap();
     fs::write(&announcement, &audio).unwrap();
+    fs::create_dir(&subdirectory).unwrap();
 
     let interrupted = [&pending_index, &pending_audio, &orphan];
     assert!(matches!(
@@ -163,6 +204,73 @@ fn startup_reclaims_interrupted_writes_only_after_the_previous_writer_exits() {
     assert_eq!(recovered.list(owner, 11).unwrap(), [message.clone()]);
     assert_eq!(recovered.audio(owner, message.id, 11).unwrap(), audio);
     assert_eq!(fs::read(announcement).unwrap(), audio);
+    assert!(subdirectory.is_dir());
+    drop(recovered);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn startup_preserves_recordings_when_the_selected_index_is_inconsistent() {
+    let root = scratch();
+    let limits = Limits::default();
+    let owner = next_id().unwrap();
+    let store = VoiceStore::open(root.clone(), limits).unwrap();
+    let message = store
+        .deposit(owner, owner, 48_000, &[0.25; 960], 10)
+        .unwrap();
+    let audio = store.audio(owner, message.id, 10).unwrap();
+    drop(store);
+
+    let index = root.join(INDEX);
+    let original = fs::read(&index).unwrap();
+    let records: Records = serde_json::from_slice(&original).unwrap();
+    let key = message.id.to_string();
+    let recording = root.join(format!("{key}.opus"));
+    let pending = root.join(".pending-index");
+    fs::write(&pending, b"interrupted save").unwrap();
+
+    let record = records[&key].clone();
+    let invalid_message = BTreeMap::from([("invalid".to_owned(), record.clone())]);
+    let invalid_mailbox = BTreeMap::from([(
+        key.clone(),
+        Record {
+            mailbox: "invalid".into(),
+            ..record.clone()
+        },
+    )]);
+    let invalid_sender = BTreeMap::from([(
+        key.clone(),
+        Record {
+            sender: "invalid".into(),
+            ..record
+        },
+    )]);
+    for records in [invalid_message, invalid_mailbox, invalid_sender] {
+        let invalid = serde_json::to_vec(&records).unwrap();
+        fs::write(&index, &invalid).unwrap();
+        assert!(matches!(
+            VoiceStore::open(root.clone(), limits),
+            Err(Error::Storage)
+        ));
+        assert_eq!(fs::read(&index).unwrap(), invalid);
+        assert_eq!(fs::read(&recording).unwrap(), audio);
+        assert!(pending.is_file());
+    }
+
+    fs::write(&index, original).unwrap();
+    let truncated = &audio[..audio.len() - 1];
+    fs::write(&recording, truncated).unwrap();
+    assert!(matches!(
+        VoiceStore::open(root.clone(), limits),
+        Err(Error::Storage)
+    ));
+    assert_eq!(fs::read(&recording).unwrap(), truncated);
+    assert!(pending.is_file());
+    fs::write(&recording, &audio).unwrap();
+
+    let recovered = VoiceStore::open(root.clone(), limits).unwrap();
+    assert!(!pending.exists());
+    assert_eq!(recovered.list(owner, 11).unwrap(), [message]);
     drop(recovered);
     fs::remove_dir_all(root).unwrap();
 }
