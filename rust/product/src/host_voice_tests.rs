@@ -289,6 +289,14 @@ fn exercise_phone_ivr(edit_existing: bool) {
         until(&mut host, &mut now, inbox);
         keypad(&mut host, &source, &mut now, "2#");
         assert!(store.list(mailbox, unix_ms()).unwrap()[0].unread);
+        if !edit_existing {
+            keypad(&mut host, &source, &mut now, "1#");
+            let empty = &host.voice.sessions[&key];
+            assert!(matches!(empty.stage, Stage::Inbox));
+            assert_eq!(empty.index, empty.inbox.len());
+            assert!(empty.playing.is_none());
+            assert!(store.list(mailbox, unix_ms()).unwrap()[0].unread);
+        }
 
         keypad(&mut host, &source, &mut now, "*0#1#");
         until(&mut host, &mut now, inbox);
@@ -381,6 +389,28 @@ fn exercise_phone_ivr(edit_existing: bool) {
             host.voice.sessions[&key].stage,
             Stage::Announcement
         ));
+        if !edit_existing {
+            keypad(&mut host, &source, &mut now, "0#14#");
+            until(&mut host, &mut now, ready);
+            capture(&mut host, &mut now, 0.2, 1);
+            keypad(&mut host, &source, &mut now, "*0#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Interval {
+                    member: None,
+                    record: true
+                }
+            ));
+            keypad(&mut host, &source, &mut now, "*0#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Announcement
+            ));
+            assert!(matches!(
+                announcements.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+        }
         keypad(&mut host, &source, &mut now, "0#15#");
         until(&mut host, &mut now, ready);
         capture(&mut host, &mut now, 0.4, 1);

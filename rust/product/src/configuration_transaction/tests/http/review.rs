@@ -237,15 +237,45 @@ fn operation(client: &Client<'_>, body: Value) -> Reply {
         Some(&json!({"configuration":body})),
     )
 }
-fn single_port_mode(client: &Client<'_>) {
+fn single_port_mode(client: &Client<'_>, runtime: &RuntimeFixture) {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
     let mode = |path: &str, fields: &str| client.get(path).body[fields]["multiport"].clone();
     assert_eq!(mode(SITE_PATH, "configuration"), false);
     assert_eq!(mode(&effective(SITE_PATH), "effective"), false);
 
-    let first = port(client);
-    let another = json!({"key":"other","configuration":{
-        "name":"Other","inherit_from":"site","enabled":false
-    }});
+    let create = |key, profile| {
+        json!({"key":key,"configuration":{
+            "name":key,"inherit_from":"site","enabled":false,"factory_profile":profile
+        }})
+    };
+    let first =
+        edit(client, "POST", PORTS, create("radio", "unknown-profile")).headers["location"].clone();
+    let inspect = |port: &str, settle_ms| {
+        let doc = client.get(port).body;
+        assert!(doc["configuration"].get("factory_profile").is_none());
+        let signaling = client.get(&format!("{port}tx/signaling/")).body;
+        assert_eq!(
+            signaling["configuration"]["ptt"]["timing"]["settle_ms"],
+            settle_ms
+        );
+        doc["id"].as_str().unwrap().to_owned()
+    };
+    let first_id = inspect(&first, 0);
+    let resource = first_id.parse().unwrap();
+    assert!(
+        runtime
+            .resource_warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|warning| {
+                warning.resource.id == resource
+                    && warning.warning == ResourceWarning::InvalidValue("factory_profile")
+            })
+    );
+
+    let another = create("other", "sa818-simplex");
     assert_eq!(client.edit("POST", PORTS, Some(&another)).code, 409);
     assert_eq!(client.edit("DELETE", &first, None).code, 409);
     let empty = json!([{"op":"replace","path":"/configuration/members","value":[]}]);
@@ -256,6 +286,23 @@ fn single_port_mode(client: &Client<'_>) {
     edit(client, "PATCH", SITE_PATH, toggle(true));
     assert_eq!(mode(SITE_PATH, "configuration"), true);
     let second = edit(client, "POST", PORTS, another).headers["location"].clone();
+    let second_id = inspect(&second, 750);
+    let membership =
+        |members| json!([{"op":"replace","path":"/configuration/members","value":members}]);
+    let saved_order = client.get(PORTS).body["configuration"]["members"].clone();
+    assert_eq!(saved_order, json!([first_id, second_id]));
+    let noncanonical = membership([second_id.clone(), first_id.replace('-', "")]);
+    assert_eq!(client.edit("PATCH", PORTS, Some(&noncanonical)).code, 422);
+    assert_eq!(
+        client.get(PORTS).body["configuration"]["members"],
+        saved_order
+    );
+    let order = [second_id, first_id];
+    edit(client, "PATCH", PORTS, membership(order.clone()));
+    assert_eq!(
+        client.get(PORTS).body["configuration"]["members"],
+        json!(order)
+    );
     assert_eq!(
         client.edit("PATCH", SITE_PATH, Some(&toggle(false))).code,
         409
@@ -1569,7 +1616,7 @@ pub(super) fn run(
         "equipment-inventory" => scenario.serve(inputs(), |c, _| equipment_inventory::read(c)),
         "account-profile" => account_profile::run(&mut scenario),
         "operation-contention" => operation_contention(&mut scenario),
-        "single-port-mode" => scenario.serve(inputs(), |client, _| single_port_mode(client)),
+        "single-port-mode" => scenario.serve(inputs(), single_port_mode),
         "legacy-multiport-mode" => legacy_multiport_mode(&mut scenario),
         "schemas" => scenario.serve(inputs(), |c, _| schemas(c)),
         "speech-voices" => scenario.serve(inputs(), |client, _| speech_voices(client)),

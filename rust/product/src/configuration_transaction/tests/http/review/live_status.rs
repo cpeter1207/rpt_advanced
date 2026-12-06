@@ -128,12 +128,107 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
         client.get(account_status).body["status"]["registration"]["permanent_links_paused"],
         true
     );
+    physical_audio_levels(client, runtime, station);
     runtime.observed.lock().unwrap().owners.remove(&station);
     let withdrawn = client.get(account_status);
     assert_eq!(withdrawn.code, 200);
     assert!(withdrawn.body["status"]["owner_generation"].is_null());
     assert_ne!(withdrawn.headers["etag"], selected.headers["etag"]);
     assert_eq!(client.get(&account).headers["etag"], public.headers["etag"]);
+}
+
+fn physical_audio_levels(client: &Client<'_>, runtime: &RuntimeFixture, station: ResourceId) {
+    use crate::{
+        management::live::{Domain, Port},
+        radio_feedback::{
+            FRESH_MS, Level, PhysicalReceive, PhysicalStatus, ReceiveLevels, TransmitLevels,
+        },
+    };
+    use rpt_advanced_core::runtime::RuntimeClock;
+
+    let level = |peak, rms| Some(Level { peak, rms });
+    let sample = PhysicalStatus {
+        at_ms: 1000,
+        receiver: Some(PhysicalReceive {
+            at_ms: 1000,
+            carrier_detected: true,
+            subaudible_detected: true,
+            qualified: true,
+            ctcss_decode_index: Some(5),
+            dcs_valid: false,
+        }),
+        rx: Some(ReceiveLevels {
+            input: level(0.75, 0.5),
+            output: level(0.5, 0.25),
+            input_rails: 11,
+            output_rails: 12,
+            device_clips: 13,
+        }),
+        tx: Some(TransmitLevels {
+            program: level(0.25, 0.125),
+            output: level(0.125, 0.0625),
+            device_clips: 14,
+        }),
+    };
+    let publish = |elapsed: u16, sample: PhysicalStatus| {
+        let mut observed = runtime.observed.lock().unwrap();
+        observed.clock = Some(RuntimeClock {
+            now_ms: sample.at_ms + u64::from(elapsed),
+            wall_seconds: 1_795_586_400,
+            wall_subsecond_ms: elapsed,
+            civil: None,
+        });
+        observed.domain = Arc::new(Domain {
+            ports: BTreeMap::from([(
+                station,
+                Port {
+                    physical_status: Some(sample),
+                    ..Port::default()
+                },
+            )]),
+            ..Domain::default()
+        });
+    };
+    let path = format!("/api/v1/status/snapshot/?port={station}&topics=radio");
+    let physical = format!("/status/ports/{station}/radio/physical_audio");
+    publish(0, sample);
+    assert!(wait_for(client, &path, |body| {
+        body.pointer(&physical)
+            .is_some_and(|audio| audio["quality"] == "valid")
+    }));
+    let fresh = client.get(&path).body;
+    let audio = fresh.pointer(&physical).unwrap();
+    assert_eq!(audio["observed_at"], "2026-11-25T06:00:00.000Z");
+    assert_eq!(audio["monotonic_ms"], "1000");
+    assert_eq!(audio["rx_input"], json!({"peak":0.75,"rms":0.5}));
+    assert_eq!(audio["rx_output"], json!({"peak":0.5,"rms":0.25}));
+    assert_eq!(audio["tx_program"], json!({"peak":0.25,"rms":0.125}));
+    assert_eq!(audio["tx_output"], json!({"peak":0.125,"rms":0.0625}));
+    assert_eq!(audio["rx_input_rail_samples"], "11");
+    assert_eq!(audio["rx_output_rail_samples"], "12");
+    assert_eq!(audio["device_input_clip_sample_count"], "13");
+    assert_eq!(audio["device_output_clip_sample_count"], "14");
+    let signaling = format!("/status/ports/{station}/radio/receiver_signaling");
+    let receiver = fresh.pointer(&signaling).unwrap();
+    assert_eq!(receiver["qualified"], true);
+    assert_eq!(receiver["ctcss_decode_index"], 5);
+
+    let stale = u16::try_from(FRESH_MS + 1).unwrap();
+    publish(stale, sample.with_callbacks(true, false).unwrap());
+    assert!(wait_for(client, &path, |body| {
+        body.pointer(&physical)
+            .is_some_and(|audio| audio["quality"] == "stale")
+    }));
+    let expired = client.get(&path).body;
+    let reading = expired.pointer(&physical).unwrap();
+    assert_eq!(reading["observed_at"], audio["observed_at"]);
+    assert_eq!(reading["rx_input"], audio["rx_input"]);
+    assert_eq!(reading.get("tx_program"), Some(&Value::Null));
+    assert_eq!(reading.get("tx_output"), Some(&Value::Null));
+    assert_eq!(
+        reading.get("device_output_clip_sample_count"),
+        Some(&Value::Null)
+    );
 }
 
 pub(super) fn paging(client: &Client<'_>, runtime: &RuntimeFixture) {
