@@ -200,6 +200,19 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
     let generation = call.generations();
     assert_eq!(generation.0, 17);
     assert_eq!(call.source(), SocketAddr::from(([127, 0, 0, 1], port)));
+    let Transport::Iax(native) = &call.0 else {
+        panic!("wrong native transport")
+    };
+    let (_, epoch, local) = native.test_playout().unwrap();
+    let before_attach = host.prepare(vec![row([20, 85, 160])]).unwrap();
+    drive(&host, before_attach, false);
+    let (_, edited_epoch, edited_local) = native.test_playout().unwrap();
+    assert_eq!((edited_epoch, edited_local), (epoch, local));
+    drive(&host, before_attach, true);
+    host.release(before_attach).unwrap();
+    let (_, restored_epoch, restored_local) = native.test_playout().unwrap();
+    assert_eq!((restored_epoch, restored_local), (epoch, local));
+    assert_eq!(call.generations(), generation);
     let echo = Box::new(Echo {
         call,
         turn: Mutex::new(Turn {
@@ -219,6 +232,16 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
         )
     }
     .unwrap();
+    // The same live peer cannot acquire a second serial callback owner.
+    assert!(matches!(
+        unsafe {
+            echo.call.attach(
+                echo_step,
+                std::ptr::from_ref(echo.as_ref()).cast_mut().cast(),
+            )
+        },
+        Err(Error::Retired)
+    ));
     wait_for(&echo, |s| {
         s.audio.qualified >= 320 && s.latest.is_some_and(|o| o.0 == 680 && o.1 >= 2)
     });

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::test_sip_registrar as registrar;
 use crate::{
+    Error,
     phone::{AccountRow, PreparedAccount, Protocol},
     selection::{NativePaths, PhoneHost},
 };
@@ -157,6 +158,53 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
         .unwrap();
     drive(&host, ticket, false);
     host.release(ticket).unwrap();
+    // Reverse an unsubmitted withdrawal while the registered owner is still live.
+    let withdrawal = host.prepare(Vec::new()).unwrap();
+    assert_eq!(host.stop(), Ok(false));
+    assert_eq!(host.prepare(Vec::new()), Err(Error::Retired));
+    assert_eq!(host.drive(withdrawal, true), Ok(true));
+    host.release(withdrawal).unwrap();
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+    assert_eq!(host.drive(withdrawal, false), Err(Error::Retired));
+
+    let overlong = "1".repeat(65);
+    for destination in ["", &overlong, "12A"] {
+        let mut attempt = host.begin_dial([1; 16], [2; 16], 7, destination).unwrap();
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            match attempt.poll(&host) {
+                Err(Error::Input) => break,
+                Ok(None) => {
+                    assert!(Instant::now() < until);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                _ => panic!(
+                    "invalid SIP destination returned an unexpected outcome: {destination:?}"
+                ),
+            }
+        }
+    }
+    let timeout = signaling.read_timeout().unwrap();
+    signaling
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let traffic = registrar::receive_with_keepalives(&signaling, &mut bytes, |_, source| {
+        assert_eq!(source, contact);
+        eprintln!("answered registrar OPTIONS while the inactive selection stayed quiet");
+    });
+    signaling.set_read_timeout(timeout).unwrap();
+    match traffic {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        Ok((packet, _)) => panic!(
+            "cancelled withdrawal or invalid destination reached the registrar: {}",
+            packet.lines().next().unwrap_or_default()
+        ),
+        Err(error) => panic!("registrar quiet check failed: {error}"),
+    }
     let body = format!(
         "v=0\r\no=test 1 1 IN IP4 127.0.0.1\r\ns=policy\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n",
         rtp.local_addr().unwrap().port()
@@ -209,6 +257,9 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
         assert!(timeline.elapsed() < Duration::from_secs(4));
         thread::sleep(Duration::from_millis(2));
     }
+    call.reset_encoder().unwrap();
+    assert_eq!(call.send_digit(b'#'), Ok(-1));
+    assert!(call.established());
     let observe = || {
         let Transport::Sip(sip) = &call.0 else {
             panic!("wrong transport")
@@ -295,6 +346,12 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
     assert_eq!(fallback, u64::from(capture.gaps - previous_gaps));
     assert_eq!(capture.gaps as u64 + capture.concealed as u64, 160);
     assert_eq!(capture.original, capture.qualified);
+    rtp.set_nonblocking(true).unwrap();
+    assert_eq!(
+        rtp.recv_from(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a call without telephone-event must not send an RTP digit"
+    );
     assert_eq!(final_state.jitter.limit_resets, before.jitter.limit_resets);
     assert_eq!(
         final_state.jitter.overload_drops,
