@@ -185,6 +185,40 @@ fn binding_discriminates_persisted_literals_from_source_parameters() {
 }
 
 #[test]
+fn fixed_keypad_actions_use_the_configured_selector_mode_and_message() {
+    let mut port = json!({"mappings":{
+        "meter":{"command":"A","protected":false,"action":"site_status","selector":"12"},
+        "follow":{"command":"B","protected":true,"action":"set_echo_telemetry","mode":"follow"},
+        "notice":{"command":"C","protected":true,"action":"message","message":"Net is open","destination":"local"}
+    }});
+    let language = CommandLanguage::resolve(&json!({}), &port).unwrap();
+    let decode = |code: &str| language.match_completed(code).unwrap().decode();
+    for (code, action, selector) in [
+        ("A", LinkAction::SiteStatus, "12"),
+        ("B", LinkAction::EchoTelemetry, "2"),
+    ] {
+        assert!(
+            matches!(decode(code), Ok(Action::Link(command)) if command.action == action && command.node.as_str() == selector)
+        );
+    }
+    assert!(
+        matches!(decode("C"), Ok(Action::Message(text, Destination::Local)) if text == "Net is open")
+    );
+    for digits in ["A1", "B1", "C1"] {
+        assert_eq!(decode(digits).err(), Some(ActionError::Parameter));
+    }
+
+    port["mappings"]["notice"]
+        .as_object_mut()
+        .unwrap()
+        .remove("message");
+    assert_eq!(
+        CommandLanguage::resolve(&json!({}), &port).err(),
+        Some(LanguageError::Incomplete)
+    );
+}
+
+#[test]
 fn bare_voice_and_attach_bindings_do_not_capture_commands_with_extra_digits() {
     let commands = CommandLanguage::standard();
     for (digits, entry, exit, attach) in [
