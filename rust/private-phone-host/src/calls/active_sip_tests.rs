@@ -106,15 +106,30 @@ fn reject_source_reset(call: &PrivateCall) {
     assert_eq!(call.elapsed_ms(), Err(crate::Error::Retired));
 }
 
-#[test]
-fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits() {
-    let signaling = UdpSocket::bind("127.0.0.1:0").unwrap();
+fn sip_account(upstream: SocketAddr, jitter_ms: [u32; 3]) -> PreparedAccount {
+    PreparedAccount::copy(AccountRow {
+        port_id: [1; 16],
+        account_id: [2; 16],
+        generation: 7,
+        protocol: Protocol::Sip,
+        server: "127.0.0.1",
+        port: upstream.port(),
+        username: "desk",
+        credential: b"fixture-only",
+        jitter_ms,
+    })
+    .unwrap()
+}
+
+fn register_sip(
+    signaling: &UdpSocket,
+    jitter_ms: [u32; 3],
+    incoming: crate::selection::Incoming,
+) -> (PhoneHost, SocketAddr) {
     signaling
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
     let upstream = signaling.local_addr().unwrap();
-    let rtp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let (tx, rx) = mpsc::sync_channel(1);
     let host = PhoneHost::new(
         NativePaths {
             sip: test_provider("RPTADV_SIP_TEST_PROVIDER", "librptadv_sip_adapter.so.2"),
@@ -125,32 +140,18 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
             iax: "/absent/iax".into(),
             g711: "/absent/iax-codec".into(),
         },
-        Arc::new(move |call| {
-            assert!(tx.try_send(call).is_ok());
-        }),
+        incoming,
     );
-    let row = |jitter_ms| {
-        PreparedAccount::copy(AccountRow {
-            port_id: [1; 16],
-            account_id: [2; 16],
-            generation: 7,
-            protocol: Protocol::Sip,
-            server: "127.0.0.1",
-            port: upstream.port(),
-            username: "desk",
-            credential: b"fixture-only",
-            jitter_ms,
-        })
-        .unwrap()
-    };
-    let ticket = host.prepare(vec![row([30, 85, 140])]).unwrap();
+    let ticket = host
+        .prepare(vec![sip_account(upstream, jitter_ms)])
+        .unwrap();
     assert!(!host.drive(ticket, false).unwrap());
     let mut bytes = [0; 8192];
-    let (first, contact) = registrar::receive_register(&signaling, &mut bytes).unwrap();
+    let (first, contact) = registrar::receive_register(signaling, &mut bytes).unwrap();
     signaling
         .send_to(registrar::response(&first, 401, true).as_bytes(), contact)
         .unwrap();
-    let (digest, source) = registrar::receive_register(&signaling, &mut bytes).unwrap();
+    let (digest, source) = registrar::receive_register(signaling, &mut bytes).unwrap();
     assert_eq!(source, contact);
     digest::check(registrar::header(&digest, "Authorization"));
     signaling
@@ -158,6 +159,24 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
         .unwrap();
     drive(&host, ticket, false);
     host.release(ticket).unwrap();
+    (host, contact)
+}
+
+#[test]
+fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits() {
+    let signaling = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let upstream = signaling.local_addr().unwrap();
+    let rtp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (host, contact) = register_sip(
+        &signaling,
+        [30, 85, 140],
+        Arc::new(move |call| {
+            assert!(tx.try_send(call).is_ok());
+        }),
+    );
+    let row = |jitter_ms| sip_account(upstream, jitter_ms);
+    let mut bytes = [0; 8192];
     // Reverse an unsubmitted withdrawal while the registered owner is still live.
     let withdrawal = host.prepare(Vec::new()).unwrap();
     assert_eq!(host.stop(), Ok(false));
@@ -377,10 +396,15 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
         thread::sleep(Duration::from_millis(2));
     }
     drop(call);
+    withdraw_sip(&host, &signaling, contact);
+}
+
+fn withdraw_sip(host: &PhoneHost, signaling: &UdpSocket, contact: SocketAddr) {
+    let mut bytes = [0; 8192];
     let withdraw = host.prepare(Vec::new()).unwrap();
     assert!(!host.drive(withdraw, false).unwrap());
     loop {
-        let (message, remote) = registrar::receive_register(&signaling, &mut bytes).unwrap();
+        let (message, remote) = registrar::receive_register(signaling, &mut bytes).unwrap();
         assert_eq!(remote, contact);
         if message.starts_with("REGISTER ") {
             assert_eq!(registrar::header(&message, "Expires"), "0");
@@ -390,13 +414,144 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
             break;
         }
     }
-    drive(&host, withdraw, false);
+    drive(host, withdraw, false);
     host.release(withdraw).unwrap();
     let end = Instant::now() + Duration::from_secs(4);
     while !host.stop().unwrap() {
         assert!(Instant::now() < end);
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
+    use registrar::{header, receive_register, response};
+
+    let signaling = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let authority = signaling.local_addr().unwrap();
+    let (host, contact) = register_sip(
+        &signaling,
+        [20, 40, 100],
+        Arc::new(|_| panic!("unexpected incoming dialog")),
+    );
+    let early_media = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let final_media = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut wire = [0; 8192];
+    let send_answer = |invite: &str, code, media: &UdpSocket| {
+        let sdp = format!(
+            "v=0\r\no=fixture 1 1 IN IP4 127.0.0.1\r\ns=private\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n",
+            media.local_addr().unwrap().port(),
+        );
+        let reply = response(invite, code, false).replace(
+            "Content-Length: 0\r\n\r\n",
+            &format!(
+                "Contact: <sip:recipient@{authority}>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+                sdp.len()
+            ),
+        );
+        signaling.send_to(reply.as_bytes(), contact).unwrap();
+    };
+    let receive = |wire: &mut [u8], method: &str| {
+        let (request, source) = receive_register(&signaling, wire).unwrap();
+        assert_eq!(source, contact);
+        assert!(
+            request.starts_with(method),
+            "unexpected SIP message: {}",
+            request.lines().next().unwrap()
+        );
+        request
+    };
+
+    let mut rejected = host.begin_dial([1; 16], [2; 16], 7, "741").unwrap();
+    assert!(rejected.poll(&host).unwrap().is_none());
+    let invite = receive(&mut wire, "INVITE sip:741@");
+    let rejected_id = header(&invite, "Call-ID");
+    let port = invite
+        .lines()
+        .find_map(|line| line.strip_prefix("m=audio "))
+        .and_then(|media| media.split_whitespace().next())
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    send_answer(&invite, 183, &early_media);
+    let mut packet = [0x99; 172];
+    packet[..2].copy_from_slice(&[0x80, 0]);
+    packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+    let mut pcm = [0.0; 160];
+    let start = Instant::now();
+    for sequence in 1u16.. {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "missing early RTP playout"
+        );
+        packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+        packet[4..8].copy_from_slice(&(u32::from(sequence) * 160).to_be_bytes());
+        early_media.send_to(&packet, ("127.0.0.1", port)).unwrap();
+        assert!(rejected.poll(&host).unwrap().is_none());
+        // SAFETY: copy writes to the supplied PCM buffer for the duration of the call.
+        let (_, _, frames, rate) = unsafe { rejected.progress.copy(pcm.as_mut_ptr(), pcm.len()) };
+        if frames != 0 {
+            assert_eq!(rate, 8_000);
+            assert!(pcm[..frames].iter().any(|sample| *sample > 0.01));
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    send_answer(&invite, 200, &final_media);
+    assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), rejected_id);
+    let bye = receive(&mut wire, "BYE ");
+    assert_eq!(header(&bye, "Call-ID"), rejected_id);
+    signaling
+        .send_to(response(&bye, 200, false).as_bytes(), contact)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match rejected.poll(&host) {
+            Err(Error::Retired) => break,
+            Ok(None) => assert!(
+                Instant::now() < deadline,
+                "changed final answer was not retired"
+            ),
+            _ => panic!("changed final answer transferred the call"),
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    // SAFETY: copy writes to the supplied PCM buffer for the duration of the call.
+    let (ring, _, frames, _) = unsafe { rejected.progress.copy(pcm.as_mut_ptr(), pcm.len()) };
+    assert_eq!((ring, frames), (0, 0));
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+
+    let mut next = host.begin_dial([1; 16], [2; 16], 7, "742").unwrap();
+    assert!(next.poll(&host).unwrap().is_none());
+    let invite = receive(&mut wire, "INVITE sip:742@");
+    let dialog = header(&invite, "Call-ID");
+    assert_ne!(dialog, rejected_id);
+    send_answer(&invite, 200, &final_media);
+    assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), dialog);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let call = loop {
+        if let Some(call) = next.poll(&host).unwrap() {
+            break call;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    };
+    while !call.established() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(call.generations().0, 7);
+    assert_eq!(call.source(), authority);
+    assert_eq!(call.rate(), 8_000);
+    drop(call);
+    let bye = receive(&mut wire, "BYE ");
+    assert_eq!(header(&bye, "Call-ID"), dialog);
+    signaling
+        .send_to(response(&bye, 200, false).as_bytes(), contact)
+        .unwrap();
+    withdraw_sip(&host, &signaling, contact);
 }
 
 /// Withhold the receipt consumer until the live reactor reports its actual full handoff.

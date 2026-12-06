@@ -1341,6 +1341,47 @@ mod progress_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_final_answer_cannot_change_unprepared_provisional_media() {
+        let early = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let final_media = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = early.local_addr().unwrap();
+        let provisional = MediaDescription {
+            remote,
+            codec: super::super::media::AudioProfile::Mulaw,
+            receive_payload: 0,
+            send_payload: 0,
+            telephone_events: [None, None],
+        };
+        let final_address = final_media.local_addr().unwrap();
+        let final_answer = provisional.answer(final_address, 74).unwrap();
+        let catalog = Arc::new(super::super::codec::load_catalog().unwrap());
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+
+        // The reactor can collect both answers before preparing early media.
+        let offer = Offer::new(remote, 74, Arc::clone(&catalog)).await.unwrap();
+        assert!(matches!(
+            offer
+                .accept(
+                    &final_answer,
+                    Some(&provisional),
+                    Arc::clone(&jitter),
+                    [20, 40, 100]
+                )
+                .await,
+            Err(MediaError::UnsupportedDescription)
+        ));
+        let offer = Offer::new(remote, 75, catalog).await.unwrap();
+        let matching = provisional.answer(remote, 74).unwrap();
+        let media = offer
+            .accept(&matching, Some(&provisional), jitter, [20, 40, 100])
+            .await
+            .unwrap();
+        assert_eq!((media.pcm_rate(), media.packet_frames()), (8_000, 160));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn incoming_g722_keeps_pcm_and_rtp_clocks_separate_after_local_reset() {
         use webrtc_util::marshal::Unmarshal;
 
