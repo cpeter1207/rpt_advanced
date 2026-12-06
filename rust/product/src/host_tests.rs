@@ -751,8 +751,42 @@ fn text_lifecycle_directed_message_never_plays_at_another_local_station() {
     let (io, other_station) = peer(48000);
     host.attach_peer(SECOND_LOCAL, "5000", Mode::TRANSCEIVE, io, clock())
         .unwrap();
+    pump_until(&mut host, |host| {
+        host.runtime
+            .node(SECOND_LOCAL)
+            .unwrap()
+            .links()
+            .ingress_receive_status()
+            .any(|(identity, _)| identity.node() == Some("5000"))
+    });
     // A different station may be earlier in both ingress and forwarding scans.
     host.peers.rotate_right(1);
+    let owners = [LOCAL, SECOND_LOCAL]
+        .into_iter()
+        .map(|port| (port.parse().unwrap(), host.handoff_owner(port).unwrap()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let snapshot = host.live_domain(&owners, clock()).unwrap();
+    for (port, expected) in [
+        (LOCAL, &["2000", "3000"][..]),
+        (SECOND_LOCAL, &["5000"][..]),
+    ] {
+        let status = &snapshot.ports[&port.parse().unwrap()];
+        let mut observed: Vec<_> = status
+            .peers
+            .iter()
+            .filter_map(|peer| peer.node.as_deref())
+            .collect();
+        observed.sort_unstable();
+        assert_eq!(observed.as_slice(), expected);
+    }
+    let mut obsolete_owners = owners;
+    *obsolete_owners
+        .get_mut(&SECOND_LOCAL.parse().unwrap())
+        .unwrap() += 1;
+    assert!(matches!(
+        host.live_domain(&obsolete_owners, clock()),
+        Err(RuntimeError::Rejected)
+    ));
     let origin = host
         .peers
         .iter()
