@@ -230,6 +230,26 @@ fn structural_fields_cannot_fall_back() {
             json!({ "secret": "secret" }),
             ManifestError::InvalidPrivate,
         ),
+        (
+            &["members"][..],
+            Value::Null,
+            ManifestError::InvalidField("members"),
+        ),
+        (
+            &["members"][..],
+            json!(["Net"]),
+            ManifestError::InvalidField("members"),
+        ),
+        (
+            &["members"][..],
+            json!([[EXTRA, 5]]),
+            ManifestError::InvalidField("members"),
+        ),
+        (
+            &["members"][..],
+            json!([[EXTRA]]),
+            ManifestError::InvalidField("members"),
+        ),
     ];
     let actual: Vec<_> = cases
         .iter()
@@ -245,6 +265,28 @@ fn structural_fields_cannot_fall_back() {
         .collect();
     let expected: Vec<_> = cases.into_iter().map(|(_, _, error)| error).collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn restore_equivalence_checks_port_order_and_selected_object() {
+    let decode = |wire: &Value| PublicManifest::decode(&bytes(wire));
+    let mut wire = fixture();
+    wire["port_keys"]["second"] = json!(EXTRA);
+    wire["resources"][EXTRA] = row("metadata", EXTRA, EXTRA);
+    let invalid_order = ManifestError::InvalidField("port_order");
+    assert_eq!(decode(&wire).unwrap_err(), invalid_order);
+    wire["port_order"] = json!([PORT]);
+    assert_eq!(decode(&wire).unwrap_err(), invalid_order);
+    wire["port_order"] = json!([PORT, EXTRA]);
+    let selected = decode(&wire).unwrap().value;
+
+    wire["port_order"] = json!([EXTRA, PORT]);
+    let reordered = decode(&wire).unwrap().value;
+    assert!(!selected.same_configuration(&reordered));
+    wire["port_order"] = json!([PORT, EXTRA]);
+    wire["resources"][ECHO]["sha256"] = json!("a".repeat(64));
+    let different_object = decode(&wire).unwrap().value;
+    assert!(!selected.same_configuration(&different_object));
 }
 
 #[test]
@@ -290,6 +332,10 @@ fn graph_identity_and_required_references_are_checked() {
         wire["resources"][id] = json!({ "kind": kind, "owner": owner });
         assert_eq!(decode(wire), ManifestError::MissingReference);
     }
+    let mut named = fixture();
+    named["resources"][EXTRA] = json!({ "kind": ResourceKind::Macro.as_str(), "owner": PORT });
+    named["members"] = json!([[EXTRA, "Net"]]);
+    assert_eq!(decode(named), ManifestError::MissingReference);
 }
 
 #[test]
