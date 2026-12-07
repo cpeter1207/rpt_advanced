@@ -2493,10 +2493,40 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         );
         client.ready();
 
+        let edit_probe = || {
+            client.send(
+                "PATCH",
+                &probe,
+                Some(("If-Match", &probe_etag)),
+                Some(&json!([{"op":"add","path":"/configuration/action","value":{"action":"reload_configuration"}}])),
+            )
+        };
+        let before = client.get(&probe);
+        let assert_draft_blocked = || {
+            let refused = edit_probe();
+            assert_eq!(refused.code, 503, "{}", refused.body);
+            assert_eq!(refused.body["error"], "storage_fault");
+            let retained = client.get(&probe);
+            assert_eq!(retained.code, 200);
+            assert_eq!(retained.headers["etag"], probe_etag);
+            assert_eq!(retained.body, before.body);
+        };
+        let state = fixture.0.join("state.json");
+        let selected = StatePointer::decode(&fs::read(&state).unwrap())
+            .unwrap()
+            .value;
+        let manifest = fixture
+            .0
+            .join("manifests")
+            .join(format!("{}.json", selected.desired.manifest.as_str()));
+        let held_manifest = fixture.0.join("test-held-draft-manifest");
+        fs::rename(&manifest, &held_manifest).unwrap();
+        assert_draft_blocked();
+        fs::rename(held_manifest, manifest).unwrap();
+
         runtime.hold.store(true, Ordering::Release);
         let saved = client.edit("PATCH", site, Some(&rename_site("bookkeeping-retry")));
         assert_eq!(saved.code, 202, "{}", saved.body);
-        let state = fixture.0.join("state.json");
         let held = fixture.0.join("test-held-selector");
         fs::rename(&state, &held).unwrap();
         let revision = runtime.confirm_pending();
@@ -2526,6 +2556,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         assert_eq!(status["historical_activation"], "pending");
         assert_eq!(status["desired_revision"], revision);
         assert_eq!(status["active_revision"], revision);
+        assert_draft_blocked();
 
         let reload = json!({"configuration":{
             "submitted":true, "action":{"action":"reload_configuration"},
@@ -2558,6 +2589,15 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             client.get("/api/v1/status/storage/").body["storage"],
             "ready"
         );
+
+        let edited = edit_probe();
+        assert_eq!(edited.code, 200, "{}", edited.body);
+        assert_eq!(edited.body["receipt"]["state"], "draft");
+        assert_eq!(
+            edited.body["configuration"]["action"]["action"],
+            "reload_configuration"
+        );
+        assert_eq!(client.get(&probe).body, edited.body);
 
         let previous = runtime.observed().active_revision.unwrap();
         let before = runtime.inhibits.load(Ordering::Acquire);
