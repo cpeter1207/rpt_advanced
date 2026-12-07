@@ -461,3 +461,28 @@ fn incomplete_recording_stays_unread_and_plays_after_repair() {
     drop(repaired);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn opening_a_relocated_store_through_a_symlink_leaves_its_files_untouched() {
+    let root = scratch();
+    let relocated = root.join("relocated");
+    DirBuilder::new().mode(0o700).create(&relocated).unwrap();
+    let pending = relocated.join(".pending-index");
+    fs::write(&pending, b"unpublished").unwrap();
+    let alias = root.join("controller.voice-messaging");
+    std::os::unix::fs::symlink(&relocated, &alias).unwrap();
+
+    assert!(matches!(
+        VoiceStore::open(alias, Limits::default()),
+        Err(Error::Storage)
+    ));
+    assert_eq!(fs::read(&pending).unwrap(), b"unpublished");
+    let lease = relocated.join(".write-lock");
+    assert!(!lease.exists());
+
+    let store = VoiceStore::open(relocated, Limits::default()).unwrap();
+    assert!(lease.is_file());
+    assert!(!pending.exists());
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}

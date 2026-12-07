@@ -491,6 +491,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn service_provisioning_enforces_bootstrap_limits_before_startup() {
+        use serde_json::{Value, json};
+
+        let example = include_bytes!("../../../examples/rpt_advanced.service.json");
+        let baseline: Value = serde_json::from_slice(example).unwrap();
+        let decode = |value: &Value| Provisioning::decode(&serde_json::to_vec(value).unwrap());
+        let mut padded = example.to_vec();
+        padded.resize(LIMIT, b' ');
+        assert!(Provisioning::decode(&padded).is_ok());
+        padded.push(b' ');
+        assert!(matches!(
+            Provisioning::decode(&padded),
+            Err(RuntimeError::Preparation)
+        ));
+
+        let authorities: Vec<_> = (0..33)
+            .map(|index| format!("node-{index}.example:8443"))
+            .collect();
+        let mut configured = baseline.clone();
+        configured["authorities"] = json!(&authorities[..32]);
+        configured["webrtc_bind_address"] = json!("192.0.2.10");
+        configured["webrtc_turn_credential"] = json!("turn-service");
+        assert!(decode(&configured).is_ok());
+
+        for (field, value) in [
+            ("store_path", json!("relative/configuration")),
+            ("store_path", json!("/var/lib/../configuration")),
+            (
+                "access",
+                json!({"issuer":"https://accounts.example", "account_socket":"relative"}),
+            ),
+            ("listen", json!("192.0.2.10:8443")),
+            ("webrtc_bind_address", json!("0.0.0.0")),
+            ("webrtc_bind_address", json!("239.255.0.1")),
+            ("webrtc_turn_credential", json!("turn-service")),
+            ("authorities", json!([])),
+            ("server_chain", json!([])),
+            ("client_issuers", json!([])),
+            ("clients", json!([])),
+            ("authorities", json!(authorities)),
+        ] {
+            let mut invalid = baseline.clone();
+            invalid[field] = value;
+            assert!(
+                matches!(decode(&invalid), Err(RuntimeError::Preparation)),
+                "bootstrap accepted invalid {field}"
+            );
+        }
+    }
+
+    #[test]
     fn speech_cache_is_a_sibling_inside_the_matching_service_state_directory() {
         let roots = OsStr::new("/var/lib/trial:/var/lib/packaged");
         for directory in ["/var/lib/trial", "/var/lib/packaged"] {
@@ -509,6 +560,10 @@ mod tests {
         }
         assert_eq!(
             speech_cache_directory(Path::new("/configuration"), OsStr::new("/")),
+            None
+        );
+        assert_eq!(
+            speech_cache_directory(Path::new("relative/configuration"), OsStr::new("relative")),
             None
         );
     }
