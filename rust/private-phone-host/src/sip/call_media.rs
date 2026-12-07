@@ -1107,6 +1107,7 @@ mod progress_tests {
     #[derive(Default)]
     struct SourceCapture {
         audio: Vec<AudioOffer>,
+        adaptations: Vec<(u64, u32)>,
         resets: u32,
         gaps: u32,
         digits: u32,
@@ -1250,6 +1251,77 @@ mod progress_tests {
                 (0, 0, 0),
                 "{label}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sip_adaptation_cannot_change_its_callback_while_credit_is_pending() {
+        unsafe extern "C" fn refuse_adaptation(
+            context: *mut std::ffi::c_void,
+            start: u64,
+            frames: u32,
+        ) -> i32 {
+            // The synchronous callback borrows the capture backing the current sink.
+            let capture = unsafe { &mut *context.cast::<SourceCapture>() };
+            capture.adaptations.push((start, frames));
+            1
+        }
+
+        unsafe extern "C" fn accept_adaptation(
+            context: *mut std::ffi::c_void,
+            start: u64,
+            frames: u32,
+        ) -> i32 {
+            // The synchronous callback borrows the capture backing the current sink.
+            let capture = unsafe { &mut *context.cast::<SourceCapture>() };
+            capture.adaptations.push((start, frames));
+            0
+        }
+
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // The pinned test image provides the released jitter adapter.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+
+        // Exercise the checked output boundary after the jitter stage has already
+        // identified a 20 ms source cut. The packet timing proof lives in poll.
+        for keep_tail in [true, false] {
+            let (_peer, mut media) = pcmu_source(&catalog, Arc::clone(&jitter)).await;
+            let mut capture = SourceCapture::default();
+            let mut sink = capture.sink();
+            let range = (9_600, 160);
+            media.discontinuity = true;
+            media.adaptation_cut = Some(range);
+            media.pending = Some(Pending::Digit(b'5'));
+
+            sink.source_adaptation = Some(refuse_adaptation);
+            assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 2));
+            assert_eq!(capture.adaptations, [range]);
+            assert_eq!((capture.resets, capture.digits), (0, 0));
+
+            if keep_tail {
+                sink.source_adaptation = Some(accept_adaptation);
+                assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 1));
+                assert_eq!(capture.adaptations, [range, range]);
+                assert_eq!((capture.resets, capture.digits), (0, 1));
+                assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 0));
+                assert_eq!(capture.adaptations, [range, range]);
+            } else {
+                sink.struct_size = DIGIT_TAIL_SIZE as u32;
+                assert_eq!(
+                    read_source(&mut media, 0, &sink),
+                    (Err(MediaError::SourceContract), 3, 0),
+                );
+                sink.struct_size = ADAPTATION_TAIL_SIZE as u32;
+                sink.source_adaptation = Some(accept_adaptation);
+                assert_eq!(
+                    read_source(&mut media, 0, &sink),
+                    (Err(MediaError::SourceContract), 3, 0),
+                );
+                assert_eq!(capture.adaptations, [range]);
+                assert_eq!((capture.resets, capture.digits), (0, 0));
+            }
         }
     }
 
