@@ -1593,6 +1593,111 @@ mod progress_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn reordered_pcmu_beyond_receipt_history_becomes_a_gap() {
+        const FRAMES: u32 = 80;
+        const TICK_NS: u64 = 10_000_000;
+        const INITIAL_TIMESTAMP: u32 = 1000;
+        const LOOKAHEAD: u32 = 4;
+        const EARLY: u32 = 65;
+
+        fn timestamp(index: u32) -> u32 {
+            INITIAL_TIMESTAMP + index * FRAMES
+        }
+
+        fn wire_start(index: u32) -> u64 {
+            (1 << 32) + u64::from(timestamp(index))
+        }
+
+        async fn admit(media: &mut Media, peer: &UdpSocket, index: u32, now: u64) {
+            let mut packet = [0x99; 12 + FRAMES as usize];
+            packet[..2].copy_from_slice(&[0x80, 0]);
+            packet[2..4].copy_from_slice(&(index as u16 + 1).to_be_bytes());
+            packet[4..8].copy_from_slice(&timestamp(index).to_be_bytes());
+            packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+            assert_eq!(
+                peer.send_to(&packet, media.endpoint.local_addr().unwrap())
+                    .unwrap(),
+                packet.len()
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while media.receipt(wire_start(index)).is_none() {
+                    media.poll(now).unwrap();
+                    assert!(media.pending.is_none(), "admit before the playout turn");
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("loopback RTP did not reach the released jitter provider");
+        }
+
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture provisions the released jitter adapter.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (peer, mut media) = pcmu_source(&catalog, jitter).await;
+        media.set_delays([40, 40, 40]).unwrap();
+
+        let mut capture = SourceCapture {
+            credit: usize::MAX,
+            ..Default::default()
+        };
+        let mut sink = capture.sink();
+        let arrival = sink.reference_now_ns;
+        let mut play = |media: &mut Media, tick| {
+            sink.reference_now_ns = arrival + u64::from(tick) * TICK_NS;
+            assert_eq!(read_source(media, 0, &sink), (Ok(()), 1, 1));
+        };
+
+        admit(&mut media, &peer, 0, arrival).await;
+        admit(&mut media, &peer, EARLY, arrival).await;
+        assert!(media.receipt(wire_start(EARLY)).is_some());
+
+        // One early datagram remains queued while the preceding in-order
+        // packets enter and leave the jitter buffer at normal PCMU cadence.
+        for index in 1..=EARLY + 1 {
+            if index != EARLY {
+                let now = arrival + u64::from(index) * TICK_NS - 1;
+                admit(&mut media, &peer, index, now).await;
+            }
+            if index >= LOOKAHEAD {
+                play(&mut media, index);
+            }
+        }
+
+        for tick in EARLY + 2..EARLY + LOOKAHEAD {
+            play(&mut media, tick);
+        }
+        assert!(media.receipt(wire_start(EARLY)).is_none());
+        assert_eq!(media.observe().unwrap().jitter.queued_packets, 2);
+        assert_eq!(media.wire_end, Some(wire_start(EARLY)));
+        assert_eq!(capture.audio.len(), EARLY as usize);
+        assert_eq!((capture.gaps, capture.resets), (0, 1));
+        let survivor_receipt = media.receipt(wire_start(EARLY + 1)).unwrap().born;
+
+        play(&mut media, EARLY + LOOKAHEAD);
+        assert_eq!(capture.audio.len(), EARLY as usize);
+        assert_eq!((capture.gaps, capture.resets), (FRAMES, 2));
+        assert_eq!(media.emitted_end, Some(wire_start(EARLY + 1)));
+        assert_eq!(media.last_birth, None);
+
+        play(&mut media, EARLY + 1 + LOOKAHEAD);
+        let survivor = capture.audio.last().unwrap();
+        assert!(survivor.original && survivor.audible);
+        assert_eq!(
+            (
+                survivor.start,
+                survivor.frames,
+                survivor.epoch,
+                survivor.born
+            ),
+            (wire_start(EARLY + 1), FRAMES as usize, 7, survivor_receipt)
+        );
+        assert_eq!(capture.audio.len(), EARLY as usize + 1);
+        assert_eq!((capture.gaps, capture.resets), (FRAMES, 2));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn sip_skipped_prefix_and_missing_packet_retire_concealment_until_original_audio() {
         let catalog = super::super::codec::load_catalog().unwrap();
         let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")

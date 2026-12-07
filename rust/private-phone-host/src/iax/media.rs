@@ -6,7 +6,7 @@ impl Phone {
 
     /// PCM preparation requires a completed serial retirement, never a guessed token.
     pub(super) fn encoding_ready(&self) -> bool {
-        self.live() && self.egress_epoch.is_some()
+        self.egress_epoch.is_some()
     }
 
     fn close(&mut self) {
@@ -42,7 +42,7 @@ impl Phone {
         timestamp: u32,
         deadline: u32,
     ) -> Result<i32, IaxError> {
-        let Some(epoch) = self.egress_epoch.filter(|_| self.live()) else {
+        let Some(epoch) = self.egress_epoch else {
             return Err(IaxError::Operation);
         };
         let result = peer.send_private_prepared(bytes, frames, timestamp, epoch, deadline);
@@ -67,11 +67,12 @@ impl Phone {
         output.progress = 0;
         output.activity = 0;
         output.finish_pending = 0;
-        output.state = if self.closed { 3 } else { 1 };
         output.represented_node_number = 0;
         if self.closed {
+            output.state = 3;
             return Ok(());
         }
+        output.state = 1;
         let result = unsafe { self.read_open(peer, samples, completion, sink, output) };
         if result.is_err() {
             // Every terminal source failure retires this owner before a later
@@ -247,7 +248,7 @@ impl Phone {
                 }
             }
             Kind::Hangup => {
-                self.closed = true;
+                self.close();
                 output.state = 3;
                 true
             }
