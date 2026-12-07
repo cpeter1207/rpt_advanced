@@ -356,3 +356,65 @@ fn registration_observer_discards_an_account_observation_returned_after_replacem
     assert_ne!(current.generation, generation);
     assert!(Arc::ptr_eq(&after, &replacement));
 }
+
+#[test]
+fn adoption_diagnostics_report_only_the_class_of_the_failure() {
+    use rpt_advanced_core::{config::ConfigError, link::AdmissionError, runtime::RuntimeError};
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(lifecycle::fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = fixture::station::prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[(
+            LOCAL,
+            Kind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    );
+    // The fixture descriptor stays alive and captures controller notices until stop.
+    let engine = unsafe {
+        lifecycle::fixture_engine(
+            configuration,
+            fixture::host_descriptor(),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let cases = [
+        (
+            RuntimeError::Config(ConfigError::Structure {
+                section: "fixture private resource".into(),
+                message: "fixture supplied value".into(),
+            }),
+            "configuration",
+        ),
+        (RuntimeError::Preparation, "preparation"),
+        (RuntimeError::Busy, "busy"),
+        (RuntimeError::Device, "device"),
+        (RuntimeError::Restore, "restore"),
+        (RuntimeError::Clock, "clock"),
+        (RuntimeError::MissingNode, "missing node"),
+        (RuntimeError::Rejected, "rejected"),
+        (RuntimeError::Unavailable, "unavailable"),
+        (RuntimeError::Link(AdmissionError::Denied), "link"),
+    ];
+    for (error, _) in &cases {
+        engine.adoption_error("diagnostic fixture", error);
+    }
+    let notices: Vec<_> = fixture::SCHEDULER_NOTICES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|notice| {
+            notice
+                .strip_prefix("configuration adoption failed during diagnostic fixture: ")
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(lifecycle::fixture_stop(), 0);
+    assert_eq!(notices, cases.map(|(_, class)| class));
+}
