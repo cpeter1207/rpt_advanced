@@ -85,10 +85,8 @@ impl Program {
             Frame::Actions { key, next } => {
                 node.macro_expects_rf_reply(language, key, *next, source)
             }
-            Frame::Single(Some(invocation)) => {
-                node.action_expects_rf_reply(&invocation.action, source)
-            }
-            _ => false,
+            // Lookahead runs after the single invocation has been taken.
+            Frame::Single(_) | Frame::Digits(_) => false,
         })
     }
 
