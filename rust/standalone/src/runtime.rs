@@ -510,7 +510,81 @@ mod tests {
             super::test_phone_group::originate_and_release(
                 table.context,
                 table.phone_provider.cast(),
-                |peer, info| peer_info(table.context, peer, info.cast()),
+                |peer, info| {
+                    let mut prior_info: abi::rptadv_peer_info_v1 = std::mem::zeroed();
+                    // This extent still includes the common prefix, but cannot hold SIP metadata.
+                    prior_info.struct_size = (std::mem::size_of_val(&prior_info) - 1) as u32;
+                    prior_info.abi_version = 1;
+                    prior_info.qso_generation = u64::MAX;
+                    assert_eq!(peer_info(table.context, peer, &mut prior_info), -1);
+                    assert_eq!(prior_info.qso_generation, u64::MAX);
+
+                    let read = |output| {
+                        table.peer_read_source.unwrap()(
+                            table.context,
+                            peer,
+                            0,
+                            std::ptr::null(),
+                            None,
+                            std::ptr::null_mut(),
+                            output,
+                        )
+                    };
+                    let mut source: abi::rptadv_peer_source_result_v1 = std::mem::zeroed();
+                    let source_size = std::mem::size_of_val(&source) as u32;
+                    source.state = u32::MAX;
+                    for (size, version) in [(source_size - 1, 1), (source_size, 2)] {
+                        source.struct_size = size;
+                        source.abi_version = version;
+                        assert_eq!(read(&mut source), -1);
+                        assert_eq!(source.state, u32::MAX);
+                    }
+                    assert_eq!(read(std::ptr::null_mut()), -1);
+                    source.struct_size = source_size;
+                    source.abi_version = 1;
+                    assert_eq!(read(&mut source), 0);
+                    assert_eq!((source.state, source.progress), (1, 0));
+
+                    let prepare = |(pcm, count), (bytes, capacity), result| {
+                        table.peer_prepare_audio.unwrap()(
+                            table.context,
+                            peer,
+                            pcm,
+                            count,
+                            bytes,
+                            capacity,
+                            0,
+                            result,
+                        )
+                    };
+                    let pcm = [0.25_f32; 160];
+                    let mut bytes = [0u8; 160];
+                    let input = (pcm.as_ptr(), pcm.len());
+                    let output = (bytes.as_mut_ptr(), bytes.len());
+                    let mut encoded: abi::rptadv_codec_encode_result_v1 = std::mem::zeroed();
+                    let result_size = std::mem::size_of_val(&encoded) as u32;
+                    encoded.struct_size = result_size - 1;
+                    encoded.encoded_bytes = usize::MAX;
+                    assert_eq!(prepare(input, output, &mut encoded), -1);
+                    assert_eq!(prepare(input, output, std::ptr::null_mut()), -1);
+                    encoded.struct_size = result_size;
+                    assert_eq!(prepare((std::ptr::null(), 1), output, &mut encoded), -1);
+                    assert_eq!(prepare(input, (std::ptr::null_mut(), 1), &mut encoded), -1);
+                    // An empty buffer reaches the owner, which requires a reset before encoding.
+                    assert_eq!(
+                        prepare(
+                            (std::ptr::null(), 0),
+                            (std::ptr::null_mut(), 0),
+                            &mut encoded
+                        ),
+                        -1
+                    );
+                    assert_eq!(encoded.encoded_bytes, usize::MAX);
+                    assert_eq!(table.peer_reset_encoder.unwrap()(table.context, peer), 0);
+                    assert_eq!(prepare(input, output, &mut encoded), 0);
+                    assert_eq!(encoded.encoded_bytes, bytes.len());
+                    peer_info(table.context, peer, info.cast())
+                },
                 table.peer_destroy.unwrap(),
                 || host.private_stopped(),
             )
