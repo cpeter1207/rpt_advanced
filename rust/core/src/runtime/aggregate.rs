@@ -1337,13 +1337,6 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 .with_playback_policy(policy)
                 .with_delivery(deadline, delivery)
                 .wait_for_unkey(reply);
-        } else if let Some(destination) = destination {
-            prepared = prepared
-                .with_playback_policy(crate::controller::PlaybackPolicy {
-                    destination,
-                    ..Default::default()
-                })
-                .wait_for_unkey(reply);
         } else {
             prepared = prepared.reply_to(reply);
         }
