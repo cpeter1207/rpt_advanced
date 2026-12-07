@@ -8092,6 +8092,82 @@ fn registered_mixed_route_warning_preserves_kind_and_deadline_without_inventing_
 }
 
 #[test]
+fn clock_countdown_speech_is_forecast_only_for_the_pending_warning() {
+    use crate::runtime::links::LinkEffect;
+
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({}),
+        &[
+            (
+                "message",
+                "countdown-clock",
+                json!({
+                    "speech":{"text":"Window clock { $time }, starts in { $time-remaining }."},
+                    "morse":{"text":"WARN"}
+                }),
+            ),
+            (
+                "macro",
+                "announce",
+                json!({"actions":[
+                    {"action":"message","message":"{ countdown-clock }","destination":"local"}
+                ]}),
+            ),
+            (
+                "macro",
+                "start",
+                json!({"actions":[
+                    {"action":"message","message":"Window started.","destination":"local"}
+                ]}),
+            ),
+            (
+                "event",
+                "window",
+                json!({"start":{
+                    "at":"every day at 0:04 in UTC","macro":"start",
+                    "warnings":[{"at":"every day at 0:02 in UTC","macro":"announce"}]
+                }}),
+            ),
+        ],
+        &CapturingMedia(played.clone()),
+    );
+    let forecast = |runtime: &Runtime, at| {
+        runtime
+            .forecast_clock_speech(at)
+            .into_iter()
+            .map(|source| source.text)
+            .filter(|text| text.contains("Window clock "))
+            .collect::<Vec<_>>()
+    };
+    assert!(forecast(&runtime, event_clock(119)).is_empty());
+    let due = event_clock(120);
+    let expected = forecast(&runtime, due);
+    let [warning] = expected.as_slice() else {
+        panic!("expected one warning with a bound deadline")
+    };
+    let (time, remaining) = warning
+        .split_once("Window clock ")
+        .unwrap()
+        .1
+        .split_once(", starts in ")
+        .unwrap();
+    assert!(time.chars().any(|ch| ch.is_ascii_alphanumeric()));
+    assert!(remaining.contains("2 minutes"));
+    assert!(played.lock().unwrap().is_empty());
+
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, due).unwrap() else {
+        panic!("warning did not enter local playout");
+    };
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, due).unwrap().is_none());
+    assert_eq!(*played.lock().unwrap(), expected);
+    assert!(forecast(&runtime, due).is_empty());
+    assert!(runtime.stop(due.now_ms));
+}
+
+#[test]
 fn registered_end_warning_keeps_its_window_context_for_multiple_link_targets() {
     use crate::{command_language::MacroOutcome, runtime::links::LinkEffect};
 

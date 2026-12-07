@@ -515,6 +515,61 @@ fn telemetry_enable_cancels_and_rearms_the_exact_automatic_source() {
 }
 
 #[test]
+fn higher_priority_id_preserves_a_disabled_siblings_original_deadline() {
+    for low_enabled in [false, true] {
+        let make_id = |value, interval_ms, priority, polite_maximum_wait_ms| Identifier {
+            media: pcm(value, 2),
+            interval_ms,
+            priority,
+            first_key_only: false,
+            regardless_of_activity: true,
+            polite_maximum_wait_ms,
+        };
+        let (mut node, mut control) = NodeController::new(
+            ControllerSettings {
+                full_duplex: true,
+                ..Default::default()
+            },
+            vec![
+                make_id(0.75, 1000, 2, None),
+                make_id(0.25, 100, 1, Some(10)),
+            ],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        let binding = ResourceBinding {
+            id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".parse().unwrap(),
+            scope: crate::config::resources::candidate::ResourceScope::Port(
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap(),
+            ),
+            kind: ResourceKind::Identifier,
+        };
+        node.bind_automatic_telemetry(&mut control, binding, "periodic", Some(1), low_enabled);
+
+        node.now = samples(1000);
+        let mut first = [0.0; 8];
+        node.process_audio(false, false, &[], &mut first);
+        assert!(first.contains(&0.75));
+        assert!(!first.contains(&0.25));
+
+        assert!(control.set_automatic_telemetry(ResourceKind::Identifier, "periodic", true));
+        let mut after = [0.0; 8];
+        node.process_audio(false, false, &[], &mut after);
+        assert_eq!(after.contains(&0.25), !low_enabled);
+        let deadlines: Vec<_> = std::iter::from_fn(|| control.take_telemetry_observation())
+            .filter(|event| event.category == "id" && event.phase == TelemetryPhase::Started)
+            .map(|event| event.deadline_sample)
+            .collect();
+        if low_enabled {
+            assert_eq!(deadlines, [None]);
+        } else {
+            assert_eq!(deadlines, [None, Some(samples(110))]);
+        }
+    }
+}
+
+#[test]
 fn telemetry_enable_retains_runtime_state_only_for_unchanged_saved_members() {
     let make = || {
         NodeController::new(

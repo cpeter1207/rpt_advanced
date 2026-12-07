@@ -902,6 +902,60 @@ fn round_two_site_fallback_keeps_its_alias_binding() {
 }
 
 #[test]
+fn port_name_keeps_its_spoken_form_when_morse_uses_the_site_fallback() {
+    use crate::config::resources::candidate::ResourceScope;
+    use crate::station_fixture::{PORT, SITE, configuration};
+
+    for (name, expected_morse) in [("Ridge", "Ridge"), ("東京", "SITE")] {
+        let domain = configuration(
+            &[(PORT, "ridge")],
+            &[
+                (PORT, ResourceKind::Metadata, "", json!({"name":name})),
+                (
+                    SITE,
+                    ResourceKind::Message,
+                    "panel",
+                    json!({"locales":{"en-US":{
+                        "text":"Site display", "tts":"Site announcement", "morse":"SITE"
+                    }}}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::Message,
+                    "panel",
+                    json!({"locales":{"en-US":{
+                        "text":"Panel { $node-name }", "tts":"Station { $node-name }", "morse":"{ $node-name }"
+                    }}}),
+                ),
+            ],
+        );
+        let id = PORT.parse().unwrap();
+        let messages = &domain.scopes[&ResourceScope::Port(id)].messages;
+        let port = domain.protocols.port(id).unwrap();
+        let values = MessageValueSnapshot {
+            node: port.key.as_str().to_owned(),
+            port: MessagePortIdentity::from(port),
+            ..snapshot()
+        };
+        let recipe = &messages.recipes["panel"];
+        let forms = recipe.prepare_text(&messages.catalog, &values).unwrap();
+        assert_eq!(forms[0].text, format!("Panel {name}"));
+        assert_eq!(forms[0].tts, format!("Station {name}"));
+        assert_eq!(forms[0].morse, expected_morse);
+        let program = recipe.prepare(&messages.catalog, &values).unwrap();
+        assert_eq!(program.morse[0].text.trim(), expected_morse);
+        assert!(
+            program.primary[0]
+                .speech
+                .as_ref()
+                .unwrap()
+                .text
+                .contains(name)
+        );
+    }
+}
+
+#[test]
 fn round_three_site_candidate_localizes_unavailable_readings_only_when_selected() {
     use crate::messages::{patterns::NativePattern, projection::LocalizedMessage};
     for (path, input) in [("sensor:outdoor", false), ("input:outdoor", true)] {
