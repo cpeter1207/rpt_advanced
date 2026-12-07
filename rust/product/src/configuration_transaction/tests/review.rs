@@ -315,6 +315,44 @@ fn review_late_working_edit_preserves_the_selected_journal() {
     assert_eq!(pending.status, StartupStatus::Interrupted);
     assert!(pending.state.journal.is_some());
 
+    // Another local writer can obstruct directory removal after the last tracked file is gone.
+    let saved_selector = fs::read(fx.0.join("state.json")).unwrap();
+    let obstruct_prune = |obstruct: &dyn Fn(), expected| {
+        let injected = Cell::new(false);
+        let after_removal = |point| {
+            if point == Boundary::Working {
+                assert!(!injected.replace(true));
+                assert!(!retired.join("metadata.json").exists());
+                obstruct();
+            }
+            Ok(())
+        };
+        assert_eq!(
+            Transaction::new(&guard, LIMITS)
+                .with_checkpoint(&after_removal)
+                .reconcile(),
+            Err(expected)
+        );
+        assert!(injected.get());
+        assert_eq!(fs::read(fx.0.join("state.json")).unwrap(), saved_selector);
+        assert_eq!(fs::read(fx.0.join(SITE_FILE)).unwrap(), original_site);
+    };
+    let note = retired.join("operator-note.txt");
+    obstruct_prune(
+        &|| fs::write(&note, b"keep this note").unwrap(),
+        TransactionError::ExternalEdit,
+    );
+    assert_eq!(fs::read(&note).unwrap(), b"keep this note");
+    fs::remove_file(note).unwrap();
+
+    let mode = |bits| fs::set_permissions(&retired, fs::Permissions::from_mode(bits)).unwrap();
+    obstruct_prune(&|| mode(0o750), TransactionError::StorageFault);
+    assert_eq!(
+        fs::metadata(&retired).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    mode(0o700);
+
     let (_, external_site) = prepared("edited-later");
     let edited = Cell::new(false);
     let checkpoint = |point| {
