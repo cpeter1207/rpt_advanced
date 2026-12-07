@@ -84,7 +84,7 @@ fn browser_fixture() -> BrowserFixture {
 impl BrowserFixture {
     fn request<T>(
         &mut self,
-        subject: Option<&str>,
+        identity: Option<(&str, &str)>,
         method: &str,
         path: &str,
         body: Option<&str>,
@@ -106,12 +106,14 @@ impl BrowserFixture {
         .arg(self.temp.0.join("nginx.pem"))
         .arg("--key")
         .arg(self.temp.0.join("nginx.key"));
-        if let Some(subject) = subject {
+        if let Some((subject, username)) = identity {
             curl.args([
                 "--header",
                 "X-Rpt-Advanced-Oidc-Issuer: https://fixture.local/realms/test",
                 "--header",
                 &format!("X-Rpt-Advanced-Oidc-Subject: {subject}"),
+                "--header",
+                &format!("X-Rpt-Advanced-Linux-Username: {username}"),
             ]);
         }
         if let Some(body) = body {
@@ -151,7 +153,7 @@ impl BrowserFixture {
 pub(super) fn principals() -> [BrowserPrincipal; 2] {
     let mut fixture = browser_fixture();
     ["first-browser", "second-browser"].map(|subject| {
-        fixture.request(Some(subject), "GET", "/", None, |request| {
+        fixture.request(Some((subject, subject)), "GET", "/", None, |request| {
             let principal = request.browser_principal().unwrap().clone();
             request.respond(Response::builder().status(204).body(Vec::new()).unwrap());
             principal
@@ -493,6 +495,7 @@ struct AsyncFixture {
     receipts: std::collections::VecDeque<Receipt>,
     submissions: usize,
     offers: Vec<WorkKey>,
+    offered_directions: Vec<Direction>,
     renewed: Vec<WorkKey>,
     restarted: Vec<(WorkKey, WorkKey)>,
     closed: Vec<WorkKey>,
@@ -524,11 +527,11 @@ impl Transport for FixtureTransport {
         _: Instant,
     ) -> Result<(), Fault> {
         assert_eq!((revision, station_generation), ("active", 41));
-        assert_eq!(work.direction, Direction::ReceiveOnly);
         assert_eq!(work.sdp.expose_bytes(), b"v=0");
         let key = work.key;
         let mut fixture = self.0.lock().unwrap();
         fixture.offers.push(key);
+        fixture.offered_directions.push(work.direction);
         fixture.receipts.extend([
             Receipt::Answer {
                 key,
@@ -628,8 +631,8 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
         })
     };
     let collection = format!("/api/v1/webrtc/ports/{port}/sessions/");
-    let alice = Some("first-browser");
-    let bob = Some("second-browser");
+    let alice = Some(("first-browser", "first-browser"));
+    let bob = Some(("second-browser", "second-browser"));
     call(None, "GET", &collection, None, StatusCode::FORBIDDEN);
     call(alice, "GET", &collection, None, StatusCode::OK);
     let offered = call(
@@ -693,10 +696,148 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
         assert!(closed.get("answer").is_none());
     }
     let provider = fixture.lock().unwrap();
+    assert_eq!(provider.offered_directions, [Direction::ReceiveOnly; 2]);
     assert_eq!(provider.renewed, provider.offers[..1]);
     assert_eq!(
         provider.restarted,
         [(provider.offers[0], provider.offers[1])]
     );
     assert_eq!(provider.closed, provider.offers[1..]);
+}
+
+#[test]
+fn webrtc_requires_the_port_grant_for_each_media_direction() {
+    use crate::management::{
+        Api, StatusCode,
+        access::{Access as AccountAccess, AccessProvisioning},
+    };
+    use serde_json::{Value, json};
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixListener,
+        sync::{Arc, Mutex},
+    };
+
+    let mut browser = browser_fixture();
+    let api = Api::with_webrtc("/api/v1", true).unwrap();
+    let port = fresh().unwrap();
+    let other_port = fresh().unwrap();
+    let listener = fresh().unwrap();
+    let boot = fresh().unwrap();
+    let socket = browser.temp.0.join("account.sock");
+    let broker = UnixListener::bind(&socket).unwrap();
+    broker.set_nonblocking(true).unwrap();
+    let provisioning: AccessProvisioning = serde_json::from_value(json!({
+        "account_socket": socket,
+        "issuer": "https://fixture.local/realms/test"
+    }))
+    .unwrap();
+    let replies = [
+        ("listener", listener, Some(port), false),
+        ("listener", listener, None, false),
+        ("listener", listener, Some(port), false),
+        ("operator", fresh().unwrap(), Some(port), true),
+        ("other", fresh().unwrap(), Some(other_port), false),
+    ];
+    let account_service = thread::spawn(move || {
+        for (username, account, scope, ptt) in replies {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match broker.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "expected account authority request"
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("account fixture failed: {error}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            socket.read_to_end(&mut bytes).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"op":"get","username":username})
+            );
+            let mut grants = vec![json!({"permission":"web_console"})];
+            if let Some(scope) = scope {
+                grants.push(json!({"permission":"radio_listen","port":scope.to_string()}));
+                if ptt {
+                    grants.push(json!({"permission":"radio_ptt","port":scope.to_string()}));
+                }
+            }
+            let response = json!({"result":{
+                "account_id":account.to_string(), "username":username, "enabled":true,
+                "managed":false, "effective_grants":grants
+            }});
+            socket
+                .write_all(&serde_json::to_vec(&response).unwrap())
+                .unwrap();
+        }
+    });
+
+    let live = Observed {
+        status_ready: true,
+        active_revision: Some("active".into()),
+        owners: [(port, 41)].into(),
+        ..Observed::default()
+    };
+    let fixture = Arc::new(Mutex::new(AsyncFixture::default()));
+    let mut signaling = Signaling::new(boot, Box::new(FixtureTransport(Arc::clone(&fixture))))
+        .with_accounts(Some(Arc::new(AccountAccess::new(provisioning))));
+    let mut request = |username, method, path, body, status| {
+        browser.request(Some((username, username)), method, path, body, |request| {
+            let (route, params) = api.lookup(request.target.path()).unwrap();
+            let reply = signaling
+                .request(&request, route, params, &api, &live, true)
+                .unwrap_or_else(|fault| {
+                    Response::builder()
+                        .status(fault.wire().0)
+                        .body(b"null".to_vec())
+                        .unwrap()
+                });
+            assert_eq!(reply.status(), status);
+            let body = serde_json::from_slice::<Value>(reply.body()).unwrap();
+            request.respond(reply);
+            body
+        })
+    };
+    let collection = format!("/api/v1/webrtc/ports/{port}/sessions/");
+    let listen = Some(r#"{"direction":"receive_only","offer":"v=0"}"#);
+    let transmit = Some(r#"{"direction":"transceive","offer":"v=0"}"#);
+    // Initial offer approval succeeded, then the first revalidation observed the removed grant.
+    let admitted = request("listener", "POST", &collection, listen, StatusCode::CREATED);
+    let url = admitted["_links"]["self"]["href"].as_str().unwrap();
+    assert_eq!(
+        request("listener", "GET", url, None, StatusCode::OK)["phase"],
+        "closed"
+    );
+    request(
+        "listener",
+        "POST",
+        &collection,
+        transmit,
+        StatusCode::FORBIDDEN,
+    );
+    request(
+        "operator",
+        "POST",
+        &collection,
+        transmit,
+        StatusCode::CREATED,
+    );
+    request("other", "POST", &collection, listen, StatusCode::FORBIDDEN);
+    account_service.join().unwrap();
+
+    let provider = fixture.lock().unwrap();
+    assert_eq!(
+        provider.offered_directions,
+        [Direction::ReceiveOnly, Direction::Transceive]
+    );
+    assert_eq!(provider.closed, provider.offers[..1]);
 }
