@@ -72,6 +72,11 @@ pub(super) async fn connected_audio_with(browser: Rtc) -> (UdpDriver, UdpDriver,
 }
 
 fn pending_answer(sessions: &mut Sessions, key: WorkKey) -> (SdpAnswer, SocketAddr) {
+    let (answer, candidate) = pending_answer_candidate(sessions, key);
+    (answer, candidate.addr())
+}
+
+fn pending_answer_candidate(sessions: &mut Sessions, key: WorkKey) -> (SdpAnswer, Candidate) {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut receipt = || loop {
         if let Some(receipt) = sessions.next_receipt() {
@@ -103,14 +108,23 @@ fn pending_answer(sessions: &mut Sessions, key: WorkKey) -> (SdpAnswer, SocketAd
         receipt(),
         Receipt::LocalCandidate { key: end, sequence: 1, contents: None } if end == key
     ));
-    (answer, candidate.addr())
+    (answer, candidate)
 }
 
-#[test]
-fn native_session_fences_old_ice_and_releases_the_same_socket() {
-    let _serial = crate::fixture::LIFECYCLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+fn require_socket_released(address: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match LoopbackSocket::bind(address) {
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("closing the session must release its UDP socket: {error}"),
+        }
+    }
+}
+
+fn session_engine() -> Arc<Engine> {
     let configuration = station::prepare(
         &[(LOCAL, "1000", json!({}))],
         &[(
@@ -120,23 +134,32 @@ fn native_session_fences_old_ice_and_releases_the_same_socket() {
             json!({"audio":{"device_identifier":"usb"}}),
         )],
     );
-    let engine = unsafe {
+    unsafe {
         fixture_engine(
             configuration,
             crate::fixture::host_descriptor(),
             crate::fixture::control_descriptor(),
         )
     }
-    .unwrap();
-    struct StopFixture;
-    impl Drop for StopFixture {
-        fn drop(&mut self) {
-            let status = fixture_stop();
-            if !thread::panicking() {
-                assert_eq!(status, 0);
-            }
+    .unwrap()
+}
+
+struct StopFixture;
+impl Drop for StopFixture {
+    fn drop(&mut self) {
+        let status = fixture_stop();
+        if !thread::panicking() {
+            assert_eq!(status, 0);
         }
     }
+}
+
+#[test]
+fn native_session_fences_old_ice_and_releases_the_same_socket() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let engine = session_engine();
     let _stop = StopFixture;
     let active = engine.modular_observed();
     let revision = active.active_revision.as_deref().unwrap();
@@ -228,18 +251,6 @@ fn native_session_fences_old_ice_and_releases_the_same_socket() {
     sessions.close(next);
     assert_eq!(sessions.renew(next, until), Err(Fault::Gone));
     assert!(sessions.next_receipt().is_none());
-    let require_socket_released = |address| {
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            match LoopbackSocket::bind(address) {
-                Ok(_) => break,
-                Err(error) if error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => panic!("closing the session must release its UDP socket: {error}"),
-            }
-        }
-    };
     require_socket_released(address);
 
     // An offer can expire while its serial worker is waiting to run. A
@@ -264,6 +275,172 @@ fn native_session_fences_old_ice_and_releases_the_same_socket() {
     assert_eq!(sessions.renew(key, until), Err(Fault::Gone));
     assert!(sessions.next_receipt().is_none());
     require_socket_released(expired_address);
+}
+
+#[test]
+fn transceive_restart_preserves_control_and_rejects_an_incompatible_timing_channel() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let engine = session_engine();
+    let _stop = StopFixture;
+    let active = engine.modular_observed();
+    let revision = active.active_revision.as_deref().unwrap();
+    let key = WorkKey {
+        session: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        port: LOCAL.parse().unwrap(),
+        ice_generation: 1,
+    };
+    let mut sessions =
+        Sessions::new(Arc::downgrade(&engine), "127.0.0.1".parse().unwrap(), None).unwrap();
+    let owner = active.owners[&key.port];
+    let [principal, _] = super::super::tests::principals();
+    let until = sessions
+        .approve(
+            &principal,
+            key.port,
+            Direction::Transceive,
+            revision,
+            owner,
+            Instant::now(),
+        )
+        .unwrap()
+        .until;
+    let epochs = Arc::new(AtomicU64::new(0));
+    let work = |key, offer: &SdpOffer| OfferWork {
+        key,
+        binding: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+        epochs: Arc::clone(&epochs),
+        direction: Direction::Transceive,
+        sdp: SecretBytes::new(offer.to_sdp_string().into_bytes()),
+    };
+    let mut rtc = webrtc::transport(Instant::now());
+    let mut change = rtc.sdp_api();
+    change.add_media(
+        MediaKind::Audio,
+        webrtc::Direction::SendRecv,
+        None,
+        None,
+        None,
+    );
+    // A browser that uses the default reliable/ordered options for timing
+    // still has a valid control channel, but no negotiated timing channel.
+    for label in ["control", "timing"] {
+        change.add_channel_with_config(ChannelConfig {
+            label: label.into(),
+            protocol: webrtc::CHANNEL_PROTOCOL.into(),
+            ordered: true,
+            reliability: Reliability::Reliable,
+            negotiated: None,
+        });
+    }
+    let (offer, pending) = change.apply().unwrap();
+    sessions
+        .offer(work(key, &offer), revision, owner, until)
+        .unwrap();
+    let (answer, candidate) = pending_answer_candidate(&mut sessions, key);
+    let address = candidate.addr();
+    rtc.sdp_api().accept_answer(pending, answer).unwrap();
+
+    let executor = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    executor.block_on(async {
+        let mut browser = UdpDriver::new(rtc, UdpSocket::bind(("127.0.0.1", 0)).await.unwrap()).unwrap();
+        let exchange = |sessions: &mut Sessions, browser: &mut UdpDriver, key, candidate: Candidate| {
+            browser.add_remote_candidate(&candidate.to_sdp_string()).unwrap();
+            sessions.candidate(CandidateWork {
+                key: CandidateKey { offer: key, sequence: 0 },
+                contents: Some(SecretBytes::new(browser.candidate().as_bytes().to_vec())),
+            }).unwrap();
+        };
+        exchange(&mut sessions, &mut browser, key, candidate);
+        let wait = Duration::from_secs(5);
+        let control = tokio::time::timeout(wait, async {
+            let mut control = None;
+            let mut closed = None;
+            loop {
+                match browser.next_event().await.unwrap() {
+                    Event::ChannelOpen(id, label) if label == "control" => {
+                        assert_eq!(browser.bind_channel(id, TIMING_LIFETIME_MS), Some(ChannelKind::Control));
+                        control = Some(id);
+                    }
+                    Event::ChannelClose(id) => closed = Some(id),
+                    Event::ChannelData(_) | Event::Closed => panic!("incomplete setup must stay private"),
+                    _ => {}
+                }
+                if let (Some(control), Some(unsupported)) = (control, closed) {
+                    assert_ne!(control, unsupported);
+                    break control;
+                }
+            }
+        }).await.expect("peer rejects the unsuitable channel while control stays open");
+        assert!(matches!(sessions.next_receipt(), Some(Receipt::CandidateAccepted(candidate)) if candidate.offer == key));
+        assert!(browser.connection_state().secure_connected());
+        let (offer, pending) = browser.restart_offer().unwrap();
+        let next = WorkKey { ice_generation: 2, ..key };
+        sessions.restart(key, work(next, &offer), until).unwrap();
+        let (answer, candidate) = pending_answer_candidate(&mut sessions, next);
+        assert_eq!(candidate.addr(), address);
+        browser.accept_restart_answer(pending, answer).unwrap();
+        exchange(&mut sessions, &mut browser, next, candidate);
+        tokio::time::timeout(wait, async {
+            while !browser.connection_state().secure_connected() {
+                match browser.next_event().await.unwrap() {
+                    Event::ChannelData(_) | Event::ChannelClose(_) | Event::Closed => panic!("restart must preserve the unready control channel"),
+                    _ => {}
+                }
+            }
+        }).await.expect("secure transport must recover on the same socket");
+        assert_eq!(browser.bound_channel_kind(control), Some(ChannelKind::Control));
+        let request = br#"{"type":"request_talk","ice_generation":"2"}"#;
+        assert!(browser.write_channel(ChannelKind::Control, false, request, 4096, 4096).unwrap());
+        // Pump the real SCTP association while the timing channel is absent.
+        // Any ready or talk-grant response here would expose an unadmitted route.
+        let observation = tokio::time::sleep(Duration::from_millis(200));
+        tokio::pin!(observation);
+        loop {
+            tokio::select! {
+                _ = &mut observation => break,
+                event = browser.next_event() => match event.unwrap() {
+                    Event::ChannelData(_) | Event::Closed | Event::ChannelClose(_) => {
+                        panic!("unready request must leave control open without a grant");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        browser.close_channel(control);
+        tokio::time::timeout(wait, async {
+            loop {
+                match sessions.next_receipt() {
+                    Some(Receipt::CandidateAccepted(candidate)) => assert_eq!(candidate.offer, next),
+                    Some(Receipt::Closed(closed)) => { assert_eq!(closed, next); break; }
+                    Some(_) => panic!("incomplete channels must never attach a station route"),
+                    None => {}
+                }
+                tokio::select! {
+                    event = browser.next_event() => {
+                        assert!(!matches!(event.unwrap(), Event::ChannelData(_)));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+        }).await.expect("closing the bound control channel must retire its session");
+    });
+    assert_eq!(sessions.renew(key, until), Err(Fault::Gone));
+    assert_eq!(
+        sessions.renew(
+            WorkKey {
+                ice_generation: 2,
+                ..key
+            },
+            until
+        ),
+        Err(Fault::Gone)
+    );
+    require_socket_released(address);
 }
 
 pub(super) fn test_provider() -> OpusProvider {
