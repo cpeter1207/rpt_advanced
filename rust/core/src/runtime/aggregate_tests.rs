@@ -10697,6 +10697,43 @@ fn link_rejection_feedback_follows_the_requesting_peer_or_injected_digits() {
 }
 
 #[test]
+fn local_announcement_rejects_an_overlong_reference_without_playing_its_prefix() {
+    use crate::command_language::prepare_runtime_action;
+
+    let name = format!("test-{}", "a".repeat(58));
+    let spoken = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({}),
+        &[(
+            "message",
+            &name,
+            json!({"speech":{"text":"Station ready."},"morse":{"text":"READY"}}),
+        )],
+        &CapturingMedia(spoken.clone()),
+    );
+    let announce = |runtime: &mut Runtime, reference: &str| {
+        let action = prepare_runtime_action(&json!({
+            "action":"message", "message":format!("{{ {reference} }}"), "destination":"local"
+        }))
+        .unwrap();
+        runtime.management_action(PORT.parse().unwrap(), "operator", &action, clock())
+    };
+
+    assert!(matches!(
+        announce(&mut runtime, &format!("{name}x")),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(spoken.lock().unwrap().is_empty());
+    assert!(matches!(
+        announce(&mut runtime, &name),
+        Ok((_, links::LinkEffect::None))
+    ));
+    assert_eq!(*spoken.lock().unwrap(), ["Station ready."]);
+    assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
 fn clock_forecast_uses_the_selected_port_message_and_captured_minute() {
     use crate::command_language::prepare_runtime_action;
 
