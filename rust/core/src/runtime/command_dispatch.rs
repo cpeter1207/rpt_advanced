@@ -195,14 +195,10 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
                         }
                         continue;
                     }
-                    Action::Message(text, _) => Some(text),
-                    Action::Link(link) if link.action == LinkAction::Message => {
-                        source.selectors.get(link.node.as_str())
-                    }
-                    _ => None,
+                    Action::Message(text, _) => text,
+                    _ => continue,
                 };
-                if let Some(text) = text
-                    && let Ok(recipe) = source.recipe(text)
+                if let Ok(recipe) = source.recipe(text)
                     && let Ok(program) = recipe.prepare(catalog, &values)
                 {
                     speech.extend(program.primary.into_iter().filter_map(|item| item.speech));
