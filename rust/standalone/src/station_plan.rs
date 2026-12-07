@@ -35,10 +35,7 @@ impl StationPlan {
     ) -> Result<Self, i32> {
         let set = providers.as_ref();
         let product = set.native_product_descriptor().map_err(|_| -2)?;
-        if !ptr::eq(request.product, product)
-            || request.prepared.is_null()
-            || request.candidate_identity == 0
-        {
+        if !ptr::eq(request.product, product) {
             return Err(-1);
         }
         // SAFETY: each exact getter is resolved within the product DSO that owns this request.

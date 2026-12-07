@@ -383,6 +383,11 @@ mod tests {
         static CURRENT: AtomicBool = AtomicBool::new(true);
         static ACCEPTED: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+        static REFUSE_OFFERS: AtomicBool = AtomicBool::new(false);
+        static REFUSALS: AtomicUsize = AtomicUsize::new(0);
+        static CLOSE_ON_OFFER: AtomicPtr<Frontend> = AtomicPtr::new(ptr::null_mut());
+        static CLOSED_WITH_ACTIVE_POLL: AtomicBool = AtomicBool::new(false);
+        static CANCELLED_PROOFS: AtomicUsize = AtomicUsize::new(0);
 
         fn take_accepted() -> Option<Box<PeerHandle>> {
             let peer = ACCEPTED.swap(ptr::null_mut(), Ordering::AcqRel);
@@ -409,16 +414,26 @@ mod tests {
             {
                 return -1;
             }
+            if REFUSE_OFFERS.load(Ordering::Acquire) {
+                REFUSALS.fetch_add(1, Ordering::Release);
+                return -1;
+            }
             if CANCEL_ON_OFFER.swap(false, Ordering::AcqRel) {
                 CURRENT.store(false, Ordering::Release);
             }
             // SAFETY: the admission callback supplies one writable proof slot.
             unsafe { proof.write(ptr::dangling_mut::<u8>().cast()) };
+            let closing = CLOSE_ON_OFFER.swap(ptr::null_mut(), Ordering::AcqRel);
+            // SAFETY: the host owns the frontend until the test has drained this poll.
+            if let Some(frontend) = unsafe { closing.as_ref() } {
+                CLOSED_WITH_ACTIVE_POLL.store(!frontend.close_ingress(), Ordering::Release);
+            }
             0
         }
 
         unsafe extern "C" fn complete(_: *mut c_void, peer: *mut c_void) -> i32 {
             if peer.is_null() {
+                CANCELLED_PROOFS.fetch_add(1, Ordering::Release);
                 return 0;
             }
             // A busy recipient cannot retain a second call. The frontend keeps ownership.
@@ -576,7 +591,8 @@ mod tests {
         // In either case the declined inbound wrapper must be destroyed by the frontend.
         drop(dial(&rows[0].id).1);
         completed(3);
-        let shared = &host.context.asl.as_ref().unwrap().shared;
+        let frontend = host.context.asl.as_ref().unwrap();
+        let shared = &frontend.shared;
         wait_for("declined peer remained registered", || {
             shared.lock().peers.entries.len() == 2
         });
@@ -687,6 +703,35 @@ mod tests {
         completed(5);
         drop(take_accepted().unwrap());
         drop(recovered);
+
+        let cancelled = CANCELLED_PROOFS.load(Ordering::Acquire);
+        REFUSE_OFFERS.store(true, Ordering::Release);
+        let (status, refused) = dial(&reopened[0].id);
+        REFUSE_OFFERS.store(false, Ordering::Release);
+        assert!(status == -1 && refused.is_none());
+        assert!(REFUSALS.load(Ordering::Acquire) > 0);
+        assert_eq!(CANCELLED_PROOFS.load(Ordering::Acquire), cancelled);
+
+        // Stop accepting new peers while this native poll still owns a Product receipt.
+        CLOSE_ON_OFFER.store(ptr::from_ref(frontend).cast_mut(), Ordering::Release);
+        let (status, retired) = dial(&reopened[0].id);
+        assert!(status == -1 && retired.is_none());
+        wait_for("shutdown did not drain the accepted offer", || {
+            CANCELLED_PROOFS.load(Ordering::Acquire) > cancelled && host.asl_quiescent()
+        });
+        assert!(CLOSED_WITH_ACTIVE_POLL.load(Ordering::Acquire));
+        assert_eq!(CANCELLED_PROOFS.load(Ordering::Acquire), cancelled + 1);
+        assert_eq!(COMPLETED.load(Ordering::Acquire), 5);
+        assert!(take_accepted().is_none());
+        assert!(shared.lock().peers.entries.is_empty());
+
+        host.open_asl();
+        let (status, outgoing) = dial(&reopened[0].id);
+        assert_eq!(status, 0);
+        let outgoing = outgoing.unwrap();
+        completed(6);
+        drop(take_accepted().unwrap());
+        drop(outgoing);
 
         finish(prepare(6, 7, &[], &[]), &[1, 2, 4]);
         let (status, retired) = dial(&reopened[0].id);

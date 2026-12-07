@@ -351,6 +351,47 @@ mod tests {
             assert!(first.is_null());
             assert_eq!(physical_refs(), 0);
             request.product = product;
+            if scenario == Scenario::Dormant {
+                for (rejected_request, status) in [
+                    (
+                        abi::rptadv_station_request_v1 {
+                            struct_size: size_of::<u32>() as u32,
+                            ..request
+                        },
+                        -1,
+                    ),
+                    (
+                        abi::rptadv_station_request_v1 {
+                            abi_version: 2,
+                            ..request
+                        },
+                        -2,
+                    ),
+                    (
+                        abi::rptadv_station_request_v1 {
+                            prepared: ptr::null(),
+                            ..request
+                        },
+                        -1,
+                    ),
+                    (
+                        abi::rptadv_station_request_v1 {
+                            candidate_identity: 0,
+                            ..request
+                        },
+                        -1,
+                    ),
+                ] {
+                    let mut rejected = ptr::dangling_mut();
+                    assert_eq!(
+                        ops.prepare.unwrap()(table.context, &rejected_request, &mut rejected),
+                        status
+                    );
+                    assert!(rejected.is_null());
+                    ops.release_plan.unwrap()(table.context, rejected);
+                    assert_eq!(physical_refs(), 0);
+                }
+            }
             assert_eq!(ops.prepare.unwrap()(table.context, &request, &mut first), 0);
             request.port_uuid = [39; 16];
             assert_eq!(
