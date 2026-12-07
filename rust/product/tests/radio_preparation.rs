@@ -213,7 +213,11 @@ fn released_remote_engine_admits_a_policy_and_preserves_the_prepared_owner_when_
     let api = RadioPreparationApi::open().unwrap();
     let mut current = None;
     station_with(&rows, |p| {
-        current = Some(api.prepare_station(p, "782").unwrap())
+        let diagnostic = format!("{:?}", p.remote);
+        assert!(diagnostic.contains("transport_option_count: 2"));
+        assert!(!diagnostic.contains("/optional #; device"));
+        assert!(!diagnostic.contains("a;b#"));
+        current = Some(api.prepare_station(p, "782").unwrap());
     });
     let current = current.unwrap();
     assert_eq!(current.remote_commands().unwrap().unwrap().prefix, "782");
