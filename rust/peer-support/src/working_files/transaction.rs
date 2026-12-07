@@ -844,6 +844,20 @@ mod tests {
                 .unwrap();
             assert!(!file.exists());
         }
+
+        let working = fixture.root.join(WORKING);
+        let offline = fixture.root.join("working-saved");
+        std::fs::rename(&working, &offline).unwrap();
+        assert_eq!(
+            guard.reconcile_file(&path, None, Some(&artifact), limit),
+            Err(InstallError::Store(CaptureError::Missing))
+        );
+        assert!(!working.exists());
+        std::fs::rename(offline, working).unwrap();
+        guard
+            .reconcile_file(&path, None, Some(&artifact), limit)
+            .unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), selected);
     }
 
     #[test]
@@ -864,6 +878,24 @@ mod tests {
         assert_eq!(
             std::fs::read(fixture.root.join(leaf)).unwrap(),
             b"independently published record"
+        );
+
+        let mut scratch = stage(&root, b"replacement").unwrap();
+        let name = fixture.root.join(scratch.name.as_str());
+        let leaf = Path::new("config.json");
+        let occupied = fixture.root.join(leaf);
+        // The replacement target became a directory after the stage was ready.
+        directory(&occupied);
+        write(&occupied.join("note"), b"operator notes");
+        assert_eq!(
+            publish(&mut scratch, &root, &root, leaf, false),
+            Err(InstallError::Io)
+        );
+        drop(scratch);
+        assert!(!name.exists());
+        assert_eq!(
+            std::fs::read(occupied.join("note")).unwrap(),
+            b"operator notes"
         );
     }
 
@@ -887,6 +919,16 @@ mod tests {
                 .is_err()
             );
             assert!(WorkingFiles::provision(&path, new_identity().unwrap()).is_err());
+
+            let note = path.join(marker(id)).join("note");
+            write(&note, b"operator notes");
+            assert!(matches!(
+                WorkingFiles::provision(&path, id),
+                Err(CaptureError::UnsafeFile)
+            ));
+            assert_eq!(std::fs::read(&note).unwrap(), b"operator notes");
+            std::fs::remove_file(note).unwrap();
+
             let resumed = WorkingFiles::provision(&path, id).unwrap();
             let guard = resumed.try_edit().unwrap();
             assert_eq!(guard.bootstrap_identity().unwrap(), Some(id));
@@ -980,7 +1022,8 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.root.join("initial");
         directory(&path);
-        let store = WorkingFiles::provision(&path, Uuid::nil()).unwrap();
+        let id = Uuid::nil();
+        let store = WorkingFiles::provision(&path, id).unwrap();
         let guard = store.try_edit().unwrap();
         assert_eq!(
             guard.replace_state_checked(None, b"selected", 64, || Ok(()), || Err(InstallError::Io)),
@@ -991,8 +1034,27 @@ mod tests {
             guard.replace_state(None, b"other", 64),
             Err(InstallError::Conflict)
         );
+        drop(guard);
+        drop(store);
+
+        let reopened = WorkingFiles::open(&path).unwrap();
+        let guard = reopened.try_edit().unwrap();
+        assert!(guard.bootstrap_identity().unwrap().is_none());
+        assert!(guard.has_bootstrap_marker(id).unwrap());
+        assert_eq!(
+            guard.confirm_state(&artifact_sha256(b"other"), id, 64, || {
+                panic!("a different selector must not be confirmed")
+            }),
+            Err(InstallError::Conflict)
+        );
+        assert!(guard.has_bootstrap_marker(id).unwrap());
+        assert_eq!(guard.read_state(64).unwrap().unwrap(), b"selected");
+
+        let expected = artifact_sha256(b"selected");
+        guard.confirm_state(&expected, id, 64, || Ok(())).unwrap();
+        assert!(!guard.has_bootstrap_marker(id).unwrap());
         guard
-            .replace_state(Some(&artifact_sha256(b"selected")), b"selected", 64)
+            .replace_state(Some(&expected), b"selected", 64)
             .unwrap();
     }
 }

@@ -618,6 +618,65 @@ fn complete_inventory_counts_directories_and_full_relative_paths() {
 }
 
 #[test]
+fn inventory_retries_when_files_or_directories_appear_during_discovery() {
+    use super::inventory::CatalogEntry;
+    use std::cell::Cell;
+
+    for (added, role) in [
+        ("ports/new.json", CatalogEntry::File),
+        ("ports/new", CatalogEntry::Directory),
+    ] {
+        let fixture = Fixture::new();
+        directory(&fixture.path("ports"));
+        write(&fixture.path("ports/current.json"), b"saved");
+        let store = fixture.open();
+        let guard = store.try_edit().unwrap();
+        let walks = Cell::new(0);
+        let catalog = |path: &Path| {
+            if path == Path::new("ports") {
+                walks.set(walks.get() + 1);
+                if walks.get() == 2 {
+                    // An external edit lands after the first capture, before the
+                    // second walk opens this directory.
+                    match role {
+                        CatalogEntry::File => write(&fixture.path(added), b"new"),
+                        CatalogEntry::Directory => directory(&fixture.path(added)),
+                    }
+                }
+                Some(CatalogEntry::Directory)
+            } else if path == Path::new("ports/current.json") {
+                Some(CatalogEntry::File)
+            } else {
+                (path == Path::new(added)).then_some(role)
+            }
+        };
+        assert_eq!(
+            guard.inventory(LIMITS, catalog).unwrap_err(),
+            CaptureError::Changed
+        );
+        let snapshot = guard.inventory(LIMITS, catalog).unwrap();
+        assert_eq!(
+            snapshot.file(Path::new("ports/current.json")),
+            Some(b"saved".as_slice())
+        );
+        match role {
+            CatalogEntry::File => {
+                assert_eq!(snapshot.file(Path::new(added)), Some(b"new".as_slice()))
+            }
+            CatalogEntry::Directory => {
+                assert!(
+                    snapshot
+                        .directories()
+                        .unwrap()
+                        .iter()
+                        .any(|path| path == Path::new(added))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn immutable_inventory_and_removal_respect_caller_bounds() {
     use super::immutable::{ArtifactLimits, InstallError, maintenance::ArtifactPath};
 
