@@ -443,6 +443,29 @@ mod maintenance_tests {
         );
     }
     #[test]
+    fn selector_rejects_a_store_alias_and_an_incomplete_reference_without_echoing_values() {
+        let input = selected();
+        let bytes = serde_json::to_vec(&input).unwrap();
+        let store = StatePointer::decode(&bytes).unwrap().value.store;
+        let alias = store.to_string().to_ascii_uppercase();
+        assert_ne!(alias, store.to_string());
+        assert_eq!(alias.parse::<ResourceId>().unwrap(), store);
+
+        let diagnostic = |field: &str, value: &str| {
+            let mut document = input.clone();
+            document[field] = json!(value);
+            StatePointer::decode(&serde_json::to_vec(&document).unwrap())
+                .err()
+                .expect("invalid selector")
+                .to_string()
+        };
+        let message = diagnostic("store_uuid", &alias);
+        let label = "offline recovery revision";
+        assert_eq!(diagnostic("desired", label), message);
+        assert!(!message.is_empty() && !message.contains(&alias) && !message.contains(label));
+    }
+
+    #[test]
     fn malformed_or_ambiguous_recovery_roots_cannot_default_to_empty() {
         for roots in [
             json!(null),
@@ -592,6 +615,16 @@ mod maintenance_tests {
         let encoded: Value =
             serde_json::from_slice(&journal.encode(2, path.len()).unwrap()).unwrap();
         assert_eq!(encoded, wire);
+
+        // Retiring empty directories consumes the directory quota even without file changes.
+        let mut empty = wire.clone();
+        empty["changes"] = json!([]);
+        empty["target_working_sha256"] = empty["source_working_sha256"].clone();
+        let retirement = decode(&empty, 2, rx.len()).unwrap().value;
+        let bytes = retirement.encode(2, rx.len()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), empty);
+        assert_eq!(retirement.encode(1, rx.len()), Err(InvalidState));
+        assert!(matches!(decode(&empty, 1, rx.len()), Err(InvalidState)));
 
         for (max_paths, max_path_bytes) in [(1, path.len()), (2, rx.len() - 1), (2, rx.len())] {
             assert!(matches!(
