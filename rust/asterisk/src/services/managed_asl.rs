@@ -501,12 +501,18 @@ mod policy_tests {
             row.jitter_max_ms = 100;
             row
         };
-        let prepare = |basis, attempt, row: &abi::rptadv_asl_account_v2| {
+        let prepare = |basis, attempt, rows: &[abi::rptadv_asl_account_v2]| {
             let mut token = ptr::null_mut();
             assert_eq!(
                 unsafe {
                     OPERATIONS.prepare.unwrap()(
-                        context, basis, attempt, row, 1, &admission, &mut token,
+                        context,
+                        basis,
+                        attempt,
+                        rows.as_ptr(),
+                        rows.len(),
+                        &admission,
+                        &mut token,
                     )
                 },
                 0
@@ -536,7 +542,7 @@ mod policy_tests {
         };
 
         let original = account(&incumbent, 1000, 1);
-        let first = prepare(0, 1, &original);
+        let first = prepare(0, 1, std::slice::from_ref(&original));
         assert_eq!(apply(first, &incumbent, true), 0);
         assert_eq!(finish(first, 2), 0);
         assert_eq!(finish(first, 4), 0);
@@ -555,8 +561,21 @@ mod policy_tests {
         drop(handoff);
         crate::fixture::host(|state| assert_eq!(state.channels, 1));
 
+        // One chan_iax2 owner cannot publish a second listener port for another station.
+        let mut other = account(&replacement, 1200, 2);
+        other.id.station_uuid = [3; 16];
+        other.id.account_uuid = [4; 16];
+        let incompatible = prepare(1, 2, &[account(&incumbent, 1000, 1), other]);
+        assert_eq!(finish(incompatible, 1), -1);
+        assert!(host.asl_incoming("1000").is_some());
+        assert!(host.asl_incoming("1200").is_none());
+        assert!(host.asl_incoming("01000").is_none());
+        assert_eq!(finish(incompatible, 3), 0);
+        assert_eq!(finish(incompatible, 4), 0);
+        crate::fixture::host(|state| assert_eq!(state.channels, 1));
+
         let next = account(&replacement, 1200, 2);
-        let failed = prepare(1, 2, &next);
+        let failed = prepare(1, 3, std::slice::from_ref(&next));
         assert_eq!(apply(failed, &replacement, false), -1);
         assert!(host.asl_incoming("1000").is_none());
         assert!(host.asl_incoming("1200").is_none());
@@ -566,7 +585,7 @@ mod policy_tests {
         assert!(host.asl_incoming("1200").is_none());
         crate::fixture::host(|state| assert_eq!(state.channels, 1));
 
-        let retry = prepare(1, 3, &next);
+        let retry = prepare(1, 4, std::slice::from_ref(&next));
         assert_eq!(apply(retry, &replacement, true), 0);
         assert_eq!(finish(retry, 2), 0);
         assert_eq!(step(retry, 4), 1);
@@ -600,23 +619,22 @@ mod policy_tests {
         selected: &abi::rptadv_asl_identity_v1,
         replacement: &UdpSocket,
     ) {
-        enum AfterNegotiation<'a> {
+        enum DialPermit<'a> {
             Keep,
-            Cancel,
+            CancelBeforeDial,
+            CancelAfterNegotiation,
             Retire(&'a HostServicesOwner, &'a Cell<Option<bool>>),
         }
 
         unsafe extern "C" fn current(context: *mut c_void) -> u32 {
             // SAFETY: the originate call synchronously borrows the retained permit.
-            let action = unsafe { &*context.cast::<AfterNegotiation<'_>>() };
-            let negotiated = crate::fixture::host(|state| !state.write_rates.is_empty());
-            if !negotiated {
-                return 1;
-            }
+            let action = unsafe { &*context.cast::<DialPermit<'_>>() };
             match action {
-                AfterNegotiation::Keep => 1,
-                AfterNegotiation::Cancel => 0,
-                AfterNegotiation::Retire(host, ready) => {
+                DialPermit::CancelBeforeDial => 0,
+                _ if !crate::fixture::host(|state| !state.write_rates.is_empty()) => 1,
+                DialPermit::Keep => 1,
+                DialPermit::CancelAfterNegotiation => 0,
+                DialPermit::Retire(host, ready) => {
                     ready.set(Some(host.close_asl_ingress()));
                     1
                 }
@@ -628,7 +646,7 @@ mod policy_tests {
             data: value.as_ptr(),
             length: value.len(),
         };
-        let dial = |id, action: &AfterNegotiation<'_>| {
+        let dial = |id, destination: &str, action: &DialPermit<'_>| {
             crate::fixture::host(|state| state.write_rates.clear());
             let mut raw = ptr::null_mut();
             // SAFETY: the call borrows live identity, route and callback state synchronously.
@@ -637,7 +655,7 @@ mod policy_tests {
                     host.descriptor().context,
                     id,
                     bytes("2000"),
-                    bytes(&endpoint),
+                    bytes(destination),
                     960,
                     Some(current),
                     ptr::from_ref(action).cast_mut().cast(),
@@ -658,20 +676,31 @@ mod policy_tests {
             state.dial_target = Some((format!("radio@{endpoint}/2000"), "1200".into()));
             state.native = 3;
         });
-        refused(dial(previous, &AfterNegotiation::Keep));
+        // A directory host without a resolved port cannot reserve a native channel.
+        for unresolved in ["127.0.0.1", "127.0.0.1:0"] {
+            refused(dial(selected, unresolved, &DialPermit::Keep));
+            crate::fixture::host(|state| assert!(state.write_rates.is_empty()));
+        }
+        refused(dial(selected, &endpoint, &DialPermit::CancelBeforeDial));
+        crate::fixture::host(|state| assert!(state.write_rates.is_empty()));
+        refused(dial(previous, &endpoint, &DialPermit::Keep));
         crate::fixture::host(|state| {
             assert!(state.write_rates.is_empty());
             state.failure = 20;
         });
-        refused(dial(selected, &AfterNegotiation::Keep));
+        refused(dial(selected, &endpoint, &DialPermit::Keep));
         crate::fixture::host(|state| {
             assert!(state.write_rates.is_empty());
             state.failure = 0;
         });
-        refused(dial(selected, &AfterNegotiation::Cancel));
+        refused(dial(
+            selected,
+            &endpoint,
+            &DialPermit::CancelAfterNegotiation,
+        ));
         crate::fixture::host(|state| assert_eq!(state.write_rates.len(), 1));
 
-        let (code, peer) = dial(selected, &AfterNegotiation::Keep);
+        let (code, peer) = dial(selected, &endpoint, &DialPermit::Keep);
         assert_eq!(code, 0);
         let peer = peer.unwrap();
         let PeerHandle::Iax(call) = peer.as_ref() else {
@@ -685,10 +714,16 @@ mod policy_tests {
         drop(peer);
         crate::fixture::host(|state| state.clean());
 
+        let held = host.asl_incoming("1200").unwrap();
         let ready = Cell::new(None);
-        refused(dial(selected, &AfterNegotiation::Retire(host, &ready)));
+        refused(dial(selected, &endpoint, &DialPermit::Retire(host, &ready)));
         assert_eq!(ready.get(), Some(false));
         assert!(host.asl_incoming("1200").is_none());
+        assert!(
+            !host.close_asl_ingress(),
+            "the other handoff still owns ingress"
+        );
+        drop(held);
         let until = Instant::now() + Duration::from_secs(5);
         while !host.close_asl_ingress() {
             assert!(
