@@ -2824,6 +2824,98 @@ fn callback_group_selection_republishes_topology_immediately() {
 }
 
 #[test]
+fn scheduled_group_hold_detaches_only_the_live_reader_and_keeps_retirement_reserved() {
+    use super::super::link_schedule::RouteSpec;
+
+    let local = "524950";
+    let members = ["3000", "4000"];
+    let routes = members
+        .into_iter()
+        .enumerate()
+        .map(|(priority, remote)| RouteSpec {
+            local: local.into(),
+            remote: remote.into(),
+            permanent: true,
+            group_label: Some("network".into()),
+            group_name: Some("Network".into()),
+            group_priority: Some(priority),
+        })
+        .collect();
+    let schedule = LinkScheduler::new(1, routes, vec![], None).unwrap();
+    let mut links = NodeLinkControl::new(
+        local,
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        Some(schedule),
+    )
+    .unwrap();
+    let mut host = NodeHost::new(generation(1));
+    let (control, _, _) = host.split();
+
+    for remote in members {
+        let LinkEffect::Connect(attempt) = links.next_scheduled(control.work().unwrap()).unwrap()
+        else {
+            panic!("permanent group dial");
+        };
+        assert_eq!(attempt.remote(), remote);
+        assert_eq!(
+            links.finish_connect_at(attempt, true, 1, None, |_| None),
+            Ok(true)
+        );
+    }
+
+    links.ended("3000");
+    let held = std::collections::BTreeSet::from(["network"]);
+    assert!(
+        links
+            .schedule
+            .as_mut()
+            .unwrap()
+            .event_groups(1, local, &held)
+    );
+    assert!(matches!(
+        links.next_scheduled(control.work().unwrap()),
+        Some(LinkEffect::None)
+    ));
+    assert!(matches!(
+        links.next_scheduled(control.work().unwrap()),
+        Some(LinkEffect::Detach(names)) if names == ["4000"]
+    ));
+    assert!(links.next_scheduled(control.work().unwrap()).is_none());
+    let retiring = links.manager().snapshot();
+    assert_eq!(retiring.len(), 2);
+    assert!(retiring.iter().all(|peer| peer.ended && !peer.permanent));
+
+    for remote in members {
+        assert!(links.manager().reaches(remote, true));
+        links.reclaimed(remote, 2);
+        assert!(!links.manager().reaches(remote, true));
+    }
+    assert!(links.take_retry(2, control.work().unwrap()).is_none());
+    assert!(links.next_scheduled(control.work().unwrap()).is_none());
+
+    assert!(
+        links
+            .schedule
+            .as_mut()
+            .unwrap()
+            .event_groups(1, local, &Default::default())
+    );
+    for remote in members {
+        let LinkEffect::Connect(attempt) = links.next_scheduled(control.work().unwrap()).unwrap()
+        else {
+            panic!("released group must admit a fresh dial");
+        };
+        assert_eq!(attempt.remote(), remote);
+        assert_eq!(
+            links.finish_connect_at(attempt, true, 3, None, |_| None),
+            Ok(true)
+        );
+    }
+    assert!(links.next_scheduled(control.work().unwrap()).is_none());
+}
+
+#[test]
 fn incoming_and_remote_selection_use_current_deny_first_policy() {
     let mut host = NodeHost::new(generation(1));
     let (control, _, _) = host.split();

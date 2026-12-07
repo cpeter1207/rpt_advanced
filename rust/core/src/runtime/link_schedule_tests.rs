@@ -1135,30 +1135,61 @@ fn changed_permanence_is_a_different_route_identity() {
 }
 
 #[test]
-fn event_replacement_invalidates_inflight_attach_and_preserves_operator_hold() {
-    let routes = vec![RouteSpec {
-        local: "524950".into(),
-        remote: "2000".into(),
+fn event_and_operator_holds_keep_other_local_link_reservations_current() {
+    let first = "524950";
+    let second = "524951";
+    let route = |local: &str, remote: &str, grouped: bool| RouteSpec {
+        local: local.into(),
+        remote: remote.into(),
         permanent: true,
-        group_label: Some("net".into()),
+        group_label: grouped.then(|| "net".into()),
         group_name: None,
-        group_priority: Some(0),
-    }];
+        group_priority: grouped.then_some(0),
+    };
+    let routes = vec![
+        route(first, "2000", true),
+        route(second, "3000", true),
+        route(first, "4000", false),
+    ];
     let mut links = LinkScheduler::new(1, routes, vec![], None).unwrap();
-    let pending = links.next_operation().unwrap();
+    let first_group = links.next_operation().unwrap();
+    let second_group = links.next_operation().unwrap();
+    let ungrouped = links.next_operation().unwrap();
+    assert_eq!(first_group.remote(), "2000");
+    assert_eq!(second_group.remote(), "3000");
+    assert_eq!(ungrouped.remote(), "4000");
+    assert!(links.suppresses_member_notice("2000", true));
+    assert!(!links.suppresses_member_notice("4000", true));
+
     let held = std::collections::BTreeSet::from(["net"]);
-    assert!(links.event_groups(1, "524950", &held));
-    assert!(!links.current(&pending));
+    assert!(links.event_groups(1, first, &held));
+    assert!(!links.current(&first_group));
+    assert!(links.current(&second_group));
+    assert!(links.current(&ungrouped));
     links.tick(civil(10, 1), 0, 0, |_| None, |_| false);
     assert!(links.next_operation().is_none());
-    links.pause("524950");
-    assert!(!links.event_groups(2, "524950", &Default::default()));
-    assert!(links.event_groups(1, "524950", &Default::default()));
+
+    links.pause(first);
+    assert!(!links.current(&ungrouped));
+    assert!(links.current(&second_group));
+    assert!(!links.suppresses_member_notice("2000", false));
+    assert!(links.suppresses_member_notice("3000", false));
+    assert!(!links.event_groups(2, first, &Default::default()));
+    assert!(links.event_groups(1, first, &Default::default()));
+    links.resume(second);
     assert!(links.next_operation().is_none());
-    links.resume("524950");
-    let new = links.next_operation().unwrap();
-    assert!(!links.complete(&pending, true));
-    assert!(links.current(&new));
+    assert!(links.current(&second_group));
+
+    links.resume(first);
+    let new_group = links.next_operation().unwrap();
+    let new_ungrouped = links.next_operation().unwrap();
+    assert_eq!(new_group.remote(), first_group.remote());
+    assert_eq!(new_ungrouped.remote(), ungrouped.remote());
+    assert!(!links.complete(&first_group, true));
+    assert!(!links.complete(&ungrouped, true));
+    assert!(links.current(&new_group));
+    assert!(links.current(&new_ungrouped));
+    assert!(links.current(&second_group));
 }
 
 #[test]
