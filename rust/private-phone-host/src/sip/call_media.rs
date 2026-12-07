@@ -1345,6 +1345,100 @@ mod progress_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn short_pcmu_gap_keeps_its_successor_until_prefix_credit_finishes() {
+        unsafe extern "C" fn gap(context: *mut std::ffi::c_void, _: u64, frames: u32) -> u32 {
+            // SAFETY: The sink lends this capture context only for this call.
+            let capture = unsafe { &mut *context.cast::<SourceCapture>() };
+            let accepted = capture.credit.min(frames as usize) as u32;
+            capture.gaps += accepted;
+            accepted
+        }
+
+        async fn due(media: &mut Media, sink: &mut abi::rptadv_peer_source_sink_v1) -> u32 {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                sink.reference_now_ns = crate::frontend::monotonic_ns();
+                let (result, state, progress) = read_source(media, 0, sink);
+                assert_eq!((result, state), (Ok(()), 1));
+                if progress != 0 {
+                    return progress;
+                }
+                assert!(Instant::now() < deadline, "PCMU playout did not advance");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture uses the released jitter provider.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (peer, mut media) = pcmu_source(&catalog, jitter).await;
+        let local = media.endpoint.local_addr().unwrap();
+        let mut wire = [0x99; 172];
+        wire[..2].copy_from_slice(&[0x80, 0]);
+        wire[8..12].copy_from_slice(&74u32.to_be_bytes());
+        // Return an overlapping packet, then a short gap and its exact successor.
+        // This is the same signed-offset geometry tested by the native jitter adapter.
+        for (seq, timestamp, frames) in [(1u16, 1000u32, 80), (2, 1040, 160), (3, 1240, 120)] {
+            assert_eq!(
+                media.codec.inspect(&wire[12..12 + frames]),
+                Ok(frames as u32)
+            );
+            wire[2..4].copy_from_slice(&seq.to_be_bytes());
+            wire[4..8].copy_from_slice(&timestamp.to_be_bytes());
+            assert_eq!(
+                peer.send_to(&wire[..12 + frames], local).unwrap(),
+                12 + frames
+            );
+        }
+
+        let mut capture = SourceCapture {
+            credit: usize::MAX,
+            ..Default::default()
+        };
+        let mut sink = capture.sink();
+        sink.gap = Some(gap);
+        assert_eq!(due(&mut media, &mut sink).await, 1);
+        assert_eq!(due(&mut media, &mut sink).await, 1);
+        let [first, overlapping] = capture.audio.as_slice() else {
+            panic!("expected the two original PCM offers");
+        };
+        let start = first.start;
+        assert_eq!((start as u32, first.frames), (1000, 80));
+        assert_eq!((overlapping.start, overlapping.frames), (start + 80, 120));
+        assert!(first.original && overlapping.original);
+        assert_eq!(capture.gaps, 0);
+
+        capture.credit = 20;
+        assert_eq!(due(&mut media, &mut sink).await, 2);
+        assert!(matches!(
+            media.pending,
+            Some(Pending::Audio { prefix: 20, .. })
+        ));
+        assert_eq!(media.emitted_end, Some(start + 220));
+        assert_eq!(due(&mut media, &mut sink).await, 1);
+        assert!(matches!(
+            media.pending,
+            Some(Pending::Audio { prefix: 0, .. })
+        ));
+        assert_eq!(media.emitted_end, Some(start + 240));
+        assert_eq!(
+            capture.audio.iter().filter(|offer| offer.original).count(),
+            2
+        );
+        let observed = media.observe().unwrap();
+        assert_eq!(observed.native_plc_frames + observed.fallback_frames, 40);
+
+        capture.credit = usize::MAX;
+        assert_eq!(due(&mut media, &mut sink).await, 1);
+        let successor = capture.audio.last().unwrap();
+        assert!(successor.original && successor.audible);
+        assert_eq!((successor.start, successor.frames), (start + 240, 120));
+        assert_eq!(media.emitted_end, Some(start + 360));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn partial_ilbc_loss_keeps_its_gap_until_the_consumer_accepts_it() {
         #[derive(Default)]
         struct Capture {
