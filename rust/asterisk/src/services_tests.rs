@@ -1,6 +1,6 @@
 use super::*;
 use crate::fixture::{host, reset};
-use std::mem::size_of_val;
+use std::{cell::Cell, mem::size_of_val};
 
 const DIRECT_ACK_MISSING: u8 = 41;
 const DIRECT_ACK_WRONG: u8 = 42;
@@ -16,6 +16,13 @@ const REMOTE_ACK_MISSING: u8 = 51;
 const REMOTE_FAILED: u8 = 52;
 const FEEDBACK_ACK_MISSING: u8 = 60;
 const FEEDBACK_ACK_WRONG: u8 = 61;
+const REMOTE_TICKET_EMPTY: u8 = 62;
+const REMOTE_TICKET_WITHOUT_CONTEXT: u8 = 63;
+const REMOTE_TICKET_WITHOUT_TAKE: u8 = 64;
+
+thread_local! {
+    static PARTIAL_TICKET_DROPS: Cell<u8> = const { Cell::new(0) };
+}
 
 #[test]
 fn feedback_binding_requires_public_channel_ack_and_preserves_legacy_ownership() {
@@ -223,6 +230,24 @@ fn remote_submit_validates_borrows_and_transfers_the_owned_ticket() {
         );
         assert!(output.context.is_null());
         assert!(output.source.is_none() && output.take.is_none() && output.destroy.is_none());
+        PARTIAL_TICKET_DROPS.with(|drops| drops.set(0));
+        for (failure, releases) in [
+            (REMOTE_TICKET_EMPTY, 0),
+            (REMOTE_TICKET_WITHOUT_CONTEXT, 0),
+            (REMOTE_TICKET_WITHOUT_TAKE, 1),
+        ] {
+            host(|state| state.failure = failure);
+            assert_eq!(
+                radio_remote_submit(null, radio, &operation, 3, &mut output),
+                -7
+            );
+            assert_eq!(output.struct_size, 0);
+            assert!(output.context.is_null());
+            assert!(output.source.is_none() && output.take.is_none() && output.destroy.is_none());
+            assert_eq!(PARTIAL_TICKET_DROPS.with(Cell::get), releases);
+            assert_eq!(host(|state| state.channels), 1);
+        }
+
         host(|state| state.failure = 0);
         assert_eq!(
             radio_remote_submit(null, radio, &operation, 3, &mut output),
@@ -427,6 +452,14 @@ unsafe extern "C" fn remote_ticket_destroy(context: *mut c_void) {
     unsafe { drop(Box::from_raw(context.cast::<u32>())) };
 }
 
+unsafe extern "C" fn partial_remote_ticket_destroy(context: *mut c_void) {
+    PARTIAL_TICKET_DROPS.with(|drops| drops.set(drops.get() + 1));
+    if !context.is_null() {
+        // SAFETY: only the incomplete transfer with an owned box supplies a context.
+        unsafe { remote_ticket_destroy(context) };
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ast_channel_setoption(
     channel: *mut ffi::ast_channel,
@@ -518,13 +551,27 @@ unsafe extern "C" fn ast_channel_setoption(
                 if failure == REMOTE_FAILED {
                     return -123;
                 }
+                if failure == REMOTE_TICKET_EMPTY {
+                    return 0;
+                }
+                let context = if failure == REMOTE_TICKET_WITHOUT_CONTEXT {
+                    ptr::null_mut()
+                } else {
+                    Box::into_raw(Box::new(0_u32)).cast()
+                };
+                let destroy: unsafe extern "C" fn(*mut c_void) = match failure {
+                    REMOTE_TICKET_WITHOUT_CONTEXT | REMOTE_TICKET_WITHOUT_TAKE => {
+                        partial_remote_ticket_destroy
+                    }
+                    _ => remote_ticket_destroy,
+                };
                 request.ticket = ffi::UrpRemoteTicket {
                     struct_size: size_of::<ffi::UrpRemoteTicket>() as u32,
                     abi_version: 1,
-                    context: Box::into_raw(Box::new(0_u32)).cast(),
+                    context,
                     source: Some(remote_ticket_source),
-                    take: Some(remote_ticket_take),
-                    destroy: Some(remote_ticket_destroy),
+                    take: (failure != REMOTE_TICKET_WITHOUT_TAKE).then_some(remote_ticket_take),
+                    destroy: Some(destroy),
                 };
                 0
             }
