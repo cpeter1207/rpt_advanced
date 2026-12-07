@@ -661,6 +661,30 @@ mod tests {
             let context = table.context;
             let bind = table.radio_metadata_bind.unwrap();
             let control = table.radio_control.unwrap();
+            let expected = receive_policy(table, radio);
+            let mut policy = receive_policy_request();
+            policy.command.value = -1;
+            policy.command.flags = u32::MAX;
+            let mut short = policy;
+            short.command.struct_size -= 4;
+            let mut old = policy;
+            old.command.abi_version += 1;
+            let mut different_command = policy;
+            different_command.command.command = 0;
+            let mut scoped = policy;
+            scoped.command.target = 1;
+            for mut invalid in [short, old, different_command, scoped] {
+                assert_eq!(
+                    control(context, radio, &mut invalid, None, ptr::null_mut()),
+                    -1
+                );
+                assert_eq!(
+                    (invalid.command.value, invalid.command.flags),
+                    (-1, u32::MAX)
+                );
+            }
+            assert_eq!(receive_policy(table, radio), expected);
+
             let mut processing: abi::rptadv_radio_control_v1 = std::mem::zeroed();
             processing.struct_size = size_of_val(&processing) as u32;
             processing.abi_version = 1;
@@ -757,13 +781,27 @@ mod tests {
         binding.port.abi_version = abi::URP_RADIO_FEEDBACK_ABI_VERSION;
         binding.port.publish = Some(publish);
 
+        assert_eq!(invoke(dormant, ptr::null_mut()), -1);
+        let mut short_header = binding;
+        short_header.request.struct_size = size_of::<[u32; 2]>() as u32;
+        let mut old_header = binding;
+        old_header.request.abi_version += 1;
         let mut short = binding;
         short.request.struct_size -= 4;
         let mut reserved = binding;
         reserved.reserved = 1;
+        let mut short_port = binding;
+        short_port.port.struct_size -= 4;
         let mut old_port = binding;
         old_port.port.abi_version += 1;
-        for mut invalid in [short, reserved, old_port] {
+        for mut invalid in [
+            short_header,
+            old_header,
+            short,
+            reserved,
+            short_port,
+            old_port,
+        ] {
             assert_eq!(invoke(dormant, ptr::from_mut(&mut invalid).cast()), -1);
             assert_eq!(invalid.accepted_abi_version, 0);
         }
@@ -801,19 +839,25 @@ mod tests {
         assert_eq!(status.accepted_abi_version, 1);
     }
 
+    fn receive_policy_request() -> abi::rptadv_radio_control_v1 {
+        // SAFETY: this control record contains only scalar fields.
+        let mut cmd: abi::rptadv_radio_control_v1 = unsafe { std::mem::zeroed() };
+        cmd.struct_size = size_of_val(&cmd) as u32;
+        cmd.abi_version = 1;
+        cmd.operation = 7;
+        cmd.command.struct_size = size_of_val(&cmd.command) as u32;
+        cmd.command.abi_version = 1;
+        cmd.command.command = abi::URP_AST_COMMAND_GET_RECEIVE_POLICY;
+        cmd
+    }
+
     unsafe fn receive_policy(
         table: &abi::rptadv_host_services_v11,
         radio: *mut c_void,
     ) -> (i64, u32) {
         // SAFETY: the fixture owns the retained radio and complete writable control record.
         unsafe {
-            let mut cmd: abi::rptadv_radio_control_v1 = std::mem::zeroed();
-            cmd.struct_size = size_of_val(&cmd) as u32;
-            cmd.abi_version = 1;
-            cmd.operation = 7;
-            cmd.command.struct_size = size_of_val(&cmd.command) as u32;
-            cmd.command.abi_version = 1;
-            cmd.command.command = abi::URP_AST_COMMAND_GET_RECEIVE_POLICY;
+            let mut cmd = receive_policy_request();
             assert_eq!(
                 table.radio_control.unwrap()(table.context, radio, &mut cmd, None, ptr::null_mut()),
                 0
