@@ -853,6 +853,17 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     );
                     return;
                 }
+                let spare = json!({"key":"spare","configuration":{
+                    "name":"Spare","inherit_from":"site","enabled":false
+                }});
+                let ports_before = client.get(PORTS);
+                let held = client.edit("POST", PORTS, Some(&spare));
+                assert_eq!(
+                    (held.code, held.body["error"].as_str()),
+                    (409, Some("conflict"))
+                );
+                assert_eq!(client.etag(PORTS), ports_before.headers["etag"]);
+
                 manual(true);
                 let fixed = operation(
                     client,
@@ -867,6 +878,28 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 sample("confirmed recovery retains manual B inhibit", 3, 0);
                 manual(false);
                 sample("manual release after confirmed recovery", 3, 3);
+
+                let created = edit(client, "POST", PORTS, spare.clone());
+                let member = client.get(&created.headers["location"]);
+                assert_eq!(member.code, 200);
+                assert_eq!(member.body["id"], created.body["created"]);
+                assert_eq!(member.body["configuration"]["enabled"], false);
+                let ports_after = client.get(PORTS);
+                let mut expected = ports_before.body["configuration"]["members"]
+                    .as_array()
+                    .unwrap()
+                    .clone();
+                expected.push(created.body["created"].clone());
+                assert_eq!(
+                    ports_after.body["configuration"]["members"],
+                    json!(expected)
+                );
+                let duplicate = client.edit("POST", PORTS, Some(&spare));
+                assert_eq!(
+                    (duplicate.code, duplicate.body["error"].as_str()),
+                    (409, Some("conflict"))
+                );
+                assert_eq!(client.etag(PORTS), ports_after.headers["etag"]);
                 return;
             }
             if matches!(case, "native-remove" | "native-disable") {
