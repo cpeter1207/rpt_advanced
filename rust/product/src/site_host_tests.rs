@@ -208,7 +208,7 @@ fn site_host_alarm_actions_do_not_wait_for_full_telemetry_queue() {
     for now_ms in 10..14 {
         let clock = RuntimeClock { now_ms, ..clock() };
         host.pump(clock).unwrap();
-        operations.extend(host.take_site_links());
+        assert!(host.take_site_links().is_empty());
         if let Some((effect, receipt)) = host.runtime.advance_commands(LOCAL, clock).unwrap() {
             operations.push((LOCAL.to_owned(), effect));
             receipt.settle(true);

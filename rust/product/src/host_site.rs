@@ -512,14 +512,7 @@ impl Host {
                     let result = self
                         .runtime
                         .equipment_macro(radio, &name, permit, clock)
-                        .and_then(|effect| {
-                            if matches!(effect, LinkEffect::Connect(_)) {
-                                self.site_delivery.links.push((radio.to_owned(), effect));
-                                Ok(())
-                            } else {
-                                self.immediate(radio, effect, clock)
-                            }
-                        })
+                        .map(|_| ())
                         .map_err(|_| SiteError::Unavailable);
                     (name, result)
                 }

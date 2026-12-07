@@ -559,12 +559,15 @@ fn webrtc_peer(status: &WebRtcObservation, receive: Receive, keyed: Option<bool>
     }
 }
 
-fn peer_id(identity: &PeerIdentity) -> Option<String> {
-    Some(format!(
+/// Format the numeric identity returned by the network operator-alias parser.
+fn numeric_peer_id(identity: &PeerIdentity) -> String {
+    format!(
         "{}:{}",
         protocol_label(identity.protocol()),
-        identity.node()?
-    ))
+        identity
+            .node()
+            .expect("operator alias identifies a numeric peer")
+    )
 }
 
 impl Host {
@@ -592,7 +595,7 @@ impl Host {
         let Some(work) = node.command_work() else {
             return;
         };
-        let Some(id) = peer_id(&identity) else { return };
+        let id = numeric_peer_id(&identity);
         let logical = node
             .links()
             .manager()
@@ -647,9 +650,7 @@ impl Host {
             let Some(work) = node.command_work() else {
                 continue;
             };
-            let Some(id) = peer_id(&identity) else {
-                continue;
-            };
+            let id = numeric_peer_id(&identity);
             let logical = node
                 .links()
                 .manager()
@@ -742,14 +743,13 @@ impl Host {
             local.parse(),
             PeerIdentity::from_operator(remote),
             self.handoff_owner(local),
-        ) && let Some(id) = peer_id(&identity)
-        {
+        ) {
             self.status_edges.push(Edge {
                 port,
                 generation,
                 at_ms,
                 payload: Payload::Peer {
-                    id,
+                    id: numeric_peer_id(&identity),
                     connection,
                     kind: "link.disconnected",
                     value: None,
@@ -911,7 +911,7 @@ mod tests {
         assert_eq!(retry.direction, Some("outgoing"));
         assert_eq!(retry.permanent, Some(true));
         assert!(retry.connection.is_none() && retry.media.is_none());
-        assert_eq!(peer_id(&peer).as_deref(), Some("echolink:9999"));
+        assert_eq!(numeric_peer_id(&peer), "echolink:9999");
 
         logical.paused = true;
         logical.mode = Mode::LOCAL_MONITOR;

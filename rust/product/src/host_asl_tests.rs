@@ -8,6 +8,74 @@ use crate::{
 };
 use rpt_advanced_core::{audio::LinkAudioQueue, config::LinkLookupMethod, link::Mode};
 
+#[test]
+fn managed_asl_callbacks_require_the_exact_published_account_identity() {
+    use abi::rptadv_asl_identity_v1 as Identity;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = crate::host::tests::host();
+    let account = host.asl.observations().next().unwrap();
+    let identity = account.identity();
+    let station = account.station;
+    let mut other_station = identity.station_uuid;
+    other_station[0] ^= 1;
+    let mut other_account = identity.account_uuid;
+    other_account[0] ^= 1;
+    for (field, other) in [
+        (
+            "station",
+            Identity {
+                station_uuid: other_station,
+                ..identity
+            },
+        ),
+        (
+            "account",
+            Identity {
+                account_uuid: other_account,
+                ..identity
+            },
+        ),
+        (
+            "generation",
+            Identity {
+                generation: identity.generation + 1,
+                ..identity
+            },
+        ),
+        (
+            "wire number",
+            Identity {
+                wire: identity.wire + 1,
+                ..identity
+            },
+        ),
+        (
+            "port",
+            Identity {
+                udp_port: identity.udp_port + 1,
+                ..identity
+            },
+        ),
+        (
+            "reserved bits",
+            Identity {
+                reserved: 1,
+                ..identity
+            },
+        ),
+    ] {
+        assert!(
+            matches!(host.asl_identity(&other), Err(RuntimeError::Rejected)),
+            "mismatched {field} must not select the account"
+        );
+    }
+    assert_eq!(host.asl_identity(&identity).unwrap().station, station);
+    assert!(host.fixture_stop(20));
+}
+
 // Model the checked native FINISH rule for a retained authority. It can see
 // retirement only once the exact real media registration receives stop.
 unsafe extern "C" fn prepare(
