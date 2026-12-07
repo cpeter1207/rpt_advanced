@@ -352,11 +352,6 @@ impl ModularCandidate<'_> {
         let registry = self.registry();
         let site = ResourceScope::Site(registry.site_id());
         let scope = commands.scope;
-        if scope != site
-            && !matches!(scope,ResourceScope::Port(port) if self.port_metadata(port).is_some())
-        {
-            return Err(EventError::Relationship);
-        }
         let port_key = match scope {
             ResourceScope::Port(id) => Some(
                 registry
@@ -366,7 +361,8 @@ impl ModularCandidate<'_> {
                     .0
                     .clone(),
             ),
-            ResourceScope::Site(_) => None,
+            ResourceScope::Site(_) if scope == site => None,
+            ResourceScope::Site(_) => return Err(EventError::Relationship),
         };
         let mut result = ScopedEvents {
             owner: scope,

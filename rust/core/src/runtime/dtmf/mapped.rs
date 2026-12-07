@@ -189,3 +189,54 @@ impl MappedCollector {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::resources::PortKey, link::PeerSignals};
+
+    #[test]
+    fn mapped_receipts_distinguish_the_owner_generation_source_and_digits() {
+        let language = Arc::new(CommandLanguage::standard());
+        let profile = || {
+            Arc::new(CommandProfile {
+                owner: ResourceScope::Port("00000000-0000-4000-8000-000000000001".parse().unwrap()),
+                public_key: PortKey::new("repeater"),
+                network_node: None,
+                route_generation: None,
+                language: Arc::clone(&language),
+            })
+        };
+        let collect = |profile, generation, digits: &str| {
+            let mut collector = MappedCollector::new(profile, generation);
+            for digit in digits.chars() {
+                assert!(
+                    collector
+                        .feed(DigitEvent::Digit { digit, now_ms: 0 }, true)
+                        .is_none()
+                );
+            }
+            let Some(DigitOutcome::Mapped(input)) =
+                collector.feed(DigitEvent::Unkey { now_ms: 1 }, true)
+            else {
+                panic!("expected a complete link request");
+            };
+            input
+        };
+
+        let first_profile = profile();
+        let input = collect(Arc::clone(&first_profile), 1, "*3506315");
+        assert_eq!(input, input.clone());
+        assert_eq!(input, collect(Arc::clone(&first_profile), 1, "*3506315"));
+        assert_ne!(input, collect(profile(), 1, "*3506315"));
+        assert_ne!(input, collect(Arc::clone(&first_profile), 2, "*3506315"));
+        assert_ne!(input, collect(first_profile, 1, "*3506310"));
+
+        let mut peer = input.clone();
+        peer.connection = Some(("2000".into(), PeerSignals::new().reply_target()));
+        assert_ne!(input, peer);
+        let debug = format!("{input:?}");
+        assert!(debug.contains("MappedInput") && debug.contains("owner"));
+        assert!(!debug.contains("506315"));
+    }
+}

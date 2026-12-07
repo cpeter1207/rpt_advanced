@@ -480,6 +480,46 @@ fn named_registry_entries_require_their_declared_slot_kind_owner_and_unique_iden
 }
 
 #[test]
+fn event_profiles_require_the_command_scope_to_belong_to_the_current_candidate() {
+    use crate::config::resources::events::EventError;
+
+    let registered = registry(&[]);
+    let captures = metadata(SITE_JSON);
+    let previous = ModularCandidate::assemble(&registered, &captures).unwrap();
+
+    let new_site = ResourceScope::Site(id(SECTION));
+    let empty = ResourceRegistry::new(new_site.id(), &[], &[]).unwrap();
+    let mut document: Value = serde_json::from_slice(SITE_JSON).unwrap();
+    document["id"] = json!(SECTION);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let current =
+        ModularCandidate::assemble(&empty, &[capture(new_site.metadata_binding(), &bytes)])
+            .unwrap();
+
+    for (scope, expected_key) in [
+        (site(), None),
+        (first(), Some(FIRST_KEY)),
+        (ResourceScope::Port(id(SECOND)), Some(SECOND_KEY)),
+    ] {
+        let commands = previous.command_language(scope).unwrap();
+        let events = previous.event_profiles(&commands, None).unwrap();
+        assert_eq!(events.port_key.as_ref().map(PortKey::as_str), expected_key);
+        assert!(matches!(
+            current.event_profiles(&commands, None),
+            Err(EventError::Relationship)
+        ));
+    }
+    let commands = current.command_language(new_site).unwrap();
+    assert!(
+        current
+            .event_profiles(&commands, None)
+            .unwrap()
+            .port_key
+            .is_none()
+    );
+}
+
+#[test]
 fn mailbox_inheritance_requires_the_current_registered_scope() {
     let site_mailbox = binding(SECTION, site(), ResourceKind::Mailbox);
     let port_mailbox = binding(OTHER_SECTION, first(), ResourceKind::Mailbox);

@@ -8959,7 +8959,17 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
             }
         }
     }
-    for shutdown in [true, false] {
+    enum Shutdown {
+        DuringCommit,
+        AfterReverseFailure,
+        None,
+    }
+
+    for shutdown in [
+        Shutdown::DuringCommit,
+        Shutdown::AfterReverseFailure,
+        Shutdown::None,
+    ] {
         let state = Arc::new(Mutex::new(Progress::default()));
         let device = |_: &str, _: &ResolvedNodeSettings| {
             Ok(Box::new(Pending(state.clone())) as Box<dyn DeviceHandoff>)
@@ -9009,6 +9019,29 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
         assert_eq!(runtime.poll_reload(clock()), Ok(false));
         assert_eq!(runtime.revision(), previous);
         assert!(state.lock().unwrap().attempts.contains(&"commit"));
+        if matches!(shutdown, Shutdown::DuringCommit) {
+            let adapter_candidate = adapter(PORT, runtime.settings(PORT).unwrap()).unwrap();
+            let now = clock().now_ms;
+            assert_eq!(
+                runtime.replace_adapter(PORT, adapter_candidate, now),
+                Err(RuntimeError::Busy)
+            );
+            state.lock().unwrap().attempts.clear();
+            assert!(!runtime.stop(now));
+            assert!(runtime.reload_pending());
+            assert_eq!(runtime.revision(), previous);
+            assert_eq!(state.lock().unwrap().attempts, ["quiesce"]);
+
+            state.lock().unwrap().drained = true;
+            assert!(runtime.stop(now + 1));
+            assert!(!runtime.reload_pending());
+            assert_eq!(runtime.revision(), previous);
+            assert_eq!(
+                state.lock().unwrap().attempts,
+                ["quiesce", "quiesce", "close"]
+            );
+            continue;
+        }
         state.lock().unwrap().finish = true;
         assert_eq!(runtime.poll_reload(clock()), Ok(true));
         assert!(runtime.revision() > previous);
@@ -9041,7 +9074,7 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
         state.lock().unwrap().reverse_failed = true;
         assert_eq!(runtime.poll_reload(clock()), Ok(false));
         assert!(runtime.reload_pending());
-        if shutdown {
+        if matches!(shutdown, Shutdown::AfterReverseFailure) {
             assert!(!runtime.stop(0));
             assert_eq!(
                 runtime.confirm_station_replacements(&replacement),
@@ -10387,6 +10420,86 @@ fn scheduled_speech_forecast_counts_pauses_and_nested_calls_against_the_macro_li
         assert!(played.lock().unwrap().is_empty());
         assert!(runtime.stop(event_clock(120).now_ms));
     }
+}
+
+#[test]
+fn scheduled_window_end_forecasts_the_closing_message_and_polls_link_status_in_order() {
+    use crate::{command::LinkAction, runtime::links::LinkEffect};
+
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(
+        PORT,
+        json!({}),
+        &[
+            (
+                "message",
+                "closing",
+                json!({"locales":{"en-US":{
+                    "text":"Schedule state { $event-kind }.",
+                    "tts":"Schedule state { $event-kind }.",
+                    "morse":"WINDOW CLOSED"
+                }}}),
+            ),
+            (
+                "macro",
+                "open",
+                json!({"actions":[{"action":"link_status"}]}),
+            ),
+            (
+                "macro",
+                "close",
+                json!({"actions":[
+                    {"action":"link_status"},
+                    {"action":"message","message":"{ closing }","destination":"local"}
+                ]}),
+            ),
+            (
+                "event",
+                "window",
+                json!({
+                    "start":{"at":"every day at 0:02 in UTC","macro":"open"},
+                    "end":{"at":"every day at 0:03 in UTC","macro":"close"}
+                }),
+            ),
+        ],
+        &CapturingMedia(played.clone()),
+    );
+    let request_link_status = |runtime: &mut Runtime, at| {
+        let Some((LinkEffect::Telemetry(LinkAction::Status, None), receipt)) =
+            runtime.advance_commands(PORT, at).unwrap()
+        else {
+            panic!("scheduled link status");
+        };
+        receipt.settle(true);
+    };
+    let opening = event_clock(120);
+    request_link_status(&mut runtime, opening);
+    assert!(runtime.advance_commands(PORT, opening).unwrap().is_none());
+
+    let forecast = |runtime: &Runtime, at| {
+        runtime
+            .forecast_clock_speech(at)
+            .into_iter()
+            .map(|source| source.text)
+            .filter(|text| text.starts_with("Schedule state "))
+            .collect::<Vec<_>>()
+    };
+    let closing = event_clock(180);
+    assert!(forecast(&runtime, event_clock(179)).is_empty());
+    let end_speech = forecast(&runtime, closing);
+    assert_eq!(end_speech, ["Schedule state \u{2066}end\u{2069}."]);
+    assert!(played.lock().unwrap().is_empty());
+
+    request_link_status(&mut runtime, closing);
+    assert!(played.lock().unwrap().is_empty());
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, closing).unwrap() else {
+        panic!("scheduled closing message");
+    };
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, closing).unwrap().is_none());
+    assert_eq!(*played.lock().unwrap(), end_speech);
+    assert!(forecast(&runtime, closing).is_empty());
+    assert!(runtime.stop(closing.now_ms));
 }
 
 #[test]
