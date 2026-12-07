@@ -224,7 +224,7 @@ fn recorded_media(
     browser: &str,
     session: &str,
     voice_root: &Path,
-) {
+) -> String {
     let mailbox = send("GET", session, None, None);
     let deposits = mailbox.body["_links"]["rpt:voice-deposits"]["href"]
         .as_str()
@@ -237,7 +237,10 @@ fn recorded_media(
     let mut missing = deposit.clone();
     missing["number"] = json!("9999");
     assert_eq!(send("POST", deposits, None, Some(missing)).code, 404);
-    assert_eq!(send("POST", deposits, None, Some(deposit)).code, 201);
+    assert_eq!(
+        send("POST", deposits, None, Some(deposit.clone())).code,
+        201
+    );
     assert_eq!(send("GET", VOICE, None, None).body["unread_count"], 1);
 
     let mailbox = send("GET", session, None, None);
@@ -298,6 +301,43 @@ fn recorded_media(
     assert_eq!(send("DELETE", member, Some(saved_tag), None).code, 204);
     assert_eq!(send("GET", member, None, None).code, 404);
 
+    // A second, unplayed recording keeps its unread badge even after the owner saves it.
+    assert_eq!(send("POST", deposits, None, Some(deposit)).code, 201);
+    let inbox = send("GET", session, None, None);
+    let message = &inbox.body["_embedded"]["items"][0];
+    let member = message["_links"]["self"]["href"].as_str().unwrap();
+    for (saved, expected) in [(false, 200), (true, 200), (false, 422)] {
+        let current = send("GET", member, None, None);
+        let body = json!({"unread":true,"saved":saved});
+        let changed = send("PUT", member, Some(&current.headers["etag"]), Some(body));
+        assert_eq!(changed.code, expected, "{}", changed.body);
+        if expected == 200 {
+            assert_eq!(changed.body["unread"], true);
+            assert_eq!(changed.body["saved"], saved);
+        }
+    }
+    assert_eq!(send("GET", VOICE, None, None).body["unread_count"], 1);
+    let opened = send("POST", VOICE, None, Some(json!({})));
+    assert_eq!(opened.code, 201);
+    let fresh_session = opened.headers["location"].clone();
+    assert_eq!(send("GET", session, None, None).code, 403);
+    let reopened = send("GET", &fresh_session, None, None);
+    assert_eq!(reopened.code, 200);
+    let retained = &reopened.body["_embedded"]["items"][0];
+    assert_eq!(retained["saved"], true);
+    assert_eq!(retained["unread"], true);
+    let next_member = retained["_links"]["self"]["href"].as_str().unwrap();
+    assert_eq!(
+        next_member.strip_prefix(fresh_session.as_str()).unwrap(),
+        member.strip_prefix(session).unwrap()
+    );
+    let current = send("GET", next_member, None, None);
+    assert_eq!(
+        send("DELETE", next_member, Some(&current.headers["etag"]), None).code,
+        204
+    );
+    assert_eq!(send("GET", VOICE, None, None).body["unread_count"], 0);
+
     assert_eq!(send("GET", ANNOUNCEMENTS, None, None).code, 200);
     let mut announcement = json!({"minutes":0,"pcm_s16le_48000":recording(48_000)});
     assert_eq!(
@@ -318,6 +358,7 @@ fn recorded_media(
     assert_eq!(file.parent(), Some(voice_root));
     let decoded = decode_clip(&fs::read(file).unwrap(), 48_000).unwrap();
     assert!(decoded.samples.iter().any(|value| value.abs() > 0.1));
+    fresh_session
 }
 
 fn recorded_private_announcement(
@@ -825,7 +866,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(reopened.code, 201);
         let session = &reopened.headers["location"];
         assert_eq!(send("GET", session, None, None).body["number"], "2743");
-        recorded_media(&send, scenario.client, &browser, session, &voice_root);
+        let session = &recorded_media(&send, scenario.client, &browser, session, &voice_root);
 
         let duplicate = send(
             "POST",

@@ -631,8 +631,17 @@ fn stopping_during_command_target_lookup_cancels_selection_before_provider_retir
     assert_eq!(directory_selection_cases(&[DirectoryEnd::Stop]), [true]);
 }
 
+#[test]
+fn peer_macro_waits_for_directory_selection_and_replays_its_terminator() {
+    assert_eq!(
+        directory_selection_cases(&[DirectoryEnd::CompleteMacro]),
+        [true]
+    );
+}
+
 enum DirectoryEnd {
     Complete,
+    CompleteMacro,
     ReplacePeer,
     Stop,
 }
@@ -710,6 +719,7 @@ fn directory_selection_cases(cases: &[DirectoryEnd]) -> Vec<bool> {
         .unwrap_or_else(|e| e.into_inner());
     let mut passed = Vec::new();
     for case in cases {
+        let macro_selection = matches!(case, DirectoryEnd::CompleteMacro);
         let retire = matches!(case, DirectoryEnd::ReplacePeer);
         ANSWERED.store(false, Ordering::Release);
         let (signal, entered) = mpsc::sync_channel(1);
@@ -731,9 +741,18 @@ fn directory_selection_cases(cases: &[DirectoryEnd]) -> Vec<bool> {
                     Kind::Command,
                     "",
                     json!({"mappings":{
+                        "route":{"command":"A","protected":false,"action":"call_macro","macro":"route-digit"},
                         "choose":{"command":"C","protected":false,"action":"select_command_target"},
                         "mute":{"command":"B","protected":false,"action":"rx_mute_toggle","target":"port"}
                     }}),
+                ),
+                (
+                    Kind::Macro,
+                    "route-digit",
+                    json!({"actions":[
+                        {"action":"select_command_target","parameter":"4000"},
+                        {"action":"send_command_digit","parameter":"4000","digit":"7"}
+                    ]}),
                 ),
             ],
         );
@@ -756,7 +775,7 @@ fn directory_selection_cases(cases: &[DirectoryEnd]) -> Vec<bool> {
         // Verify the relay and the same source's static operation before the gated selection.
         input(&origin, b"C6000#1#");
         let static_control = wait(|| digits(&observer, "6000") == b"1");
-        input(&origin, b"C4000#56");
+        input(&origin, if macro_selection { b"A#" } else { b"C4000#56" });
         let started = entered.recv_timeout(Duration::from_secs(1)).is_ok();
         if matches!(case, DirectoryEnd::Stop) {
             let before = engine.fixture_pending_target_selection();
@@ -778,6 +797,22 @@ fn directory_selection_cases(cases: &[DirectoryEnd]) -> Vec<bool> {
             passed.push(digits(&observer, "4000").is_empty());
             continue;
         }
+        let held = if macro_selection {
+            // The later, ordinary message can pass only after this ingress delivered 56# to control.
+            const MARKER: &[u8] = b"M 2000 0 checking directory";
+            input(&origin, b"56#");
+            origin.lock().unwrap().input.push_back(Input::Text(MARKER));
+            wait(|| {
+                observer
+                    .lock()
+                    .unwrap()
+                    .texts
+                    .iter()
+                    .any(|text| text == MARKER)
+            }) && digits(&observer, "4000").is_empty()
+        } else {
+            true
+        };
         input(&observer, b"B#");
         let independent = wait(|| {
             engine
@@ -842,6 +877,13 @@ fn directory_selection_cases(cases: &[DirectoryEnd]) -> Vec<bool> {
         let forwarded = if let Some(replacement) = replacement {
             input(&replacement, b"9");
             wait(|| digits(&observer, "6000") == b"189") && digits(&observer, "4000").is_empty()
+        } else if macro_selection {
+            let resumed = wait(|| digits(&observer, "4000") == b"567");
+            // The retained # returns this origin to its local collector for a new selection.
+            input(&origin, b"C6000#8");
+            held && resumed
+                && wait(|| digits(&observer, "6000") == b"18")
+                && digits(&observer, "4000") == b"567"
         } else {
             wait(|| digits(&observer, "4000") == b"56")
         };

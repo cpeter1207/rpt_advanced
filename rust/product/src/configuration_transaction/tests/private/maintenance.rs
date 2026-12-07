@@ -2772,6 +2772,24 @@ fn interrupted_restore_rejects_a_replaced_backup_and_keeps_the_confirmed_revisio
     assert_eq!(command(4, &request, None).unwrap(), complete);
     let complete_receipt = read("maintenance.json");
     let completed = read("state.json");
+
+    // A completed receipt still attests to the selected working bytes on retry.
+    let restored_working = read(metadata);
+    destination.put(metadata, &edited);
+    assert_eq!(
+        command(4, &request, None),
+        Err(MaintenanceError::ExternalEdit)
+    );
+    assert_eq!(read(metadata), edited);
+    assert_eq!(read("state.json"), completed);
+    assert_eq!(read("maintenance.json"), complete_receipt);
+
+    destination.put(metadata, &restored_working);
+    assert_eq!(command(4, &request, None).unwrap(), complete);
+    assert_eq!(read(metadata), restored_working);
+    assert_eq!(read("state.json"), completed);
+    assert_eq!(read("maintenance.json"), complete_receipt);
+
     {
         let owner = WorkingFiles::open(&destination.0).unwrap();
         let guard = owner.try_edit().unwrap();

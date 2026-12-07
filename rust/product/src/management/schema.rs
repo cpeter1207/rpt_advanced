@@ -204,7 +204,7 @@ fn status_schema(kind: Kind, port: bool) -> Value {
                 "node":{"type":"string"},"attached":flag
             },"required":["node","attached"],"additionalProperties":false});
         }
-        Kind::Metadata if !port => p["resources"] = site_resource_status(),
+        Kind::Metadata => p["resources"] = site_resource_status(),
         Kind::RxSignaling if port => p["receiver"] = receiver,
         Kind::TxSignaling if port => p["transmit_key_requested"] = boolean,
         Kind::RxAudio | Kind::TxAudio if port => {

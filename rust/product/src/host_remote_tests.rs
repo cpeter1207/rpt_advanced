@@ -3,7 +3,10 @@ use rpt_advanced_core::remote_base_command::{DecimalValue, RemoteCommand};
 use std::cell::Cell;
 
 thread_local! { static READY: Cell<bool> = const { Cell::new(false) }; static SOURCE: Cell<u32> = const { Cell::new(0) }; static DESTROYED: Cell<u32> = const { Cell::new(0) }; static MODE: Cell<i32> = const { Cell::new(0) }; static EXPECTED_FLAGS: Cell<u32> = const { Cell::new(1) }; }
-thread_local! { static EXPECT_STATUS: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static EXPECT_STATUS: Cell<bool> = const { Cell::new(false) };
+    static STATUS_REQUESTS: Cell<usize> = const { Cell::new(0) };
+}
 unsafe extern "C" fn source(_: *mut c_void, flags: u32) -> i32 {
     SOURCE.set(flags);
     if flags != 0 && MODE.get() == 3 {
@@ -25,6 +28,8 @@ unsafe extern "C" fn take(
     }
     let bytes: &[u8] = if MODE.get() == 5 {
         b"malformed"
+    } else if EXPECT_STATUS.get() {
+        br#"{"version":1,"kind":"status","requested":null,"applied":{"mode":1},"observed_values":null}"#
     } else {
         br#"{"version":1,"kind":"applied"}"#
     };
@@ -55,6 +60,7 @@ unsafe extern "C" fn submit(
     // SAFETY: the host lends a complete operation and writable ticket result.
     let request = unsafe { &*request };
     if EXPECT_STATUS.get() {
+        STATUS_REQUESTS.set(STATUS_REQUESTS.get() + 1);
         let expected = RemoteCommand::Status { long: true }.wire();
         assert_eq!(request.operation, expected.operation);
         assert_eq!(request.selector, expected.selector);
@@ -85,14 +91,18 @@ unsafe extern "C" fn submit(
     0
 }
 
-pub(super) fn remote_services() -> HostServices {
+fn remote_table() -> abi::rptadv_host_services_v11 {
     let mut table = service_table();
     table.radio_remote_submit = Some(submit);
     table.radio_metadata_bind = Some(bind_metadata);
     table.radio_service = Some(service);
     table.radio_quiesce = Some(service);
     table.radio_ready = Some(service);
-    unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap()
+    table
+}
+
+pub(super) fn remote_services() -> HostServices {
+    unsafe { HostServices::open(Box::leak(Box::new(remote_table()))) }.unwrap()
 }
 
 pub(super) fn remote_configuration() -> PreparedConfiguration {
@@ -374,4 +384,168 @@ fn host_keeps_reload_configuration_until_radio_activation_is_ready() {
             .any(|notice| notice.contains(&format!("radio {LOCAL} activation failed: -123")))
     );
     host.stop(1000);
+}
+
+#[test]
+fn rig_status_waits_for_its_ticket_and_only_the_receiver_hears_the_reply() {
+    use crate::{
+        lifecycle::{
+            SKIP_TICKER_THREAD, rptadv_product_descriptor_v1,
+            tests::{fixture_engine, fixture_stop},
+        },
+        management::status::edges::Payload,
+    };
+    use rpt_advanced_core::command_language::{MacroOutcome, prepare_runtime_action};
+    use std::sync::atomic::Ordering::{Acquire, Release};
+
+    fn on_rig<T: Send + 'static>(
+        engine: &Arc<crate::lifecycle::Engine>,
+        f: impl FnOnce(&mut Host) -> T + Send + 'static,
+    ) -> T {
+        engine.run(move |host| Ok(f(host))).unwrap()
+    }
+
+    struct StopRig<'a>(&'a std::sync::atomic::AtomicBool, bool);
+    impl Drop for StopRig<'_> {
+        fn drop(&mut self) {
+            let result = fixture_stop();
+            self.0.store(self.1, Release);
+            EXPECT_STATUS.set(false);
+            if !std::thread::panicking() {
+                assert_eq!(result, 0);
+            }
+        }
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let output = crate::fixture::watch_output(LOCAL);
+    let prior = output
+        .measure_without_carrier
+        .swap(true, std::sync::atomic::Ordering::AcqRel);
+    SKIP_TICKER_THREAD.store(true, Release);
+    let table = Box::leak(Box::new(remote_table()));
+    let _stop = StopRig(&output.measure_without_carrier, prior);
+    // SAFETY: the static control descriptor and retained service table outlive the owner.
+    let engine = unsafe {
+        fixture_engine(
+            remote_configuration(),
+            table,
+            crate::fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let radio_messages = || {
+        engine.fixture_schedule_tick().unwrap();
+        on_rig(&engine, |host| {
+            let (lost, edges) = host.status_edges.drain();
+            assert!(!lost);
+            edges
+                .into_iter()
+                .filter_map(|edge| match edge.payload {
+                    Payload::Telemetry {
+                        value: Some(value), ..
+                    } if value["category"] == "message" && value["audience"] == "local" => {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    on_rig(&engine, |_| STATUS_REQUESTS.set(0));
+    let before = output.audible.load(Acquire);
+    for busy in [false, true] {
+        let at = engine.clock();
+        let response = on_rig(&engine, move |host| {
+            EXPECT_STATUS.set(true);
+            EXPECTED_FLAGS.set(0);
+            READY.set(false);
+            MODE.set(i32::from(busy));
+            let action =
+                prepare_runtime_action(&json!({"action":"execute_dtmf","digits":"*651#"})).unwrap();
+            let (_, effect) = host
+                .runtime
+                .management_action(LOCAL.parse().unwrap(), "operator", &action, at)
+                .unwrap();
+            let LinkEffect::CommandQueued(response) = effect else {
+                panic!("expected a queued command program");
+            };
+            response
+        });
+        engine.fixture_schedule_tick().unwrap();
+        assert_eq!(
+            on_rig(&engine, |host| host.remote_pending.len()),
+            usize::from(!busy)
+        );
+        if !busy {
+            engine.fixture_schedule_tick().unwrap();
+            assert_eq!(
+                response.outcome(),
+                None,
+                "provider has not released its status"
+            );
+            on_rig(&engine, |_| READY.set(true));
+        }
+        engine.fixture_schedule_tick().unwrap();
+        assert_eq!(
+            response.outcome(),
+            Some(if busy {
+                MacroOutcome::Rejected
+            } else {
+                MacroOutcome::Completed
+            })
+        );
+    }
+
+    // Let the live TX callback inspect anything offered by either management request.
+    let quiet = output.dekeyed.load(Acquire);
+    let until = Instant::now() + Duration::from_secs(3);
+    while output.dekeyed.load(Acquire) < quiet + 3 {
+        assert!(Instant::now() < until, "idle transmitter did not advance");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        radio_messages().is_empty(),
+        "a management status entered the RF queue"
+    );
+    assert_eq!(output.audible.load(Acquire), before);
+
+    on_rig(&engine, |_| {
+        MODE.set(0);
+        READY.set(false);
+        EXPECTED_FLAGS.set(1);
+    });
+    // SAFETY: the linked Product descriptor and the borrowed digits are valid for each call.
+    let digit = unsafe { &*rptadv_product_descriptor_v1() }.digit.unwrap();
+    for symbol in b"*651#" {
+        let mut completed = 0;
+        assert_eq!(
+            unsafe { digit(LOCAL.as_ptr().cast(), LOCAL.len(), *symbol, &mut completed) },
+            0
+        );
+        assert_eq!(completed, u32::from(*symbol == b'#'));
+    }
+    on_rig(&engine, |host| {
+        assert_eq!(host.remote_pending.len(), 1);
+        READY.set(true);
+    });
+    engine.fixture_schedule_tick().unwrap();
+    let until = Instant::now() + Duration::from_secs(6);
+    let mut reported = false;
+    while !reported || output.audible.load(Acquire) == before {
+        assert!(
+            Instant::now() < until,
+            "receiver did not hear the reported rig status"
+        );
+        reported |= radio_messages().iter().any(|value| {
+            value["phase"] == "playing"
+                && value["display_text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Applied settings"))
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(on_rig(&engine, |_| STATUS_REQUESTS.get()), 3);
 }

@@ -356,17 +356,8 @@ mod tests {
         assert!(notices.ports.is_empty());
     }
 
-    #[test]
-    fn unread_store_watches_drive_the_station_notice_and_cancel_read_items() {
-        let _serial = crate::fixture::LIFECYCLE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let directory = std::env::temp_dir().join(format!(
-            "rpt-unread-review-{}",
-            rptadv_peer_support::working_files::transaction::new_identity().unwrap()
-        ));
-        let store = Arc::new(VoiceStore::open(directory.clone(), Default::default()).unwrap());
-        let configuration = station::prepare(
+    fn mailbox_configuration(callsign: &str) -> crate::management::PreparedConfiguration {
+        station::prepare(
             &[(LOCAL, "1000", json!({}))],
             &[
                 (
@@ -385,10 +376,142 @@ mod tests {
                     SITE,
                     ResourceKind::Mailbox,
                     "100",
-                    json!({"owner_account":OWNER,"first_name":"Radio","callsign":"N0TEST"}),
+                    json!({"owner_account":OWNER,"first_name":"Radio","callsign":callsign}),
                 ),
             ],
+        )
+    }
+
+    #[test]
+    fn renamed_mailbox_retries_its_unread_notice_after_status_queue_capacity_returns() {
+        use rpt_advanced_core::controller::TelemetryPhase;
+
+        struct ShortNotice;
+        impl PcmStreamReader for ShortNotice {
+            fn render(&mut self, output: &mut [f32]) -> PcmRead {
+                output[0] = 0.25;
+                PcmRead::FinalSamples(1)
+            }
+        }
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let directory = std::env::temp_dir().join(format!(
+            "rpt-unread-rename-{}",
+            rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+        ));
+        let store = Arc::new(VoiceStore::open(directory.clone(), Default::default()).unwrap());
+        let port = LOCAL.parse().unwrap();
+        let configuration = mailbox_configuration("N0TEST");
+        let settings = &configuration.runtime().scopes[&ResourceScope::Port(port)];
+        let key = (port, settings.mailboxes.effective["100"].binding.id);
+        let every = settings.policy.unread_interval_ms;
+        store
+            .deposit(key.1, key.1, 48_000, &[0.1; 960], unix_ms())
+            .unwrap();
+        let mut at = clock();
+        let mut host = Host::fixture_start(
+            configuration,
+            preparer(Arc::<SpeechFixture>::default()),
+            services(),
+            Instant::now(),
+            at,
+        )
+        .unwrap();
+        let (jobs, work) = mpsc::channel::<Job>();
+        let mut notices = Notices::default();
+        notices.pump(&mut host.runtime, &store, &jobs, at);
+        work.try_recv().unwrap()();
+        let original_due = notices.ports[&key].next;
+
+        at.now_ms += every / 2;
+        host.fixture_reload(mailbox_configuration("N1TEST"), at)
+            .unwrap();
+        notices.pump(&mut host.runtime, &store, &jobs, at);
+        let renamed_due = at.now_ms + every;
+        assert_eq!(notices.ports[&key].next, renamed_due);
+        assert_eq!(notices.ports[&key].callsign, "N1TEST");
+        at.now_ms = original_due;
+        notices.pump(&mut host.runtime, &store, &jobs, at);
+        assert_eq!(notices.watches[&key.1].load(Ordering::Acquire), 1);
+        assert!(notices.ports[&key].pending.is_none());
+
+        // Drive the fixture's normal transmit owner one block at a time. The
+        // station cannot drain these four announcements between admissions.
+        let lease = host.leases[0].1.clone();
+        assert!(lease.lock().unwrap().quiesce());
+        let mut owners = lease.lock().unwrap().owners.take().unwrap();
+        for _ in 0..4 {
+            host.runtime
+                .queue_rf_voice(LOCAL, Box::new(ShortNotice), Some("Earlier notice"))
+                .unwrap();
+        }
+        at.now_ms = renamed_due;
+        notices.pump(&mut host.runtime, &store, &jobs, at);
+        assert!(notices.ports[&key].pending.is_none());
+        assert_eq!(notices.ports[&key].next, renamed_due);
+
+        let mut render = || {
+            owners
+                .1
+                .acquire()
+                .unwrap()
+                .state()
+                .controller
+                .process_audio(false, false, &[], &mut [0.0; 12_480]);
+        };
+        for _ in 0..4 {
+            render();
+        }
+        let (events, lost, _) = host
+            .runtime
+            .node(LOCAL)
+            .unwrap()
+            .drain_telemetry_observations();
+        assert!(!lost);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.phase == TelemetryPhase::Started
+                    && event.display_text() == Some("Earlier notice"))
+                .count(),
+            4
         );
+        notices.pump(&mut host.runtime, &store, &jobs, at);
+        assert!(notices.ports[&key].pending.as_ref().unwrap().pending());
+        notices.pump(&mut host.runtime, &store, &jobs, at);
+        render();
+        let (events, lost, _) = host
+            .runtime
+            .node(LOCAL)
+            .unwrap()
+            .drain_telemetry_observations();
+        assert!(!lost);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.phase == TelemetryPhase::Queued)
+                .count(),
+            1
+        );
+        lease.lock().unwrap().owners = Some(owners);
+        assert!(host.fixture_stop(at.now_ms));
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unread_store_watches_drive_the_station_notice_and_cancel_read_items() {
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = std::env::temp_dir().join(format!(
+            "rpt-unread-review-{}",
+            rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+        ));
+        let store = Arc::new(VoiceStore::open(directory.clone(), Default::default()).unwrap());
+        let configuration = mailbox_configuration("N0TEST");
         let port = LOCAL.parse().unwrap();
         let scope = ResourceScope::Port(port);
         let mailbox = configuration.runtime().scopes[&scope].mailboxes.effective["100"]
