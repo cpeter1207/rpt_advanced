@@ -258,12 +258,19 @@ unsafe extern "C" fn release(_: *mut c_void, raw: *mut c_void) {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    thread_local! { static RELEASES:Cell<u32>=const{Cell::new(0)}; static STATUS:Cell<i32>=const{Cell::new(0)}; }
+    thread_local! {
+        static RELEASES: Cell<u32> = const { Cell::new(0) };
+        static STATUS: Cell<i32> = const { Cell::new(0) };
+        static EMPTY_REQUEST: Cell<bool> = const { Cell::new(false) };
+    }
     unsafe extern "C" fn with_request(
         _: *const c_void,
         context: *mut c_void,
         callback: ffi::UrpStationRequestChannel,
     ) -> i32 {
+        if EMPTY_REQUEST.with(Cell::get) {
+            return 0;
+        }
         // SAFETY: the controller supplies its synchronous public ast_request callback.
         unsafe { callback.unwrap()(context, c"usb".as_ptr()) }
     }
@@ -333,6 +340,29 @@ mod tests {
     }
 
     #[test]
+    fn asterisk_station_request_claims_at_most_one_channel() {
+        crate::fixture::reset();
+        let mut request = Open {
+            maximum: 960,
+            result: None,
+        };
+        let context = ptr::from_mut(&mut request).cast();
+        // SAFETY: the borrowed request survives each synchronous channel callback.
+        unsafe {
+            assert_eq!(request_channel(ptr::null_mut(), c"usb".as_ptr()), -1);
+            assert_eq!(request_channel(context, ptr::null()), -1);
+            assert_eq!(request_channel(context, c"usb".as_ptr()), 0);
+            assert_eq!(crate::fixture::host(|state| state.channels), 1);
+            assert_eq!(request_channel(context, c"usb".as_ptr()), -1);
+            assert_eq!(crate::fixture::host(|state| state.channels), 1);
+        }
+        let (radio, name) = request.result.unwrap();
+        assert_eq!(name.as_c_str(), c"usb");
+        drop(radio);
+        assert_eq!(crate::fixture::host(|state| state.channels), 0);
+    }
+
+    #[test]
     fn asterisk_services_retain_the_station_through_public_request_stage_and_safe_finish() {
         crate::fixture::reset();
         RELEASES.with(|value| value.set(0));
@@ -367,6 +397,12 @@ mod tests {
             assert!(radio.is_null());
             assert_eq!(open(foreign, raw, 960, &mut radio), -1);
             assert!(radio.is_null());
+            EMPTY_REQUEST.with(|value| value.set(true));
+            let missing_channel = open(null, raw, 960, &mut radio);
+            EMPTY_REQUEST.with(|value| value.set(false));
+            assert_eq!(missing_channel, -1);
+            assert!(radio.is_null());
+            assert_eq!(crate::fixture::host(|state| state.channels), 0);
             crate::fixture::host(|state| state.failure = 4);
             assert_eq!(open(null, raw, 960, &mut radio), -1);
             assert!(radio.is_null());
