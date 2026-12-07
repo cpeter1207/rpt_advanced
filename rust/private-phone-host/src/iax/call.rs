@@ -68,13 +68,9 @@ impl Call {
         jitter: Arc<JitterProvider>,
         delays: [u32; 3],
     ) -> Result<Arc<Self>, Error> {
+        // The listener checked this receipt against the same selected route.
         let receipt = owned.receipt;
-        if receipt.account_generation != route.generation()
-            || receipt.call_generation == 0
-            || receipt.remote != route.remote
-            || !matches!(receipt.format, 4 | 8)
-            || owned.peer.sample_rate_hz() != 8000
-        {
+        if owned.peer.sample_rate_hz() != 8000 {
             return Err(Error::Retired);
         }
         let local = route.account.port_id().to_string();

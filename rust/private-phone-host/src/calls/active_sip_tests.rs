@@ -187,6 +187,19 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
         }),
     );
     let row = |jitter_ms| sip_account(upstream, jitter_ms);
+    let expect_rejected = |ticket| {
+        assert_eq!(host.drive(ticket, false), Ok(false));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match host.drive(ticket, false) {
+                Err(Error::Provider) => break,
+                Ok(false) => assert!(Instant::now() < deadline, "SIP selection did not reject"),
+                other => panic!("unexpected SIP selection result: {other:?}"),
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(host.release(ticket), Err(Error::Provider));
+    };
     let mut bytes = [0; 8192];
     // Reverse an unsubmitted withdrawal while the registered owner is still live.
     let withdrawal = host.prepare(Vec::new()).unwrap();
@@ -319,6 +332,25 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
     }
     let before = observe();
     assert_eq!(before.jitter.delay, 680);
+    // The ordered 10 ms ceiling is shorter than one negotiated 20 ms PCMU packet.
+    let refused = host.prepare(vec![row([10, 10, 10])]).unwrap();
+    expect_rejected(refused);
+    assert!(call.established());
+    assert_eq!(call.generations(), generations);
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+    let after_refusal = observe();
+    assert_eq!(after_refusal.jitter.delay, before.jitter.delay);
+    assert_eq!(
+        after_refusal.jitter.queued_packets,
+        before.jitter.queued_packets
+    );
+    assert_eq!(
+        after_refusal.jitter.limit_resets,
+        before.jitter.limit_resets
+    );
+    drive(&host, refused, true);
+    host.release(refused).unwrap();
+
     let changed = host.prepare(vec![row([10, 20, 40])]).unwrap();
     drive(&host, changed, false);
     let after = observe();
@@ -415,17 +447,7 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
     })
     .unwrap();
     let invalid = host.prepare(vec![invalid]).unwrap();
-    assert_eq!(host.drive(invalid, false), Ok(false));
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match host.drive(invalid, false) {
-            Err(Error::Provider) => break,
-            Ok(false) => assert!(Instant::now() < deadline, "SIP route did not reject"),
-            other => panic!("unexpected SIP route apply result: {other:?}"),
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(host.release(invalid), Err(Error::Provider));
+    expect_rejected(invalid);
     assert_eq!(host.observe(&[1; 16], &[2; 16], 8), Err(Error::Retired));
     assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
     assert!(call.established());

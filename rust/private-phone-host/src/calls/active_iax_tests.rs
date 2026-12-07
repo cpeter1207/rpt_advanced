@@ -35,6 +35,7 @@ struct Turn {
     pending: Option<(usize, u32, u32)>,
     digit: Option<u8>,
     latest: Option<(u32, u32, u64, u64, u64, SocketAddr)>,
+    receiving_hangup: bool,
     error: bool,
 }
 struct Echo {
@@ -51,8 +52,18 @@ impl Echo {
             pending,
             digit,
             latest,
+            receiving_hangup,
             ..
         } = &mut *turn;
+        if *receiving_hangup {
+            if audio.state == 3 {
+                return Ok(());
+            }
+            return match source_capture::read(&self.call, audio) {
+                Err(Error::Provider) if audio.state == 3 => Ok(()),
+                result => result,
+            };
+        }
         if let Some(symbol) = digit.take()
             && self.call.send_digit(symbol)? != 0
         {
@@ -242,6 +253,7 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
             pending: None,
             digit: None,
             latest: None,
+            receiving_hangup: false,
             error: false,
         }),
     });
@@ -471,6 +483,7 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
             pending: None,
             digit: None,
             latest: None,
+            receiving_hangup: false,
             error: false,
         }),
     });
@@ -510,28 +523,28 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
             "a refused digit must be retried in order"
         );
     }
+    echo.turn.lock().unwrap().receiving_hangup = true;
+    pbx_step("hangup");
+    registration.wake();
+    wait_for(&echo, |turn| turn.audio.state == 3);
+    assert!(!echo.call.live());
+
+    let change = host
+        .prepare(vec![echo_account(port, [20, 85, 160])])
+        .unwrap();
+    drive(&host, change, false);
+    assert_eq!(echo.call.reset_encoder(), Err(Error::Retired));
+
     registration.request_stop();
     drop(registration);
-    pbx_step("hangup");
-    let mut capture = Audio::default();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let status = source_capture::read(&echo.call, &mut capture);
-        if capture.state == 3 {
-            // A hangup consumed during native service also terminates the poll.
-            assert!(matches!(status, Ok(()) | Err(Error::Provider)));
-            break;
-        }
-        status.unwrap();
-        assert!(
-            Instant::now() < deadline,
-            "peer hangup never reached the private source"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-    assert!(!echo.call.live());
-    assert!(matches!(echo.call.reset_encoder(), Err(Error::Retired)));
+    drive(&host, change, true);
+    host.release(change).unwrap();
+    assert_eq!(echo.call.reset_encoder(), Err(Error::Retired));
     assert_eq!(host.observe(&[1; 16], &[2; 16], 17).unwrap(), 2);
+    let successor = dial_echo(&host);
+    assert_eq!(successor.generations().0, 17);
+    assert_ne!(successor.generations().1, echo.call.generations().1);
+    drop(successor);
     drop(echo);
     let remove = host.prepare(Vec::new()).unwrap();
     drive(&host, remove, false);
@@ -656,6 +669,7 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
             pending: None,
             digit: None,
             latest: None,
+            receiving_hangup: false,
             error: false,
         }),
     });
