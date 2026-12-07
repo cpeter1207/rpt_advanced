@@ -597,6 +597,101 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
 }
 
 #[test]
+fn a_denied_port_cannot_change_the_shared_outputs_last_successful_value() {
+    use rpt_advanced_core::{
+        config::resources::PortKey,
+        site::{OutputRequest, SiteCommand, SiteError},
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let site = ResourceScope::Site(station::SITE.parse().unwrap());
+    let allowed = ResourceScope::Port(LOCAL.parse().unwrap());
+    let denied = ResourceScope::Port(SECOND_LOCAL.parse().unwrap());
+    let (_, _, _, mut relay) = pin(Kind::Output, "relay", 7);
+    relay["startup_state"] = json!("on");
+    relay["deny_ports"] = json!(["2000"]);
+    let config = station::prepare(
+        &[
+            (LOCAL, "1000", json!({})),
+            (SECOND_LOCAL, "2000", json!({})),
+        ],
+        &[
+            (LOCAL, Kind::Interface, "", bridge_interface("3-1")),
+            (SECOND_LOCAL, Kind::Interface, "", bridge_interface("3-2")),
+            (station::SITE, Kind::Output, "relay", relay),
+        ],
+    );
+    let relay = config
+        .runtime()
+        .registry
+        .named_binding(site, Kind::Output, &PortKey::new("relay"))
+        .unwrap()
+        .id;
+    let mut host = bank_host_with_publish(config, bank_publish);
+    let owners = [LOCAL, SECOND_LOCAL]
+        .into_iter()
+        .map(|local| (local.parse().unwrap(), host.handoff_owner(local).unwrap()))
+        .collect();
+    let output = |request| SiteCommand::Output {
+        name: "relay".into(),
+        request,
+    };
+    let tick = |now_ms| RuntimeClock { now_ms, ..clock() };
+
+    assert_eq!(
+        host.site_command(LOCAL, output(OutputRequest::Off), tick(2)),
+        Err(SiteError::Unavailable)
+    );
+    host.advance_sites(tick(3));
+    assert!(
+        !host
+            .runtime
+            .site_controller(station::SITE)
+            .unwrap()
+            .snapshot(3)
+            .outputs["relay"]
+            .fault
+    );
+    host.site_command(LOCAL, output(OutputRequest::Off), tick(4))
+        .unwrap();
+    host.poll_sites(5);
+    host.poll_sites(6);
+    assert_eq!(BANK.lock().unwrap().high, 0);
+    host.site_command(station::SITE, output(OutputRequest::On), tick(8))
+        .unwrap();
+    host.poll_sites(9);
+    host.poll_sites(10);
+    let writes = BANK.lock().unwrap().writes.clone();
+    assert_eq!(BANK.lock().unwrap().high, 0x40);
+    assert_eq!(
+        host.site_command(SECOND_LOCAL, output(OutputRequest::Off), tick(12)),
+        Err(SiteError::Unavailable)
+    );
+    host.poll_sites(13);
+    host.poll_sites(14);
+    assert_eq!(BANK.lock().unwrap().writes, writes);
+
+    let status = host.live_domain(&owners, tick(14)).unwrap();
+    for viewer in [allowed, denied] {
+        assert_eq!(
+            status.resources[&(site, relay)],
+            status.resources[&(viewer, relay)]
+        );
+    }
+    assert_eq!(
+        status.resources[&(site, relay)]["requested_on"],
+        json!(true)
+    );
+    assert_eq!(
+        status.resources[&(site, relay)]["submitted"]["level"],
+        json!(1.0)
+    );
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn site_host_shutdown_acknowledges_safe_release_before_destroying_radio() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
