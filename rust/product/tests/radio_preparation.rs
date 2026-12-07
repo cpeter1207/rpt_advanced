@@ -729,5 +729,61 @@ fn remote_fallback_preserves_receive_carrier_and_claims_only_active_rf_outputs()
     }
 }
 
+#[test]
+fn ordinary_station_preserves_dsp_encoder_plan_when_rig_encoding_is_requested() {
+    let api = RadioPreparationApi::open().unwrap();
+    let prepare = |tx: Value, outputs: Value| {
+        let mut candidate = None;
+        station_with(
+            &[
+                (
+                    K::Interface,
+                    json!({"audio":{"device_identifier":"fixture-radio"},
+                    "parallel":{"outputs":outputs}}),
+                ),
+                (K::TxAudio, json!({"output_a_assignment":"composite"})),
+                (K::TxSignaling, tx),
+            ],
+            |profile| {
+                assert!(!profile.remote.enabled);
+                candidate = Some(api.prepare_station(profile, "6"));
+            },
+        );
+        candidate.unwrap()
+    };
+
+    let dsp = json!({"ptt":{"source":"radio_interface_gpio"},"ctcss":{"enabled":false},
+        "dcs":{"enabled":true,"source":"dsp","code":"025I"}});
+    let retained = prepare(dsp.clone(), json!({})).unwrap();
+    // A stored parallel PTT assignment belongs only to a selected parallel actuator.
+    let dormant_pin = prepare(dsp, json!({"2":"ptt"})).unwrap();
+    assert!(retained.equivalent(&dormant_pin).unwrap());
+
+    for tx in [
+        json!({"ctcss":{"enabled":true,"source":"hamlib","frequency_hz":100},
+            "dcs":{"enabled":false}}),
+        json!({"ctcss":{"enabled":false},"dcs":{"enabled":true,"source":"hamlib","code":"025I"}}),
+    ] {
+        assert!(matches!(
+            prepare(tx, json!({})),
+            Err(PreparationError::Unsupported("encode_source"))
+        ));
+    }
+    retained
+        .visit(|station| {
+            // SAFETY: the matched provider lends this initialized radio record for the synchronous visit.
+            let radio = unsafe { station.radio.as_ref() }.unwrap();
+            assert_eq!(
+                (
+                    radio.transmit.dcs_transmit_enabled,
+                    radio.transmit.dcs_code,
+                    radio.transmit.dcs_inverted
+                ),
+                (1, 0o25, 1)
+            );
+        })
+        .unwrap();
+}
+
 #[path = "radio_preparation/directional_admission.rs"]
 mod directional_admission;
