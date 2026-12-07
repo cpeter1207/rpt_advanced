@@ -860,6 +860,28 @@ fn speech_prewarm_keeps_only_resolved_speech_for_enabled_ports() {
 }
 
 #[test]
+fn speech_prewarm_skips_a_station_with_only_morse_telemetry() {
+    let config = configuration(
+        &[(PORT, "morse")],
+        &[
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":""}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({"morse":{"text":"N0CALL"}}),
+            ),
+        ],
+    );
+    assert!(config.speech_prewarm().is_empty());
+}
+
+#[test]
 fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
     use crate::station_fixture::SECOND;
 

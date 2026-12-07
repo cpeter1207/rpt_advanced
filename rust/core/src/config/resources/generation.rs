@@ -118,21 +118,19 @@ impl RuntimeConfiguration {
                 }
             }
         }
+        // Explicit recipe voices are already accounted for. Built-in speech needs a port default.
+        let speaking_ports = ports
+            .iter()
+            .filter(|(_, scope, _, _)| !scope.telemetry.speech.voice.is_empty());
         let voices: BTreeSet<_> = speech
             .iter()
             .map(|source| (source.model.clone(), source.speed_percent))
-            .chain(
-                ports
-                    .iter()
-                    .map(|(_, scope, _, _)| scope)
-                    .filter(|scope| !scope.telemetry.speech.voice.is_empty())
-                    .map(|scope| {
-                        (
-                            scope.telemetry.speech.voice.clone().into(),
-                            scope.telemetry.speech.speed_percent as u32,
-                        )
-                    }),
-            )
+            .chain(speaking_ports.clone().map(|(_, scope, _, _)| {
+                (
+                    scope.telemetry.speech.voice.clone().into(),
+                    scope.telemetry.speech.speed_percent as u32,
+                )
+            }))
             .collect();
         let add_atoms = |texts: &mut dyn Iterator<Item = String>,
                          speech: &mut Vec<SpeechSource>| {
@@ -156,9 +154,6 @@ impl RuntimeConfiguration {
         let mut add =
             |scope: &ScopeConfiguration, texts: &mut dyn Iterator<Item = String>| {
                 let defaults = &scope.telemetry.speech;
-                if defaults.voice.is_empty() {
-                    return;
-                }
                 speech.extend(texts.filter(|text| !text.trim().is_empty()).map(|text| {
                     SpeechSource {
                         text,
@@ -168,7 +163,7 @@ impl RuntimeConfiguration {
                     }
                 }));
             };
-        for (id, scope, port, _) in &ports {
+        for (id, scope, port, _) in speaking_ports {
             let catalog = &scope.messages.catalog;
             add(scope, &mut configured_link_speech(scope, port).into_iter());
             if let Some(radio) = self.radio.port(*id) {
