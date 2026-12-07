@@ -981,6 +981,51 @@ fn switched_fan_requires_a_known_sensor_and_usable_temperature_thresholds() {
 }
 
 #[test]
+fn temperature_curve_requires_a_pwm_capable_backend() {
+    use ResourceKind::{Fan, Output, Sensor};
+
+    let mut rows = [
+        (
+            10,
+            1,
+            Sensor,
+            "temp",
+            json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"temp1_input"}}),
+        ),
+        (
+            11,
+            1,
+            Output,
+            "blower",
+            json!({"enabled":true,"source":{"type":"interface","node":"a","property":"/gpio/pins/7"}}),
+        ),
+        (
+            12,
+            1,
+            Fan,
+            "cooler",
+            json!({"enabled":true,"output":"blower","mode":"temperature","temperature_sensor":"temp",
+                   "temperature_curve":[{"temperature":30,"duty":0.25},{"temperature":45,"duty":1.0}]}),
+        ),
+    ];
+    let capability =
+        |kind, _: &BoundInterface| (kind == Output).then_some(InterfaceCapability::DigitalOutput);
+    assert_eq!(
+        projected_with_capabilities(&rows, capability).err(),
+        Some(EquipmentError::Relationship(ResourceBinding {
+            id: identity(12),
+            scope: owner(1),
+            kind: Fan,
+        }))
+    );
+
+    rows[1].4 = json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"pwm1"}});
+    let selected = projected_with_capabilities(&rows, capability).unwrap();
+    let plan = ScopedEquipment::acquisition_plan(&selected).unwrap();
+    assert_eq!(plan[&owner(1)].fans[0].temperature_curve.len(), 2);
+}
+
+#[test]
 fn inherited_fan_claims_only_its_declared_sink() {
     use ResourceKind::*;
     let site_output: Row = (

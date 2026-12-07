@@ -259,7 +259,6 @@ impl ScopedEquipment {
     pub(super) fn validate(
         &self,
         commands: &crate::config::resources::commands::ScopedCommands,
-        capability: &impl Fn(ResourceKind, &BoundInterface) -> Option<InterfaceCapability>,
     ) -> Result<(), EquipmentError> {
         let s = &self.settings;
         let sensor = |name: &str| s.sensors.iter().any(|e| e.name == name);
@@ -275,9 +274,8 @@ impl ScopedEquipment {
                 .iter()
                 .find(|o| o.name == f.output)
                 .ok_or_else(|| error(ResourceKind::Fan, &f.name))?;
-            let can_vary = sink.interface.as_ref().is_some_and(|i| {
-                capability(ResourceKind::Output, i) == Some(InterfaceCapability::DutyOutput)
-            }) || sink
+            // Radio interface outputs publish only digital capabilities.
+            let can_vary = sink
                 .endpoint
                 .as_ref()
                 .is_some_and(|e| e.backend == SiteBackend::Hwmon);

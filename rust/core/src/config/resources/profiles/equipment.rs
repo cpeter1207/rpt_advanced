@@ -34,8 +34,6 @@ pub enum InterfaceCapability {
     Boolean,
     /// Owned digital output; complete through the existing site radio worker.
     DigitalOutput,
-    /// Owned proportional output for PWM cooling demand.
-    DutyOutput,
 }
 
 /// One cached hardware measurement delivered by the existing physical interface owner.
@@ -248,7 +246,7 @@ impl Definition<'_> {
                 ) | (ResourceKind::Input, Some(InterfaceCapability::Boolean))
                     | (
                         ResourceKind::Output,
-                        Some(InterfaceCapability::DigitalOutput | InterfaceCapability::DutyOutput)
+                        Some(InterfaceCapability::DigitalOutput)
                     )
             );
             if !valid && self.flag("enabled") {
@@ -812,7 +810,7 @@ impl ModularCandidate<'_> {
             }
         }
         result.authors = authors;
-        result.validate(commands, &capability)?;
+        result.validate(commands)?;
         result.materialize();
         Ok(result)
     }
