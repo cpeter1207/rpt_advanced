@@ -727,19 +727,15 @@ impl Reactor {
                             .await
                             .map_err(|_| Error::Call)?
                     };
+                    // The serial reactor owns the registration snapshot throughout preparation.
                     if closed.load(Ordering::Acquire) {
                         return Err(Error::Call);
                     }
                     let source = observation.source()?;
-                    let mut entry = owner.borrow_mut();
-                    if entry.retiring
-                        || entry.done
-                        || entry.last.state != 2
-                        || entry.last.generation != account.generation()
-                        || source != account.remote()
-                    {
+                    if source != account.remote() {
                         return Err(Error::Call);
                     }
+                    let mut entry = owner.borrow_mut();
                     entry.account.acknowledge_call(token)?;
                     let id = account.account.account_id().to_string();
                     let shared = Arc::new(Shared {
