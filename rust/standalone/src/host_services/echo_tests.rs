@@ -73,7 +73,7 @@ fn peer_metadata_writes_only_the_supported_caller_prefix_for_both_protocols() {
 #[test]
 fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
     const CHILD: &str = "RPTADV_TEST_STANDALONE_MANAGED_ECHO";
-    if std::env::var_os(CHILD).is_some() {
+    if let Ok(scenario) = std::env::var(CHILD) {
         let mut owner = HostServicesOwner::new(None).unwrap();
         const LOCAL: &str = "01010101-0101-0101-0101-010101010101";
         unsafe extern "C" fn capture_line(
@@ -159,23 +159,46 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
             unsafe { fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_contexts\0") }
                 .unwrap();
         assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (2, 1));
-        check_attach_withdrawal(owner.descriptor(), LOCAL);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let code =
-                unsafe { managed_echo::OPERATIONS.shutdown.unwrap()(owner.descriptor.context) };
-            if code == 0 {
-                break;
+        match scenario.as_str() {
+            "attach" => check_attach_withdrawal(owner.descriptor(), LOCAL),
+            "apply" | "reverse" => {
+                // Attempt 9 is a staged live edit of the observed generation 4 account.
+                let phase = |phase| {
+                    wait_echo_step(|| unsafe {
+                        managed_echo::OPERATIONS.step.unwrap()(owner.descriptor.context, 9, phase)
+                    })
+                };
+                let exchange = if scenario == "reverse" {
+                    assert_eq!(phase(1), 0);
+                    3
+                } else {
+                    1
+                };
+                unsafe { report_state(2, 5, 5) };
+                assert_eq!(phase(exchange), -1);
+                assert_eq!(phase(3), -1, "the old generation cannot confirm reversal");
+                assert_eq!(phase(2), -1, "an uncertain exchange cannot publish");
+                assert_eq!(phase(4), -1, "the uncertain attempt retains its owners");
+                assert_eq!(read(), (0, Vec::new()));
+                assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (2, 1));
             }
-            assert_eq!(code, 1);
-            assert!(std::time::Instant::now() < until);
-            std::thread::yield_now();
+            other => panic!("unknown child scenario {other}"),
         }
+        assert_eq!(
+            wait_echo_step(|| unsafe {
+                managed_echo::OPERATIONS.shutdown.unwrap()(owner.descriptor.context)
+            }),
+            0
+        );
         assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (0, 0));
         assert_eq!(read(), (0, Vec::new()));
         assert_eq!(
             unsafe { managed_echo::OPERATIONS.shutdown.unwrap()(owner.descriptor.context) },
             0
+        );
+        assert_eq!(
+            unsafe { managed_echo::OPERATIONS.begin.unwrap()(owner.descriptor.context, 7, 10) },
+            -1
         );
         return;
     }
@@ -186,28 +209,42 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
     search.extend(std::env::split_paths(
         &std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default(),
     ));
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            concat!(
-                module_path!(),
-                "::echo_accounts_prepare_before_activation_and_dial_from_the_stable_context"
-            )
-            .split_once("::")
-            .unwrap()
-            .1,
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("LD_LIBRARY_PATH", std::env::join_paths(search).unwrap())
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-        "{}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    for scenario in ["attach", "apply", "reverse"] {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::echo_accounts_prepare_before_activation_and_dial_from_the_stable_context"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--nocapture",
+            ])
+            .env(CHILD, scenario)
+            .env("LD_LIBRARY_PATH", std::env::join_paths(&search).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{scenario}: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+fn wait_echo_step(mut step: impl FnMut() -> i32) -> i32 {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let code = step();
+        if code != 1 {
+            return code;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
 }
 
 fn check_attach_withdrawal(table: &host_abi::rptadv_host_services_v11, local: &str) {
@@ -289,6 +326,11 @@ fn check_attach_withdrawal(table: &host_abi::rptadv_host_services_v11, local: &s
     attach();
     assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
     assert_eq!(probe.result.load(Ordering::Relaxed), 1);
+    // The staged edit cannot publish once admission starts closing.
+    assert_eq!(
+        unsafe { managed_echo::OPERATIONS.step.unwrap()(table.context, 9, 2) },
+        -1
+    );
     assert_eq!(Arc::strong_count(echo), owners);
     assert_eq!(read_peer(&mut info), -1);
     attach();
