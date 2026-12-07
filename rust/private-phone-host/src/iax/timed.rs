@@ -141,6 +141,7 @@ impl IaxPeer {
             request_flags,
             reserved: 0,
         };
+        let expected = request;
         let status = unsafe {
             poll(
                 self.handle.as_ptr(),
@@ -161,69 +162,84 @@ impl IaxPeer {
                 ptr::from_mut(&mut request).cast(),
             )
         };
-        let record = request.prefix;
-        #[cfg(test)]
-        if status == 1 {
-            eprintln!(
-                "IAX source diagnostic native-required-buffer capacity={} required={}",
-                pcm.len(),
-                record.event_length
-            );
-        } else if status != 0 {
-            eprintln!("IAX source diagnostic native-poll-error");
-        }
-        if status != 0
-            || request.request_flags != request_flags
-            || request.reserved != 0
-            || record.struct_size as usize != size_of::<abi::rptadv_iax2_timed_event_v2>()
-            || record.abi_version != 2
-            || (service && !matches!(record.event_kind, 0 | 8))
-            || record.host_clock_epoch != host_epoch
-            || record.reference_now_ns != reference_now_ns
-            || record.acknowledged_media_epoch != acknowledged_media_epoch
-            || record.media_epoch == 0
-            || record.flags & !3 != 0
-            || (record.flags & 1 != 0
-                && (record.event_kind != 1 || record.born_ns > reference_now_ns))
-            || (record.flags & 2 != 0 && matches!(record.event_kind, 1 | 7))
-        {
-            #[cfg(test)]
-            if status == 0 {
-                eprintln!("IAX source diagnostic invalid-record-header-or-flags");
-            }
-            return Err(IaxError::Operation);
-        }
-        let length = record.event_length;
-        let kind = match record.event_kind {
-            0 if length == 0 => Kind::None,
-            1 if length > 0 && length <= pcm.len() => Kind::Audio(length),
-            2 if length <= text.len() => Kind::Ignored,
-            3 if length == 0 => Kind::Hangup,
-            4 if length == 1 && matches!(text[0], b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#') => {
-                Kind::Digit(text[0])
-            }
-            5 | 6 if length == 0 => Kind::Ignored,
-            7 if length > 0 && length <= u32::MAX as usize => Kind::Gap(length as u32),
-            8 if length == 0 && record.flags & 2 != 0 => Kind::None,
-            _ => {
-                #[cfg(test)]
-                eprintln!("IAX source diagnostic invalid-record-kind-or-length");
-                return Err(IaxError::Operation);
-            }
-        };
-        if matches!(kind, Kind::Audio(_) | Kind::Gap(_))
-            && record.source_start.checked_add(length as u64).is_none()
-        {
-            #[cfg(test)]
-            eprintln!("IAX source diagnostic source-range-overflow");
-            return Err(IaxError::Operation);
-        }
-        Ok(Event {
-            kind,
-            media_epoch: record.media_epoch,
-            source_start: record.source_start,
-            born_ns: (record.flags & 1 != 0).then_some(record.born_ns),
-            discontinuity: record.flags & 2 != 0,
-        })
+        decode_source_record(status, &expected, &request, pcm.len(), text)
     }
 }
+
+fn decode_source_record(
+    status: i32,
+    expected: &abi::rptadv_iax2_timed_event_v2,
+    response: &abi::rptadv_iax2_timed_event_v2,
+    pcm_capacity: usize,
+    text: &[u8],
+) -> Result<Event, IaxError> {
+    let record = &response.prefix;
+    let requested = &expected.prefix;
+    let service = expected.request_flags == abi::RPTADV_IAX2_SERVICE_ONLY;
+    #[cfg(test)]
+    if status == 1 {
+        eprintln!(
+            "IAX source diagnostic native-required-buffer capacity={pcm_capacity} required={}",
+            record.event_length
+        );
+    } else if status != 0 {
+        eprintln!("IAX source diagnostic native-poll-error");
+    }
+    if status != 0
+        || response.request_flags != expected.request_flags
+        || response.reserved != 0
+        || record.struct_size != requested.struct_size
+        || record.abi_version != requested.abi_version
+        || (service && !matches!(record.event_kind, 0 | 8))
+        || record.host_clock_epoch != requested.host_clock_epoch
+        || record.reference_now_ns != requested.reference_now_ns
+        || record.acknowledged_media_epoch != requested.acknowledged_media_epoch
+        || record.media_epoch == 0
+        || record.flags & !3 != 0
+        || (record.flags & 1 != 0
+            && (record.event_kind != 1 || record.born_ns > requested.reference_now_ns))
+        || (record.flags & 2 != 0 && matches!(record.event_kind, 1 | 7))
+    {
+        #[cfg(test)]
+        if status == 0 {
+            eprintln!("IAX source diagnostic invalid-record-header-or-flags");
+        }
+        return Err(IaxError::Operation);
+    }
+    let length = record.event_length;
+    let kind = match record.event_kind {
+        0 if length == 0 => Kind::None,
+        1 if length > 0 && length <= pcm_capacity => Kind::Audio(length),
+        2 if length <= text.len() => Kind::Ignored,
+        3 if length == 0 => Kind::Hangup,
+        4 if length == 1 && matches!(text[0], b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#') => {
+            Kind::Digit(text[0])
+        }
+        5 | 6 if length == 0 => Kind::Ignored,
+        7 if length > 0 && length <= u32::MAX as usize => Kind::Gap(length as u32),
+        8 if length == 0 && record.flags & 2 != 0 => Kind::None,
+        _ => {
+            #[cfg(test)]
+            eprintln!("IAX source diagnostic invalid-record-kind-or-length");
+            return Err(IaxError::Operation);
+        }
+    };
+    if matches!(kind, Kind::Audio(_) | Kind::Gap(_))
+        && record.source_start.checked_add(length as u64).is_none()
+    {
+        #[cfg(test)]
+        eprintln!("IAX source diagnostic source-range-overflow");
+        return Err(IaxError::Operation);
+    }
+    Ok(Event {
+        kind,
+        media_epoch: record.media_epoch,
+        source_start: record.source_start,
+        born_ns: (record.flags & 1 != 0).then_some(record.born_ns),
+        discontinuity: record.flags & 2 != 0,
+    })
+}
+
+#[cfg(test)]
+#[path = "timed_tests.rs"]
+mod tests;
