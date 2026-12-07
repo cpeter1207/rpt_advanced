@@ -2355,6 +2355,7 @@ pub(super) fn run(
         | "standalone-managed-asl-originate"
         | "standalone-managed-asl-permanent" => native::managed_asl::activation(&scenario, case),
         "native-private-authorized"
+        | "native-private-outgoing-publication-retry"
         | "native-private-auto-attach"
         | "native-private-registration-retirement"
         | "native-private-retained-vad"

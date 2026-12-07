@@ -39,6 +39,7 @@ CASES = (
     "standalone-managed-phone-mix-minus",
     "native-private-mailbox-access",
     "equipment-inventory",
+    "native-private-outgoing-publication-retry",
     "native-private-auto-attach",
     "native-private-registration-retirement",
     "native-private-retained-vad",

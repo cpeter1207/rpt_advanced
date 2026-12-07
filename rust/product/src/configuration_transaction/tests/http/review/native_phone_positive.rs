@@ -538,8 +538,19 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         network.join().unwrap()
     });
     wait_until(|| output.value.load(Ordering::Acquire) == 0);
+    let publication_retry = case.as_deref() == Ok("native-private-outgoing-publication-retry");
     let mut auto_attach = None;
-    let receipt = if case.as_deref() == Ok("native-private-auto-attach") {
+    let receipt = if publication_retry {
+        super::managed_phone_dial::publication_retry(
+            &client,
+            port,
+            &socket,
+            contact,
+            managed.owners.as_ref().unwrap(),
+            &output,
+        );
+        None
+    } else if case.as_deref() == Ok("native-private-auto-attach") {
         auto_attach = Some(explicit_attachment(
             &client, &path, &socket, contact, &output,
         ));
@@ -874,7 +885,17 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         withdrawn.join().unwrap();
     });
     assert!(managed.stop());
-    if let Some(result) = auto_attach {
+    if publication_retry {
+        assert!(
+            WorkingFiles::open(&scenario.fixture.0)
+                .unwrap()
+                .try_writer_lease()
+                .is_ok()
+        );
+        eprintln!(
+            "PHONE_PUBLICATION_RETRY refused_once=true retired=true redial_attached=true pcm=true withdrawal=true joined=true"
+        );
+    } else if let Some(result) = auto_attach {
         assert!(
             WorkingFiles::open(&scenario.fixture.0)
                 .unwrap()

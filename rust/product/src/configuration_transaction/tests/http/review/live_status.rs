@@ -244,7 +244,10 @@ fn status_schema_scopes(client: &Client<'_>) {
 
 fn physical_audio_levels(client: &Client<'_>, runtime: &RuntimeFixture, station: ResourceId) {
     use crate::{
-        management::live::{Domain, Port},
+        management::{
+            live::{Domain, Port},
+            status::edges::{Edge, Payload, RadioSignal},
+        },
         radio_feedback::{
             FRESH_MS, Level, PhysicalReceive, PhysicalStatus, ReceiveLevels, TransmitLevels,
         },
@@ -287,6 +290,7 @@ fn physical_audio_levels(client: &Client<'_>, runtime: &RuntimeFixture, station:
             ports: BTreeMap::from([(
                 station,
                 Port {
+                    receive_sample_ms: Some(sample.at_ms),
                     physical_status: Some(sample),
                     ..Port::default()
                 },
@@ -318,6 +322,26 @@ fn physical_audio_levels(client: &Client<'_>, runtime: &RuntimeFixture, station:
     assert_eq!(receiver["qualified"], true);
     assert_eq!(receiver["ctcss_decode_index"], 5);
 
+    {
+        let mut observed = runtime.observed.lock().unwrap();
+        let generation = observed.owners[&station];
+        let edges = observed.status_edges.get_or_insert_default();
+        for signal in [RadioSignal::Fault, RadioSignal::ReceiveUnknown] {
+            edges.push(Edge {
+                port: station,
+                generation,
+                at_ms: sample.at_ms,
+                payload: Payload::Radio(signal),
+            });
+        }
+    }
+    let signals = format!("/status/ports/{station}/radio_signals");
+    assert!(wait_for(client, &path, |body| {
+        body.pointer(&signals).is_some_and(|rows| {
+            rows["source"]["quality"] == "fault" && rows["admission"]["quality"] == "unavailable"
+        })
+    }));
+
     let stale = u16::try_from(FRESH_MS + 1).unwrap();
     publish(stale, sample.with_callbacks(true, false).unwrap());
     assert!(wait_for(client, &path, |body| {
@@ -325,6 +349,12 @@ fn physical_audio_levels(client: &Client<'_>, runtime: &RuntimeFixture, station:
             .is_some_and(|audio| audio["quality"] == "stale")
     }));
     let expired = client.get(&path).body;
+    let rows = expired.pointer(&signals).unwrap();
+    assert_eq!(rows["source"]["quality"], "fault");
+    assert_eq!(rows["source"].get("raw_keyed"), Some(&Value::Null));
+    assert_eq!(rows["admission"]["quality"], "unavailable");
+    assert_eq!(rows["admission"]["reason"], "receive_path_unavailable");
+    assert_eq!(rows["admission"].get("qualified"), Some(&Value::Null));
     let reading = expired.pointer(&physical).unwrap();
     assert_eq!(reading["observed_at"], audio["observed_at"]);
     assert_eq!(reading["rx_input"], audio["rx_input"]);

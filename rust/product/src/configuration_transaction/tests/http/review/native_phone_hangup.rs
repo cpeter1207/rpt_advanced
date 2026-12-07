@@ -75,7 +75,7 @@ fn dialog_tag(header: &str) -> Option<&str> {
         .find_map(|field| field.trim().strip_prefix("tag="))
 }
 
-fn receive_bye(socket: &UdpSocket, invite: &Invite, wait: Duration) -> bool {
+pub(super) fn receive_bye(socket: &UdpSocket, invite: &Invite, wait: Duration) -> bool {
     let mut wire = [0; 8192];
     socket.set_read_timeout(Some(wait)).unwrap();
     let (packet, source) = match registrar::receive_register(socket, &mut wire) {

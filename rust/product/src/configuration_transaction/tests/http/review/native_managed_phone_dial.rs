@@ -18,6 +18,8 @@ mod hangup;
 #[path = "native_phone_progress.rs"]
 mod progress;
 
+pub(super) use progress::terminal::publication_retry;
+
 const MAPPING: &str = "fixture-dial";
 const CONTROL_CODE: &str = "*508";
 const DIAL_CODE: &str = "*509";

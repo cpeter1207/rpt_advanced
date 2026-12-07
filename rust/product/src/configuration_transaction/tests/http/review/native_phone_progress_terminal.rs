@@ -106,6 +106,100 @@ fn matches_dialog(request: &str, call: &Invite, method: &str) -> bool {
         && registrar::header(request, "CSeq") == format!("{} {method}", call.sequence)
 }
 
+pub(in super::super::super) fn publication_retry(
+    client: &Client<'_>,
+    station: &str,
+    socket: &UdpSocket,
+    contact: SocketAddr,
+    owner: &super::super::super::phone_owner::Owners,
+    output: &fixture::ReviewOutput,
+) {
+    let revision = client.get("/api/v1/health/").body["status"]["active_revision"].clone();
+    managed_asl::confirmed(client, revision.as_str().unwrap(), station);
+    let snapshot = format!("/api/v1/status/snapshot/?port={station}&topics=phone_patch");
+    let command = |action: Value| {
+        let result = operation(
+            client,
+            json!({"submitted":true,"targets":[station],"expected_active_revision":revision,"action":action}),
+        );
+        assert_eq!(result.code, 200);
+        let receipt = &result.body["receipt"]["outcomes"][0];
+        assert_eq!(receipt["target"], station);
+        assert_eq!(receipt["outcome"], "admitted");
+    };
+    let answered = || {
+        let media = UdpSocket::bind("127.0.0.1:0").unwrap();
+        command(json!({"action":"phone_dial","parameter":NUMBER}));
+        let mut invite = None;
+        await_invite(socket, &media, &mut invite, false);
+        let invite = invite.expect("admitted outgoing dial must reach the registrar");
+        assert_eq!(invite.source, contact);
+        assert_eq!(
+            invite.target,
+            format!("sip:{NUMBER}@{}", socket.local_addr().unwrap())
+        );
+        response(socket, &invite, 100);
+        assert!(live_status::wait_for(client, &snapshot, |body| {
+            body["status"]["ports"][station]["phone_patch"]["progress"]
+                .as_object()
+                .is_some_and(|rows| {
+                    rows.len() == 1 && rows.values().all(|r| r["phase"] == "dialing")
+                })
+        }));
+        socket.send_to(invite.answer.as_bytes(), contact).unwrap();
+        assert!(wire(socket, &invite, "ACK").is_some());
+        (invite, media)
+    };
+    let quiet = || {
+        live_status::wait_for(client, &snapshot, |body| {
+            let port = &body["status"]["ports"][station];
+            port["identity"]["state"] == "active"
+                && ["calls", "progress"].iter().all(|key| {
+                    port["phone_patch"][*key]
+                        .as_object()
+                        .is_none_or(|rows| rows.is_empty())
+                })
+        })
+    };
+
+    let prior = owner.retirement();
+    let routes = fixture::PHONE_ROUTE_INSTALLS.load(Ordering::Acquire);
+    owner.refuse_next_attach.store(true, Ordering::Release);
+    let (failed, _media) = answered();
+    assert!(hangup::receive_bye(socket, &failed, Duration::from_secs(4)));
+    assert!(!owner.refuse_next_attach.load(Ordering::Acquire));
+    assert!(quiet(), "unpublished dial retained a call or progress row");
+    assert_eq!(owner.retirement(), [prior[0], prior[1], prior[2] + 1]);
+    assert_eq!(
+        fixture::PHONE_ROUTE_INSTALLS.load(Ordering::Acquire),
+        routes
+    );
+
+    let (next, media) = answered();
+    assert_ne!(next.call_id, failed.call_id);
+    let mut caller = Caller::answered(socket, contact, media, next.media, Some(101));
+    caller.during(true, || {
+        assert!(live_status::wait_for(client, &snapshot, |body| {
+            body["status"]["ports"][station]["phone_patch"]["calls"]
+                .as_object()
+                .is_some_and(|calls| {
+                    calls.len() == 1
+                        && calls
+                            .values()
+                            .all(|c| c["direction"] == "outgoing" && c["attached"] == true)
+                })
+        }));
+    });
+    let credited = fixture::PHONE_ACCEPTED.load(Ordering::Acquire);
+    let audible = output.audible.load(Ordering::Acquire);
+    caller.audio(65, false);
+    assert!(fixture::PHONE_ACCEPTED.load(Ordering::Acquire) > credited);
+    assert!(output.audible.load(Ordering::Acquire) > audible);
+    command(json!({"action":"phone_hangup"}));
+    assert!(hangup::receive_bye(socket, &next, Duration::from_secs(4)));
+    assert!(quiet(), "the successful redial did not retire");
+}
+
 fn withdraw_pending(socket: &UdpSocket, call: &Invite) {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut bytes = [0; 8192];

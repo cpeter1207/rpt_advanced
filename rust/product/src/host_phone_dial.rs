@@ -511,12 +511,9 @@ impl Host {
         if let Phase::Answered(answer) = &mut attempt.phase {
             let io = answer.take().ok_or(RuntimeError::Rejected)?;
             if io.local() != local
-                || io.identity().protocol() != ProtocolId::Phone
                 || io.phone_account() != Some(&account.identity)
                 || io.generations().0 != account.generation
-                || io.generations().1 == 0
                 || !io.source_media()
-                || io.async_owner().is_none()
             {
                 return Err(RuntimeError::Rejected);
             }

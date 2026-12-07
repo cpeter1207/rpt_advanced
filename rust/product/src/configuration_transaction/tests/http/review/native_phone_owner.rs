@@ -15,6 +15,7 @@ pub(super) struct Owners {
     pub(super) station: Counters,
     phone: PhoneHost,
     trace: Trace,
+    pub(super) refuse_next_attach: std::sync::atomic::AtomicBool,
     reads: std::sync::Mutex<Option<ReadIdentity>>,
     pub(super) read_count: std::sync::atomic::AtomicUsize,
 }
@@ -98,6 +99,7 @@ impl Owners {
         Box::new(Self {
             station: Counters::default(),
             trace: Default::default(),
+            refuse_next_attach: Default::default(),
             reads: Default::default(),
             read_count: Default::default(),
             phone,
@@ -180,7 +182,7 @@ unsafe extern "C" fn destroy(ctx: *mut c_void, peer: *mut c_void) {
     }
 }
 unsafe extern "C" fn attach(
-    _: *mut c_void,
+    owner: *mut c_void,
     peer: *mut c_void,
     step: abi::rptadv_peer_step_v1,
     ctx: *mut c_void,
@@ -193,6 +195,13 @@ unsafe extern "C" fn attach(
     let (Some(call), Some(step)) = (unsafe { Adapter::call(peer) }, step) else {
         return -1;
     };
+    if unsafe { owner.cast::<Owners>().as_ref() }.is_some_and(|owner| {
+        owner
+            .refuse_next_attach
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }) {
+        return -1;
+    }
     let Ok(registration) = (unsafe { call.attach(step, ctx) }) else {
         return -1;
     };
