@@ -207,9 +207,18 @@ mod tests {
         let mut gate = ReceiveGate::new(2, 3, Duration::from_millis(15));
         assert!(!gate.update(tick(0), lease(2, 4, 1, tick(15))));
         assert!(!gate.update(tick(0), lease(2, 3, 1, tick(16))));
+        assert!(!gate.update(
+            tick(0),
+            ReceiveLease {
+                samples: 2_000..2_000,
+                ..lease(2, 3, 1, tick(10))
+            }
+        ));
         assert!(gate.update(tick(0), lease(2, 3, 1, tick(10))));
         assert!(!gate.permits(tick(1), None));
         assert!(!gate.permits(tick(1), Some(999..1_100)));
+        assert!(!gate.permits(tick(1), Some(1_000..2_001)));
+        assert!(!gate.permits(tick(1), Some(1_000..1_000)));
         assert!(gate.permits(tick(1), Some(1_000..2_000)));
         assert!(!gate.update(tick(2), lease(2, 3, 1, tick(30))));
         assert!(gate.update(tick(2), lease(2, 3, 2, tick(12))));
@@ -269,6 +278,11 @@ mod tests {
             rtp_timestamp: u64::from(u32::MAX) - 119,
         };
         assert_eq!(anchor.rtp_window(4, 7, 1_000..1_000), None);
+        assert_eq!(
+            anchor.possible_source_window(7, anchor.rtp_timestamp..anchor.rtp_timestamp, 0),
+            None
+        );
+        assert_eq!(anchor.rtp_window(4, 8, 1_000..1_480), None);
         assert_eq!(
             anchor.rtp_window(4, 7, 1_000..1_480),
             Some(anchor.rtp_timestamp..anchor.rtp_timestamp + 480)

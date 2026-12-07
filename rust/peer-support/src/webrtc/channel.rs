@@ -174,6 +174,11 @@ mod tests {
         assert!(Lease::decode(text.replace("\"1\"", "\"01\"").as_bytes()).is_none());
         assert!(Lease::decode(text.replace("\"1\"", "1").as_bytes()).is_none());
         assert!(Lease::decode(text.replace("\"1\"", "\"1\",\"grant\":\"1\"").as_bytes()).is_none());
+        for invalid in ["", "100000000000000000000", "-1"] {
+            let malformed = text.replace("\"1\"", &format!("\"{invalid}\""));
+            assert!(Lease::decode(malformed.as_bytes()).is_none(), "{invalid:?}");
+        }
+        assert!(Lease::decode(b"").is_none());
         let expired = Instant::now();
         assert_eq!(
             lease.with_local_expiry(expired).unwrap().expires_at,

@@ -204,10 +204,16 @@ mod tests {
 
     #[test]
     fn keeps_uncalibrated_and_absent_readings_distinct() {
+        assert_eq!(rssi().measurement.quantity(), Quantity::Rssi);
         for measurement in [
             Measurement::UncalibratedRssi {
                 value: 427.0,
                 unit: IndicatorUnit::AdcCounts,
+            },
+            Measurement::NoiseFloor {
+                dbm: -125.3,
+                calibration_id: "antenna-input-2".into(),
+                uncertainty_db: Some(0.0),
             },
             Measurement::NoiseFloor {
                 dbm: -125.3,
@@ -229,6 +235,9 @@ mod tests {
                 measurement,
                 ..rssi()
             };
+            if let Measurement::Unavailable { quantity } = record.measurement {
+                assert_eq!(record.measurement.quantity(), quantity);
+            }
             let bytes = record.encode().unwrap();
             assert_eq!(ReceiverQuality::decode(&bytes), Some(record));
         }
@@ -244,6 +253,7 @@ mod tests {
             wire.replace(r#""dbm":-103.25"#, r#""dbm":-103.25,"\u0064bm":-103.25"#),
             wire.replace(r#""uncertainty_db":1.5"#, r#""uncertainty_db":-0.5"#),
             wire.replace("antenna-input-2", ""),
+            wire.replace("receiver-1", " "),
             wire.replace(r#""rate_hz":48000"#, r#""rate_hz":0"#),
             wire.replace("18446744073709550655", "18446744073709551615"),
         ] {
@@ -252,11 +262,31 @@ mod tests {
         }
         assert!(ReceiverQuality::decode(&[b' '; MAX_TIMING_BYTES + 1]).is_none());
 
-        let mut invalid = record;
-        invalid.measurement = Measurement::Snr {
-            db: f64::NAN,
-            uncertainty_db: None,
-        };
-        assert!(invalid.encode().is_none());
+        for measurement in [
+            Measurement::Snr {
+                db: f64::NAN,
+                uncertainty_db: None,
+            },
+            Measurement::Snr {
+                db: 14.4,
+                uncertainty_db: Some(f64::INFINITY),
+            },
+            Measurement::NoiseFloor {
+                dbm: f64::NEG_INFINITY,
+                calibration_id: "antenna-input-2".into(),
+                uncertainty_db: None,
+            },
+            Measurement::NoiseFloor {
+                dbm: -125.3,
+                calibration_id: "antenna-input-2".into(),
+                uncertainty_db: Some(-0.25),
+            },
+        ] {
+            let invalid = ReceiverQuality {
+                measurement,
+                ..record.clone()
+            };
+            assert!(invalid.encode().is_none());
+        }
     }
 }
