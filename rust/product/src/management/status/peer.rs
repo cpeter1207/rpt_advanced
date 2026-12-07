@@ -194,7 +194,7 @@ pub(super) fn project(
                             (DSP_OUTPUT, &native.dsp_output, "active")
                         }
                         "provider_dsp_output" => (RING_OUTPUT, &native.ring_output, "bypassed"),
-                        STATION_MIX_INPUT if native.station_mix_input.available => {
+                        STATION_MIX_INPUT => {
                             (STATION_MIX_INPUT, &native.station_mix_input, "active")
                         }
                         _ => return None,
