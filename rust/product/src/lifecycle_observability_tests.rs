@@ -254,6 +254,15 @@ fn site_resources_are_never_projected_on_a_radio_port() {
 
 #[test]
 fn registration_observer_discards_an_account_observation_returned_after_replacement() {
+    registration_observation_during_reload(true);
+}
+
+#[test]
+fn registration_observer_rechecks_revision_when_its_account_remains_current() {
+    registration_observation_during_reload(false);
+}
+
+fn registration_observation_during_reload(replace_account: bool) {
     use crate::{abi, management::AdoptionOutcome};
     use std::{
         ffi::c_void,
@@ -289,9 +298,9 @@ fn registration_observer_discards_an_account_observation_returned_after_replacem
         .unwrap_or_else(|error| error.into_inner());
     assert_eq!(lifecycle::fixture_stop(), 0);
     SKIP_TICKER_THREAD.store(true, Ordering::Release);
-    let configuration = |wire| {
+    let configuration = |wire, display_name: &str| {
         fixture::station::prepare(
-            &[(LOCAL, "radio", json!({}))],
+            &[(LOCAL, "radio", json!({"name":display_name}))],
             &[
                 (
                     LOCAL,
@@ -314,13 +323,15 @@ fn registration_observer_discards_an_account_observation_returned_after_replacem
     table.asl_provider = Box::leak(Box::new(provider));
     let engine = unsafe {
         lifecycle::fixture_engine(
-            configuration(1000),
+            configuration(1000, "Radio"),
             Box::leak(Box::new(table)),
             fixture::control_descriptor(),
         )
     }
     .unwrap();
     engine.refresh_domain(None, true);
+    let initial_selection = engine.run(|host| Ok(host.status_selection())).unwrap();
+    let initial_revision = engine.revision.load(Ordering::Acquire);
     let incumbent = engine.modular_observed().domain;
     let (owner, registration) = incumbent.registrations.iter().next().unwrap();
     assert!(registration.registered);
@@ -339,9 +350,15 @@ fn registration_observer_discards_an_account_observation_returned_after_replacem
         let delayed = scope.spawn(|| engine.refresh_domain(None, true));
         observed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(
-            lifecycle::reload(&engine, configuration(1001)),
+            lifecycle::reload(
+                &engine,
+                configuration(if replace_account { 1001 } else { 1000 }, "Renamed radio")
+            ),
             Ok(AdoptionOutcome::Confirmed)
         ));
+        assert_ne!(engine.revision.load(Ordering::Acquire), initial_revision);
+        let selection = engine.run(|host| Ok(host.status_selection())).unwrap();
+        assert_eq!(selection != initial_selection, replace_account);
         engine.refresh_domain(None, true);
         let replacement = engine.modular_observed().domain;
         release.send(()).unwrap();
@@ -353,7 +370,7 @@ fn registration_observer_discards_an_account_observation_returned_after_replacem
     assert_eq!(lifecycle::fixture_stop(), 0);
     let current = &replacement.registrations[owner];
     assert!(current.registered);
-    assert_ne!(current.generation, generation);
+    assert_eq!(current.generation != generation, replace_account);
     assert!(Arc::ptr_eq(&after, &replacement));
 }
 

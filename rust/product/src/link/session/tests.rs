@@ -57,7 +57,7 @@ pub(crate) struct State {
     tail_remaining: usize,
     tail_calls: usize,
     pub(crate) prepared: Vec<(Vec<u8>, u32)>,
-    prepared_frames: Vec<u32>,
+    pub(in crate::link) prepared_frames: Vec<u32>,
     pub(crate) prepared_result: i32,
     call_elapsed: u32,
     deadlines: Vec<u64>,

@@ -931,6 +931,86 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_phone_claim_retires_blocked_and_queued_link_audio() {
+        use crate::link::ring::{InboundPolicy, InboundRing};
+        use rpt_advanced_core::{
+            controller::{ControllerSettings, CourtesySettings, NodeController},
+            link::{AudioPeer, LinkAudio, MediaIsolation, Mode, SourcePosition},
+        };
+
+        let isolation = Arc::new(MediaIsolation::default());
+        let (_incoming_writer, incoming) =
+            InboundRing::open_receiver(48_000, InboundPolicy::Peer).unwrap();
+        let (writer, wire) = LinkAudioQueue::new(BLOCK * 2, 4).unwrap().into_endpoints();
+        let peer = AudioPeer::new("2000", Mode::TRANSCEIVE, incoming, writer, BLOCK, 0).unwrap();
+        let (audio, mut dispatcher) = LinkAudio::new(vec![peer], BLOCK).unwrap();
+        let mut audio = audio.with_media_isolation(&mut dispatcher, Arc::clone(&isolation));
+        let (mut node, _) = NodeController::new(
+            ControllerSettings {
+                full_duplex: true,
+                ..ControllerSettings::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        let mut mix = |block: usize, now_ms: u64, value: f32| {
+            audio
+                .process(
+                    &mut node,
+                    true,
+                    &mut [value; BLOCK],
+                    SourcePosition {
+                        generation: 1,
+                        sample: (block * BLOCK) as u64,
+                        stream: 1,
+                        born_ns: Some(now_ms * 1_000_000),
+                    },
+                )
+                .unwrap();
+            assert_eq!(dispatcher.dispatch(1), 1);
+        };
+
+        let (mut io, provider) = peer_with_egress(48_000, true, true);
+        let mut outbound = Outbound::new(48_000, wire).unwrap();
+        outbound.bind_media_isolation(Arc::clone(&isolation));
+        let (mixed, codec) = outbound.status_meters(true);
+        let (mut mixed, mut codec) = (mixed.unwrap(), codec.unwrap());
+        provider.lock().unwrap().prepared_result = 1;
+        mix(0, 1000, 0.25);
+        assert_eq!(outbound.step(&mut io, 1000).unwrap(), Some(1_200_000_000));
+        assert_eq!(outbound.statistics.snapshot().blocked, 1);
+
+        mix(1, 1021, 0.5);
+        let private_call = isolation.hold().unwrap();
+        provider.lock().unwrap().prepared_result = 0;
+        assert_eq!(outbound.step(&mut io, 1020).unwrap(), Some(1_021_000_000));
+        assert!(outbound.pending.is_none());
+        assert_eq!(mixed.latest().unwrap().quality, Quality::Unavailable);
+        assert_eq!(codec.latest().unwrap().quality, Quality::Unavailable);
+        outbound.step(&mut io, 1021).unwrap();
+        assert_eq!(
+            outbound.statistics.snapshot().expired_native_samples,
+            BLOCK as u64
+        );
+
+        mix(2, 1041, 0.625);
+        outbound.step(&mut io, 1041).unwrap();
+        assert_eq!(provider.lock().unwrap().prepared.len(), 1);
+        assert_eq!(outbound.statistics.snapshot().accepted, 0);
+
+        drop(private_call);
+        mix(3, 1061, 0.75);
+        outbound.step(&mut io, 1061).unwrap();
+        assert_eq!(outbound.statistics.snapshot().accepted, 1);
+        let provider = provider.lock().unwrap();
+        assert_eq!(provider.prepared_frames, [BLOCK as u32, BLOCK as u32]);
+        assert_eq!(provider.prepared[0].0, vec![25; BLOCK]);
+        assert_eq!(provider.prepared[1].0, vec![75; BLOCK]);
+    }
+
+    #[test]
     fn future_contiguous_span_keeps_the_live_fir_history() {
         for next_burst in [1, 2] {
             let (mut io, _) = peer_with_egress(8000, true, true);

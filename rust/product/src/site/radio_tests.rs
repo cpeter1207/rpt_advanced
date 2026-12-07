@@ -159,6 +159,9 @@ fn declared_site_pins_keep_radio_signaling_and_general_io_separate() {
         };
         declared_pin_capability(profile, &owner, kind)
     };
+    let input = ResourceKind::Input;
+    let output = ResourceKind::Output;
+    let writable = Some(InterfaceCapability::DigitalOutput);
     for encoder in [None, Some("ctcss"), Some("dcs")] {
         let mut tx = json!({"ptt":{"source":"parallel","pin":[4]}});
         if let Some(encoder) = encoder {
@@ -174,7 +177,7 @@ fn declared_site_pins_keep_radio_signaling_and_general_io_separate() {
                     "",
                     json!({
                         "audio":{"device_identifier":"fixture-radio"},
-                        "gpio":{"pins":{"1":"out1"}},
+                        "gpio":{"pins":{"1":"out1","7":"out0","8":"out1"},"clip_led_pin":8},
                         "parallel":{"outputs":{"2":"out0","3":"out1","4":"ptt"},
                             "inputs":{"10":"in","12":"cor","13":"ctcss"}}
                     }),
@@ -183,9 +186,6 @@ fn declared_site_pins_keep_radio_signaling_and_general_io_separate() {
             ],
         );
         let profile = config.runtime().radio.port(port).unwrap();
-        let input = ResourceKind::Input;
-        let output = ResourceKind::Output;
-        let writable = Some(InterfaceCapability::DigitalOutput);
         assert_eq!(profile.signals.tx.ctcss.enabled, encoder == Some("ctcss"));
         assert_eq!(profile.signals.tx.dcs.enabled, encoder == Some("dcs"));
         assert_eq!(
@@ -194,6 +194,8 @@ fn declared_site_pins_keep_radio_signaling_and_general_io_separate() {
                 .is_none()
                 .then_some(InterfaceCapability::DigitalOutput)
         );
+        assert_eq!(declared(profile, "/gpio/pins/7", output), writable);
+        assert_eq!(declared(profile, "/gpio/pins/8", output), None);
         for pin in ["/parallel/pins/2", "/parallel/pins/3"] {
             assert_eq!(declared(profile, pin, output), writable);
         }
@@ -215,6 +217,65 @@ fn declared_site_pins_keep_radio_signaling_and_general_io_separate() {
         without_bank.settings.interface.parallel.base_address = 0;
         assert_eq!(declared(&without_bank, "/parallel/pins/2", output), None);
     }
+
+    // SPHUSB dedicates pins 2, 3 and 4 to the decoder, carrier and PTT.
+    // DSP encode leaves its ordinary output available to site equipment.
+    for tone in ["ctcss", "dcs"] {
+        let mut tx = json!({"ptt":{"source":"radio_interface_gpio","pin":[4]}});
+        tx[tone] = json!({"enabled":true,"source":"dsp"});
+        let config = prepare(
+            &[(LOCAL, "local", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"gpio":{"wiring_profile":"sphusb","pins":{"1":"out1"}}}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::RxSignaling,
+                    "",
+                    json!({
+                        "squelch":{"source":"radio_interface_gpio","pin":[3]},
+                        "ctcss":{"enabled":true,"source":"radio_interface_gpio","pin":[2]}
+                    }),
+                ),
+                (LOCAL, ResourceKind::TxSignaling, "", tx),
+            ],
+        );
+        let profile = config.runtime().radio.port(port).unwrap();
+        assert_eq!(profile.signals.rx.squelch.binding.pins, [3]);
+        assert_eq!(profile.signals.rx.ctcss.binding.pins, [2]);
+        assert_eq!(profile.signals.tx.ptt.pins, [4]);
+        assert_eq!(profile.signals.tx.ctcss.enabled, tone == "ctcss");
+        assert_eq!(profile.signals.tx.dcs.enabled, tone == "dcs");
+        assert_eq!(declared(profile, "/gpio/pins/1", output), writable);
+        assert_eq!(declared(profile, "/gpio/pins/2", input), None);
+        assert_eq!(declared(profile, "/gpio/pins/3", input), None);
+        assert_eq!(declared(profile, "/gpio/pins/4", output), None);
+    }
+
+    let alsa = prepare(
+        &[(LOCAL, "local", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"backend":"alsa","device_identifier":"hw:3,0"}}),
+            ),
+            (
+                LOCAL,
+                ResourceKind::RxSignaling,
+                "",
+                json!({"squelch":{"enabled":false},"vad":{"enabled":true}}),
+            ),
+        ],
+    );
+    let profile = alsa.runtime().radio.port(port).unwrap();
+    assert!(profile.signals.rx.vad_enabled);
+    assert_eq!(declared(profile, "/gpio/pins/1", input), None);
 }
 
 #[test]

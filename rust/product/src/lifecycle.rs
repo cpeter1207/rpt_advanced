@@ -1301,41 +1301,29 @@ pub(crate) extern "C" fn rptadv_product_stop() -> i32 {
     .unwrap_or(-1)
 }
 
-/// Check current policy and topology before the adapter answers an incoming channel.
+/// Check the retained private call owner before the adapter answers the call.
 unsafe extern "C" fn rptadv_product_authorize_incoming(
     request: *const abi::rptadv_incoming_peer_v1,
     peer: *mut c_void,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| -> Result<(), RuntimeError> {
         let (engine, _call) = selected()?;
-        let (protocol, local, remote, source) = unsafe { incoming_identity(request) }?;
-        if protocol == rpt_advanced_core::link::ProtocolId::Phone {
-            let metadata = unsafe { engine.services.inspect_peer(peer) }
-                .map_err(|_| RuntimeError::Rejected)?;
-            if metadata.identity().protocol() != protocol
-                || metadata.identity().wire_identity() != remote
-                || metadata.local() != local
-            {
-                return Err(RuntimeError::Rejected);
-            }
-            return engine.run(move |host| {
-                let (account, generation) = metadata.phone_owner().ok_or(RuntimeError::Rejected)?;
-                host.authorize_phone_owner(&local, account, generation)
-            });
+        let (protocol, local, remote, _) = unsafe { incoming_identity(request) }?;
+        // AllStarLink uses its account-bound admission table. EchoLink owns its live QSO.
+        if protocol != rpt_advanced_core::link::ProtocolId::Phone {
+            return Err(RuntimeError::Rejected);
         }
-        // Echo admission must inspect the live provider QSO. A null/pre-answer
-        // authorization path is available only for conventional IAX channels.
-        if protocol != rpt_advanced_core::link::ProtocolId::AllStarLink || !peer.is_null() {
+        let metadata =
+            unsafe { engine.services.inspect_peer(peer) }.map_err(|_| RuntimeError::Rejected)?;
+        if metadata.identity().protocol() != protocol
+            || metadata.identity().wire_identity() != remote
+            || metadata.local() != local
+        {
             return Err(RuntimeError::Rejected);
         }
         engine.run(move |host| {
-            let owner = host
-                .runtime
-                .network_owner(&local)
-                .ok_or(RuntimeError::MissingNode)?
-                .to_owned();
-            host.lookup(&owner, &remote, Some(&source))?;
-            host.runtime.authorize_incoming(&owner, &remote, true)
+            let (account, generation) = metadata.phone_owner().ok_or(RuntimeError::Rejected)?;
+            host.authorize_phone_owner(&local, account, generation)
         })
     }))
     .ok()

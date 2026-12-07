@@ -1773,7 +1773,7 @@ fn remote_candidate_dispatch_ignores_denied_command_but_keeps_accepted_effect() 
 
 #[test]
 fn regeneration_dispatch_obeys_node_configuration_and_reload() {
-    use rpt_advanced_core::runtime::dtmf::DigitOutcome;
+    use rpt_advanced_core::{link::PeerSignals, runtime::dtmf::DigitOutcome};
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1802,6 +1802,17 @@ fn regeneration_dispatch_obeys_node_configuration_and_reload() {
                 .execute_digit("missing".into(), DigitOutcome::Regenerate('5'))
                 .is_err()
         );
+        let peer = PeerSignals::new();
+        let reply = peer.reply_target();
+        for local in [LOCAL, "missing"] {
+            let origin = reply.regeneration_origin().unwrap();
+            assert_eq!(
+                engine
+                    .execute_digit(local.into(), DigitOutcome::ReceivedDigit('6', origin))
+                    .is_ok(),
+                local == LOCAL
+            );
+        }
         assert!(
             engine
                 .run(|host| host.status_text(LOCAL))
@@ -2176,6 +2187,21 @@ fn public_commands_cover_link_modes_status_digits_and_admission_failures() {
     let configuration = || active_configuration(&[battery()]);
     assert_eq!(unsafe { start(configuration()) }, 0);
 
+    // The configured ASL account is admitted only through its account-bound API.
+    for remote in [c"2000", c"3002000"] {
+        let request = crate::fixture::incoming_request(
+            c"1000".as_ptr(),
+            4,
+            remote.as_ptr(),
+            remote.to_bytes().len(),
+            c"127.0.0.1".as_ptr(),
+            9,
+        );
+        assert_eq!(
+            unsafe { descriptor().authorize_incoming.unwrap()(&request, ptr::null_mut()) },
+            -1
+        );
+    }
     assert_eq!(
         unsafe {
             descriptor().authorize_incoming.unwrap()(

@@ -22,16 +22,38 @@ pub(super) unsafe extern "C" fn control(
             let before = req.command.value;
             match req.command.command {
                 abi::URP_AST_COMMAND_GET_MIXER => {
-                    req.command.value = match req.command.target {
+                    let initial = match req.command.target {
                         abi::URP_AST_MIXER_RECEIVE => 317,
                         abi::URP_AST_MIXER_TRANSMIT_A => 442,
                         abi::URP_AST_MIXER_TRANSMIT_B => 999,
                         _ => return -7,
                     };
+                    req.command.value = state
+                        .maintenance_mixers
+                        .lock()
+                        .unwrap()
+                        .get(&req.command.target)
+                        .copied()
+                        .unwrap_or(initial);
+                }
+                abi::URP_AST_COMMAND_SET_MIXER => {
+                    state
+                        .maintenance_mixers
+                        .lock()
+                        .unwrap()
+                        .insert(req.command.target, before);
                 }
                 abi::URP_AST_COMMAND_READ_EEPROM => {
-                    req.command.eeprom_words[63] = 925;
+                    if let Some(words) = *state.maintenance_eeprom.lock().unwrap() {
+                        req.command.eeprom_words = words;
+                    } else {
+                        req.command.eeprom_words[63] = 925;
+                    }
                 }
+                abi::URP_AST_COMMAND_WRITE_EEPROM => {
+                    *state.maintenance_eeprom.lock().unwrap() = Some(req.command.eeprom_words);
+                }
+                abi::URP_AST_COMMAND_SAVE_TUNING_EEPROM => (),
                 abi::URP_AST_COMMAND_SET_TEST_TONE
                 | abi::URP_AST_COMMAND_SET_CTCSS_INHIBIT
                 | abi::URP_AST_COMMAND_SET_SUBAUDIBLE_OVERRIDE => (),
@@ -81,6 +103,12 @@ pub(super) fn exercise(client: &Client<'_>, resource: &str, counters: &Counters)
             (abi::URP_AST_COMMAND_SET_CTCSS_INHIBIT, 1),
             (abi::URP_AST_COMMAND_SET_SUBAUDIBLE_OVERRIDE, 1),
             (100, 1),
+            (100, 0),
+            (abi::URP_AST_COMMAND_SET_MIXER, 614),
+            (abi::URP_AST_COMMAND_GET_MIXER, 0),
+            (abi::URP_AST_COMMAND_WRITE_EEPROM, 0),
+            (abi::URP_AST_COMMAND_SAVE_TUNING_EEPROM, 0),
+            (abi::URP_AST_COMMAND_READ_EEPROM, 0),
             (101, 0),
             (abi::URP_AST_COMMAND_GET_MIXER, 0),
             (100, 1),

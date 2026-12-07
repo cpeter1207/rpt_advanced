@@ -25,6 +25,7 @@ cli = [
     "--key",
     str(keys / "cli.key"),
 ]
+words = [index * 257 for index in range(64)]
 actions = [
     {"operation": "get_mixer", "target": "receive"},
     {"operation": "get_mixer", "target": "transmit_a"},
@@ -36,6 +37,12 @@ actions = [
     {"operation": "set_ctcss_inhibit", "enabled": True},
     {"operation": "set_subaudible_override", "enabled": True},
     {"operation": "transmit", "keyed": True},
+    {"operation": "transmit", "keyed": False},
+    {"operation": "set_mixer", "target": "transmit_a", "level": 614},
+    {"operation": "get_mixer", "target": "transmit_a"},
+    {"operation": "write_eeprom", "words": words},
+    {"operation": "save_tuning_eeprom"},
+    {"operation": "read_eeprom"},
     {"operation": "clear_manual"},
     {"operation": "get_mixer", "target": "receive"},
 ]
@@ -53,6 +60,8 @@ levels = [d["receipt"]["outcomes"][0]["result"]["level"] for d in docs[:3]]
 assert levels == [317, 442, 999]
 assert docs[3]["receipt"]["outcomes"][0]["result"]["words"] == [0] * 63 + [925]
 assert all(d["receipt"]["state"] == "completed" for d in docs[: len(actions)])
+assert docs[len(actions) - 6]["receipt"]["outcomes"][0]["result"]["level"] == 614
+assert docs[len(actions) - 3]["receipt"]["outcomes"][0]["result"]["words"] == words
 cleared, read_after_clear = docs[len(actions) - 2 : len(actions)]
 assert cleared["receipt"]["outcomes"] == [{"target": op_port, "outcome": "admitted"}]
 assert read_after_clear["receipt"]["outcomes"][0]["result"]["level"] == 317
