@@ -230,13 +230,19 @@ mod tests {
                     }],
                 )
             };
+        let complete_phase = |token, phase, expected| {
+            wait_for("managed ASL phase timed out", || {
+                let result = unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
+                assert!(
+                    result == 1 || result == expected,
+                    "phase {phase} returned {result}, expected {expected}"
+                );
+                result == expected
+            });
+        };
         let step = |token, phases: &[u32]| {
             for &phase in phases {
-                wait_for("managed ASL phase timed out", || {
-                    let result = unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
-                    assert!(matches!(result, 0 | 1), "phase {phase} returned {result}");
-                    result == 0
-                });
+                complete_phase(token, phase, 0);
             }
         };
         let observe = || {
@@ -280,14 +286,33 @@ mod tests {
             assert_eq!(observe(), (0, 5));
         };
 
-        let first = prepare_registrar(0, 1, &incumbent, [3; 16], 40);
+        // The reserved port permits preparing the selection but prevents a real bind.
+        let unavailable = prepare_registrar(0, 1, &incumbent, [3; 16], 40);
+        complete_phase(unavailable, 2, -1);
+        complete_phase(unavailable, 1, -1);
+        complete_phase(unavailable, 4, -1);
+        assert_eq!(observe(), (-1, 0));
+        assert_eq!(
+            incumbent.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        step(unavailable, &[3, 4]);
+        complete_phase(unavailable, 4, -1);
+
         drop(reserved);
-        step(first, &[1, 2, 4]);
+        let first = prepare_registrar(0, 2, &incumbent, [3; 16], 40);
+        step(first, &[1]);
         let incumbent_stream = connect(&incumbent);
+        // Retry apply while the same HTTPS request still owns the registrar.
+        step(first, &[1, 2, 4]);
         assert_eq!(observe(), (0, 2));
+        assert_eq!(
+            incumbent.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
 
         // A delay-only change leaves the unchanged registration in flight.
-        let retained = prepare_registrar(1, 2, &incumbent, [3; 16], 60);
+        let retained = prepare_registrar(2, 3, &incumbent, [3; 16], 60);
         step(retained, &[1, 2, 4]);
         assert_eq!(observe(), (0, 2));
         assert_eq!(
@@ -296,7 +321,7 @@ mod tests {
         );
 
         // Cancel the staged replacement while the incumbent request is still in flight.
-        let cancelled = prepare_registrar(2, 3, &candidate, [4; 16], 60);
+        let cancelled = prepare_registrar(3, 4, &candidate, [4; 16], 60);
         step(cancelled, &[3, 4]);
         assert_eq!(observe(), (0, 2));
         assert_eq!(
@@ -304,7 +329,7 @@ mod tests {
             ErrorKind::WouldBlock
         );
 
-        let interrupted = prepare_registrar(2, 4, &candidate, [4; 16], 60);
+        let interrupted = prepare_registrar(3, 5, &candidate, [4; 16], 60);
         // HTTPS is still in flight when apply withdraws the published owner.
         wait_pending(interrupted, 1);
         wait_pending(interrupted, 3);
@@ -312,14 +337,37 @@ mod tests {
         step(interrupted, &[3, 4]);
         witness(&incumbent);
 
-        let replacement = prepare_registrar(2, 5, &candidate, [4; 16], 60);
+        let replacement = prepare_registrar(3, 6, &candidate, [4; 16], 60);
         step(replacement, &[1, 2]);
         witness(&candidate);
-        step(replacement, &[3, 4]);
+        step(replacement, &[3]);
+        // A late apply or publish cannot revive the reversed selection.
+        complete_phase(replacement, 1, -1);
+        complete_phase(replacement, 2, -1);
+        step(replacement, &[4]);
         witness(&incumbent);
-        step(prepare(2, 6, &[]), &[1, 2, 4]);
+        step(prepare(3, 7, &[]), &[1, 2, 4]);
         assert_eq!(observe(), (-1, 0));
         assert!(host.join_asl());
+
+        let mut retired = ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                OPERATIONS.prepare_with_codecs.unwrap()(
+                    context,
+                    7,
+                    8,
+                    ptr::null(),
+                    0,
+                    &admission,
+                    ptr::null(),
+                    0,
+                    &mut retired,
+                )
+            },
+            -1
+        );
+        assert!(retired.is_null());
     }
 
     #[test]
