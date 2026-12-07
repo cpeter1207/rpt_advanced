@@ -156,12 +156,7 @@ impl Host {
                         .insert((local.to_owned(), source.to_owned(), None), *error);
                 }
             })?;
-        let delivery = self.site_effects(&target, effects, clock, caller);
-        if self.runtime.modular_configuration().is_none() {
-            // Legacy station callers inspect the separate delivery result in status.
-            return Ok(());
-        }
-        delivery?;
+        self.site_effects(&target, effects, clock, caller)?;
         if let Some((name, kind)) = actuator
             && let Some(error) = self.site_delivery.faults.get(&(target, name, Some(kind)))
         {
@@ -394,15 +389,14 @@ impl Host {
             return;
         }
         let observations = self.poll_sites(clock.now_ms);
-        let domain = self.runtime.modular_configuration().cloned();
-        let mut ptt = BTreeMap::new();
-        let names: Vec<_> = self
-            .runtime
-            .node_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        if let Some(domain) = &domain {
+        if let Some(domain) = self.runtime.modular_configuration().cloned() {
+            let names: Vec<_> = self
+                .runtime
+                .node_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let mut ptt = BTreeMap::new();
             for (key, port) in domain.registry.port_keys() {
                 if let Some(keyed) = self.live_ptt(&port.to_string(), clock.now_ms) {
                     ptt.insert(key.clone(), keyed);
@@ -410,29 +404,19 @@ impl Host {
             }
             let scope = ResourceScope::Site(domain.registry.site_id());
             let site = scope_name(scope);
-            let values = scope_observations(domain, scope, &observations);
+            let values = scope_observations(&domain, scope, &observations);
             let effects = self
                 .runtime
                 .advance_equipment(&site, clock.now_ms, &values, &ptt);
             let _ = self.site_effects(&site, effects, clock, None);
-        } else {
-            for name in &names {
-                if let Some(keyed) = self.live_ptt(name, clock.now_ms) {
-                    ptt.insert(PortKey::new(name), keyed);
-                }
-            }
-        }
-        for local in names {
-            let values = if let Some(domain) = &domain {
+            for local in names {
                 let port = local.parse().expect("registered station UUID");
-                scope_observations(domain, ResourceScope::Port(port), &observations)
-            } else {
-                observations.get(&local).cloned().unwrap_or_default()
-            };
-            let effects = self
-                .runtime
-                .advance_equipment(&local, clock.now_ms, &values, &ptt);
-            let _ = self.site_effects(&local, effects, clock, None);
+                let values = scope_observations(&domain, ResourceScope::Port(port), &observations);
+                let effects = self
+                    .runtime
+                    .advance_equipment(&local, clock.now_ms, &values, &ptt);
+                let _ = self.site_effects(&local, effects, clock, None);
+            }
         }
         let mut pending = std::mem::take(&mut self.site_delivery.pending);
         pending.retain(|(local, name, event, permit)| {
