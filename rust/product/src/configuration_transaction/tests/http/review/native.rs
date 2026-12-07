@@ -113,7 +113,8 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
     ) -> i32 {
         -1
     }
-    host.radio_update = if case == "native-preview-orphan" {
+    let preview = matches!(case, "native-preview-orphan" | "native-preview-committed");
+    host.radio_update = if preview {
         Some(preview_update)
     } else {
         Some(no_radio_update)
@@ -130,12 +131,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
         )
     }
     .unwrap();
-    if two_live
-        || matches!(
-            case,
-            "native-reopen" | "native-maintenance-session" | "native-preview-orphan"
-        )
-    {
+    if two_live || preview || matches!(case, "native-reopen" | "native-maintenance-session") {
         engine.start_fixture_ticker();
     }
     let runtime = Arc::new(NativeRuntime::new(Arc::clone(&engine)));
@@ -220,6 +216,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     case,
                     "native-stop"
                         | "native-preview-orphan"
+                        | "native-preview-committed"
                         | "native-reopen"
                         | "native-two-live"
                         | "native-site-views"
@@ -460,6 +457,10 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     .unwrap(),
                 generation
             );
+            if case == "native-preview-committed" {
+                committed_preview_recovery(client, &resource, &counters);
+                return;
+            }
             if case == "native-preview-orphan" {
                 first_preview_recovery(client, &resource, &runtime, &counters);
                 return;
@@ -1201,6 +1202,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
 
 #[derive(Default)]
 struct Counters {
+    preview_finishes: Mutex<std::collections::VecDeque<i32>>,
+    opened_plan: std::sync::atomic::AtomicUsize,
+    staged_plan: std::sync::atomic::AtomicUsize,
     preview_reverse: AtomicBool,
     preview_reversals: std::sync::atomic::AtomicUsize,
     maintenance: Mutex<Vec<(u32, i64)>>,
@@ -1226,6 +1230,14 @@ unsafe extern "C" fn preview_update(
 ) -> i32 {
     // SAFETY: the native test retains these counters through confirmed engine shutdown.
     let counters = unsafe { &*context.cast::<Counters>() };
+    if phase == 1 {
+        return counters
+            .preview_finishes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(-1);
+    }
     if phase == 2 {
         counters.preview_reversals.fetch_add(1, Ordering::AcqRel);
         if counters.preview_reverse.load(Ordering::Acquire) {
@@ -1233,6 +1245,90 @@ unsafe extern "C" fn preview_update(
         }
     }
     -1
+}
+
+fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counters) {
+    let section = format!("{port}rx/audio/");
+    let saved = client.get(&section);
+    let session = format!(
+        "{}1136ca71-4894-46cb-8280-6e3c4e71a45d/",
+        saved.body["_links"]["rpt:preview"]["href"]
+            .as_str()
+            .unwrap()
+    );
+    let draft = json!({"base_etag":saved.headers["etag"],"configuration":{"input_gain_db":-4}});
+    let create = || {
+        client.send_as(
+            "PUT",
+            &session,
+            Some(("If-None-Match", "*")),
+            Some(&draft),
+            Some("alice"),
+        )
+    };
+    let read = || client.send_as("GET", &session, None, None, Some("alice"));
+    let desired = client.etag(DESIRED);
+    let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
+    let saved_plan = counters.opened_plan.load(Ordering::Acquire);
+    assert_ne!(saved_plan, 0);
+
+    // A persisted station change can use a device handoff. A volatile preview cannot.
+    counters.stage.store(2, Ordering::Release);
+    let refused = create();
+    assert_eq!(
+        (refused.code, refused.body["error"].as_str()),
+        (422, Some("invalid_resource"))
+    );
+    assert_eq!(read().code, 404);
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+
+    counters.stage.store(1, Ordering::Release);
+    // A refused commit can roll back immediately, keeping the same session UUID available for retry.
+    counters.preview_reverse.store(true, Ordering::Release);
+    let rolled_back = create();
+    assert_eq!(
+        (rolled_back.code, rolled_back.body["error"].as_str()),
+        (503, Some("unavailable"))
+    );
+    assert_eq!(read().code, 404);
+    assert_eq!(counters.preview_reversals.load(Ordering::Acquire), 1);
+    counters.preview_reverse.store(false, Ordering::Release);
+
+    // The provider reports Pending once while committing the volatile comparison.
+    counters.preview_finishes.lock().unwrap().extend([2, 0, 0]);
+    let created = create();
+    assert_eq!(created.code, 201, "{}", created.body);
+    assert_eq!(created.body["phase"], "applied");
+    assert_eq!(
+        read().body["configuration"]["input_gain_db"].as_f64(),
+        Some(-4.0)
+    );
+    let preview_plan = counters.staged_plan.load(Ordering::Acquire);
+    assert_ne!(preview_plan, 0);
+    assert_ne!(preview_plan, saved_plan);
+    assert_eq!(counters.preview_finishes.lock().unwrap().len(), 1);
+    assert_eq!(
+        client.get(&section).body["configuration"],
+        saved.body["configuration"]
+    );
+
+    // Actual HAL Apply restores the committed preview before preparing the saved revision.
+    let apply = operation(
+        client,
+        json!({"submitted":true,"action":{"action":"apply_configuration"},"desired_etag":desired}),
+    );
+    assert_eq!(apply.code, 200, "{}", apply.body);
+    assert_eq!(apply.body["receipt"]["state"], "completed");
+    assert_eq!(read().code, 404);
+    assert!(counters.preview_finishes.lock().unwrap().is_empty());
+    assert_eq!(counters.staged_plan.load(Ordering::Acquire), saved_plan);
+    assert_eq!(counters.preview_reversals.load(Ordering::Acquire), 1);
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    assert_eq!(client.etag(DESIRED), desired);
+    assert_eq!(
+        client.get(&section).body["configuration"],
+        saved.body["configuration"]
+    );
 }
 
 fn first_preview_recovery(
@@ -2305,6 +2401,7 @@ fn ops() -> crate::abi::rptadv_station_binding_v1 {
             }
             return -1;
         }
+        counters.opened_plan.store(plan.addr(), Ordering::Release);
         if let Some(path) = counters.block_bookkeeping.lock().unwrap().take() {
             fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
         }
@@ -2312,9 +2409,10 @@ fn ops() -> crate::abi::rptadv_station_binding_v1 {
         // test owner. Its activate/stop/release callbacks remain on the same checked host.
         unsafe { fixture::open_radio(name, radio) }
     }
-    unsafe extern "C" fn stage(context: *mut c_void, _: *mut c_void, _: *const c_void) -> i32 {
+    unsafe extern "C" fn stage(context: *mut c_void, _: *mut c_void, plan: *const c_void) -> i32 {
         // SAFETY: the fixture retains its counters until the engine stops.
         let counters = unsafe { &*context.cast::<Counters>() };
+        counters.staged_plan.store(plan.addr(), Ordering::Release);
         counters.stages.fetch_add(1, Ordering::AcqRel);
         match counters.stage.load(Ordering::Acquire) {
             1 => 0,

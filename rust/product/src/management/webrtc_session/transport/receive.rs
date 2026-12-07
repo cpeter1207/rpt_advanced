@@ -647,7 +647,7 @@ mod tests {
     #[tokio::test]
     async fn opus_concealment_waits_for_original_audio_and_then_counts_as_a_gap() {
         use super::super::playout_tests::{connected_audio_with, test_provider};
-        use webrtc::Rtc;
+        use webrtc::{MediaTime, Rtc};
 
         const RTP_START: u32 = 96_000;
         let frames = u64::from(PACKET_FRAMES);
@@ -754,6 +754,27 @@ mod tests {
                 };
             let now = Instant::now();
             if index == 0 {
+                let agreed_payload = packet.header.payload_type;
+                let other_payload = Pt::from(0);
+                assert_ne!(agreed_payload, other_payload);
+                packet.header.payload_type = other_payload;
+                deliver(&mut receiver, &packet, &endpoint, now);
+                assert!(receiver.talk.as_ref().unwrap().reference.is_none());
+                packet.header.payload_type = agreed_payload;
+
+                let agreed_time = packet.time;
+                packet.time = MediaTime::new(agreed_time.numer(), Frequency::NINETY_KHZ);
+                deliver(&mut receiver, &packet, &endpoint, now);
+                assert!(receiver.talk.as_ref().unwrap().reference.is_none());
+                packet.time = agreed_time;
+
+                // Opus framing code 3 requires a nonzero count of frames.
+                let audio = std::mem::replace(&mut packet.payload, Arc::from([0xfb, 0]));
+                assert!(receiver.decoder.inspect(&packet.payload).is_err());
+                deliver(&mut receiver, &packet, &endpoint, now);
+                assert!(receiver.talk.as_ref().unwrap().reference.is_none());
+                packet.payload = audio;
+
                 // This media arrived but its receiver-local backlog exceeded the age bound.
                 let arrival = packet.timestamp;
                 packet.timestamp = now - MAX_MEDIA_AGE;
@@ -971,6 +992,24 @@ mod tests {
                 .control(&message, &endpoint, &mut station, at)
                 .unwrap();
         };
+        for unqualified in [
+            Reference {
+                epoch: Coordinate(grant.0 + 1),
+                ..reference.clone()
+            },
+            Reference {
+                binding: "00000000-0000-4000-8000-000000000004".into(),
+                ..reference.clone()
+            },
+            Reference {
+                uncertainty_ns: None,
+                ..reference.clone()
+            },
+        ] {
+            anchor(&mut receiver, unqualified, now);
+            assert!(receiver.talk.as_ref().unwrap().reference.is_none());
+            assert_eq!(receiver.deadline(), Some(now + INITIAL_KEY_WAIT));
+        }
         anchor(&mut receiver, reference.clone(), now);
         anchor(&mut receiver, reference.clone(), now);
         assert_eq!(

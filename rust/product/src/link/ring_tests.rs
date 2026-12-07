@@ -533,6 +533,72 @@ fn phone_tagged_prefix_retries_after_zero_credit_without_advancing_source() {
 }
 
 #[test]
+fn phone_discontinuity_waits_for_mute_credit_and_keeps_new_audio_audible() {
+    let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Phone).unwrap();
+    let generation = 7;
+    assert_eq!(producer.retire_phone_media(generation, 0), Ok(Some(0)));
+    assert_eq!(producer.gap(8), Ok(8));
+    // A gap advances the ring even before the call has supplied tagged PCM.
+    assert_eq!(producer.retire_phone_media(generation, 0), Ok(Some(8)));
+
+    for start in (8..648).step_by(160) {
+        assert_eq!(
+            producer.write_tagged(&[0.25; 160], generation, start, &[]),
+            Ok(160)
+        );
+    }
+    // Hold the consumer. Publish individual retained intervals until the native
+    // producer declines one, leaving later frames unmuted before the reset.
+    assert!((8..520).step_by(2).any(|start| {
+        producer
+            .mute(
+                generation,
+                &[MuteSpan {
+                    start,
+                    end: start + 1,
+                }],
+            )
+            .unwrap()
+            == 0
+    }));
+    assert_eq!(producer.retire_phone_media(generation, 8), Ok(None));
+    consumer.render_timed_sample().unwrap();
+    let next = producer.retire_phone_media(generation, 8).unwrap().unwrap();
+    assert_eq!(next, 648);
+    for packet in 0..6 {
+        assert_eq!(
+            producer.write_tagged(&[-0.5; 160], generation, next + packet * 160, &[]),
+            Ok(160)
+        );
+    }
+
+    let mut saw_muted = false;
+    let mut heard_fresh = false;
+    for _ in 0..10_000 {
+        let output = consumer.render_timed_sample().unwrap();
+        let timing = output.provenance.unwrap();
+        let Some(position) = timing
+            .position
+            .filter(|p| p.generation == generation && !p.negative)
+        else {
+            continue;
+        };
+        if (540..620).contains(&position.frame) {
+            assert!(timing.muted);
+            assert_eq!(output.sample, 0.0);
+            saw_muted = true;
+        }
+        if (800..960).contains(&position.frame) {
+            assert!(timing.real && !timing.muted);
+            assert!(output.sample < -0.1);
+            heard_fresh = true;
+            break;
+        }
+    }
+    assert!(saw_muted && heard_fresh);
+}
+
+#[test]
 fn timed_phone_prefix_gap_mute_and_reset_keep_actual_source_provenance() {
     let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Phone).unwrap();
     assert_eq!(producer.write_tagged(&[0.25; 320], 7, 0, &[]), Ok(160));

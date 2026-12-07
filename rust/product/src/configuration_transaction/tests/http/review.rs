@@ -56,6 +56,7 @@ fn authenticated_review_regressions() {
         "native-cold",
         "native-reopen",
         "native-preview-orphan",
+        "native-preview-committed",
         "native-two-live",
         "native-confirm",
         "native-confirm-failure",
@@ -2181,6 +2182,7 @@ pub(super) fn run(
         | "native-inspection-registered"
         | "native-cold"
         | "native-preview-orphan"
+        | "native-preview-committed"
         | "native-reopen"
         | "native-two-live"
         | "native-confirm"

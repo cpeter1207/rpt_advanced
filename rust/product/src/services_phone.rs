@@ -85,6 +85,8 @@ impl HostServices {
             return Err(Error::Admission);
         }
         let group = unsafe { &*pointer };
+        // The validated host table admits source media only with the full
+        // prepared-audio and serial peer-owner callback groups.
         if group.prepare.is_none()
             || group.apply.is_none()
             || group.restore.is_none()
@@ -96,10 +98,6 @@ impl HostServices {
             || group.send_prepared_timed.is_none()
             || group.media_clock_reader.is_none()
             || self.0.peer_read_source.is_none()
-            || !self.peer_step_available()
-            || self.0.peer_prepare_audio.is_none()
-            || self.0.peer_reset_encoder.is_none()
-            || self.0.peer_elapsed_ms.is_none()
         {
             return Err(Error::Admission);
         }

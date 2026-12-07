@@ -1108,6 +1108,100 @@ fn reverse_patch_zero_detaches_before_returning_a_private_authenticated_menu() {
 }
 
 #[test]
+fn phone_status_resynchronizes_after_receive_overflow_and_ignores_a_key_before_mute() {
+    use crate::management::status::edges::Payload;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mailbox_host();
+    let mut now = clock();
+    let (source, reply) = admit_command_phone(&mut host, now.now_ms);
+    host.phone_calls
+        .start_transport(&source, &reply, &mut host.peer_io)
+        .unwrap();
+    authenticate_command_phone(&mut host, &source, &reply, now.now_ms);
+    host.phone_calls.attach_radio(&source, &reply).unwrap();
+    host.phone_calls.confirm_radio_attachment(&reply);
+    let toggle = |host: &mut Host, now: &mut RuntimeClock| {
+        let effect = admitted_caller_effect(host, &source, &reply, "*99#", now);
+        host.immediate(LOCAL, effect, *now).unwrap();
+    };
+    toggle(&mut host, &mut now);
+    assert!(!reply.rx_muted());
+    let (activity, keys) = {
+        let (owner, activity, control) = host.phone_calls.audio_routes(LOCAL).next().unwrap();
+        assert_eq!(owner, &source);
+        (
+            Arc::clone(activity),
+            crate::link::session::tests::phone_receive_status(control),
+        )
+    };
+    // The radio owner publishes both the latest activity and its timestamped edge.
+    let publish = |at, active| {
+        activity.set_active(active);
+        keys.observe(at, active && !reply.rx_muted());
+    };
+    publish(now.now_ms, false);
+    host.collect_phone_status_edges(now.now_ms);
+    assert!(!host.status_edges.drain().0);
+
+    for index in 0..65 {
+        now.now_ms += 1;
+        publish(now.now_ms, index % 2 == 0);
+    }
+    host.collect_phone_status_edges(now.now_ms);
+    let (lost, edges) = host.status_edges.drain();
+    assert!(lost && edges.is_empty());
+
+    now.now_ms += 1;
+    let unkeyed_at = now.now_ms;
+    publish(unkeyed_at, false);
+    host.collect_phone_status_edges(unkeyed_at);
+    now.now_ms += 1;
+    publish(now.now_ms, true);
+    toggle(&mut host, &mut now);
+    assert!(reply.rx_muted());
+    host.collect_phone_status_edges(now.now_ms);
+
+    let (lost, edges) = host.status_edges.drain();
+    assert!(!lost);
+    assert_eq!(edges.len(), 2);
+    let port = LOCAL.parse().unwrap();
+    let generation = host
+        .runtime
+        .node(LOCAL)
+        .unwrap()
+        .command_work()
+        .unwrap()
+        .id();
+    for (edge, (at, kind, muted)) in edges.into_iter().zip([
+        (unkeyed_at, "phone_patch.call_unkeyed", false),
+        (now.now_ms, "phone_patch.call_muted", true),
+    ]) {
+        assert_eq!(
+            (edge.port, edge.generation, edge.at_ms),
+            (port, generation, at)
+        );
+        let Payload::Phone {
+            id,
+            call_generation,
+            kind: actual,
+            value: Some(call),
+        } = edge.payload
+        else {
+            panic!("expected an attached phone event");
+        };
+        assert_eq!(id, source.call_id().to_string());
+        assert_eq!((call_generation, actual), (source.call_generation(), kind));
+        assert_eq!(call["active"], false);
+        assert_eq!(call["muted"], muted);
+    }
+    assert!(host.retire_phone(&source));
+    assert!(host.fixture_stop(now.now_ms));
+}
+
+#[test]
 fn phone_status_keeps_private_authentication_and_both_mute_edges() {
     use crate::management::status::edges::Payload;
 
@@ -1300,6 +1394,87 @@ fn phone_link_feedback_waits_for_matching_ack_and_fences_reused_calls() {
     );
     session.stop();
     other_session.stop();
+    assert!(host.fixture_stop(40));
+}
+
+#[test]
+fn phone_dial_reports_operator_failure_and_retires_the_unregistered_caller_before_ack() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mailbox_host();
+    let (source, reply) = authenticated_command_phone(&mut host);
+    let generation = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+    let receipt = |report_failure| PendingLinkDial {
+        outgoing: true,
+        phone: Some(PhoneLinkReply {
+            reply: reply.clone(),
+            generation: Arc::clone(&generation),
+            report_failure,
+        }),
+        ..Default::default()
+    };
+
+    // A background retry is silent. A failed operator dial gets a private response.
+    let unanswered = "3000";
+    host.settle_link_dial(receipt(false), LOCAL, unanswered, false);
+    assert!(host.take_phone_reply(&source, &reply).unwrap().is_none());
+    host.settle_link_dial(receipt(true), LOCAL, unanswered, false);
+    let failed = host.take_phone_reply(&source, &reply).unwrap().unwrap();
+    assert_eq!(failed.source(), &source);
+
+    assert!(failed.current());
+
+    let remote = "2000";
+    let LinkEffect::Connect(attempt) = host
+        .runtime
+        .command(
+            LOCAL,
+            operation(LinkAction::Transceive, remote),
+            clock(),
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("expected a new dial");
+    };
+    assert_eq!(
+        host.runtime.finish_connect(LOCAL, attempt, true, clock()),
+        Ok(true)
+    );
+    let mut dial = receipt(true);
+    host.attach_peer_observed(
+        LOCAL,
+        remote,
+        Mode::TRANSCEIVE,
+        peer(48000).0,
+        clock(),
+        &mut dial,
+    )
+    .unwrap();
+    assert!(dial.phone.is_none());
+    pump_until(&mut host, |host| {
+        host.peers
+            .iter()
+            .any(|peer| peer.remote == remote && peer.announced)
+            && host.pending_link_dials.is_empty()
+    });
+    // This command-layer fixture has no registered transport account. The normal
+    // pump withdraws its private return path before it settles the link ACK.
+    assert!(host.phone_source(source.call_id()).is_none());
+    assert!(reply.ended());
+    assert!(matches!(
+        host.take_phone_reply(&source, &reply),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(!failed.current());
+
+    let pending = receipt(true);
+    host.detach(LOCAL, remote, clock().now_ms);
+    host.fixture_reload(stations(&[], &[]), clock()).unwrap();
+    assert!(!generation.is_current());
+    host.settle_link_dial(pending, LOCAL, unanswered, false);
+    assert!(host.phone_source(source.call_id()).is_none());
     assert!(host.fixture_stop(40));
 }
 

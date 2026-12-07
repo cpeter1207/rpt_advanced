@@ -169,6 +169,46 @@ fn optional_phone_group_requires_the_complete_host11_table() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn private_phone_requires_its_account_callbacks_and_qualified_host_source() {
+    use crate::link::session::tests::{fixture_phone_provider, peer_table};
+    use rptadv_private_phone_host::abi::rptadv_phone_provider_v2 as Provider;
+
+    let valid = *fixture_phone_provider();
+    let services = |group, source| {
+        let group: &'static Provider = Box::leak(Box::new(group));
+        let mut table = peer_table(true, true, source);
+        table.phone_provider = ptr::from_ref(group).cast();
+        // SAFETY: the immutable host and nested group outlive all copied capabilities.
+        unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap()
+    };
+    assert!(services(valid, true).phone_provider().is_ok());
+    assert!(services(valid, false).phone_provider().is_err());
+    let incomplete: [fn(&mut Provider); 12] = [
+        |table| table.abi_version = 1,
+        |table| table.struct_size -= 1,
+        |table| table.prepare = None,
+        |table| table.apply = None,
+        |table| table.restore = None,
+        |table| table.release = None,
+        |table| table.observe = None,
+        |table| table.begin = None,
+        |table| table.poll = None,
+        |table| table.cancel = None,
+        |table| table.send_prepared_timed = None,
+        |table| table.media_clock_reader = None,
+    ];
+    for remove in incomplete {
+        let mut group = valid;
+        remove(&mut group);
+        assert!(matches!(
+            services(group, true).phone_provider(),
+            Err(Error::Admission)
+        ));
+    }
+}
+
 #[test]
 fn asl_host_extension_rejects_a_partially_present_provider_pointer() {
     let mut table = unsafe { *crate::fixture::host_descriptor() };

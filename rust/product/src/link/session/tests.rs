@@ -1494,6 +1494,12 @@ pub(crate) fn source_peer_on(local: &'static str) -> (PeerIo, Shared) {
 pub(crate) fn phone_peer() -> (PeerIo, Shared) {
     phone_peer_on("1000")
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn phone_receive_status(
+    control: &crate::link::private_phone::Control,
+) -> Arc<super::status::ReceiveStatus> {
+    Arc::clone(&control.receive_status)
+}
 pub(crate) fn phone_peer_on(local: &'static str) -> (PeerIo, Shared) {
     make_peer(
         8000,
