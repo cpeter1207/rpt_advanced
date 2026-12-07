@@ -182,6 +182,15 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
                 assert_eq!(read(), (0, Vec::new()));
                 assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (2, 1));
             }
+            "shutdown-during-apply" => {
+                // Leave attempt 9's apply worker for shutdown to join.
+                assert_eq!(
+                    unsafe {
+                        managed_echo::OPERATIONS.step.unwrap()(owner.descriptor.context, 9, 1)
+                    },
+                    1
+                );
+            }
             other => panic!("unknown child scenario {other}"),
         }
         assert_eq!(
@@ -209,7 +218,7 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
     search.extend(std::env::split_paths(
         &std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default(),
     ));
-    for scenario in ["attach", "apply", "reverse"] {
+    for scenario in ["attach", "apply", "reverse", "shutdown-during-apply"] {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
