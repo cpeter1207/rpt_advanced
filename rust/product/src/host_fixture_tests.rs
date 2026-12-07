@@ -113,6 +113,15 @@ fn restore_attempt(
 }
 
 impl Host {
+    /// Observe the gate shared by this station's public receive and transmit paths.
+    pub(crate) fn fixture_public_media_epoch(&self, local: &str) -> Result<u64, RuntimeError> {
+        Ok(self
+            .radio_preparation
+            .active_plan(local)?
+            .media_isolation
+            .epoch())
+    }
+
     /// Borrow the real current connection's reply token for source-lifetime tests.
     pub(crate) fn fixture_peer_reply(
         &self,

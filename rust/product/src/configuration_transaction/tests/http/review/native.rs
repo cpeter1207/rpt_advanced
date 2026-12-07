@@ -470,6 +470,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 return;
             }
             if case == "native-reopen" {
+                speech_upload_availability(client, &runtime);
                 fixture::REVIEW_CARRIER.store(true, Ordering::Release);
                 wait_until(|| output_a.value.load(Ordering::Acquire) == 3);
                 let opened = fixture::RADIO_OPENS.load(Ordering::Acquire);
@@ -1279,6 +1280,32 @@ unsafe extern "C" fn preview_update(
         }
     }
     -1
+}
+
+fn speech_upload_availability(client: &Client<'_>, runtime: &NativeRuntime) {
+    let root = client.get("/api/v1/");
+    let catalogue = root.body["_links"]["rpt:speech-voices"]["href"]
+        .as_str()
+        .unwrap();
+    let voices = client.get(catalogue);
+    assert_eq!(voices.code, 200, "{}", voices.body);
+    let uploads = voices.body["upload_supported"].as_bool().unwrap();
+    if !uploads {
+        let start = json!({"configuration":{
+            "name":"Example voice", "bytes":6, "model_config":{"audio":{"sample_rate":16000}}
+        }});
+        let response = client.send("POST", catalogue, None, Some(&start));
+        assert_eq!(response.code, 503, "{}", response.body);
+        assert_eq!(
+            client.get(catalogue).headers["etag"],
+            voices.headers["etag"]
+        );
+    }
+    // A disconnected upload must return before trying to start the voice worker.
+    assert_eq!(
+        runtime.verify_speech_model(Path::new("cancelled-upload.onnx"), &|| true),
+        Err(Fault::Unavailable)
+    );
 }
 
 fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counters) {
