@@ -51,14 +51,58 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
         assert_eq!(page.code, 200);
         assert_eq!(page.body["_embedded"]["item"], json!([]));
     }
+    use crate::management::live::{Domain, Meter, Port, Receive};
+    let rx = Meter {
+        timestamp_ms: 100,
+        samples: 480,
+        peak: 0.5,
+        rms: 0.25,
+        clipped_samples: 0,
+        dropped_snapshots: 0,
+    };
+    let tx = Meter {
+        timestamp_ms: 110,
+        samples: 960,
+        peak: 1.0,
+        rms: 0.5,
+        clipped_samples: 2,
+        dropped_snapshots: 1,
+    };
+    let receiver = Receive {
+        muted: false,
+        active: true,
+    };
+    let sections = [
+        ("rpt:rx-audio", "meter", json!(rx)),
+        ("rpt:tx-audio", "meter", json!(tx)),
+        ("rpt:rx-signaling", "receiver", json!(receiver)),
+        ("rpt:tx-signaling", "transmit_key_requested", json!(false)),
+    ];
+    let read_sections = |observed: bool| {
+        for (rel, field, expected) in &sections {
+            let href = station_doc.body["_links"][*rel]["href"].as_str().unwrap();
+            let response = client.get(href);
+            assert_eq!(response.code, 200, "{href}: {}", response.body);
+            let status = &response.body["status"];
+            assert_eq!(status["owner_generation"], 37);
+            assert_eq!(
+                status.get(*field),
+                Some(if observed { expected } else { &Value::Null }),
+                "{href}"
+            );
+        }
+    };
+    read_sections(false);
     {
-        use crate::management::live::{Domain, Port};
         let mut observed = runtime.observed.lock().unwrap();
         observed.status_ready = true;
         observed.domain = Arc::new(Domain {
             ports: BTreeMap::from([(
                 station,
                 Port {
+                    receiver: Some(receiver),
+                    meters: [Some(rx), Some(tx)],
+                    transmit_key_requested: Some(false),
                     allstarlink_permanent_paused: true,
                     ..Port::default()
                 },
@@ -66,6 +110,7 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
             ..Domain::default()
         });
     }
+    read_sections(true);
     let registration_id = public.body["id"].as_str().unwrap();
     let snapshot = format!("/api/v1/status/snapshot/?port={station}&topics=links");
     assert!(wait_for(client, &snapshot, |body| {
@@ -129,6 +174,7 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
         true
     );
     physical_audio_levels(client, runtime, station);
+    read_sections(false);
     runtime.observed.lock().unwrap().owners.remove(&station);
     let withdrawn = client.get(account_status);
     assert_eq!(withdrawn.code, 200);

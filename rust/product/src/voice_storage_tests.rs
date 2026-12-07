@@ -274,3 +274,91 @@ fn startup_preserves_recordings_when_the_selected_index_is_inconsistent() {
     drop(recovered);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn recording_publication_preserves_the_first_file_after_a_collision() {
+    let root = scratch();
+    let target = root.join("announcement.opus");
+    let nested = root.join("other");
+    fs::create_dir(&nested).unwrap();
+    let original = encode_clip(48_000, &[0.2; 960]).unwrap();
+    let replacement = encode_clip(48_000, &[0.4; 480]).unwrap();
+    publish_recording(&root, &target, &original).unwrap();
+
+    for invalid in [
+        nested.join("announcement.opus"),
+        root.join("announcement.wav"),
+    ] {
+        assert_eq!(
+            publish_recording(&root, &invalid, &replacement),
+            Err(Error::Invalid)
+        );
+        assert!(!invalid.exists());
+    }
+    assert_eq!(
+        publish_recording(&root, &target, &replacement),
+        Err(Error::Storage)
+    );
+    assert_eq!(fs::read(&target).unwrap(), original);
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        2,
+        "pending file was left behind"
+    );
+    let new_target = root.join("replacement.opus");
+    publish_recording(&root, &new_target, &replacement).unwrap();
+    assert_eq!(fs::read(new_target).unwrap(), replacement);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mailbox_recovery_waits_for_a_private_regular_index_within_its_budget() {
+    let root = scratch();
+    let owner = next_id().unwrap();
+    let store = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    let message = store
+        .deposit(owner, owner, 48_000, &[0.25; 960], 10)
+        .unwrap();
+    let audio = store.audio(owner, message.id, 10).unwrap();
+    drop(store);
+    let index = root.join(INDEX);
+    let original = fs::read(&index).unwrap();
+    let recording = root.join(format!("{}.opus", message.id));
+    let pending = root.join(".pending-index");
+    fs::write(&pending, b"unpublished").unwrap();
+
+    let assert_preserved = || {
+        assert!(matches!(
+            VoiceStore::open(root.clone(), Limits::default()),
+            Err(Error::Storage)
+        ));
+        assert_eq!(fs::read(&recording).unwrap(), audio);
+        assert_eq!(fs::read(&pending).unwrap(), b"unpublished");
+    };
+    for (path, shared, private) in [(&root, 0o750, 0o700), (&index, 0o640, 0o600)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(shared)).unwrap();
+        assert_preserved();
+        fs::set_permissions(path, fs::Permissions::from_mode(private)).unwrap();
+    }
+
+    // Whitespace keeps the index valid JSON while taking it exactly one byte over budget.
+    let mut file = OpenOptions::new().append(true).open(&index).unwrap();
+    let padding = INDEX_LIMIT + 1 - original.len() as u64;
+    io::copy(&mut io::repeat(b' ').take(padding), &mut file).unwrap();
+    assert_preserved();
+    file.set_len(original.len() as u64).unwrap();
+    drop(file);
+
+    let backup = root.join("index-backup");
+    fs::rename(&index, &backup).unwrap();
+    fs::create_dir(&index).unwrap();
+    assert_preserved();
+    fs::remove_dir(&index).unwrap();
+    fs::rename(backup, index).unwrap();
+
+    let recovered = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    assert!(!pending.exists());
+    assert_eq!(recovered.audio(owner, message.id, 11).unwrap(), audio);
+    drop(recovered);
+    fs::remove_dir_all(root).unwrap();
+}

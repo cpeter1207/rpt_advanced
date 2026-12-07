@@ -231,6 +231,7 @@ mod tests {
             format!("{cursor}&page=0"),
             format!("{cursor}&page=01"),
             format!("{cursor}&page=1&page=2"),
+            format!("{cursor}&{cursor}&page=1"),
         ] {
             assert!(matches!(
                 Query::parse(Some(&query), false),
@@ -242,10 +243,17 @@ mod tests {
             Query::parse(Some(&page), false).unwrap().page,
             Some((PORT.parse().unwrap(), 1))
         );
-        assert!(matches!(
-            Query::parse(Some("page=1"), true),
-            Err(Fault::Malformed)
-        ));
+        // A stream starts from its own cut. A REST continuation cannot seed it.
+        for query in [
+            "page=1",
+            page.as_str(),
+            "topics=meters&meter_hz=5&meter_hz=10",
+        ] {
+            assert!(
+                matches!(Query::parse(Some(query), true), Err(Fault::Malformed)),
+                "{query}"
+            );
+        }
 
         let mut ports = (1..=128)
             .map(|index| format!("port=361c602c-7664-4600-990d-{index:012}"))
