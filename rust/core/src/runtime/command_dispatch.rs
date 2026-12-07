@@ -282,8 +282,9 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
         let settings = recipe.settings_for(None);
         let audience = audience.unwrap_or(settings.playback.destination);
         let phone = reply.as_ref().is_some_and(|r| r.phone_source().is_some());
+        // The trigger is classified from the source before either message path.
+        // Connections, including private phone callers, use their own trigger.
         let operator = matches!(trigger, MessageTrigger::Operator)
-            && reply.is_none()
             && audience != crate::controller::PlaybackDestination::Peers;
         let _wait = operator.then(|| self.control.telemetry.begin_operator_work());
         if (reply.is_none() || configured_audience && !phone)
@@ -1197,5 +1198,39 @@ mod tests {
             !station.action_expects_rf_reply(&dial, &CommandSource::Management("operator".into()))
         );
         assert!(runtime.stop(0));
+    }
+
+    #[test]
+    fn a_selected_message_cannot_reuse_a_retired_connection_reply() {
+        let mut runtime = command_runtime(json!({}), &[]);
+        let signals = crate::link::PeerSignals::new();
+        let reply = signals.reply_target();
+        signals.end();
+        let clock = RuntimeClock {
+            now_ms: 1000,
+            wall_seconds: 0,
+            wall_subsecond_ms: 0,
+            civil: None,
+        };
+        let node = runtime.node(PORT).unwrap();
+        assert!(
+            node.command_messages
+                .as_ref()
+                .unwrap()
+                .recipe("Link report")
+                .is_ok()
+        );
+        assert!(matches!(
+            node.queue_command_message(
+                "Link report",
+                None,
+                true,
+                Some(reply.clone()),
+                clock,
+                MessageTrigger::Connection(&reply),
+            ),
+            Err(RuntimeError::Rejected)
+        ));
+        assert!(runtime.stop(clock.now_ms));
     }
 }
