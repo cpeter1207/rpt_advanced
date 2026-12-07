@@ -111,6 +111,26 @@ fn review_pointer_barrier_precedes_any_working_write_and_clean_acknowledgment() 
     let g = store.try_edit().unwrap();
     let mut tx = Transaction::new(&g, LIMITS);
     let (m, o) = graph("initial", &[], None);
+    let (replacement, bytes) = prepared("replacement");
+    let objects = [(SITE.parse().unwrap(), bytes)];
+    let reject_replacement = || {
+        let tx = Transaction::new(&g, LIMITS);
+        let state = g.read_state(LIMITS.max_file_bytes).unwrap();
+        let artifacts = g.discover_artifacts(LIMITS).unwrap();
+        assert_eq!(
+            install(&tx, &replacement, &objects, initial(), NEXT),
+            Err(TransactionError::Conflict)
+        );
+        assert_eq!(g.read_state(LIMITS.max_file_bytes).unwrap(), state);
+        assert_eq!(g.discover_artifacts(LIMITS).unwrap(), artifacts);
+    };
+    let metadata = "working/site/metadata.json";
+    let (_, offline) = prepared("offline");
+    fx.put(metadata, &offline);
+    reject_replacement();
+    assert_eq!(fs::read(fx.0.join(metadata)).unwrap(), offline);
+    fs::remove_file(fx.0.join(metadata)).unwrap();
+
     let desired = |p| {
         if p == Boundary::DesiredSync {
             Err(TransactionError::DurabilityUnknown)
@@ -123,6 +143,13 @@ fn review_pointer_barrier_precedes_any_working_write_and_clean_acknowledgment() 
         install(&tx, &m, &o, initial(), JOURNAL),
         Err(TransactionError::DurabilityUnknown)
     );
+    // The rename made the selector visible while the bootstrap marker still exists.
+    assert!(g.bootstrap_identity().unwrap().is_some());
+    assert_eq!(
+        tx.inspect().unwrap().state.desired.revision.as_str(),
+        "initial"
+    );
+    reject_replacement();
     let fail = |p| {
         if p == Boundary::PointerBarrier {
             Err(TransactionError::DurabilityUnknown)
@@ -144,6 +171,11 @@ fn review_pointer_barrier_precedes_any_working_write_and_clean_acknowledgment() 
     assert_eq!(tx.reconcile(), Err(TransactionError::DurabilityUnknown));
     tx.boundary = Some(&fail);
     assert_eq!(tx.reconcile(), Err(TransactionError::DurabilityUnknown));
+    tx.boundary = None;
+    confirmed(&tx);
+    assert!(g.bootstrap_identity().unwrap().is_none());
+    reject_replacement();
+    assert_eq!(fs::read(fx.0.join(metadata)).unwrap(), o[0].1);
 }
 #[test]
 fn review_resume_initial_selection_after_journal_or_partial_layout() {

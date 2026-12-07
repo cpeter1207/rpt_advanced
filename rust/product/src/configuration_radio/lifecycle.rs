@@ -224,106 +224,275 @@ impl Drop for NativeStation {
 
 #[cfg(test)]
 mod tests {
+    use super::super::RadioPreparationApi;
     use super::*;
+    use crate::fixture::station::{self, LOCAL, SECOND_LOCAL};
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+    use serde_json::json;
+    use std::sync::Mutex;
 
     #[derive(Default)]
     struct Stub {
+        created: Option<(u64, u32)>,
+        prepared: Vec<(u64, u32)>,
         pending_accept: bool,
         finish_calls: u32,
         reverted: bool,
-        token_destroyed: bool,
+        tokens_destroyed: usize,
         native_destroyed: bool,
     }
-    unsafe extern "C" fn begin(handle: *mut c_void, _: *mut c_void) -> i32 {
-        // SAFETY: this fixture supplies its live Stub as the only native handle.
-        unsafe { (*handle.cast::<Stub>()).pending_accept = true };
+
+    unsafe fn observe<T>(handle: *mut c_void, operation: impl FnOnce(&mut Stub) -> T) -> T {
+        // SAFETY: the station bindings retain this test's Arc through every operation.
+        let state = unsafe { &*handle.cast::<Mutex<Stub>>() };
+        operation(
+            &mut state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    unsafe extern "C" fn create(
+        _: *const c_void,
+        args: *const abi::UrpNativeCreateArgs,
+        output: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: the test passes this factory a complete request and callback record.
+        let args = unsafe { &*args };
+        let handle = unsafe { (*args.callbacks).receive_context };
+        unsafe {
+            observe(handle, |state| {
+                state.created = Some((args.generation_id, args.maximum_frames));
+            });
+            output.write(handle);
+        }
         0
     }
+
+    unsafe extern "C" fn prepare_update(
+        handle: *mut c_void,
+        _: *const c_void,
+        args: *const abi::UrpNativeCreateArgs,
+        output: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: the test writes one uniquely owned token to the live output slot.
+        let args = unsafe { &*args };
+        unsafe {
+            observe(handle, |state| {
+                state
+                    .prepared
+                    .push((args.generation_id, args.maximum_frames));
+            });
+            output.write(Box::into_raw(Box::new(handle)).cast());
+        }
+        0
+    }
+
+    unsafe extern "C" fn begin(handle: *mut c_void, _: *mut c_void) -> i32 {
+        unsafe { observe(handle, |state| state.pending_accept = true) };
+        0
+    }
+
     unsafe extern "C" fn accept(handle: *mut c_void) -> i32 {
-        // SAFETY: serial native calls borrow the same fixture.
-        let state = unsafe { &mut *handle.cast::<Stub>() };
-        if std::mem::take(&mut state.pending_accept) {
-            1
-        } else {
-            0
+        unsafe {
+            observe(handle, |state| {
+                i32::from(std::mem::take(&mut state.pending_accept))
+            })
         }
     }
+
     unsafe extern "C" fn finish(handle: *mut c_void, commit: u32) -> i32 {
-        // SAFETY: serial native calls borrow the same fixture.
-        let state = unsafe { &mut *handle.cast::<Stub>() };
-        state.finish_calls += 1;
-        match state.finish_calls {
-            1 => -6,
-            2 => 1,
-            _ => {
-                state.reverted = commit == 0;
-                0
-            }
+        unsafe {
+            observe(handle, |state| {
+                state.finish_calls += 1;
+                match state.finish_calls {
+                    1 => -6,
+                    2 => 1,
+                    _ => {
+                        state.reverted = commit == 0;
+                        0
+                    }
+                }
+            })
         }
     }
-    unsafe extern "C" fn token_destroy(handle: *mut c_void) {
-        // SAFETY: the fixture uses the same live Stub as its unconsumed/consumed token.
-        unsafe { (*handle.cast::<Stub>()).token_destroyed = true }
+
+    unsafe extern "C" fn token_destroy(token: *mut c_void) {
+        // SAFETY: the station still owns its bindings while releasing this unique token.
+        let handle = *unsafe { Box::from_raw(token.cast::<*mut c_void>()) };
+        unsafe { observe(handle, |state| state.tokens_destroyed += 1) };
     }
+
     unsafe extern "C" fn native_destroy(handle: *mut c_void) {
-        // SAFETY: the fixture outlives every native borrow.
-        unsafe { (*handle.cast::<Stub>()).native_destroyed = true }
+        unsafe { observe(handle, |state| state.native_destroyed = true) };
     }
+
     #[test]
     fn pending_and_failed_rollback_retain_native_owner_until_acknowledged() {
-        // SAFETY: the generated descriptor has nullable function slots, integer fields and raw pointers.
-        let mut table: Box<abi::UrpAstDescriptor> = Box::new(unsafe { std::mem::zeroed() });
-        table.native_begin_update = Some(begin);
-        table.native_accept_update = Some(accept);
-        table.native_finish_update = Some(finish);
-        table.native_destroy = Some(native_destroy);
-        table.native_destroy_update = Some(token_destroy);
-        let product = Arc::new(Product {
-            product: NonNull::from(table.as_mut()),
-            // This control-only test never reads station or independent-role tables.
-            station: NonNull::dangling(),
-            link: NonNull::dangling(),
-            _library: libloading::os::unix::Library::this().into(),
-            _fixture_descriptor: Some(table),
-            _fixture_roles: None,
-        });
-        let mut stub = Stub::default();
-        let ptr = NonNull::from(&mut stub).cast();
-        let guard = Arc::new(());
-        // SAFETY: no foreign callback or provider is present in these zero-filled test records.
-        let bindings = unsafe {
-            NativeBindings::from_owned(guard.clone(), std::mem::zeroed(), std::mem::zeroed())
-        };
-        let mut station = NativeStation {
-            product,
-            handle: ptr,
-            id: "00000000-0000-4000-8000-000000000007".parse().unwrap(),
-            updating: false,
-            _bindings: Box::new(bindings),
-        };
-        PreparedUpdate {
-            station: &mut station,
-            token: ptr,
+        let mut api = unsafe {
+            RadioPreparationApi::fixture_descriptors(|ordinary, _| {
+                ordinary.native_begin_update = Some(begin);
+                ordinary.native_accept_update = Some(accept);
+                ordinary.native_finish_update = Some(finish);
+                ordinary.native_destroy = Some(native_destroy);
+                ordinary.native_destroy_update = Some(token_destroy);
+            })
         }
-        .begin()
         .unwrap();
-        assert!(stub.token_destroyed);
-        assert!(station.updating);
+        // Only the hardware edge is replaced. Candidates still use the released preparation table.
+        let mut physical = *api.product.stations();
+        physical.create = Some(create);
+        physical.prepare_update = Some(prepare_update);
+        // The copied table remains in this scope until all prepared and active owners drop.
+        Arc::get_mut(&mut api.product).unwrap().station = NonNull::from(&mut physical);
+
+        let configuration = |level| {
+            station::prepare(
+                &[
+                    (LOCAL, "1000", json!({})),
+                    (SECOND_LOCAL, "2000", json!({})),
+                ],
+                &[
+                    (
+                        LOCAL,
+                        ResourceKind::Interface,
+                        "",
+                        json!({"audio":{"device_identifier":"usb"}}),
+                    ),
+                    (
+                        SECOND_LOCAL,
+                        ResourceKind::Interface,
+                        "",
+                        json!({"audio":{"device_identifier":"usb2"}}),
+                    ),
+                    (
+                        LOCAL,
+                        ResourceKind::RxSignaling,
+                        "",
+                        json!({"squelch":{"level":level}}),
+                    ),
+                ],
+            )
+        };
+        let current = configuration(500);
+        let changed = configuration(400);
+        let local: ResourceId = LOCAL.parse().unwrap();
+        let secondary: ResourceId = SECOND_LOCAL.parse().unwrap();
+        let initial = api
+            .prepare_station(current.runtime().radio.port(local).unwrap(), "6")
+            .unwrap();
+        let candidate_profile = changed.runtime().radio.port(local).unwrap();
+        let candidate = api.prepare_station(candidate_profile, "6").unwrap();
+        let other_port = api
+            .prepare_station(changed.runtime().radio.port(secondary).unwrap(), "6")
+            .unwrap();
+        let other_provider = RadioPreparationApi::open()
+            .unwrap()
+            .prepare_station(candidate_profile, "6")
+            .unwrap();
+        assert!(!initial.equivalent(&candidate).unwrap());
+
+        let guard = Arc::new(Mutex::new(Stub::default()));
+        let bindings = || {
+            // SAFETY: these callbacks use only the context owned by this retained Arc.
+            let mut callbacks: abi::UrpAstDirectCallbacks = unsafe { std::mem::zeroed() };
+            callbacks.receive_context = Arc::as_ptr(&guard).cast_mut().cast();
+            unsafe { NativeBindings::from_owned(guard.clone(), std::mem::zeroed(), callbacks) }
+        };
+        for (generation, frames) in [(0, 160), (1, 0), (1, 4097)] {
+            assert_eq!(
+                initial.create_stopped(bindings(), generation, frames).err(),
+                Some(PreparationError::Limit)
+            );
+        }
+        assert_eq!(Arc::strong_count(&guard), 1);
+        assert!(guard.lock().unwrap().created.is_none());
+        let mut station = initial.create_stopped(bindings(), 1, 160).unwrap();
+        assert_eq!(station.port_id(), local);
+        // SAFETY: inspect the opaque identity without activating or separately destroying it.
+        let handle = unsafe { station.borrowed_handle() };
+        assert_eq!(handle.as_ptr(), Arc::as_ptr(&guard).cast_mut().cast());
+        assert_eq!(guard.lock().unwrap().created, Some((1, 160)));
+        drop(initial);
+        drop(api);
+
+        assert_eq!(station.accept_update(), Err(PreparationError::NoUpdate));
+        assert_eq!(
+            station.finish_update(false),
+            Err(PreparationError::NoUpdate)
+        );
+        assert_eq!(
+            station.prepare_update(&other_provider, 2, 160).err(),
+            Some(PreparationError::DifferentProvider)
+        );
+        assert_eq!(
+            station.prepare_update(&other_port, 2, 160).err(),
+            Some(PreparationError::DifferentPort)
+        );
+        for (generation, frames) in [(0, 160), (2, 0), (2, 4097)] {
+            assert_eq!(
+                station.prepare_update(&candidate, generation, frames).err(),
+                Some(PreparationError::Limit)
+            );
+        }
+        assert!(guard.lock().unwrap().prepared.is_empty());
+
+        drop(station.prepare_update(&candidate, 2, 1).unwrap());
+        assert_eq!(guard.lock().unwrap().tokens_destroyed, 1);
+        assert_eq!(station.accept_update(), Err(PreparationError::NoUpdate));
+        station
+            .prepare_update(&candidate, 3, 4096)
+            .unwrap()
+            .begin()
+            .unwrap();
+        assert_eq!(guard.lock().unwrap().tokens_destroyed, 2);
         assert_eq!(station.accept_update().unwrap(), UpdateStatus::Pending);
+        assert_eq!(
+            station.prepare_update(&candidate, 4, 160).err(),
+            Some(PreparationError::UpdateInProgress)
+        );
         assert_eq!(station.accept_update().unwrap(), UpdateStatus::Complete);
-        assert!(station.finish_update(false).is_err());
-        assert!(station.updating);
+        assert_eq!(
+            station.finish_update(false),
+            Err(PreparationError::Rejected {
+                status: -6,
+                field: None,
+            })
+        );
         assert_eq!(station.finish_update(false).unwrap(), UpdateStatus::Pending);
-        assert!(!stub.native_destroyed);
+        assert_eq!(
+            station.prepare_update(&candidate, 4, 160).err(),
+            Some(PreparationError::UpdateInProgress)
+        );
+        assert!(!guard.lock().unwrap().native_destroyed);
         assert_eq!(Arc::strong_count(&guard), 2);
         assert_eq!(
             station.finish_update(false).unwrap(),
             UpdateStatus::Complete
         );
-        assert!(stub.reverted);
-        assert!(!station.updating);
+        assert!(guard.lock().unwrap().reverted);
+        assert_eq!(
+            station.finish_update(false),
+            Err(PreparationError::NoUpdate)
+        );
+
+        station
+            .prepare_update(&candidate, 4, 160)
+            .unwrap()
+            .begin()
+            .unwrap();
+        assert_eq!(station.accept_update().unwrap(), UpdateStatus::Pending);
+        assert_eq!(station.accept_update().unwrap(), UpdateStatus::Complete);
+        assert_eq!(station.finish_update(true).unwrap(), UpdateStatus::Complete);
+        assert_eq!(station.accept_update(), Err(PreparationError::NoUpdate));
+        assert_eq!(
+            guard.lock().unwrap().prepared,
+            [(2, 1), (3, 4096), (4, 160)]
+        );
+        assert_eq!(guard.lock().unwrap().tokens_destroyed, 3);
+        assert!(!guard.lock().unwrap().reverted);
         drop(station);
-        assert!(stub.native_destroyed);
+        assert!(guard.lock().unwrap().native_destroyed);
         assert_eq!(Arc::strong_count(&guard), 1);
     }
 }

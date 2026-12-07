@@ -1029,7 +1029,7 @@ impl Host {
         let identity = PeerIdentity::from_operator(remote).map_err(|_| RuntimeError::Rejected)?;
         if identity.protocol() == ProtocolId::EchoLink {
             #[cfg(target_os = "linux")]
-            if self.runtime.modular_configuration().is_some() && !self.echo.accepts(local) {
+            if !self.echo.accepts(local) {
                 return Err(RuntimeError::Rejected);
             }
             return if source.is_none() {
@@ -1219,11 +1219,9 @@ impl Host {
         .map_err(|_| RuntimeError::Preparation)?;
         session.bind_clock(source_clock);
         #[cfg(target_os = "linux")]
-        if self.runtime.modular_configuration().is_some() {
-            session.bind_media_isolation(Arc::clone(
-                &self.radio_preparation.active_plan(local)?.media_isolation,
-            ));
-        }
+        session.bind_media_isolation(Arc::clone(
+            &self.radio_preparation.active_plan(local)?.media_isolation,
+        ));
         if let Err(session) = self.peer_io.attach(session) {
             session.stop();
             return Err(RuntimeError::Rejected);

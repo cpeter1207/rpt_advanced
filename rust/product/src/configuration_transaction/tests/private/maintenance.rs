@@ -858,23 +858,24 @@ fn restore_rechecks_working_files_and_directories_before_publication() {
     let working = digest(&approved);
     let selector = guard.read_state(LIMITS.max_file_bytes).unwrap();
     let artifacts = guard.discover_artifacts(LIMITS).unwrap();
-    let intent = guard.read_maintenance(LIMITS.max_file_bytes).unwrap();
-    let plan = maintenance
-        .prepare_restore(
-            lease,
-            fix1_capture(&source),
-            Some(before.digest()),
-            working,
-            &key,
-        )
-        .unwrap();
+    let receipt = || guard.read_maintenance(LIMITS.max_file_bytes).unwrap();
+    let intent = receipt();
+    let prepare = || {
+        maintenance
+            .prepare_restore(
+                lease,
+                fix1_capture(&source),
+                Some(before.digest()),
+                working,
+                &key,
+            )
+            .unwrap()
+    };
+    let plan = prepare();
     let assert_unpublished = || {
         assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
         assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), artifacts);
-        assert_eq!(
-            guard.read_maintenance(LIMITS.max_file_bytes).unwrap(),
-            intent
-        );
+        assert_eq!(receipt(), intent);
     };
 
     let metadata = "working/site/metadata.json";
@@ -918,6 +919,30 @@ fn restore_rechecks_working_files_and_directories_before_publication() {
     assert_unpublished();
     assert!(directory.is_dir());
     fs::remove_dir(&directory).unwrap();
+
+    let competing = prepare();
+    let interrupt = |point| {
+        if point == Boundary::IntentBarrier {
+            Err(TransactionError::DurabilityUnknown)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(
+        Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS)
+            .with_checkpoint(&interrupt)
+            .restore(lease, &plan)
+            .err(),
+        Some(MaintenanceError::DurabilityUnknown)
+    );
+    let pending = receipt().unwrap();
+    assert_eq!(
+        maintenance.restore(lease, &competing).err(),
+        Some(MaintenanceError::Conflict)
+    );
+    assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
+    assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), artifacts);
+    assert_eq!(receipt(), Some(pending));
 
     let restored = maintenance.restore(lease, &plan).unwrap();
     assert_eq!(restored.activation, Activation::Pending);
@@ -2702,6 +2727,32 @@ fn interrupted_restore_rejects_a_replaced_backup_and_keeps_the_confirmed_revisio
 
     fs::rename(&source, &replacement).unwrap();
     fs::rename(&saved, &source).unwrap();
+
+    // Before the selector switches, retry must still recognize the approved destination.
+    let metadata = "working/site/metadata.json";
+    let edited = prepared("edited-offline").1;
+    destination.put(metadata, &edited);
+    assert_eq!(
+        command(4, &request, None),
+        Err(MaintenanceError::ExternalEdit)
+    );
+    assert_eq!(read(metadata), edited);
+    assert_eq!(read("maintenance.json"), receipt);
+    assert_eq!(read("state.json"), selector);
+    destination.put(metadata, &working);
+
+    let directory = destination.0.join("working/ports");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    assert_eq!(command(4, &request, None), Err(MaintenanceError::Conflict));
+    assert!(directory.is_dir());
+    assert_eq!(read(metadata), working);
+    assert_eq!(read("maintenance.json"), receipt);
+    assert_eq!(read("state.json"), selector);
+    fs::remove_dir(&directory).unwrap();
+
     interrupt(Boundary::Pointer);
     let published = StatePointer::decode(&read("state.json")).unwrap().value;
     assert!(published.journal.is_some());

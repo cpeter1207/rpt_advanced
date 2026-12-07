@@ -379,3 +379,121 @@ fn radio_preview_uses_only_the_retained_station_and_restores_the_saved_binding()
     );
     assert!(host.fixture_stop(20));
 }
+
+#[test]
+fn effective_preview_recovery_restores_same_station_before_durable_adoption() {
+    use crate::host::preview::Progress;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let calls = Box::new(Mutex::new(Calls::default()));
+    let mut host = Host::fixture_start(
+        configuration("usb", &[]),
+        media(),
+        tracked_services(&calls),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let port = LOCAL.parse().unwrap();
+    let revision = host.radio_preparation.revision.clone().unwrap();
+    let inputs = host.radio_preparation.inputs.clone().unwrap();
+    let generation = host.handoff_owner(LOCAL).unwrap();
+    let counts = device_counts();
+    let open_preview = |host: &mut Host, candidate| {
+        host.begin_radio_preview(port, revision.clone(), generation, candidate)
+    };
+    let same = configuration("usb", &[]);
+    let disabled = stations(&[(LOCAL, "1000", "usb", json!({"enabled":false}))], &[]);
+    let link_dsp = configuration("usb", &[(Kind::PeerAudio, "", json!({"input_gain_db":-6}))]);
+    let preview = configuration("usb", &[(Kind::RxAudio, "", json!({"output_gain_db":-6}))]);
+    calls.lock().unwrap().operations.clear();
+    assert!(
+        open_preview(&mut host, Some(same.runtime()))
+            .unwrap()
+            .is_none()
+    );
+    for rejected in [&disabled, &link_dsp] {
+        assert!(matches!(
+            open_preview(&mut host, Some(rejected.runtime())),
+            Err(RuntimeError::Rejected)
+        ));
+    }
+
+    let staged = host.stage_radio_plans(preview.runtime()).unwrap();
+    assert!(matches!(
+        open_preview(&mut host, Some(preview.runtime())),
+        Err(RuntimeError::Busy)
+    ));
+    drop(staged);
+    let preview = open_preview(&mut host, Some(preview.runtime()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        open_preview(&mut host, None),
+        Err(RuntimeError::Busy)
+    ));
+    assert!(calls.lock().unwrap().operations.is_empty());
+    assert_eq!(
+        host.poll_radio_preview(&preview, false).unwrap(),
+        Progress::Complete
+    );
+    assert!(host.modular_revision_matches(&revision));
+
+    // A committed volatile preview needs a new restore on its retained physical owner.
+    let (restore, reverse) = host.next_preview_recovery().unwrap().unwrap();
+    assert!(!reverse);
+    calls.lock().unwrap().replies.extend([2, 0, 2, 0]);
+    for expected in [Progress::Pending, Progress::Pending, Progress::Complete] {
+        assert_eq!(
+            host.poll_radio_preview(&restore, reverse).unwrap(),
+            expected
+        );
+    }
+    assert!(host.next_preview_recovery().unwrap().is_none());
+    assert_eq!(calls.lock().unwrap().operations, [10, 11, 10, 10, 11, 11]);
+    assert_eq!(device_counts(), counts);
+    assert!(host.modular_revision_matches(&revision));
+
+    let candidate = configuration("usb", &[(Kind::RxAudio, "", json!({"output_gain_db":-9}))]);
+    // Both initial control polls observe a live provider still applying the same-radio edit.
+    {
+        let mut trace = calls.lock().unwrap();
+        trace.operations.clear();
+        trace.replies.extend([2, 2]);
+    }
+    let chosen = Arc::clone(candidate.runtime());
+    let mut adoption = host.fixture_begin_reload(candidate, clock()).unwrap();
+    assert!(host.runtime.reload_pending());
+    assert_eq!(calls.lock().unwrap().operations, [10, 10]);
+    assert!(matches!(
+        host.observed_configuration(&revision, &inputs),
+        Err(RuntimeError::Rejected)
+    ));
+    pump_until(&mut host, |host| adoption.poll(host, clock()).unwrap());
+    let current = host.radio_preparation.revision.clone().unwrap();
+    let current_inputs = host.radio_preparation.inputs.clone().unwrap();
+    assert_ne!(current, revision);
+    assert!(!Arc::ptr_eq(&current_inputs, &inputs));
+    assert!(host.modular_revision_matches(&current));
+    assert!(Arc::ptr_eq(
+        host.runtime.modular_configuration().unwrap(),
+        &chosen
+    ));
+    assert!(matches!(
+        host.observed_configuration(&revision, &inputs),
+        Err(RuntimeError::Rejected)
+    ));
+    let observed = host
+        .observed_configuration(&current, &current_inputs)
+        .unwrap();
+    assert_eq!(observed.active_revision.as_deref(), Some(current.as_str()));
+    assert_eq!(observed.owners[&port], host.handoff_owner(LOCAL).unwrap());
+    assert!(matches!(
+        host.poll_radio_preview(&preview, false),
+        Err(RuntimeError::Busy)
+    ));
+    assert_eq!(device_counts(), counts);
+    assert!(host.fixture_stop(20));
+}
