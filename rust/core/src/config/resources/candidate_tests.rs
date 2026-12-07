@@ -95,8 +95,32 @@ fn multiport_is_site_only_and_missing_mode_preserves_legacy_ports() {
     assert!(!one.multiport());
     assert!(legacy.multiport());
     assert!(one.validate_port_transition_from(&unconfigured).is_ok());
-    assert!(legacy.validate_port_transition_from(&one).is_err());
-    assert!(unconfigured.validate_port_transition_from(&one).is_err());
+    for (error, problem) in [
+        (
+            legacy.validate_port_transition_from(&one).unwrap_err(),
+            CandidateProblem::MultiplePortsDisabled,
+        ),
+        (
+            unconfigured
+                .validate_port_transition_from(&one)
+                .unwrap_err(),
+            CandidateProblem::SinglePortRemoval,
+        ),
+    ] {
+        assert_eq!(error.problem, problem);
+        assert!(error.to_string().contains("multiport"));
+        assert_redacted(&error);
+    }
+
+    let mut renamed: Value = serde_json::from_str(FIRST_JSON).unwrap();
+    renamed["configuration"]["name"] = json!("Main repeater");
+    let edited_port = serde_json::to_vec(&renamed).unwrap();
+    let edited = ModularCandidate::assemble(
+        &single,
+        &[captures[0], capture(captures[1].binding, &edited_port)],
+    )
+    .unwrap();
+    edited.validate_port_transition_from(&one).unwrap();
 
     let with_mode = |multiport: Value| {
         let mut doc: Value = serde_json::from_slice(SITE_JSON).unwrap();
@@ -456,6 +480,41 @@ fn named_registry_entries_require_their_declared_slot_kind_owner_and_unique_iden
 }
 
 #[test]
+fn mailbox_inheritance_requires_the_current_registered_scope() {
+    let site_mailbox = binding(SECTION, site(), ResourceKind::Mailbox);
+    let port_mailbox = binding(OTHER_SECTION, first(), ResourceKind::Mailbox);
+    let number = PortKey::new("100");
+    let registry = ResourceRegistry::with_members(
+        id(SITE),
+        &[
+            (id(FIRST), PortKey::new(FIRST_KEY)),
+            (id(SECOND), PortKey::new(SECOND_KEY)),
+        ],
+        &[],
+        &[
+            (site_mailbox, number.clone()),
+            (port_mailbox, number.clone()),
+        ],
+    )
+    .unwrap();
+    assert_debug_redacted(format!("{registry:?}"));
+    assert_eq!(
+        registry.effective_mailbox(first(), &number),
+        Some(port_mailbox)
+    );
+    assert_eq!(
+        registry.effective_mailbox(ResourceScope::Port(id(SECOND)), &number),
+        Some(site_mailbox)
+    );
+    for wrong_scope in [
+        ResourceScope::Site(id(FIRST)),
+        ResourceScope::Port(id(SECTION)),
+    ] {
+        assert_eq!(registry.effective_mailbox(wrong_scope, &number), None);
+    }
+}
+
+#[test]
 fn capturing_named_siblings_preserves_the_registered_key_and_uuid_pair() {
     let first = binding(SECTION, site(), ResourceKind::Message);
     let second = binding(OTHER_SECTION, site(), ResourceKind::Message);
@@ -616,20 +675,18 @@ fn capture_errors_are_structural_atomic_and_value_free() {
         assert_eq!(error.problem, problem);
         assert_redacted(&error);
     }
-    assert_eq!(
-        ModularCandidate::assemble(&registry, &valid[..2])
-            .unwrap_err()
-            .problem,
-        CandidateProblem::MissingMetadata
-    );
+    for remaining in [&valid[..2], &valid[1..]] {
+        let error = ModularCandidate::assemble(&registry, remaining).unwrap_err();
+        assert_eq!(error.problem, CandidateProblem::MissingMetadata);
+        assert!(error.to_string().contains("required metadata is missing"));
+        assert_redacted(&error);
+    }
     let mut input = valid.to_vec();
     input.extend([capture(radio, valid_radio), capture(radio, valid_radio)]);
-    assert_eq!(
-        ModularCandidate::assemble(&registry, &input)
-            .unwrap_err()
-            .problem,
-        CandidateProblem::DuplicateCapture
-    );
+    let error = ModularCandidate::assemble(&registry, &input).unwrap_err();
+    assert_eq!(error.problem, CandidateProblem::DuplicateCapture);
+    assert!(error.to_string().contains("duplicate capture"));
+    assert_redacted(&error);
 
     input.pop();
     assert!(ModularCandidate::assemble(&registry, &input).is_ok());
