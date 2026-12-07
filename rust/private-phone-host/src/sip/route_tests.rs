@@ -1,5 +1,5 @@
 //! Drive Sofia's actual registrar and pending call queue from two distinct UDP sources.
-use super::registration::{Error, Worker};
+use super::registration::{Error, Worker, calls::Dial};
 use crate::accounts::Route;
 use crate::test_sip_registrar as registrar;
 use crate::{
@@ -63,6 +63,13 @@ pub(super) fn route(server: &UdpSocket, account_id: u8, generation: u64) -> Arc<
 }
 
 fn accept_registration(upstream: &UdpSocket) -> SocketAddr {
+    accept_registration_with_expiry(upstream, None).0
+}
+
+fn accept_registration_with_expiry(
+    upstream: &UdpSocket,
+    expires: Option<u16>,
+) -> (SocketAddr, String) {
     let mut bytes = [0; 8192];
     let (initial, target) = registrar::receive_register(upstream, &mut bytes).unwrap();
     assert!(initial.starts_with("REGISTER "));
@@ -74,11 +81,11 @@ fn accept_registration(upstream: &UdpSocket) -> SocketAddr {
     assert!(registrar::header(&authenticated, "Authorization").contains("username=\"desk\""));
     upstream
         .send_to(
-            registrar::response(&authenticated, 200, false).as_bytes(),
+            registrar::response_with_expiry(&authenticated, 200, false, expires).as_bytes(),
             target,
         )
         .unwrap();
-    target
+    (target, authenticated)
 }
 
 pub(super) fn wait_for<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
@@ -119,12 +126,12 @@ fn accept_invite(
     assert!(Arc::ptr_eq(route, &receipt.account));
 }
 
-fn expect_dial_refusal(worker: &Worker, route: &Route) {
+fn dial(worker: &Worker, route: &Route) -> Dial {
     let jitter = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
         .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
     // SAFETY: The fixture provisions the pinned jitter provider shared library.
     let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&jitter)) }.unwrap();
-    let mut dial = worker
+    worker
         .client()
         .originate(
             route,
@@ -133,7 +140,10 @@ fn expect_dial_refusal(worker: &Worker, route: &Route) {
             jitter,
             Arc::default(),
         )
-        .unwrap();
+        .unwrap()
+}
+
+fn expect_dial_refusal(mut dial: Dial) {
     wait_for("SIP dial refusal never reached the caller", || {
         match dial.try_complete() {
             Err(Error::Call) => Some(()),
@@ -224,7 +234,7 @@ fn denied_registration_only_retires_its_own_generation() {
         .unwrap();
     let terminal = wait_for_state(&worker, &rejected, 7);
     assert_eq!((terminal.registrations, terminal.accepted_expires), (0, 0));
-    expect_dial_refusal(&worker, &rejected);
+    expect_dial_refusal(dial(&worker, &rejected));
     wait_for_state(&worker, &retained, 2);
     accept_invite(&worker, &healthy, healthy_contact, &retained, "retained");
 
@@ -249,6 +259,133 @@ fn denied_registration_only_retires_its_own_generation() {
             (&rejecting, replacement_contact),
         ],
     );
+}
+
+#[test]
+fn pending_dial_retires_during_registrar_reauthentication() {
+    let upstream = socket();
+    let account = route(&upstream, 3, 7);
+    let mut worker = worker();
+    worker.apply(vec![Arc::clone(&account)]).unwrap();
+    let (contact, registered) = accept_registration_with_expiry(&upstream, Some(8));
+    let first = wait_for_state(&worker, &account, 2);
+    let registration_id = registrar::header(&registered, "Call-ID");
+
+    let send = |message: String| upstream.send_to(message.as_bytes(), contact).unwrap();
+    let receive = |deadline: Instant, wire: &mut [u8]| {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("SIP refresh or dial did not progress");
+        upstream.set_read_timeout(Some(remaining)).unwrap();
+        let (packet, source) = registrar::receive_register(&upstream, wire).unwrap();
+        assert_eq!(source, contact);
+        packet
+    };
+    let mut wire = [0; 8192];
+    let mut pending = dial(&worker, &account);
+    let invite = receive(Instant::now() + Duration::from_secs(4), &mut wire);
+    assert!(invite.starts_with(&format!("INVITE sip:742@{} ", account.remote())));
+    let call_id = registrar::header(&invite, "Call-ID");
+    let cseq = registrar::header(&invite, "CSeq")
+        .strip_suffix(" INVITE")
+        .unwrap();
+    send(registrar::response(&invite, 100, false));
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let refresh = loop {
+        let packet = receive(deadline, &mut wire);
+        if packet.starts_with("REGISTER ") {
+            assert_eq!(registrar::header(&packet, "Call-ID"), registration_id);
+            assert_ne!(registrar::header(&packet, "Expires"), "0");
+            break packet;
+        }
+        assert!(packet.starts_with("INVITE "));
+        assert_eq!(registrar::header(&packet, "Call-ID"), call_id);
+        send(registrar::response(&packet, 100, false));
+    };
+    assert!(matches!(pending.try_complete(), Ok(None)));
+    let challenge = registrar::response(&refresh, 401, true)
+        .replace("realm=\"fixture\"", "realm=\"fixture-refresh\"");
+    send(challenge.clone());
+
+    // Keep the refresh unresolved until the exact old dialog has drained.
+    let mut authenticated = None;
+    let mut cancelled = false;
+    let mut acknowledged = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while authenticated.is_none() || !acknowledged {
+        let packet = receive(deadline, &mut wire);
+        let method = packet.split_ascii_whitespace().next().unwrap();
+        if method == "REGISTER" {
+            assert_eq!(registrar::header(&packet, "Call-ID"), registration_id);
+            if registrar::header(&packet, "CSeq") == registrar::header(&refresh, "CSeq") {
+                send(challenge.clone());
+            } else {
+                assert!(packet.lines().filter_map(|line| line.split_once(':')).any(
+                    |(name, value)| {
+                        name.eq_ignore_ascii_case("Authorization")
+                            && value.contains("realm=\"fixture-refresh\"")
+                    }
+                ));
+                authenticated = Some(packet);
+            }
+            continue;
+        }
+        assert_eq!(registrar::header(&packet, "Call-ID"), call_id);
+        assert_eq!(
+            registrar::header(&packet, "From"),
+            registrar::header(&invite, "From")
+        );
+        assert_eq!(
+            registrar::header(&packet, "CSeq"),
+            format!("{cseq} {method}")
+        );
+        match method {
+            "CANCEL" => {
+                send(registrar::response(&packet, 200, false));
+                send(registrar::response(&invite, 487, false));
+                cancelled = true;
+            }
+            "ACK" => {
+                assert!(cancelled);
+                acknowledged = true;
+            }
+            "INVITE" => {
+                send(registrar::response(&packet, 100, false));
+            }
+            _ => panic!("unexpected SIP method while retiring the old dial: {method}"),
+        }
+    }
+    expect_dial_refusal(pending);
+    assert_eq!(
+        wait_for_state(&worker, &account, 1).registrations,
+        first.registrations
+    );
+    send(registrar::response_with_expiry(
+        &authenticated.unwrap(),
+        200,
+        false,
+        Some(60),
+    ));
+    assert_eq!(
+        wait_for_state(&worker, &account, 2).registrations,
+        first.registrations + 1
+    );
+
+    let retried = dial(&worker, &account);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let next = receive(deadline, &mut wire);
+    assert!(next.starts_with(&format!("INVITE sip:742@{} ", account.remote())));
+    assert_ne!(registrar::header(&next, "Call-ID"), call_id);
+    send(registrar::response(&next, 486, false));
+    let ack = receive(deadline, &mut wire);
+    assert!(ack.starts_with("ACK "));
+    assert_eq!(
+        registrar::header(&ack, "Call-ID"),
+        registrar::header(&next, "Call-ID")
+    );
+    expect_dial_refusal(retried);
+    stop_registered(&mut worker, &[(&upstream, contact)]);
 }
 
 #[test]
@@ -346,8 +483,8 @@ fn a_new_selection_retains_registration_waiting_for_old_withdrawal() {
     let (quiescent, rows) = worker.observe().unwrap();
     assert!(!quiescent);
     assert!(rows.iter().all(|(_, status)| status.registrations == 0));
-    expect_dial_refusal(&worker, &original);
-    expect_dial_refusal(&worker, &pending);
+    expect_dial_refusal(dial(&worker, &original));
+    expect_dial_refusal(dial(&worker, &pending));
 
     retiring
         .send_to(
