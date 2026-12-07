@@ -132,6 +132,104 @@ pub(super) fn tolerant_authoring(tx: &Transaction<'_, '_>) {
     activate(tx);
 }
 
+#[test]
+fn confirmed_credential_replacement_fences_older_snapshots_and_restore_edits() {
+    if maintenance::fix1_keys(
+        "configuration_transaction::tests::private::review::confirmed_credential_replacement_fences_older_snapshots_and_restore_edits",
+    ) {
+        return;
+    }
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let key = KeyId::new("example").unwrap();
+    let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+    let id = INSTANCE.parse().unwrap();
+    let slot = CredentialSlot::AllStarLink;
+    let replace = |revision, value| {
+        commit_account(
+            &tx,
+            revision,
+            Some((INSTANCE, 123)),
+            &[write(Some(json!(value)), id, slot)],
+        )
+        .unwrap();
+        activate(&tx);
+        tx.inspect().unwrap()
+    };
+    let first = replace("first", "first fixture credential");
+    let current = replace("second", "second fixture credential");
+    let private = current.desired.manifest().private().unwrap();
+    assert_ne!(Some(private), first.desired.manifest().private());
+    assert_eq!(
+        fs::read(fixture.0.join("manifests/first.json")).unwrap(),
+        first.desired.manifest_bytes()
+    );
+
+    let relabel = |manifest: &PublicManifest, id: &str, revision: &str| {
+        let mut wire: Value = serde_json::from_slice(&manifest.encode()).unwrap();
+        wire["id"] = json!(id);
+        wire["revision"] = json!(revision);
+        PublicManifest::decode(&serde_json::to_vec(&wire).unwrap())
+            .unwrap()
+            .value
+    };
+    let working = tx.inventory().unwrap();
+    let restore = |selected: &Selected| Admission::Restore {
+        state: current.digest,
+        working: digest(&working),
+        retained: selected.state.desired.clone(),
+    };
+    let save = || Admission::Save {
+        state: current.digest,
+    };
+    let submit = |admission, manifest: &PublicManifest, edits: &[CredentialEdit]| {
+        tx.commit_credentials(
+            admission,
+            &working,
+            manifest,
+            &[],
+            JOURNAL.parse().unwrap(),
+            edits,
+        )
+    };
+    let previous = relabel(first.desired.manifest(), "renewed", "renewed");
+    let fresh = relabel(current.desired.manifest(), "renewed", "renewed");
+    assert_eq!(
+        submit(save(), &previous, &[]).unwrap_err(),
+        TransactionError::InvalidCandidate
+    );
+    assert_eq!(
+        submit(restore(&first), &previous, &[]).unwrap_err(),
+        TransactionError::InvalidCandidate
+    );
+    assert_eq!(
+        submit(restore(&current), &fresh, &[write(None, id, slot)]).unwrap_err(),
+        TransactionError::InvalidCandidate
+    );
+    for (id, revision) in [("renewed", "second"), ("second", "renewed")] {
+        let reused = relabel(current.desired.manifest(), id, revision);
+        assert_eq!(
+            submit(restore(&current), &reused, &[]).unwrap_err(),
+            TransactionError::Conflict
+        );
+    }
+    assert_eq!(tx.inspect().unwrap().digest, current.digest);
+    assert!(!fixture.0.join(format!("journals/{JOURNAL}.json")).exists());
+
+    submit(save(), &fresh, &[]).unwrap();
+    activate(&tx);
+    let selected = tx.inspect().unwrap();
+    assert_eq!(selected.desired.manifest().private(), Some(private));
+    assert!(
+        selected
+            .private
+            .credentials()
+            .unwrap()
+            .get(id, slot)
+            .is_some_and(|value| value.expose_bytes() == b"second fixture credential")
+    );
+}
+
 /// Materialize a retained fixture whose authenticated leaf used a different delivered key.
 pub(super) fn mixed_key_selection(
     tx: &Transaction<'_, '_>,
