@@ -501,6 +501,10 @@ fn event_profiles_require_the_command_scope_to_belong_to_the_current_candidate()
         (first(), Some(FIRST_KEY)),
         (ResourceScope::Port(id(SECOND)), Some(SECOND_KEY)),
     ] {
+        assert!(matches!(
+            current.command_language(scope),
+            Err(crate::command_language::LanguageError::MissingResource)
+        ));
         let commands = previous.command_language(scope).unwrap();
         let events = previous.event_profiles(&commands, None).unwrap();
         assert_eq!(events.port_key.as_ref().map(PortKey::as_str), expected_key);
@@ -517,6 +521,72 @@ fn event_profiles_require_the_command_scope_to_belong_to_the_current_candidate()
             .port_key
             .is_none()
     );
+}
+
+#[test]
+fn inherited_startup_event_uses_the_published_port_macro_owner() {
+    use crate::config::resources::events::EventError;
+
+    let site_macro = binding(SECTION, site(), ResourceKind::Macro);
+    let port_macro = binding(OTHER_SECTION, first(), ResourceKind::Macro);
+    let event = binding(
+        "12345678-1111-4222-8333-444444444444",
+        site(),
+        ResourceKind::Event,
+    );
+    let ports = [
+        (id(FIRST), PortKey::new(FIRST_KEY)),
+        (id(SECOND), PortKey::new(SECOND_KEY)),
+    ];
+    let members = [
+        (site_macro, PortKey::new("notice")),
+        (port_macro, PortKey::new("notice")),
+        (event, PortKey::new("startup")),
+    ];
+    let registry = ResourceRegistry::with_members(id(SITE), &ports, &[], &members).unwrap();
+    let macro_bytes = |binding: ResourceBinding| {
+        serde_json::to_vec(
+            &json!({"id":binding.id.to_string(),"kind":"macro","key":"notice",
+            "configuration":{"actions":[{"action":"announce_time"}]}}),
+        )
+        .unwrap()
+    };
+    let site_body = macro_bytes(site_macro);
+    let port_body = macro_bytes(port_macro);
+    let start = serde_json::to_vec(
+        &json!({"id":event.id.to_string(),"kind":"event","key":"startup",
+        "start":{"at":"controller_start","macro":"notice"}}),
+    )
+    .unwrap();
+    let mut captures = metadata(SITE_JSON).to_vec();
+    captures.extend([capture(site_macro, &site_body), capture(event, &start)]);
+    let before = ModularCandidate::assemble(&registry, &captures).unwrap();
+    let inherited = before.command_language(first()).unwrap();
+    let scheduled = before.event_profiles(&inherited, None).unwrap();
+    let [initial] = scheduled.events.as_slice() else {
+        panic!("expected one startup event");
+    };
+    assert_eq!(initial.start.command.binding, site_macro);
+
+    captures.push(capture(port_macro, &port_body));
+    let after = ModularCandidate::assemble(&registry, &captures).unwrap();
+    assert!(matches!(
+        after.event_profiles(&inherited, None),
+        Err(EventError::Relationship)
+    ));
+    for (scope, expected_macro) in [
+        (first(), port_macro),
+        (ResourceScope::Port(id(SECOND)), site_macro),
+    ] {
+        let commands = after.command_language(scope).unwrap();
+        let scheduled = after.event_profiles(&commands, None).unwrap();
+        let [startup] = scheduled.events.as_slice() else {
+            panic!("expected one startup event");
+        };
+        assert_eq!((startup.owner, startup.binding), (scope, event));
+        assert_eq!(startup.start.command.binding, expected_macro);
+        assert_eq!(startup.start.command.key, "notice");
+    }
 }
 
 #[test]
