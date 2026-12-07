@@ -507,7 +507,7 @@ impl Drop for CommandWait {
 
 /// Sole status producer and completed-media reclaimer; retain until audio stops.
 pub struct ControllerControl {
-    pub(super) voice_capture: Option<super::voice_capture::Reader>,
+    voice_capture: super::voice_capture::Reader,
     observations: Observations,
     site_inhibit: Arc<AtomicBool>,
     rx_muted: Arc<AtomicU64>,
@@ -562,21 +562,15 @@ impl ControllerControl {
         self.rx_qualified.load(Ordering::Acquire)
     }
     pub(crate) fn set_voice_isolation(&mut self, active: bool) {
-        if let Some(capture) = &self.voice_capture {
-            capture.isolate(active);
-        }
+        self.voice_capture.isolate(active);
     }
 
     pub(crate) fn start_voice_capture(&mut self) {
-        if let Some(capture) = &mut self.voice_capture {
-            capture.start();
-        }
+        self.voice_capture.start();
     }
 
     pub(crate) fn stop_voice_capture(&mut self) {
-        if let Some(capture) = &self.voice_capture {
-            capture.stop();
-        }
+        self.voice_capture.stop();
     }
 
     pub(crate) fn read_voice_capture(
@@ -584,11 +578,7 @@ impl ControllerControl {
         output: &mut Vec<f32>,
         maximum: usize,
     ) -> super::VoiceCaptureProgress {
-        self.voice_capture
-            .as_mut()
-            .map_or(super::VoiceCaptureProgress::Failed, |capture| {
-                capture.drain(output, maximum)
-            })
+        self.voice_capture.drain(output, maximum)
     }
 
     /// Request cancellation of the active attempt without reclaiming media on audio.
@@ -1036,7 +1026,10 @@ struct QueuedParrot {
 }
 
 impl TelemetryPlanner {
-    pub fn new(settings: MorseSettings, duck_db: i8) -> (Self, ControllerControl) {
+    pub fn new(
+        settings: MorseSettings,
+        duck_db: i8,
+    ) -> (Self, ControllerControl, super::voice_capture::Writer) {
         #[cfg(not(test))]
         let _ = settings;
         let (producer, pending) = RingBuffer::new(4);
@@ -1051,6 +1044,7 @@ impl TelemetryPlanner {
         let cancel_message = Arc::new(AtomicBool::new(false));
         let (trace, observations) = observation::channel();
         let operator_work = Arc::new(AtomicUsize::new(0));
+        let (capture_writer, capture_reader) = super::voice_capture::channel();
         (
             Self {
                 trace,
@@ -1073,7 +1067,7 @@ impl TelemetryPlanner {
                 duck_gain: 10_f32.powf(f32::from(duck_db) / 20.0),
             },
             ControllerControl {
-                voice_capture: None,
+                voice_capture: capture_reader,
                 observations,
                 rx_muted,
                 rx_qualified,
@@ -1099,6 +1093,7 @@ impl TelemetryPlanner {
                 parrot_lifecycle_pending: false,
                 parrot_flag: Arc::new(AtomicBool::new(false)),
             },
+            capture_writer,
         )
     }
     pub fn status_pending(&self) -> bool {

@@ -76,7 +76,7 @@ fn parrot_media(samples: &[f32]) -> PreparedMedia {
 #[test]
 fn prepared_status_queue_rejects_the_fifth_item() {
     let settings = MorseSettings::default();
-    let (_, mut control) = TelemetryPlanner::new(settings, -6);
+    let (_, mut control, _) = TelemetryPlanner::new(settings, -6);
     for _ in 0..4 {
         assert!(
             control.queue_prepared_status(
@@ -94,7 +94,7 @@ fn prepared_status_queue_rejects_the_fifth_item() {
 #[test]
 fn prepared_status_queue_rejects_a_full_ring_without_incrementing_outstanding() {
     let settings = MorseSettings::default();
-    let (_, mut control) = TelemetryPlanner::new(settings, -6);
+    let (_, mut control, _) = TelemetryPlanner::new(settings, -6);
     for _ in 0..4 {
         control
             .pending
@@ -193,7 +193,7 @@ fn parrot_sequence_waits_for_pending_report_then_cancels_both_streams() {
 
 #[test]
 fn parrot_lifecycle_acknowledges_enable_and_preserves_disable_request_on_full_queue() {
-    let (_, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (_, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     assert!(control.set_parrot_enabled(false));
     assert!(!control.set_parrot_enabled(true));
 
@@ -226,7 +226,7 @@ fn parrot_lifecycle_acknowledges_enable_and_preserves_disable_request_on_full_qu
 
 #[test]
 fn parrot_enable_queue_full_does_not_change_state() {
-    let (_, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (_, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     let (mut requests, _) = RingBuffer::new(1);
     let (_, acknowledgements) = RingBuffer::new(1);
     let flag = Arc::new(AtomicBool::new(false));
@@ -240,7 +240,7 @@ fn parrot_enable_queue_full_does_not_change_state() {
 
 #[test]
 fn parrot_disable_queue_full_does_not_change_state() {
-    let (_, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (_, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     let (mut requests, _) = RingBuffer::new(1);
     let (_, acknowledgements) = RingBuffer::new(1);
     let flag = Arc::new(AtomicBool::new(true));
@@ -255,7 +255,7 @@ fn parrot_disable_queue_full_does_not_change_state() {
 
 #[test]
 fn parrot_queue_rejects_status_and_resets_busy_after_full_ring() {
-    let (_, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (_, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     assert!(!control.queue_prepared_parrot(parrot_media(&[0.4])));
     control.parrot_enabled = true;
     assert!(!control.queue_prepared_parrot(
@@ -277,7 +277,7 @@ fn parrot_queue_rejects_status_and_resets_busy_after_full_ring() {
 
 #[test]
 fn parrot_queue_holds_one_item_until_callback_reclaims_it() {
-    let (mut planner, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (mut planner, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     control.parrot_enabled = true;
     assert!(control.queue_prepared_parrot(parrot_media(&[0.4])));
     assert!(!control.queue_prepared_parrot(parrot_media(&[0.5])));
@@ -292,13 +292,13 @@ fn parrot_queue_holds_one_item_until_callback_reclaims_it() {
 
 #[test]
 fn empty_parrot_planner_and_unconfigured_capture_recycle_are_noops() {
-    let (_, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (_, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     let (mut recorder, mut capture_control) = ParrotCapture::new();
     recorder.observe(true, &[0.25]);
     recorder.observe(false, &[]);
     control.recycle_parrot_capture(capture_control.take_completed().unwrap());
 
-    let (mut planner, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (mut planner, _, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     planner.start_parrot(0);
     planner.finish_parrot();
     assert!(planner.parrot.is_none());
@@ -420,7 +420,7 @@ fn polite_id_observation_retains_its_deadline_without_a_pcm_start() {
 fn pending_command_replies_stop_keying_when_superseded_or_past_the_polite_deadline() {
     use super::super::TelemetryPhase;
 
-    let (mut planner, mut control) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    let (mut planner, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     let response = || {
         PreparedMedia::new_stream(sequence_reader(&[0.25], false))
             .unwrap()

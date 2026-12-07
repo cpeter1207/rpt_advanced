@@ -381,7 +381,7 @@ impl NodeController {
         let identifiers = IdentifierPolicy::new(&rules);
         let satisfied = vec![0; ids.len()];
         let first_due = vec![0; ids.len()];
-        let (telemetry, mut control) =
+        let (telemetry, mut control, voice_capture) =
             TelemetryPlanner::new(settings.status_morse, settings.telemetry_duck_db);
         let (parrot_requests, parrot_acknowledgements, parrot_lifecycle) =
             ParrotCapture::lifecycle();
@@ -398,8 +398,6 @@ impl NodeController {
         } else {
             None
         };
-        let (voice_capture, voice_capture_control) = voice_capture::channel();
-        control.voice_capture = Some(voice_capture_control);
         let ctcss_enabled = !settings.ctcss_encode_on_input;
         control.parrot_enabled = settings.parrot_enabled;
         let working_tone = prepare_working_tone(settings.activity_indicator);
