@@ -272,3 +272,7 @@ fn managed_echo_pointer_accepts_only_complete_host_extents_and_functions() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "services_phone_source_tests.rs"]
+mod source;

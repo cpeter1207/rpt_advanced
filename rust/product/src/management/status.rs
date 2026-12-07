@@ -1248,11 +1248,65 @@ mod tests {
             false,
         );
         let old = hub.capture(&scope(port)).unwrap();
-        hub.apply(Vec::new(), &owners, None, true);
+        let queue = edges::EdgeQueue::default();
+        let receive_edge = |at_ms: u64| Edge {
+            port,
+            generation: 7,
+            at_ms,
+            payload: Payload::Radio(RadioSignal::Receive {
+                qualified: at_ms.is_multiple_of(2),
+                duration_ms: None,
+            }),
+        };
+        // Carrier chatter from the active station overruns the producer queue.
+        for at_ms in 102..2150 {
+            queue.push(receive_edge(at_ms));
+        }
+        let (lost, pending) = queue.drain();
+        assert!(lost && !pending.is_empty());
+        hub.apply(pending, &owners, None, lost);
+        assert!(matches!(hub.capture(&scope(port)), Err(Fault::Unavailable)));
+
+        // A later good handoff cannot restore a partial cut before the next poll.
+        queue.push(receive_edge(2150));
+        let (lost, pending) = queue.drain();
+        assert!(!lost);
+        assert_eq!(pending.len(), 1);
+        hub.apply(pending, &owners, None, lost);
         assert!(matches!(hub.capture(&scope(port)), Err(Fault::Unavailable)));
         hub.publish(capture(port), &owners);
         let recovered = hub.capture(&scope(port)).unwrap();
         assert!(recovered.cursor > old.cursor);
+        assert!(recovered.records.is_empty());
+    }
+
+    #[test]
+    fn retired_link_generations_force_a_fresh_cut_when_fast_history_is_full() {
+        let port = PORT.parse().unwrap();
+        let owners = BTreeMap::from([(port, 7)]);
+        let mut hub = Published::default();
+        hub.publish(capture(port), &owners);
+        let retire = |connection| Edge {
+            port,
+            generation: 7,
+            at_ms: 100 + connection,
+            payload: Payload::Peer {
+                id: "allstarlink:9182".into(),
+                connection,
+                kind: "link.disconnected",
+                value: None,
+            },
+        };
+        // Repeated sessions may retire before the polling source changes.
+        for connection in 1..=FAST_RECORDS as u64 {
+            hub.apply(vec![retire(connection)], &owners, None, false);
+        }
+        let last = hub.capture(&scope(port)).unwrap().cursor;
+        hub.apply(vec![retire(FAST_RECORDS as u64 + 1)], &owners, None, false);
+        assert!(matches!(hub.capture(&scope(port)), Err(Fault::Unavailable)));
+        hub.publish(capture(port), &owners);
+        let recovered = hub.capture(&scope(port)).unwrap();
+        assert!(recovered.cursor > last);
         assert!(recovered.records.is_empty());
     }
 

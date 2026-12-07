@@ -319,7 +319,7 @@ mod tests {
     };
 
     #[test]
-    fn peer_ingress_links_to_native_taps_and_identifies_provider_rate_mismatch() {
+    fn peer_ingress_keeps_native_taps_and_reports_provider_observation_failures() {
         let stage = |rate, available| StageReading {
             rate,
             available,
@@ -336,10 +336,7 @@ mod tests {
                 dsp_output: stage(48_000, true),
                 station_mix_input: stage(48_000, true),
             }),
-            provider_output: Some(ProviderOutput {
-                rate: 8_000,
-                state: ProviderOutputState::RateMismatch,
-            }),
+            provider_output: None,
         };
         let stamp = Stamp {
             utc: Some("2026-11-26T00:02:15.000Z".into()),
@@ -358,38 +355,58 @@ mod tests {
             );
             records
         };
-        let docs = project_graph(&measurements);
-        let ingress = docs
-            .iter()
-            .find(|doc| {
-                doc.get("stages").is_some() && doc["chain_id"] == "link:allstarlink:1234:ingress"
-            })
-            .unwrap();
-        assert_eq!(
-            ingress["stages"][1]["measurement_ref"]["stage_id"],
-            "native_ring_output"
-        );
-        assert_eq!(
-            ingress["stages"][2]["measurement_ref"]["stage_id"],
-            "provider_dsp_pcm_output"
-        );
-        assert_eq!(
-            ingress["stages"][2]["measurement_ref"]["graph_generation"],
-            "7"
-        );
-        assert_eq!(ingress["stages"][2]["state"], "active");
-        assert_eq!(ingress["stages"][2]["sample_rate_hz"], 48_000);
-        assert_eq!(ingress["stages"][2]["reason"], "provider_rate_mismatch");
-        assert_eq!(ingress["stages"][3]["state"], "active");
-        assert_eq!(
-            ingress["stages"][3]["measurement_ref"]["stage_id"],
-            STATION_MIX_INPUT
-        );
-        assert_eq!(
-            ingress["stages"][3]["measurement_ref"]["graph_generation"],
-            "7"
-        );
-        assert!(!docs.iter().any(|doc| doc.get("integrated_lufs").is_some()));
+        for (rate, state, reason) in [
+            (
+                8_000,
+                ProviderOutputState::RateMismatch,
+                "provider_rate_mismatch",
+            ),
+            (
+                48_000,
+                ProviderOutputState::ObserverUnavailable,
+                "provider_observation_unavailable",
+            ),
+            (
+                48_000,
+                ProviderOutputState::ReadFailed,
+                "provider_observation_failed",
+            ),
+        ] {
+            measurements.provider_output = Some(ProviderOutput { rate, state });
+            let docs = project_graph(&measurements);
+            let ingress = docs
+                .iter()
+                .find(|doc| {
+                    doc.get("stages").is_some()
+                        && doc["chain_id"] == "link:allstarlink:1234:ingress"
+                })
+                .unwrap();
+            assert_eq!(
+                ingress["stages"][1]["measurement_ref"]["stage_id"],
+                "native_ring_output"
+            );
+            assert_eq!(
+                ingress["stages"][2]["measurement_ref"]["stage_id"],
+                "provider_dsp_pcm_output"
+            );
+            assert_eq!(
+                ingress["stages"][2]["measurement_ref"]["graph_generation"],
+                "7"
+            );
+            assert_eq!(ingress["stages"][2]["state"], "active");
+            assert_eq!(ingress["stages"][2]["sample_rate_hz"], 48_000);
+            assert_eq!(ingress["stages"][2]["reason"], reason);
+            assert_eq!(ingress["stages"][3]["state"], "active");
+            assert_eq!(
+                ingress["stages"][3]["measurement_ref"]["stage_id"],
+                STATION_MIX_INPUT
+            );
+            assert_eq!(
+                ingress["stages"][3]["measurement_ref"]["graph_generation"],
+                "7"
+            );
+            assert!(!docs.iter().any(|doc| doc.get("integrated_lufs").is_some()));
+        }
 
         measurements.native_ingress.as_mut().unwrap().dsp_output = stage(48_000, false);
         measurements.provider_output = None;
