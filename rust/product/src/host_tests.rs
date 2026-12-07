@@ -1182,23 +1182,15 @@ fn text_forwarding_backpressure_does_not_block_local_speech() {
     assert!(host.fixture_stop(20));
 }
 
-#[test]
-fn local_radio_digits_reach_the_same_control_dispatch_as_peer_digits() {
-    let _serial = crate::fixture::LIFECYCLE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let mut host = mapped_host(
-        json!({"test":{"command":"*AB","protected":false,"action":"rx_mute_toggle","target":"port"}}),
-    );
-    let lease = Arc::clone(&host.leases[0].1);
-    assert!(lease.lock().unwrap().quiesce());
-    let mut owners = lease.lock().unwrap().owners.take().unwrap();
-    for (row, column) in [
-        (941.0, 1209.0),
-        (697.0, 1633.0),
-        (770.0, 1633.0),
-        (941.0, 1477.0),
-    ] {
+fn receive_rf_digits(owners: &mut AudioOwners, digits: &str, received_ms: u64) {
+    for digit in digits.chars() {
+        let (row, column) = match digit {
+            '*' => (941.0, 1209.0),
+            'A' => (697.0, 1633.0),
+            'B' => (770.0, 1633.0),
+            '#' => (941.0, 1477.0),
+            _ => panic!("unexpected fixture digit {digit}"),
+        };
         for block in 0..5 {
             let mut pcm = (0..612)
                 .map(|offset| {
@@ -1217,9 +1209,23 @@ fn local_radio_digits_reach_the_same_control_dispatch_as_peer_digits() {
                 .acquire()
                 .unwrap()
                 .state()
-                .process(true, &mut pcm, 1000);
+                .process(true, &mut pcm, received_ms);
         }
     }
+}
+
+#[test]
+fn local_radio_digits_reach_the_same_control_dispatch_as_peer_digits() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mapped_host(
+        json!({"test":{"command":"*AB","protected":false,"action":"rx_mute_toggle","target":"port"}}),
+    );
+    let lease = Arc::clone(&host.leases[0].1);
+    assert!(lease.lock().unwrap().quiesce());
+    let mut owners = lease.lock().unwrap().owners.take().unwrap();
+    receive_rf_digits(&mut owners, "*AB#", 1000);
     host.pump(clock()).unwrap();
     assert!(
         host.runtime
@@ -1231,6 +1237,78 @@ fn local_radio_digits_reach_the_same_control_dispatch_as_peer_digits() {
     );
     lease.lock().unwrap().owners = Some(owners);
     assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn rf_command_deadline_preserves_the_next_prefix_and_input_loss_discards_a_partial_command() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = Host::fixture_start(
+        configuration("usb", &[(Kind::Command, "", json!({
+            "inactivity_timeout_ms": 1500,
+            "mappings": {"mute": {"command":"*AB", "protected":false, "action":"rx_mute_toggle", "target":"port"}}
+        }))]),
+        media(),
+        services(),
+        Instant::now(),
+        clock(),
+    ).unwrap();
+    let lease = Arc::clone(&host.leases[0].1);
+    assert!(lease.lock().unwrap().quiesce());
+    let mut owners = lease.lock().unwrap().owners.take().unwrap();
+    let at = |now_ms| RuntimeClock { now_ms, ..clock() };
+    let muted = |host: &mut Host| {
+        host.runtime
+            .node(LOCAL)
+            .unwrap()
+            .radio_receive_status()
+            .muted
+    };
+
+    receive_rf_digits(&mut owners, "*AB", 1000);
+    host.pump(at(1000)).unwrap();
+    assert!(
+        !muted(&mut host),
+        "the complete mapping waits for a boundary"
+    );
+
+    // The configured deadline precedes the detector's 3000 ms idle tick.
+    receive_rf_digits(&mut owners, "*", 2500);
+    host.pump(at(2500)).unwrap();
+    assert!(
+        muted(&mut host),
+        "the old mapping completed at its deadline"
+    );
+    receive_rf_digits(&mut owners, "AB#", 2600);
+    host.pump(at(2600)).unwrap();
+    assert!(!muted(&mut host), "the new prefix was retained");
+
+    receive_rf_digits(&mut owners, "*A", 2800);
+    host.pump(at(2800)).unwrap();
+    // One more physical unkey than fits in the bounded receiver event queue.
+    for edge in 0..257 {
+        let mut callback = owners.0.acquire().unwrap();
+        let mut silence = [0.0; 96];
+        callback
+            .state()
+            .process(true, &mut silence, 2810 + 4 * edge);
+        callback
+            .state()
+            .process(false, &mut silence, 2812 + 4 * edge);
+    }
+    host.pump(at(3900)).unwrap();
+    receive_rf_digits(&mut owners, "B#", 3910);
+    host.pump(at(3910)).unwrap();
+    assert!(
+        !muted(&mut host),
+        "a suffix cannot complete the lost prefix"
+    );
+    receive_rf_digits(&mut owners, "*AB#", 4000);
+    host.pump(at(4000)).unwrap();
+    assert!(muted(&mut host), "a fresh complete mapping is accepted");
+    lease.lock().unwrap().owners = Some(owners);
+    assert!(host.fixture_stop(4001));
 }
 
 #[test]

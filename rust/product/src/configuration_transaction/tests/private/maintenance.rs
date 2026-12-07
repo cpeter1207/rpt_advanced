@@ -1106,6 +1106,79 @@ fn rotation_rechecks_working_directories_and_retained_roots() {
 }
 
 #[test]
+fn retention_rejects_an_extra_root_and_replays_a_full_selection() {
+    use crate::configuration_transaction::tests::maintenance::fix1_orphan;
+    use rpt_advanced_core::config::resources::state::MAX_RETAINED_RECOVERY;
+
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "retention_rejects_an_extra_root_and_replays_a_full_selection"
+    )) {
+        return;
+    }
+    let (fixture, store) = fix1_public("selected");
+    let state = || fs::read(fixture.0.join("state.json")).unwrap();
+    let receipt = fixture.0.join("maintenance.json");
+    let original = state();
+    let history = {
+        let guard = store.try_edit().unwrap();
+        let history = (0..=MAX_RETAINED_RECOVERY)
+            .map(|i| fix1_orphan(&guard, &format!("h{i}")))
+            .collect::<Vec<_>>();
+        // Each history graph and the active graph have one manifest and one object.
+        let limits = CaptureLimits {
+            max_paths: 2 * (history.len() + 1),
+            ..LIMITS
+        };
+        let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), limits);
+        assert_eq!(
+            maintenance.retain(
+                store.provisioning_writer_lease().unwrap(),
+                hash(&original),
+                &history,
+                &KeyId::new("example").unwrap()
+            ),
+            Err(MaintenanceError::Limits)
+        );
+        history
+    };
+    drop(store);
+    assert_eq!(state(), original);
+    assert!(!receipt.try_exists().unwrap());
+
+    let mut request = fix3_request(&fixture);
+    request["expected_state_sha256"] = command(1, &request, None).unwrap()["state_sha256"].clone();
+    request["write_key_id"] = json!("example");
+    let pins: Vec<_> = history
+        .iter()
+        .map(|r| {
+            json!({
+                "manifest":r.manifest.as_str(), "revision":r.revision.as_str(),
+                "sha256":r.sha256.as_bytes().iter().map(|b|format!("{b:02x}")).collect::<String>()
+            })
+        })
+        .collect();
+    request["retained_recovery"] = json!(pins);
+    assert_eq!(command(6, &request, None), Err(MaintenanceError::Limits));
+    assert_eq!(state(), original);
+    assert!(!receipt.try_exists().unwrap());
+
+    request["retained_recovery"] = json!(&pins[..MAX_RETAINED_RECOVERY]);
+    let completed = command(6, &request, None).unwrap();
+    assert_eq!(completed["status"], "complete");
+    let selected = state();
+    let mut expected = StatePointer::decode(&original).unwrap().value;
+    expected.retained_recovery = history[..MAX_RETAINED_RECOVERY].to_vec();
+    assert_eq!(StatePointer::decode(&selected).unwrap().value, expected);
+    let saved_receipt = fs::read(&receipt).unwrap();
+    assert_eq!(command(6, &request, None).unwrap(), completed);
+    request["retained_recovery"] = json!([]);
+    assert_eq!(command(6, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(state(), selected);
+    assert_eq!(fs::read(receipt).unwrap(), saved_receipt);
+}
+
+#[test]
 fn retention_and_rotation_respect_distinct_history_limits() {
     use rpt_advanced_core::config::resources::state::MAX_RETAINED_RECOVERY;
 
