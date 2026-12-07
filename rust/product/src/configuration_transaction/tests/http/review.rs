@@ -35,6 +35,7 @@ fn authenticated_review_regressions() {
         "schemas",
         "speech-voices",
         "event-timezones",
+        "command-message-dependencies",
         "message-sound-upload",
         "recorded-announcement-retention",
         "live-status",
@@ -1164,6 +1165,91 @@ pub(super) fn mailbox_plaintext_pin(client: &Client<'_>, fixture: &Fixture) {
     client.ready();
 }
 
+fn command_message_dependencies(client: &Client<'_>) {
+    let port = port(client);
+    let message = |owner: &str, content: &str| {
+        edit(
+            client,
+            "POST",
+            &format!("{owner}telemetry/messages/"),
+            json!({"key":"station-notice","configuration":{"content":content}}),
+        )
+        .headers["location"]
+            .clone()
+    };
+    let site_message = message(SITE_PATH, "Site notice");
+    let commands = format!("{port}command/settings/");
+    put(
+        client,
+        &commands,
+        json!({"mappings":{"station_notice":{
+            "command":"A","protected":false,"action":"message",
+            "message":"{ station-notice }","destination":"local"
+        }}}),
+    );
+    let say = json!({"action":"message","destination":"local","message":"{ station-notice }"});
+    let pause = json!({"action":"pause","timing":{"duration_ms":200}});
+    let actions = json!([say, pause, say]);
+    let macro_path = edit(
+        client,
+        "POST",
+        &format!("{port}command/macros/"),
+        json!({"key":"report_station","configuration":{"actions":actions}}),
+    )
+    .headers["location"]
+        .clone();
+    let check = |source: &str| {
+        let mapping = client.get(&effective(&commands));
+        assert_eq!(mapping.code, 200);
+        assert_eq!(
+            mapping.body["effective"]["mappings"]["station_notice"]["message"],
+            "{ station-notice }"
+        );
+        assert_eq!(
+            mapping.body["_links"]["rpt:messages"],
+            json!([{"href":source}])
+        );
+        for (href, fields) in [
+            (&macro_path, "configuration"),
+            (&effective(&macro_path), "effective"),
+        ] {
+            let reply = client.get(href);
+            assert_eq!(reply.code, 200);
+            assert_eq!(reply.body[fields]["actions"], actions);
+            assert_eq!(
+                reply.body["_links"]["rpt:messages"],
+                json!([{"href":source}])
+            );
+        }
+    };
+    check(&site_message);
+    let local_message = message(&port, "Port notice");
+    assert_ne!(site_message, local_message);
+    check(&local_message);
+
+    // A current resource ETag cannot make an obsolete field-level edit valid.
+    let revision = client.etag(DESIRED);
+    let tag = client.etag(&macro_path);
+    let stale = json!([
+        {"op":"test","path":"/configuration/actions","value":[say]},
+        {"op":"replace","path":"/configuration/actions","value":[pause]}
+    ]);
+    assert_eq!(
+        client
+            .send("PATCH", &macro_path, Some(("If-Match", &tag)), Some(&stale))
+            .code,
+        409
+    );
+    assert_eq!(client.etag(DESIRED), revision);
+    assert_eq!(client.etag(&macro_path), tag);
+    check(&local_message);
+
+    assert_eq!(client.edit("DELETE", &local_message, None).code, 202);
+    client.ready();
+    assert_eq!(client.get(&local_message).code, 404);
+    check(&site_message);
+}
+
 fn message_sound_upload(client: &Client<'_>, runtime: &RuntimeFixture) {
     runtime
         .validate_message_uploads
@@ -2116,6 +2202,9 @@ pub(super) fn run(
             })
         }
         "event-timezones" => scenario.serve(inputs(), event_timezones),
+        "command-message-dependencies" => {
+            scenario.serve(inputs(), |client, _| command_message_dependencies(client))
+        }
         "message-sound-upload" => scenario.serve(inputs(), message_sound_upload),
         "recorded-announcement-retention" => recorded_announcement_retention(&mut scenario),
         "mailbox-plaintext-pin" => {
