@@ -823,6 +823,14 @@ mod tests {
             "permessage-deflate; unknown, permessage-deflate; client_max_window_bits=8; client_max_window_bits",
         ));
         assert!(compression::offer(&headers).is_none());
+        headers.insert(
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            HeaderValue::from_static("x-status, permessage-deflate; server_max_window_bits=\"15\""),
+        );
+        assert_eq!(
+            compression::offer(&headers),
+            Some("permessage-deflate; server_no_context_takeover; server_max_window_bits=15")
+        );
     }
 
     #[test]
@@ -831,6 +839,11 @@ mod tests {
         let input = "status meter JSON ".repeat(256);
         let mut compressor = compression::Encoder::new();
         for _ in 0..2 {
+            // The sync trailer cannot fit in two bytes. Send the original text in this case.
+            assert!(matches!(
+                compressor.encode(Message::text("{}")),
+                Message::Text(text) if text.as_bytes() == b"{}"
+            ));
             let Message::Frame(frame) = compressor.encode(Message::text(input.clone())) else {
                 panic!("expected a compressed text frame");
             };
