@@ -44,13 +44,22 @@ pub(super) fn socket() -> UdpSocket {
 }
 
 pub(super) fn route(server: &UdpSocket, account_id: u8, generation: u64) -> Arc<Route> {
+    route_for(server, account_id, generation, Protocol::Sip)
+}
+
+fn route_for(
+    server: &UdpSocket,
+    account_id: u8,
+    generation: u64,
+    protocol: Protocol,
+) -> Arc<Route> {
     let peer = server.local_addr().unwrap();
     let account = Arc::new(
         PreparedAccount::copy(AccountRow {
             port_id: [2; 16],
             account_id: [account_id; 16],
             generation,
-            protocol: Protocol::Sip,
+            protocol,
             server: "127.0.0.1",
             port: peer.port(),
             username: "desk",
@@ -258,6 +267,53 @@ fn denied_registration_only_retires_its_own_generation() {
             (&healthy, healthy_contact),
             (&rejecting, replacement_contact),
         ],
+    );
+}
+
+#[test]
+fn unsuitable_account_leaves_a_prepared_sip_selection_unpublished() {
+    let healthy = socket();
+    let queued = socket();
+    let other_transport = socket();
+    let retained = route(&healthy, 3, 7);
+    let added = route(&queued, 4, 1);
+    let iax = route_for(&other_transport, 5, 1, Protocol::Iax2);
+    let mut worker = worker();
+    worker.apply(vec![Arc::clone(&retained)]).unwrap();
+    let healthy_contact = accept_registration(&healthy);
+    wait_for_state(&worker, &retained, 2);
+
+    let error = worker
+        .apply(vec![Arc::clone(&retained), Arc::clone(&added), iax])
+        .unwrap_err();
+    assert_eq!(error, Error::Provider(crate::sip_provider::Error::Contract));
+    assert_eq!(
+        error.to_string(),
+        "invalid SIP registration provider contract"
+    );
+    assert_eq!(wait_for_state(&worker, &retained, 2).registrations, 1);
+    assert_eq!(worker.observe().unwrap().1.len(), 1);
+
+    queued
+        .set_read_timeout(Some(Duration::from_millis(25)))
+        .unwrap();
+    assert!(matches!(
+        queued.recv_from(&mut [0; 2048]).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+    queued
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+
+    worker
+        .apply(vec![Arc::clone(&retained), Arc::clone(&added)])
+        .unwrap();
+    let added_contact = accept_registration(&queued);
+    assert_eq!(wait_for_state(&worker, &retained, 2).registrations, 1);
+    assert_eq!(wait_for_state(&worker, &added, 2).registrations, 1);
+    stop_registered(
+        &mut worker,
+        &[(&healthy, healthy_contact), (&queued, added_contact)],
     );
 }
 
