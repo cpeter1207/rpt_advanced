@@ -281,6 +281,87 @@ fn malformed_account_values_warn_and_resolve_without_crossing_account_boundaries
     }
 }
 #[test]
+fn overlong_local_directory_settings_keep_site_values_and_port_identity() {
+    let (account, warnings) = resolve(
+        json!({
+            "name":"Club", "status_message":"On air", "allow":["w1*"],
+            "directory_servers":["directory.example"]
+        }),
+        json!({
+            "enabled":true, "callsign":"N0CALL-R", "node_number":123456,
+            "name":"x".repeat(241), "status_message":"x".repeat(4097),
+            "allow":["n0*", "a".repeat(65)],
+            "directory_servers":["new.example", "a".repeat(254)]
+        }),
+        Value::Null,
+    );
+    assert!(account.enabled);
+    assert_eq!(
+        (account.callsign.as_str(), account.node_number),
+        ("N0CALL-R", 123456)
+    );
+    assert_eq!(account.name, "Club");
+    assert_eq!(account.status_message, "On air");
+    assert_eq!(account.allow, ["W1*"]);
+    assert_eq!(account.directory_servers, ["directory.example"]);
+    for field in ["name", "status_message", "allow", "directory_servers"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.warning == ResourceWarning::InvalidValue(field))
+        );
+    }
+}
+
+#[test]
+fn clearing_inherited_proxy_host_keeps_the_directory_identity() {
+    for (proxy, expected_host) in [
+        (json!({}), Some("proxy.example")),
+        (json!({"host":""}), None),
+    ] {
+        let profiles = profiles(&[
+            (
+                SITE,
+                ResourceKind::Echolink,
+                "",
+                json!({"transport":"proxy"}),
+            ),
+            (
+                SITE,
+                ResourceKind::EcholinkProxy,
+                "",
+                json!({"host":"proxy.example"}),
+            ),
+            (
+                ONE,
+                ResourceKind::Echolink,
+                "",
+                json!({"enabled":true,"node_number":123456,"callsign":"N0CALL-R"}),
+            ),
+            (ONE, ResourceKind::EcholinkProxy, "", proxy),
+        ])
+        .unwrap();
+        let port = profiles.port(ONE.parse().unwrap()).unwrap();
+        let account = port.echolink.as_ref().unwrap();
+        let directory = account.directory_identity().unwrap();
+        assert_eq!(
+            (directory.callsign, directory.node_number),
+            ("N0CALL-R", 123456)
+        );
+        assert_eq!(port.proxy_identity().map(|proxy| proxy.host), expected_host);
+        assert_eq!(account.settings.enabled, expected_host.is_some());
+        assert_eq!(
+            profiles
+                .warnings()
+                .iter()
+                .any(|w| w.resource == account.binding
+                    && w.warning == ResourceWarning::InvalidValue("enabled")),
+            expected_host.is_none()
+        );
+    }
+}
+
+#[test]
 fn separate_accounts_reject_only_ambiguous_identities_or_transport_endpoints() {
     for (first, second, valid) in [
         (
