@@ -168,6 +168,38 @@ unsafe fn cancel_ringing(
         );
         assert!(pending.is_null());
     }
+    for (port, account, generation, destination) in [
+        (ptr::null(), account.as_ptr(), 7, b"741".as_slice()),
+        (port.as_ptr(), ptr::null(), 7, b"741".as_slice()),
+        (port.as_ptr(), account.as_ptr(), 6, b"741".as_slice()),
+        (port.as_ptr(), account.as_ptr(), 7, b"\xff".as_slice()),
+    ] {
+        let invalid = abi::rptadv_peer_bytes_v1 {
+            data: destination.as_ptr(),
+            length: destination.len(),
+        };
+        let mut rejected = context;
+        assert_eq!(
+            unsafe {
+                begin(
+                    context,
+                    port,
+                    account,
+                    generation,
+                    invalid,
+                    160,
+                    &mut rejected,
+                )
+            },
+            -1
+        );
+        assert!(rejected.is_null());
+    }
+    assert_eq!(
+        unsafe { poll(context, ptr::null_mut(), &mut progress, &mut peer) },
+        -1
+    );
+    assert!(peer.is_null());
     assert_eq!(
         unsafe {
             begin(
@@ -363,6 +395,17 @@ pub(crate) unsafe fn originate_and_release(
                     cancel(context, pending);
                 }
                 let metadata = (!call.is_null()).then(|| {
+                    let send = provider.send_prepared_timed.unwrap();
+                    let oversized = vec![0u8; 65_528];
+                    let byte = [0u8];
+                    for (data, bytes, frames) in [
+                        (byte.as_ptr(), 0, 160),
+                        (oversized.as_ptr(), oversized.len(), 160),
+                        (std::ptr::null(), 1, 160),
+                        (byte.as_ptr(), 1, 0),
+                    ] {
+                        assert_eq!(send(context, call, data, bytes, frames, 0, 200), -1);
+                    }
                     let mut info: abi::rptadv_peer_info_v1 = std::mem::zeroed();
                     info.struct_size = size_of::<abi::rptadv_peer_info_v1>() as u32;
                     info.abi_version = 1;

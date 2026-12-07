@@ -168,4 +168,20 @@ mod tests {
             assert_eq!(copy.applied(), Some(expected));
         }
     }
+
+    #[test]
+    fn retired_playout_owner_refuses_new_delays() {
+        unsafe extern "C" fn accept(_: *mut c_void, _: u32, _: u32, _: u32) -> i32 {
+            0
+        }
+
+        assert!(Delays::new(41, 40, 100).is_none());
+        assert!(Delays::new(20, 101, 100).is_none());
+        let delays = Delays::new(20, 40, 100).unwrap();
+        let (owner, mut control) = Owner::new(accept);
+        let pending = control.request(delays).unwrap();
+        drop(owner);
+        assert_eq!(pending.applied(), Some(false));
+        assert!(control.request(delays).is_none());
+    }
 }

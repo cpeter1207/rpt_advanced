@@ -1754,6 +1754,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn complete_product_descriptors_reject_mismatched_identity() {
+        let management = super::ProviderSet::load_management().unwrap();
+        let valid_management = management.management_descriptor().unwrap();
+        let inspection = super::ProductInspection::open().unwrap();
+        let valid_inspection = inspection.managed_inspection().unwrap();
+        let incompatible = ProviderError::IncompatibleDescriptor("librptadv_product.so.3");
+        let missing = ProviderError::MissingDescriptor("librptadv_product.so.3");
+
+        let mut wrong_management = *valid_management;
+        wrong_management.abi_version += 1;
+        // SAFETY: the wrong identity fixtures are complete copies of retained native tables.
+        assert_eq!(
+            unsafe { super::management_table(&wrong_management) }.err(),
+            Some(incompatible)
+        );
+        wrong_management.abi_version = valid_management.abi_version;
+        wrong_management.capability[0] = 0;
+        assert_eq!(
+            unsafe { super::management_table(&wrong_management) }.err(),
+            Some(incompatible)
+        );
+
+        let mut wrong_inspection = *valid_inspection;
+        wrong_inspection.abi_version += 1;
+        assert_eq!(
+            unsafe { super::inspection_table(&wrong_inspection) }.err(),
+            Some(incompatible)
+        );
+        wrong_inspection.abi_version = valid_inspection.abi_version;
+        wrong_inspection.capability[0] = 0;
+        assert_eq!(
+            unsafe { super::inspection_table(&wrong_inspection) }.err(),
+            Some(incompatible)
+        );
+
+        // SAFETY: both in-bounds byte addresses point into live tables. Their
+        // alignment must be checked before any size word is read.
+        assert_eq!(
+            unsafe { super::management_table(std::ptr::from_ref(valid_management).byte_add(1)) }
+                .err(),
+            Some(missing)
+        );
+        assert_eq!(
+            unsafe { super::inspection_table(std::ptr::from_ref(valid_inspection).byte_add(1)) }
+                .err(),
+            Some(missing)
+        );
+    }
+
+    #[test]
+    fn legacy_station_reuses_the_existing_physical_provider_catalog() {
+        let providers = Box::leak(Box::new(super::ProviderSet::load().unwrap()));
+        let station_providers = super::PhysicalProviders::Existing(providers);
+        let native_product = providers.native_product_descriptor().unwrap();
+        assert!(std::ptr::eq(
+            station_providers
+                .as_ref()
+                .native_product_descriptor()
+                .unwrap(),
+            native_product
+        ));
+    }
+
+    #[test]
     fn runtime_product_validation_rejects_missing_lifecycle_operations() {
         let mut descriptor: crate::abi::rptadv_product_descriptor_v1 =
             unsafe { std::mem::zeroed() };
