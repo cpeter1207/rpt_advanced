@@ -4,6 +4,7 @@ import base64
 import hmac
 import json
 import os
+import pwd
 import re
 import secrets
 import shlex
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
 PORT = 3478
@@ -178,8 +180,8 @@ def report_failure(log_path):
     )
 
 
-def run_coturn(turnserver, test, *, tcp_peer):
-    selection = "--exact" if tcp_peer else "--skip"
+@contextmanager
+def serve_coturn(turnserver, *, tcp_peer):
     with tempfile.TemporaryDirectory(prefix="rpt-turn-probe-") as temporary:
         directory = Path(temporary)
         config = start_configuration(directory, tcp_peer=tcp_peer)
@@ -193,25 +195,7 @@ def run_coturn(turnserver, test, *, tcp_peer):
             )
             try:
                 wait_ready(server)
-                environment = {**os.environ, "RPTADV_TURN_FIXTURE_DIR": str(directory)}
-                profile = None
-                if profiles := environment.get("RPTADV_TURN_COVERAGE_DIRECTORY"):
-                    transport = "tcp" if tcp_peer else "udp"
-                    profile = Path(profiles) / f"webrtc-relay-{transport}.profraw"
-                    profile.unlink(missing_ok=True)
-                    environment["LLVM_PROFILE_FILE"] = str(profile)
-                subprocess.run(
-                    [test, "--ignored", "--nocapture", selection, TCP_PEER_TEST],
-                    env=environment,
-                    check=True,
-                    timeout=60,
-                )
-                if profile is not None and (
-                    not profile.is_file() or profile.stat().st_size == 0
-                ):
-                    raise RuntimeError(
-                        f"TURN suite produced no coverage profile: {profile.name}"
-                    )
+                yield directory
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 report_failure(log_path)
                 raise
@@ -225,7 +209,31 @@ def run_coturn(turnserver, test, *, tcp_peer):
                         server.wait(timeout=3)
 
 
-def inside(turnserver, test):
+def run_coturn(turnserver, test, *, tcp_peer):
+    selection = "--exact" if tcp_peer else "--skip"
+    with serve_coturn(turnserver, tcp_peer=tcp_peer) as directory:
+        environment = {**os.environ, "RPTADV_TURN_FIXTURE_DIR": str(directory)}
+        profile = None
+        if profiles := environment.get("RPTADV_TURN_COVERAGE_DIRECTORY"):
+            transport = "tcp" if tcp_peer else "udp"
+            profile = Path(profiles) / f"webrtc-relay-{transport}.profraw"
+            profile.unlink(missing_ok=True)
+            environment["LLVM_PROFILE_FILE"] = str(profile)
+        subprocess.run(
+            [test, "--ignored", "--nocapture", selection, TCP_PEER_TEST],
+            env=environment,
+            check=True,
+            timeout=60,
+        )
+        if profile is not None and (
+            not profile.is_file() or profile.stat().st_size == 0
+        ):
+            raise RuntimeError(
+                f"TURN suite produced no coverage profile: {profile.name}"
+            )
+
+
+def require_loopback():
     interfaces = {
         line.split(":", 1)[0].strip()
         for line in Path("/proc/net/dev").read_text().splitlines()[2:]
@@ -237,6 +245,23 @@ def inside(turnserver, test):
     )
     if "UP" not in json.loads(link.stdout)[0]["flags"]:
         subprocess.run(["ip", "link", "set", "dev", "lo", "up"], check=True)
+
+
+def product_inside(turnserver, reviewer, standalone, native_runner):
+    require_loopback()
+    if os.geteuid() == 0:
+        raise RuntimeError("Product TURN requires an unprivileged fixture owner")
+    sys.path.insert(0, str(Path(native_runner).resolve(strict=True).parent))
+    from run_reviews import review
+
+    with serve_coturn(turnserver, tcp_peer=False) as directory:
+        status = review(Path(reviewer), Path(standalone), turn_fixture=directory)
+        if status:
+            raise subprocess.CalledProcessError(status, reviewer)
+
+
+def inside(turnserver, test, *product):
+    require_loopback()
     ignored = subprocess.run(
         [test, "--list", "--ignored"],
         capture_output=True,
@@ -248,6 +273,37 @@ def inside(turnserver, test):
         raise RuntimeError("the TURN test binary lacks the required TCP peer fixture")
     run_coturn(turnserver, test, tcp_peer=False)
     run_coturn(turnserver, test, tcp_peer=True)
+    if product:
+        # Keep the coturn keys and the native review under the same private UID.
+        native_runner = Path(product[2]).resolve(strict=True)
+        checkout = native_runner.parents[2].stat()
+        uid, gid = checkout.st_uid, checkout.st_gid
+        if uid == 0 or gid == 0:
+            owner = pwd.getpwnam("nobody")
+            uid, gid = owner.pw_uid, owner.pw_gid
+        profiles = Path(os.environ["RPTADV_TURN_COVERAGE_DIRECTORY"]) / "product"
+        profiles.mkdir(mode=0o700)
+        os.chown(profiles, uid, gid)
+        subprocess.run(
+            [
+                "setpriv",
+                f"--reuid={uid}",
+                f"--regid={gid}",
+                "--clear-groups",
+                sys.executable,
+                "-B",
+                Path(__file__).resolve(),
+                "--product-inside",
+                turnserver,
+                *product,
+            ],
+            env={
+                **os.environ,
+                "LLVM_PROFILE_FILE": str(profiles / "product-turn-%p-%m.profraw"),
+            },
+            check=True,
+            timeout=90,
+        )
 
 
 def coverage(cargo, runner):
@@ -262,17 +318,29 @@ def coverage(cargo, runner):
         "--message-format=json",
     ]
     compiled = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
-    (test,) = (
-        row["executable"]
+    artifacts = [
+        (row["target"]["name"], row["executable"])
         for row in map(json.loads, compiled.stdout.splitlines())
         if row["reason"] == "compiler-artifact"
-        and row["target"]["name"] == "webrtc_relay"
-        and row["target"]["kind"] == ["test"]
+        and row["target"]["name"] in {"webrtc_relay", "rptadv_product"}
+        and (
+            row["target"]["name"] == "rptadv_product"
+            or row["target"]["kind"] == ["test"]
+        )
         and row["profile"]["test"]
         and row["executable"]
-    )
+    ]
+    tests = dict(artifacts)
+    if len(artifacts) != 2 or tests.keys() != {"webrtc_relay", "rptadv_product"}:
+        raise RuntimeError("missing exact TURN or Product coverage test executable")
     subprocess.run(
-        ["sh", runner, Path(__file__).resolve(), Path(test).resolve(strict=True)],
+        [
+            "sh",
+            runner,
+            Path(__file__).resolve(),
+            Path(tests["webrtc_relay"]).resolve(strict=True),
+            Path(tests["rptadv_product"]).resolve(strict=True),
+        ],
         check=True,
     )
 
@@ -281,8 +349,11 @@ def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--coverage":
         coverage(sys.argv[2], sys.argv[3])
         return
-    if len(sys.argv) == 4 and sys.argv[1] == "--inside":
-        inside(sys.argv[2], sys.argv[3])
+    if len(sys.argv) in (4, 7) and sys.argv[1] == "--inside":
+        inside(*sys.argv[2:])
+        return
+    if len(sys.argv) == 6 and sys.argv[1] == "--product-inside":
+        product_inside(*sys.argv[2:])
         return
     if len(sys.argv) != 3:
         raise SystemExit(f"usage: {sys.argv[0]} /path/to/turnserver /path/to/turn-test")

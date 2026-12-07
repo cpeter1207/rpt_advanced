@@ -133,7 +133,16 @@ def collect_profiles(work: Path, destination: Path) -> int:
     return len(profiles)
 
 
-def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> int:
+def review(
+    reviewer: Path,
+    standalone: Path,
+    *,
+    isolated_echo: bool = False,
+    turn_fixture: Path | None = None,
+) -> int:
+    if isolated_echo and turn_fixture is not None:
+        raise ValueError("native isolated fixture choices are mutually exclusive")
+    isolated = isolated_echo or turn_fixture is not None
     # Use a parent the dropped user can always traverse.
     with tempfile.TemporaryDirectory(
         prefix="rptadv-native-review-", dir="/tmp"
@@ -170,7 +179,7 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
             ]
             if adapters := os.environ.get("RPT_ADVANCED_LIBDIR"):
                 paths.append(("-x", Path(adapters)))
-            if cli and not isolated_echo:
+            if cli and not isolated:
                 paths.append(("-x", Path(cli)))
             for mode, path in paths:
                 if subprocess.run(
@@ -222,12 +231,19 @@ def review(reviewer: Path, standalone: Path, *, isolated_echo: bool = False) -> 
         command.append("--nocapture")
         try:
             statuses = []
-            cases = ("standalone-managed-direct-echo",) if isolated_echo else CASES
-            if cli and not isolated_echo:
+            if isolated_echo:
+                cases = ("standalone-managed-direct-echo",)
+            elif turn_fixture is not None:
+                cases = ("standalone-managed-webrtc-receive-only",)
+            else:
+                cases = CASES
+            if cli and not isolated:
                 cases += (MAINTENANCE_CASE,)
             for case in cases:
                 print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
+                if turn_fixture is not None:
+                    case_environment["RPTADV_TURN_FIXTURE_DIR"] = str(turn_fixture)
                 if template:
                     case_environment["LLVM_PROFILE_FILE"] = str(
                         work / f"{case}-{Path(template).name}"
