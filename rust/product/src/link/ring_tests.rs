@@ -265,9 +265,8 @@ fn receiver_and_regeneration_require_tagged_and_timed_ring_operations() {
                 )
                 .is_err()
             );
-            let endpoints =
-                InboundRing::from_descriptor(48000, InboundPolicy::Media, &api).unwrap();
-            assert!(InboundRing::prepare_regeneration(endpoints).is_err());
+            assert!(InboundRing::from_descriptor(48000, InboundPolicy::Media, &api).is_ok());
+            assert!(InboundRing::regeneration_from_descriptor(&api).is_err());
         }
     }
 }
@@ -1456,10 +1455,7 @@ pub(crate) fn failed_regeneration_push_endpoints() -> (RegenerationWriter, Inbou
     unsafe {
         let mut api = *ffi::rpcr3_descriptor();
         api.ring_producer_push_tagged = Some(rejected_tagged);
-        let endpoints =
-            InboundRing::from_descriptor(48000, InboundPolicy::Media, Box::leak(Box::new(api)))
-                .unwrap();
-        InboundRing::prepare_regeneration(endpoints).unwrap()
+        InboundRing::regeneration_from_descriptor(Box::leak(Box::new(api))).unwrap()
     }
 }
 

@@ -251,17 +251,22 @@ impl InboundRing {
         {
             return Err(RingError);
         }
-        unsafe { Self::prepare(input_rate, policy, pointer, signals) }
+        Self::prepare(input_rate, policy, api, signals)
     }
+
+    /// Attach regeneration markers to a source-timed media ring.
     pub(crate) fn regeneration() -> Result<(RegenerationWriter, InboundConsumer), RingError> {
-        Self::prepare_regeneration(Self::open(48000, InboundPolicy::Media)?)
+        // SAFETY: the linked provider retains its descriptor and operations for process lifetime.
+        unsafe { Self::regeneration_from_descriptor(ffi::rpcr3_descriptor()) }
     }
-    fn prepare_regeneration(
-        (pcm, mut reader): (InboundProducer, InboundConsumer),
+
+    unsafe fn regeneration_from_descriptor(
+        pointer: *const ffi::rpcr3_descriptor,
     ) -> Result<(RegenerationWriter, InboundConsumer), RingError> {
-        if pcm.0.api.ring_producer_push_tagged.is_none() || !reader.timing_available() {
-            return Err(RingError);
-        }
+        // SAFETY: the caller retains the descriptor and operations while the ring is live.
+        let (pcm, mut reader) = unsafe {
+            Self::receiver_from_descriptor(48000, InboundPolicy::Media, pointer, PeerSignals::new())
+        }?;
         let (next, receive) = rtrb::RingBuffer::new(128);
         let (retire, retired) = rtrb::RingBuffer::new(128);
         let writer = RegenerationWriter { pcm, next, retired };
@@ -295,12 +300,13 @@ impl InboundRing {
         pointer: *const ffi::rpcr3_descriptor,
     ) -> Result<(InboundProducer, InboundConsumer), RingError> {
         // SAFETY: the caller owns this descriptor for the lifetime of all endpoints.
-        unsafe { Self::prepare(input_rate, policy, pointer, PeerSignals::new()) }
+        let api = unsafe { checked_descriptor(pointer)? };
+        Self::prepare(input_rate, policy, api, PeerSignals::new())
     }
-    unsafe fn prepare(
+    fn prepare(
         input_rate: u32,
         policy: InboundPolicy,
-        pointer: *const ffi::rpcr3_descriptor,
+        api: ffi::rpcr3_descriptor,
         signals: PeerSignals,
     ) -> Result<(InboundProducer, InboundConsumer), RingError> {
         let media_rate = matches!(policy, InboundPolicy::Media);
@@ -311,9 +317,8 @@ impl InboundRing {
         {
             return Err(RingError);
         }
-        // SAFETY: linked released library guarantees a process-lifetime descriptor header.
+        // SAFETY: the checked table supplies the documented capability name and ring operations.
         unsafe {
-            let api = checked_descriptor(pointer)?;
             if api.capability_name.is_null()
                 || CStr::from_ptr(api.capability_name) != c"rptadv.rate-adjusting-pcm-ring.f32"
                 || api.ring_create.is_none()

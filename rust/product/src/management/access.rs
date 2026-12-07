@@ -1524,6 +1524,10 @@ mod tests {
                 "broken",
                 r#"{"error":"exists"}"#,
                 r#"{"result":{"enabled":true}}"#,
+                r#"{"error":"referenced"}"#,
+                r#"{"error":"stale"}"#,
+                r#"{"error":"invalid"}"#,
+                r#"{"error":"unavailable"}"#,
             ] {
                 let (mut peer, _) = listener.accept().unwrap();
                 peer.read_to_end(&mut Vec::new()).unwrap();
@@ -1543,6 +1547,30 @@ mod tests {
         let preflight = check(json!({"op":"user-edit","validate_only":true}));
         let duplicate = check(json!({"op":"user-create"}));
         let success = check(json!({"op":"user-edit"}));
+
+        let role = fresh().unwrap().to_string();
+        let revision = "a".repeat(64);
+        let remove =
+            json!({"op":"policy-delete","kind":"roles","id":role,"actor":null,"revision":revision});
+        let edit = |name: &str| {
+            json!({
+                "op":"policy-edit","kind":"roles","id":role,"actor":null,"revision":revision,
+                "value":{"name":name,"grants":[]}
+            })
+        };
+        for (request, status, code, changes) in [
+            (remove.clone(), 409, "conflict", 0),
+            (remove, 412, "precondition_failed", 0),
+            (edit(""), 422, "invalid_resource", 0),
+            (edit("Radio operators"), 503, "unavailable", 1),
+        ] {
+            let (fault, increments) = check(request);
+            let (actual, actual_code) = fault.expect("policy write should fail").wire();
+            assert_eq!(
+                (actual.as_u16(), actual_code, increments),
+                (status, code, changes)
+            );
+        }
         broker.join().unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(uncertain, (Some(Fault::Unavailable), 1));

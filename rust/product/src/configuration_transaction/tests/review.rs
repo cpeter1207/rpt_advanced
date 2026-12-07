@@ -259,6 +259,64 @@ fn keys(reg: &ResourceRegistry) -> Vec<&str> {
     reg.port_keys().map(|(k, _)| k.as_str()).collect()
 }
 #[test]
+fn garbage_planning_preserves_the_selected_port_when_registered_history_is_inconsistent() {
+    use crate::configuration_transaction::maintenance::{Maintenance, MaintenanceError};
+    use serde_json::{Value, json};
+
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let (manifest, objects) = graph("initial", &[(PORT1, "north")], None);
+    install(&tx, &manifest, &objects, initial(), JOURNAL).unwrap();
+    confirmed(&tx);
+    let lease = store.provisioning_writer_lease().unwrap();
+    let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+    let archived = format!("journals/{JOURNAL}.json");
+    let original = fs::read(fixture.0.join(&archived)).unwrap();
+    let journal: Value = serde_json::from_slice(&original).unwrap();
+    let selected = guard.read_state(LIMITS.max_file_bytes).unwrap();
+    let metadata = fixture
+        .0
+        .join(format!("working/ports/{PORT1}/metadata.json"));
+    let working = fs::read(&metadata).unwrap();
+    let unchanged = || {
+        assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selected);
+        assert_eq!(fs::read(&metadata).unwrap(), working);
+    };
+
+    let misplaced = "manifests/other.json";
+    fixture.put(misplaced, &manifest.encode());
+    assert_eq!(
+        maintenance.plan_gc(lease).err(),
+        Some(MaintenanceError::InvalidGraph)
+    );
+    unchanged();
+    fs::remove_file(fixture.0.join(misplaced)).unwrap();
+
+    let mut unrecognized = journal.clone();
+    unrecognized["future_extension"] = json!(true);
+    let mut removes_selected_port = journal;
+    removes_selected_port["prune_directories"] = json!([format!("ports/{PORT1}")]);
+    for record in [unrecognized, removes_selected_port] {
+        let bytes = serde_json::to_vec(&record).unwrap();
+        fixture.put(&archived, &bytes);
+        assert_eq!(
+            maintenance.plan_gc(lease).err(),
+            Some(MaintenanceError::InvalidGraph)
+        );
+        assert_eq!(fs::read(fixture.0.join(&archived)).unwrap(), bytes);
+        unchanged();
+    }
+
+    fixture.put(&archived, &original);
+    let plan = maintenance.plan_gc(lease).unwrap();
+    assert!(plan.paths().any(|path| path == archived));
+    maintenance.collect(lease, &plan).unwrap();
+    assert!(!fixture.0.join(archived).exists());
+    unchanged();
+}
+
+#[test]
 fn review_port_order_survives_wire_and_reload_appends_in_token_path_order() {
     let (fx, store) = Fixture::new();
     let g = store.try_edit().unwrap();
