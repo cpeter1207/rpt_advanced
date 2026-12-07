@@ -203,7 +203,38 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
 
 #[test]
 fn abandoned_private_account_candidate_waits_for_native_release() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::abi;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static REFUSE_ASL: AtomicBool = AtomicBool::new(false);
+    static DEFER_ASL: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn prepare_asl(
+        context: *mut c_void,
+        basis: u64,
+        attempt: u64,
+        rows: *const abi::rptadv_asl_account_v2,
+        count: usize,
+        admission: *const abi::rptadv_asl_admission_v1,
+        token: *mut *mut c_void,
+    ) -> i32 {
+        if REFUSE_ASL.swap(false, Ordering::AcqRel) {
+            return -1;
+        }
+        // SAFETY: forward the original provider arguments during this callback.
+        unsafe {
+            crate::fixture::asl::PROVIDER.prepare.unwrap()(
+                context, basis, attempt, rows, count, admission, token,
+            )
+        }
+    }
+    unsafe extern "C" fn step_asl(context: *mut c_void, token: *mut c_void, phase: u32) -> i32 {
+        if phase == 4 && DEFER_ASL.swap(false, Ordering::AcqRel) {
+            return 1;
+        }
+        // SAFETY: pending FINISH retained the provider token for this retry.
+        unsafe { crate::fixture::asl::PROVIDER.step.unwrap()(context, token, phase) }
+    }
 
     static WAIT_FOR: AtomicU64 = AtomicU64::new(0);
     unsafe extern "C" fn defer_release(
@@ -228,7 +259,10 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
     let mut provider = crate::fixture::echo::PROVIDER;
     provider.step = Some(defer_release);
     let mut table = crate::link::session::tests::peer_table(true, true, true);
-    table.asl_provider = &crate::fixture::asl::PROVIDER;
+    let mut asl = crate::fixture::asl::PROVIDER;
+    asl.prepare = Some(prepare_asl);
+    asl.step = Some(step_asl);
+    table.asl_provider = Box::leak(Box::new(asl));
     table.context = std::ptr::without_provenance_mut(1);
     table.managed_echo_provider = Box::leak(Box::new(provider));
     // The host retains this descriptor through every native operation.
@@ -237,7 +271,17 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
     let initial = configuration("usb", &[]);
     let mut host =
         Host::fixture_start(initial, media(), services, Instant::now(), clock()).unwrap();
-    let changed = configuration("usb", &[(Kind::Echolink, "", echo_profile())]);
+    let changed = configuration(
+        "usb",
+        &[
+            (
+                Kind::Allstarlink,
+                "",
+                json!({"static_nodes":{"2000":{"host":"127.0.0.1","port":4571,"source":"127.0.0.1"}}}),
+            ),
+            (Kind::Echolink, "", echo_profile()),
+        ],
+    );
     let port = ResourceScope::Port(LOCAL.parse().unwrap());
     let account = changed
         .runtime()
@@ -259,11 +303,21 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
             version,
             b"fixture",
         )]);
-        host.bind_core_credentials(&ticket, changed.runtime(), credentials)
-            .unwrap();
-        ticket
+        host.bind_core_credentials(&ticket, changed.runtime(), credentials)?;
+        Ok::<_, RuntimeError>(ticket)
     };
-    let abandoned = stage(&mut host);
+    // A refused ASL preparation leaves only the earlier phone reservation to release.
+    REFUSE_ASL.store(true, Ordering::Release);
+    assert!(matches!(stage(&mut host), Err(RuntimeError::Preparation)));
+    assert!(!REFUSE_ASL.load(Ordering::Acquire));
+    assert_eq!(host.reap_abandoned_accounts(), Ok(true));
+    assert!(host.radio_preparation.account_owner.is_none());
+    assert!(Arc::ptr_eq(
+        host.runtime.modular_configuration().unwrap(),
+        &active
+    ));
+
+    let abandoned = stage(&mut host).unwrap();
     let old_attempt = abandoned.attempt();
     assert!(matches!(
         host.stage_radio_plans(changed.runtime()),
@@ -282,6 +336,21 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
         old_attempt
     );
     assert_eq!(WAIT_FOR.load(Ordering::Acquire), 0);
+    DEFER_ASL.store(true, Ordering::Release);
+    assert_eq!(host.reap_abandoned_accounts(), Ok(false));
+    assert!(!DEFER_ASL.load(Ordering::Acquire));
+    assert_eq!(
+        host.radio_preparation
+            .account_owner
+            .as_ref()
+            .unwrap()
+            .attempt,
+        old_attempt
+    );
+    assert_eq!(
+        asl_route(&host, "2000", None).unwrap(),
+        "radio@127.0.0.1:4569/2000"
+    );
     host.pump(clock()).unwrap();
 
     assert!(host.radio_preparation.account_owner.is_none());
@@ -294,7 +363,7 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
         host.apply_private_accounts(old_attempt),
         Err(RuntimeError::Rejected)
     );
-    let replacement = stage(&mut host);
+    let replacement = stage(&mut host).unwrap();
     assert_ne!(replacement.attempt(), old_attempt);
     assert_eq!(
         host.radio_preparation
