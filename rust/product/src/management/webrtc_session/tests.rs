@@ -490,6 +490,14 @@ fn webrtc_hal_keeps_wire_state_typed_and_unregistered() {
     assert!(closed["_links"].get("rpt:webrtc-candidates").is_none());
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dispatch {
+    Offer,
+    Candidate,
+    Restart,
+    Renew,
+}
+
 #[derive(Default)]
 struct AsyncFixture {
     receipts: std::collections::VecDeque<Receipt>,
@@ -499,6 +507,16 @@ struct AsyncFixture {
     renewed: Vec<WorkKey>,
     restarted: Vec<(WorkKey, WorkKey)>,
     closed: Vec<WorkKey>,
+    reject: Option<Dispatch>,
+}
+
+impl AsyncFixture {
+    fn dispatch(&mut self, operation: Dispatch) -> Result<(), Fault> {
+        if self.reject.take_if(|action| *action == operation).is_some() {
+            return Err(Fault::Unavailable);
+        }
+        Ok(())
+    }
 }
 
 struct FixtureTransport(std::sync::Arc<std::sync::Mutex<AsyncFixture>>);
@@ -532,6 +550,7 @@ impl Transport for FixtureTransport {
         let mut fixture = self.0.lock().unwrap();
         fixture.offers.push(key);
         fixture.offered_directions.push(work.direction);
+        fixture.dispatch(Dispatch::Offer)?;
         fixture.receipts.extend([
             Receipt::Answer {
                 key,
@@ -552,7 +571,11 @@ impl Transport for FixtureTransport {
     }
 
     fn restart(&mut self, previous: WorkKey, work: OfferWork, until: Instant) -> Result<(), Fault> {
-        self.0.lock().unwrap().restarted.push((previous, work.key));
+        {
+            let mut fixture = self.0.lock().unwrap();
+            fixture.restarted.push((previous, work.key));
+            fixture.dispatch(Dispatch::Restart)?;
+        }
         self.offer(work, "active", 41, until)
     }
 
@@ -560,6 +583,7 @@ impl Transport for FixtureTransport {
         assert_eq!(work.contents.unwrap().expose_bytes(), b"candidate:remote");
         let mut fixture = self.0.lock().unwrap();
         fixture.submissions += 1;
+        fixture.dispatch(Dispatch::Candidate)?;
         fixture
             .receipts
             .push_back(Receipt::CandidateAccepted(work.key));
@@ -567,8 +591,9 @@ impl Transport for FixtureTransport {
     }
 
     fn renew(&mut self, key: WorkKey, _: Instant) -> Result<(), Fault> {
-        self.0.lock().unwrap().renewed.push(key);
-        Ok(())
+        let mut fixture = self.0.lock().unwrap();
+        fixture.renewed.push(key);
+        fixture.dispatch(Dispatch::Renew)
     }
 
     fn close(&mut self, key: WorkKey) {
@@ -599,7 +624,7 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
     };
     let fixture = std::sync::Arc::new(std::sync::Mutex::new(AsyncFixture::default()));
     let mut signaling = Signaling::new(boot, Box::new(FixtureTransport(fixture.clone())));
-    let mut call = |owner, method, path, body, status| {
+    let mut call = |owner, method, path: &str, body, status| {
         assert!(
             signaling.poll(&live, Instant::now()) || fixture.lock().unwrap().receipts.is_empty()
         );
@@ -695,14 +720,80 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
         assert_eq!(closed["phase"], "closed");
         assert!(closed.get("answer").is_none());
     }
-    let provider = fixture.lock().unwrap();
-    assert_eq!(provider.offered_directions, [Direction::ReceiveOnly; 2]);
-    assert_eq!(provider.renewed, provider.offers[..1]);
-    assert_eq!(
-        provider.restarted,
-        [(provider.offers[0], provider.offers[1])]
+    {
+        let provider = fixture.lock().unwrap();
+        assert_eq!(provider.offered_directions, [Direction::ReceiveOnly; 2]);
+        assert_eq!(provider.renewed, provider.offers[..1]);
+        assert_eq!(
+            provider.restarted,
+            [(provider.offers[0], provider.offers[1])]
+        );
+        assert_eq!(provider.closed, provider.offers[1..]);
+    }
+
+    let offer = Some(r#"{"direction":"receive_only","offer":"v=0"}"#);
+    let closed_before = fixture.lock().unwrap().closed.len();
+    fixture.lock().unwrap().reject = Some(Dispatch::Offer);
+    call(
+        alice,
+        "POST",
+        &collection,
+        offer,
+        StatusCode::SERVICE_UNAVAILABLE,
     );
-    assert_eq!(provider.closed, provider.offers[1..]);
+    {
+        let provider = fixture.lock().unwrap();
+        assert_eq!(
+            provider.closed[closed_before..],
+            [*provider.offers.last().unwrap()]
+        );
+    }
+
+    for rejected in [Dispatch::Candidate, Dispatch::Restart, Dispatch::Renew] {
+        let opened = call(alice, "POST", &collection, offer, StatusCode::CREATED);
+        let session = opened["_links"]["self"]["href"].as_str().unwrap();
+        let (key, closed_before) = {
+            let mut provider = fixture.lock().unwrap();
+            provider.reject = Some(rejected);
+            (*provider.offers.last().unwrap(), provider.closed.len())
+        };
+        let (method, path, body) = match rejected {
+            Dispatch::Candidate => (
+                "POST",
+                opened["_links"]["rpt:webrtc-candidates"]["href"]
+                    .as_str()
+                    .unwrap(),
+                ice,
+            ),
+            Dispatch::Restart => (
+                "PUT",
+                session,
+                Some(r#"{"action":"restart","ice_generation":"1","offer":"v=0"}"#),
+            ),
+            Dispatch::Renew => (
+                "PUT",
+                session,
+                Some(r#"{"action":"renew","ice_generation":"1"}"#),
+            ),
+            Dispatch::Offer => unreachable!("initial offer refusal handled separately"),
+        };
+        call(alice, method, path, body, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            call(alice, "GET", session, None, StatusCode::OK)["phase"],
+            "closed",
+            "{rejected:?}"
+        );
+        let provider = fixture.lock().unwrap();
+        let closed = &provider.closed[closed_before..];
+        if rejected == Dispatch::Restart {
+            let &(previous, next) = provider.restarted.last().unwrap();
+            assert_eq!(previous, key);
+            assert_eq!(next.ice_generation, key.ice_generation + 1);
+            assert_eq!(closed, [key, next]);
+        } else {
+            assert_eq!(closed, [key], "{rejected:?}");
+        }
+    }
 }
 
 #[test]
