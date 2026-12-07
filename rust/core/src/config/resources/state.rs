@@ -455,8 +455,7 @@ mod maintenance_tests {
             let mut document = input.clone();
             document[field] = json!(value);
             StatePointer::decode(&serde_json::to_vec(&document).unwrap())
-                .err()
-                .expect("invalid selector")
+                .expect_err("invalid selector")
                 .to_string()
         };
         let message = diagnostic("store_uuid", &alias);
