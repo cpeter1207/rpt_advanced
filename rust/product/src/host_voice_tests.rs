@@ -924,6 +924,8 @@ fn exercise_phone_ivr(edit_existing: bool) {
             let retry = &host.voice.sessions[&rf];
             assert!(matches!(retry.stage, Stage::Login));
             assert_eq!(retry.mailbox, None);
+            let retry_prompt = retry.prompt.as_ref().unwrap().clone();
+            until(&mut host, &mut now, |_| retry_prompt.played());
 
             account_enabled.store(true, Ordering::Release);
             radio_keypad(&mut host, &mut now, "100#1234#");
