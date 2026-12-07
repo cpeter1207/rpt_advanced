@@ -178,11 +178,19 @@ fn role_collection(send: &impl Fn(&str, &str, Option<&str>, Option<Value>) -> Re
         read.headers["etag"]
     );
     assert_eq!(listed.body["_links"]["item"][0]["href"], path.as_str());
-    let replacement = role("Link operator", port);
+    let scoped = json!({"permission":"link_control","port":port});
+    let global = json!({"permission":"web_console"});
+    let replacement = json!({"name":"Link operator","grants":[scoped,global]});
     assert_eq!(send("PUT", path, None, Some(replacement.clone())).code, 428);
     let edited = send("PUT", path, Some(&read.headers["etag"]), Some(replacement));
     assert_eq!(edited.code, 200);
     assert_eq!(edited.body["name"], "Link operator");
+    let retained = send("GET", path, None, None);
+    assert_eq!(retained.code, 200);
+    let grants = retained.body["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 2);
+    assert!(grants.contains(&scoped));
+    assert!(grants.contains(&global));
     assert_eq!(
         send("DELETE", path, Some(&read.headers["etag"]), None).code,
         412
@@ -1006,10 +1014,22 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             json!([OWNER, added.body["account_id"]])
         );
         let group_path = &created_group.headers["location"];
-        let edited_group = send(
+        let renamed = send(
             "PATCH",
             group_path,
             Some(&created_group.headers["etag"]),
+            Some(json!([{"op":"replace","path":"/name","value":"Evening operators"}])),
+        );
+        assert_eq!(renamed.code, 200, "{}", renamed.body);
+        let retained = send("GET", group_path, None, None);
+        assert_eq!(retained.code, 200);
+        assert_eq!(retained.body["name"], "Evening operators");
+        assert_eq!(retained.body["roles"], created_group.body["roles"]);
+        assert_eq!(retained.body["users"], created_group.body["users"]);
+        let edited_group = send(
+            "PATCH",
+            group_path,
+            Some(&retained.headers["etag"]),
             Some(json!([{"op":"remove","path":"/users"}])),
         );
         assert_eq!(edited_group.code, 200, "{}", edited_group.body);

@@ -132,6 +132,9 @@ for override, status in (
         one, "PUT", lease, status, {"configuration": configuration | override}, create
     )
 request(one, "GET", lease, 404)
+lease_collection, _, lease_id = lease.rstrip("/").rsplit("/", 2)
+previous_boot = f"{lease_collection}/{uuid.uuid4()}/{lease_id}/"
+request(one, "GET", previous_boot, 410)
 created, _ = request(one, "PUT", lease, 201, body, create)
 assert created["configuration"] == configuration | {"ttl_ms": 30000}
 assert created["meta"]["version"] == 1
@@ -152,6 +155,17 @@ assert request(one, "GET", lease, 200) == (current, tag)
 cancelled, _ = request(one, "DELETE", lease, 200, conditional=("If-Match", tag))
 assert cancelled["configuration"] == configuration | {"active": False, "ttl_ms": 30000}
 assert request(one, "GET", collection, 200)[0]["_links"]["item"] == []
+terminal, terminal_tag = request(one, "GET", lease, 200)
+assert terminal == cancelled and terminal_tag is not None
+request(
+    one,
+    "PATCH",
+    lease,
+    409,
+    [{"op": "replace", "path": "/configuration/active", "value": True}],
+    ("If-Match", terminal_tag),
+)
+assert request(one, "GET", lease, 200) == (terminal, terminal_tag)
 
 
 def maintenance_command(lease, **action):

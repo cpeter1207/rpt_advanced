@@ -78,6 +78,8 @@ struct Running {
     authorization: watch::Sender<Authorization>,
     commands: mpsc::Sender<Command>,
     receipts: mpsc::Receiver<Receipt>,
+    #[cfg(test)]
+    progress: Arc<AtomicU8>,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -236,6 +238,8 @@ impl Transport for Sessions {
         };
         let station = self.station.clone();
         let canceled = Arc::clone(&closed);
+        #[cfg(test)]
+        let test_progress = Arc::clone(&progress);
         // The task owns its receipt sender. Dropping the handle leaves it running.
         drop(self.executor.spawn(async move {
             let _ = serve(start, rtc, answer).await;
@@ -255,6 +259,8 @@ impl Transport for Sessions {
                 authorization,
                 commands,
                 receipts,
+                #[cfg(test)]
+                progress: test_progress,
             },
         );
         Ok(())

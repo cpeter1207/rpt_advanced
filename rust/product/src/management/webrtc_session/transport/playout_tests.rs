@@ -71,6 +71,26 @@ pub(super) async fn connected_audio_with(browser: Rtc) -> (UdpDriver, UdpDriver,
     (station, browser, mid)
 }
 
+fn exchange_candidate(
+    sessions: &mut Sessions,
+    browser: &mut UdpDriver,
+    key: WorkKey,
+    candidate: Candidate,
+) {
+    browser
+        .add_remote_candidate(&candidate.to_sdp_string())
+        .unwrap();
+    sessions
+        .candidate(CandidateWork {
+            key: CandidateKey {
+                offer: key,
+                sequence: 0,
+            },
+            contents: Some(SecretBytes::new(browser.candidate().as_bytes().to_vec())),
+        })
+        .unwrap();
+}
+
 fn pending_answer(sessions: &mut Sessions, key: WorkKey) -> (SdpAnswer, SocketAddr) {
     let (answer, candidate) = pending_answer_candidate(sessions, key);
     (answer, candidate.addr())
@@ -348,14 +368,7 @@ fn transceive_restart_preserves_control_and_rejects_an_incompatible_timing_chann
         .unwrap();
     executor.block_on(async {
         let mut browser = UdpDriver::new(rtc, UdpSocket::bind(("127.0.0.1", 0)).await.unwrap()).unwrap();
-        let exchange = |sessions: &mut Sessions, browser: &mut UdpDriver, key, candidate: Candidate| {
-            browser.add_remote_candidate(&candidate.to_sdp_string()).unwrap();
-            sessions.candidate(CandidateWork {
-                key: CandidateKey { offer: key, sequence: 0 },
-                contents: Some(SecretBytes::new(browser.candidate().as_bytes().to_vec())),
-            }).unwrap();
-        };
-        exchange(&mut sessions, &mut browser, key, candidate);
+        exchange_candidate(&mut sessions, &mut browser, key, candidate);
         let wait = Duration::from_secs(5);
         let control = tokio::time::timeout(wait, async {
             let mut control = None;
@@ -384,7 +397,7 @@ fn transceive_restart_preserves_control_and_rejects_an_incompatible_timing_chann
         let (answer, candidate) = pending_answer_candidate(&mut sessions, next);
         assert_eq!(candidate.addr(), address);
         browser.accept_restart_answer(pending, answer).unwrap();
-        exchange(&mut sessions, &mut browser, next, candidate);
+        exchange_candidate(&mut sessions, &mut browser, next, candidate);
         tokio::time::timeout(wait, async {
             while !browser.connection_state().secure_connected() {
                 match browser.next_event().await.unwrap() {
@@ -440,6 +453,173 @@ fn transceive_restart_preserves_control_and_rejects_an_incompatible_timing_chann
         ),
         Err(Fault::Gone)
     );
+    require_socket_released(address);
+}
+
+#[test]
+fn restart_during_station_admission_attaches_only_the_new_generation() {
+    use std::sync::mpsc::sync_channel;
+    use webrtc::channel::Coordinate;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let engine = session_engine();
+    let _stop = StopFixture;
+    let active = engine.modular_observed();
+    let revision = active.active_revision.as_deref().unwrap();
+    let key = WorkKey {
+        session: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        port: LOCAL.parse().unwrap(),
+        ice_generation: 1,
+    };
+    let owner = active.owners[&key.port];
+    let binding: Id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+    let epochs = Arc::new(AtomicU64::new(0));
+    let work = |key, offer: &SdpOffer| OfferWork {
+        key,
+        binding,
+        epochs: Arc::clone(&epochs),
+        direction: Direction::ReceiveOnly,
+        sdp: SecretBytes::new(offer.to_sdp_string().into_bytes()),
+    };
+    let mut sessions =
+        Sessions::new(Arc::downgrade(&engine), "127.0.0.1".parse().unwrap(), None).unwrap();
+    let [principal, _] = super::super::tests::principals();
+    let until = sessions
+        .approve(
+            &principal,
+            key.port,
+            Direction::ReceiveOnly,
+            revision,
+            owner,
+            Instant::now(),
+        )
+        .unwrap()
+        .until;
+    let mut rtc = webrtc::transport(Instant::now());
+    let mut change = rtc.sdp_api();
+    change.add_media(
+        MediaKind::Audio,
+        webrtc::Direction::RecvOnly,
+        None,
+        None,
+        None,
+    );
+    for (label, ordered, reliability) in [
+        ("control", true, Reliability::Reliable),
+        (
+            "timing",
+            false,
+            Reliability::MaxPacketLifetime {
+                lifetime: TIMING_LIFETIME_MS,
+            },
+        ),
+    ] {
+        change.add_channel_with_config(ChannelConfig {
+            label: label.into(),
+            protocol: webrtc::CHANNEL_PROTOCOL.into(),
+            ordered,
+            reliability,
+            negotiated: None,
+        });
+    }
+    let (offer, pending) = change.apply().unwrap();
+    sessions
+        .offer(work(key, &offer), revision, owner, until)
+        .unwrap();
+    let (answer, candidate) = pending_answer_candidate(&mut sessions, key);
+    let address = candidate.addr();
+    rtc.sdp_api().accept_answer(pending, answer).unwrap();
+    let progress = Arc::clone(&sessions.running[&key.session].progress);
+
+    // Keep the serialized host busy while the transport attempts real station admission.
+    let (entered, held) = sync_channel(1);
+    let (resume, release) = sync_channel(1);
+    let blocked_engine = Arc::clone(&engine);
+    let blocked = thread::spawn(move || {
+        blocked_engine.run(move |_| {
+            entered.send(()).unwrap();
+            release
+                .recv_timeout(Duration::from_secs(15))
+                .map_err(|_| rpt_advanced_core::runtime::RuntimeError::Rejected)
+        })
+    });
+    held.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let executor = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    executor.block_on(async {
+        let mut browser =
+            UdpDriver::new(rtc, UdpSocket::bind(("127.0.0.1", 0)).await.unwrap()).unwrap();
+        exchange_candidate(&mut sessions, &mut browser, key, candidate);
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, async {
+            while progress.load(Ordering::Acquire) != 4 {
+                tokio::select! {
+                    event = browser.next_event() => match event.unwrap() {
+                        Event::ChannelOpen(id, _) => assert!(browser.bind_channel(id, TIMING_LIFETIME_MS).is_some()),
+                        Event::ChannelData(_) | Event::Closed => panic!("station admission is still pending"),
+                        _ => {}
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+        }).await.expect("loopback peer must reach the serialized station admission");
+        assert!(matches!(sessions.next_receipt(), Some(Receipt::CandidateAccepted(candidate)) if candidate.offer == key));
+        assert!(sessions.next_receipt().is_none());
+
+        sessions.candidate(CandidateWork {
+            key: CandidateKey { offer: key, sequence: 1 },
+            contents: None,
+        }).unwrap();
+        let next = WorkKey { ice_generation: 2, ..key };
+        let (offer, pending) = browser.restart_offer().unwrap();
+        sessions.restart(key, work(next, &offer), until).unwrap();
+        resume.send(()).unwrap();
+        blocked.join().unwrap().unwrap();
+
+        let (answer, candidate) = pending_answer_candidate(&mut sessions, next);
+        assert_eq!(candidate.addr(), address);
+        browser.accept_restart_answer(pending, answer).unwrap();
+        exchange_candidate(&mut sessions, &mut browser, next, candidate);
+        let mut attached = false;
+        let mut ready = false;
+        tokio::time::timeout(wait, async {
+            while !attached || !ready {
+                match sessions.next_receipt() {
+                    Some(Receipt::CandidateAccepted(candidate)) => assert_eq!(candidate.offer, next),
+                    Some(Receipt::Attached(actual)) => {
+                        assert_eq!(actual, next);
+                        attached = true;
+                    }
+                    Some(_) => panic!("unexpected receipt after the admitted restart"),
+                    None => {}
+                }
+                tokio::select! {
+                    event = browser.next_event() => match event.unwrap() {
+                        Event::ChannelOpen(id, _) => assert!(browser.bind_channel(id, TIMING_LIFETIME_MS).is_some()),
+                        Event::ChannelData(data) => {
+                            assert_eq!(browser.bound_channel_kind(data.id), Some(ChannelKind::Control));
+                            assert_eq!(Control::decode(&data.data), Some(Control::Ready {
+                                binding: binding.to_string(),
+                                ice_generation: Coordinate(2),
+                            }));
+                            ready = true;
+                        }
+                        Event::ChannelClose(_) | Event::Closed => panic!("restart must retain both channels"),
+                        _ => {}
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+        }).await.expect("only the restarted generation may attach and publish Ready");
+        assert!(browser.connection_state().secure_connected());
+        sessions.close(next);
+    });
+    assert_eq!(sessions.renew(key, until), Err(Fault::Gone));
     require_socket_released(address);
 }
 

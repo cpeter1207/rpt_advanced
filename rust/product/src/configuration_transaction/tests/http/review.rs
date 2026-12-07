@@ -373,13 +373,17 @@ fn legacy_multiport_mode(scenario: &mut Scenario<'_>) {
         let tx = Transaction::new(&guard, LIMITS);
         let selected = tx.inspect().unwrap();
         let mut graph = Graph::selected(&selected.desired);
+        let site = ResourceScope::Site(SITE.parse().unwrap());
+        let metadata = graph.ensure_section(site, ResourceKind::Metadata).unwrap();
+        let fields = json!({
+            "name":"Relay site", "inherit_from":null, "callsign":"N0SITE", "language":"fr-CA"
+        });
+        graph
+            .replace(metadata, fields.as_object().unwrap().clone())
+            .unwrap();
         let ports = ["radio one", "radio two"].map(|key| {
             let port = graph
-                .create(
-                    ResourceScope::Site(SITE.parse().unwrap()),
-                    ResourceKind::Metadata,
-                    Some(PortKey::new(key)),
-                )
+                .create(site, ResourceKind::Metadata, Some(PortKey::new(key)))
                 .unwrap();
             graph
                 .replace(
@@ -425,6 +429,22 @@ fn legacy_multiport_mode(scenario: &mut Scenario<'_>) {
         assert_eq!(client.get(&first).code, 200);
         let stored: Value = serde_json::from_slice(&fs::read(&working).unwrap()).unwrap();
         assert_eq!(stored["configuration"]["multiport"], true);
+        assert_eq!(stored["configuration"]["callsign"], "N0SITE");
+        assert_eq!(stored["configuration"]["language"], "fr-CA");
+    });
+
+    scenario.serve(inputs(), |client, _| {
+        let site = client.get(SITE_PATH);
+        let authored = client.get(&first);
+        let inherited = client.get(&effective(&first));
+        for reply in [&site, &authored, &inherited] {
+            assert_eq!(reply.code, 200);
+        }
+        for (field, value) in [("callsign", "N0SITE"), ("language", "fr-CA")] {
+            assert_eq!(site.body["configuration"][field], value);
+            assert!(authored.body["configuration"].get(field).is_none());
+            assert_eq!(inherited.body["effective"][field], value);
+        }
     });
 }
 
