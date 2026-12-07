@@ -67,6 +67,50 @@ impl Drop for Running {
     }
 }
 
+/// The next received digit expires an unfinished login before a later attempt can complete it.
+fn expired_mailbox_and_buffered_retries(socket: &UdpSocket, contact: SocketAddr) {
+    use std::sync::mpsc;
+
+    let mut caller = Caller::connect(socket, contact, 4, true);
+    assert!(caller.receive_private_audio() > 0);
+    let (engine, _call) = crate::lifecycle::selected().unwrap();
+    let (held, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let received = || fixture::PHONE_COMMAND_DIGITS.load(Ordering::Acquire);
+    let before = received();
+    let rejected = fixture::PHONE_MAILBOX_REJECTED.load(Ordering::Acquire);
+    thread::scope(|scope| {
+        let turn = scope.spawn(move || {
+            engine.run(move |_| {
+                held.send(())
+                    .map_err(|_| rpt_advanced_core::runtime::RuntimeError::Unavailable)?;
+                resume
+                    .recv_timeout(Duration::from_secs(12))
+                    .map_err(|_| rpt_advanced_core::runtime::RuntimeError::Unavailable)?;
+                Ok(())
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(4)).unwrap();
+        let mailbox = "0741";
+        caller.digits(mailbox);
+        caller.during(true, || wait_until(|| received() == before + mailbox.len()));
+        // This port uses the standard 3000 ms field timeout. Continue sending PCMU.
+        caller.audio(160, true);
+        let suffix = "#1234#*#*#*#7";
+        caller.digits(suffix);
+        caller.during(true, || {
+            wait_until(|| received() == before + mailbox.len() + suffix.len())
+        });
+        release.send(()).unwrap();
+        turn.join().unwrap().unwrap();
+    });
+    caller.expect_revocation();
+    assert_eq!(
+        fixture::PHONE_MAILBOX_REJECTED.load(Ordering::Acquire),
+        rejected + 3
+    );
+}
+
 fn mailbox_access(
     client: &Client<'_>,
     account: &str,
@@ -82,6 +126,16 @@ fn mailbox_access(
             count(&output.audible),
         ]
     };
+    let quiet = station();
+    let verified = count(&fixture::PHONE_MAILBOX_VERIFIED);
+    expired_mailbox_and_buffered_retries(socket, contact);
+    assert_eq!(count(&fixture::PHONE_MAILBOX_VERIFIED), verified);
+    assert_eq!(
+        station(),
+        quiet,
+        "the expired private login must leave RF silent"
+    );
+
     let mut blocked = [false; 2];
     for (index, number) in ["741", "7410"].into_iter().enumerate() {
         let snapshot = station();

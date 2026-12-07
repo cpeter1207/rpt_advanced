@@ -514,4 +514,17 @@ pub(super) fn source_fallback(client: &Client<'_>, rt: &RuntimeFixture) {
     assert_eq!(doc["effective"]["ctcss"]["tones_hz"], json!([123]));
     source(&doc, "/ctcss/frequency_hz", &site_rx);
     source(&doc, "/ctcss/tones_hz", &rx);
+
+    put(client, &site_rx, json!({"dcs":{"code":"023I"}}));
+    for (fields, code, author) in [
+        (json!({}), "023I", &site_rx),
+        (json!({"dcs":{"code":"023N"}}), "023N", &rx),
+        (json!({}), "023I", &site_rx),
+    ] {
+        put(client, &rx, fields);
+        let row = client.get(&effective(&rx));
+        assert_eq!(row.code, 200);
+        assert_eq!(row.body["effective"]["dcs"]["code"], code);
+        source(&row.body, "/dcs/code", author);
+    }
 }

@@ -834,6 +834,24 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert!(host.voice.sessions[&key].playing.is_none());
             assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
             assert!(!reply.phone_media_allowed());
+        } else {
+            keypad(&mut host, &source, &mut now, "1#1#");
+            until(&mut host, &mut now, inbox);
+            let listed = &host.voice.sessions[&key].inbox;
+            assert_eq!(listed.len(), 2);
+            let (first, next) = (listed[0].id, listed[1].id);
+            keypad(&mut host, &source, &mut now, "4#");
+            until(&mut host, &mut now, inbox);
+            let session = &host.voice.sessions[&key];
+            assert_eq!(session.index, 0);
+            assert_eq!(session.inbox.len(), 1);
+            assert_eq!(session.inbox[session.index].id, next);
+            assert!(session.inbox[session.index].unread);
+            final_inbox.retain(|entry| entry.id != first);
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+            assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
+            keypad(&mut host, &source, &mut now, "*0#*0#");
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
         }
 
         keypad(&mut host, &source, &mut now, "2#100#");

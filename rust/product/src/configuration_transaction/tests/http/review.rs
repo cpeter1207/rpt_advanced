@@ -31,6 +31,7 @@ fn authenticated_review_regressions() {
         "full-operation-ledger",
         "uncertain-draft-submission",
         "host-reload-lost-confirmation",
+        "shutdown-pending-save",
         "single-port-mode",
         "legacy-multiport-mode",
         "schemas",
@@ -506,6 +507,61 @@ fn host_reload_lost_confirmation(fixture: &Fixture) {
     assert_eq!(state.desired.revision.as_str(), revision);
     assert_eq!(state.activation, Activation::RecoveryRequired);
     assert_eq!(state.last_known_good.unwrap().revision.as_str(), "first");
+}
+
+fn shutdown_pending_save(scenario: &mut Scenario<'_>) {
+    let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+    let (backup, revision, last_good) = scenario.serve(inputs(), |client, runtime| {
+        let health = client.get("/api/v1/health/");
+        let last_good = health.body["status"]["last_known_good"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        runtime.hold.store(true, Ordering::Release);
+        let edit = client.edit(
+            "PUT",
+            SITE_PATH,
+            Some(&json!({"configuration":{
+                "name":"Pending site","inherit_from":null
+            }})),
+        );
+        assert_eq!(edit.code, 202, "{}", edit.body);
+        let revision = edit.body["desired_revision"].as_str().unwrap().to_owned();
+        assert_ne!(revision, last_good);
+        // The reader keeps its snapshot guard until the coordinator has stopped.
+        (files.try_edit().unwrap(), revision, last_good)
+    });
+    let state = Transaction::new(&backup, LIMITS).inspect().unwrap().state;
+    assert_eq!(state.activation, Activation::Pending);
+    assert_eq!(state.desired.revision.as_str(), revision);
+    assert_eq!(state.last_known_good.unwrap().revision.as_str(), last_good);
+    drop(backup);
+
+    scenario.serve(inputs(), |client, _| {
+        let health = client.get("/api/v1/health/");
+        assert_eq!(health.code, 200);
+        assert_eq!(health.body["status"]["storage"], "interrupted");
+        assert!(health.body["status"]["active_revision"].is_null());
+        assert_eq!(
+            client.get(SITE_PATH).body["configuration"]["name"],
+            "Pending site"
+        );
+        let receipt = operation(
+            client,
+            json!({"submitted":true,
+                "action":{"action":"apply_configuration"}, "desired_etag":client.etag(DESIRED)
+            }),
+        );
+        assert_eq!(
+            receipt.body["receipt"]["state"], "completed",
+            "{}",
+            receipt.body
+        );
+        client.ready();
+        let confirmed = client.get("/api/v1/health/");
+        assert_eq!(confirmed.body["status"]["active_revision"], revision);
+        assert_eq!(confirmed.body["status"]["last_known_good"], revision);
+    });
 }
 
 fn uncertain_draft_submission(scenario: &mut Scenario<'_>) {
@@ -1042,6 +1098,8 @@ fn checked_schema(client: &Client<'_>, template: &str, path: &str) -> (Value, Va
     (doc.body, schema.body)
 }
 fn equipment_devices(client: &Client<'_>) {
+    use std::os::fd::AsRawFd;
+
     let port = port(client);
     let port_key = client.get(&port).body["key"].as_str().unwrap().to_owned();
     let collection = format!("{SITE_PATH}devices/");
@@ -1177,6 +1235,28 @@ fn equipment_devices(client: &Client<'_>) {
         assert_eq!(rejected.code, 409, "{:?} {}", device, rejected.body);
         assert_eq!(client.etag(DESIRED), desired);
         assert_eq!(client.get(&effective(&control)).body["effective"], current);
+    }
+    // Hold a real serial endpoint separate from the site's monitored input.
+    let master = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
+    let mut number = 0_u32;
+    // SAFETY: master is a live PTY descriptor and TIOCGPTN writes one unsigned integer.
+    let result = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &raw mut number) };
+    assert_eq!(result, 0);
+    // SAFETY: master stays open while its slave path is selected.
+    assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
+    let slave = format!("/dev/pts/{number}");
+    put(client, &control, rig("RIG_MODEL_IC7300", Some(&slave)));
+    for (path, field) in [
+        (&control, "configuration"),
+        (&effective(&control), "effective"),
+    ] {
+        let row = client.get(path);
+        assert_eq!(row.code, 200);
+        assert_eq!(row.body[field]["hamlib"]["device"], slave);
     }
     put(client, &control, rig("RIG_MODEL_DUMMY", None));
     let dummy = client.get(&effective(&control)).body;
@@ -1717,6 +1797,19 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
     assert_eq!(
         client.get(&general).body["configuration"]["speech"]["timing"],
         json!({"speed":"medium"})
+    );
+    let spare = client.send("POST", catalogue, None, Some(&app("Spare Sherpa voice")));
+    assert_eq!(spare.code, 201);
+    let spare = &spare.headers["location"];
+    let uploaded = client.edit("PATCH", spare, Some(&chunk(0, "YWJjZGVm")));
+    assert_eq!(uploaded.code, 200);
+    assert_eq!(uploaded.body["ready"], true);
+    assert_eq!(client.edit("DELETE", spare, None).code, 204);
+    assert_eq!(client.get(spare).code, 404);
+    assert_eq!(client.get(member).body["ready"], true);
+    assert_eq!(
+        client.get(&general).body["configuration"]["speech"]["voice"],
+        model
     );
     let speed =
         json!([{"op":"replace","path":"/configuration/speech/timing/speed","value":"slow"}]);
@@ -2362,6 +2455,7 @@ pub(super) fn run(
         "full-operation-ledger" => full_operation_ledger(&mut scenario),
         "uncertain-draft-submission" => uncertain_draft_submission(&mut scenario),
         "host-reload-lost-confirmation" => host_reload_lost_confirmation(fixture),
+        "shutdown-pending-save" => shutdown_pending_save(&mut scenario),
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),
         "legacy-multiport-mode" => legacy_multiport_mode(&mut scenario),
         "schemas" => scenario.serve(inputs(), |c, _| schemas(c)),

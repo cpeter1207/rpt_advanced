@@ -267,30 +267,47 @@ for ending in ("expiry", "disconnect", "inactive", "disable"):
         one.close()
         one = connect()
     elif ending == "disable":
-        _, tag = request(two, "GET", port, 200)
-        request(
-            two,
-            "PUT",
-            port,
-            202,
-            {
-                "configuration": {
-                    "name": "Radio",
-                    "inherit_from": "site",
-                    "enabled": False,
-                }
-            },
-            ("If-Match", tag),
-        )
+        retiring = blocked.with_suffix(".retiring")
+        refused = blocked.with_suffix(".refused")
+        retiring.touch(exist_ok=False)
+        try:
+            _, tag = request(two, "GET", port, 200)
+            saved, _ = request(
+                two,
+                "PUT",
+                port,
+                202,
+                {
+                    "configuration": {
+                        "name": "Radio",
+                        "inherit_from": "site",
+                        "enabled": False,
+                    }
+                },
+                ("If-Match", tag),
+            )
+            until = time.monotonic() + 8
+            while not refused.is_file():
+                assert time.monotonic() < until, (
+                    "provider never received the retiring clear"
+                )
+                time.sleep(0.02)
+            health = request(two, "GET", api + "/health/", 200)[0]["status"]
+            assert saved["desired_revision"] != revision
+            assert health["active_revision"] == revision
+            assert not request(one, "GET", lease, 200)[0]["configuration"]["active"]
+        finally:
+            retiring.unlink(missing_ok=True)
+            refused.unlink(missing_ok=True)
         until = time.monotonic() + 8
         while True:
             health = request(two, "GET", api + "/health/", 200)[0]["status"]
             if (
                 health["historical_activation"] == "confirmed"
-                and health["active_revision"] != revision
+                and health["active_revision"] == saved["desired_revision"]
             ):
                 break
-            assert time.monotonic() < until, "disabled port must retire old owner"
+            assert time.monotonic() < until, "disable must confirm after physical clear"
             time.sleep(0.02)
     else:
         _, tag = request(one, "GET", lease, 200)

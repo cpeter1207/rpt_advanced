@@ -69,6 +69,19 @@ pub(super) unsafe extern "C" fn control(
         {
             return -7;
         }
+        4 if state.blocked_manual_clear.get().is_some_and(|path| {
+            let retiring = path.with_extension("retiring");
+            let refused = path.with_extension("refused");
+            // Acknowledge the physical refusal and keep refusing until the client releases it.
+            refused.exists() || (retiring.exists() && std::fs::rename(retiring, refused).is_ok())
+        }) =>
+        {
+            let mut events = state.maintenance.lock().unwrap();
+            if events.last() != Some(&(103, 0)) {
+                events.push((103, 0)); // Coalesce retries while the retiring radio refuses clear.
+            }
+            return -7;
+        }
         4 => (101, 0),
         _ => return -7,
     };
@@ -99,10 +112,7 @@ pub(super) fn exercise(client: &Client<'_>, resource: &str, counters: &Counters)
             .maintenance
             .lock()
             .unwrap()
-            .iter()
-            .filter(|(k, _)| *k == 101)
-            .count()
-            >= 5
+            .ends_with(&[(103, 0), (101, 0), (102, 0)])
     });
     assert_eq!(
         *counters.maintenance.lock().unwrap(),
@@ -133,6 +143,7 @@ pub(super) fn exercise(client: &Client<'_>, resource: &str, counters: &Counters)
             (100, 1),
             (101, 0),
             (100, 1),
+            (103, 0),
             (101, 0),
             (102, 0),
         ],

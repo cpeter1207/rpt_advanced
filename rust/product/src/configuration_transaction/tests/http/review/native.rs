@@ -1326,6 +1326,27 @@ fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counte
     );
     assert_eq!(read().code, 404);
     assert_eq!(counters.preview_reversals.load(Ordering::Acquire), 1);
+
+    // A provider may remain pending past the preview deadline. Reverse that update
+    // before admitting another attempt for this radio.
+    counters
+        .preview_finishes
+        .lock()
+        .unwrap()
+        .extend(std::iter::repeat_n(2, 512));
+    let timed_out = create();
+    assert_eq!(
+        (timed_out.code, timed_out.body["error"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert_eq!(read().code, 404);
+    assert_eq!(counters.preview_reversals.load(Ordering::Acquire), 2);
+    assert_eq!(client.etag(DESIRED), desired);
+    {
+        let mut finishes = counters.preview_finishes.lock().unwrap();
+        assert!(!finishes.is_empty());
+        finishes.clear();
+    }
     counters.preview_reverse.store(false, Ordering::Release);
 
     // The provider reports Pending once while committing the volatile comparison.
@@ -1340,6 +1361,16 @@ fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counte
     let preview_plan = counters.staged_plan.load(Ordering::Acquire);
     assert_ne!(preview_plan, 0);
     assert_ne!(preview_plan, saved_plan);
+    assert_eq!(counters.preview_finishes.lock().unwrap().len(), 1);
+    let mismatch = client.send_as(
+        "PATCH",
+        &session,
+        Some(("If-Match", &created.headers["etag"])),
+        Some(&json!([{"op":"test","path":"/configuration/input_gain_db","value":-99}])),
+        Some("alice"),
+    );
+    assert_eq!(mismatch.code, 409, "{}", mismatch.body);
+    assert_eq!(read().headers["etag"], created.headers["etag"]);
     assert_eq!(counters.preview_finishes.lock().unwrap().len(), 1);
     assert_eq!(
         client.get(&section).body["configuration"],
@@ -1356,7 +1387,7 @@ fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counte
     assert_eq!(read().code, 404);
     assert!(counters.preview_finishes.lock().unwrap().is_empty());
     assert_eq!(counters.staged_plan.load(Ordering::Acquire), saved_plan);
-    assert_eq!(counters.preview_reversals.load(Ordering::Acquire), 1);
+    assert_eq!(counters.preview_reversals.load(Ordering::Acquire), 2);
     assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
     assert_eq!(client.etag(DESIRED), desired);
     assert_eq!(
@@ -2367,7 +2398,8 @@ unsafe extern "C" fn quiesce(ctx: *mut std::ffi::c_void, _: *mut std::ffi::c_voi
     let counters = unsafe { &*ctx.cast::<Counters>() };
     {
         let mut events = counters.maintenance.lock().unwrap();
-        if events.last() == Some(&(101, 0)) {
+        // Record a premature stop too, so a refused clear cannot hide it.
+        if matches!(events.last(), Some(&(101 | 103, 0))) {
             events.push((102, 0));
         }
     }
