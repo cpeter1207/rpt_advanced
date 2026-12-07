@@ -643,6 +643,97 @@ fn site_reload_adds_and_disables_instances_without_retaining_old_demand() {
 }
 
 #[test]
+fn authored_site_maintenance_macro_controls_cooling_and_clears_only_extrema() {
+    use crate::{
+        command_language::{Action, PreparedAction},
+        config::resources::candidate::ResourceScope,
+        station_fixture::{PORT, configuration},
+    };
+
+    let configuration = configuration(
+        &[(PORT, "radio")],
+        &[
+            (
+                PORT,
+                ResourceKind::Sensor,
+                "supply",
+                json!({"enabled":true,"source":{"type":"iio","device":"adc","channel":"temperature"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Output,
+                "relay",
+                json!({"enabled":true,"source":{"type":"hwmon","device":"chip","channel":"pwm1"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Fan,
+                "cooling",
+                json!({"enabled":true,"output":"relay","mode":"temperature","temperature_sensor":"supply","on_temperature":14,"off_temperature":12}),
+            ),
+            (
+                PORT,
+                ResourceKind::Macro,
+                "maintenance",
+                json!({"actions":[
+                    {"action":"set_fan","name":"cooling","duty":0.5},
+                    {"action":"reset_extrema","name":"supply"},
+                    {"action":"set_fan","name":"cooling","duty":"auto"}
+                ]}),
+            ),
+        ],
+    );
+    let scope = ResourceScope::Port(PORT.parse().unwrap());
+    let port = &configuration.scopes[&scope];
+    let (binding, actions) = port.commands.named_macro("maintenance").unwrap();
+    assert_eq!(binding.scope, scope);
+    let [override_fan, reset_extrema, restore_auto] = actions else {
+        panic!("expected all three maintenance steps");
+    };
+
+    let mut site = SiteController::new(port.equipment.settings.clone());
+    let mut readings = observations(10.0, 0);
+    readings.outputs.get_mut("relay").unwrap().pwm = true;
+    site.advance(0, &readings, &BTreeMap::new());
+    readings
+        .sensors
+        .insert("supply".into(), observation(13.0, 100));
+    site.advance(100, &readings, &BTreeMap::new());
+    let before = site.snapshot(100);
+    let supply = &before.sensors["supply"];
+    assert_eq!(supply.minimum.unwrap().value, 10.0);
+    assert_eq!(supply.maximum.unwrap().value, 13.0);
+    assert_eq!(before.fans["cooling"].duty, 0.0);
+
+    let apply = |site: &mut SiteController, action: &PreparedAction| {
+        let Action::Site(command) = &action.action else {
+            panic!("expected a prepared site action");
+        };
+        site.command(command.clone(), 100).unwrap()
+    };
+    assert_eq!(
+        apply(&mut site, override_fan),
+        [SiteEffect::Fan {
+            name: "cooling".into(),
+            duty: 0.5
+        }]
+    );
+    assert!(apply(&mut site, reset_extrema).is_empty());
+    let after = site.snapshot(100);
+    let reset = &after.sensors["supply"];
+    assert_eq!(reset.current, supply.current);
+    assert!(reset.minimum.is_none() && reset.maximum.is_none());
+    assert_eq!(after.fans["cooling"].duty, 0.5);
+    assert_eq!(
+        apply(&mut site, restore_auto),
+        [SiteEffect::Fan {
+            name: "cooling".into(),
+            duty: 0.0
+        }]
+    );
+}
+
+#[test]
 fn site_thermal_fan_actions_and_reload_follow_current_ownership() {
     let mut policy = settings(&[
         (

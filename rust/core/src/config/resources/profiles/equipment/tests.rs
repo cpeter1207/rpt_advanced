@@ -334,6 +334,52 @@ fn projected_with_capabilities(
         })
         .collect()
 }
+#[test]
+fn equipment_reload_rejects_retired_port_commands_and_messages_independently() {
+    use crate::station_fixture::{PORT, SECOND, SITE};
+
+    let output = [(SITE, ResourceKind::Output, "blower", gpio("2"))];
+    let before = crate::capture::Fixture::new(&[(PORT, "retired"), (SECOND, "kept")], &output);
+    let after = crate::capture::Fixture::new(&[(SECOND, "kept")], &output);
+    let before = before.candidate();
+    let after = after.candidate();
+    let retired = ResourceScope::Port(PORT.parse().unwrap());
+    let kept = ResourceScope::Port(SECOND.parse().unwrap());
+    let prepare = |candidate: &ModularCandidate<'_>, scope| {
+        let commands = candidate.command_language(scope).unwrap();
+        let catalog = MessageCatalog::from_sources(
+            "en-US",
+            include_str!("../../../../../../../messages/en-US.ftl"),
+            None,
+        )
+        .unwrap();
+        let (_, messages, _) = candidate
+            .prepare_telemetry(scope, catalog, &"en-US".parse().unwrap())
+            .unwrap();
+        (commands, messages)
+    };
+    let (old_commands, old_messages) = prepare(&before, retired);
+    let (commands, messages) = prepare(&after, kept);
+    for (scope, commands, messages) in [
+        (retired, &old_commands, &old_messages),
+        (kept, &old_commands, &messages),
+        (kept, &commands, &old_messages),
+    ] {
+        assert!(matches!(
+            after.equipment_profiles(scope, |_, _| None, commands, messages),
+            Err(EquipmentError::Scope)
+        ));
+    }
+    let equipment = after
+        .equipment_profiles(kept, |_, _| None, &commands, &messages)
+        .unwrap();
+    let [output] = equipment.settings.outputs.as_slice() else {
+        panic!("expected the shared output");
+    };
+    assert_eq!(output.name, "blower");
+    assert_eq!(output.endpoint.as_ref().unwrap().channel, "2");
+}
+
 fn gpio(line: &str) -> Value {
     json!({"enabled":true,"source":{"type":"gpiod","device":"gpiochip0","line":line}})
 }
