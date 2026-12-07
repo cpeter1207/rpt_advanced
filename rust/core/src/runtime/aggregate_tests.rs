@@ -3112,11 +3112,26 @@ fn scheduled_runtime(
 #[test]
 fn scheduled_event_clock_bounds_do_not_consume_another_event() {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = scheduled_runtime(
-        json!([{"action":"message","message":"Ready","destination":"local"}]),
-        0,
+    let unavailable = RuntimeClock {
+        wall_seconds: -1,
+        civil: None,
+        ..clock()
+    };
+    let mut runtime = station_fixture::start(
+        scheduled_configuration(
+            json!([{"action":"message","message":"Ready","destination":"local"}]),
+            0,
+        ),
         &CapturingMedia(log.clone()),
-    );
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        unavailable,
+    )
+    .unwrap();
+    // The first usable clock starts the scheduler before the event's 00:02 boundary.
+    for capture in [unavailable, event_clock(100)] {
+        assert!(runtime.advance_commands(PORT, capture).unwrap().is_none());
+    }
     let invalid = RuntimeClock {
         wall_subsecond_ms: 1000,
         ..event_clock(120)
