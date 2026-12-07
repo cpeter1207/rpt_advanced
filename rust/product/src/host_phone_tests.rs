@@ -1215,12 +1215,26 @@ fn phone_status_keeps_private_authentication_and_both_mute_edges() {
         .start_transport(&source, &reply, &mut host.peer_io)
         .unwrap();
     let id = source.call_id().to_string();
+    let port = LOCAL.parse().unwrap();
+    let owners = [(port, host.handoff_owner(LOCAL).unwrap())].into();
+    let meter_key = (id.clone(), source.call_generation());
+    let private = host.live_domain(&owners, now).unwrap();
+    assert_eq!(private.ports[&port].calls[0].phase, "private");
+    assert!(private.ports[&port].call_meters.is_empty());
     host.collect_phone_status_edges(now.now_ms);
     authenticate_command_phone(&mut host, &source, &reply, now.now_ms);
     host.collect_phone_status_edges(now.now_ms);
     host.phone_calls.attach_radio(&source, &reply).unwrap();
     host.phone_calls.confirm_radio_attachment(&reply);
     assert!(reply.phone_media_allowed());
+    let connected = host.live_domain(&owners, now).unwrap();
+    let row = &connected.ports[&port].calls[0];
+    assert_eq!(
+        (&row.call_id, row.generation, row.attached),
+        (&id, meter_key.1, true)
+    );
+    assert_eq!(connected.ports[&port].call_meters.len(), 1);
+    assert!(connected.ports[&port].call_meters.contains_key(&meter_key));
     host.collect_phone_status_edges(now.now_ms);
     for digit in "*99#*99#".chars() {
         now.now_ms += 1;
@@ -1236,6 +1250,9 @@ fn phone_status_keeps_private_authentication_and_both_mute_edges() {
         }
     }
     assert!(host.retire_phone(&source));
+    let retired = host.live_domain(&owners, now).unwrap();
+    assert!(retired.ports[&port].calls.is_empty());
+    assert!(retired.ports[&port].call_meters.is_empty());
     let (lost, edges) = host.status_edges.drain();
     assert!(!lost);
     let observed: Vec<_> = edges

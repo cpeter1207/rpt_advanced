@@ -366,22 +366,15 @@ impl Host {
             }
             domain.ports.insert(*id, port);
         }
-        for (local, call) in self.phone_calls.observations() {
+        for (local, call, meters) in self.phone_calls.observations() {
             if let Ok(id) = local.parse::<Id>()
                 && let Some(port) = domain.ports.get_mut(&id)
             {
+                if let Some(meters) = meters {
+                    port.call_meters
+                        .insert((call.call_id.clone(), call.generation), meters);
+                }
                 port.calls.push(call);
-            }
-        }
-        for (local, id, generation, meters) in self.phone_calls.attached_meters() {
-            let id = id.to_string();
-            if let Ok(port) = local.parse::<Id>()
-                && let Some(port) = domain.ports.get_mut(&port)
-                && port.calls.iter().any(|call| {
-                    call.call_id == id && call.generation == generation && call.attached
-                })
-            {
-                port.call_meters.insert((id, generation), meters);
             }
         }
         for attempt in &self.phone_dials {

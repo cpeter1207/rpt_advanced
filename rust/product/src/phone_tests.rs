@@ -512,7 +512,8 @@ fn outgoing_phone_attachment_requires_the_exact_live_route_acknowledgement() {
     assert!(calls.pending_radio_attachments().is_empty());
 
     calls.confirm_radio_attachment(&first_reply);
-    let (_, call) = calls.observations().next().unwrap();
+    let (_, call, meters) = calls.observations().next().unwrap();
+    assert!(meters.is_none());
     assert_eq!(call.call_id, first.call_id().to_string());
     assert!(call.attached && !call.authenticated);
     assert_eq!(calls.observations().count(), 1);

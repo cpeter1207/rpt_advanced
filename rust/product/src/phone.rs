@@ -573,12 +573,25 @@ impl PhoneCalls {
         })
     }
 
+    /// Read the public row and any authorized meters from the same call and generation.
     #[cfg(target_os = "linux")]
     pub(crate) fn observations(
         &self,
-    ) -> impl Iterator<Item = (&str, crate::management::live::Call)> {
-        self.observations_with_control()
-            .map(|(local, call, _)| (local, call))
+    ) -> impl Iterator<
+        Item = (
+            &str,
+            crate::management::live::Call,
+            Option<crate::link::status_audio::PeerMeasurements>,
+        ),
+    > {
+        self.visible_calls().map(|(call, row)| {
+            let meters = call
+                .transport
+                .as_ref()
+                .filter(|_| row.attached && call.signals.reply_target().phone_media_allowed())
+                .map(|control| control.status_meters(row.generation));
+            (call.local.as_str(), row, meters)
+        })
     }
 
     /// Pair public call state with the status lane of the exact live private control.
@@ -592,6 +605,12 @@ impl PhoneCalls {
             Option<&crate::link::private_phone::Control>,
         ),
     > {
+        self.visible_calls()
+            .map(|(call, row)| (call.local.as_str(), row, call.transport.as_ref()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn visible_calls(&self) -> impl Iterator<Item = (&Call, crate::management::live::Call)> {
         self.calls.iter().filter_map(|call| {
             let reply = call.signals.reply_target();
             let attached = call.attachment == Attachment::Attached;
@@ -603,7 +622,7 @@ impl PhoneCalls {
             let muted = reply.rx_muted();
             let authenticated = reply.phone_authenticated();
             Some((
-                call.local.as_str(),
+                call,
                 crate::management::live::Call {
                     call_id: call.source.call_id().to_string(),
                     account: call.source.account().as_str().to_owned(),
@@ -621,35 +640,6 @@ impl PhoneCalls {
                     muted: (attached || authenticated).then_some(muted),
                     active: attached.then_some(!muted && reply.active()),
                 },
-                call.transport.as_ref(),
-            ))
-        })
-    }
-
-    /// Only confirmed, current call routes may publish their independently measured audio.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn attached_meters(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            &str,
-            PhoneCallId,
-            u64,
-            crate::link::status_audio::PeerMeasurements,
-        ),
-    > {
-        self.calls.iter().filter_map(|call| {
-            let reply = call.signals.reply_target();
-            if call.attachment != Attachment::Attached || !reply.phone_media_allowed() {
-                return None;
-            }
-            let generation = call.source.call_generation();
-            let meters = call.transport.as_ref()?.status_meters(generation);
-            Some((
-                call.local.as_str(),
-                call.source.call_id(),
-                generation,
-                meters,
             ))
         })
     }

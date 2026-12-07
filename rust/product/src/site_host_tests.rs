@@ -597,6 +597,47 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
 }
 
 #[test]
+fn shared_alarm_reports_its_announcement_fault_until_reconfigured() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let configuration = |trip_message: &str| {
+        let (_, _, _, contact) = door();
+        let (_, _, _, message) = notice();
+        bank_config(
+            &[
+                (station::SITE, Kind::Input, "door", contact),
+                (station::SITE, Kind::Message, "notice", message),
+                (
+                    station::SITE,
+                    Kind::Alarm,
+                    "open",
+                    json!({"enabled":true,"source":"door","condition":"inactive","trip_message":trip_message}),
+                ),
+            ],
+            false,
+            500,
+        )
+    };
+    let mut host = bank_host_with_publish(configuration("notice"), bank_publish);
+    host.advance_sites(clock());
+    let active = "alarm open active=true";
+    let fault = "site-action open fault=Unavailable";
+    let site = host.status_text(station::SITE).unwrap();
+    let port = host.status_text(LOCAL).unwrap();
+    assert!(site.contains(active) && site.contains(fault), "{site}");
+    assert!(port.contains(active) && !port.contains(fault), "{port}");
+
+    host.fixture_reload(configuration(""), clock()).unwrap();
+    host.advance_sites(clock());
+    let site = host.status_text(station::SITE).unwrap();
+    let port = host.status_text(LOCAL).unwrap();
+    assert!(site.contains(active) && !site.contains(fault), "{site}");
+    assert!(port.contains(active) && !port.contains(fault), "{port}");
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn a_denied_port_cannot_change_the_shared_outputs_last_successful_value() {
     use rpt_advanced_core::{
         config::resources::PortKey,
