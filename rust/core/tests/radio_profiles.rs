@@ -1644,6 +1644,8 @@ fn invalid_local_receive_limits_inherit_site_values_while_empty_transmit_ranges_
         (json!([]), json!([146])),
         (json!(["USB", "NFM"]), json!([0, 146])),
         (json!(["USB", "USB"]), json!([148, 144])),
+        (json!([]), json!([-144, 146])),
+        (json!([]), json!([146.5200001, 147])),
     ] {
         with_port(
             &[
@@ -1673,6 +1675,119 @@ fn invalid_local_receive_limits_inherit_site_values_while_empty_transmit_ranges_
             },
         );
     }
+}
+
+#[test]
+fn hamlib_port_cannot_enable_until_inherited_receive_limits_are_present() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    for ready in [false, true] {
+        let mut limits = json!({"modes":["FM"]});
+        if ready {
+            limits["rx_ranges_mhz"] = json!([[144, 148]]);
+        }
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::Control,
+                    Some(json!({
+                        "enabled":ready, "backend":"hamlib",
+                        "hamlib":{"model":"RIG_MODEL_DUMMY","options":{"custom":"site"}}
+                    })),
+                ),
+                (
+                    true,
+                    Kind::Control,
+                    Some(json!({
+                        "enabled":true,
+                        "hamlib":{"model":"RIG_MODEL_","options":{"":"unused","custom":"port"}}
+                    })),
+                ),
+                (false, Kind::Limits, Some(limits)),
+                (false, Kind::Radio, Some(json!({"startup_memory":1}))),
+                (
+                    false,
+                    Kind::Memories,
+                    Some(json!({"entries":[{"frequency":146.94,"mode":"FM",
+                        "offset":{"enabled":false,"direction":"plus","frequency":0},
+                        "tx_ctcss":{"enabled":false,"frequency":100},
+                        "rx_ctcss":{"enabled":false,"frequency":100}}]})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let port = profiles.port(id(2)).unwrap();
+                assert!(profiles.site_diagnostics().is_empty());
+                assert_eq!(profiles.site().remote.enabled, ready);
+                assert_eq!(port.remote.enabled, ready);
+                assert_eq!(port.remote_settings("376").is_some(), ready);
+                assert_eq!(port.remote.mode_names().collect::<Vec<_>>(), ["FM"]);
+                if ready {
+                    assert_eq!(port.remote.receive_ranges, [[144_000_000, 148_000_000]]);
+                } else {
+                    assert!(port.remote.receive_ranges.is_empty());
+                }
+                assert_eq!(port.remote.hamlib_model.as_deref(), Some("RIG_MODEL_DUMMY"));
+                assert_eq!(
+                    port.remote
+                        .authored_hamlib_options()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                        .collect::<Vec<_>>(),
+                    [("custom", "port")]
+                );
+                for (field, present) in [("model", true), ("options", true), ("enabled", !ready)] {
+                    assert_eq!(
+                        profiles
+                            .warnings()
+                            .iter()
+                            .any(|warning| warning.resource.id == id(4)
+                                && warning.warning == ResourceWarning::InvalidValue(field)),
+                        present,
+                        "{field}"
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn incomplete_local_parallel_device_path_preserves_the_site_selection() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    with_port(
+        &[
+            (
+                false,
+                Kind::Control,
+                Some(
+                    json!({"backend":"parallel","parallel":{"model":"rtx","device":"/dev/parport4"}}),
+                ),
+            ),
+            (
+                true,
+                Kind::Control,
+                Some(json!({"parallel":{"device":"/dev/parport"}})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let port = profiles.port(id(2)).unwrap();
+            assert_eq!(
+                port.remote.parallel_device.as_deref(),
+                Some("/dev/parport4")
+            );
+            assert!(profiles.local(id(4)).unwrap().configuration["parallel"]["device"].is_null());
+            assert!(
+                profiles
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.resource.id == id(4)
+                        && warning.warning == ResourceWarning::InvalidValue("device"))
+            );
+        },
+    );
 }
 
 #[test]
