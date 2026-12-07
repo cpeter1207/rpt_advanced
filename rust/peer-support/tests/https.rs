@@ -181,6 +181,43 @@ fn invalid_status_stream_upgrades_are_rejected_before_claim() {
     assert!(!publisher.is_open());
 }
 
+#[test]
+fn status_listener_distinguishes_partial_proxy_offers_from_ordinary_gets() {
+    let pki = Pki::new();
+    let (listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
+    let config = pki.client("backend", Some("cli"));
+    let get = |forwarded: &str| {
+        let mut client = connect(listener.local_addr(), config.clone(), "localhost");
+        let request =
+            format!("GET /api/v1/status/stream/ HTTP/1.1\r\nHost: localhost\r\n{forwarded}\r\n");
+        send(&mut client, request.as_bytes()).unwrap();
+        client
+    };
+
+    // Proxy forwarded WebSocket metadata without forwarding the hop-by-hop upgrade.
+    for header in [
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Protocol: rptadv.status.v1\r\n",
+    ] {
+        let mut client = get(header);
+        assert_eq!(status(&mut client).unwrap(), 400);
+        assert!(inbox.try_recv().is_none());
+    }
+
+    let mut ordinary = get("");
+    let request = claim(&mut inbox);
+    assert_eq!(request.target.path(), "/api/v1/status/stream/");
+    assert!(!request.is_status_upgrade());
+    request.respond(
+        hyper::Response::builder()
+            .status(426)
+            .header("upgrade", "websocket")
+            .body(Vec::new())
+            .unwrap(),
+    );
+    assert_eq!(status(&mut ordinary).unwrap(), 426);
+}
+
 type StatusSocket = WebSocket<StreamOwned<ClientConnection, TcpStream>>;
 
 fn send_status(client: &mut Client, host: &str, other: &str) {
