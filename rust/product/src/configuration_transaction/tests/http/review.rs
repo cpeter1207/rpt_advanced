@@ -28,6 +28,7 @@ fn authenticated_review_regressions() {
         "account-profile",
         "mailbox-plaintext-pin",
         "operation-contention",
+        "full-operation-ledger",
         "uncertain-draft-submission",
         "host-reload-lost-confirmation",
         "single-port-mode",
@@ -557,6 +558,95 @@ fn uncertain_draft_submission(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(read_bytes(), predecessor);
         assert_eq!(runtime.adoptions.load(Ordering::Acquire), attempts);
+    });
+}
+
+fn full_operation_ledger(scenario: &mut Scenario<'_>) {
+    let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+    scenario.serve(inputs(), |client, _| {
+        put(
+            client,
+            SITE_PATH,
+            json!({"name":"Receipt capacity","inherit_from":null}),
+        );
+        let index = "/api/v1/operations/";
+        let listing = client.get(index);
+        let boot = listing.body["boot_id"].as_str().unwrap();
+        let path =
+            |boot: &str, id: usize| format!("{index}{boot}/fe100000-0000-4000-8000-{id:012x}/");
+        let draft = json!({"configuration":{"submitted":false}});
+        let create = |id| {
+            client.send(
+                "PUT",
+                &path(boot, id),
+                Some(("If-None-Match", "*")),
+                Some(&draft),
+            )
+        };
+        assert_eq!(create(1).code, 200);
+
+        // Seed the boundary from the actual stored draft in one guarded write.
+        // The same request UUID was also used during a previous boot.
+        let past = "fe200000-0000-4000-8000-000000000001";
+        {
+            let guard = files.try_edit().unwrap();
+            let bytes = guard.read_operations(4 << 20).unwrap().unwrap();
+            let mut ledger: Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = ledger["requests"].as_array_mut().unwrap();
+            assert_eq!(rows.len(), 1);
+            let sample = rows[0].clone();
+            for id in 2..=256 {
+                let mut row = sample.clone();
+                row["request"] = json!(format!("fe100000-0000-4000-8000-{id:012x}"));
+                row["version"] = json!(format!("fe300000-0000-4000-8000-{id:012x}"));
+                row["actor"] = json!("apache");
+                if id == 256 {
+                    row["boot"] = json!(past);
+                }
+                rows.push(row);
+            }
+            let seeded = serde_json::to_vec(&ledger).unwrap();
+            guard
+                .replace_operations(Some(&artifact_sha256(&bytes)), &seeded, 4 << 20)
+                .unwrap();
+        }
+        let last = create(256);
+        assert_eq!(last.code, 200, "{}", last.body);
+        assert_eq!(last.body["receipt"]["state"], "draft");
+        assert_eq!(client.get(&path(past, 256)).code, 200);
+        let before = client.get(index);
+        assert_eq!(before.body["_links"]["item"].as_array().unwrap().len(), 257);
+        let full = create(257);
+        assert_eq!(
+            (full.code, full.body["error"].as_str()),
+            (409, Some("conflict"))
+        );
+        assert_eq!(client.get(&path(boot, 257)).code, 404);
+
+        let edit = json!([{
+            "op": "add", "path": "/configuration/action",
+            "value": {"action": "set_transmit_inhibit", "enabled": true}
+        }]);
+        let other = path(boot, 2);
+        let other_draft = client.get(&other);
+        let refused = client.send(
+            "PATCH",
+            &other,
+            Some(("If-Match", &other_draft.headers["etag"])),
+            Some(&edit),
+        );
+        assert_eq!(
+            (refused.code, refused.body["error"].as_str()),
+            (403, Some("forbidden"))
+        );
+        assert_eq!(client.get(&other).body, other_draft.body);
+        let own = path(boot, 1);
+        let changed = client.edit("PATCH", &own, Some(&edit));
+        assert_eq!(changed.code, 200, "{}", changed.body);
+        assert_eq!(changed.body["receipt"]["state"], "draft");
+        assert_eq!(changed.body["configuration"]["action"], edit[0]["value"]);
+        assert_eq!(client.get(&own).body, changed.body);
+        assert_eq!(client.get(index).body, before.body);
     });
 }
 
@@ -2190,6 +2280,7 @@ pub(super) fn run(
         "equipment-inventory" => scenario.serve(inputs(), |c, _| equipment_inventory::read(c)),
         "account-profile" => account_profile::run(&mut scenario),
         "operation-contention" => operation_contention(&mut scenario),
+        "full-operation-ledger" => full_operation_ledger(&mut scenario),
         "uncertain-draft-submission" => uncertain_draft_submission(&mut scenario),
         "host-reload-lost-confirmation" => host_reload_lost_confirmation(fixture),
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),

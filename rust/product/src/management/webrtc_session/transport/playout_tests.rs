@@ -597,6 +597,107 @@ async fn idle_partial_opus_tail_resumes_at_a_new_wire_anchor() {
 }
 
 #[tokio::test]
+async fn expired_opus_tail_is_skipped_before_a_short_burst_and_fresh_anchor() {
+    let (mut station, mut browser, mid) = connected_audio().await;
+    let track = (mid, station.opus_payload(mid).unwrap());
+    let provider = test_provider();
+    let mut decoder = provider.decoder(provider.encoder_bytes()).unwrap();
+    let (mut playout, observation) = test_playout(&provider);
+    let clock = Arc::new(SourceClock::new(Instant::now() - Duration::from_secs(1)));
+    clock.restart();
+    let (mut source, egress) = LinkAudioQueue::new(FRAMES, 2).unwrap().into_endpoints();
+    let mut endpoint = Endpoint::for_playout_test(clock.clone(), egress);
+    let mut send = || playout.send(&mut endpoint, &mut station, track).unwrap();
+    let first = AudioSpan {
+        generation: 4,
+        burst: 1,
+        source_start: 96_000,
+        stream: clock.stream(),
+        born_ns: Some(clock.now_ns()),
+    };
+    assert_eq!(source.write(first, &[0.0; FRAMES]), 0);
+    send();
+    let anchor = || observation.lock().unwrap().anchor.clone();
+    let initial = anchor().unwrap();
+
+    // The next service turn is past the 200 ms freshness bound of the packet end.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    send();
+    assert!(anchor().is_none());
+
+    // Just half a frame of current audio, old enough for a regular idle flush.
+    let short = AudioSpan {
+        burst: 2,
+        source_start: first.source_start + 8_160,
+        born_ns: Some(clock.now_ns() - 80_000_000),
+        ..first
+    };
+    let tone: Vec<_> = (0..FRAMES / 2)
+        .map(|i| (i as f32 * 0.16).sin() * 0.3)
+        .collect();
+    assert_eq!(source.write(short, &tone), 0);
+    send();
+    if let Some(reported) = anchor() {
+        assert!(reported.epoch.0 > initial.epoch.0);
+        assert_eq!(reported.source_sample.0, short.source_start);
+    }
+
+    let resumed = AudioSpan {
+        burst: 3,
+        source_start: short.source_start + 4 * FRAMES as u64,
+        born_ns: Some(clock.now_ns()),
+        ..short
+    };
+    assert_eq!(source.write(resumed, &[0.0; FRAMES]), 0);
+    send();
+    let current = anchor().unwrap();
+    assert!(current.epoch.0 > initial.epoch.0);
+    assert_eq!(current.source_sample.0, resumed.source_start);
+
+    let mut packets = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while packets.len() < 3 {
+            tokio::select! {
+                event = station.next_event() => { event.unwrap(); }
+                event = browser.next_event() => if let Event::RtpPacket(packet) = event.unwrap() {
+                    assert_eq!(*packet.header.ssrc, current.ssrc);
+                    let mut pcm = [0.0; FRAMES];
+                    let mut spans = [webrtc::opus::DecodeSpan::default(); 48];
+                    let decoded = decoder.decode(&packet.payload, &mut pcm, &mut spans).unwrap();
+                    assert_eq!(decoded.frames, FRAMES);
+                    if packets.len() == 1 {
+                        assert!(pcm.iter().any(|v| v.abs() > 0.01), "short burst was silent");
+                    }
+                    packets.push((*packet.seq_no, packet.time.numer()));
+                }
+            }
+        }
+    })
+    .await
+    .expect("the receiver got the three fresh packets");
+
+    let (sequence, start) = packets[0];
+    assert_eq!(
+        packets[1],
+        (
+            sequence + 1,
+            start + short.source_start - first.source_start
+        )
+    );
+    assert_eq!(
+        packets[2],
+        (
+            sequence + 2,
+            start + resumed.source_start - first.source_start
+        )
+    );
+    assert_eq!(
+        current.rtp_timestamp.0 - packets[2].1,
+        initial.rtp_timestamp.0 - start
+    );
+}
+
+#[tokio::test]
 async fn a_source_gap_discards_a_partial_frame_and_starts_a_new_wire_anchor() {
     let (mut station, mut browser, mid) = connected_audio().await;
     let track = (mid, station.opus_payload(mid).unwrap());
