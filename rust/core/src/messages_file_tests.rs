@@ -494,6 +494,72 @@ fn localized_notice_cannot_conflate_independently_bound_sensor_readings() {
 }
 
 #[test]
+fn inline_reading_distinguishes_rebound_sensors_and_installed_fallback_arguments() {
+    use super::{
+        MessageArgument, MessageForms, patterns::NativePattern, projection::LocalizedMessage,
+    };
+    use crate::config::BindingSource;
+    use std::collections::BTreeMap;
+    use unic_langid::LanguageIdentifier;
+
+    let directories = TemporaryCatalogs::new();
+    let english: LanguageIdentifier = "en-US".parse().unwrap();
+    let prepare = |sensor: &str, fallback: &str| {
+        fs::write(
+            directories.package().join("en-US.ftl"),
+            format!("room-reading =\n    .text = {fallback}\n"),
+        )
+        .unwrap();
+        let forms = ["text", "tts", "morse"]
+            .map(|form| (form.into(), NativePattern::parse("{ $reading }").unwrap()));
+        let definitions = BTreeMap::from([(
+            "room-reading".into(),
+            LocalizedMessage {
+                locales: [(english.clone(), forms.into())].into(),
+                bindings: [("reading".into(), BindingSource::Sensor(sensor.into()))].into(),
+            },
+        )]);
+        let (catalog, _) =
+            MessageCatalog::load_from_catalog_dirs("en-US", &[], &[directories.package()])
+                .unwrap()
+                .project_locales(&english, &definitions)
+                .unwrap();
+        let fragment = catalog
+            .compile_text(
+                NativePattern::parse("{ room-reading.text }").unwrap(),
+                &BTreeMap::new(),
+                &definitions,
+            )
+            .unwrap();
+        (catalog, fragment)
+    };
+
+    let (original, room) = prepare("room", "UNAVAILABLE");
+    let (_, rack) = prepare("rack", "UNAVAILABLE");
+    assert_ne!(room, rack);
+    assert_eq!(
+        rack.bindings["reading"],
+        BindingSource::Sensor("rack".into())
+    );
+    let reading = BTreeMap::from([("reading".into(), MessageArgument::Number(23.0))]);
+    assert_eq!(original.format_text(&room, &reading).unwrap().text, "23");
+
+    let (updated, located) = prepare("room", "{ $node-name }");
+    assert_ne!(room, located);
+    let name = MessageForms {
+        text: "North".into(),
+        tts: "North repeater".into(),
+        morse: "N".into(),
+    };
+    let station = BTreeMap::from([("node-name".into(), MessageArgument::Forms(name.clone()))]);
+    assert_eq!(
+        original.format_text(&room, &station).unwrap().text,
+        "UNAVAILABLE"
+    );
+    assert_eq!(updated.format_text(&located, &station).unwrap(), name);
+}
+
+#[test]
 fn unread_mailbox_announcements_select_plural_forms_in_each_language() {
     let directories = TemporaryCatalogs::new();
     fs::write(
