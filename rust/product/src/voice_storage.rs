@@ -414,22 +414,24 @@ impl VoiceStore {
             .unread
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        observers.retain(|_, count| count.strong_count() != 0);
-        if observers.is_empty() {
-            return;
-        }
-        let mut counts = BTreeMap::<_, usize>::new();
-        for record in records.values().filter(|item| item.unread) {
-            *counts.entry(record.mailbox.as_str()).or_default() += 1;
-        }
-        for (mailbox, observer) in observers.iter() {
-            if let Some(observer) = observer.upgrade() {
-                observer.store(
-                    counts.get(mailbox.as_str()).copied().unwrap_or(0),
-                    Ordering::Relaxed,
-                );
-            }
-        }
+        let mut counts = None;
+        observers.retain(|mailbox, observer| {
+            let Some(observer) = observer.upgrade() else {
+                return false;
+            };
+            let counts = counts.get_or_insert_with(|| {
+                let mut counts = BTreeMap::<_, usize>::new();
+                for record in records.values().filter(|item| item.unread) {
+                    *counts.entry(record.mailbox.as_str()).or_default() += 1;
+                }
+                counts
+            });
+            observer.store(
+                counts.get(mailbox.as_str()).copied().unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            true
+        });
     }
 
     fn reclaim(&self, keys: impl IntoIterator<Item = String>) {
