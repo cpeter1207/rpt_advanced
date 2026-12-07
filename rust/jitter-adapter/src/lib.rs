@@ -387,6 +387,12 @@ impl Context {
         // Native get/update may retire a slot between admissions. Reclaim it
         // before reuse so an old retirement cannot clear the new payload.
         self.collect_retired();
+        if !useful && self.deferred_insertion {
+            // Speex temporarily rolls back its cursor before an insertion. An
+            // expired packet could still take ownership of a slot we would reuse.
+            self.observation.late_drops = self.observation.late_drops.saturating_add(1);
+            return abi::RPTADV_JITTER_LATE as i32;
+        }
         let slot = self
             .slots
             .iter_mut()

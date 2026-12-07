@@ -426,6 +426,69 @@ fn explicit_reset_clears_deferred_insertion() {
 }
 
 #[test]
+fn a_late_packet_during_deferred_insertion_does_not_discard_its_successor() {
+    const FRAMES: u32 = 160;
+    let mut options = config();
+    options.concealment_span = FRAMES;
+    let mut jitter = Jitter::new(options);
+    for (timestamp, arrival, release, payload) in [(10_000, 0, 60, 0x11), (10_160, 100, 100, 0x22)]
+    {
+        assert_eq!(jitter.put(timestamp, FRAMES, arrival, &[payload]), 0);
+        assert_eq!(jitter.get(release, FRAMES).1, [payload]);
+        jitter.advance(release);
+    }
+
+    let (logical_cursor, native_cursor) = {
+        // SAFETY: This test owns the live context and only reads its cursors.
+        let context = unsafe { &*jitter.0.cast::<Context>() };
+        assert!(context.deferred_insertion);
+        let native = unsafe { abi::jitter_buffer_get_pointer_timestamp(context.native.as_ptr()) };
+        let logical = context.timeline.as_ref().unwrap().cursor;
+        (logical, u64::try_from(native).unwrap())
+    };
+    assert!(native_cursor + u64::from(options.adjustment_step) < logical_cursor);
+
+    // The deferred insertion has moved Speex's cursor back. A packet ending
+    // there is already late on the source clock. The next put lets Speex
+    // release that old packet while accepting the fresh successor.
+    let before = jitter.observe().late_drops;
+    assert_eq!(
+        jitter.put(native_cursor - u64::from(FRAMES), FRAMES, 100, &[0x33]),
+        abi::RPTADV_JITTER_LATE as i32
+    );
+    assert_eq!(jitter.put(logical_cursor, FRAMES, 100, &[0x44]), 0);
+    let queued = jitter.observe();
+    assert_eq!((queued.late_drops, queued.queued_packets), (before + 1, 1));
+
+    let mut inserted = false;
+    for _ in 0..8 {
+        // SAFETY: The owned provider remains live and no operation is concurrent.
+        let context = unsafe { &*jitter.0.cast::<Context>() };
+        let now = context.deadline().max(context.last_now).div_ceil(1_000_000);
+        let (decision, payload) = jitter.get(now, FRAMES);
+        match decision.kind {
+            abi::RPTADV_JITTER_INSERTION => {
+                assert!(payload.is_empty());
+                inserted = true;
+                jitter.advance(now);
+            }
+            abi::RPTADV_JITTER_PACKET => {
+                assert!(inserted, "native delay must drain before the packet");
+                assert_eq!(
+                    (decision.timestamp, decision.span),
+                    (logical_cursor, FRAMES)
+                );
+                assert_eq!(payload, [0x44]);
+                jitter.advance(now);
+                return;
+            }
+            other => panic!("unexpected decision {other} before the fresh packet"),
+        }
+    }
+    panic!("fresh packet never became due after native delay adjustment");
+}
+
+#[test]
 fn native_silence_resynchronization_gets_a_fresh_monotonic_startup() {
     let mut jitter = Jitter::new(config());
     jitter.put(1000, 160, 0, &[1]);
