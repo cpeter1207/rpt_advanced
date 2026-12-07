@@ -295,7 +295,16 @@ mod tests {
             Delays::new(20, 60, 100).unwrap()
         );
 
-        let interrupted = prepare_registrar(2, 3, &candidate, [4; 16], 60);
+        // Cancel the staged replacement while the incumbent request is still in flight.
+        let cancelled = prepare_registrar(2, 3, &candidate, [4; 16], 60);
+        step(cancelled, &[3, 4]);
+        assert_eq!(observe(), (0, 2));
+        assert_eq!(
+            candidate.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        let interrupted = prepare_registrar(2, 4, &candidate, [4; 16], 60);
         // HTTPS is still in flight when apply withdraws the published owner.
         wait_pending(interrupted, 1);
         wait_pending(interrupted, 3);
@@ -303,12 +312,12 @@ mod tests {
         step(interrupted, &[3, 4]);
         witness(&incumbent);
 
-        let replacement = prepare_registrar(2, 4, &candidate, [4; 16], 60);
+        let replacement = prepare_registrar(2, 5, &candidate, [4; 16], 60);
         step(replacement, &[1, 2]);
         witness(&candidate);
         step(replacement, &[3, 4]);
         witness(&incumbent);
-        step(prepare(2, 5, &[]), &[1, 2, 4]);
+        step(prepare(2, 6, &[]), &[1, 2, 4]);
         assert_eq!(observe(), (-1, 0));
         assert!(host.join_asl());
     }

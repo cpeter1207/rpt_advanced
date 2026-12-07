@@ -1041,8 +1041,15 @@ mod tests {
             .unwrap();
             stream.write_all(body).unwrap();
         });
+        let busy = target.start_with(|_| Err(std::io::ErrorKind::WouldBlock.into()));
+        assert_eq!(busy.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(target.state(), RegistrarState::Dormant);
         target.start().unwrap();
         request.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            target.start().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
         assert_eq!(target.state(), RegistrarState::Pending);
         assert!(!target.withdraw());
         release.send(()).unwrap();
@@ -1119,9 +1126,10 @@ mod tests {
         let mut configured = target();
         configured.url = format!("http://{}/", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(6);
             let mut count = 0;
-            while count < 2 && Instant::now() < deadline {
+            // A third request proves the worker consumed the second success and scheduled again.
+            while count < 3 && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         read_registration_request(&mut stream);
@@ -1148,7 +1156,7 @@ mod tests {
         let requests = server.join().unwrap();
         worker.stop();
         assert_eq!(
-            requests, 2,
+            requests, 3,
             "the registered target must refresh successfully"
         );
     }
