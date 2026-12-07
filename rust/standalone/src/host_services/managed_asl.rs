@@ -183,10 +183,13 @@ mod tests {
         let mut host = HostServicesOwner::new(None).unwrap();
         host.install_asl().unwrap();
         let context = host.descriptor().context;
-        let prepare = |basis, attempt, rows: &[abi::rptadv_asl_account_v2]| {
-            let mut token = ptr::null_mut();
-            assert_eq!(
-                unsafe {
+        let prepare_selection =
+            |basis,
+             attempt,
+             rows: &[abi::rptadv_asl_account_v2],
+             policies: &[abi::rptadv_asl_codec_policy_v1]| {
+                let mut token = ptr::dangling_mut();
+                let result = unsafe {
                     OPERATIONS.prepare_with_codecs.unwrap()(
                         context,
                         basis,
@@ -194,13 +197,16 @@ mod tests {
                         rows.as_ptr(),
                         rows.len(),
                         &admission,
-                        ptr::null(),
-                        0,
+                        policies.as_ptr(),
+                        policies.len(),
                         &mut token,
                     )
-                },
-                0
-            );
+                };
+                (result, token)
+            };
+        let prepare = |basis, attempt, rows: &[abi::rptadv_asl_account_v2]| {
+            let (result, token) = prepare_selection(basis, attempt, rows, &[]);
+            assert_eq!(result, 0);
             assert!(!token.is_null());
             token
         };
@@ -208,27 +214,25 @@ mod tests {
             data: bytes.as_ptr(),
             length: bytes.len(),
         };
+        let registration_row = |url: &str, record_version, initial| abi::rptadv_asl_account_v2 {
+            struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
+            abi_version: 2,
+            id: identity(local),
+            jitter_min_ms: 20,
+            jitter_initial_ms: initial,
+            jitter_max_ms: 100,
+            registration_interval_s: 600,
+            registration_url: span(url.as_bytes()),
+            record_version,
+            registration_credential: span(b"fixture-only"),
+            admission_changed: 0,
+            jitter_authored: 0,
+        };
         let prepare_registrar =
             |basis, attempt, listener: &TcpListener, record_version, initial| {
                 let url = format!("https://{}/", listener.local_addr().unwrap());
-                prepare(
-                    basis,
-                    attempt,
-                    &[abi::rptadv_asl_account_v2 {
-                        struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
-                        abi_version: 2,
-                        id: identity(local),
-                        jitter_min_ms: 20,
-                        jitter_initial_ms: initial,
-                        jitter_max_ms: 100,
-                        registration_interval_s: 600,
-                        registration_url: span(url.as_bytes()),
-                        record_version,
-                        registration_credential: span(b"fixture-only"),
-                        admission_changed: 0,
-                        jitter_authored: 0,
-                    }],
-                )
+                let row = registration_row(&url, record_version, initial);
+                prepare(basis, attempt, &[row])
             };
         let complete_phase = |token, phase, expected| {
             wait_for("managed ASL phase timed out", || {
@@ -310,6 +314,61 @@ mod tests {
             incumbent.accept().unwrap_err().kind(),
             ErrorKind::WouldBlock
         );
+
+        // Reject inconsistent snapshots without consuming the attempt or changing the live registrar.
+        let url = format!("https://{}/", incumbent.local_addr().unwrap());
+        let plain_url = format!("http://{}/", incumbent.local_addr().unwrap());
+        let row = registration_row(&url, [3; 16], 60);
+        let policy = |remote: &[u8], codecs: &[u8]| abi::rptadv_asl_codec_policy_v1 {
+            local_node: local.wire.get(),
+            remote: span(remote),
+            codecs: span(codecs),
+        };
+        let foreign = [policy(b"EchoLink/716704", b"ulaw")];
+        let empty_codec = [policy(b"716704", b"ulaw,")];
+        let duplicate = [policy(b"716704", b"ulaw"), policy(b"716704", b"alaw")];
+        for (label, policies) in [
+            ("foreign peer selector", foreign.as_slice()),
+            ("empty codec", empty_codec.as_slice()),
+            ("duplicate peer policy", duplicate.as_slice()),
+        ] {
+            assert_eq!(
+                prepare_selection(2, 3, std::slice::from_ref(&row), policies),
+                (-1, ptr::null_mut()),
+                "{label}",
+            );
+            assert_eq!(observe(), (0, 2), "{label}");
+        }
+        for (label, candidate) in [
+            (
+                "missing credential",
+                abi::rptadv_asl_account_v2 {
+                    registration_credential: span(b""),
+                    ..row
+                },
+            ),
+            (
+                "non-HTTPS registrar",
+                abi::rptadv_asl_account_v2 {
+                    registration_url: span(plain_url.as_bytes()),
+                    ..row
+                },
+            ),
+            (
+                "missing credential version",
+                abi::rptadv_asl_account_v2 {
+                    record_version: [0; 16],
+                    ..row
+                },
+            ),
+        ] {
+            assert_eq!(
+                prepare_selection(2, 3, &[candidate], &[]),
+                (-1, ptr::null_mut()),
+                "{label}",
+            );
+            assert_eq!(observe(), (0, 2), "{label}");
+        }
 
         // A delay-only change leaves the unchanged registration in flight.
         let retained = prepare_registrar(2, 3, &incumbent, [3; 16], 60);
