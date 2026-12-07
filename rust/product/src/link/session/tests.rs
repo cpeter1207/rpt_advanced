@@ -1550,6 +1550,12 @@ mod private_phone_fixture {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) const fn fixture_phone_provider()
+-> &'static rptadv_private_phone_host::abi::rptadv_phone_provider_v2 {
+    &private_phone_fixture::PROVIDER
+}
+
+#[cfg(target_os = "linux")]
 #[path = "registration_tests.rs"]
 mod registration;
 

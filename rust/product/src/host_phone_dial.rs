@@ -568,3 +568,7 @@ impl Host {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+#[path = "host_phone_dial_tests.rs"]
+mod tests;

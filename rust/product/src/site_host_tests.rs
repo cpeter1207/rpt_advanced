@@ -1411,3 +1411,55 @@ fn round_one_host_merges_cached_sensor_calibration_quality_and_original_time() {
     );
     assert!(host.fixture_stop(7100));
 }
+
+#[test]
+fn one_contact_trip_queues_a_notice_for_each_port_alarm() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (_, _, _, contact) = door();
+    let (_, _, _, message) = notice();
+    let alarm = |port, name| {
+        (
+            port,
+            Kind::Alarm,
+            name,
+            json!({"enabled":true,"source":"door","condition":"inactive","trip_message":"notice"}),
+        )
+    };
+    let mut host = bank_host_with(
+        &[
+            (station::SITE, Kind::Input, "door", contact),
+            (station::SITE, Kind::Message, "notice", message),
+            alarm(LOCAL, "open"),
+            alarm(LOCAL, "security"),
+            alarm(SECOND_LOCAL, "open"),
+        ],
+        true,
+        500,
+    );
+    let now = clock();
+    host.advance_sites(now);
+
+    for (port, names) in [
+        (LOCAL, &["open", "security"][..]),
+        (SECOND_LOCAL, &["open"][..]),
+    ] {
+        let snapshot = host.runtime.node(port).unwrap().site().snapshot(now.now_ms);
+        for &name in names {
+            assert!(snapshot.alarms[name].active, "{port} {name}");
+        }
+        // Each trip notice already occupies one of this port's four notification slots.
+        for _ in names.len()..4 {
+            assert!(
+                host.runtime.queue_named_message(port, "notice").unwrap(),
+                "{port}"
+            );
+        }
+        assert!(
+            !host.runtime.queue_named_message(port, "notice").unwrap(),
+            "{port}"
+        );
+    }
+    assert!(host.fixture_stop(20));
+}
