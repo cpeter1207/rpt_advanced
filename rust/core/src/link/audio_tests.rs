@@ -857,6 +857,15 @@ fn configured_message_broadcast_obeys_destination_and_peer_mode() {
 
 #[test]
 fn configured_message_suppression_drains_peers_without_negative_mix_minus() {
+    verify_message_suppression(false);
+}
+
+#[test]
+fn message_suppression_keeps_isolated_and_local_only_phone_mix_minus_silent() {
+    verify_message_suppression(true);
+}
+
+fn verify_message_suppression(with_phone_patch: bool) {
     use crate::controller::{MorseSettings, PlaybackPolicy, PreparedMedia};
     let mut peers = Vec::new();
     let mut readers = Vec::new();
@@ -880,6 +889,42 @@ fn configured_message_suppression_drains_peers_without_negative_mix_minus() {
             .unwrap(),
         );
         readers.push(reader);
+    }
+    if with_phone_patch {
+        use crate::link::{PhoneAccountId, PhoneCallId, PhoneSource};
+
+        for (id, forward, isolate) in [(1, true, true), (2, false, false)] {
+            let source = PhoneSource::new(
+                PhoneAccountId::new("account").unwrap(),
+                1,
+                PhoneCallId::new([id; 16]).unwrap(),
+                u64::from(id),
+                u64::from(id),
+            )
+            .unwrap();
+            let signals = PeerSignals::for_phone(source.clone());
+            assert!(signals.authenticate_phone());
+            let reply = signals.reply_target();
+            signals.publish_pcm();
+            signals.set_radio_keyed(true);
+            let (writer, reader) = LinkAudioQueue::new(4, 64).unwrap().into_endpoints();
+            peers.push(
+                AudioPeer::for_phone(
+                    &source,
+                    &reply,
+                    Mode::phone(forward),
+                    FiniteInput {
+                        signals,
+                        samples: std::iter::repeat_n(0.25, 12_480).collect(),
+                    },
+                    writer,
+                    4,
+                )
+                .unwrap()
+                .with_phone_policy(isolate, false, Arc::new(AtomicBool::new(true))),
+            );
+            readers.push(reader);
+        }
     }
     let (mut links, mut dispatcher) = LinkAudio::new(peers, 4).unwrap();
     let (mut controller, mut control) = NodeController::new(
