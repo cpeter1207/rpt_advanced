@@ -4,10 +4,11 @@ use crate::{
     fixture::{self, station},
     lifecycle::{
         SKIP_TICKER_THREAD,
-        tests::{fixture_engine, fixture_stop},
+        tests::{fixture_engine_with_media, fixture_stop},
     },
     link::session::tests::{fixture_phone_provider, peer_table},
     management::status::edges::Payload,
+    media::text::tests::{SpeechFixture, preparer},
 };
 use rpt_advanced_core::{
     command_language::prepare_runtime_action, config::resources::candidate::ResourceKind,
@@ -80,27 +81,34 @@ unsafe extern "C" fn cancel(_: *mut c_void, _: *mut c_void) {
     SCRIPT.lock().unwrap().1 += 1;
 }
 
-#[test]
-fn malformed_progress_retires_an_outgoing_dial_after_valid_early_media() {
-    let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+fn dial_station(speech: Option<Arc<SpeechFixture>>) -> (Arc<Engine>, impl Drop) {
     assert_eq!(fixture_stop(), 0);
     SKIP_TICKER_THREAD.store(true, Ordering::Release);
     let local = station::LOCAL;
-    let config = station::prepare(
-        &[(local, "1000", json!({}))],
-        &[(
+    let mut rows = vec![(
+        local,
+        ResourceKind::Interface,
+        "",
+        json!({"audio":{"device_identifier":"usb"}}),
+    )];
+    if speech.is_some() {
+        rows.push((
             local,
-            ResourceKind::Interface,
+            ResourceKind::TelemetrySettings,
             "",
-            json!({"audio":{"device_identifier":"usb"}}),
-        )],
-    );
+            json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+        ));
+    }
+    let config = station::prepare(&[(local, "1000", json!({}))], &rows);
     // SAFETY: these process-lifetime descriptors are the ordinary station test providers.
     let engine = unsafe {
-        fixture_engine(
+        fixture_engine_with_media(
             config,
             fixture::host_descriptor(),
             fixture::control_descriptor(),
+            None,
+            None,
+            speech.map(preparer),
         )
     }
     .unwrap();
@@ -110,7 +118,14 @@ fn malformed_progress_retires_an_outgoing_dial_after_valid_early_media() {
             let _ = fixture_stop();
         }
     }
-    let _stop = Stop;
+    (engine, Stop)
+}
+
+#[test]
+fn malformed_progress_retires_an_outgoing_dial_after_valid_early_media() {
+    let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (engine, _stop) = dial_station(None);
+    let local = station::LOCAL;
     let owner = Arc::clone(&engine);
     let at = engine.clock();
     engine
@@ -228,6 +243,176 @@ fn malformed_progress_retires_an_outgoing_dial_after_valid_early_media() {
                     [(account.port, generation, "phone_patch.dial_failed", None)]
                 );
             }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[test]
+fn unavailable_phone_dial_reports_once_after_station_telemetry_has_room() {
+    use rpt_advanced_core::{
+        audio::{PcmRead, PcmStreamReader},
+        controller::TelemetryPhase,
+    };
+
+    struct EarlierNotice;
+    impl PcmStreamReader for EarlierNotice {
+        fn render(&mut self, output: &mut [f32]) -> PcmRead {
+            output[0] = 0.25;
+            PcmRead::FinalSamples(1)
+        }
+    }
+
+    let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    const FAILURE: &str = "The call could not be completed.";
+    let speech = Arc::new(SpeechFixture::with_fragment_samples(|text| {
+        if text == FAILURE { 0.75 } else { 0.0 }
+    }));
+    let (engine, _stop) = dial_station(Some(Arc::clone(&speech)));
+    let owner = Arc::clone(&engine);
+    let local = station::LOCAL;
+    let at = engine.clock();
+    engine
+        .run(move |host| {
+            let action =
+                prepare_runtime_action(&json!({"action":"phone_dial","parameter":"01852"}))
+                    .unwrap();
+            let (_, LinkEffect::PhoneDial(number, permit)) =
+                host.runtime
+                    .management_action(local.parse().unwrap(), "operator", &action, at)?
+            else {
+                panic!("expected an admitted dial command");
+            };
+
+            // Step the actual station TX owner so earlier messages cannot drain between submissions.
+            let lease = Arc::clone(&host.leases[0].1);
+            assert!(lease.lock().unwrap().quiesce());
+            let mut owners = lease.lock().unwrap().owners.take().unwrap();
+            for _ in 0..4 {
+                host.runtime.queue_rf_voice(
+                    local,
+                    Box::new(EarlierNotice),
+                    Some("Earlier notice"),
+                )?;
+            }
+            assert_eq!(
+                host.begin_phone_dial(
+                    local.into(),
+                    &number,
+                    Arc::downgrade(&owner),
+                    permit,
+                    1,
+                    false
+                ),
+                Err(RuntimeError::Rejected),
+                "the station has no registered PhonePatch account"
+            );
+            for _ in 0..2 {
+                host.poll_phone_dials(at);
+                assert_eq!(
+                    host.phone_failures.len(),
+                    1,
+                    "one undelivered failure is retained"
+                );
+            }
+            let mut render = |output: &mut [f32]| {
+                owners
+                    .1
+                    .acquire()
+                    .unwrap()
+                    .state()
+                    .controller
+                    .process_audio(false, false, &[], output);
+            };
+            for _ in 0..4 {
+                render(&mut [0.0; 12_480]);
+            }
+            let (events, lost, _) = host
+                .runtime
+                .node(local)
+                .unwrap()
+                .drain_telemetry_observations();
+            assert!(!lost);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.phase == TelemetryPhase::Started
+                        && event.display_text() == Some("Earlier notice"))
+                    .count(),
+                4
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.phase == TelemetryPhase::Finished)
+                    .count(),
+                4
+            );
+            let mut quiet = [0.0; 960];
+            render(&mut quiet);
+            assert!(quiet.iter().all(|sample| *sample == 0.0));
+            host.poll_phone_dials(at);
+            host.poll_phone_dials(at);
+            assert!(host.phone_failures.is_empty() && host.phone_dials.is_empty());
+            let mut events = Vec::new();
+            let mut audible = false;
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut pcm = [0.0; 960];
+                render(&mut pcm);
+                audible |= pcm.iter().any(|s| s.abs() > 0.0001);
+                let (edges, lost, _) = host
+                    .runtime
+                    .node(local)
+                    .unwrap()
+                    .drain_telemetry_observations();
+                assert!(!lost);
+                events.extend(edges.into_iter().filter(|edge| edge.category == "message"));
+                if events
+                    .iter()
+                    .any(|edge| edge.phase == TelemetryPhase::Finished)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "station failed to render the dial response: {events:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(
+                audible,
+                "the failure sentence's nonzero marker reached station TX audio"
+            );
+            let [queued, started, finished] = events.as_slice() else {
+                panic!("expected exactly one complete failure announcement: {events:?}");
+            };
+            assert_eq!(
+                [queued.phase, started.phase, finished.phase],
+                [
+                    TelemetryPhase::Queued,
+                    TelemetryPhase::Started,
+                    TelemetryPhase::Finished,
+                ]
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|edge| edge.id == queued.id && edge.audience == "local")
+            );
+            assert_eq!(queued.display_text(), None);
+            assert_eq!(started.display_text(), Some(FAILURE));
+            assert_eq!(finished.display_text(), None);
+            assert!(
+                speech
+                    .opened
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|text| text == FAILURE)
+            );
+            lease.lock().unwrap().owners = Some(owners);
             Ok(())
         })
         .unwrap();

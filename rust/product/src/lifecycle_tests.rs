@@ -2,7 +2,8 @@ use super::*;
 #[path = "lifecycle_fixture_tests.rs"]
 mod fixture;
 pub(crate) use fixture::{
-    fixture_engine, fixture_engine_with_site, fixture_jobs_finished, fixture_stop,
+    fixture_engine, fixture_engine_with_media, fixture_engine_with_site, fixture_jobs_finished,
+    fixture_stop,
 };
 use rpt_advanced_core::{
     command::{Command, LinkAction},

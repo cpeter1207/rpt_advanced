@@ -26,6 +26,24 @@ pub(crate) unsafe fn fixture_engine_with_site(
     backends: Option<Arc<SiteBackends>>,
     initial_clock: Option<RuntimeClock>,
 ) -> Result<Arc<Engine>, RuntimeError> {
+    // SAFETY: this forwards the caller's descriptors with the native media provider.
+    unsafe {
+        fixture_engine_with_media(configuration, table, control, backends, initial_clock, None)
+    }
+}
+
+/// Let a test supply deterministic speech while keeping the real lifecycle and audio worker.
+///
+/// # Safety
+/// The descriptors and their code remain live through successful lifecycle stop.
+pub(crate) unsafe fn fixture_engine_with_media(
+    configuration: PreparedConfiguration,
+    table: *const abi::rptadv_host_services_v11,
+    control: *const ControlDescriptor,
+    backends: Option<Arc<SiteBackends>>,
+    initial_clock: Option<RuntimeClock>,
+    fixture_media: Option<NativeMediaPreparer>,
+) -> Result<Arc<Engine>, RuntimeError> {
     let mut selected = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     if selected.is_some() {
         return Err(RuntimeError::Busy);
@@ -50,7 +68,7 @@ pub(crate) unsafe fn fixture_engine_with_site(
     let inputs = configuration.inputs().clone();
     let mut host = Host::fixture_start_with_site(
         configuration,
-        media,
+        fixture_media.unwrap_or(media),
         services,
         origin,
         clock,
