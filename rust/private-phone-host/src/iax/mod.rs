@@ -138,27 +138,7 @@ impl IaxClient {
                 *b"rptadv.iaxsrv2\0\0",
             )
         }?;
-        if api.open_catalog.is_none()
-            || api.close_catalog.is_none()
-            || api.destroy.is_none()
-            || api.hangup.is_none()
-            || api.send_digit.is_none()
-            || api.sample_rate_hz.is_none()
-            || api.prepare_audio.is_none()
-            || api.elapsed_ms.is_none()
-            || api.reset_encoder.is_none()
-            || api.poll_timed.is_none()
-            || api.send_prepared_audio_timed.is_none()
-            || api.retire_egress.is_none()
-            || server.bind.is_none()
-            || server.destroy.is_none()
-            || server.configure_accounts.is_none()
-            || server.register_account.is_none()
-            || server.poll_accounts.is_none()
-            || server.dial_provider_account.is_none()
-        {
-            return Err(IaxError::IncompatibleAdapter);
-        }
+        validate_required_operations(&api, &server)?;
         let provider_dial =
             match unsafe { table(&library, b"rptadv_iax2_provider_dial_descriptor_v1\0") } {
                 Ok(pointer) => {
@@ -170,12 +150,7 @@ impl IaxClient {
                             *b"rptadv.iaxdial\0\0",
                         )
                     }?;
-                    if descriptor.begin.is_none()
-                        || descriptor.poll.is_none()
-                        || descriptor.cancel.is_none()
-                    {
-                        return Err(IaxError::IncompatibleAdapter);
-                    }
+                    validate_provider_dial_operations(&descriptor)?;
                     Some(descriptor)
                 }
                 Err(IaxError::MissingSymbol) => None,
@@ -290,6 +265,41 @@ impl Drop for IaxPeer {
         // SAFETY: this uniquely owned peer is destroyed once before its client is released.
         unsafe { self.api.destroy.unwrap()(self.handle.as_ptr()) };
     }
+}
+
+fn validate_required_operations(
+    api: &ClientDescriptor,
+    server: &ServerDescriptor,
+) -> Result<(), IaxError> {
+    if api.open_catalog.is_none()
+        || api.close_catalog.is_none()
+        || api.destroy.is_none()
+        || api.hangup.is_none()
+        || api.send_digit.is_none()
+        || api.sample_rate_hz.is_none()
+        || api.prepare_audio.is_none()
+        || api.elapsed_ms.is_none()
+        || api.reset_encoder.is_none()
+        || api.poll_timed.is_none()
+        || api.send_prepared_audio_timed.is_none()
+        || api.retire_egress.is_none()
+        || server.bind.is_none()
+        || server.destroy.is_none()
+        || server.configure_accounts.is_none()
+        || server.register_account.is_none()
+        || server.poll_accounts.is_none()
+        || server.dial_provider_account.is_none()
+    {
+        return Err(IaxError::IncompatibleAdapter);
+    }
+    Ok(())
+}
+
+fn validate_provider_dial_operations(descriptor: &ProviderDialDescriptor) -> Result<(), IaxError> {
+    if descriptor.begin.is_none() || descriptor.poll.is_none() || descriptor.cancel.is_none() {
+        return Err(IaxError::IncompatibleAdapter);
+    }
+    Ok(())
 }
 
 // SAFETY: T is one of the C descriptor tables above. Its common header
