@@ -707,3 +707,118 @@ async fn hot_station_mix_keeps_both_tones_below_clip_and_a_fresh_solo_run_at_uni
         }
     }
 }
+
+#[tokio::test]
+async fn graph_and_burst_changes_start_new_frames_on_the_negotiated_track() {
+    let (mut station, mut browser, mid) = connected_audio().await;
+    let track = (mid, station.opus_payload(mid).unwrap());
+    let provider = test_provider();
+    let (mut playout, observation) = test_playout(&provider);
+    let clock = Arc::new(SourceClock::new(Instant::now()));
+    clock.restart();
+    let (mut source, egress) = LinkAudioQueue::new(2 * FRAMES, 2).unwrap().into_endpoints();
+    let mut endpoint = Endpoint::for_playout_test(clock.clone(), egress);
+    let mut cursor = 96_000;
+    let mut write = |generation, burst, count, skipped| {
+        cursor += skipped;
+        let span = AudioSpan {
+            generation,
+            burst,
+            source_start: cursor,
+            stream: clock.stream(),
+            born_ns: Some(clock.now_ns()),
+        };
+        assert_eq!(source.write(span, &[0.2; FRAMES][..count]), 0);
+        cursor += count as u64;
+        span
+    };
+    let mut send = || playout.send(&mut endpoint, &mut station, track).unwrap();
+    let anchor = || observation.lock().unwrap().anchor.clone();
+
+    // A partial frame from the preceding graph or burst must not prefix its successor.
+    write(4, 7, FRAMES / 2, 0);
+    let graph = write(5, 7, FRAMES, 0);
+    observation.lock().unwrap().graph_generation = graph.generation;
+    send();
+    let first = anchor().unwrap();
+    assert_eq!(first.source_sample.0, graph.source_start);
+    write(5, 7, FRAMES / 2, 0);
+    let burst = write(5, 8, FRAMES, 0);
+    send();
+    let second = anchor().unwrap();
+    assert_eq!(second.source_sample.0, burst.source_start);
+    assert_eq!(second.ssrc, first.ssrc);
+    assert!(second.epoch.0 > first.epoch.0);
+
+    // Audio advances before the status reader adopts the new graph generation.
+    let next = write(6, 8, FRAMES, 0);
+    send();
+    assert!(anchor().is_none());
+    observation.lock().unwrap().graph_generation = next.generation;
+    let resumed = write(6, 8, FRAMES, FRAMES as u64);
+    send();
+    let last = anchor().unwrap();
+    assert_eq!(last.source_sample.0, resumed.source_start);
+    assert_eq!(last.ssrc, first.ssrc);
+    assert!(last.epoch.0 > second.epoch.0);
+
+    let mut packets = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while packets.len() < 4 {
+            tokio::select! {
+                event = station.next_event() => { event.unwrap(); }
+                event = browser.next_event() => if let Event::RtpPacket(packet) = event.unwrap() {
+                    assert_eq!(*packet.header.ssrc, first.ssrc);
+                    packets.push(*packet.seq_no);
+                }
+            }
+        }
+    })
+    .await
+    .expect("the browser receives audio from all four runs");
+    assert!(packets.windows(2).all(|pair| pair[1] == pair[0] + 1));
+}
+
+#[tokio::test]
+async fn source_restart_discards_a_partial_frame_and_a_future_span_held_behind_it() {
+    let (mut station, _browser, mid) = connected_audio().await;
+    let track = (mid, station.opus_payload(mid).unwrap());
+    let provider = test_provider();
+    let (mut playout, observation) = test_playout(&provider);
+    let clock = Arc::new(SourceClock::new(Instant::now()));
+    clock.restart();
+    let (mut source, egress) = LinkAudioQueue::new(2 * FRAMES, 2).unwrap().into_endpoints();
+    let mut endpoint = Endpoint::for_playout_test(clock.clone(), egress);
+    let partial = AudioSpan {
+        generation: 4,
+        burst: 7,
+        source_start: 96_000,
+        stream: clock.stream(),
+        born_ns: Some(clock.now_ns()),
+    };
+    let future = AudioSpan {
+        source_start: partial.source_start + (FRAMES / 2) as u64,
+        born_ns: Some(clock.now_ns() + 1_000_000_000),
+        ..partial
+    };
+    assert_eq!(source.write(partial, &[0.4; FRAMES / 2]), 0);
+    assert_eq!(source.write(future, &[0.4; FRAMES]), 0);
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    assert_eq!(endpoint.egress.peek_span().unwrap().span, future);
+    assert!(observation.lock().unwrap().anchor.is_none());
+
+    clock.restart();
+    let current = AudioSpan {
+        source_start: future.source_start + FRAMES as u64,
+        stream: clock.stream(),
+        born_ns: Some(clock.now_ns()),
+        ..future
+    };
+    assert_eq!(source.write(current, &[0.2; FRAMES]), 0);
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    assert!(endpoint.egress.peek_span().is_none());
+    let anchor = observation.lock().unwrap().anchor.clone().unwrap();
+    assert_eq!(anchor.source_generation.0, current.stream);
+    assert_eq!(anchor.source_sample.0, current.source_start);
+    assert_eq!(anchor.time_ns.map(|t| t.0), current.born_ns);
+}

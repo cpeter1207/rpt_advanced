@@ -245,6 +245,86 @@ fn finite_prefix_remains_readable_without_the_optional_timed_tail() {
 }
 
 #[test]
+fn receiver_and_regeneration_require_tagged_and_timed_ring_operations() {
+    for missing_tagged in [false, true] {
+        // SAFETY: all supplied callbacks remain the released implementation.
+        // The descriptor stays live until the generic media endpoints are dropped.
+        unsafe {
+            let mut api = *ffi::rpcr3_descriptor();
+            if missing_tagged {
+                api.ring_producer_push_tagged = None;
+            } else {
+                api.ring_consumer_render_sample_timed = None;
+            }
+            assert!(
+                InboundRing::receiver_from_descriptor(
+                    48000,
+                    InboundPolicy::Peer,
+                    &api,
+                    PeerSignals::new()
+                )
+                .is_err()
+            );
+            let endpoints =
+                InboundRing::from_descriptor(48000, InboundPolicy::Media, &api).unwrap();
+            assert!(InboundRing::prepare_regeneration(endpoints).is_err());
+        }
+    }
+}
+
+#[test]
+fn local_scalar_playout_excludes_samples_accepted_before_carrier_opened() {
+    let policy = InboundPolicy::Local {
+        squelch_delay_ms: 0,
+    };
+    let (mut producer, mut consumer) = InboundRing::open_receiver(48000, policy).unwrap();
+    producer.local_epoch(1);
+    consumer.local_epoch(1);
+    assert_eq!(producer.write(&[0.25; 960]), Ok(960));
+    assert_eq!(consumer.render_sample(), Ok(None));
+
+    producer.local_epoch(2);
+    consumer.local_epoch(2);
+    for _ in 0..960 {
+        assert_eq!(consumer.render_sample(), Ok(None));
+    }
+    assert_eq!(producer.write(&[-0.25; 960]), Ok(960));
+    assert!((0..1920).any(|_| {
+        consumer
+            .render_sample()
+            .unwrap()
+            .is_some_and(|sample| sample < -0.1)
+    }));
+    assert!(consumer.fresh());
+}
+
+#[test]
+fn untimed_local_ring_stays_muted_on_carrier_transition() {
+    // SAFETY: the released descriptor is process-lifetime immutable.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_consumer_render_sample_timed = None;
+    // SAFETY: the copied descriptor keeps its real callback lifetimes and outlives both endpoints.
+    let (mut producer, mut consumer) = unsafe {
+        InboundRing::from_descriptor(
+            48000,
+            InboundPolicy::Local {
+                squelch_delay_ms: 0,
+            },
+            &api,
+        )
+    }
+    .unwrap();
+    producer.local_epoch(2);
+    consumer.local_epoch(2);
+    assert_eq!(producer.write(&[0.25; 960]), Ok(960));
+    assert_eq!(consumer.render_sample(), Ok(None));
+    assert!(!consumer.fresh());
+    let mut pcm = [1.0; 120];
+    assert_eq!(consumer.render(&mut pcm), Ok(0));
+    assert_eq!(pcm, [0.0; 120]);
+}
+
+#[test]
 fn timed_consumer_matches_actual_pcm_counts_and_retains_long_source_coordinates() {
     for (generation, start) in [(0, 0), (7, u64::MAX - 1000)] {
         let (mut producer, mut timed) = InboundRing::open(8000, InboundPolicy::Echo).unwrap();
