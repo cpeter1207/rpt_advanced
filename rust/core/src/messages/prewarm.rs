@@ -349,6 +349,50 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_bulletin_keeps_neighboring_cues_at_the_reference_limits() {
+        const HELPERS: &str = "live-value = { $node }\nclosing = { $node } Net closing.\n";
+        for (within, expected) in [
+            (true, &["Stand by.", "Net closing.", "Thank you."][..]),
+            (false, &["Stand by.", "Thank you."][..]),
+        ] {
+            // The root bulletin and its closing reference each consume one visit.
+            let references = "{ live-value } ".repeat(MAX_PATTERNS - 1 - usize::from(within));
+            let wide = format!(
+                "{ENGLISH}\n{HELPERS}bulletin =\n    .tts = Stand by. {references}{{ closing }} Thank you.\n"
+            );
+            let catalog = MessageCatalog::from_sources("en-US", &wide, None).unwrap();
+            assert_eq!(catalog.experimental_static_tts("bulletin"), expected);
+
+            let mut deep = format!("{ENGLISH}\n{HELPERS}");
+            let mut reference = "closing".to_owned();
+            for level in 0..MAX_DEPTH - 1 - usize::from(within) {
+                let next = format!("bulletin-part-{level}");
+                deep.push_str(&format!("{next} = {{ {reference} }}\n"));
+                reference = next;
+            }
+            deep.push_str(&format!(
+                "bulletin =\n    .tts = Stand by. {{ {reference} }} Thank you.\n"
+            ));
+            let catalog = MessageCatalog::from_sources("en-US", &deep, None).unwrap();
+            assert_eq!(catalog.experimental_static_tts("bulletin"), expected);
+        }
+    }
+
+    #[test]
+    fn prewarm_checks_each_rendered_sentence_before_caching_it() {
+        let fits = format!("{}.", "a".repeat(MAX_MESSAGE_BYTES - 1));
+        let exceeds = format!("{}.", "b".repeat(MAX_MESSAGE_BYTES));
+        let english = format!(
+            "{ENGLISH}\nbulletin =\n    .tts = {fits} {exceeds} Bad {{ \"\\u0000\" }} cue. Back on air.\n"
+        );
+        let catalog = MessageCatalog::from_sources("en-US", &english, None).unwrap();
+        assert_eq!(
+            catalog.experimental_static_tts("bulletin"),
+            [fits.as_str(), "Back on air."]
+        );
+    }
+
+    #[test]
     fn resolves_each_real_daypart_for_the_selected_port_language() {
         let french = "\
 greeting-evening =\n    .tts = Bonsoir\n\
@@ -367,6 +411,7 @@ greeting-afternoon =\n    .tts = Bonjour\n";
         for (pattern, expected) in [
             ("Heure locale { $time }. { $greeting_tts }.", &[][..]),
             ("{ $time }. Il est { $greeting_tts }.", &[][..]),
+            ("{ $greeting_tts }. Il est { clock-reading }.", &[][..]),
             ("{ $greeting_tts }.{ $time }", &[][..]),
             ("Il est { $time }.", &[][..]),
             ("{ $greeting_tts } { $time }.", &[][..]),
@@ -386,7 +431,8 @@ greeting-afternoon =\n    .tts = Bonjour\n";
                 &bounded[..],
             ),
         ] {
-            let translation = format!("time-announcement =\n    .tts = {pattern}\n");
+            let translation =
+                format!("clock-reading = {{ $time }}\ntime-announcement =\n    .tts = {pattern}\n");
             let catalog =
                 MessageCatalog::from_sources("fr-FR", ENGLISH, Some(&translation)).unwrap();
             assert_eq!(catalog.clock_warmup(), expected, "{pattern}");
