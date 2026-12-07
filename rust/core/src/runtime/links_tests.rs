@@ -1655,7 +1655,15 @@ fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
         None,
     );
 
+    // The directory lookup is still pending when the transport reports a hangup.
+    assert!(links.peer_digit("2000", '*', 5, reply.clone()).is_none());
+    let pending = links.begin_command_selection(&request, 5).unwrap();
+    assert!(links.peer_digit("2000", '7', 6, reply.clone()).is_none());
+    assert!(links.command_selection_current(&request, &pending, 6));
     signal.end();
+    assert!(!links.command_selection_current(&request, &pending, 7));
+    assert!(links.finish_command_selection(&request, &pending).is_none());
+
     let replacement = PeerSignals::new();
     links
         .attach_ingress(
@@ -1665,7 +1673,7 @@ fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
         .unwrap();
     assert!(links.replay_command_input(&request, second).is_none());
     assert!(links.replay_command_input(&request, unkey).is_none());
-    assert!(links.expire_command_input(&request, 5).is_none());
+    assert!(links.expire_command_input(&request, 7).is_none());
 }
 
 #[test]
