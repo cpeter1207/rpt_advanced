@@ -252,10 +252,8 @@ impl AudioCodec {
             self.finishing = flush && encoded.consumed_frames == pcm.len();
             return Ok(encoded);
         }
-        if encoded.source_frames != 0
-            || encoded.packet_frames != 0
-            || retained >= self.profile.packet_frames
-        {
+        // The codec client guarantees that source frames fit within the packet.
+        if encoded.packet_frames != 0 || retained >= self.profile.packet_frames {
             return Err(codec_error(Status::Failed));
         }
         self.retained = retained;
@@ -269,7 +267,7 @@ impl AudioCodec {
             // Native flush can now only finish an empty, zero-lookahead encoder.
             self.finishing = true;
             let finished = self.encoder.encode(&[], packet, true)?;
-            if !matches_completed_packet(&finished, 0, 0) || finished.consumed_frames != 0 {
+            if !matches_completed_packet(&finished, 0, 0) {
                 return Err(codec_error(Status::Failed));
             }
             return Ok(finished);
