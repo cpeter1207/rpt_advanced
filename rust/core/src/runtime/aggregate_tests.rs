@@ -3774,6 +3774,74 @@ fn attach_windows(
 }
 
 #[test]
+fn reconnect_without_civil_time_resumes_manual_peer_after_late_hangup() {
+    use super::{dtmf::DigitOperation, links::LinkEffect};
+    use crate::command::Command;
+
+    let mut runtime = link_notice_runtime(
+        link_event_configuration(&[(PORT, "radio", 1000)], &[]),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let at = RuntimeClock {
+        civil: None,
+        ..clock()
+    };
+    let command = |runtime: &mut Runtime, action, name: &str| {
+        let operation = DigitOperation::new(
+            Command {
+                action,
+                node: name.into(),
+            },
+            None,
+        );
+        runtime
+            .command(PORT, operation, at, false)
+            .unwrap()
+            .into_response()
+            .0
+    };
+    let remote = "2000";
+    let LinkEffect::Connect(attempt) = command(&mut runtime, LinkAction::PermanentMonitor, remote)
+    else {
+        panic!("expected manual permanent dial")
+    };
+    assert_eq!(runtime.finish_connect(PORT, attempt, true, at), Ok(true));
+    let LinkEffect::Detach(peers) = command(&mut runtime, LinkAction::DisconnectAll, "") else {
+        panic!("expected transport detach")
+    };
+    assert_eq!(peers, [remote]);
+
+    // The operator removed the link before the transport reported its hangup.
+    runtime.node(PORT).unwrap().links().remote_hangup(remote);
+    runtime.peer_detached(PORT, remote, at.now_ms);
+    let node = runtime.node(PORT).unwrap();
+    let paused = node.links().manager().snapshot();
+    assert_eq!(paused.len(), 1);
+    assert_eq!(paused[0].name, remote);
+    assert!(paused[0].permanent && paused[0].retrying && paused[0].paused);
+    let work = node.work().unwrap();
+    assert!(node.links().take_retry(at.now_ms, work).is_none());
+
+    assert!(matches!(
+        command(&mut runtime, LinkAction::ReconnectAll, ""),
+        LinkEffect::None
+    ));
+    let node = runtime.node(PORT).unwrap();
+    let work = node.work().unwrap();
+    let retry = node.links().take_retry(at.now_ms, work).unwrap();
+    assert_eq!(retry.remote(), remote);
+    assert_eq!(node.links().finish_retry(retry, true, at.now_ms), Ok(true));
+    let connected = node.links().manager().snapshot();
+    assert_eq!(connected.len(), 1);
+    assert_eq!(connected[0].name, remote);
+    assert_eq!(connected[0].mode, crate::link::Mode::MONITOR);
+    assert!(connected[0].permanent && !connected[0].retrying && !connected[0].paused);
+    node.links().ended(remote);
+    runtime.peer_detached(PORT, remote, at.now_ms);
+    assert!(runtime.stop(at.now_ms));
+}
+
+#[test]
 fn reconnect_reconciles_window_before_resuming_old_permanent_retry() {
     use super::{dtmf::DigitOperation, links::LinkEffect};
     use crate::command::{Command, LinkAction};
