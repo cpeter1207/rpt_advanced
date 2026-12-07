@@ -389,6 +389,41 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
         capture.resets,
         final_state.native_plc_frames
     );
+    // The selection owner must reject an unspecified registrar before displacing
+    // the live route. Reverse the failed ticket while that same call is active.
+    let invalid = PreparedAccount::copy(AccountRow {
+        port_id: [1; 16],
+        account_id: [2; 16],
+        generation: 8,
+        protocol: Protocol::Sip,
+        server: "0.0.0.0",
+        port: upstream.port(),
+        username: "desk",
+        credential: b"fixture-only",
+        jitter_ms: [30, 85, 140],
+    })
+    .unwrap();
+    let invalid = host.prepare(vec![invalid]).unwrap();
+    assert_eq!(host.drive(invalid, false), Ok(false));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match host.drive(invalid, false) {
+            Err(Error::Provider) => break,
+            Ok(false) => assert!(Instant::now() < deadline, "SIP route did not reject"),
+            other => panic!("unexpected SIP route apply result: {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(host.release(invalid), Err(Error::Provider));
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 8), Err(Error::Retired));
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+    assert!(call.established());
+    drive(&host, invalid, true);
+    host.release(invalid).unwrap();
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+    assert_eq!(call.generations(), generations);
+    assert!(call.established());
+
     sdp_request(&signaling, contact, "BYE", &to, "");
     let end = Instant::now() + Duration::from_secs(4);
     while call.live() {
