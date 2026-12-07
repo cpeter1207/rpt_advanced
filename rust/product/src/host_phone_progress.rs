@@ -460,20 +460,39 @@ pub(crate) fn fixture_cut_progress(
     revoke: impl FnOnce(),
 ) -> Result<(bool, bool, bool, bool), RuntimeError> {
     let registry = Registry::new(true)?;
-    let state = registry.begin(
-        permit.clone(),
-        engine,
-        revision,
-        Arc::new(AtomicBool::new(true)),
-    )?;
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let state = registry.begin(permit.clone(), engine, revision, Arc::clone(&confirmed))?;
+    state.update(true, &[], 0, Instant::now());
+    assert!(registry.prepare()?.0.is_empty());
+
+    confirmed.store(true, Ordering::Release);
     state.update(true, &[], 0, Instant::now());
     let (mut readers, redirects) = registry.prepare()?;
+    let mut reader = readers.pop().ok_or(RuntimeError::Preparation)?;
+    let mut quiet = [0.25; 480];
+    assert!(!reader.render(&mut quiet));
+    assert_eq!(quiet, [0.25; 480]);
     for redirect in redirects {
         redirect.activate();
     }
-    let mut reader = readers.pop().ok_or(RuntimeError::Preparation)?;
+    let mut oversized = vec![0.25; MAXIMUM_FRAMES + 1];
+    assert!(!reader.render(&mut oversized));
+    assert!(oversized.iter().all(|&sample| sample == 0.25));
+
+    // Enter the silence portion of normal ring cadence without a wall-clock wait.
+    reader.ring_frame = Some(96_000);
+    assert!(!reader.render(&mut quiet));
+    assert_eq!(quiet, [0.25; 480]);
+    reader.ring_frame = Some(288_000);
+    assert!(reader.render(&mut [0.0; 480]));
+    state.update(false, &[], 0, Instant::now());
+    assert!(!reader.render(&mut quiet));
+    assert_eq!(quiet, [0.25; 480]);
+
+    state.update(true, &[], 0, Instant::now());
     let live = reader.render(&mut [0.0; 480]);
     revoke();
+    assert!(registry.prepare()?.0.is_empty());
     let core_still_current = permit.current(Some(engine.elapsed_ms()));
     let mut pcm = [0.0; 480];
     let keyed = reader.render(&mut pcm);

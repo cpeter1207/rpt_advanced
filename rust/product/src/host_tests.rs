@@ -4322,3 +4322,116 @@ fn status_recovers_latest_peer_key_after_a_bounded_edge_backlog() {
     assert_eq!(drain_peer_status(&mut host), (false, vec![false]));
     assert!(host.fixture_stop(20));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn webrtc_status_retains_busy_observations_and_reports_overflow_on_the_live_route() {
+    use crate::{
+        host::webrtc::PortAdmission,
+        link::session::status::ReceiveStatus,
+        management::{live::WebRtcObservation, status::edges::Payload},
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let port = LOCAL.parse().unwrap();
+    let binding = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+    let keys = Arc::new(ReceiveStatus::unkeyed());
+    let observation = Arc::new(Mutex::new(WebRtcObservation {
+        binding,
+        connection_generation: 7,
+        transceive: true,
+        graph_generation: 0,
+        anchor: None,
+        codec_input: None,
+        decoded: None,
+        ingress: None,
+        sender_rate: None,
+        receiver_quality: Vec::new(),
+    }));
+    let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+    let generation = owner.id();
+    let mut routes = host
+        .attach_webrtc(
+            PortAdmission {
+                port,
+                session: "00000000-0000-4000-8000-000000000004".parse().unwrap(),
+                transceive: true,
+                keys: Some(keys.clone()),
+                closed: Arc::default(),
+                observation: observation.clone(),
+            },
+            owner,
+            clock(),
+        )
+        .unwrap();
+    let mut endpoint = None;
+    pump_until(&mut host, |_| {
+        if endpoint.is_none() {
+            endpoint = routes.take();
+        }
+        endpoint.as_ref().is_some_and(|route| route.admitted())
+    });
+    let _ = host.status_edges.drain();
+
+    // A delayed control poll misses one toggle while the media owner is publishing its snapshot.
+    let publishing = observation.lock().unwrap();
+    for tick in 0..65 {
+        keys.observe(100 + tick, tick % 2 == 0);
+    }
+    host.collect_peer_status_edges();
+    let (lost, edges) = host.status_edges.drain();
+    assert!(lost && edges.is_empty());
+    assert!(keys.pending());
+    drop(publishing);
+
+    host.collect_peer_status_edges();
+    let (lost, edges) = host.status_edges.drain();
+    assert!(!lost);
+    assert_eq!(edges.len(), 64);
+    for (i, edge) in edges.into_iter().enumerate() {
+        assert_eq!(
+            (edge.port, edge.generation, edge.at_ms),
+            (port, generation, 100 + i as u64)
+        );
+        let Payload::Peer {
+            id,
+            connection,
+            kind,
+            ..
+        } = edge.payload
+        else {
+            panic!("expected a WebRTC receive transition");
+        };
+        assert_eq!(id, format!("webrtc:{binding}"));
+        assert_eq!(connection, 7);
+        assert_eq!(
+            kind,
+            if i % 2 == 0 {
+                "link.keyed"
+            } else {
+                "link.unkeyed"
+            }
+        );
+    }
+    let domain = host
+        .live_domain(&[(port, generation)].into(), clock())
+        .unwrap();
+    let peer = domain.ports[&port]
+        .peers
+        .iter()
+        .find(|peer| peer.kind == "webrtc")
+        .unwrap();
+    assert_eq!(peer.transmit_keyed, Some(true));
+
+    // The media endpoint may retire before the next control poll sees its last unkey.
+    keys.observe(165, false);
+    drop(endpoint);
+    host.collect_peer_status_edges();
+    assert!(host.status_edges.drain().1.is_empty());
+    assert!(keys.pending());
+    drop(routes);
+    assert!(host.fixture_stop(170));
+}
