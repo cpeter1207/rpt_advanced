@@ -1603,6 +1603,12 @@ fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
     let mut links = links();
     links.accept("2000", true).unwrap();
     links.accept("3000", true).unwrap();
+    let other = PeerSignals::new().reply_target();
+    links
+        .attach_ingress(PeerIdentity::from_operator("3000").unwrap(), other.clone())
+        .unwrap();
+    assert!(links.peer_digit("3000", '*', 0, other).is_none());
+
     let signal = PeerSignals::new();
     let reply = signal.reply_target();
     links
@@ -1636,6 +1642,19 @@ fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
     assert_eq!(forward.digit, Some('5'));
     assert_eq!(forward.reply.as_ref(), Some(&reply));
 
+    links.reconfigure(
+        AccessPolicy::new("", "2000").unwrap(),
+        DtmfCommandMap::standard(),
+        None,
+    );
+    assert!(links.command_peer(&reply).is_some());
+    assert!(links.replay_command_input(&request, second).is_none());
+    links.reconfigure(
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        None,
+    );
+
     signal.end();
     let replacement = PeerSignals::new();
     links
@@ -1647,6 +1666,36 @@ fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
     assert!(links.replay_command_input(&request, second).is_none());
     assert!(links.replay_command_input(&request, unkey).is_none());
     assert!(links.expire_command_input(&request, 5).is_none());
+}
+
+#[test]
+fn receiver_target_lookup_respects_policy_and_retires_on_close() {
+    let mut links = links();
+    links.reconfigure(
+        AccessPolicy::new("", "3000").unwrap(),
+        DtmfCommandMap::standard(),
+        None,
+    );
+    links.accept("4000", true).unwrap();
+
+    let denied = operation(LinkAction::Command, "3000");
+    assert!(links.begin_command_selection(&denied, 1).is_none());
+
+    let allowed = operation(LinkAction::Command, "4000");
+    let ticket = links.begin_command_selection(&allowed, 2).unwrap();
+    let digit = DigitEvent::Digit {
+        digit: '5',
+        now_ms: 3,
+    };
+    assert!(links.digit(digit).is_none());
+    assert!(links.command_selection_current(&allowed, &ticket, 3));
+
+    assert_eq!(links.close(), ["4000"]);
+    assert!(!links.command_selection_current(&allowed, &ticket, 4));
+    let discarded = links.finish_command_selection(&allowed, &ticket).unwrap();
+    assert_eq!(discarded.len(), 1);
+    assert_eq!(discarded[0].event, digit);
+    assert!(links.begin_command_selection(&allowed, 4).is_none());
 }
 
 #[test]

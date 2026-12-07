@@ -1538,9 +1538,6 @@ impl<A: Send, C: Send> Runtime<A, C> {
             fn start(&mut self) {
                 self.stream.start();
             }
-            fn rewind(&mut self) {
-                self.stream.rewind();
-            }
             fn defer_before_output(&mut self) -> bool {
                 self.stream.defer_before_output()
             }
