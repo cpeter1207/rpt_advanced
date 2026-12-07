@@ -62,6 +62,13 @@ pub(super) unsafe extern "C" fn control(
             (req.command.command, before)
         }
         3 => (100, i64::from(req.keyed)),
+        4 if state
+            .blocked_manual_clear
+            .get()
+            .is_some_and(|path| path.exists()) =>
+        {
+            return -7;
+        }
         4 => (101, 0),
         _ => return -7,
     };
@@ -76,6 +83,11 @@ pub(super) fn exercise(client: &Client<'_>, resource: &str, counters: &Counters)
         .arg(client.pki)
         .arg(client.port.to_string())
         .arg(resource)
+        .arg(
+            counters
+                .blocked_manual_clear
+                .get_or_init(|| client.pki.join("blocked-manual-clear")),
+        )
         .status()
         .unwrap();
     assert!(
@@ -109,6 +121,9 @@ pub(super) fn exercise(client: &Client<'_>, resource: &str, counters: &Counters)
             (abi::URP_AST_COMMAND_WRITE_EEPROM, 0),
             (abi::URP_AST_COMMAND_SAVE_TUNING_EEPROM, 0),
             (abi::URP_AST_COMMAND_READ_EEPROM, 0),
+            (101, 0),
+            (abi::URP_AST_COMMAND_GET_MIXER, 0),
+            (abi::URP_AST_COMMAND_SET_CTCSS_INHIBIT, 1),
             (101, 0),
             (abi::URP_AST_COMMAND_GET_MIXER, 0),
             (100, 1),

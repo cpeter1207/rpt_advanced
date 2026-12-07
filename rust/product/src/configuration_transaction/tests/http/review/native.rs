@@ -1208,6 +1208,7 @@ struct Counters {
     preview_reverse: AtomicBool,
     preview_reversals: std::sync::atomic::AtomicUsize,
     maintenance: Mutex<Vec<(u32, i64)>>,
+    blocked_manual_clear: std::sync::OnceLock<std::path::PathBuf>,
     maintenance_eeprom: Mutex<Option<[u16; 64]>>,
     maintenance_mixers: Mutex<std::collections::BTreeMap<u32, i64>>,
     port: std::sync::Mutex<Option<rpt_advanced_core::config::resources::candidate::ResourceId>>,

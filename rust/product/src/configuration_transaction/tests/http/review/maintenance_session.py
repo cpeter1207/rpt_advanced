@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-binary, keys, listener, port = sys.argv[1:]
+binary, keys, listener, port, blocked_clear = sys.argv[1:]
 keys = Path(keys)
 api = "/api/v1"
 op_port = port.rstrip("/").split("/")[-1]
@@ -128,7 +128,9 @@ for override, status in (
     ({"active": False}, 422),
     ({"expected_active_revision": "previous"}, 409),
 ):
-    request(one, "PUT", lease, status, {"configuration": configuration | override}, create)
+    request(
+        one, "PUT", lease, status, {"configuration": configuration | override}, create
+    )
 request(one, "GET", lease, 404)
 created, _ = request(one, "PUT", lease, 201, body, create)
 assert created["configuration"] == configuration | {"ttl_ms": 30000}
@@ -150,6 +152,62 @@ assert request(one, "GET", lease, 200) == (current, tag)
 cancelled, _ = request(one, "DELETE", lease, 200, conditional=("If-Match", tag))
 assert cancelled["configuration"] == configuration | {"active": False, "ttl_ms": 30000}
 assert request(one, "GET", collection, 200)[0]["_links"]["item"] == []
+
+
+def maintenance_command(lease, **action):
+    return {
+        "configuration": {
+            "submitted": True,
+            "expected_active_revision": revision,
+            "targets": [op_port],
+            "action": {"action": "radio_maintenance", **action},
+            "maintenance_lease": lease,
+        }
+    }
+
+
+def maintenance_outcome(connection, lease, **action):
+    path = op.replace("{request}", str(uuid.uuid4()))
+    command = maintenance_command(lease, **action)
+    receipt = request(connection, "PUT", path, 200, command, create)[0]["receipt"]
+    (outcome,) = receipt["outcomes"]
+    assert outcome["target"] == op_port
+    return outcome
+
+
+# Revoking a lease is immediate even when the radio cannot clear its manual state.
+# A successor may acquire a lease, but its first query must wait for physical cleanup.
+old = template.replace("{lease}", str(uuid.uuid4()))
+successor = template.replace("{lease}", str(uuid.uuid4()))
+request(one, "PUT", old, 201, body, create)
+assert (
+    maintenance_outcome(one, old, operation="set_ctcss_inhibit", enabled=True)[
+        "outcome"
+    ]
+    == "admitted"
+)
+blocked = Path(blocked_clear)
+blocked.touch(exist_ok=False)
+try:
+    assert (
+        maintenance_outcome(one, old, operation="clear_manual")["outcome"]
+        == "indeterminate"
+    )
+    _, tag = request(one, "GET", old, 200)
+    request(one, "DELETE", old, 503, conditional=("If-Match", tag))
+    assert not request(one, "GET", old, 200)[0]["configuration"]["active"]
+    request(two, "PUT", successor, 201, body, create)
+    query = {"operation": "get_mixer", "target": "receive"}
+    assert maintenance_outcome(two, successor, **query)["outcome"] == "rejected"
+finally:
+    blocked.unlink()
+assert maintenance_outcome(two, successor, **query) == {
+    "target": op_port,
+    "outcome": "admitted",
+    "result": {"level": 317},
+}
+_, tag = request(two, "GET", successor, 200)
+request(two, "DELETE", successor, 200, conditional=("If-Match", tag))
 
 for ending in ("expiry", "disconnect", "inactive", "disable"):
     lease = template.replace("{lease}", str(uuid.uuid4()))
@@ -180,19 +238,7 @@ for ending in ("expiry", "disconnect", "inactive", "disable"):
         [{"op": "replace", "path": "/configuration/ttl_ms", "value": 30000}],
         ("If-Match", tag),
     )
-    command = {
-        "configuration": {
-            "submitted": True,
-            "expected_active_revision": revision,
-            "targets": [op_port],
-            "action": {
-                "action": "radio_maintenance",
-                "operation": "transmit",
-                "keyed": True,
-            },
-            "maintenance_lease": lease,
-        }
-    }
+    command = maintenance_command(lease, operation="transmit", keyed=True)
     attempt = op.replace("{request}", str(uuid.uuid4()))
     request(two, "PUT", attempt, 403, command, create)
     assert (
