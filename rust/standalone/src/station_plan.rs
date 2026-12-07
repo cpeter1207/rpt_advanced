@@ -52,23 +52,8 @@ impl StationPlan {
             )
         }
         .ok_or(-2)?;
-        // SAFETY: both checked getters return an immutable table starting with a readable u32 size.
-        let (ownership, physical) = unsafe { (complete(ownership)?, complete(physical)?) };
-        if ownership.abi_version != 1
-            || physical.abi_version != 1
-            || ownership.capability_name.is_null()
-            || physical.capability_name.is_null()
-        {
-            return Err(-2);
-        }
-        // SAFETY: complete sized SDK tables promise terminated process-lifetime strings.
-        if unsafe { CStr::from_ptr(ownership.capability_name) } != c"usbradioplus.station-ownership1"
-            // SAFETY: the physical descriptor is checked under the same contract.
-            || unsafe { CStr::from_ptr(physical.capability_name) } != c"usbradioplus.physical-preparation1"
-            || physical.prepare.is_none() || physical.equal.is_none() || physical.create.is_none() || physical.prepare_update.is_none() || physical.link_prepare.is_none()
-        {
-            return Err(-2);
-        }
+        // SAFETY: both getters return retained immutable provider tables.
+        let (ownership, physical) = unsafe { checked_station_tables(ownership, physical)? };
         let copy = ownership.copy_prepared.ok_or(-2)?;
         let destroy = product.native_configuration_destroy.ok_or(-2)?;
         let visit = product.native_configuration_visit.ok_or(-2)?;
@@ -102,6 +87,41 @@ impl StationPlan {
             destroy,
         })
     }
+}
+
+/// Admit the sized ownership and physical preparation tables before using their callbacks.
+unsafe fn checked_station_tables(
+    ownership: *const abi::UrpStationOwnershipDescriptor,
+    physical: *const abi::UrpPreparationDescriptor,
+) -> Result<
+    (
+        abi::UrpStationOwnershipDescriptor,
+        abi::UrpPreparationDescriptor,
+    ),
+    i32,
+> {
+    // SAFETY: the retained provider tables start with a readable u32 size.
+    let (ownership, physical) = unsafe { (complete(ownership)?, complete(physical)?) };
+    if ownership.abi_version != 1
+        || physical.abi_version != 1
+        || ownership.capability_name.is_null()
+        || physical.capability_name.is_null()
+    {
+        return Err(-2);
+    }
+    // SAFETY: complete sized SDK tables promise terminated process-lifetime strings.
+    if unsafe { CStr::from_ptr(ownership.capability_name) } != c"usbradioplus.station-ownership1"
+        // SAFETY: the physical descriptor is checked under the same contract.
+        || unsafe { CStr::from_ptr(physical.capability_name) } != c"usbradioplus.physical-preparation1"
+        || physical.prepare.is_none()
+        || physical.equal.is_none()
+        || physical.create.is_none()
+        || physical.prepare_update.is_none()
+        || physical.link_prepare.is_none()
+    {
+        return Err(-2);
+    }
+    Ok((ownership, physical))
 }
 
 /// Accept only a complete provider table, after reading its size prefix.

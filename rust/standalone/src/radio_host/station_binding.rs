@@ -410,6 +410,40 @@ mod tests {
                     ops.release_plan.unwrap()(table.context, rejected);
                     assert_eq!(physical_refs(), 0);
                 }
+
+                let ordinary = producer
+                    .get::<unsafe extern "C" fn() -> *const abi::UrpPreparationDescriptor>(
+                        b"usbradioplus_preparation_descriptor\0",
+                    )
+                    .unwrap()();
+                let ordinary_settings = b"{}";
+                let ordinary_args = abi::UrpTypedPreparation {
+                    settings: ordinary_settings.as_ptr(),
+                    settings_length: ordinary_settings.len() as u32,
+                    ..args
+                };
+                let mut ordinary_prepared = ptr::null_mut();
+                assert_eq!(
+                    (*ordinary).prepare.unwrap()(
+                        &ordinary_args,
+                        None,
+                        ptr::null_mut(),
+                        &mut ordinary_prepared,
+                    ),
+                    0
+                );
+                assert!(!ordinary_prepared.is_null());
+                // This is a valid same-provider preparation without explicit physical ownership.
+                let ordinary_request = abi::rptadv_station_request_v1 {
+                    prepared: ordinary_prepared,
+                    ..request
+                };
+                let mut rejected = ptr::dangling_mut();
+                let status = prepare(table.context, &ordinary_request, &mut rejected);
+                product.native_configuration_destroy.unwrap()(ordinary_prepared);
+                assert_eq!(status, abi::URP_AST_INVALID_ARGUMENT);
+                assert!(rejected.is_null());
+                assert_eq!(physical_refs(), 0);
             }
             assert_eq!(ops.prepare.unwrap()(table.context, &request, &mut first), 0);
             request.port_uuid = [39; 16];
