@@ -1767,6 +1767,91 @@ fn gc_resumes_between_removing_a_forgotten_credential_leaf_and_its_index() {
 }
 
 #[test]
+fn gc_retry_during_a_pending_save_checks_survivors_and_working_state() {
+    let (fixture, owner) = fix1_public("confirmed");
+    let (next, next_bytes) = prepared("pending");
+    {
+        let guard = owner.try_edit().unwrap();
+        super::super::maintenance::fix1_orphan(&guard, "orphan");
+        let tx = Transaction::new(&guard, LIMITS);
+        let state = tx
+            .commit(
+                Admission::Save {
+                    state: tx.inspect().unwrap().digest,
+                },
+                &tx.inventory().unwrap(),
+                &next,
+                &[(SITE.parse().unwrap(), &next_bytes)],
+                JOURNAL.parse().unwrap(),
+            )
+            .unwrap();
+        assert!(state.journal.is_some());
+    }
+    drop(owner);
+    let inspect = || command(1, &fix3_request(&fixture), None).unwrap();
+    let collect = |expected: &Value| {
+        let mut request = fix3_request(&fixture);
+        request["expected_state_sha256"] = expected.clone();
+        command(2, &request, None)
+    };
+    let before = inspect()["state_sha256"].clone();
+    let zero = collect(&before).unwrap();
+    assert_eq!(zero["removed"], 0);
+    let receipt = fixture.0.join("maintenance.json");
+    let completed = fs::read(&receipt).unwrap();
+    let rejected = |error| {
+        assert_eq!(collect(&before), Err(error));
+        assert_eq!(inspect()["state_sha256"], before);
+        assert_eq!(fs::read(&receipt).unwrap(), completed);
+    };
+
+    let orphan = format!("objects/{SITE}/orphan.json");
+    let original = fs::read(fixture.0.join(&orphan)).unwrap();
+    fixture.put(&orphan, &prepared("changed").1);
+    rejected(MaintenanceError::Conflict);
+    fixture.put(&orphan, &original);
+
+    let ports = fixture.0.join("working/ports");
+    fs::DirBuilder::new().mode(0o700).create(&ports).unwrap();
+    rejected(MaintenanceError::ExternalEdit);
+    fs::remove_dir(ports).unwrap();
+    assert_eq!(collect(&before).unwrap(), zero);
+
+    let reconcile = |checkpoint: &dyn Fn(Boundary) -> Result<(), TransactionError>| {
+        let owner = WorkingFiles::open(&fixture.0).unwrap();
+        let guard = owner.try_edit().unwrap();
+        Transaction::new(&guard, LIMITS)
+            .with_checkpoint(checkpoint)
+            .reconcile()
+    };
+    let interrupted = reconcile(&|point| {
+        if point == Boundary::Working {
+            Err(TransactionError::DurabilityUnknown)
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(interrupted, Err(TransactionError::DurabilityUnknown));
+    assert_eq!(
+        fs::read(fixture.0.join("working/site/metadata.json")).unwrap(),
+        next_bytes
+    );
+    rejected(MaintenanceError::ExternalEdit);
+    assert_eq!(fs::read(fixture.0.join(&orphan)).unwrap(), original);
+
+    reconcile(&|_| Ok(())).unwrap();
+    let after = inspect()["state_sha256"].clone();
+    assert_ne!(after, before);
+    assert!(collect(&after).unwrap()["removed"].as_u64().unwrap() >= 2);
+    assert!(!fixture.0.join(orphan).exists());
+    assert!(!fixture.0.join("manifests/orphan.json").exists());
+    assert_eq!(
+        fs::read(fixture.0.join("working/site/metadata.json")).unwrap(),
+        next_bytes
+    );
+}
+
+#[test]
 fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
     let (fixture, store) = fix1_public("gc-selected");
     let survivor = format!("objects/{SITE}/unregistered.json");
