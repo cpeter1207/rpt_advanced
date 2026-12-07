@@ -263,6 +263,32 @@ fn wait_echo_step(mut step: impl FnMut() -> i32) -> i32 {
     }
 }
 
+#[test]
+fn managed_echo_without_accounts_confirms_configuration_and_stops_immediately() {
+    unsafe extern "C" fn incoming(_: *const abi::rptadv_incoming_peer_v1, _: *mut c_void) -> i32 {
+        1
+    }
+
+    let mut owner = HostServicesOwner::new(None).unwrap();
+    let control = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
+    owner.context.managed_echo = Some(managed_echo::Frontend::new(control.cast(), incoming, None));
+    let context = owner.descriptor().context;
+    let operations = &managed_echo::OPERATIONS;
+    // SAFETY: the host retains its frontend and control descriptor until after shutdown.
+    unsafe {
+        assert_eq!(operations.begin.unwrap()(context, 0, 1), 0);
+        for phase in [1, 2, 4] {
+            assert_eq!(
+                wait_echo_step(|| operations.step.unwrap()(context, 1, phase)),
+                0,
+                "empty account selection must settle phase {phase}"
+            );
+        }
+        assert_eq!(operations.shutdown.unwrap()(context), 0);
+        assert_eq!(operations.shutdown.unwrap()(context), 0);
+    }
+}
+
 fn check_attach_withdrawal(table: &host_abi::rptadv_host_services_v11, local: &str) {
     use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
