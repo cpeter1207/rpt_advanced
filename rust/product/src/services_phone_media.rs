@@ -292,7 +292,171 @@ pub(crate) enum PrivateSend {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::PhoneClock;
+    use super::*;
+    use crate::link::session::tests::{fixture_phone_provider, peer_table, private_phone_peer_on};
+    use std::cell::Cell;
+
+    thread_local! {
+        static PROVIDER_CASE: Cell<u32> = const { Cell::new(0) };
+        static REFERENCE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    unsafe extern "C" fn reference_ns() -> u64 {
+        REFERENCE.get()
+    }
+
+    unsafe extern "C" fn clock_reader(
+        _: *mut c_void,
+        output: *mut rptadv_private_phone_host::abi::rptadv_media_clock_reader_v1,
+    ) -> i32 {
+        // SAFETY: prepare supplies a complete, writable result for this callback.
+        let output = unsafe { &mut *output };
+        output.clock_kind = 1;
+        output.read_ns = Some(reference_ns);
+        match PROVIDER_CASE.get() {
+            1 => return -1,
+            2 => output.struct_size -= 1,
+            3 => output.abi_version = 2,
+            4 => output.clock_kind = 2,
+            5 => output.reserved = 1,
+            _ => {}
+        }
+        0
+    }
+
+    #[test]
+    fn private_source_requires_a_qualified_clock_and_never_recovers_a_regressed_epoch() {
+        let mut group = *fixture_phone_provider();
+        group.media_clock_reader = Some(clock_reader);
+        let group = Box::leak(Box::new(group));
+        let mut table = peer_table(true, true, true);
+        table.phone_provider = ptr::from_ref(group).cast();
+        // SAFETY: both tables are immutable for this test, and the provider and
+        // its callbacks live for the complete lifetime of all clock readers.
+        let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
+        REFERENCE.set(100);
+        for case in 1..=5 {
+            PROVIDER_CASE.set(case);
+            assert!(matches!(
+                PhoneClock::prepare(services),
+                Err(Error::Admission)
+            ));
+        }
+        PROVIDER_CASE.set(0);
+        REFERENCE.set(0);
+        assert!(matches!(
+            PhoneClock::prepare(services),
+            Err(Error::Admission)
+        ));
+
+        REFERENCE.set(100);
+        let mut clock = PhoneClock::prepare(services).unwrap();
+        REFERENCE.set(120);
+        assert!(matches!(clock.now(), Ok(120)));
+        REFERENCE.set(119);
+        assert!(matches!(clock.now(), Err(Error::Operation)));
+        REFERENCE.set(125);
+        assert!(matches!(clock.now(), Err(Error::Operation)));
+        assert!(matches!(
+            PhoneClock::prepare(services).unwrap().now(),
+            Ok(125)
+        ));
+    }
+
+    #[test]
+    fn invalid_native_source_spans_are_rejected_before_dispatch() {
+        let pcm = [0.25; 4097];
+        let events = Cell::new(0);
+        let mut dispatch = |_: Input<'_>| {
+            events.set(events.get() + 1);
+            1
+        };
+        let mut sink = Sink {
+            dispatch: &mut dispatch,
+            epoch: 1,
+            now: 100,
+            failed: false,
+        };
+        // SAFETY: both the sink and every non-null buffer remain live throughout
+        // the synchronous calls. Invalid records change only the declared metadata.
+        unsafe {
+            for (start, data, count, concealed) in [
+                (0, pcm.as_ptr(), pcm.len(), 0),
+                (0, ptr::null(), 1, 0),
+                (0, pcm.as_ptr(), 1, 2),
+                (u64::MAX, pcm.as_ptr(), 1, 0),
+            ] {
+                let context = ptr::from_mut(&mut sink).cast();
+                assert_eq!(
+                    timed(context, start, data, count, concealed, ptr::null()),
+                    0
+                );
+                assert_eq!(digit(context, u32::from('1')), 1);
+                assert_eq!(events.get(), 0);
+                sink.failed = false;
+            }
+            assert_eq!(gap(ptr::from_mut(&mut sink).cast(), u64::MAX, 1), 0);
+            assert!(sink.failed);
+            sink.failed = false;
+            assert_eq!(digit(ptr::from_mut(&mut sink).cast(), u32::from('Z')), -1);
+            assert!(sink.failed);
+            assert_eq!(events.get(), 0);
+            sink.failed = false;
+            assert_eq!(
+                timed(
+                    ptr::from_mut(&mut sink).cast(),
+                    100,
+                    pcm.as_ptr(),
+                    1,
+                    0,
+                    ptr::null()
+                ),
+                1
+            );
+        }
+        assert_eq!(events.get(), 1);
+    }
+
+    unsafe extern "C" fn source_result(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+        _: *const abi::rptadv_peer_source_sink_v1,
+        _: abi::rptadv_peer_source_text_v1,
+        _: *mut c_void,
+        output: *mut abi::rptadv_peer_source_result_v1,
+    ) -> i32 {
+        // SAFETY: read_private supplies a complete, writable result for this callback.
+        let output = unsafe { &mut *output };
+        match PROVIDER_CASE.get() {
+            1 => return -1,
+            2 => output.struct_size -= 1,
+            3 => output.abi_version += 1,
+            4 => output.progress = 4,
+            5 => output.activity = 1,
+            6 => output.finish_pending = 1,
+            7 => output.represented_node_number = 1,
+            8 => output.state = 4,
+            _ => output.state = 3,
+        }
+        0
+    }
+
+    #[test]
+    fn private_source_validates_provider_results_before_reporting_hangup() {
+        let (mut phone, _) = private_phone_peer_on("1000");
+        phone.services.0.peer_read_source = Some(source_result);
+        let mut dispatch = |_: Input<'_>| panic!("observation must not deliver audio");
+        for case in 1..=8 {
+            PROVIDER_CASE.set(case);
+            assert!(matches!(
+                phone.read_private(&mut dispatch),
+                Err(Error::InvalidFrame)
+            ));
+        }
+        PROVIDER_CASE.set(0);
+        assert!(matches!(phone.read_private(&mut dispatch), Ok(true)));
+    }
 
     unsafe extern "C" fn monotonic_ns() -> u64 {
         let mut timestamp = std::mem::MaybeUninit::<libc::timespec>::uninit();

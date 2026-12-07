@@ -125,6 +125,73 @@ fn ledger_rejects_inconsistent_stored_receipts_and_query_results() {
 }
 
 #[test]
+fn reopened_query_receipt_requires_its_valid_submission_tag_and_action_fields() {
+    let (_root, files) = Store::new();
+    let guard = files.try_edit().unwrap();
+    let boot = BOOT.parse().unwrap();
+    let request = REQUEST.parse().unwrap();
+    let api = Api::new("/review/v1").unwrap();
+    let mut row = receipt(BOOT, REQUEST, Phase::Completed, now().unwrap());
+    let query = json!({"action": "controller_query", "operation": "status"});
+    row["configuration"]["action"] = query.clone();
+    row["outcomes"][TARGET] = json!("admitted");
+    let href = format!("/review/v1/status/ports/{TARGET}/");
+    row["results"][TARGET] = json!({"href": href});
+    let digest = "a".repeat(64);
+    row["submitted_from"] = json!(format!("\"{digest}\""));
+
+    let mut prior = None;
+    let mut install = |row: &Value| {
+        let bytes = serde_json::to_vec(&json!({"format_version": 2, "requests": [row]})).unwrap();
+        guard
+            .replace_operations(prior.as_ref(), &bytes, MAX_BYTES)
+            .unwrap();
+        prior = Some(artifact_sha256(&bytes));
+    };
+    install(&row);
+    let read = || Ledger::read(&guard, boot)?.document(&api, boot, request);
+    let original = read().unwrap();
+    assert_eq!(original["receipt"]["state"], "completed");
+    assert_eq!(original["receipt"]["outcomes"][0]["result"]["href"], href);
+
+    for (description, location, bad_value) in [
+        (
+            "missing opening quote",
+            "/submitted_from",
+            json!(format!("x{digest}\"")),
+        ),
+        (
+            "missing closing quote",
+            "/submitted_from",
+            json!(format!("\"{digest}x")),
+        ),
+        (
+            "nonhex fingerprint",
+            "/submitted_from",
+            json!(format!("\"{}g\"", "a".repeat(63))),
+        ),
+        (
+            "unrecognized configuration field",
+            "/configuration/extra",
+            json!(true),
+        ),
+        (
+            "maintenance lease on a status query",
+            "/configuration/maintenance_lease",
+            json!("/review/v1/radio-maintenance/leases/example/"),
+        ),
+    ] {
+        let mut damaged = row.clone();
+        let (parent, field) = location.rsplit_once('/').unwrap();
+        damaged.pointer_mut(parent).unwrap()[field] = bad_value;
+        install(&damaged);
+        assert!(matches!(read(), Err(Fault::Storage)), "{description}");
+    }
+    install(&row);
+    assert_eq!(read().unwrap(), original);
+}
+
+#[test]
 fn receipt_index_reads_each_boot_scoped_record_in_stable_order() {
     let (_root, store) = Store::new();
     let guard = store.try_edit().unwrap();
