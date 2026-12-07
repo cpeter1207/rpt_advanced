@@ -14,7 +14,7 @@ use std::{
     os::unix::net::UnixListener,
 };
 
-const OWNER: &str = "b9f08fb4-707c-4ae0-bd2f-6490ea38ace1";
+pub(super) const OWNER: &str = "b9f08fb4-707c-4ae0-bd2f-6490ea38ace1";
 const ROLE: &str = "b902bd11-8064-443a-89f7-ddbbc6d7d27f";
 const SCOPED_ROLE: &str = "b902bd11-8064-443a-89f7-ddbbc6d7d280";
 const GROUP: &str = "e81ebfe7-4608-4717-bdad-32a0bfd94f96";
@@ -28,7 +28,7 @@ const ANNOUNCEMENTS: &str = "/api/v1/voice-messaging/announcements/";
 const PIN: &str = "053247";
 const NEW_PIN: &str = "067824";
 
-fn broker(listener: UnixListener, stop: &AtomicBool) {
+pub(super) fn broker(listener: UnixListener, stop: &AtomicBool) {
     let mut revision = 0;
     let mut users = BTreeMap::from([(
         "owner".to_owned(),

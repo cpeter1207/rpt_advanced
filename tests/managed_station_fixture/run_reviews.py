@@ -19,6 +19,7 @@ MAINTENANCE_CASE = "native-maintenance-session"
 CASES = (
     MANAGED_CASE,
     "standalone-private-pending",
+    "standalone-operator-dtmf",
     "standalone-managed-asl-activation",
     "standalone-managed-asl-originate",
     "standalone-managed-asl-permanent",

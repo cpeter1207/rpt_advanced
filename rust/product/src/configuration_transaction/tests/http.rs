@@ -885,18 +885,53 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
     );
     let iface = format!("{site}interface/");
     let child_iface = format!("{port}interface/");
-    write(&iface, json!({"parallel":{"inputs":{"10":"cor"}}}));
-    write(&child_iface, json!({"parallel":{"inputs":{"12":"cor"}}}));
+    let site_signal = format!("{site}rx/signaling/");
     let signal = format!("{port}rx/signaling/");
+    write(&child_iface, json!({"parallel":{"inputs":{"12":"cor"}}}));
+    write(&site_signal, json!({"squelch":{"source":"parallel"}}));
+    let deferred = client.get(&effective(&site_signal)).body;
+    assert_eq!(deferred["effective"]["squelch"]["source"], "parallel");
+    assert!(deferred["effective"]["squelch"].get("pin").is_none());
+    assert!(
+        deferred["meta"]["deferred_relationships"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("pin"))
+    );
+    let inherited = client.get(&effective(&signal)).body;
+    assert_eq!(inherited["effective"]["squelch"]["pin"], json!([12]));
+    assert_eq!(
+        inherited["meta"]["sources"]["/squelch/pin"],
+        json!({"kind":"derived","sources":[{"href":child_iface}]})
+    );
+    write(&site_signal, json!({}));
+    write(
+        &iface,
+        json!({"parallel":{"inputs":{"10":"cor","13":"cor","15":""}}}),
+    );
     write(&signal, json!({"squelch":{"source":"parallel"}}));
     let signal_view = client.get(&effective(&signal));
     assert_eq!(
         signal_view.body["effective"]["squelch"]["pin"],
-        json!([10, 12])
+        json!([10, 12, 13])
     );
     assert_eq!(
         signal_view.body["meta"]["sources"]["/squelch/pin"],
         json!({"kind":"derived","sources":[{"href":iface},{"href":child_iface}]})
+    );
+    write(
+        &signal,
+        json!({"squelch":{"enabled":false,"source":"parallel","pin":[15]}}),
+    );
+    let disabled = client.get(&effective(&signal)).body;
+    assert_eq!(disabled["effective"]["squelch"]["enabled"], false);
+    assert_eq!(disabled["effective"]["squelch"]["pin"], json!([15]));
+    assert_eq!(disabled["meta"]["sources"]["/squelch/pin"]["href"], signal);
+    let unused = client.get(&effective(&child_iface)).body;
+    assert_eq!(unused["effective"]["parallel"]["inputs"]["15"], "");
+    assert_eq!(
+        unused["meta"]["sources"]["/parallel/inputs/15"]["href"],
+        iface
     );
     write(&signal, json!({"squelch":{"source":"parallel","pin":[12]}}));
     let cleared = client.get(&effective(&child_iface));
@@ -907,19 +942,24 @@ fn typed_profiles(client: &Client<'_>, site: &str, port: &str) {
         "cleared connector role provenance"
     );
     let tx = format!("{port}tx/signaling/");
-    for (source, pin, pointer) in [
-        ("radio_interface_gpio", 1, "/gpio/pins/1"),
-        ("parallel", 2, "/parallel/outputs/2"),
+    for (output, pointer, idle) in [
+        (
+            json!({"source":"radio_interface_gpio","pin":[1],"inverted":true}),
+            "/gpio/pins/1",
+            "out1",
+        ),
+        (
+            json!({"source":"parallel","pin":[2]}),
+            "/parallel/outputs/2",
+            "out0",
+        ),
     ] {
         write(
             &tx,
-            json!({"ctcss":{"enabled":true,"source":"external","output":{"source":source,"pin":[pin],"inverted":true}}}),
+            json!({"ctcss":{"enabled":true,"source":"external","output":output}}),
         );
         let wired = client.get(&effective(&child_iface));
-        assert_eq!(
-            wired.body["effective"].pointer(pointer),
-            Some(&json!("out1"))
-        );
+        assert_eq!(wired.body["effective"].pointer(pointer), Some(&json!(idle)));
         assert_eq!(
             wired.body["meta"]["sources"][pointer],
             json!({"kind":"derived","sources":[{"href":tx}]}),

@@ -74,6 +74,26 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
             }}),
         );
     }
+    let status = port.replacen("/configuration/", "/status/", 1);
+    if !transceive {
+        client.ready();
+        for (path, selection) in [
+            ("/api/v1/status/site/", "site=true".to_owned()),
+            (status.as_str(), format!("port={station}")),
+        ] {
+            let scope = client.get(path);
+            assert_eq!(scope.code, 200);
+            assert_eq!(
+                href(&scope.body, "rpt:status-snapshot"),
+                format!("/api/v1/status/snapshot/?{selection}")
+            );
+            assert_eq!(
+                href(&scope.body, "rpt:status-stream"),
+                format!("/api/v1/status/stream/?{selection}")
+            );
+            assert!(scope.body["_links"].get("rpt:webrtc-sessions").is_none());
+        }
+    }
     let enabled = edit(
         &client,
         "PUT",
@@ -83,7 +103,6 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
     let revision = enabled.body["desired_revision"].as_str().unwrap();
     managed_asl::confirmed(&client, revision, station);
 
-    let status = port.replacen("/configuration/", "/status/", 1);
     let discovery = client.get(&status);
     assert_eq!(discovery.code, 200);
     let collection = href(&discovery.body, "rpt:webrtc-sessions");
@@ -114,10 +133,26 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
     assert!(live_status::wait_for(&client, &peers, |doc| !webrtc_peer(
         doc
     )));
-    assert_eq!(
-        browser(&client, "GET", &session, None).body["phase"],
-        "closed"
-    );
+    let closed = browser(&client, "GET", &session, None);
+    assert_eq!(closed.code, 200);
+    assert_eq!(closed.body["phase"], "closed");
+    if !transceive {
+        assert!(closed.body["_links"].get("rpt:close").is_none());
+        let curie = closed.body["_links"]["curies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|link| link["name"] == "rpt" && link["templated"] == true)
+            .unwrap();
+        let template = curie["href"].as_str().unwrap();
+        for relation in ["webrtc-sessions", "close"] {
+            let path = template.replace("{rel}", relation);
+            let description = client.get(&path);
+            assert_eq!(description.code, 200);
+            assert_eq!(description.body["relation"], relation);
+            assert_eq!(href(&description.body, "self"), path);
+        }
+    }
     process.signal("-TERM");
     wait_stopped(&mut process);
     assert!(

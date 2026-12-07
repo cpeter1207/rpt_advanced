@@ -3036,6 +3036,8 @@ pub(super) use phone_positive::positive_phone;
 pub(super) mod managed_asl;
 #[path = "native_managed_echo.rs"]
 pub(super) mod managed_echo;
+#[path = "native_operator_dtmf.rs"]
+pub(super) mod operator_dtmf;
 #[path = "native_private_phone.rs"]
 mod private_phone;
 #[path = "native_managed_webrtc.rs"]
