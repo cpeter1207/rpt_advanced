@@ -54,6 +54,97 @@ fn feedback_binding_requires_public_channel_ack_and_preserves_legacy_ownership()
 }
 
 #[test]
+fn radio_control_rejects_incompatible_records_and_reports_retired_feedback_owner() {
+    type Binding = ffi::rptadv_radio_feedback_binding_v1;
+
+    #[repr(C)]
+    struct ExtendedControl {
+        request: ffi::rptadv_radio_control_v1,
+        extension: u32,
+    }
+
+    unsafe extern "C" fn publish(_: *mut c_void, _: *const ffi::UrpRadioFeedback) {}
+
+    let incompatible: [(&str, fn(&mut Binding)); 5] = [
+        ("outer size", |record| {
+            record.request.struct_size = size_of::<ffi::rptadv_radio_control_v1>() as u32;
+        }),
+        ("reserved field", |record| record.reserved = 1),
+        ("previous acknowledgment", |record| {
+            record.accepted_abi_version = 1;
+        }),
+        ("feedback port size", |record| record.port.struct_size -= 1),
+        ("feedback port version", |record| {
+            record.port.abi_version += 1
+        }),
+    ];
+    reset();
+    let null = ptr::null_mut();
+    // SAFETY: the fixture owns the reservation and lends fully allocated, aligned records.
+    unsafe {
+        let mut radio = null;
+        assert_eq!(radio_open(null, c"usb".as_ptr(), 3, 8, &mut radio), 0);
+        let binding = || {
+            let mut record: Binding = std::mem::zeroed();
+            record.request.struct_size = size_of_val(&record) as u32;
+            record.request.abi_version = 1;
+            record.request.operation = ffi::RPTADV_RADIO_CONTROL_BIND_FEEDBACK;
+            record.port.struct_size = size_of_val(&record.port) as u32;
+            record.port.abi_version = ffi::URP_RADIO_FEEDBACK_ABI_VERSION;
+            record.port.publish = Some(publish);
+            record
+        };
+        for (description, adjust) in incompatible {
+            let mut record = binding();
+            adjust(&mut record);
+            let acknowledgment = record.accepted_abi_version;
+            assert_eq!(
+                radio_control(null, radio, ptr::from_mut(&mut record).cast(), None, null),
+                -1,
+                "{description}"
+            );
+            assert_eq!(record.accepted_abi_version, acknowledgment, "{description}");
+            assert_eq!(host(|state| state.channels), 1, "{description}");
+        }
+
+        let mut extended: ExtendedControl = std::mem::zeroed();
+        extended.request.struct_size = size_of_val(&extended) as u32;
+        extended.request.abi_version = 1;
+        extended.request.operation = 7;
+        extended.request.command.struct_size = size_of_val(&extended.request.command) as u32;
+        extended.request.command.abi_version = 1;
+        extended.request.command.command = ffi::URP_AST_COMMAND_GET_RECEIVE_POLICY;
+        extended.extension = 42;
+        let request = ptr::from_mut(&mut extended).cast();
+        assert_eq!(radio_control(null, radio, request, None, null), -1);
+        assert_eq!(extended.extension, 42);
+        extended.request.struct_size = size_of_val(&extended.request) as u32;
+        assert_eq!(
+            radio_control(null, radio, &mut extended.request, None, null),
+            0
+        );
+
+        let mut record = binding();
+        assert_eq!(
+            radio_control(null, radio, ptr::from_mut(&mut record).cast(), None, null),
+            0
+        );
+        assert_eq!(record.accepted_abi_version, 1);
+        // A declined activation releases the channel while the reservation remains owned.
+        assert_eq!(radio_activate(null, radio, None, null, None, null), -1);
+        assert_eq!(host(|state| state.channels), 0);
+        let mut record = binding();
+        assert_eq!(
+            radio_control(null, radio, ptr::from_mut(&mut record).cast(), None, null),
+            -7
+        );
+        assert_eq!(record.accepted_abi_version, 0);
+        radio_destroy(null, radio);
+    }
+    host(|state| state.clean());
+}
+
+#[test]
 fn remote_host_bridge_preserves_pending_owner_and_requires_acknowledgment() {
     reset();
     let null = ptr::null_mut();
