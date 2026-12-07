@@ -3263,27 +3263,13 @@ fn shared_radio_inputs_borrow_without_claiming_a_second_output_writer() {
     use std::collections::BTreeMap;
 
     let site = ResourceScope::Site(id(1));
-    let output = OutputSettings {
-        name: "lamp".into(),
-        enabled: true,
-        endpoint: Some(SiteEndpoint {
-            backend: SiteBackend::Cm119,
-            device: "fixture-radio".into(),
-            channel: "4".into(),
-        }),
-        interface: None,
-        active_high: false,
-        startup_on: false,
-        safe_on: false,
-        pulse_ms: 100,
-    };
-    let parallel_input = InputSettings {
+    let parallel_contact = |pin: &str| InputSettings {
         name: "contact".into(),
         enabled: true,
         endpoint: Some(SiteEndpoint {
             backend: SiteBackend::Parallel,
             device: "/dev/parport7".into(),
-            channel: "12".into(),
+            channel: pin.into(),
         }),
         interface: None,
         active_high: true,
@@ -3292,63 +3278,124 @@ fn shared_radio_inputs_borrow_without_claiming_a_second_output_writer() {
         on_active: vec![],
         on_inactive: vec![],
     };
-    with_port(
-        &[
-            (
-                true,
-                Kind::Interface,
-                Some(json!({
-                    "audio":{"device_identifier":"fixture-radio","backend":"radio_interface"},
-                    "parallel":{"device":"/dev/parport7"}
-                })),
-            ),
-            (
-                true,
-                Kind::TxSignaling,
-                Some(json!({"ptt":{"source":"parallel","pin":[3]}})),
-            ),
-        ],
-        |candidate| {
-            let mut radio = candidate.resolve_radio_profiles().unwrap();
-            let mut acquisition = BTreeMap::from([(
-                site,
-                ResolvedSiteSettings {
-                    inputs: vec![parallel_input],
-                    outputs: vec![output.clone()],
-                    ..ResolvedSiteSettings::default()
-                },
-            )]);
-            let same_device = |a: &str, b: &str| a == b;
-            let devices = Default::default();
-            radio
-                .borrow_equipment_pins(&mut acquisition, &devices, same_device)
-                .unwrap();
-            let port = radio.port(id(2)).unwrap();
-            assert_eq!(port.interface.gpio.pins[3], GpioMode::High);
-            assert_eq!(port.interface.parallel.inputs[1], ParallelInput::Input);
-            let settings = acquisition.get_mut(&site).unwrap();
-            assert!(settings.inputs[0].endpoint.is_none());
-            assert_eq!(
-                settings.inputs[0].interface.as_ref().unwrap().property,
-                "/parallel/pins/12"
-            );
-            assert!(settings.outputs[0].endpoint.is_none());
-            assert_eq!(
-                settings.outputs[0].interface.as_ref().unwrap().property,
-                "/gpio/pins/4"
-            );
-            settings.outputs.push(OutputSettings {
-                name: "duplicate".into(),
-                ..output
-            });
-            assert!(
+    for (audio_backend, identifier, active_high, expected_gpio) in [
+        (
+            "radio_interface",
+            "fixture-radio",
+            false,
+            Some(GpioMode::High),
+        ),
+        (
+            "radio_interface",
+            "fixture-radio",
+            true,
+            Some(GpioMode::Low),
+        ),
+        ("alsa", "hw:3,0", true, None),
+    ] {
+        let lamp = OutputSettings {
+            name: "lamp".into(),
+            enabled: true,
+            endpoint: Some(SiteEndpoint {
+                backend: SiteBackend::Cm119,
+                device: identifier.into(),
+                channel: "4".into(),
+            }),
+            interface: None,
+            active_high,
+            startup_on: false,
+            safe_on: false,
+            pulse_ms: 100,
+        };
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::Interface,
+                    Some(json!({
+                        "audio":{"device_identifier":identifier,"backend":audio_backend},
+                        "parallel":{"device":"/dev/parport7"}
+                    })),
+                ),
+                (
+                    true,
+                    Kind::RxSignaling,
+                    Some(json!({"squelch":{"source":"parallel","pin":[10]}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ptt":{"source":"parallel","pin":[3]}})),
+                ),
+            ],
+            |candidate| {
+                let mut radio = candidate.resolve_radio_profiles().unwrap();
+                let same_device = |a: &str, b: &str| a == b;
+                let devices = Default::default();
+                let occupied = parallel_contact("10");
+                let mut conflicting = BTreeMap::from([(
+                    site,
+                    ResolvedSiteSettings {
+                        inputs: vec![occupied.clone()],
+                        ..Default::default()
+                    },
+                )]);
+                assert!(
+                    radio
+                        .borrow_equipment_pins(&mut conflicting, &devices, same_device)
+                        .is_err()
+                );
+                assert_eq!(conflicting[&site].inputs, [occupied]);
+
+                let mut acquisition = BTreeMap::from([(
+                    site,
+                    ResolvedSiteSettings {
+                        inputs: vec![parallel_contact("12")],
+                        outputs: vec![lamp.clone()],
+                        ..Default::default()
+                    },
+                )]);
                 radio
                     .borrow_equipment_pins(&mut acquisition, &devices, same_device)
-                    .is_err()
-            );
-            assert!(acquisition[&site].outputs[1].endpoint.is_some());
-        },
-    );
+                    .unwrap();
+                let port = radio.port(id(2)).unwrap();
+                assert_eq!(
+                    port.interface.parallel.inputs[..2],
+                    [ParallelInput::Carrier, ParallelInput::Input]
+                );
+                assert_eq!(
+                    port.interface.gpio.pins[3],
+                    expected_gpio.unwrap_or(GpioMode::Input)
+                );
+
+                let settings = acquisition.get_mut(&site).unwrap();
+                assert!(settings.inputs[0].endpoint.is_none());
+                assert_eq!(
+                    settings.inputs[0].interface.as_ref().unwrap().property,
+                    "/parallel/pins/12"
+                );
+                if expected_gpio.is_some() {
+                    assert!(settings.outputs[0].endpoint.is_none());
+                    assert_eq!(
+                        settings.outputs[0].interface.as_ref().unwrap().property,
+                        "/gpio/pins/4"
+                    );
+                    settings.outputs.push(OutputSettings {
+                        name: "duplicate".into(),
+                        ..lamp
+                    });
+                    assert!(
+                        radio
+                            .borrow_equipment_pins(&mut acquisition, &devices, same_device)
+                            .is_err()
+                    );
+                    assert!(acquisition[&site].outputs[1].endpoint.is_some());
+                } else {
+                    assert_eq!(settings.outputs, [lamp]);
+                }
+            },
+        );
+    }
 }
 
 #[test]
