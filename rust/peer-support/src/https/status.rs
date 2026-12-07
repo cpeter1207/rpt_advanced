@@ -1057,6 +1057,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn meter_only_subscription_sends_fresh_silence_after_the_source_returns() {
+        use futures_util::FutureExt;
+
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
+        let silence = |ms: &str| {
+            reading(
+                "rx",
+                json!({
+                    "quality":"valid", "signal_state":"silence", "peak_dbfs":null,
+                    "freshness_ms":500, "monotonic_ms":ms
+                }),
+            )
+        };
+        publisher.seed_meters([silence("100")]);
+        publisher.meters(&[reading(
+            "rx",
+            json!({
+                "quality":"valid", "signal_state":"audio", "peak_dbfs":-12,
+                "freshness_ms":500, "monotonic_ms":"120"
+            }),
+        )]);
+        let old = stream.next(false).await;
+        let (_, count) = old.encode("boot", 2).expect("audible sample was encodable");
+        let Outgoing::Meters(batch, _) = old else {
+            panic!("expected the pending audible sample");
+        };
+
+        // Product retires the graph while this frame is encoded. A meter-only
+        // reader receives no topology event for the removed source.
+        publisher.invalidate_meters();
+        publisher.meters(&[]);
+        assert!(!stream.admit_meter_chunk(&batch, count));
+        assert!(stream.next(false).now_or_never().is_none());
+
+        // The source returns before the original silent sample's renewal deadline.
+        let returned = silence("140");
+        publisher.meters(std::slice::from_ref(&returned));
+        let current = timeout(Duration::from_secs(1), stream.next(false))
+            .await
+            .expect("a returning silent source needs a fresh observation");
+        let (frame, count) = current.encode("boot", 2).unwrap();
+        let Outgoing::Meters(batch, _) = current else {
+            panic!("expected the new silent sample");
+        };
+        assert!(stream.admit_meter_chunk(&batch, count));
+        let frame: Value = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+        assert_eq!(frame["data"], json!([returned.value.as_ref()]));
+    }
+
+    #[tokio::test]
     async fn empty_batch_retires_pending_measurements() {
         let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
         publisher.meters(&[reading("old", json!({"signal":"old"}))]);
