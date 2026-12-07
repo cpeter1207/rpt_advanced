@@ -24,8 +24,20 @@ fn private_listener_requires_a_native_registration_before_it_accepts_any_call() 
         crate::accounts::Route::new(Arc::new(profile), remote.local_addr().unwrap()).unwrap(),
     );
     let client = IaxClient::open(Path::new(RELEASED_IAX), Path::new(RELEASED_G711)).unwrap();
-    let mut listener =
-        Listener::bind(client, Arc::clone(&route), "127.0.0.1:0".parse().unwrap()).unwrap();
+
+    let competing = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = competing.local_addr().unwrap();
+    assert!(matches!(
+        Listener::bind(client.clone(), Arc::clone(&route), address),
+        Err(IaxError::Bind)
+    ));
+    drop(competing);
+    let mut listener = Listener::bind(client, route, address).unwrap();
+    assert!(matches!(
+        UdpSocket::bind(address),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
+    ));
+
     assert!(listener.registered().is_none());
     // The unrelated UDP socket is not an IAX registrar and can never grant account ownership.
     assert!(listener.register(false, 100).is_err());
