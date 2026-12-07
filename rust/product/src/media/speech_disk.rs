@@ -359,6 +359,51 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_warm_keeps_pcm_in_memory_until_a_later_opus_publication() {
+        use crate::media::{MediaError, NativeMediaPreparer, speech::Key};
+        use rpt_advanced_core::media::SpeechSource;
+        use std::cell::Cell;
+
+        let dir = Scratch::new();
+        let root = dir.0.join("cache");
+        let reader = DiskCache::new(root.clone());
+        let preparer =
+            NativeMediaPreparer::new(Path::new("unused"), Path::new("unused"), 30_000).unwrap();
+        preparer.use_speech_cache_directory(root.clone());
+        let source = SpeechSource {
+            text: "Station ready.".into(),
+            model: dir.0.join("voice.sherpa.onnx"),
+            speed_percent: 100,
+            level_db: 0,
+        };
+        let voice = DiskCache::voice_key(&source.model);
+        let entry = Key::new(voice, 100, &source.text, None);
+        let source_pcm: [f32; 320] =
+            std::array::from_fn(|i| 0.25 * (i as f32 * std::f32::consts::TAU / 32.0).sin());
+        preparer.speech.pcm.insert(entry, clip(&source_pcm));
+
+        assert_eq!(
+            preparer.warm_speech(&source, &|| true),
+            Err(MediaError::Cancelled)
+        );
+        let already_selected = Cell::new(false);
+        // Let the idle owner select the cached PCM, then retire its disk write.
+        assert_eq!(
+            preparer.warm_speech(&source, &|| already_selected.replace(true)),
+            Ok(())
+        );
+        assert!(!root.exists());
+        let retained = preparer.speech.pcm.lookup(entry, 0).unwrap();
+        assert_eq!(retained.samples.as_ref(), &source_pcm);
+
+        preparer.warm_speech(&source, &|| false).unwrap();
+        let reopened = reader.get(key(&source.model, 100, &source.text)).unwrap();
+        assert_eq!(reopened.rate, 16_000);
+        assert_eq!(reopened.samples.len(), source_pcm.len());
+        assert!(reopened.samples.iter().any(|sample| sample.abs() > 0.05));
+    }
+
+    #[test]
     fn separates_model_speed_text_and_voice_artifact_changes() {
         let dir = Scratch::new();
         let cache = DiskCache::new(dir.0.join("cache"));
