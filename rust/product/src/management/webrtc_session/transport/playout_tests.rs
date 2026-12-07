@@ -493,6 +493,94 @@ async fn a_source_gap_discards_a_partial_frame_and_starts_a_new_wire_anchor() {
 }
 
 #[tokio::test]
+async fn playout_drops_expired_and_retired_source_spans_before_resuming() {
+    let (mut station, mut browser, mid) = connected_audio().await;
+    let track = (mid, station.opus_payload(mid).unwrap());
+    let provider = test_provider();
+    let (mut playout, observation) = test_playout(&provider);
+    let clock = Arc::new(SourceClock::new(Instant::now() - Duration::from_secs(1)));
+    clock.restart();
+    let (mut source, egress) = LinkAudioQueue::new(2 * FRAMES, 2).unwrap().into_endpoints();
+    let mut endpoint = Endpoint::for_playout_test(clock.clone(), egress);
+    let now = clock.now_ns();
+    let expired = AudioSpan {
+        generation: 4,
+        burst: 1,
+        source_start: 96_000,
+        stream: clock.stream(),
+        born_ns: Some(now - 300_000_000),
+    };
+    let first = AudioSpan {
+        source_start: expired.source_start + 14_400,
+        born_ns: Some(now),
+        ..expired
+    };
+    assert_eq!(source.write(expired, &[0.8; FRAMES]), 0);
+    assert_eq!(source.write(first, &[0.1; FRAMES]), 0);
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    let first_anchor = observation.lock().unwrap().anchor.clone().unwrap();
+    assert_eq!(first_anchor.source_sample.0, first.source_start);
+
+    // The native callback queued this span before a physical reopen.
+    let retired = AudioSpan {
+        source_start: first.source_start + FRAMES as u64,
+        born_ns: Some(clock.now_ns()),
+        ..first
+    };
+    assert_eq!(source.write(retired, &[0.8; FRAMES]), 0);
+    clock.restart();
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    assert!(observation.lock().unwrap().anchor.is_none());
+    assert!(endpoint.egress.peek_span().is_none());
+
+    let fresh = AudioSpan {
+        source_start: retired.source_start + FRAMES as u64,
+        stream: clock.stream(),
+        born_ns: Some(clock.now_ns()),
+        ..retired
+    };
+    assert_eq!(source.write(fresh, &[0.2; FRAMES]), 0);
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    let fresh_anchor = observation.lock().unwrap().anchor.clone().unwrap();
+    assert_eq!(fresh_anchor.source_sample.0, fresh.source_start);
+    assert_eq!(fresh_anchor.source_generation.0, fresh.stream);
+    assert_eq!(fresh_anchor.ssrc, first_anchor.ssrc);
+    assert!(fresh_anchor.epoch.0 > first_anchor.epoch.0);
+
+    let mut packets = Vec::new();
+    let mut anchors = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while packets.len() < 2 || anchors.len() < 2 {
+            tokio::select! {
+                event = station.next_event() => { event.unwrap(); }
+                event = browser.next_event() => match event.unwrap() {
+                    Event::RtpPacket(packet) => {
+                        assert_eq!(*packet.header.ssrc, fresh_anchor.ssrc);
+                        packets.push((*packet.seq_no, packet.time.numer()));
+                    }
+                    Event::ChannelData(data) => {
+                        let Some(Control::Anchor { reference }) = Control::decode(&data.data) else {
+                            panic!("expected a station playout anchor");
+                        };
+                        anchors.push(reference);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("both fresh packets and their anchors reached the receiving peer");
+    assert_eq!(anchors, [first_anchor, fresh_anchor]);
+    assert_eq!(packets.len(), 2);
+    assert_eq!(packets[1].0, packets[0].0 + 1);
+    assert_eq!(
+        packets[1].1 - packets[0].1,
+        fresh.source_start - first.source_start
+    );
+}
+
+#[tokio::test]
 async fn hot_station_mix_keeps_both_tones_below_clip_and_a_fresh_solo_run_at_unity() {
     const PACKETS: usize = 22; // Warm the 400 ms meter window and cover the final codec lookahead.
     const VOICE: f64 = 0.9375;
