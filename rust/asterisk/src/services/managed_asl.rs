@@ -329,6 +329,7 @@ unsafe extern "C" fn originate(
 /// Match a PBX process-owned UDP socket and check an IAX2 PONG on that exact address.
 /// The driver retains its fd and its global bind configuration.
 pub(super) fn bound_endpoint(port: NonZeroU16) -> bool {
+    use std::io::ErrorKind;
     use std::net::{Ipv4Addr, UdpSocket};
     fn sockets() -> BTreeSet<String> {
         std::fs::read_dir("/proc/self/fd")
@@ -385,18 +386,32 @@ pub(super) fn bound_endpoint(port: NonZeroU16) -> bool {
         poke[4..8].copy_from_slice(&(local.port() as u32).to_be_bytes());
         poke[10] = 6;
         poke[11] = 30;
-        if !matches!(socket.send(&poke), Ok(12)) {
-            continue;
-        }
         let mut reply = [0u8; 512];
-        if socket.recv(&mut reply).is_ok_and(|n| n >= 12)
-            && reply[0] & 0x80 != 0
-            && (u16::from_be_bytes([reply[2], reply[3]]) & 0x7fff) == number
-            && reply[4..8] == poke[4..8]
-            && reply[10..12] == [6, 3]
-        {
-            // chan_iax2 answers POKE without allocating a call number.
-            return sockets().contains(inode);
+        // Asterisk's UDP worker can miss one readiness probe while starting.
+        // Retransmit only on silence and keep the same reply correlation.
+        for _ in 0..2 {
+            if !matches!(socket.send(&poke), Ok(12)) {
+                break;
+            }
+            let received = match socket.recv(&mut reply) {
+                Ok(n) => n,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if received >= 12
+                && reply[0] & 0x80 != 0
+                && (u16::from_be_bytes([reply[2], reply[3]]) & 0x7fff) == number
+                && reply[4..8] == poke[4..8]
+                && reply[10..12] == [6, 3]
+            {
+                // chan_iax2 answers POKE without allocating a call number.
+                return sockets().contains(inode);
+            }
+            break;
         }
     }
     false
@@ -463,6 +478,23 @@ mod policy_tests {
                 responder.join().unwrap();
             });
         }
+    }
+
+    #[test]
+    fn local_iax_listener_can_answer_a_retransmitted_readiness_probe() {
+        let listener = loopback_listener();
+        let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+        std::thread::scope(|scope| {
+            let responder = scope.spawn(|| {
+                answer_probe(&listener, ProbeReply::NoReply);
+                answer_probe(&listener, ProbeReply::Pong);
+            });
+            assert!(
+                bound_endpoint(port),
+                "a lost readiness probe must be retried"
+            );
+            responder.join().unwrap();
+        });
     }
 
     #[test]
@@ -547,7 +579,12 @@ mod policy_tests {
         };
         let apply = |token, listener: &UdpSocket, reply| {
             std::thread::scope(|scope| {
-                let responder = scope.spawn(|| answer_probe(listener, reply));
+                let responder = scope.spawn(|| {
+                    answer_probe(listener, reply);
+                    if matches!(reply, ProbeReply::NoReply) {
+                        answer_probe(listener, reply);
+                    }
+                });
                 let result = finish(token, 1);
                 responder.join().unwrap();
                 result
