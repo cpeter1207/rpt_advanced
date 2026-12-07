@@ -1219,6 +1219,8 @@ fn composition_runtime_recurring_id_resolves_at_each_attempt() {
 
 #[test]
 fn composition_runtime_command_waits_for_source_unkey_and_uses_configured_audience() {
+    use crate::link::{PeerIdentity, PeerSignals};
+
     let messages = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = station_fixture::start(
@@ -1228,7 +1230,11 @@ fn composition_runtime_command_waits_for_source_unkey_and_uses_configured_audien
                 PORT,
                 ResourceKind::Message,
                 "time",
-                json!({"content": "{ site-time }", "bindings": {"time": "time"}, "dtmf_id": "1"}),
+                json!({
+                    "content": "{ site-time } from { $protocol }",
+                    "bindings": {"time": "time", "protocol": "event.peer.protocol"},
+                    "dtmf_id": "1"
+                }),
             )],
         ),
         &CapturingMedia(messages.clone()),
@@ -1237,7 +1243,18 @@ fn composition_runtime_command_waits_for_source_unkey_and_uses_configured_audien
         clock(),
     )
     .unwrap();
-    let peer = crate::link::PeerSignals::new();
+    let remote = "3002000";
+    runtime.incoming(PORT, remote, true).unwrap();
+    let peer = PeerSignals::new();
+    runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .attach_ingress(
+            PeerIdentity::from_operator(remote).unwrap(),
+            peer.reply_target(),
+        )
+        .unwrap();
     peer.set_radio_keyed(true);
     runtime
         .queue_message(PORT, "1", Some(peer.reply_target()))
@@ -1260,10 +1277,9 @@ fn composition_runtime_command_waits_for_source_unkey_and_uses_configured_audien
         .controller
         .process_audio(false, false, &[], &mut audio);
     runtime.prepare_messages(clock());
-    assert_eq!(
-        *messages.lock().unwrap(),
-        ["The time is \u{2067}nine\u{2063}oh\u{2063}seven\u{2063}AM\u{2069}."]
-    );
+    let rendered = messages.lock().unwrap().join(" ");
+    assert!(rendered.contains("nine\u{2063}oh\u{2063}seven\u{2063}AM"));
+    assert!(rendered.contains("echolink"));
     generation.transmit().controller.process_audio_with_parrot(
         false,
         false,
@@ -1281,8 +1297,10 @@ fn composition_runtime_command_waits_for_source_unkey_and_uses_configured_audien
     );
     assert!(audio.contains(&0.25));
     assert!(replies.iter().all(|sample| sample.sample == 0.0));
-    let other = crate::link::PeerSignals::new();
+    let other = PeerSignals::new();
     peer.end();
+    runtime.node(PORT).unwrap().links().ended(remote);
+    runtime.peer_detached(PORT, remote, 0);
     assert_eq!(
         runtime.queue_message(PORT, "1", Some(peer.reply_target())),
         Err(RuntimeError::Rejected)
@@ -8409,6 +8427,86 @@ fn registered_receiver_holds_symbols_until_its_verified_target_selection_complet
     links.ended("2000");
     runtime.peer_detached(PORT, "2000", at.now_ms);
     assert!(runtime.stop(at.now_ms));
+}
+
+#[test]
+fn expired_receiver_macro_lookup_cannot_reserve_the_collector_again() {
+    use crate::{
+        command_language::MacroOutcome,
+        runtime::{dtmf::DigitEvent, links::LinkEffect},
+    };
+
+    let mut runtime = command_runtime(
+        json!({
+            "macro_limits": {"timing": {"max_duration_ms": 50}},
+            "mappings": {"route": {
+                "command": "A",
+                "action": "call_macro",
+                "macro": "select-peer",
+                "protected": false
+            }}
+        }),
+        &[(
+            "macro",
+            "select-peer",
+            json!({"actions":[{"action":"select_command_target","parameter":"2000"}]}),
+        )],
+    );
+    runtime.incoming(PORT, "2000", true).unwrap();
+    let start = 1000;
+    let deadline = start + 50;
+    let at = |now_ms| RuntimeClock { now_ms, ..clock() };
+    let LinkEffect::CommandQueued(response) =
+        enter_mapping(&mut runtime, PORT, None, "A#", start).unwrap()
+    else {
+        panic!("receiver macro did not queue");
+    };
+    let (effect, receipt) = runtime.advance_commands(PORT, at(start)).unwrap().unwrap();
+    let (LinkEffect::VerifyCommandTarget(request), _) = effect.into_response() else {
+        panic!("expected deferred target verification");
+    };
+    let ticket = runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .begin_command_selection(&request, start + 1)
+        .unwrap();
+    let symbol = DigitEvent::Digit {
+        digit: '5',
+        now_ms: start + 2,
+    };
+    assert!(runtime.digit(PORT, symbol).is_none());
+
+    let links = runtime.node(PORT).unwrap().links();
+    assert!(links.command_selection_current(&request, &ticket, deadline));
+    assert!(!links.command_selection_current(&request, &ticket, deadline + 1));
+    let held = links.finish_command_selection(&request, &ticket).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].event, symbol);
+    assert!(
+        links
+            .begin_command_selection(&request, deadline + 1)
+            .is_none()
+    );
+
+    drop(receipt);
+    assert!(
+        runtime
+            .advance_commands(PORT, at(deadline + 1))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(response.outcome(), Some(MacroOutcome::Limit));
+    assert!(matches!(
+        enter_mapping(&mut runtime, PORT, None, "*70#", deadline + 2)
+            .unwrap()
+            .into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, None), true)
+    ));
+
+    runtime.node(PORT).unwrap().links().ended("2000");
+    runtime.peer_detached(PORT, "2000", deadline + 3);
+    assert!(runtime.stop(deadline + 3));
 }
 
 #[test]

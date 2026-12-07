@@ -584,6 +584,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     }),
                 ) {
                     Ok(effect) => {
+                        let node = self.node(local).expect("same serialized port");
                         let response = match &effect {
                             LinkEffect::OperatorResponse(response) => response.as_ref(),
                             effect => effect,
@@ -598,7 +599,6 @@ impl<A: Send, C: Send> Runtime<A, C> {
                                     None
                                 )
                             )
-                            && let Some(node) = self.node(local)
                             && let Ok((forms, _)) = super::render::direct_status(
                                 node.links.manager(),
                                 &node.control.catalog,
@@ -608,11 +608,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                         }
                         let receipt = Arc::new(AtomicU8::new(0));
                         p.receipt = Some(receipt.clone());
-                        self.node(local)
-                            .expect("same serialized port")
-                            .programs
-                            .queue
-                            .push_front(p);
+                        node.programs.queue.push_front(p);
                         Ok(Some((effect, CommandReceipt(receipt))))
                     }
                     Err(_) => {

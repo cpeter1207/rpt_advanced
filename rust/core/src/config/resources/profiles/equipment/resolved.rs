@@ -42,9 +42,9 @@ impl ScopedEquipment {
                 let Some(authored) = leaf(&self.local[&b.id], path) else {
                     return false;
                 };
+                // Normalized floating-point values may have been authored as integers.
                 authored == value
                     || ((value.is_f64() || authored.is_f64())
-                        && value.as_f64().is_some()
                         && authored.as_f64() == value.as_f64())
             })
             .copied()

@@ -592,6 +592,39 @@ mod tests {
         MessageCatalog::from_sources("en-US", super::super::ENGLISH, None)?
             .project_locales(&lang.parse().unwrap(), defs)
     }
+
+    #[test]
+    fn french_unit_suffix_keeps_silent_morse_and_uses_english_speech() {
+        let french = r#"
+-implicit-unit = { "" }
+-frequency-suffix = { -implicit-unit }
+remote-unit =
+    .morse = { $units ->
+        [1] { -frequency-suffix }
+        [2] MW
+       *[other] { "" }
+    }
+"#;
+        let text = "{ $units ->\n [1] Hz\n [2] mW\n *[other] { \"\" }\n}";
+        let definitions =
+            BTreeMap::from([("remote-unit".into(), localized(&[("fr", "text", text)]))]);
+        let installed =
+            MessageCatalog::from_sources("fr", super::super::ENGLISH, Some(french)).unwrap();
+        let (catalog, _) = installed
+            .project_locales(&"fr".parse().unwrap(), &definitions)
+            .unwrap();
+
+        for (units, text, speech, morse) in
+            [(1.0, "Hz", "hertz", ""), (2.0, "mW", "milliwatts", "MW")]
+        {
+            let args = BTreeMap::from([("units".into(), MessageArgument::Number(units))]);
+            let forms = catalog.format_named("remote-unit", &args).unwrap();
+            assert_eq!(forms.text, text);
+            assert_eq!(forms.tts, speech);
+            assert_eq!(forms.morse, morse);
+        }
+    }
+
     #[test]
     fn review35_morse_fallback_checks_english_and_optional_independently() {
         for (english, french, safe) in [("OK", "你好", true), ("你好", "OK", false)] {
@@ -1288,10 +1321,6 @@ impl MessageCatalog {
         spoken: bool,
         english_only: bool,
     ) -> Result<super::MessageForms, CatalogError> {
-        let Some(ast::Entry::Message(message)) = fragment.resource.get_entry(0) else {
-            return Err(CatalogError::InvalidMessage);
-        };
-        let pattern = message.value.as_ref().ok_or(CatalogError::InvalidMessage)?;
         self.format_candidates(
             english_only,
             |_| super::MAX_MESSAGE_BYTES,
@@ -1305,9 +1334,7 @@ impl MessageCatalog {
                     attribute,
                 );
                 let bundle = &layer.bundle;
-                if !fragment.languages.contains(bundle.locales.first()?) {
-                    return None;
-                }
+                let pattern = fragment.pattern_for(bundle.locales.first()?)?;
                 super::format_candidate_pattern(
                     bundle,
                     pattern,
