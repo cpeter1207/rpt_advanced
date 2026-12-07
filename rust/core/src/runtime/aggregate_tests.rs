@@ -2768,21 +2768,40 @@ fn peer_set_publication_preserves_live_controller_and_does_not_force_past_a_haza
     assert!(runtime.stop(1004));
 }
 
-struct PendingStream;
-impl crate::audio::PcmStreamReader for PendingStream {
-    fn render(&mut self, _: &mut [f32]) -> crate::audio::PcmRead {
-        crate::audio::PcmRead::Pending
+#[derive(Default)]
+struct StreamingProbe {
+    drops: AtomicUsize,
+    registrations: AtomicUsize,
+    deferrals: AtomicUsize,
+    ready: AtomicBool,
+}
+
+struct ProbeStream(Arc<StreamingProbe>);
+impl crate::audio::PcmStreamReader for ProbeStream {
+    fn render(&mut self, output: &mut [f32]) -> crate::audio::PcmRead {
+        if self.0.ready.load(Ordering::Acquire) {
+            output[0] = 0.25;
+            crate::audio::PcmRead::FinalSamples(1)
+        } else {
+            crate::audio::PcmRead::Pending
+        }
+    }
+
+    fn defer_before_output(&mut self) -> bool {
+        self.0.deferrals.fetch_add(1, Ordering::Relaxed);
+        false
     }
 }
 
-struct StreamingStation(Arc<AtomicUsize>);
+struct StreamingStation(Arc<StreamingProbe>);
 impl StationMediaSession for StreamingStation {
     fn register_program(
         &mut self,
         _: crate::media::MediaProgram,
         _: bool,
     ) -> Result<Box<dyn crate::audio::PcmStreamReader>, MediaError> {
-        Ok(Box::new(PendingStream))
+        self.0.registrations.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(ProbeStream(Arc::clone(&self.0))))
     }
 
     fn start(&mut self) -> Result<(), MediaError> {
@@ -2791,11 +2810,11 @@ impl StationMediaSession for StreamingStation {
 }
 impl Drop for StreamingStation {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.0.drops.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-struct StreamingMedia(Arc<AtomicUsize>);
+struct StreamingMedia(Arc<StreamingProbe>);
 impl NativeFilePreparer for StreamingMedia {
     fn file(&self, _: &FileRequest<'_>) -> Result<PreparedAudio, MediaError> {
         Err(MediaError::Unavailable)
@@ -2814,8 +2833,8 @@ impl NativeMediaPreparer for StreamingMedia {
 
 #[test]
 fn adapter_replacement_keeps_stream_producer_with_live_controller() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let media = StreamingMedia(Arc::clone(&drops));
+    let probe = Arc::new(StreamingProbe::default());
+    let media = StreamingMedia(Arc::clone(&probe));
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = station_fixture::start(
         station_fixture::configuration(
@@ -2833,7 +2852,7 @@ fn adapter_replacement_keeps_stream_producer_with_live_controller() {
         clock(),
     )
     .unwrap();
-    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert_eq!(probe.drops.load(Ordering::Relaxed), 0);
 
     let settings = runtime.settings(PORT).unwrap().clone();
     assert_eq!(
@@ -2843,9 +2862,108 @@ fn adapter_replacement_keeps_stream_producer_with_live_controller() {
 
     assert!(runtime.detached(PORT, 1));
     runtime.reclaim();
-    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert_eq!(probe.drops.load(Ordering::Relaxed), 0);
     assert!(runtime.stop(1002));
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.drops.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn phone_failure_feedback_waits_for_capacity_and_resumes_after_site_inhibit() {
+    use crate::{controller::TelemetryPhase, site::SiteCommand};
+
+    let probe = Arc::new(StreamingProbe::default());
+    let media = StreamingMedia(Arc::clone(&probe));
+    let mut runtime = station_fixture::start(
+        station_fixture::single_port(true),
+        &media,
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        clock(),
+    )
+    .unwrap();
+    let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+    let mut render = |audio: &mut [f32]| {
+        tx.acquire()
+            .unwrap()
+            .state()
+            .controller
+            .process_audio(false, false, &[], audio)
+    };
+
+    for remote in ["2000", "2001", "2002", "2003"] {
+        runtime.queue_link_event(PORT, remote, true).unwrap();
+    }
+    let registrations = probe.registrations.load(Ordering::Relaxed);
+    assert_eq!(
+        runtime.queue_phone_dial_failure(PORT, 486, || true),
+        Err(RuntimeError::Busy)
+    );
+    assert_eq!(probe.registrations.load(Ordering::Relaxed), registrations);
+
+    probe.ready.store(true, Ordering::Release);
+    let mut notices = [0.0; 12_032];
+    render(&mut notices);
+    assert_eq!(notices.iter().filter(|&&sample| sample != 0.0).count(), 4);
+    runtime.node(PORT).unwrap().drain_telemetry_observations();
+
+    probe.ready.store(false, Ordering::Release);
+    runtime
+        .queue_phone_dial_failure(PORT, 486, || true)
+        .unwrap();
+    assert_eq!(
+        probe.registrations.load(Ordering::Relaxed),
+        registrations + 1
+    );
+    let mut pending = [0.0; 1];
+    render(&mut pending);
+    assert_eq!(pending, [0.0]);
+    let (queued, lost, _) = runtime.node(PORT).unwrap().drain_telemetry_observations();
+    assert!(!lost);
+    let [queued] = queued.as_slice() else {
+        panic!("one queued telephone response: {queued:?}");
+    };
+    assert_eq!(queued.phase, TelemetryPhase::Queued);
+
+    runtime
+        .equipment_command(PORT, SiteCommand::Inhibit(true), 0)
+        .unwrap();
+    runtime.advance_equipment(PORT, 0, &Default::default(), &Default::default());
+    probe.ready.store(true, Ordering::Release);
+    let defer_count = probe.deferrals.load(Ordering::Relaxed);
+    let mut withheld = [0.0; 48];
+    assert!(!render(&mut withheld));
+    assert_eq!(withheld, [0.0; 48]);
+    assert!(probe.deferrals.load(Ordering::Relaxed) > defer_count);
+    assert!(
+        runtime
+            .node(PORT)
+            .unwrap()
+            .drain_telemetry_observations()
+            .0
+            .is_empty()
+    );
+
+    runtime
+        .equipment_command(PORT, SiteCommand::Inhibit(false), 0)
+        .unwrap();
+    runtime.advance_equipment(PORT, 0, &Default::default(), &Default::default());
+    let mut resumed = [0.0];
+    assert!(render(&mut resumed));
+    assert_eq!(resumed, [0.25]);
+    let mut drained = [0.0; 48];
+    render(&mut drained);
+    assert_eq!(drained, [0.0; 48]);
+    let (played, lost, _) = runtime.node(PORT).unwrap().drain_telemetry_observations();
+    assert!(!lost);
+    let [started, finished] = played.as_slice() else {
+        panic!("one completed telephone response: {played:?}");
+    };
+    assert_eq!(started.id, queued.id);
+    assert_eq!(started.phase, TelemetryPhase::Started);
+    assert_eq!(started.display_text(), Some("The line is busy."));
+    assert_eq!(finished.id, queued.id);
+    assert_eq!(finished.phase, TelemetryPhase::Finished);
+    assert!(runtime.stop(0));
 }
 
 #[test]
