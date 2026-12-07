@@ -1517,6 +1517,86 @@ fn peer_remote_selection_and_disconnect_use_the_exact_collector() {
 }
 
 #[test]
+fn mapped_inputs_keep_distinct_ingress_and_redact_the_collected_symbols() {
+    use crate::{
+        command_language::CommandLanguage,
+        config::resources::{PortKey, candidate::ResourceScope},
+        link::PeerSignals,
+        runtime::dtmf::{CommandProfile, MappedInput},
+        station_fixture::PORT,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut links = links();
+    let owner = ResourceScope::Port(PORT.parse().unwrap());
+    let profile = |inactivity_timeout_ms| {
+        Arc::new(CommandProfile {
+            owner,
+            public_key: PortKey::new("station"),
+            network_node: Some("524950".into()),
+            route_generation: None,
+            language: Arc::new(
+                CommandLanguage::resolve(
+                    &json!({}),
+                    &json!({
+                        "inactivity_timeout_ms": inactivity_timeout_ms,
+                        "mappings":{
+                            "status":{"command":"AABC","action":"link_status","protected":false},
+                            "last":{"command":"AABD","action":"last_keyed","protected":false}
+                        }
+                    }),
+                )
+                .unwrap(),
+            ),
+        })
+    };
+    links.install_profile(profile(3000), 1);
+    let local = |links: &mut NodeLinkControl, symbols: &str, now_ms| -> MappedInput {
+        for digit in symbols.chars() {
+            assert!(links.digit(DigitEvent::Digit { digit, now_ms }).is_none());
+        }
+        let Some(DigitOutcome::Mapped(input)) = links.digit(DigitEvent::Unkey { now_ms }) else {
+            panic!("collected receiver command");
+        };
+        assert!(input.local_receiver());
+        input
+    };
+    let first = local(&mut links, "AABC", 10);
+    assert_eq!(first, local(&mut links, "AABC", 20));
+    assert_ne!(first, local(&mut links, "AABD", 30));
+
+    let peer = |links: &mut NodeLinkControl, node: &str, now_ms| -> MappedInput {
+        links.accept(node, true).unwrap();
+        let reply = PeerSignals::new().reply_target();
+        links
+            .attach_ingress(PeerIdentity::from_operator(node).unwrap(), reply.clone())
+            .unwrap();
+        for digit in "AABC".chars() {
+            assert!(
+                links
+                    .peer_digit(node, digit, now_ms, reply.clone())
+                    .is_none()
+            );
+        }
+        let Some(DigitOutcome::Mapped(input)) = links.peer_digit(node, '#', now_ms, reply) else {
+            panic!("collected peer command");
+        };
+        assert!(!input.local_receiver());
+        input
+    };
+    let second = peer(&mut links, "2000", 40);
+    assert_ne!(first, second);
+    assert_ne!(second, peer(&mut links, "3000", 50));
+    let diagnostic = format!("{second:?}");
+    assert!(diagnostic.contains("MappedInput") && diagnostic.contains(PORT));
+    assert!(!diagnostic.contains("AABC"));
+
+    links.install_profile(profile(2500), 2);
+    assert_ne!(first, local(&mut links, "AABC", 60));
+}
+
+#[test]
 fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
     use crate::link::PeerSignals;
 

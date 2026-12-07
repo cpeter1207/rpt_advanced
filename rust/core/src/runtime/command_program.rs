@@ -910,6 +910,120 @@ mod tests {
     }
 
     #[test]
+    fn receiver_command_cues_only_local_notice_while_embedded_digits_wait() {
+        use crate::{
+            runtime::dtmf::DigitOutcome,
+            schedule::{CivilTime, Weekday},
+        };
+
+        for (destination, on_air) in [("local", true), ("peers", false)] {
+            let mut runtime = command_runtime(
+                json!({
+                    "inactivity_timeout_ms": 1500,
+                    "mappings":{"notice":{"command":"A","action":"call_macro","macro":"notice","protected":false}}
+                }),
+                &[(
+                    "macro",
+                    "notice",
+                    json!({"actions":[
+                        {"action":"rx_mute_toggle","target":"port"},
+                        {"action":"execute_dtmf","digits":"B"},
+                        {"action":"message","message":"Control update.","destination":destination}
+                    ]}),
+                )],
+            );
+            runtime.incoming(PORT, "2000", true).unwrap();
+            let start = RuntimeClock {
+                civil: Some((
+                    CivilTime::new(2026, 9, 15, Weekday::Tuesday, 9, 7).unwrap(),
+                    0,
+                )),
+                ..clock()
+            };
+            let elapsed = |delta| RuntimeClock {
+                now_ms: start.now_ms + delta,
+                ..start
+            };
+            assert!(
+                runtime
+                    .digit(
+                        PORT,
+                        DigitEvent::Digit {
+                            digit: 'A',
+                            now_ms: start.now_ms
+                        },
+                    )
+                    .is_none()
+            );
+            let Some(DigitOutcome::Mapped(command)) = runtime.digit(
+                PORT,
+                DigitEvent::Unkey {
+                    now_ms: start.now_ms,
+                },
+            ) else {
+                panic!("receiver macro");
+            };
+            let LinkEffect::CommandQueued(completion) =
+                runtime.dispatch_mapping(PORT, command, start).unwrap()
+            else {
+                panic!("queued receiver macro");
+            };
+            let Some((LinkEffect::None, admission)) =
+                runtime.advance_commands(PORT, start).unwrap()
+            else {
+                panic!("silent receive mute");
+            };
+            admission.settle(true);
+            assert!(runtime.advance_commands(PORT, start).unwrap().is_none());
+            assert_eq!(completion.outcome(), None);
+
+            let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+            let mut render = |pcm: &mut [f32]| {
+                let keyed =
+                    tx.acquire()
+                        .unwrap()
+                        .state()
+                        .controller
+                        .process_audio(false, false, &[], pcm);
+                let audible = pcm.iter().any(|&sample| sample != 0.0);
+                assert_eq!((keyed, audible), (on_air, on_air), "{destination}");
+            };
+            render(&mut [0.0; 52_800]);
+            assert!(
+                runtime
+                    .advance_commands(PORT, elapsed(1499))
+                    .unwrap()
+                    .is_none()
+            );
+
+            let Some((LinkEffect::None, admission)) =
+                runtime.advance_commands(PORT, elapsed(1500)).unwrap()
+            else {
+                panic!("the notice is queued after unmapped digits expire");
+            };
+            admission.settle(true);
+            assert!(
+                runtime
+                    .advance_commands(PORT, elapsed(1500))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(completion.outcome(), Some(MacroOutcome::Completed));
+            render(&mut [0.0; 960]);
+            let (events, lost, _) = runtime.node(PORT).unwrap().drain_telemetry_observations();
+            assert!(!lost);
+            assert!(events.iter().any(|event| {
+                event.audience == destination
+                    && event.phase == crate::controller::TelemetryPhase::Started
+            }));
+
+            runtime.node(PORT).unwrap().links().ended("2000");
+            runtime.peer_detached(PORT, "2000", elapsed(1500).now_ms);
+            assert!(runtime.stop(elapsed(1500).now_ms));
+        }
+    }
+
+    #[test]
     fn unterminated_unmapped_injected_digits_release_the_program_at_inactivity() {
         let mut runtime = command_runtime(json!({"inactivity_timeout_ms":17}), &[]);
         let typed =
