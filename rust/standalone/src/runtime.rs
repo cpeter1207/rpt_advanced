@@ -558,7 +558,7 @@ mod tests {
                         )
                     };
                     let pcm = [0.25_f32; 160];
-                    let mut bytes = [0u8; 160];
+                    let mut bytes = [0xa5u8; 160];
                     let input = (pcm.as_ptr(), pcm.len());
                     let output = (bytes.as_mut_ptr(), bytes.len());
                     let mut encoded: abi::rptadv_codec_encode_result_v1 = std::mem::zeroed();
@@ -581,8 +581,42 @@ mod tests {
                     );
                     assert_eq!(encoded.encoded_bytes, usize::MAX);
                     assert_eq!(table.peer_reset_encoder.unwrap()(table.context, peer), 0);
+
+                    // The common codec's released OutputFull status does not consume PCM.
+                    const OUTPUT_FULL: i32 = 2;
+                    assert_eq!(
+                        prepare(input, (bytes.as_mut_ptr(), bytes.len() - 1), &mut encoded),
+                        OUTPUT_FULL
+                    );
+                    assert_eq!(encoded.status, OUTPUT_FULL as u32);
+                    assert_eq!(encoded.required_capacity, bytes.len());
+                    assert_eq!((encoded.consumed_frames, encoded.encoded_bytes), (0, 0));
+                    assert_eq!(bytes, [0xa5; 160]);
+
+                    let output = (bytes.as_mut_ptr(), bytes.len());
                     assert_eq!(prepare(input, output, &mut encoded), 0);
                     assert_eq!(encoded.encoded_bytes, bytes.len());
+                    assert_eq!(encoded.consumed_frames, pcm.len());
+                    assert_eq!(encoded.source_start_frames, 0);
+                    assert_eq!((encoded.source_frames, encoded.packet_frames), (160, 160));
+
+                    let send = (*table.phone_provider).send_prepared_timed.unwrap();
+                    // An already-expired deadline prevents any native socket write.
+                    let submit_expired = |count, frames| {
+                        send(table.context, peer, bytes.as_ptr(), count, frames, 0, 0)
+                    };
+                    assert_eq!(
+                        submit_expired(encoded.encoded_bytes, encoded.packet_frames),
+                        2
+                    );
+                    assert_eq!(
+                        submit_expired(encoded.encoded_bytes, encoded.packet_frames - 1),
+                        -1
+                    );
+                    assert_eq!(
+                        submit_expired(encoded.encoded_bytes - 1, encoded.packet_frames),
+                        -1
+                    );
                     peer_info(table.context, peer, info.cast())
                 },
                 table.peer_destroy.unwrap(),
