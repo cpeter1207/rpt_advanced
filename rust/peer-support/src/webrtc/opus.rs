@@ -242,6 +242,26 @@ mod tests {
 
         let mut pcm = vec![0.0; RECEIVE_FRAMES];
         let mut origins = [DecodeSpan::default(); 48];
+        assert!(matches!(
+            decoder.decode(&[], &mut pcm, &mut origins),
+            Err(DecodeError {
+                status: Status::Malformed,
+                required_pcm_capacity: 0,
+                required_span_capacity: 0,
+            })
+        ));
+        assert!(pcm.iter().all(|sample| *sample == 0.0));
+        let mut short_pcm = [0.25; PACKET_FRAMES as usize / 2];
+        assert!(matches!(
+            decoder.decode(packet, &mut short_pcm, &mut origins),
+            Err(DecodeError {
+                status: Status::OutputFull,
+                required_pcm_capacity,
+                ..
+            }) if required_pcm_capacity == PACKET_FRAMES as usize
+        ));
+        assert!(short_pcm.iter().all(|sample| *sample == 0.25));
+
         let decoded = decoder.decode(packet, &mut pcm, &mut origins).unwrap();
         assert_eq!(decoded.frames, PACKET_FRAMES as usize);
         if decoder.provenance {
