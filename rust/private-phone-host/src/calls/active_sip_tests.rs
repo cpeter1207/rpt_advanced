@@ -785,7 +785,15 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             thread::sleep(Duration::from_millis(2));
         }
     }
-    fn request(socket: &UdpSocket, peer: SocketAddr, n: usize, method: &str, to: &str, body: &str) {
+    fn request(
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        n: usize,
+        method: &str,
+        transaction: &str,
+        to: &str,
+        body: &str,
+    ) {
         let local = socket.local_addr().unwrap();
         let seq = if method == "BYE" { 2 } else { 1 };
         let content = if body.is_empty() {
@@ -794,7 +802,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             "Content-Type: application/sdp\r\n"
         };
         let message = format!(
-            "{method} sip:desk@{peer} SIP/2.0\r\nVia: SIP/2.0/UDP {local};branch=z9hG4bK-{n}-{method};rport\r\nMax-Forwards: 70\r\nFrom: <sip:caller@fixture.invalid>;tag=caller-{n}\r\nTo: {to}\r\nCall-ID: {n}@fixture.invalid\r\nCSeq: {seq} {method}\r\nContact: <sip:caller@{local}>\r\n{content}Content-Length: {}\r\n\r\n{body}",
+            "{method} sip:desk@{peer} SIP/2.0\r\nVia: SIP/2.0/UDP {local};branch=z9hG4bK-{n}-{transaction};rport\r\nMax-Forwards: 70\r\nFrom: <sip:caller@fixture.invalid>;tag=caller-{n}\r\nTo: {to}\r\nCall-ID: {n}@fixture.invalid\r\nCSeq: {seq} {method}\r\nContact: <sip:caller@{local}>\r\n{content}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
         socket.send_to(message.as_bytes(), peer).unwrap();
@@ -813,7 +821,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     let provider = unsafe { Provider::load(&provider_path) }.unwrap();
     let jitter = unsafe { JitterProvider::load(&jitter_path) }.unwrap();
     let mut phones = SipPhones::new(provider, jitter).unwrap();
-    let full = Arc::clone(&phones.worker.client().handoff_full);
+    let deferred = Arc::clone(&phones.worker.client().handoff_deferred);
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -844,7 +852,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             .any(|(_, state)| state.state == 2)
     });
 
-    let media: Vec<_> = (0..9)
+    let media: Vec<_> = (0..10)
         .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
         .collect();
     let offer = |n, rtp: &UdpSocket| {
@@ -859,11 +867,12 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             peer,
             n,
             "INVITE",
+            "INVITE",
             "<sip:desk@fixture.invalid>",
             &offer(n, rtp),
         );
     }
-    wait(|| full.load(Ordering::Acquire));
+    wait(|| deferred.load(Ordering::Acquire));
     // Selection errors must preserve the account owning the pending incoming calls.
     let other_registrar = UdpSocket::bind("127.0.0.1:0").unwrap();
     assert_eq!(
@@ -884,14 +893,19 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
         ));
     }
     let mut calls = Vec::new();
+    let mut unanswered = None;
     wait(|| {
         if let Some(call) = phones.incoming().unwrap() {
             assert_eq!(call.source(), registrar);
             assert_eq!(call.generations().0, 7);
-            call.answer_permit().answer().unwrap();
-            calls.push(call);
+            if calls.len() == 9 {
+                unanswered = Some(call);
+            } else {
+                call.answer_permit().answer().unwrap();
+                calls.push(call);
+            }
         }
-        calls.len() == 9
+        unanswered.is_some()
     });
     assert_eq!(
         calls
@@ -901,27 +915,50 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             .len(),
         9
     );
+    let unanswered = unanswered.unwrap();
+    assert!(unanswered.live());
+    assert!(!unanswered.established());
+    let declined_steps = AtomicUsize::new(0);
+    let declined_lease =
+        unsafe { unanswered.attach(count, std::ptr::from_ref(&declined_steps).cast_mut().cast()) }
+            .unwrap();
+    assert_eq!(declined_steps.load(Ordering::Relaxed), 0);
+    drop(unanswered);
+    // The local close must wake its product callback without a remote final ACK.
+    wait(|| declined_steps.load(Ordering::Relaxed) > 0);
+    drop(declined_lease);
+    let stopped_decline = declined_steps.load(Ordering::Relaxed);
+
     let mut tags = BTreeMap::new();
+    let mut declined = None;
     let end = Instant::now() + Duration::from_secs(5);
-    while tags.len() != 9 {
+    while tags.len() != 9 || declined.is_none() {
         socket
             .set_read_timeout(Some(end.checked_duration_since(Instant::now()).unwrap()))
             .unwrap();
         let (reply, source) = registrar::receive_register(&socket, &mut bytes).unwrap();
         assert_eq!(source, peer);
-        if reply.starts_with("SIP/2.0 200 ") {
-            assert_eq!(registrar::header(&reply, "CSeq"), "1 INVITE");
-            let n = registrar::header(&reply, "Call-ID")
-                .strip_suffix("@fixture.invalid")
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
-            assert!(n < 9);
-            let to = registrar::header(&reply, "To").to_owned();
-            request(&socket, peer, n, "ACK", &to, "");
-            tags.insert(n, to);
+        let rejected = reply.starts_with("SIP/2.0 480 ");
+        if !rejected && !reply.starts_with("SIP/2.0 200 ") {
+            continue;
+        }
+        assert_eq!(registrar::header(&reply, "CSeq"), "1 INVITE");
+        let n = registrar::header(&reply, "Call-ID")
+            .strip_suffix("@fixture.invalid")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(n < media.len());
+        let to = registrar::header(&reply, "To");
+        if rejected {
+            assert!(declined.replace(n).is_none_or(|previous| previous == n));
+            request(&socket, peer, n, "ACK", "INVITE", to, "");
+        } else {
+            request(&socket, peer, n, "ACK", "ACK", to, "");
+            tags.insert(n, to.to_owned());
         }
     }
+    assert!(!tags.contains_key(&declined.unwrap()));
     wait(|| calls.iter().all(|call| call.established()));
 
     let counters: Box<[AtomicUsize; 9]> = Box::new(std::array::from_fn(|_| AtomicUsize::new(0)));
@@ -955,13 +992,14 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     let stopped = snapshot();
 
     // Retiring one timed sink must leave the nine admitted dialogs intact.
-    let rejected = 9;
+    let rejected = media.len();
     let rejected_id = format!("{rejected}@fixture.invalid");
     let rejected_media = UdpSocket::bind("127.0.0.1:0").unwrap();
     request(
         &socket,
         peer,
         rejected,
+        "INVITE",
         "INVITE",
         "<sip:desk@fixture.invalid>",
         &offer(rejected, &rejected_media),
@@ -988,6 +1026,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
                 peer,
                 rejected,
                 "ACK",
+                "ACK",
                 registrar::header(&reply, "To"),
                 "",
             );
@@ -1010,7 +1049,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     assert!(calls.iter().all(PrivateCall::established));
 
     for (n, to) in tags {
-        request(&socket, peer, n, "BYE", &to, "");
+        request(&socket, peer, n, "BYE", "BYE", &to, "");
     }
     let end = Instant::now() + Duration::from_secs(5);
     let mut byes = BTreeSet::new();
@@ -1026,7 +1065,8 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
                 .unwrap()
                 .parse::<usize>()
                 .unwrap();
-            assert!(n < 9);
+            assert!(n < media.len());
+            assert_ne!(Some(n), declined);
             byes.insert(n);
         }
     }
@@ -1052,6 +1092,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     });
     phones.stop().unwrap();
     assert_eq!(snapshot(), stopped, "callback after synchronous detach");
+    assert_eq!(declined_steps.load(Ordering::Relaxed), stopped_decline);
     assert_eq!(competing.load(Ordering::Relaxed), 0);
     eprintln!(
         "SIP_HOST_CAPACITY_CLOSED full=true established=9 callbacks=9 every_callback_repeated=true byes_200=9 detached_quiet=true withdrew=true joined=true"

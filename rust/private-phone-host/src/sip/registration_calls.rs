@@ -27,7 +27,7 @@ pub(crate) struct Key {
 #[derive(Clone)]
 pub(crate) struct Client {
     #[cfg(test)]
-    pub(crate) handoff_full: Arc<AtomicBool>,
+    pub(crate) handoff_deferred: Arc<AtomicBool>,
     sender: mpsc::Sender<OwnerCommand>,
     pub(super) wake: Arc<Notify>,
     pub(super) owner: Arc<OnceLock<ThreadId>>,
@@ -37,7 +37,7 @@ impl Client {
         Self {
             sender,
             #[cfg(test)]
-            handoff_full: Arc::new(AtomicBool::new(false)),
+            handoff_deferred: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
             owner: Arc::new(OnceLock::new()),
         }
@@ -518,6 +518,8 @@ impl Reactor {
                             continue;
                         }
                         if handoff_full {
+                            #[cfg(test)]
+                            self.calls.handoff_deferred.store(true, Ordering::Release);
                             continue;
                         }
                         let receipt = Receipt {
@@ -538,8 +540,6 @@ impl Reactor {
                             }
                             Err(std::sync::mpsc::TrySendError::Full(mut receipt)) => {
                                 // Keep the exact offer in its slot for the next handoff.
-                                #[cfg(test)]
-                                self.calls.handoff_full.store(true, Ordering::Release);
                                 receipt.consumed = true;
                                 handoff_full = true;
                             }
