@@ -273,7 +273,10 @@ mod tests {
     fn exercise(scenario: Scenario) {
         // SAFETY: both versioned getters belong to this retained, matched product library.
         let producer = unsafe { libloading::Library::new("libusbradioplus_product.so.1") }.unwrap();
-        let host = HostServicesOwner::new(None).unwrap();
+        let preloaded: Option<&'static crate::providers::ProviderSet> = (scenario
+            == Scenario::ControlLifecycle)
+            .then(|| &*Box::leak(Box::new(crate::providers::ProviderSet::load().unwrap())));
+        let host = HostServicesOwner::new(preloaded).unwrap();
         let other = HostServicesOwner::new(None).unwrap();
         let table = host.descriptor();
 
@@ -569,7 +572,15 @@ mod tests {
             } else if scenario == Scenario::ControlLifecycle {
                 let handle = &*a.cast::<RadioHandle>();
                 let providers = handle.reservation.plan.providers.clone();
-                check_control_lifecycle(table, a, providers);
+                assert!(ptr::eq(providers.as_ref(), preloaded.unwrap()));
+                assert_eq!(physical_refs(), 0, "the existing catalog must be reused");
+                crate::host_services::echo_tests::with_fixture_echo_peer(|peer| {
+                    let bind = table.peer_bind_radio.unwrap();
+                    assert_eq!(bind(table.context, peer, a), -1);
+                    check_control_lifecycle(table, a, providers);
+                    assert_eq!(bind(table.context, peer, a), 0);
+                    assert_eq!(bind(table.context, peer, b), -1);
+                });
             } else if scenario != Scenario::Dormant {
                 let mut api = crate::radio_activation::tests::remote_fixture_api();
                 api.native_begin_update = Some(begin);
@@ -642,7 +653,7 @@ mod tests {
             let release = ops.release_plan.unwrap();
             release(table.context, first);
             release(table.context, second);
-            assert!(physical_refs() > 0);
+            assert_eq!(physical_refs() > 0, preloaded.is_none());
             table.radio_destroy.unwrap()(table.context, a);
             table.radio_destroy.unwrap()(table.context, b);
             drop(producer);

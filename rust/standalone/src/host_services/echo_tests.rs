@@ -13,6 +13,13 @@ mod accounts;
 #[path = "../../../peer-support/tests/support/peer_metadata.rs"]
 mod peer_metadata;
 
+/// Lend an allocated provider peer while the fixture and its owner remain live.
+pub(crate) fn with_fixture_echo_peer(check: impl FnOnce(*mut c_void)) {
+    let fixture = support::Fixture::new("network");
+    let mut peer = Box::new(PeerHandle::Echo(fixture.peer()));
+    check(ptr::from_mut(peer.as_mut()).cast());
+}
+
 #[test]
 fn peer_metadata_writes_only_the_supported_caller_prefix_for_both_protocols() {
     let owner = HostServicesOwner::new(None).unwrap();
