@@ -170,6 +170,64 @@ fn status_calls(port: &str) -> String {
     )
 }
 
+/// Buffer real transport digits across one delayed control turn on an already authorized call.
+fn buffered_reverse_patch_menu_choice(caller: &mut Caller<'_>, port: &str, identity: &Value) {
+    use rpt_advanced_core::config::resources::candidate::ResourceScope;
+    use std::sync::mpsc;
+
+    let port_id = port
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let call_id = identity.as_str().unwrap().parse().unwrap();
+    let (engine, _call) = crate::lifecycle::selected().unwrap();
+    let owner = Arc::clone(&engine);
+    let (held, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let received = || fixture::PHONE_COMMAND_DIGITS.load(Ordering::Acquire);
+    let initial = received();
+    let reply = thread::scope(|scope| {
+        let turn = scope.spawn(move || {
+            engine.run(move |host| {
+                let settings = host.runtime.modular_configuration().unwrap();
+                let timeout = settings.scopes[&ResourceScope::Port(port_id)]
+                    .commands
+                    .language
+                    .inactivity_timeout_ms;
+                if held.send(timeout).is_err()
+                    || resume.recv_timeout(Duration::from_secs(10)).is_err()
+                {
+                    return Ok(None);
+                }
+                host.pump(owner.clock())?;
+                Ok(host
+                    .phone_source(call_id)
+                    .and_then(|source| host.phone_reply(source)))
+            })
+        });
+        let timeout = ready.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(timeout, 3000, "fixture uses the standard command timeout");
+        caller.digits("*0");
+        caller.during(true, || wait_until(|| received() == initial + 2));
+        // Continue the caller's RTP clock past the last digit's observed receipt.
+        caller.audio(usize::try_from(timeout.div_ceil(20)).unwrap() + 2, true);
+        caller.digits("3");
+        caller.during(true, || wait_until(|| received() == initial + 3));
+        release.send(()).unwrap();
+        caller.during(true, || turn.join().unwrap().unwrap().unwrap())
+    });
+    assert!(
+        reply.phone_authenticated() && !reply.ended() && !reply.phone_media_allowed(),
+        "the expired exit must return the same authenticated caller to its private menu"
+    );
+    // Finish the menu choice without re-sending 3. Losing that digit leaves the caller private.
+    caller.digits("#");
+    caller.during(true, || wait_until(|| reply.phone_media_allowed()));
+}
+
 /// Prove login, attachment and mute with real caller digits and the station's
 /// carrier held false. Keep the missing-attachment baseline able to close.
 fn explicit_attachment(
@@ -270,6 +328,20 @@ fn explicit_attachment(
     if attached {
         // A status poll does not stop an active SIP sender's RTP clock.
         result.starts_muted = caller.during(true, || muted(true));
+        buffered_reverse_patch_menu_choice(&mut caller, port, &identity);
+        assert!(
+            caller.during(true, || live_status::wait_for(client, &calls, |document| {
+                current(document)
+                    && call(document)["attached"] == true
+                    && call(document)["muted"] == true
+            })),
+            "the buffered menu choice must reattach the same call muted"
+        );
+        assert_eq!(
+            station(),
+            quiet,
+            "private menu navigation keyed the fixture station"
+        );
         caller.audio(18, false);
         result.muted_quiet = station() == quiet;
         let media = || {
