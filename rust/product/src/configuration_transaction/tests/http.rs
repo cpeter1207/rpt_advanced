@@ -36,6 +36,7 @@ enum WorkingEditPoint {
 struct RuntimeFixture {
     validate_message_uploads: AtomicBool,
     preview_enabled: AtomicBool,
+    saves_inhibited: AtomicBool,
     preview_updates: Mutex<Vec<bool>>,
     preview_transmit: Mutex<Option<(bool, bool)>>,
     hold: AtomicBool,
@@ -162,7 +163,7 @@ impl Runtime for RuntimeFixture {
         Ok(())
     }
     fn permits_save(&self, _: &str) -> bool {
-        true
+        !self.saves_inhibited.load(Ordering::Acquire)
     }
     type Prepared = String;
     fn prepare(&self, configuration: &PreparedConfiguration, rev: &str) -> Result<String, Fault> {
@@ -589,6 +590,18 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
     let authored = Some(("If-Match", saved.headers["etag"].as_str()));
     assert_eq!(edit("DELETE", &first, authored, None).code, 404);
     assert_eq!(edit("PUT", &first, authored, Some(&draft)).code, 412);
+    let missing_port = first.replace(port_id, "361c602c-7664-4600-990d-6bd6cae4b32c");
+    assert_eq!(edit("GET", &missing_port, None, None).code, 404);
+    assert_eq!(
+        edit(
+            "PUT",
+            &first,
+            Some(("If-None-Match", &saved.headers["etag"])),
+            Some(&draft)
+        )
+        .code,
+        412
+    );
     assert!(runtime.preview_updates.lock().unwrap().is_empty());
     assert_eq!(client.get(&section).headers["etag"], saved.headers["etag"]);
 
@@ -598,6 +611,36 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
     assert_eq!(applied.code, 201, "{}", applied.body);
     assert_eq!(applied.body["phase"], "applied");
     assert_eq!(applied.body["configuration"], json!({"input_gain_db":-4}));
+    let matched = Some(("If-Match", applied.headers["etag"].as_str()));
+    let wrong_section = first.replace("/rx/audio/", "/tx/audio/");
+    assert_eq!(edit("GET", &wrong_section, None, None).code, 404);
+    let mut changed_base = draft.clone();
+    changed_base["base_etag"] = json!(applied.headers["etag"]);
+    assert_eq!(edit("PUT", &first, matched, Some(&changed_base)).code, 412);
+
+    runtime.saves_inhibited.store(true, Ordering::Release);
+    let restoring = edit("GET", &first, None, None);
+    assert_eq!(restoring.code, 200);
+    assert_eq!(restoring.body["phase"], "restoring");
+    assert_eq!(
+        restoring.body["configuration"],
+        applied.body["configuration"]
+    );
+    assert_ne!(restoring.headers["etag"], applied.headers["etag"]);
+    assert_eq!(
+        edit(
+            "PUT",
+            &first,
+            Some(("If-Match", &restoring.headers["etag"])),
+            Some(&draft)
+        )
+        .code,
+        410
+    );
+    runtime.saves_inhibited.store(false, Ordering::Release);
+    let active_revision = runtime.observed.lock().unwrap().active_revision.take();
+    assert_eq!(edit("GET", &first, None, None).code, 410);
+    runtime.observed.lock().unwrap().active_revision = active_revision;
     let same = edit(
         "PUT",
         &first,
@@ -684,6 +727,7 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
     assert_eq!(edit("PUT", &session, fresh, Some(&draft)).code, 412);
     let mut fields = saved.body["configuration"].clone();
     fields["input_gain_db"] = json!(-2);
+    let previous_revision = runtime.observed().active_revision.unwrap();
     let committed = client.edit("PUT", &section, Some(&json!({"configuration":fields})));
     assert_eq!(committed.code, 202, "{}", committed.body);
     client.ready();
@@ -692,7 +736,27 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
         &runtime.preview_updates.lock().unwrap()[updates..],
         &[true, false]
     );
-    assert_eq!(client.get(&section).body["configuration"], fields);
+    let persisted = client.get(&section);
+    assert_eq!(persisted.body["configuration"], fields);
+    let new_draft =
+        json!({"base_etag":persisted.headers["etag"], "configuration":{"input_gain_db":-3}});
+    // A current saved validator does not authorize a preview on the prior active revision.
+    let active_revision = runtime
+        .observed
+        .lock()
+        .unwrap()
+        .active_revision
+        .replace(previous_revision);
+    assert_eq!(edit("PUT", &session, fresh, Some(&new_draft)).code, 409);
+    runtime.observed.lock().unwrap().active_revision = active_revision;
+    assert_eq!(
+        client.get(&section).headers["etag"],
+        persisted.headers["etag"]
+    );
+    assert_eq!(
+        &runtime.preview_updates.lock().unwrap()[updates..],
+        &[true, false]
+    );
     let restored = client.edit(
         "PUT",
         &section,

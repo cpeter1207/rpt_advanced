@@ -1303,6 +1303,101 @@ fn phone_link_feedback_waits_for_matching_ack_and_fences_reused_calls() {
     assert!(host.fixture_stop(40));
 }
 
+fn admitted_caller_effect(
+    host: &mut Host,
+    source: &PhoneSource,
+    reply: &PeerReply,
+    command: &str,
+    now: &mut RuntimeClock,
+) -> LinkEffect {
+    let links = host.runtime.node(LOCAL).unwrap().links();
+    let mut completed = None;
+    for digit in command.chars() {
+        now.now_ms += 1;
+        if let Some(outcome) = links.phone_digit(source, digit, now.now_ms, reply.clone()) {
+            assert!(completed.replace(outcome).is_none());
+        }
+    }
+    let Some(DigitOutcome::Mapped(input)) = completed else {
+        panic!("expected caller mapping {command}");
+    };
+    host.runtime.dispatch_mapping(LOCAL, input, *now).unwrap()
+}
+
+#[test]
+fn retired_caller_cannot_execute_admitted_patch_or_voice_controls_on_a_reused_call_id() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mailbox_host();
+    let (old, reply) = authenticated_command_phone(&mut host);
+    let mut now = clock();
+    let attach = admitted_caller_effect(&mut host, &old, &reply, "*3#", &mut now);
+    let exit = admitted_caller_effect(&mut host, &old, &reply, "*88#", &mut now);
+    assert!(matches!(attach, LinkEffect::PrivatePhoneControl(..)));
+    assert!(matches!(exit, LinkEffect::VoiceMenu(true, _)));
+
+    assert!(host.retire_phone(&old));
+    let (current, current_reply) = authenticated_command_phone(&mut host);
+    assert_eq!(old.call_id(), current.call_id());
+    assert_ne!(old.ingress(), current.ingress());
+    for effect in [attach, exit] {
+        assert!(matches!(
+            host.immediate(LOCAL, effect, now),
+            Err(RuntimeError::Rejected)
+        ));
+    }
+    assert_eq!(host.phone_source(old.call_id()), Some(&current));
+    assert!(current_reply.phone_authenticated());
+    assert!(!current_reply.phone_media_allowed());
+    assert!(
+        host.take_phone_reply(&current, &current_reply)
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.fixture_stop(now.now_ms + 1));
+}
+
+#[test]
+fn committed_private_disconnect_retires_only_the_selected_link_after_caller_replacement() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mailbox_host();
+    attach(
+        &mut host,
+        "2000",
+        LinkAction::PermanentTransceive,
+        Mode::TRANSCEIVE,
+    );
+    attach(&mut host, "3000", LinkAction::Transceive, Mode::TRANSCEIVE);
+    let (old, reply, _old_replies) = attached_command_phone(&mut host);
+    let mut now = clock();
+    let disconnect = admitted_caller_effect(&mut host, &old, &reply, "*806#", &mut now);
+    assert!(matches!(
+        &disconnect,
+        LinkEffect::PrivateDetach { remotes, reply: recipient }
+            if remotes.as_slice() == ["2000"] && recipient == &reply
+    ));
+    assert!(host.retire_phone(&old));
+    let (current, current_reply, mut replies) = attached_command_phone(&mut host);
+    assert_eq!(old.call_id(), current.call_id());
+    assert_ne!(old.ingress(), current.ingress());
+
+    host.immediate(LOCAL, disconnect, now).unwrap();
+    assert_eq!(
+        host.peers
+            .iter()
+            .map(|peer| peer.remote.as_str())
+            .collect::<Vec<_>>(),
+        ["3000"]
+    );
+    assert_eq!(host.phone_source(current.call_id()), Some(&current));
+    assert!(current_reply.phone_media_allowed());
+    assert!(replies.pop().is_none());
+    assert!(host.fixture_stop(now.now_ms + 1));
+}
+
 fn collect_private_link_speech(
     mut next: impl FnMut() -> Option<crate::phone::PrivatePhoneReply>,
     speech: &crate::media::text::tests::SpeechFixture,
