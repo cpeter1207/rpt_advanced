@@ -1266,6 +1266,50 @@ fn equipment_devices(client: &Client<'_>) {
         client.get(&effective(serial)).body["effective"]["source"]["pin"],
         "CTS"
     );
+
+    let tx_config = format!("{port}tx/signaling/");
+    // The simplex preset selects no PTT actuator. Let the rig supply its own default.
+    edit(
+        client,
+        "PATCH",
+        &tx_config,
+        json!([{"op":"remove","path":"/configuration/ptt/source"}]),
+    );
+    put(
+        client,
+        &control,
+        json!({"enabled":true,"backend":"parallel","parallel":{"model":"rtx","device":"/dev/parport3"}}),
+    );
+    let tx = effective(&tx_config);
+    let interface = effective(&format!("{port}interface/"));
+    let site_interface = format!("{SITE_PATH}interface/");
+    let ptt_sources = || {
+        let (signal, _) = checked_schema(client, "/effective/ports/{port}/tx/signaling/", &tx);
+        let (connector, _) =
+            checked_schema(client, "/effective/ports/{port}/interface/", &interface);
+        assert_eq!(signal["effective"]["ptt"]["source"], "parallel");
+        assert_eq!(signal["effective"]["ptt"]["pin"], json!([5]));
+        assert_eq!(connector["effective"]["parallel"]["outputs"]["5"], "ptt");
+        (
+            signal["meta"]["sources"]["/ptt/pin"].clone(),
+            connector["meta"]["sources"]["/parallel/outputs/5"].clone(),
+        )
+    };
+    let built_in = json!({"kind":"built-in"});
+    assert_eq!(ptt_sources(), (built_in.clone(), built_in));
+
+    put(
+        client,
+        &site_interface,
+        json!({"parallel":{"outputs":{"5":"ptt"}}}),
+    );
+    assert_eq!(
+        ptt_sources(),
+        (
+            json!({"kind":"derived","sources":[{"href":site_interface}]}),
+            json!({"kind":"resource","href":site_interface}),
+        )
+    );
 }
 
 pub(super) fn mailbox_plaintext_pin(client: &Client<'_>, fixture: &Fixture) {
