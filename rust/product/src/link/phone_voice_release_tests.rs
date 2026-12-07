@@ -76,9 +76,11 @@ fn native_phone_voice_releases_during_healthy_silence_before_station_hang_ends()
     let mut final_ptt = false;
     let silent_lead = 20;
     let speech_end = silent_lead + speech.len() / 160;
-    // Each turn supplies a fresh, non-concealed frame, including the eight seconds of silence.
-    for frame in 0..speech_end + 400 {
-        let now = 1_000_000_000 + frame as u64 * 20_000_000;
+    let mut restarted = false;
+    let mut frame = 0;
+    let mut now = 1_000_000_000;
+    // The provider clock advances across the restart; its source sample position returns to zero.
+    while frame < speech_end + 400 {
         let mut pcm = [0.0; 160];
         if (silent_lead..speech_end).contains(&frame) {
             let start = (frame - silent_lead) * 160;
@@ -100,17 +102,33 @@ fn native_phone_voice_releases_during_healthy_silence_before_station_hang_ends()
             .process(&mut controller, false, &mut rf, SourcePosition::default())
             .unwrap();
         if frame < silent_lead {
-            assert!(!source_keyed && !final_ptt);
+            assert!(!source_keyed);
+            assert_eq!(
+                final_ptt, restarted,
+                "only station hang can key the silent lead"
+            );
+            assert!(rf.iter().all(|sample| sample.abs() < 0.001));
         }
         heard_voice |= source_keyed && final_ptt && rf.iter().any(|sample| sample.abs() > 0.001);
         if frame >= speech_end + 100 {
             assert!(!source_keyed, "fresh silence kept the phone source keyed");
             held_after_release |= final_ptt;
         }
+        frame += 1;
+        if !restarted && heard_voice {
+            radio.control(true, None);
+            assert!(!radio.incoming.signals().output_radio_keyed(receipt));
+            assert_eq!(radio.input(Input::Discontinuity, now, receipt), Ok(1));
+            radio.control(false, None);
+            restarted = true;
+            heard_voice = false;
+            frame = 0;
+        }
+        now += 20_000_000;
     }
     assert!(
         heard_voice,
-        "the real speech detector must first admit the spoken recording"
+        "the restarted classifier must admit fresh speech before RF can carry it"
     );
     assert!(
         held_after_release,
