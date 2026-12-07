@@ -74,7 +74,6 @@ impl Call {
             || receipt.remote != route.remote
             || !matches!(receipt.format, 4 | 8)
             || owned.peer.sample_rate_hz() != 8000
-            || !owned.peer.supports_timed_source()
         {
             return Err(Error::Retired);
         }

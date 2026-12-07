@@ -23,23 +23,12 @@ pub(crate) enum Kind {
     Ignored,
 }
 impl IaxPeer {
-    /// Verify the optional tail before transferring a private call to its host.
-    pub(crate) fn supports_timed_source(&self) -> bool {
-        // IaxClient validates the complete current descriptor before any peer
-        // can be constructed; each required optional callback must be present.
-        self.api.poll_timed.is_some()
-            && self.api.send_prepared_audio_timed.is_some()
-            && self.api.retire_egress.is_some()
-    }
-
     /// Retire private encoder history and old TX eligibility on its sole owner.
     /// A fresh private call never sends legacy full-frame PCM; pending retirement
     /// therefore fails closed rather than restoring untimed media or its retries.
     pub(crate) fn retire_private_egress(&mut self) -> Result<u64, IaxError> {
-        let retire = self
-            .api
-            .retire_egress
-            .ok_or(IaxError::IncompatibleAdapter)?;
+        // IaxClient validates and retains the required timed callbacks before adoption.
+        let retire = self.api.retire_egress.unwrap();
         let mut epoch = 0;
         match unsafe { retire(self.handle.as_ptr(), &mut epoch) } {
             0 if epoch != 0 => Ok(epoch),
@@ -57,10 +46,7 @@ impl IaxPeer {
         epoch: u64,
         deadline_ms: u32,
     ) -> Result<i32, IaxError> {
-        let send = self
-            .api
-            .send_prepared_audio_timed
-            .ok_or(IaxError::IncompatibleAdapter)?;
+        let send = self.api.send_prepared_audio_timed.unwrap();
         let timing = abi::rptadv_iax2_timed_send_v1 {
             struct_size: size_of::<abi::rptadv_iax2_timed_send_v1>() as u32,
             abi_version: 1,
@@ -132,7 +118,7 @@ impl IaxPeer {
         acknowledged_media_epoch: u64,
         service: bool,
     ) -> Result<Event, IaxError> {
-        let poll = self.api.poll_timed.ok_or(IaxError::IncompatibleAdapter)?;
+        let poll = self.api.poll_timed.unwrap();
         let request_flags = if service {
             abi::RPTADV_IAX2_SERVICE_ONLY
         } else {
