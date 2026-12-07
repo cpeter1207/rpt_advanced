@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Error,
     phone::{AccountRow, PreparedAccount, Protocol},
-    selection::{NativePaths, PhoneHost},
+    selection::{DialAttempt, NativePaths, PhoneHost},
 };
 use std::{
     ffi::c_void,
@@ -171,6 +171,10 @@ fn registered_echo() -> (Pbx, PhoneHost, u16) {
         .trim()
         .parse::<u16>()
         .expect("private Asterisk reported its bound UDP port");
+    (pbx, registered_echo_host(port), port)
+}
+
+fn registered_echo_host(port: u16) -> PhoneHost {
     let host = PhoneHost::new(
         NativePaths {
             sip: "/absent/sip".into(),
@@ -181,7 +185,7 @@ fn registered_echo() -> (Pbx, PhoneHost, u16) {
                 "librptadv_jitter_adapter.so.1",
             ),
         },
-        Arc::new(|_| panic!("only the requested outgoing Echo call is admissible")),
+        Arc::new(|_| panic!("only the requested outgoing call is admissible")),
     );
     let initial = host
         .prepare(vec![echo_account(port, [30, 85, 140])])
@@ -189,7 +193,7 @@ fn registered_echo() -> (Pbx, PhoneHost, u16) {
     drive(&host, initial, false);
     host.release(initial).unwrap();
     assert_eq!(host.observe(&[1; 16], &[2; 16], 17).unwrap(), 2);
-    (pbx, host, port)
+    host
 }
 
 fn echo_account(port: u16, jitter_ms: [u32; 3]) -> PreparedAccount {
@@ -578,56 +582,32 @@ fn concurrent_iax_command(pbx: &mut Pbx, replies: &mut impl BufRead, command: &s
     line.trim_end().to_owned()
 }
 
+fn wait_for_held_iax_dial(
+    host: &PhoneHost,
+    attempt: &mut DialAttempt,
+    pbx_command: &mut impl FnMut(&str) -> String,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        assert!(attempt.poll(host).unwrap().is_none(), "held leg answered");
+        let reply = pbx_command("held");
+        assert!(Instant::now() < deadline, "PBX did not hold the exact dial");
+        if reply != "-" {
+            assert!(reply.starts_with("IAX2/"));
+            return reply;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// An unanswered authenticated NEW must not block a second dial on the same account.
 #[test]
 fn registered_iax_second_new_completes_while_first_is_unanswered() {
     let (mut pbx, mut replies, port) = concurrent_iax_pbx();
-    let host = PhoneHost::new(
-        NativePaths {
-            sip: "/absent/sip".into(),
-            iax: test_provider("RPTADV_TEST_PRIVATE_IAX", "librptadviax2.so.2"),
-            g711: test_provider("RPTADV_TEST_PRIVATE_G711", "librptadv_codec_g711.so.1"),
-            jitter: test_provider(
-                "RPTADV_JITTER_TEST_PROVIDER",
-                "librptadv_jitter_adapter.so.1",
-            ),
-        },
-        Arc::new(|_| panic!("only the requested outgoing IAX legs are admissible")),
-    );
-    let row = PreparedAccount::copy(AccountRow {
-        port_id: [1; 16],
-        account_id: [2; 16],
-        generation: 17,
-        protocol: Protocol::Iax2,
-        server: "127.0.0.1",
-        port,
-        username: "club-account",
-        credential: b"fixture-only",
-        jitter_ms: [30, 85, 140],
-    })
-    .unwrap();
-    let token = host.prepare(vec![row]).unwrap();
-    drive(&host, token, false);
-    host.release(token).unwrap();
-    assert_eq!(host.observe(&[1; 16], &[2; 16], 17).unwrap(), 2);
-
-    let mut pbx_command = |command| concurrent_iax_command(&mut pbx, &mut replies, command);
+    let host = registered_echo_host(port);
+    let mut pbx_command = |command: &str| concurrent_iax_command(&mut pbx, &mut replies, command);
     let mut first = host.begin_dial([1; 16], [2; 16], 17, "998").unwrap();
-    let start = Instant::now();
-    let held = loop {
-        assert!(first.poll(&host).unwrap().is_none(), "held leg answered");
-        let reply = pbx_command("held");
-        if reply != "-" {
-            break reply;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "PBX never ran the held extension"
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
-    assert!(held.starts_with("IAX2/"));
-    assert!(start.elapsed() < Duration::from_secs(4));
+    let held = wait_for_held_iax_dial(&host, &mut first, &mut pbx_command);
     let mut second = host.begin_dial([1; 16], [2; 16], 17, "999").unwrap();
     let limit = Instant::now() + Duration::from_secs(4);
     let mut echo_call = loop {
@@ -715,6 +695,36 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
         second_while_first_pending && first_ended_by_cancel,
         "second IAX NEW must complete while the first waits, and cancellation must retire only the first"
     );
+}
+
+#[test]
+fn withdrawing_an_iax_account_drains_its_unanswered_native_dial() {
+    let (mut pbx, mut replies, port) = concurrent_iax_pbx();
+    let host = registered_echo_host(port);
+    let mut pbx_command = |command: &str| concurrent_iax_command(&mut pbx, &mut replies, command);
+    let started = Instant::now();
+    let mut attempt = host.begin_dial([1; 16], [2; 16], 17, "998").unwrap();
+    let held = wait_for_held_iax_dial(&host, &mut attempt, &mut pbx_command);
+
+    // Keep the attempt alive so withdrawal, rather than caller cancellation,
+    // drives the outstanding native token to completion.
+    let withdrawal = host.prepare(Vec::new()).unwrap();
+    drive(&host, withdrawal, false);
+    host.release(withdrawal).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "account retirement must complete before the 10-second dial timeout"
+    );
+    assert!(matches!(attempt.poll(&host), Err(Error::Retired)));
+    assert_eq!(
+        pbx_command("wait-all-ended"),
+        "ended",
+        "{held} survived account withdrawal"
+    );
+    assert!(host.stop_within(Duration::from_secs(4)).unwrap());
+    drop(replies);
+    drop(pbx.0.stdin.take());
+    assert!(pbx.0.wait().unwrap().success());
 }
 
 #[test]
