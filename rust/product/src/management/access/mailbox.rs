@@ -309,4 +309,49 @@ mod tests {
             Ok(Some(Change::Set { number, pin: None, .. })) if number.as_str() == "02742"
         ));
     }
+
+    #[test]
+    fn pin_only_edits_require_an_existing_mailbox() {
+        let existing = json!({"number":"02742", "callsign":"N0TEST", "pin_configured":true});
+        let empty_edit =
+            |prior: &Value, pin| Change::read(Some(json!({})), prior, false, pin, false);
+        for prior in [&Value::Null, &existing] {
+            assert!(matches!(empty_edit(prior, None), Ok(None)));
+        }
+
+        let pin = || {
+            Some(PrivateChange::Set(
+                PrivateValue::from_string("2742").unwrap(),
+            ))
+        };
+        assert!(matches!(
+            empty_edit(&Value::Null, pin()),
+            Err(Fault::Invalid)
+        ));
+        assert!(matches!(
+            empty_edit(&existing, pin()),
+            Ok(Some(Change::Set { number, callsign, pin: Some(PrivateChange::Set(_)), .. }))
+                if number.as_str() == "02742" && callsign == "N0TEST"
+        ));
+    }
+
+    #[test]
+    fn callsign_edits_validate_the_new_label_and_preserve_the_mailbox_number() {
+        let prior = json!({"number":"02742", "callsign":"N0TEST", "pin_configured":true});
+        let edit = |fields| Change::read(Some(fields), &prior, false, None, false);
+        for fields in [
+            json!({"call_sign":"K1ABC"}),
+            json!({"callsign":""}),
+            json!({"callsign":"AB1CDE/F-12345678"}),
+            json!({"callsign":"K1 ABC"}),
+        ] {
+            assert!(matches!(edit(fields), Err(Fault::Invalid)));
+        }
+        let label = "AB1CDE/F-1234567";
+        assert!(matches!(
+            edit(json!({"callsign":label})),
+            Ok(Some(Change::Set { number, callsign, announcement_ports: None, pin: None }))
+                if number.as_str() == "02742" && callsign == label
+        ));
+    }
 }

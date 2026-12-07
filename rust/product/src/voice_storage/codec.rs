@@ -513,6 +513,115 @@ mod tests {
     }
 
     #[test]
+    fn storage_decoder_rejects_unsupported_packet_layouts() {
+        let samples = [0.1; 840];
+        let source = encode_clip(CLOCK as u32, &samples).unwrap();
+        let mut offset = 0;
+        let head = Page::read(&source, &mut offset).unwrap();
+        let head_end = offset;
+        let comments = Page::read(&source, &mut offset).unwrap();
+        let comments_end = offset;
+        let audio = Page::read(&source, &mut offset).unwrap();
+        let audio_packet = audio.body[..usize::from(audio.sizes[0])].to_vec();
+
+        let rejected = |name, page: &Page<'_>, start, end, packets: Vec<Vec<u8>>| {
+            let mut recording = source[..start].to_vec();
+            append_page(
+                &mut recording,
+                page.serial,
+                page.sequence,
+                page.flags,
+                page.granule,
+                &packets,
+            );
+            recording.extend_from_slice(&source[end..]);
+            assert!(
+                matches!(decode_clip(&recording, CLOCK), Err(Error::Invalid)),
+                "{name}"
+            );
+        };
+
+        rejected(
+            "split header",
+            &head,
+            0,
+            head_end,
+            vec![head.body[..10].to_vec(), head.body[10..].to_vec()],
+        );
+        rejected(
+            "short header",
+            &head,
+            0,
+            head_end,
+            vec![head.body[..18].to_vec()],
+        );
+        rejected(
+            "split comment",
+            &comments,
+            head_end,
+            comments_end,
+            vec![comments.body[..8].to_vec(), comments.body[8..].to_vec()],
+        );
+        for (name, packets) in [
+            ("empty audio page", Vec::new()),
+            (
+                "too many audio packets",
+                vec![audio_packet.clone(); FRAMES_PER_PAGE + 1],
+            ),
+            ("empty audio packet", vec![Vec::new(), audio_packet.clone()]),
+            (
+                "audio packet above the bit-rate cap",
+                vec![vec![0; MAX_PACKET + 1], audio_packet],
+            ),
+        ] {
+            rejected(name, &audio, comments_end, offset, packets);
+        }
+        assert_eq!(
+            decode_clip(&source, CLOCK).unwrap().samples.len(),
+            samples.len()
+        );
+    }
+
+    #[test]
+    fn speech_cache_rejects_positions_between_native_samples() {
+        let key = [19; 32];
+        let samples = [0.1; 160];
+        let source = encode_cache(16_000, &samples, &key).unwrap();
+        let decoded = decode_cache(&source, CLOCK, &key).unwrap();
+        assert_eq!(
+            (decoded.rate, decoded.samples.len()),
+            (16_000, samples.len())
+        );
+
+        let mut offset = 0;
+        let head = Page::read(&source, &mut offset).unwrap();
+        let head_end = offset;
+        Page::read(&source, &mut offset).unwrap();
+        let audio_start = offset;
+        let audio = Page::read(&source, &mut offset).unwrap();
+        let skip = u16::from_le_bytes(head.body[10..12].try_into().unwrap());
+        let granule = audio.granule as u64;
+        assert_eq!((u64::from(skip) % 3, granule % 3), (0, 0));
+        let unaligned_skip = (skip + 1).to_le_bytes();
+        let unaligned_granule = (granule + 1).to_le_bytes();
+
+        for (start, end, field, value) in [
+            (0, head_end, 28 + 10, unaligned_skip.as_slice()),
+            (audio_start, offset, 6, unaligned_granule.as_slice()),
+        ] {
+            let mut recording = source.clone();
+            let begin = start + field;
+            recording[begin..begin + value.len()].copy_from_slice(value);
+            let checksum = crc(&recording[start..end]);
+            recording[start + 22..start + 26].copy_from_slice(&checksum.to_le_bytes());
+            assert!(matches!(
+                decode_cache(&recording, CLOCK, &key),
+                Err(Error::Invalid)
+            ));
+        }
+    }
+
+    #[test]
     fn generated_ogg_crc_table_matches_the_reference_checksum() {
         // Run the compile-time table generator at runtime in the optimized test.
         let generate = std::hint::black_box(crc_table as fn() -> [u32; 256]);
