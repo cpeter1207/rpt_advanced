@@ -871,6 +871,16 @@ fn iax_registration_and_withdrawal_recover_on_the_same_socket_after_outage() {
         bank.select(BTreeMap::new()).unwrap();
         drive(
             &mut bank,
+            "withdrawal must start on the original owner",
+            &|bank| bank.states() == (false, vec![(id.clone(), 17, 3)]),
+        );
+        // Reselecting the exact account cannot revive the withdrawing owner.
+        bank.select(rows(Arc::clone(&initial))).unwrap();
+        assert!(!bank.states().0);
+        assert!(matches!(dial(&bank, &port, 17), Err(Error::Retired)));
+        bank.select(BTreeMap::new()).unwrap();
+        drive(
+            &mut bank,
             "unanswered withdrawal must keep the uncertain owner",
             &failed,
         );

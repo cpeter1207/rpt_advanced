@@ -137,36 +137,28 @@ impl Account {
                                 }
                                 state.store(4, Ordering::Release);
                             }
-                            Ok(Request::Refresh) => {
-                                if !retiring {
-                                    refresh = true;
-                                }
-                            }
+                            // Selection queues refresh and policy before withdrawal on this owner.
+                            Ok(Request::Refresh) => refresh = true,
                             Ok(Request::Policy(next, reply)) => {
-                                let result = if retiring {
-                                    Err(Error::Retired)
+                                let mut touched = Vec::new();
+                                let mut result = Ok(());
+                                // Weak references never keep a retired native peer alive.
+                                for call in calls.iter().filter_map(Weak::upgrade) {
+                                    if let Err(error) = call.change_delays(next) {
+                                        result = Err(error);
+                                        break;
+                                    }
+                                    touched.push(call);
+                                }
+                                if result.is_ok() {
+                                    delays = next;
                                 } else {
-                                    let mut touched = Vec::new();
-                                    let mut result = Ok(());
-                                    // Weak references never keep a retired native peer alive.
-                                    for call in calls.iter().filter_map(Weak::upgrade) {
-                                        if let Err(error) = call.change_delays(next) {
+                                    for call in touched.into_iter().rev() {
+                                        if let Err(error) = call.change_delays(delays) {
                                             result = Err(error);
-                                            break;
-                                        }
-                                        touched.push(call);
-                                    }
-                                    if result.is_ok() {
-                                        delays = next;
-                                    } else {
-                                        for call in touched.into_iter().rev() {
-                                            if let Err(error) = call.change_delays(delays) {
-                                                result = Err(error);
-                                            }
                                         }
                                     }
-                                    result
-                                };
+                                }
                                 let _ = reply.send(result);
                             }
                             Ok(Request::Dial(destination, cancel, reply)) => {
