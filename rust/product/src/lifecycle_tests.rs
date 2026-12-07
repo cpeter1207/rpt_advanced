@@ -502,6 +502,85 @@ fn stale_registered_actions_cannot_change_the_live_receiver() {
 }
 
 #[test]
+fn queued_management_macro_and_dtmf_run_on_the_station_tick() {
+    use crate::management::Effect;
+    use rpt_advanced_core::command_language::{
+        CommandSource, InvocationContext, prepare_runtime_action,
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = active_configuration(&[
+        (
+            LOCAL,
+            Kind::Macro,
+            "mute",
+            json!({"actions":[{"action":"rx_mute_toggle","target":"port"}]}),
+        ),
+        (
+            LOCAL,
+            Kind::Command,
+            "",
+            json!({"mappings":{"mute":{"command":"*95","protected":false,"action":"call_macro","macro":"mute"}}}),
+        ),
+    ]);
+    assert_eq!(unsafe { start(configuration) }, 0);
+    let (engine, call) = selected().unwrap();
+    let revision = engine.modular_observed().active_revision.unwrap();
+    let muted = || {
+        engine
+            .run(|host| {
+                Ok(host
+                    .runtime
+                    .node(LOCAL)
+                    .unwrap()
+                    .radio_receive_status()
+                    .muted)
+            })
+            .unwrap()
+    };
+    for (request, expected_mute) in [
+        (json!({"action":"call_macro","macro":"mute"}), true),
+        (json!({"action":"execute_dtmf","digits":"*95#"}), false),
+    ] {
+        let action = prepare_runtime_action(&request).unwrap();
+        let owner = engine
+            .command_owner(LOCAL.parse().unwrap(), &revision, &action)
+            .unwrap();
+        let intent = action
+            .admit(
+                &InvocationContext {
+                    owner: owner.scope,
+                    generation: owner.generation,
+                    requires_grant: owner.requires_grant,
+                    source: CommandSource::Management("operator".into()),
+                    authorization: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.dispatch_registered(&revision, intent),
+            Effect::Admitted
+        ));
+        assert_ne!(
+            muted(),
+            expected_mute,
+            "dispatch executed {request} before a station tick"
+        );
+        for _ in 0..4 {
+            engine.pump(engine.clock(), false).unwrap();
+        }
+        assert_eq!(muted(), expected_mute, "{request}");
+    }
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[test]
 fn busy_rx_audio_handoff_keeps_the_confirmed_incumbent() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()

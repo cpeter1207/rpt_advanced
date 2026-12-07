@@ -158,10 +158,9 @@ impl Receiver {
     }
 
     pub(super) fn expire(&mut self, now: Instant, endpoint: &Endpoint) -> Result<(), ()> {
-        if self.deadline().is_some_and(|deadline| now >= deadline)
-            || self.talk.is_some()
-                && (!endpoint.admitted() || endpoint.ingress.signals().rx_muted())
-        {
+        if self.deadline().is_some_and(|deadline| {
+            now >= deadline || !endpoint.admitted() || endpoint.ingress.signals().rx_muted()
+        }) {
             self.release(endpoint)?;
         }
         Ok(())
@@ -429,7 +428,7 @@ impl Receiver {
         }
         self.received
             .retain(|_, birth| now.saturating_duration_since(*birth) < MAX_MEDIA_AGE);
-        let arrival = self.ns(packet.timestamp);
+        let arrival = elapsed_ns(self.clock, packet.timestamp);
         if self
             .jitter
             .put(start, shape.frames, arrival, &packet.payload)
@@ -443,14 +442,13 @@ impl Receiver {
 
     pub(super) fn tick(&mut self, now: Instant, endpoint: &mut Endpoint) -> Result<(), ()> {
         self.expire(now, endpoint)?;
-        if !self
-            .talk
-            .as_mut()
-            .is_some_and(|talk| talk.gate.current(now))
-        {
+        let Some(talk) = &mut self.talk else {
+            return Ok(());
+        };
+        if !talk.gate.current(now) {
             return Ok(());
         }
-        let now_ns = self.ns(now);
+        let now_ns = elapsed_ns(self.clock, now);
         for _ in 0..8 {
             if self.waiting.is_none() {
                 let decision = self
@@ -494,11 +492,7 @@ impl Receiver {
                         }
                         let spans = result.span_count.ok_or(())?;
                         let start = decision.timestamp.checked_add(skip as u64).ok_or(())?;
-                        let gap = self
-                            .talk
-                            .as_ref()
-                            .and_then(|talk| talk.next_rtp)
-                            .map_or(0, |next| start.saturating_sub(next));
+                        let gap = talk.next_rtp.map_or(0, |next| start.saturating_sub(next));
                         if gap >= MAX_RTP_GAP {
                             return self.release(endpoint);
                         }
@@ -588,20 +582,18 @@ impl Receiver {
                 let end = claim.rtp_start.checked_add(claim.end as u64).ok_or(())?;
                 let end = self.last_timestamp_end.map_or(end, |last| end.max(last));
                 self.last_timestamp_end = Some(end);
-                if let Some(talk) = &mut self.talk {
-                    talk.next_rtp = Some(end);
-                }
+                talk.next_rtp = Some(end);
                 self.jitter.advance(now_ns, 0).map_err(|_| ())?;
             }
         }
         Ok(())
     }
+}
 
-    fn ns(&self, at: Instant) -> u64 {
-        at.saturating_duration_since(self.clock)
-            .as_nanos()
-            .min(u128::from(u64::MAX)) as u64
-    }
+fn elapsed_ns(clock: Instant, at: Instant) -> u64 {
+    at.saturating_duration_since(clock)
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(test)]
