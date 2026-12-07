@@ -1511,6 +1511,88 @@ mod progress_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn sip_duplicate_and_late_rtp_cannot_refresh_source_receipts() {
+        async fn poll_until(media: &mut Media, now: u64, ready: impl Fn(&Media) -> bool) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !ready(media) {
+                    media.poll(now).unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("RTP packet did not reach native jitter at its admission clock");
+        }
+
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture provisions the released jitter adapter.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (peer, mut media) = pcmu_source(&catalog, jitter).await;
+        media.set_delays([40, 40, 40]).unwrap();
+        let local = media.endpoint.local_addr().unwrap();
+        let send = |sequence: u16, timestamp: u32| {
+            let mut packet = [0x99; 172];
+            packet[..2].copy_from_slice(&[0x80, 0]);
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+            packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+            packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+            assert_eq!(peer.send_to(&packet, local).unwrap(), packet.len());
+        };
+        let mut capture = SourceCapture {
+            credit: usize::MAX,
+            ..Default::default()
+        };
+        let mut sink = capture.sink();
+        let arrival = sink.reference_now_ns;
+        let start = (1 << 32) + 1000;
+        send(1, 1000);
+        poll_until(&mut media, arrival, |media| media.receipt(start).is_some()).await;
+        let birth = media.receipt(start).unwrap().born;
+
+        send(1, 1000);
+        poll_until(&mut media, arrival, |media| {
+            media.observe().unwrap().jitter.duplicate_drops == 1
+        })
+        .await;
+        assert_eq!(media.birth_slot, 1);
+        assert_eq!(media.receipt(start).unwrap().born, birth);
+
+        sink.reference_now_ns = arrival + 40_000_000;
+        assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 1));
+        assert_eq!(media.wire_end, Some(start + 160));
+        let late_before = media.observe().unwrap().jitter.late_drops;
+        send(0, 680);
+        poll_until(&mut media, sink.reference_now_ns, |media| {
+            media.observe().unwrap().jitter.late_drops > late_before
+        })
+        .await;
+        assert_eq!(media.birth_slot, 1);
+        assert!(media.receipt(start - 320).is_none());
+        assert!(media.pending.is_none());
+        assert_eq!(media.emitted_end, Some(start + 160));
+
+        send(2, 1160);
+        poll_until(&mut media, sink.reference_now_ns, |media| {
+            media.receipt(start + 160).is_some()
+        })
+        .await;
+        sink.reference_now_ns += 20_000_000;
+        assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 1));
+        let [first, next] = capture.audio.as_slice() else {
+            panic!("expected exactly two original PCM offers");
+        };
+        assert!(first.original && first.audible && next.original && next.audible);
+        assert_eq!((first.start, first.frames, first.born), (start, 160, birth));
+        assert_eq!(
+            (next.start, next.frames, next.epoch),
+            (start + 160, 160, first.epoch)
+        );
+        assert_eq!(media.emitted_end, Some(start + 320));
+        assert_eq!((capture.gaps, capture.resets), (0, 1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn sip_skipped_prefix_and_missing_packet_retire_concealment_until_original_audio() {
         let catalog = super::super::codec::load_catalog().unwrap();
         let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
