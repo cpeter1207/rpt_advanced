@@ -110,16 +110,11 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
     );
     let audio = UdpSocket::bind(("127.0.0.1", audio_port)).unwrap();
     let control = UdpSocket::bind(("127.0.0.1", audio_port + 1)).unwrap();
-    put(
-        &client,
-        &port,
-        json!({"name":"Radio","inherit_from":"site","enabled":false}),
-    );
     let attach = client.edit(
         "POST",
         &accounts,
         Some(&json!({"configuration":{
-            "enabled":true, "callsign":"K1ABC-R", "node_number":716701,
+            "enabled":false, "callsign":"K1ABC-R", "node_number":716701,
             "credentials":{"password":"fixture-writeonly"}
         }})),
     );
@@ -128,7 +123,25 @@ pub(in super::super) fn activation(scenario: &Scenario<'_>) {
     let account = &attach.headers["location"];
     let public = client.get(account);
     assert_eq!(public.code, 200);
+    assert_eq!(public.body["configuration"]["enabled"], false);
     assert!(!public.body.to_string().contains("fixture-writeonly"));
+    assert!(
+        !events.join("contact").exists(),
+        "disabled EchoLink service contacted the directory on an enabled radio"
+    );
+
+    put(
+        &client,
+        &port,
+        json!({"name":"Radio","inherit_from":"site","enabled":false}),
+    );
+    // The same account must register on both boots using the credential saved while dormant.
+    edit(
+        &client,
+        "PATCH",
+        account,
+        json!([{"op":"replace","path":"/configuration/enabled","value":true}]),
+    );
     assert!(
         !events.join("contact").exists(),
         "disabled radio opened an Echo account"
