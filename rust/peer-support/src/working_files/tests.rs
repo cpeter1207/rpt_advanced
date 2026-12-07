@@ -851,6 +851,16 @@ fn voice_draft_recovers_its_prefix_and_hides_an_interrupted_initializer() {
         let store = fixture.open();
         let lease = store.try_writer_lease().unwrap();
         let guard = store.try_edit().unwrap();
+        write(&voice_root, b"unexpected file");
+        assert!(matches!(
+            guard.voice_upload(id, 128),
+            Err(CaptureError::UnsafeFile)
+        ));
+        assert!(matches!(
+            guard.voice_uploads(128),
+            Err(CaptureError::UnsafeFile)
+        ));
+        fs::remove_file(&voice_root).unwrap();
         guard
             .create_voice(&lease, id, b"voice metadata", config)
             .unwrap();
@@ -872,12 +882,22 @@ fn voice_draft_recovers_its_prefix_and_hides_an_interrupted_initializer() {
     assert_eq!((draft.id, draft.offset, draft.ready), (id, 3, false));
     assert_eq!(draft.metadata, b"voice metadata");
     assert!(guard.voice_upload(interrupted_id, 128).unwrap().is_none());
+    directory(&model);
+    assert!(matches!(
+        guard.voice_upload(id, 128),
+        Err(CaptureError::UnsafeFile)
+    ));
+    fs::remove_dir(&model).unwrap();
     assert_eq!(
         guard.create_voice(&lease, id, b"different metadata", b"{}"),
         Err(InstallError::Conflict)
     );
     assert_eq!(
         guard.append_voice(&lease, id, draft.offset, 6, b""),
+        Err(InstallError::Conflict)
+    );
+    assert_eq!(
+        guard.append_voice(&lease, id, 0, 0, &[]),
         Err(InstallError::Conflict)
     );
     assert_eq!(
@@ -899,4 +919,14 @@ fn voice_draft_recovers_its_prefix_and_hides_an_interrupted_initializer() {
     assert_eq!(fs::read(&model).unwrap(), b"abcdef");
     assert_eq!(fs::read(model.with_extension("onnx.json")).unwrap(), config);
     assert_eq!(fs::read(interrupted.join(STAGED_VOICE_MODEL)).unwrap(), b"");
+
+    // A stale directory at the draft path prevents cleanup after withdrawal.
+    directory(&draft_dir.join(STAGED_VOICE_MODEL));
+    assert_eq!(
+        guard.remove_voice(&lease, id),
+        Err(InstallError::DurabilityUnknown)
+    );
+    assert!(guard.voice_upload(id, 128).unwrap().is_none());
+    assert!(guard.voice_uploads(128).unwrap().is_empty());
+    assert!(voice_root.join(format!(".removed-{id}")).is_dir());
 }
