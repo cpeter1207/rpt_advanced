@@ -2387,6 +2387,134 @@ fn managed_check(bytes: &[u8], records: Option<&mut Vec<PortRecord>>) -> i32 {
     }
 }
 
+/// Inspect a pending save and its recovered, pre-rename radio selector through the public ABI.
+pub(super) fn inspection_after_reconciliation(scenario: &Scenario<'_>) {
+    use crate::management::graph::{Graph, fresh};
+    use rpt_advanced_core::config::resources::PortKey;
+    use std::ffi::{c_char, c_void};
+
+    let document = serde_json::to_vec(&provisioning(scenario).0).unwrap();
+    let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
+    let port = {
+        let edit = store.try_edit().unwrap();
+        let tx = Transaction::new(&edit, LIMITS);
+        let selected = tx.inspect().unwrap();
+        let mut graph = Graph::selected(&selected.desired);
+        let site = ResourceScope::Site(SITE.parse().unwrap());
+        let port = graph
+            .create(site, ResourceKind::Metadata, Some(PortKey::new("spare")))
+            .unwrap();
+        let interface = graph
+            .ensure_section(ResourceScope::Port(port.id), ResourceKind::Interface)
+            .unwrap();
+        let audio = graph.ensure_section(site, ResourceKind::RxAudio).unwrap();
+        for (binding, fields) in [
+            (
+                port,
+                json!({"enabled":false,"name":"Spare","inherit_from":"site"}),
+            ),
+            (
+                interface,
+                json!({"audio":{"backend":"sound_chip","device_identifier":"fixture radio"}}),
+            ),
+            (
+                audio,
+                json!({"input_gain_db":4,"future_gain_hint":"private-fixture-value"}),
+            ),
+        ] {
+            graph
+                .replace(binding, fields.as_object().unwrap().clone())
+                .unwrap();
+        }
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        tx.commit(
+            Admission::Save {
+                state: selected.digest,
+            },
+            &tx.inventory().unwrap(),
+            &manifest,
+            &graph.changed(),
+            fresh().unwrap(),
+        )
+        .unwrap();
+        port.id
+    };
+    let readback = || {
+        let edit = store.try_edit().unwrap();
+        let inventory = Transaction::new(&edit, LIMITS).inventory().unwrap();
+        (
+            fs::read(scenario.fixture.0.join("state.json")).unwrap(),
+            *inventory.fingerprint().as_bytes(),
+        )
+    };
+
+    let mut records = Vec::new();
+    let pending = readback();
+    assert_eq!(managed_check(&document, Some(&mut records)), -1);
+    assert!(records.is_empty());
+    assert_eq!(readback(), pending);
+    {
+        let edit = store.try_edit().unwrap();
+        let tx = Transaction::new(&edit, LIMITS);
+        tx.reconcile().unwrap();
+        tx.record_activation(&tx.inspect().unwrap(), Activation::Confirmed)
+            .unwrap();
+    }
+    let confirmed = readback();
+    let _writer = store.try_writer_lease().unwrap();
+    assert_eq!(managed_check(&document, Some(&mut records)), 0);
+    assert_eq!(
+        records,
+        vec![(*port.uuid().as_bytes(), "spare".to_owned(), 0)]
+    );
+
+    unsafe extern "C" fn reject(
+        _: *mut c_void,
+        _: *const u8,
+        _: *const c_char,
+        _: usize,
+        _: u32,
+    ) -> i32 {
+        1
+    }
+    unsafe extern "C" fn diagnostic(context: *mut c_void, text: *const c_char, len: usize) {
+        // SAFETY: inspect lends the text span and borrows our messages vector for this call.
+        let (messages, text) = unsafe {
+            (
+                &mut *context.cast::<Vec<String>>(),
+                std::slice::from_raw_parts(text.cast::<u8>(), len),
+            )
+        };
+        messages.push(String::from_utf8_lossy(text).into_owned());
+    }
+    let mut messages = Vec::<String>::new();
+    // SAFETY: the descriptor is static and both the document and diagnostic context outlive inspection.
+    let result = unsafe {
+        (*crate::lifecycle::bootstrap::rptadv_product_inspection_descriptor_v1())
+            .inspect
+            .unwrap()(
+            document.as_ptr().cast(),
+            document.len(),
+            Some(reject),
+            std::ptr::null_mut(),
+            Some(diagnostic),
+            std::ptr::from_mut(&mut messages).cast(),
+        )
+    };
+    assert_eq!(result, -1);
+    assert!(messages.iter().any(|s| s.contains("UnknownField")));
+    assert!(
+        messages
+            .iter()
+            .all(|s| !s.contains("future_gain_hint") && !s.contains("private-fixture-value"))
+    );
+    assert_eq!(
+        messages.last().map(String::as_str),
+        Some("configuration visitor rejected a registered port")
+    );
+    assert_eq!(readback(), confirmed);
+}
+
 /// Exercise the public management descriptor and a real, separately authenticated listener.
 pub(super) fn bootstrap(scenario: &Scenario<'_>) {
     let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());

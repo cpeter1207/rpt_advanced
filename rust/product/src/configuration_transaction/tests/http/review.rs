@@ -28,6 +28,7 @@ fn authenticated_review_regressions() {
         "account-profile",
         "mailbox-plaintext-pin",
         "operation-contention",
+        "uncertain-draft-submission",
         "host-reload-lost-confirmation",
         "single-port-mode",
         "legacy-multiport-mode",
@@ -63,6 +64,7 @@ fn authenticated_review_regressions() {
         "native-stop",
         "native-inspection-registered",
         "inspection-r1",
+        "inspection-after-reconciliation",
         "native-bookkeeping",
         "native-repair",
         "native-new-fault",
@@ -481,6 +483,79 @@ fn host_reload_lost_confirmation(fixture: &Fixture) {
     assert_eq!(state.desired.revision.as_str(), revision);
     assert_eq!(state.activation, Activation::RecoveryRequired);
     assert_eq!(state.last_known_good.unwrap().revision.as_str(), "first");
+}
+
+fn uncertain_draft_submission(scenario: &mut Scenario<'_>) {
+    let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+    scenario.serve(inputs(), |client, runtime| {
+        put(
+            client,
+            SITE_PATH,
+            json!({"name":"Receipt recovery","inherit_from":null}),
+        );
+        let listing = client.get("/api/v1/operations/");
+        assert_eq!(listing.code, 200);
+        let boot = listing.body["boot_id"].as_str().unwrap();
+        let id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+        let path = format!("/api/v1/operations/{boot}/{id}/");
+        let draft = json!({"configuration": {
+            "submitted": false, "action": {"action": "apply_configuration"},
+            "desired_etag": client.etag(DESIRED)
+        }});
+        let attempts = runtime.adoptions.load(Ordering::Acquire);
+        runtime.fail_admission.store(true, Ordering::Release);
+        let create = client.send("PUT", &path, Some(("If-None-Match", "*")), Some(&draft));
+        assert_eq!(
+            (create.code, create.body["error"].as_str()),
+            (503, Some("durability_unknown"))
+        );
+        let saved = client.get(&path);
+        assert_eq!(saved.code, 200);
+        assert_eq!(saved.body["receipt"]["state"], "draft");
+        let etag = &saved.headers["etag"];
+        let read_bytes = || {
+            files
+                .try_edit()
+                .unwrap()
+                .read_operations(1 << 20)
+                .unwrap()
+                .unwrap()
+        };
+        let predecessor = read_bytes();
+
+        let submit = json!([{"op":"replace","path":"/configuration/submitted","value":true}]);
+        let retry = || client.send("PATCH", &path, Some(("If-Match", etag)), Some(&submit));
+        runtime.fail_admission.store(true, Ordering::Release);
+        let failure = retry();
+        assert_eq!(
+            (failure.code, failure.body["error"].as_str()),
+            (503, Some("durability_unknown"))
+        );
+        let uncertain = client.get(&path);
+        assert_eq!(uncertain.code, 200);
+        assert_eq!(uncertain.body["receipt"]["state"], "indeterminate");
+
+        // An uncertain directory sync can leave the preceding durable draft visible.
+        let renamed = read_bytes();
+        assert_ne!(renamed, predecessor);
+        files
+            .try_edit()
+            .unwrap()
+            .replace_operations(Some(&artifact_sha256(&renamed)), &predecessor, 1 << 20)
+            .unwrap();
+        let replay = retry();
+        assert_eq!(replay.code, 200, "{}", replay.body);
+        assert_eq!(replay.body, uncertain.body);
+
+        let whole = json!({"configuration": uncertain.body["configuration"]});
+        let recreate = client.send("PUT", &path, Some(("If-None-Match", "*")), Some(&whole));
+        assert_eq!(
+            (recreate.code, recreate.body["error"].as_str()),
+            (428, Some("precondition_required"))
+        );
+        assert_eq!(read_bytes(), predecessor);
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), attempts);
+    });
 }
 
 fn operation_contention(scenario: &mut Scenario<'_>) {
@@ -2028,6 +2103,7 @@ pub(super) fn run(
         "equipment-inventory" => scenario.serve(inputs(), |c, _| equipment_inventory::read(c)),
         "account-profile" => account_profile::run(&mut scenario),
         "operation-contention" => operation_contention(&mut scenario),
+        "uncertain-draft-submission" => uncertain_draft_submission(&mut scenario),
         "host-reload-lost-confirmation" => host_reload_lost_confirmation(fixture),
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),
         "legacy-multiport-mode" => legacy_multiport_mode(&mut scenario),
@@ -2086,6 +2162,7 @@ pub(super) fn run(
         | "standalone-managed-phone-login-timers"
         | "standalone-managed-phone-login-barge"
         | "standalone-managed-phone-mix-minus" => native::managed_phone_incoming::run(&scenario),
+        "inspection-after-reconciliation" => native::inspection_after_reconciliation(&scenario),
         "managed-bootstrap" | "managed-maintenance" | "managed-offline-first" | "inspection-r1" => {
             native::bootstrap(&scenario)
         }

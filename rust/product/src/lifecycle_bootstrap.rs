@@ -209,10 +209,9 @@ fn check(bytes: &[u8]) -> Result<crate::management::PreparedConfiguration, Runti
         .with_write_key(&key)
         .inspect()
         .map_err(|_| RuntimeError::Preparation)?;
-    if selected.bookkeeping_fault
-        || selected.state.journal.is_some()
-        || selected.status != StartupStatus::Ready
-    {
+    // This handle only inspects the store. A Ready inspection already requires
+    // the selected generation and its working files to have a settled journal.
+    if selected.status != StartupStatus::Ready {
         return Err(RuntimeError::Preparation);
     }
     let mut graph = crate::management::graph::Graph::selected(&selected.desired);
