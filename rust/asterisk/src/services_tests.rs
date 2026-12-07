@@ -56,6 +56,7 @@ fn feedback_binding_requires_public_channel_ack_and_preserves_legacy_ownership()
 #[test]
 fn radio_control_rejects_incompatible_records_and_reports_retired_feedback_owner() {
     type Binding = ffi::rptadv_radio_feedback_binding_v1;
+    type BindingEdit = fn(&mut Binding);
 
     #[repr(C)]
     struct ExtendedControl {
@@ -65,7 +66,7 @@ fn radio_control_rejects_incompatible_records_and_reports_retired_feedback_owner
 
     unsafe extern "C" fn publish(_: *mut c_void, _: *const ffi::UrpRadioFeedback) {}
 
-    let incompatible: [(&str, fn(&mut Binding)); 5] = [
+    let incompatible: [(&str, BindingEdit); 5] = [
         ("outer size", |record| {
             record.request.struct_size = size_of::<ffi::rptadv_radio_control_v1>() as u32;
         }),
