@@ -29,6 +29,23 @@ pub extern "C" fn fixture_record_fault(selected: usize) { RECORD_FAULT.store(sel
 static ACCOUNT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(4);
 thread_local! { static NOTIFYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+type ObserveHook = (unsafe extern "C" fn(*mut c_void), *mut c_void);
+thread_local! {
+    static OBSERVE_ONCE: std::cell::Cell<Option<ObserveHook>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pause one copied status response on this thread before it returns to the host.
+///
+/// # Safety
+/// The context must remain valid for the callback through this thread's next observation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fixture_on_account_observe(
+    callback: unsafe extern "C" fn(*mut c_void),
+    context: *mut c_void,
+) {
+    OBSERVE_ONCE.set(Some((callback, context)));
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn fixture_account_event(state: u32, snapshot_generation: u64, event_generation: u64) {
     ACCOUNT_STATE.store(state as usize, Ordering::Release);
@@ -181,6 +198,9 @@ unsafe extern "C" fn account_observe(account: *const abi::Account, out: *mut abi
         40 => out.transport = 1,
         41 => out.node_number = 9000,
         _ => (),
+    }
+    if let Some((callback, context)) = OBSERVE_ONCE.take() {
+        unsafe { callback(context) };
     }
     abi::Status::Ok
 }

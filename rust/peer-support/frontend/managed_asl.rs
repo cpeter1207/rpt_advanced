@@ -314,6 +314,11 @@ fn prepare_rows(
     codec_orders: impl FnOnce() -> Option<CodecOrders>,
     out: *mut *mut c_void,
 ) -> i32 {
+    // The controller inventory caps the number of rows. The full slice must fit isize.
+    const MAX_ROWS: usize = 32_768;
+    const _: () =
+        assert!(size_of::<abi::rptadv_asl_account_v2>() <= isize::MAX as usize / MAX_ROWS);
+
     boundary(-1, || {
         if out.is_null() || !out.is_aligned() {
             return -1;
@@ -322,12 +327,7 @@ fn prepare_rows(
         let (Some(host), Some(callbacks)) = (frontend(host), unsafe { callbacks(product) }) else {
             return -1;
         };
-        // The controller file inventory bounds the number and aggregate extent of rows.
-        if count > 32_768
-            || count
-                .checked_mul(size_of::<abi::rptadv_asl_account_v2>())
-                .is_none_or(|bytes| bytes > isize::MAX as usize)
-        {
+        if count > MAX_ROWS {
             return -1;
         }
         let rows = if count == 0 {
@@ -342,9 +342,9 @@ fn prepare_rows(
             return -1;
         };
         let mut state = host.shared.lock();
-        let Some(selection) = (unsafe {
-            state.selection(basis, attempt, rows, codec_orders, callbacks)
-        }) else {
+        let Some(selection) =
+            (unsafe { state.selection(basis, attempt, rows, codec_orders, callbacks) })
+        else {
             return -1;
         };
         let selection = Arc::new(selection);

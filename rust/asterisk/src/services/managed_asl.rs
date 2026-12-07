@@ -419,33 +419,46 @@ mod policy_tests {
         listener
     }
 
-    fn answer_probe(listener: &UdpSocket, matching: bool) {
+    #[derive(Clone, Copy, Debug)]
+    enum ProbeReply {
+        Pong,
+        NoReply,
+        MiniFrame,
+        WrongCall,
+        WrongTimestamp,
+        Ack,
+    }
+
+    fn answer_probe(listener: &UdpSocket, reply: ProbeReply) {
         let mut poke = [0u8; 64];
         let (length, from) = listener.recv_from(&mut poke).unwrap();
         assert!(from.ip().is_loopback());
         assert_eq!(length, 12);
         assert_eq!(&poke[10..12], &[6, 30]);
         let request_call = u16::from_be_bytes([poke[0], poke[1]]) & 0x7fff;
-        let response_call = if matching {
-            request_call
-        } else {
-            request_call ^ 1
-        };
         let mut pong = [0u8; 12];
         pong[..2].copy_from_slice(&0x8001u16.to_be_bytes());
-        pong[2..4].copy_from_slice(&response_call.to_be_bytes());
+        pong[2..4].copy_from_slice(&request_call.to_be_bytes());
         pong[4..8].copy_from_slice(&poke[4..8]);
         pong[10..12].copy_from_slice(&[6, 3]);
+        match reply {
+            ProbeReply::Pong => {}
+            ProbeReply::NoReply => return,
+            ProbeReply::MiniFrame => pong[0] &= 0x7f,
+            ProbeReply::WrongCall => pong[3] ^= 1,
+            ProbeReply::WrongTimestamp => pong[7] ^= 1,
+            ProbeReply::Ack => pong[11] = 4,
+        }
         assert_eq!(listener.send_to(&pong, from).unwrap(), pong.len());
     }
 
     #[test]
     fn local_iax_listener_must_return_a_matching_pong_before_adoption() {
-        for matching in [false, true] {
+        for (reply, matching) in [(ProbeReply::WrongCall, false), (ProbeReply::Pong, true)] {
             let listener = loopback_listener();
             let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
             std::thread::scope(|scope| {
-                let responder = scope.spawn(|| answer_probe(&listener, matching));
+                let responder = scope.spawn(|| answer_probe(&listener, reply));
                 assert_eq!(bound_endpoint(port), matching);
                 responder.join().unwrap();
             });
@@ -532,9 +545,9 @@ mod policy_tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
-        let apply = |token, listener: &UdpSocket, matching| {
+        let apply = |token, listener: &UdpSocket, reply| {
             std::thread::scope(|scope| {
-                let responder = scope.spawn(|| answer_probe(listener, matching));
+                let responder = scope.spawn(|| answer_probe(listener, reply));
                 let result = finish(token, 1);
                 responder.join().unwrap();
                 result
@@ -543,7 +556,7 @@ mod policy_tests {
 
         let original = account(&incumbent, 1000, 1);
         let first = prepare(0, 1, std::slice::from_ref(&original));
-        assert_eq!(apply(first, &incumbent, true), 0);
+        assert_eq!(apply(first, &incumbent, ProbeReply::Pong), 0);
         assert_eq!(finish(first, 2), 0);
         assert_eq!(finish(first, 4), 0);
         let handoff = host.asl_incoming("1000").unwrap();
@@ -575,18 +588,26 @@ mod policy_tests {
         crate::fixture::host(|state| assert_eq!(state.channels, 1));
 
         let next = account(&replacement, 1200, 2);
-        let failed = prepare(1, 3, std::slice::from_ref(&next));
-        assert_eq!(apply(failed, &replacement, false), -1);
-        assert!(host.asl_incoming("1000").is_none());
-        assert!(host.asl_incoming("1200").is_none());
-        assert_eq!(finish(failed, 3), 0);
-        assert_eq!(finish(failed, 4), 0);
-        assert!(host.asl_incoming("1000").is_some());
-        assert!(host.asl_incoming("1200").is_none());
-        crate::fixture::host(|state| assert_eq!(state.channels, 1));
+        for (attempt, reply) in [
+            (3, ProbeReply::WrongCall),
+            (4, ProbeReply::NoReply),
+            (5, ProbeReply::MiniFrame),
+            (6, ProbeReply::WrongTimestamp),
+            (7, ProbeReply::Ack),
+        ] {
+            let failed = prepare(1, attempt, std::slice::from_ref(&next));
+            assert_eq!(apply(failed, &replacement, reply), -1, "{reply:?}");
+            assert!(host.asl_incoming("1000").is_none());
+            assert!(host.asl_incoming("1200").is_none());
+            assert_eq!(finish(failed, 3), 0);
+            assert_eq!(finish(failed, 4), 0);
+            assert!(host.asl_incoming("1000").is_some());
+            assert!(host.asl_incoming("1200").is_none());
+            crate::fixture::host(|state| assert_eq!(state.channels, 1));
+        }
 
-        let retry = prepare(1, 4, std::slice::from_ref(&next));
-        assert_eq!(apply(retry, &replacement, true), 0);
+        let retry = prepare(1, 8, std::slice::from_ref(&next));
+        assert_eq!(apply(retry, &replacement, ProbeReply::Pong), 0);
         assert_eq!(finish(retry, 2), 0);
         assert_eq!(step(retry, 4), 1);
         let frontend = frontend(context).unwrap();

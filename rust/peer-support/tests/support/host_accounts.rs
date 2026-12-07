@@ -51,13 +51,15 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     let stage = |attempt, wire, role, account, credential| {
         stage_row(attempt, wire, role, account, credential, |_, _| {})
     };
+    let observe_status = group.observe.unwrap();
+    let context = host.context.expose_provenance();
     let observe = |account| {
         let mut o: host_abi::rptadv_managed_echo_status_v1 = unsafe { std::mem::zeroed() };
         o.struct_size = size_of::<host_abi::rptadv_managed_echo_status_v1>() as u32;
         o.abi_version = 1;
         let result = unsafe {
-            group.observe.unwrap()(
-                host.context,
+            observe_status(
+                ptr::with_exposed_provenance_mut(context),
                 [1; 16].as_ptr(),
                 [account; 16].as_ptr(),
                 524950,
@@ -149,6 +151,13 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     // Reversing an applied same-wire exchange restores the old native owner
     // and leaves the last committed transaction as the basis.
     let provider = unsafe { libloading::Library::new("librptadv_echolink.so.1") }.unwrap();
+    let fault =
+        unsafe { provider.get::<unsafe extern "C" fn(usize)>(b"fixture_record_fault\0") }.unwrap();
+    unsafe { fault(39) };
+    let refusal = observe(2);
+    unsafe { fault(0) };
+    assert_eq!(refusal, (-1, 0));
+    assert_eq!(observe(2), (0, 4));
     let updates =
         unsafe { provider.get::<unsafe extern "C" fn() -> usize>(b"fixture_update_count\0") }
             .unwrap();
@@ -187,15 +196,27 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(observe(2), (0, 4));
         assert_eq!(observe(4).0, -1);
 
-        for step in [1, 2] {
-            assert_eq!(phase(attempt, step), 0);
-            assert_eq!(observe(2).0, -1);
-            assert_eq!(observe(4).0, -1);
-        }
+        let finish = || {
+            for step in [1, 2] {
+                assert_eq!(phase(attempt, step), 0);
+                assert_eq!(observe(2).0, -1);
+                assert_eq!(observe(4).0, -1);
+            }
+            if rollback {
+                assert_eq!(phase(attempt, 3), 0);
+            }
+            assert_eq!(phase(attempt, 4), 0);
+        };
         if rollback {
-            assert_eq!(phase(attempt, 3), 0);
+            // Rollback republishes the same logical account and generation from the backup.
+            // A copied observation from the retired native owner must still be rejected.
+            assert_eq!(
+                observe_across_replacement(&provider, || observe(2), finish),
+                (-1, 0),
+            );
+        } else {
+            finish();
         }
-        assert_eq!(phase(attempt, 4), 0);
         let (selected, withdrawn) = if rollback { (2, 4) } else { (4, 2) };
         assert_eq!(observe(selected), (0, 4));
         assert_eq!(observe(withdrawn).0, -1);
@@ -266,4 +287,60 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(stage(9, wire, 2, 4, 4), 0);
         assert_eq!(observe(4), (0, 4));
     }
+}
+
+fn observe_across_replacement(
+    provider: &libloading::Library,
+    observe: impl FnOnce() -> (i32, u64) + Send,
+    publish_replacement: impl FnOnce(),
+) -> (i32, u64) {
+    use std::{
+        cell::Cell,
+        sync::mpsc::{self, Receiver, SyncSender},
+        thread,
+        time::Duration,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    struct Gate {
+        copied: SyncSender<()>,
+        resume: Receiver<()>,
+        released: Cell<bool>,
+    }
+    unsafe extern "C" fn after_copy(context: *mut c_void) {
+        // SAFETY: The observer lends this gate on the same thread for its native read.
+        let gate = unsafe { &*context.cast::<Gate>() };
+        if gate.copied.send(()).is_ok() {
+            gate.released.set(gate.resume.recv_timeout(TIMEOUT).is_ok());
+        }
+    }
+
+    let install = unsafe {
+        provider.get::<unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void)>(
+            b"fixture_on_account_observe\0",
+        )
+    }
+    .unwrap();
+    thread::scope(|scope| {
+        let (copied, observing) = mpsc::sync_channel(1);
+        let (resume, release) = mpsc::sync_channel(1);
+        let observation = scope.spawn(move || {
+            let gate = Gate {
+                copied,
+                resume: release,
+                released: Cell::new(false),
+            };
+            // SAFETY: The hook runs once on this thread while the gate remains live.
+            unsafe { install(after_copy, ptr::from_ref(&gate).cast_mut().cast()) };
+            let observed = observe();
+            assert!(gate.released.get(), "observation was not resumed");
+            observed
+        });
+        observing
+            .recv_timeout(TIMEOUT)
+            .expect("provider did not copy the status");
+        publish_replacement();
+        resume.send(()).expect("observer left before publication");
+        observation.join().unwrap()
+    })
 }
