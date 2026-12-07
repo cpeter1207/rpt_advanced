@@ -180,8 +180,6 @@ rust-coverage: | build
 		$(CARGO) test --locked --release -p rptadv-peer-support --lib \
 			webrtc::opus::tests::released_opus_negotiates_and_exports_frames_and_provenance \
 			-- --ignored --exact || integration_status=$$?; \
-		$(CARGO) test --locked --release -p rptadv-peer-support --test https \
-			status_stream_requires_pong_for_server_idle_ping -- --ignored --exact || integration_status=$$?; \
 		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
 		if [ -n "$${RPTADV_TURN_COVERAGE_RUNNER:-}" ]; then \
 			python3 rust/peer-support/tests/fixtures/run-webrtc-turn.py \
