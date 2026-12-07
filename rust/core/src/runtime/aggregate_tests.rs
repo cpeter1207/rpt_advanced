@@ -2129,17 +2129,33 @@ fn reload_waits_for_restored_readiness_and_retains_failed_restoration_until_safe
                 release: release.clone(),
             }) as Box<dyn DeviceHandoff>)
         };
+        let spoken = Arc::new(Mutex::new(Vec::new()));
+        let media = CapturingMedia(spoken.clone());
         let initial = station_fixture::configuration(
             &[(PORT, "1000")],
-            &[(
-                PORT,
-                ResourceKind::Interface,
-                "",
-                json!({"audio": {"device_identifier": "old"}}),
-            )],
+            &[
+                (
+                    PORT,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"audio": {"device_identifier":"old"}}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::Macro,
+                    "announce",
+                    json!({"actions":[{"action":"message","message":"Station roll call.","destination":"local"}]}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::Event,
+                    "roll-call",
+                    json!({"start":{"at":"every day at 0:02 in UTC","macro":"announce"}}),
+                ),
+            ],
         );
         let mut runtime = devices
-            .start(initial.clone(), &Media, adapter, device, clock())
+            .start(initial.clone(), &media, adapter, device, clock())
             .unwrap();
         let (mut rx, _tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
         devices
@@ -2175,6 +2191,8 @@ fn reload_waits_for_restored_readiness_and_retains_failed_restoration_until_safe
             assert_eq!(runtime.poll_reload(clock()), Ok(false));
             assert!(runtime.reload_pending());
             assert!(rx.acquire().is_none());
+            // The discarded device's external dispatcher still owns its generation.
+            assert!(runtime.adapter_control_mut(PORT, 1).is_some());
             release.store(true, Ordering::Release);
         }
         assert_eq!(
@@ -2195,6 +2213,32 @@ fn reload_waits_for_restored_readiness_and_retains_failed_restoration_until_safe
             runtime.node(PORT).unwrap().work().map(|permit| permit.id()),
             success.then_some(1)
         );
+        let due = event_clock(120);
+        let forecast = runtime.forecast_clock_speech(due);
+        assert_eq!(
+            forecast
+                .iter()
+                .filter(|source| source.text == "Station roll call.")
+                .count(),
+            usize::from(success)
+        );
+        assert!(spoken.lock().unwrap().is_empty());
+        let step = runtime.advance_commands(PORT, due).unwrap();
+        if success {
+            let Some((links::LinkEffect::None, receipt)) = step else {
+                panic!("the restored owner must run the scheduled announcement");
+            };
+            receipt.settle(true);
+            assert!(runtime.advance_commands(PORT, due).unwrap().is_none());
+            assert_eq!(*spoken.lock().unwrap(), ["Station roll call."]);
+        } else {
+            assert!(step.is_none());
+            assert!(spoken.lock().unwrap().is_empty());
+            assert_eq!(
+                devices.reload(&mut runtime, initial.clone(), &media, adapter, device, due),
+                Err(RuntimeError::Busy)
+            );
+        }
         runtime.detached(PORT, 1);
         assert!(runtime.stop(0));
     }

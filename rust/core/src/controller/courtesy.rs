@@ -121,16 +121,12 @@ impl CourtesyPlanner {
         });
     }
     pub fn set_phone(&mut self, media: PreparedMedia) {
-        if media.1 {
-            self.phone = Some(self.media.len());
-            self.media.push(media);
-        }
+        self.phone = Some(self.media.len());
+        self.media.push(media);
     }
     pub fn set_webrtc(&mut self, media: PreparedMedia) {
-        if media.1 {
-            self.webrtc = Some(self.media.len());
-            self.media.push(media);
-        }
+        self.webrtc = Some(self.media.len());
+        self.media.push(media);
     }
     pub fn phone_edge(&mut self, ingress: u64, keyed: bool, now: u64, due: u64, trace: &mut Trace) {
         if let Some(media) = self.phone {
