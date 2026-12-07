@@ -1247,7 +1247,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         reply: Option<crate::link::PeerReply>,
         operator: bool,
     ) -> Result<(), RuntimeError> {
-        if selector.is_empty() || !crate::config::message_selector_valid(selector) {
+        if !crate::config::message_selector_valid(selector) {
             return Err(RuntimeError::Rejected);
         }
         let node = self

@@ -180,8 +180,7 @@ pub struct ResolvedMessageSettings {
 }
 
 pub(crate) fn selector_valid(value: &str) -> bool {
-    value.is_empty()
-        || (value.len() <= 127
-            && !value.starts_with('0')
-            && value.bytes().all(|b| b.is_ascii_digit()))
+    (1..=127).contains(&value.len())
+        && !value.starts_with('0')
+        && value.bytes().all(|b| b.is_ascii_digit())
 }

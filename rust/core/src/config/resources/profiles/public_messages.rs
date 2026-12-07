@@ -88,7 +88,7 @@ fn destination_name(destination: PlaybackDestination) -> &'static str {
 }
 fn selector(v: &Value) -> Option<Value> {
     v.as_str()
-        .filter(|s| s.len() <= 63 && crate::config::message_selector_valid(s))
+        .filter(|s| s.is_empty() || (s.len() <= 63 && crate::config::message_selector_valid(s)))
         .map(Value::from)
 }
 fn sequence(v: &Value) -> Option<Value> {
@@ -1245,6 +1245,31 @@ mod tests {
                 .iter()
                 .all(|source| !source.text.starts_with("Retired "))
         );
+    }
+
+    #[test]
+    fn empty_port_selector_clears_the_inherited_message_selector() {
+        use crate::station_fixture::{PORT, SITE, configuration};
+
+        let runtime = configuration(
+            &[(PORT, "ridge")],
+            &[
+                (
+                    SITE,
+                    ResourceKind::Message,
+                    "report",
+                    json!({"content":"Ready", "dtmf_id":"8"}),
+                ),
+                (PORT, ResourceKind::Message, "report", json!({"dtmf_id":""})),
+            ],
+        );
+        let site = &runtime.scopes[&ResourceScope::Site(SITE.parse().unwrap())].messages;
+        let port = &runtime.scopes[&ResourceScope::Port(PORT.parse().unwrap())].messages;
+        assert_eq!(site.definitions["report"].dtmf_id.as_deref(), Some("8"));
+        assert!(port.definitions["report"].dtmf_id.is_none());
+        assert_eq!(port.definitions["report"].content, "Ready");
+        assert_eq!(port.effective["report"].1["dtmf_id"], "");
+        assert!(port.warnings.is_empty());
     }
 
     #[test]

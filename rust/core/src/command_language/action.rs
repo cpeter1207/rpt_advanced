@@ -343,7 +343,7 @@ fn prepare(v: &Value, persisted: bool) -> Result<PreparedAction> {
         match a {
             "site_status" => {
                 let s = f.text("selector")?;
-                if s.is_empty() || !crate::config::message_selector_valid(s) {
+                if !crate::config::message_selector_valid(s) {
                     return Err(ActionError::Field("selector"));
                 }
                 link(LinkAction::SiteStatus, Some(s))?

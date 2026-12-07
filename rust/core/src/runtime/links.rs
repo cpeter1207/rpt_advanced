@@ -1376,7 +1376,7 @@ impl NodeLinkControl {
             }
             LinkAction::CancelMessage => LinkEffect::CancelMessage,
             action @ (LinkAction::Message | LinkAction::SiteStatus) => {
-                if remote.is_empty() || !crate::config::message_selector_valid(&remote) {
+                if !crate::config::message_selector_valid(&remote) {
                     return Err(AdmissionError::Invalid);
                 }
                 if action == LinkAction::SiteStatus {

@@ -192,7 +192,7 @@ impl Completed<'_> {
             D::Fixed(a) if p.is_empty() => a.clone(),
             D::Fixed(_) => return Err(ActionError::Parameter),
             D::Link(LinkAction::Message | LinkAction::SiteStatus)
-                if p.is_empty() || !crate::config::message_selector_valid(p) =>
+                if !crate::config::message_selector_valid(p) =>
             {
                 return Err(ActionError::Parameter);
             }

@@ -1144,8 +1144,9 @@ fn read_only_selectors_reject_invalid_arguments_and_keep_the_exact_reply() {
         Ok(LinkEffect::CancelMessage)
     ));
     let signals = crate::link::PeerSignals::new();
+    let overlong = "9".repeat(128);
     for action in [LinkAction::SiteStatus, LinkAction::Message] {
-        for selector in ["", "0", "01", "unknown"] {
+        for selector in ["", "0", "01", "unknown", &overlong] {
             assert!(matches!(
                 links.command(
                     operation(action, selector),
