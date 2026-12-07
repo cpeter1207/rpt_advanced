@@ -674,7 +674,7 @@ fn status_stream_requires_pong_for_server_idle_ping() {
         (socket, publisher)
     };
 
-    let (mut unanswered, _unanswered_publisher) = open();
+    let (mut unanswered, unanswered_publisher) = open();
     let (mut answered, publisher) = open();
 
     let Message::Ping(unanswered_nonce) = unanswered.read().unwrap() else {
@@ -685,6 +685,11 @@ fn status_stream_requires_pong_for_server_idle_ping() {
     let unsolicited = b"previous".to_vec().into();
     assert_ne!(unanswered_nonce, unsolicited);
     unanswered.send(Message::Pong(unsolicited)).unwrap();
+    assert!(unanswered_publisher.event(Arc::new(json!({"kind":"port.changed"}))));
+    assert_eq!(
+        status_frame(&mut unanswered),
+        json!({"type":"event","boot_id":"boot","seq":"2","kind":"port.changed"})
+    );
     let Message::Ping(answered_nonce) = answered.read().unwrap() else {
         panic!("expected an idle Ping for the second viewer");
     };

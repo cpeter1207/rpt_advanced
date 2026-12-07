@@ -974,11 +974,11 @@ mod tests {
         let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), Some(15));
         publisher.seed_meters([reading(
             "rx",
-            json!({"peak_dbfs":null,"monotonic_ms":"1","signal_state":"silence"}),
+            json!({"peak_dbfs":null,"monotonic_ms":"1","quality":"valid","signal_state":"silence"}),
         )]);
         publisher.meters(&[reading(
             "rx",
-            json!({"peak_dbfs":null,"monotonic_ms":"2","signal_state":"silence"}),
+            json!({"peak_dbfs":null,"monotonic_ms":"2","quality":"valid","signal_state":"silence"}),
         )]);
         assert!(
             timeout(Duration::from_millis(10), stream.next(false))
@@ -987,7 +987,7 @@ mod tests {
         );
         publisher.meters(&[reading(
             "rx",
-            json!({"peak_dbfs":-21,"monotonic_ms":"3","signal_state":"audio"}),
+            json!({"peak_dbfs":-21,"monotonic_ms":"3","quality":"valid","signal_state":"audio"}),
         )]);
         let Outgoing::Meters(batch, _) = stream.next(false).await else {
             panic!("missing changed level");
@@ -995,7 +995,7 @@ mod tests {
         assert!(stream.admit_meter_chunk(&batch, 1));
         publisher.meters(&[reading(
             "rx",
-            json!({"peak_dbfs":-21,"monotonic_ms":"4","signal_state":"audio"}),
+            json!({"peak_dbfs":-21,"monotonic_ms":"4","quality":"valid","signal_state":"audio"}),
         )]);
         assert!(
             timeout(Duration::from_millis(75), stream.next(false))
