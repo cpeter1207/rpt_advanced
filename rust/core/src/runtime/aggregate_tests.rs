@@ -3279,6 +3279,168 @@ fn scheduler_failure_consumes_only_its_occurrence_and_preserves_the_prior_status
 }
 
 #[test]
+fn retired_rf_voice_controls_leave_the_replacement_ports_private_recording_intact() {
+    use crate::controller::VoiceCaptureProgress;
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let device = |_: &str, _: &ResolvedNodeSettings| {
+        Ok(Box::new(Device(log.clone())) as Box<dyn DeviceHandoff>)
+    };
+    let mut runtime = station_fixture::start(
+        station_fixture::configuration(&[(PORT, "1000")], &[]),
+        &Media,
+        adapter,
+        device,
+        clock(),
+    )
+    .unwrap();
+    runtime.isolate_rf_voice(PORT, true);
+    runtime.start_rf_voice(PORT);
+    {
+        let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+        let mut active = tx.acquire().unwrap();
+        assert!(!active.state().controller.public_qualified_rx(true, &[0.75]));
+    }
+
+    // The replacement has the same station number but a different registered UUID.
+    station_fixture::reload(
+        &mut runtime,
+        station_fixture::configuration(&[(SECOND, "1000")], &[]),
+        &Media,
+        adapter,
+        device,
+        clock(),
+    )
+    .unwrap();
+    runtime.isolate_rf_voice(SECOND, true);
+    runtime.start_rf_voice(SECOND);
+    let (_, mut tx) = runtime.node(SECOND).unwrap().register_audio().unwrap();
+    {
+        let mut active = tx.acquire().unwrap();
+        assert!(!active.state().controller.public_qualified_rx(true, &[-0.5]));
+    }
+
+    runtime.stop_rf_voice(PORT);
+    runtime.isolate_rf_voice(PORT, false);
+    runtime.start_rf_voice(PORT);
+    let mut stale = vec![0.25];
+    assert!(matches!(
+        runtime.drain_rf_voice(PORT, &mut stale, 8),
+        VoiceCaptureProgress::Failed
+    ));
+    assert_eq!(stale, [0.25]);
+    assert!(matches!(
+        runtime.queue_rf_voice(PORT, Box::new(TestPcm(0)), None),
+        Err(RuntimeError::MissingNode)
+    ));
+
+    {
+        let mut active = tx.acquire().unwrap();
+        let controller = &mut active.state().controller;
+        assert!(!controller.public_qualified_rx(true, &[0.375]));
+        assert!(!controller.public_qualified_rx(false, &[]));
+    }
+    let mut samples = Vec::new();
+    assert!(matches!(
+        runtime.drain_rf_voice(SECOND, &mut samples, 8),
+        VoiceCaptureProgress::Complete
+    ));
+    assert_eq!(samples, [-0.5, 0.375]);
+    runtime.isolate_rf_voice(SECOND, false);
+    assert!(
+        tx.acquire()
+            .unwrap()
+            .state()
+            .controller
+            .public_qualified_rx(true, &[0.5])
+    );
+}
+
+#[test]
+fn port_replacement_rechecks_adapter_generation_and_waits_for_every_removed_device() {
+    struct GatedDevice {
+        waits: bool,
+        ready: Arc<AtomicBool>,
+        closes: Arc<AtomicUsize>,
+    }
+    impl DeviceHandoff for GatedDevice {
+        fn quiesce(&mut self) -> bool {
+            !self.waits || self.ready.load(Ordering::SeqCst)
+        }
+        fn close(&mut self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn open(&mut self, _: &GenerationSettings) -> bool {
+            true
+        }
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let device = |name: &str, _: &ResolvedNodeSettings| {
+        Ok(Box::new(GatedDevice {
+            waits: name == THIRD,
+            ready: ready.clone(),
+            closes: closes.clone(),
+        }) as Box<dyn DeviceHandoff>)
+    };
+    let mut runtime = station_fixture::start(
+        station_fixture::configuration(&[(PORT, "1000"), (THIRD, "3000")], &[]),
+        &Media,
+        adapter,
+        device,
+        clock(),
+    )
+    .unwrap();
+    let replacement = station_fixture::configuration(&[(SECOND, "1000")], &[]);
+    let staged = runtime
+        .prepare_configuration(
+            replacement.clone(),
+            &Media,
+            |id, settings| Ok((adapter(&id.to_string(), settings)?, false)),
+            |id, settings| device(&id.to_string(), settings),
+            clock(),
+        )
+        .unwrap();
+    let revision = runtime.revision();
+    let old_work = runtime.node(PORT).unwrap().work().unwrap();
+    let fresh_adapter = adapter(PORT, runtime.settings(PORT).unwrap()).unwrap();
+    assert_eq!(
+        runtime.replace_adapter(PORT, fresh_adapter, clock().now_ms),
+        Ok(2)
+    );
+    assert_eq!(runtime.revision(), revision);
+    assert_eq!(
+        runtime.adopt_configuration(staged, clock()),
+        Err(RuntimeError::Rejected)
+    );
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    assert!(runtime.detached(PORT, 1));
+    drop(old_work);
+    runtime.reclaim();
+
+    station_fixture::reload(
+        &mut runtime,
+        replacement.clone(),
+        &Media,
+        adapter,
+        device,
+        clock(),
+    )
+    .unwrap();
+    assert!(runtime.reload_pending());
+    assert_eq!(runtime.revision(), revision);
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.poll_reload(clock()), Ok(false));
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    ready.store(true, Ordering::SeqCst);
+    assert_eq!(runtime.poll_reload(clock()), Ok(true));
+    runtime.confirm_station_replacements(&replacement).unwrap();
+    assert_eq!(runtime.node_names(), [SECOND]);
+    assert_eq!(closes.load(Ordering::SeqCst), 2);
+    assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
 fn successful_reload_retains_fixed_handles_hub_and_work_until_detached() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let device = |_: &str, _: &ResolvedNodeSettings| {
