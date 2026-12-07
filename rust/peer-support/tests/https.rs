@@ -611,6 +611,19 @@ fn status_stream_revalidates_trust_and_shuts_down_authenticated_connections() {
     let allow = &[("cli", "cli")];
     let (mut listener, mut inbox) = pki.start(pki.trust("client", allow));
     let config = pki.client("backend", Some("cli"));
+    for (pages, expected) in [(vec![], 503), (vec![json!({"complete":true})], 403)] {
+        let mut conn = connect(listener.local_addr(), config.clone(), "localhost");
+        send_status(&mut conn, "localhost", "");
+        let admitted = claim(&mut inbox);
+        let (publisher, stream) = StatusStream::new("boot".into(), pages, None);
+        if expected == 403 {
+            listener.replace_trust(pki.trust("client", &[])).unwrap();
+        }
+        admitted.respond_status_stream(stream);
+        assert_eq!(status(&mut conn).unwrap(), expected);
+        assert!(!publisher.is_open());
+        listener.replace_trust(pki.trust("client", allow)).unwrap();
+    }
     let mut open = |listener: &Listener| {
         let mut conn = connect(listener.local_addr(), config.clone(), "localhost");
         send_status(&mut conn, "localhost", "");
@@ -839,6 +852,7 @@ fn enforces_origin_media_uri_and_streamed_body_bounds_before_claim() {
         (valid("/", "Origin: https://untrusted.local\r\n"), 403),
         (valid("/", "Authorization: Bearer rptadv_fixture\r\n"), 403),
         (valid("/", "X-HTTP-Method-Override: GET\r\n"), 400),
+        (valid("/", "Content-Encoding: gzip\r\n"), 415),
         (valid("https://elsewhere.local/a", ""), 400),
         (valid("//user@elsewhere.local/a", ""), 400),
         (valid(&format!("/{}", "x".repeat(3000)), ""), 414),
@@ -1198,10 +1212,12 @@ fn rejects_invalid_method_syntax_before_handoff_and_checks_local_policy() {
     assert_eq!(status(&mut client).unwrap(), 400);
     assert!(inbox.try_recv().is_none());
     assert!(ServiceId::new("header name\n").is_err());
+    assert!(OriginPolicy::new(vec![], vec!["https://console.local".into()]).is_err());
     for (host, origin) in [
         ("a@localhost", "https://console.local"),
         ("localhost", "https://x@console.local"),
         ("localhost", "https://console.local/other"),
+        ("localhost", "ftp://console.local"),
     ] {
         assert!(OriginPolicy::new(vec![host.into()], vec![origin.into()]).is_err());
     }
@@ -1261,10 +1277,36 @@ fn browser_principal_is_per_request_and_requires_an_exact_proxy_pin() {
     assert!(accept(&mut inbox).is_none());
     assert_eq!(status(&mut proxy).unwrap(), 204);
 
-    for subject in ["", "subject-a\r\nX-Rpt-Advanced-Oidc-Subject: duplicate"] {
+    let valid_assertion = assertion("subject-a");
+    let issuer = "https://fixture.local/realms/test";
+    let without_issuer =
+        valid_assertion.replace(&format!("X-Rpt-Advanced-Oidc-Issuer: {issuer}\r\n"), "");
+    let invalid = [
+        assertion(""),
+        assertion("two words"),
+        assertion(&"a".repeat(256)),
+        assertion("subject-a\r\nX-Rpt-Advanced-Oidc-Subject: duplicate"),
+        valid_assertion.replace(issuer, "http://fixture.local/realms/test"),
+        valid_assertion.replace(issuer, "https://fixture.local/realms/test?source=example"),
+        valid_assertion.replace(issuer, "https://fixture.local/realms/test#settings"),
+        valid_assertion.replace(
+            issuer,
+            &format!("https://fixture.local/{}", "x".repeat(2048)),
+        ),
+        without_issuer.replace(
+            "X-Rpt-Advanced-Oidc-Subject: subject-a",
+            "X-Rpt-Advanced-Linux-Username: example",
+        ),
+        without_issuer,
+    ];
+    for (case, wire) in invalid.into_iter().enumerate() {
         let mut invalid = connect(addr, pki.client("backend", Some("nginx")), "localhost");
-        send(&mut invalid, assertion(subject).as_bytes()).unwrap();
-        assert_eq!(status(&mut invalid).unwrap(), 400);
+        send(&mut invalid, wire.as_bytes()).unwrap();
+        assert_eq!(
+            status(&mut invalid).unwrap(),
+            400,
+            "invalid assertion {case}"
+        );
         assert!(inbox.try_recv().is_none());
     }
 
@@ -1388,6 +1430,12 @@ fn review_real_http_response_preserves_representation_and_bounds_head_and_body()
         hyper::Response::new(vec![0; 4 * 1024 * 1024 + 1]),
         hyper::Response::builder()
             .header("etag", "x".repeat(16 * 1024))
+            .body(Vec::new())
+            .unwrap(),
+        (0..64)
+            .fold(hyper::Response::builder(), |reply, index| {
+                reply.header(format!("x-field-{index}"), "value")
+            })
             .body(Vec::new())
             .unwrap(),
     ] {

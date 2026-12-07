@@ -51,15 +51,26 @@ fn review_reply_uses_transport_version_and_no_extensions() {
 
 #[test]
 fn status_upgrade_required_advertises_only_the_transport_upgrade() {
-    for (code, upgrade, connection) in [
-        (StatusCode::UPGRADE_REQUIRED, "websocket", Some("Upgrade")),
-        (StatusCode::UPGRADE_REQUIRED, "other", None),
-        (StatusCode::OK, "websocket", None),
+    for (code, upgrade, supplied, connection) in [
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            "websocket",
+            "unused",
+            Some("Upgrade"),
+        ),
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            "websocket",
+            "close",
+            Some("Upgrade, close"),
+        ),
+        (StatusCode::UPGRADE_REQUIRED, "other", "unused", None),
+        (StatusCode::OK, "websocket", "unused", None),
     ] {
         let response = Response::builder()
             .status(code)
             .header("upgrade", upgrade)
-            .header("connection", "untrusted")
+            .header("connection", supplied)
             .body(Vec::new())
             .unwrap();
         let wire = http::encode(response);
