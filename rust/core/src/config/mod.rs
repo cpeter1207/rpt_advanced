@@ -53,39 +53,15 @@ pub struct ConfigWarning {
 }
 
 impl ConfigWarning {
-    pub(crate) fn new(
-        line: usize,
-        section: &str,
-        key: &str,
-        value: &str,
-        message: &str,
-        fallback: &str,
-    ) -> Self {
+    /// Report a DTMF selector that exceeded the command length.
+    pub(crate) fn message_selector_too_long(section: &str, selector: &str) -> Self {
         Self {
-            line,
+            line: 0,
             section: section.to_owned(),
-            key: key.to_owned(),
-            // URLs may carry private query parameters; never echo them in diagnostics.
-            value: if key == "commands" && section.starts_with("dtmf_macro ") {
-                "<redacted command stream>".to_owned()
-            } else if section.starts_with("mailbox ")
-                || matches!(key, "directory_password" | "proxy_password")
-            {
-                "<redacted secret>".to_owned()
-            } else if matches!(key, "statpost_url" | "iax_registration_url") {
-                "<redacted URL>".to_owned()
-            } else {
-                value.to_owned()
-            },
-            message: message.to_owned(),
-            fallback: if key == "commands"
-                && section.starts_with("dtmf_macro ")
-                && fallback != "macro unavailable"
-            {
-                "<redacted command stream>".to_owned()
-            } else {
-                fallback.to_owned()
-            },
+            key: "dtmf_id".into(),
+            value: selector.to_owned(),
+            message: "selector and effective prefix exceed the command length".into(),
+            fallback: "not DTMF addressable".into(),
         }
     }
 }

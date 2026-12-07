@@ -3,7 +3,7 @@
 use super::render;
 use crate::{
     composition::{Composition, CompositionError, MorseRequirement, Segment},
-    config::{BindingSource, ResolvedMessageSettings},
+    config::{BindingSource, ConfigWarning, ResolvedMessageSettings},
     media::{MediaProgram, MediaSource, MorseSource, SpeechSource},
     messages::{
         Daypart, MAX_MESSAGE_BYTES, Message, MessageArgument, MessageCatalog, MessageForms,
@@ -24,7 +24,7 @@ pub(super) struct MessageRecipes {
     pub site_selectors: BTreeMap<String, usize>,
     pub alarm_messages: BTreeMap<(String, &'static str), usize>,
     pub site_unavailable: usize,
-    pub warnings: Vec<crate::config::ConfigWarning>,
+    pub warnings: Vec<ConfigWarning>,
 }
 
 impl MessageRecipes {
@@ -97,14 +97,8 @@ impl MessageRecipes {
                 continue;
             };
             if selector.len() > 127 {
-                self.warnings.push(crate::config::ConfigWarning::new(
-                    0,
-                    section,
-                    "dtmf_id",
-                    selector,
-                    "selector and effective prefix exceed the command length",
-                    "not DTMF addressable",
-                ));
+                self.warnings
+                    .push(ConfigWarning::message_selector_too_long(section, selector));
                 continue;
             }
             let mut unit = catalog
@@ -147,14 +141,8 @@ impl MessageRecipes {
         let index = self.items.len();
         if let Some(selector) = selector {
             if selector.len() > 127 {
-                self.warnings.push(crate::config::ConfigWarning::new(
-                    0,
-                    section,
-                    "dtmf_id",
-                    &selector,
-                    "selector and effective prefix exceed the command length",
-                    "not DTMF addressable",
-                ));
+                self.warnings
+                    .push(ConfigWarning::message_selector_too_long(section, &selector));
             } else if self.selectors.insert(selector, index).is_some() {
                 return Err(crate::config::ConfigError::structure(
                     section,

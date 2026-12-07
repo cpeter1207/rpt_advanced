@@ -1133,7 +1133,27 @@ fn message_admission_keeps_unique_selectors_and_preserves_oversized_recipes_by_i
             .unwrap(),
         1
     );
-    assert_eq!(recipes.warnings.len(), 1);
+    let [warning] = recipes.warnings.as_slice() else {
+        panic!("the oversized selector should emit exactly one warning");
+    };
+    assert_eq!(
+        (
+            warning.line,
+            warning.section.as_str(),
+            warning.key.as_str(),
+            warning.value.as_str(),
+            warning.message.as_str(),
+            warning.fallback.as_str(),
+        ),
+        (
+            0,
+            "station",
+            "dtmf_id",
+            "1".repeat(128).as_str(),
+            "selector and effective prefix exceed the command length",
+            "not DTMF addressable",
+        )
+    );
     assert_eq!(recipes.selectors.len(), 1);
     assert!(recipes.items[1].playback().is_some());
     assert!(
