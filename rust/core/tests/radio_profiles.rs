@@ -1064,6 +1064,65 @@ fn signal_bindings_ignore_unneeded_input_pins_and_require_owned_encoder_outputs(
 }
 
 #[test]
+fn site_external_ctcss_requires_a_pin_that_the_port_can_supply() {
+    use rpt_advanced_core::config::resources::profiles::radio::{ParallelOutput, SignalSource};
+
+    let device = "/dev/ttyUSB0";
+    for (source, pin) in [
+        (SignalSource::Serial, json!(["DTR"])),
+        (SignalSource::Parallel, json!([4])),
+    ] {
+        with_port(
+            &[
+                (
+                    false,
+                    Kind::TxSignaling,
+                    Some(json!({
+                        "ctcss":{"enabled":true,"source":"external","output":{"source":source.as_str()}}
+                    })),
+                ),
+                (
+                    true,
+                    Kind::Interface,
+                    (source == SignalSource::Serial).then(|| json!({"serial":{"device":device}})),
+                ),
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ctcss":{"output":{"source":source.as_str(),"pin":pin}}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let site = &profiles.site().signals.tx.ctcss;
+                assert!(site.enabled);
+                let incomplete = site.output.as_ref().unwrap();
+                assert_eq!(incomplete.source, source);
+                assert!(incomplete.pins.is_empty());
+                for resource in [id(3), id(1)] {
+                    assert!(profiles.site_diagnostics().iter().any(|diagnostic| {
+                        diagnostic.resource.id == resource && diagnostic.field == "pin"
+                    }));
+                }
+
+                let port = profiles.port(id(2)).unwrap();
+                let tone = &port.signals.tx.ctcss;
+                assert!(tone.enabled);
+                let output = tone.output.as_ref().unwrap();
+                assert_eq!(output.source, source);
+                assert_eq!(output.pins, [4]);
+                if source == SignalSource::Serial {
+                    assert_eq!(port.interface.serial.device.as_deref(), Some(device));
+                    assert_eq!(output.serial_pins().collect::<Vec<_>>(), ["DTR"]);
+                } else {
+                    assert_eq!(port.interface.parallel.outputs[2], ParallelOutput::Low);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn external_ctcss_encoder_cannot_share_the_serial_ptt_line() {
     for (encoder_pin, compatible) in [("DTR", true), ("RTS", false)] {
         with_port(
@@ -2279,13 +2338,16 @@ fn remote_projection_preserves_inherited_scan_order_and_native_memory_modes() {
 
 #[test]
 fn remote_projection_preserves_carrier_and_memory_tone_sources_without_an_external_encoder() {
-    for (audio, carrier, expected_audio, expected_carrier, tx_ctcss) in [
+    use rpt_advanced_core::config::resources::profiles::radio::SignalSource;
+
+    for (audio, carrier, expected_audio, expected_carrier, tx_ctcss, ptt) in [
         (
             "alsa",
             json!({"source":"key_down","scancode":33}),
             "alsa",
             "key_down",
             true,
+            "hamlib",
         ),
         (
             "radio_interface",
@@ -2293,6 +2355,23 @@ fn remote_projection_preserves_carrier_and_memory_tone_sources_without_an_extern
             "cm119",
             "usb",
             false,
+            "hamlib",
+        ),
+        (
+            "alsa",
+            json!({"source":"key_down","scancode":33}),
+            "alsa",
+            "key_down",
+            true,
+            "none",
+        ),
+        (
+            "radio_interface",
+            json!({"source":"radio_interface_gpio","pin":[3]}),
+            "cm119",
+            "usb",
+            false,
+            "none",
         ),
     ] {
         with_port(
@@ -2333,7 +2412,7 @@ fn remote_projection_preserves_carrier_and_memory_tone_sources_without_an_extern
                     true,
                     Kind::TxSignaling,
                     Some(json!({
-                        "ptt":{"source":"hamlib"},
+                        "ptt":{"source":ptt},
                         "ctcss":{"enabled":tx_ctcss,"source":"auto"},
                         "dcs":{"enabled":!tx_ctcss,"source":"hamlib","code":"047N"}
                     })),
@@ -2341,14 +2420,16 @@ fn remote_projection_preserves_carrier_and_memory_tone_sources_without_an_extern
             ],
             |candidate| {
                 let profiles = candidate.resolve_radio_profiles().unwrap();
-                let dto = serde_json::to_value(
-                    profiles
-                        .port(id(2))
-                        .unwrap()
-                        .remote_settings("376")
-                        .unwrap(),
-                )
-                .unwrap();
+                let port = profiles.port(id(2)).unwrap();
+                assert!(port.remote.enabled);
+                let settings = port.remote_settings("376");
+                if ptt == "none" {
+                    assert_eq!(port.signals.tx.ptt.source, SignalSource::NoActuator);
+                    assert!(!port.signals.tx.ctcss.enabled && !port.signals.tx.dcs.enabled);
+                    assert!(settings.is_none());
+                    return;
+                }
+                let dto = serde_json::to_value(settings.unwrap()).unwrap();
                 assert_eq!(dto["audio_source"], expected_audio);
                 assert_eq!(dto["cor_source"], expected_carrier);
                 assert_eq!(dto["ptt_source"], "hamlib");
