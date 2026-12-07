@@ -1337,6 +1337,96 @@ fn verify_speech_boundary(segments: &[&str], blocked: &'static std::ffi::CStr) {
 }
 
 #[test]
+fn composition_late_speech_failure_or_cancellation_emits_no_partial_audio() {
+    let speech = |text: &str| MediaSource {
+        speech: Some(rpt_advanced_core::media::SpeechSource {
+            text: text.into(),
+            model: "voice.onnx".into(),
+            speed_percent: 100,
+            level_db: 0,
+        }),
+        ..MediaSource::default()
+    };
+    for cancel in [false, true] {
+        let gate = Arc::new(StreamingGate::default());
+        let mut later = fixture(48_000, 1_024, 0.1);
+        if cancel {
+            later.streaming_gate = Some(Arc::clone(&gate));
+        } else {
+            later.first_read_code = 1;
+        }
+        let mut session = StationSession::new(
+            "1000".into(),
+            1,
+            fixture_context(fixture(48_000, 1_024, 0.25), true, false),
+            fixture_context(later, false, true),
+        )
+        .unwrap();
+        let _release = ReleaseStreamingRead(Arc::clone(&gate));
+        let mut first = speech("First part.");
+        first.file = Some("first.wav".into());
+        let mut reader = session
+            .register_program(
+                MediaProgram {
+                    primary: vec![first, speech("Second part.")],
+                    morse: vec![],
+                },
+                false,
+            )
+            .unwrap();
+        let mut job = session.jobs.pop().unwrap();
+        let control = Arc::clone(&job.control);
+        reader.start();
+
+        let mut task = std::pin::pin!(produce(
+            &mut job,
+            1,
+            &session.file,
+            &session.speech,
+            &session.stopping,
+            &session.lifecycle,
+            InboundRing::open,
+        ));
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut cancelled = false;
+        let mut output = [0.0; 64];
+        loop {
+            if cancel && !cancelled && gate.entered.load(Ordering::Acquire) {
+                assert_eq!(reader.render(&mut output), PcmRead::Pending);
+                reader.cancel();
+                gate.released.store(true, Ordering::Release);
+                cancelled = true;
+            }
+            if task.as_mut().poll(&mut cx).is_ready() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preflight did not finish"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // SAFETY: the session retains both boxed fixtures through these reads.
+        let first = unsafe { &*session.file.handle.as_ptr().cast::<Fixture>() };
+        let later = unsafe { &*session.speech.handle.as_ptr().cast::<Fixture>() };
+        assert_eq!(first.reads.load(Ordering::Acquire), 1);
+        assert!(later.reads.load(Ordering::Acquire) > 0);
+        assert_eq!(cancelled, cancel);
+        assert_eq!(control.consumer_outstanding.load(Ordering::Acquire), 0);
+        if cancel {
+            assert_eq!(control.failed.load(Ordering::Acquire), 0);
+            assert_eq!(control.completed.load(Ordering::Acquire), 0);
+            assert_eq!(reader.render(&mut output), PcmRead::Pending);
+        } else {
+            assert_eq!(reader.render(&mut output), PcmRead::Failed);
+        }
+        assert_eq!(output, [0.0; 64]);
+    }
+}
+
+#[test]
 fn station_worker_starts_even_without_preconfigured_media() {
     let mut session = StationSession::new(
         "1000".into(),

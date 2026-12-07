@@ -230,6 +230,75 @@ fn confirmed_credential_replacement_fences_older_snapshots_and_restore_edits() {
     );
 }
 
+#[test]
+fn first_account_save_counts_the_public_graph_and_both_encrypted_records() {
+    if maintenance::fix1_keys(
+        "configuration_transaction::tests::private::review::first_account_save_counts_the_public_graph_and_both_encrypted_records",
+    ) {
+        return;
+    }
+    let (fixture, store) = Fixture::new();
+    let key = KeyId::new("example").unwrap();
+    let slot = CredentialSlot::AllStarLink;
+    let id = INSTANCE.parse().unwrap();
+    let limits = |max_paths, max_file_bytes| CaptureLimits {
+        max_paths,
+        max_file_bytes,
+        ..LIMITS
+    };
+    {
+        let guard = store.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+        first(&tx);
+        let original = tx.inspect().unwrap();
+        let working = digest(&tx.inventory().unwrap());
+        let save = |tx: &Transaction<'_, '_>, password: &str| {
+            commit_account(
+                tx,
+                "account",
+                Some((INSTANCE, 123)),
+                &[write(Some(json!(password)), id, slot)],
+            )
+        };
+        let overlong = "x".repeat(1500);
+        for (paths, bytes, password) in [
+            (2, LIMITS.max_file_bytes, "fixture"),
+            (3, LIMITS.max_file_bytes, "fixture"),
+            (4, LIMITS.max_file_bytes, "fixture"),
+            (5, 1500, overlong.as_str()),
+        ] {
+            let bounded = Transaction::new(&guard, limits(paths, bytes)).with_write_key(&key);
+            assert_eq!(
+                save(&bounded, password).unwrap_err(),
+                TransactionError::InvalidCandidate
+            );
+            assert_eq!(tx.inspect().unwrap().digest, original.digest);
+            assert_eq!(digest(&tx.inventory().unwrap()), working);
+        }
+        let fits = Transaction::new(&guard, limits(5, LIMITS.max_file_bytes)).with_write_key(&key);
+        save(&fits, "fixture").unwrap();
+        activate(&fits);
+    }
+    drop(store);
+
+    let reopened = WorkingFiles::open(&fixture.0).unwrap();
+    let guard = reopened.try_edit().unwrap();
+    for paths in [4, 5] {
+        let selected = Transaction::new(&guard, limits(paths, LIMITS.max_file_bytes))
+            .inspect()
+            .unwrap();
+        assert_eq!(selected.state.desired.revision.as_str(), "account");
+        assert!(selected.desired.assemble_candidate().is_ok());
+        if paths == 4 {
+            assert_eq!(selected.status, StartupStatus::SecretsUnavailable);
+            assert_eq!(selected.private.configured(id, slot), None);
+        } else {
+            assert_eq!(selected.status, StartupStatus::Ready);
+            assert_eq!(selected.private.configured(id, slot), Some(true));
+        }
+    }
+}
+
 /// Materialize a retained fixture whose authenticated leaf used a different delivered key.
 pub(super) fn mixed_key_selection(
     tx: &Transaction<'_, '_>,
