@@ -1702,6 +1702,137 @@ fn fix3_rotation_resumes_exact_sealed_versions_after_owner_is_dropped() {
 }
 
 #[test]
+fn bounded_retain_preserves_an_interrupted_multi_root_rotation() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::bounded_retain_preserves_an_interrupted_multi_root_rotation",
+    ) {
+        return;
+    }
+    let (fixture, owner) = fix1_private();
+    let key = KeyId::new("example").unwrap();
+    let store = STORE.parse().unwrap();
+    {
+        let guard = owner.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+        let mut pins = vec![tx.inspect().unwrap().state.desired];
+        commit_account(
+            &tx,
+            "next",
+            Some((INSTANCE, 123)),
+            &[write(
+                Some(json!("x".repeat(1600))),
+                INSTANCE.parse().unwrap(),
+                CredentialSlot::AllStarLink,
+            )],
+        )
+        .unwrap();
+        activate(&tx);
+        for revision in ["recovery-a", "recovery-b", "recovery-c"] {
+            pins.push(
+                crate::configuration_transaction::tests::maintenance::fix1_orphan(&guard, revision),
+            );
+        }
+        Maintenance::new(&guard, store, LIMITS)
+            .retain(
+                owner.provisioning_writer_lease().unwrap(),
+                tx.inspect().unwrap().digest,
+                &pins,
+                &key,
+            )
+            .unwrap();
+    }
+    drop(owner);
+    let mut request = fix3_request(&fixture);
+    request["expected_state_sha256"] = command(1, &request, None).unwrap()["state_sha256"].clone();
+    request["write_key_id"] = json!("example");
+    request["new_key_id"] = json!("alternate");
+    let interrupt = |point| {
+        if point == Boundary::IntentRename {
+            Err(TransactionError::StorageFault)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(
+        command(5, &request, Some(&interrupt)),
+        Err(MaintenanceError::DurabilityUnknown)
+    );
+
+    let receipt_path = fixture.0.join("maintenance.json");
+    let selector_path = fixture.0.join("state.json");
+    let receipt = fs::read(&receipt_path).unwrap();
+    let selector = fs::read(&selector_path).unwrap();
+    let record: Value = serde_json::from_slice(&receipt).unwrap();
+    let rotation = &record["pending"]["rotate"];
+    let sealed = rotation["ciphertext"].as_array().unwrap();
+    let manifests = rotation["manifests"].as_array().unwrap().len();
+    let directories = record["working"]["directories"].as_array().unwrap().len();
+    let terminal_size = record["final_state"].as_str().unwrap().len();
+    let private_path = sealed[0]["path"].as_str().unwrap().len();
+    assert!(directories > 1 && directories < sealed.len() && sealed.len() < manifests);
+    assert!(
+        sealed
+            .iter()
+            .any(|blob| blob["bytes"].as_str().unwrap().len() > terminal_size)
+    );
+    {
+        let owner = WorkingFiles::open(&fixture.0).unwrap();
+        let lease = owner.try_writer_lease().unwrap();
+        let guard = owner.try_edit().unwrap();
+        let inventory = guard.discover_artifacts(LIMITS).unwrap();
+        let bounded = |limits| {
+            Maintenance::new(&guard, store, limits).retain(&lease, hash(&selector), &[], &key)
+        };
+        for limit in [
+            directories - 1,
+            sealed.len() - 1,
+            manifests - 1,
+            manifests + sealed.len() - 1,
+        ] {
+            assert_eq!(
+                bounded(CaptureLimits {
+                    max_paths: limit,
+                    ..LIMITS
+                }),
+                Err(MaintenanceError::Limits)
+            );
+        }
+        for limits in [
+            CaptureLimits {
+                max_path_bytes: private_path - 1,
+                ..LIMITS
+            },
+            CaptureLimits {
+                max_file_bytes: terminal_size as u64,
+                ..LIMITS
+            },
+        ] {
+            assert_eq!(bounded(limits), Err(MaintenanceError::Limits));
+        }
+        assert_eq!(bounded(LIMITS), Err(MaintenanceError::Conflict));
+        assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
+        assert_eq!(fs::read(&selector_path).unwrap(), selector);
+    }
+    let result = command(5, &request, None).unwrap();
+    assert_eq!(result["status"], "complete");
+    assert_eq!(command(5, &request, None).unwrap(), result);
+    let owner = WorkingFiles::open(&fixture.0).unwrap();
+    let guard = owner.try_edit().unwrap();
+    let new_key = KeyId::new("alternate").unwrap();
+    let selected = Transaction::new(&guard, LIMITS)
+        .with_write_key(&new_key)
+        .inspect()
+        .unwrap();
+    assert_eq!(
+        selected
+            .private
+            .configured(INSTANCE.parse().unwrap(), CredentialSlot::AllStarLink),
+        Some(true)
+    );
+}
+
+#[test]
 fn gc_resumes_between_removing_a_forgotten_credential_leaf_and_its_index() {
     use rpt_advanced_core::config::resources::manifest::PrivateReference;
 

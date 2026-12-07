@@ -112,12 +112,18 @@ impl SiteBackends {
     #[cfg(test)]
     pub(super) fn with_gpio_fixture(path: &Path) -> Result<Self, RuntimeError> {
         let gpio = unsafe { Provider::open_symbol(path, b"rptadv_gpio_adapter_descriptor")? };
+        let serial = unsafe { Provider::open_symbol(path, b"rptadv_gpio_serial_descriptor")? };
         let backends = Self {
             direct: true,
             gpio: Some(gpio),
+            serial: Some(serial),
             ..Default::default()
         };
-        backends.validate_required(BTreeSet::from([SiteBackend::Cm119, SiteBackend::Parallel]))?;
+        backends.validate_required(BTreeSet::from([
+            SiteBackend::Cm119,
+            SiteBackend::Parallel,
+            SiteBackend::Serial,
+        ]))?;
         Ok(backends)
     }
 

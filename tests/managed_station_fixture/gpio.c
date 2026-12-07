@@ -361,3 +361,87 @@ const struct rptadv_gpio_adapter_descriptor *rptadv_gpio_adapter_descriptor(void
 {
     return &GPIO;
 }
+
+/** @brief Memory-backed serial modem lines for the direct bank fixture. */
+struct rptadv_gpio_serial_device {
+    uint32_t idle;
+    uint32_t inputs;
+};
+
+static _Atomic uint32_t serial_retirement_confirmed;
+
+static int32_t serial_open_retiring(const struct rptadv_gpio_serial_config *config,
+                                    struct rptadv_gpio_serial_device **output)
+{
+    *output = NULL;
+    int configured = strcmp(config->path, "/dev/fixture-serial-configured") == 0;
+    int recovering = strcmp(config->path, "/dev/fixture-serial-recover") == 0;
+    if (!configured && !recovering && strcmp(config->path, "/dev/fixture-serial-default") != 0) {
+        return RPTADV_GPIO_UNSUPPORTED;
+    }
+    if (config->abi_version != GPIO_ABI || config->struct_size != sizeof(*config)
+        || config->outputs != 3 || config->idle != 1
+        || config->baud != (configured ? 19200u : 9600u)
+        || config->data_bits != (configured ? 7u : 8u)
+        || config->stop_half_bits != (configured ? 4u : 2u)
+        || config->parity > (configured ? 4u : 0u)) {
+        return RPTADV_GPIO_UNSUPPORTED;
+    }
+    struct rptadv_gpio_serial_device *device = malloc(sizeof(*device));
+    if (!device) {
+        return RPTADV_GPIO_NO_MEMORY;
+    }
+    *device = (struct rptadv_gpio_serial_device){ .idle = config->idle, .inputs = config->parity };
+    *output = device;
+    return recovering && !atomic_load(&serial_retirement_confirmed)
+        ? RPTADV_GPIO_UNSUPPORTED : RPTADV_GPIO_OK;
+}
+
+static void serial_quarantine(struct rptadv_gpio_serial_device *device)
+{
+    free(device);
+    atomic_store(&serial_retirement_confirmed, 1);
+}
+
+static int32_t serial_open(const struct rptadv_gpio_serial_config *config,
+                           struct rptadv_gpio_serial_device **output)
+{
+    int32_t status = serial_open_retiring(config, output);
+    if (status != RPTADV_GPIO_OK && *output != NULL) {
+        serial_quarantine(*output);
+        *output = NULL;
+    }
+    return status;
+}
+
+static int32_t serial_service(struct rptadv_gpio_serial_device *device, uint32_t active,
+                              uint32_t *inputs, uint32_t *outputs)
+{
+    *inputs = device->inputs;
+    *outputs = active ^ device->idle;
+    return RPTADV_GPIO_OK;
+}
+
+static int32_t serial_close(struct rptadv_gpio_serial_device *device)
+{
+    free(device);
+    return RPTADV_GPIO_OK;
+}
+
+/** @brief Immutable modem-line fixture descriptor for direct bank acquisition. */
+__attribute__((visibility("default")))
+const struct rptadv_gpio_serial_api *rptadv_gpio_serial_descriptor(void)
+{
+    static const struct rptadv_gpio_serial_api serial = {
+        .struct_size = sizeof(serial),
+        .abi_version = GPIO_ABI,
+        .capability_name = "rptadv.serial-modem1",
+        .open = serial_open,
+        .service = serial_service,
+        .close = serial_close,
+        .service_outputs = serial_service,
+        .open_retiring = serial_open_retiring,
+        .quarantine = serial_quarantine,
+    };
+    return &serial;
+}

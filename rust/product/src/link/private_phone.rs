@@ -580,18 +580,42 @@ impl FixtureReplies {
 #[cfg(test)]
 mod cadence_tests {
     use super::*;
-    use crate::link::source_clock::SourceClock;
+    use crate::link::{
+        ring::{InboundConsumer, InboundPolicy, InboundRing},
+        source_clock::SourceClock,
+    };
+    use rpt_advanced_core::{
+        config::resources::profiles::{PhoneLatencyTiming, PhoneVadSettings, VadMode},
+        link::PeerSignals,
+    };
+
+    fn redirected_route(activity: &Arc<PeerSignals>) -> (Radio, InboundConsumer) {
+        let (writer, reader) =
+            InboundRing::redirected(8000, InboundPolicy::Phone, &activity.reply_target()).unwrap();
+        let (_, egress) = LinkAudioQueue::new(960, 2).unwrap().into_endpoints();
+        let route = Radio::new(
+            writer,
+            egress,
+            Arc::clone(activity),
+            PhoneVadSettings {
+                enabled: false,
+                mode: VadMode::Continuous,
+                hang_ms: 100,
+            },
+            PhoneLatencyTiming {
+                target_latency_ms: 250,
+                maximum_latency_ms: 500,
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        (route, reader)
+    }
 
     #[test]
     fn contended_redirect_keeps_media_live_until_the_next_turn_installs() {
-        use crate::{
-            link::ring::{InboundPolicy, InboundRing},
-            services::phone_media::Input,
-        };
-        use rpt_advanced_core::{
-            config::resources::profiles::{PhoneLatencyTiming, PhoneVadSettings, VadMode},
-            link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
-        };
+        use crate::services::phone_media::Input;
+        use rpt_advanced_core::link::{PhoneAccountId, PhoneCallId, PhoneSource};
 
         let source = PhoneSource::new(
             PhoneAccountId::new("native-account").unwrap(),
@@ -603,31 +627,8 @@ mod cadence_tests {
         .unwrap();
         let activity = Arc::new(PeerSignals::for_phone(source));
         assert!(activity.authenticate_phone());
-        let route = || {
-            let (writer, reader) =
-                InboundRing::redirected(8000, InboundPolicy::Phone, &activity.reply_target())
-                    .unwrap();
-            let (_, egress) = LinkAudioQueue::new(960, 2).unwrap().into_endpoints();
-            let route = Radio::new(
-                writer,
-                egress,
-                Arc::clone(&activity),
-                PhoneVadSettings {
-                    enabled: false,
-                    mode: VadMode::Continuous,
-                    hang_ms: 100,
-                },
-                PhoneLatencyTiming {
-                    target_latency_ms: 250,
-                    maximum_latency_ms: 500,
-                },
-                Arc::new(AtomicBool::new(true)),
-            )
-            .unwrap();
-            (route, reader)
-        };
-        let (mut current, _current_reader) = route();
-        let (replacement, _replacement_reader) = route();
+        let (mut current, _current_reader) = redirected_route(&activity);
+        let (replacement, _replacement_reader) = redirected_route(&activity);
         let replacement_observer = replacement.incoming.observer();
         let installed = Arc::clone(&replacement.installed);
         current.activate();
@@ -671,6 +672,84 @@ mod cadence_tests {
                 .unwrap()
                 .same_generation(&replacement_observer)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_phone_can_record_again_after_a_draft_exceeds_its_limit() {
+        use crate::link::session::tests::{Input, private_phone_peer_on};
+        use rpt_advanced_core::link::PhoneSource;
+
+        let (io, provider) = private_phone_peer_on("1000");
+        let (account_generation, call_generation) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account_generation,
+            io.identity().call_id().unwrap(),
+            call_generation,
+            1,
+        )
+        .unwrap();
+        let activity = Arc::new(PeerSignals::for_reverse_phone(source));
+        assert!(activity.authenticate_phone());
+        let reply = activity.reply_target();
+        let (mut session, control) = Session::new(io, reply.clone(), Instant::now(), 2).unwrap();
+
+        let (route, _retired_reader) = redirected_route(&activity);
+        let old = route.incoming.observer();
+        control.redirect.lock().unwrap().pending = Some(route);
+        session.step().unwrap();
+        assert!(session.public_media);
+        assert!(session.radio.is_some());
+
+        {
+            let _observing = control.redirect.lock().unwrap();
+            session.step().unwrap();
+            assert!(session.radio.is_some());
+
+            // A retired station generation can precede the next redirect observation.
+            old.signals().reply_target().retire();
+            activity.set_reverse_phone_attachment(false);
+            session.step().unwrap();
+        }
+        assert!(session.radio.is_none());
+        assert!(!session.public_media);
+        assert!(reply.phone_authenticated());
+
+        control.start_recording(1_920);
+        provider.lock().unwrap().input.extend([
+            Input::Audio(vec![0.125; 160]),
+            Input::Audio(vec![0.25; 160]),
+            Input::Audio(vec![0.375; 160]),
+            Input::Audio(vec![0.5; 160]),
+        ]);
+        for _ in 0..4 {
+            session.step().unwrap();
+        }
+        {
+            let capture = control.recording.lock().unwrap();
+            let draft = capture.as_ref().unwrap();
+            assert_eq!(draft.frames.len(), 320);
+            assert!(draft.failed);
+        }
+        assert!(control.finish_recording().is_none());
+
+        control.start_recording(1_920);
+        provider.lock().unwrap().input.extend([
+            Input::Audio(vec![0.25; 160]),
+            Input::Gap(160),
+            Input::Audio(vec![-0.25; 160]),
+        ]);
+        for _ in 0..3 {
+            session.step().unwrap();
+        }
+        let (rate, samples) = control.finish_recording().unwrap();
+        assert_eq!(rate, 8_000);
+        assert_eq!(samples, [[0.25; 160], [-0.25; 160]].concat());
+        assert!(reply.phone_authenticated());
+        let provider = provider.lock().unwrap();
+        assert!(provider.input.is_empty());
+        assert!(provider.prepared.iter().all(|(bytes, _)| bytes.is_empty()));
     }
 
     #[test]
