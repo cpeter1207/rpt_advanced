@@ -1,4 +1,5 @@
 //! Source-rate detection and retained mute metadata; the provider owns raw retries.
+use super::MAX_PEER_INPUT_SAMPLES;
 use crate::{
     Error,
     link::ring::{InboundProducer, MuteSpan},
@@ -165,21 +166,18 @@ impl SourceIngress {
     pub(in crate::link) fn prepare(
         &mut self,
         signals: Option<&PeerSignals>,
-        scratch: &mut [f32],
+        scratch: &mut [f32; MAX_PEER_INPUT_SAMPLES],
         block: &Decoded<'_>,
         mut emit: impl FnMut(char),
         mut onset: impl FnMut(),
     ) -> Result<(), Error> {
         if block.pcm.is_empty()
             || block.pcm.len() > scratch.len()
-            || block.pcm.len() > 4096
             || block.start.checked_add(block.pcm.len() as u64).is_none()
         {
             return Err(Error::InvalidFrame);
         }
         if self.cached.is_none() {
-            // PeerIo bounds input to 4096 samples before entering this method;
-            // the sole caller supplies its equally sized, preallocated scratch.
             let burst_start = *self.burst_start.get_or_insert(block.start);
             let concealed_muted =
                 block.concealed && (self.command_muted || self.detector.suppressing());
@@ -311,7 +309,7 @@ impl SourceIngress {
     pub(super) fn audio(
         &mut self,
         inbound: &mut InboundProducer,
-        scratch: &mut [f32],
+        scratch: &mut [f32; MAX_PEER_INPUT_SAMPLES],
         block: Decoded<'_>,
         mut emit: impl FnMut(char),
     ) -> Result<usize, Error> {
@@ -524,6 +522,53 @@ mod tests {
             );
             assert_eq!(digits, [digit]);
         }
+    }
+
+    #[test]
+    fn private_command_mute_waits_for_buffered_audio_and_a_pending_digit() {
+        let mut source = SourceIngress::phone(8000).unwrap();
+        let mut scratch = [0.0; MAX_PEER_INPUT_SAMPLES];
+        let quiet = [0.0; 160];
+        let tone = five_tone(256);
+        let mut digits = Vec::new();
+        let mut onsets = 0;
+
+        source.hold();
+        let mut offer = |source: &mut SourceIngress, start, pcm| {
+            source.prepare(
+                None,
+                &mut scratch,
+                &Decoded {
+                    epoch: 0,
+                    start,
+                    pcm,
+                    concealed: false,
+                },
+                |digit| digits.push(digit),
+                || onsets += 1,
+            )
+        };
+        offer(&mut source, 0, &quiet).unwrap();
+        assert_eq!(source.digit_capacity(quiet.len()), 0);
+        source.accepted(80).unwrap();
+        assert!(!source.release());
+        assert!(source.muted());
+
+        // The retained suffix keeps its first analysis and releases the
+        // command only after the source has acknowledged all its samples.
+        offer(&mut source, 80, &quiet[80..]).unwrap();
+        source.accepted(80).unwrap();
+        assert!(source.release());
+        assert!(!source.muted());
+
+        offer(&mut source, 160, &tone).unwrap();
+        source.accepted(tone.len()).unwrap();
+        assert!(onsets > 0);
+        assert!(!source.release());
+        source.discontinuity(|digit| digits.push(digit)).unwrap();
+        assert_eq!(digits, ['5']);
+        assert!(source.release());
+        assert!(!source.muted());
     }
 
     #[test]
