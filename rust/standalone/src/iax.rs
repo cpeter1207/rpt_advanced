@@ -1402,6 +1402,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn listener_without_codec_policy_support_preserves_membership_on_rejected_reload() {
+        unsafe extern "C" fn replace_nodes(raw: *mut c_void, data: *const u8, len: usize) -> i32 {
+            // SAFETY: the test retains this membership and set_local_nodes borrows its bytes.
+            let membership = unsafe { &*raw.cast::<std::cell::RefCell<Vec<u8>>>() };
+            let nodes = unsafe { std::slice::from_raw_parts(data, len) };
+            *membership.borrow_mut() = nodes.to_vec();
+            0
+        }
+
+        let membership = std::cell::RefCell::new(Vec::<u8>::new());
+        let mut descriptor_v2 = server_descriptor();
+        descriptor_v2.set_local_nodes = Some(replace_nodes);
+        descriptor_v2.struct_size =
+            offset_of!(ServerDescriptor, prepare_configuration_batch_with_catalogs) as u32;
+        let mut server = IaxServer {
+            _owner: fixture_client(descriptor()),
+            api: checked_server_descriptor(&descriptor_v2).unwrap(),
+            handle: NonNull::from(&membership).cast(),
+        };
+        server.configure_codecs(&["1001".to_owned()], []).unwrap();
+        assert_eq!(membership.borrow().as_slice(), b"1001");
+
+        let replacement = ["2002".to_owned(), "3003".to_owned()];
+        let codecs = ["ulaw".to_owned()];
+        assert_eq!(
+            server.configure_codecs(&replacement, [("2002", "4004", codecs.as_slice())]),
+            Err(IaxError::IncompatibleAdapter)
+        );
+        assert_eq!(membership.borrow().as_slice(), b"1001");
+        server.configure_codecs(&replacement, []).unwrap();
+        assert_eq!(membership.borrow().as_slice(), b"2002,3003");
+    }
+
+    #[test]
     fn server_poll_and_node_update_report_adapter_failures() {
         let mut server = IaxServer {
             _owner: fixture_client(descriptor()),

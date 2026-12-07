@@ -1615,16 +1615,31 @@ mod tests {
                     .adopt_inbound(ptr::from_mut(probe.as_mut()).cast())
             }
             .unwrap();
-            let mut host = HostServicesOwner::new(None).unwrap();
-            host.context.ingress = Some(std::sync::Arc::new(super::PeerIngress {
-                executor: crate::iax::executor::Executor::playout_fixture(configure, set),
-                jitter: &JITTER,
-                client: client.clone(),
-            }));
-            let control = match host.prepare_managed_playout(
-                &mut peer,
-                crate::iax::playout::Delays::new(20, 40, 100).unwrap(),
-            ) {
+            let host_for = |client| {
+                let mut host = HostServicesOwner::new(None).unwrap();
+                host.context.ingress = Some(std::sync::Arc::new(super::PeerIngress {
+                    executor: crate::iax::executor::Executor::playout_fixture(configure, set),
+                    jitter: &JITTER,
+                    client,
+                }));
+                host
+            };
+            let delays = crate::iax::playout::Delays::new(20, 40, 100).unwrap();
+            {
+                let mut other_catalog = 2_u8;
+                let other_host = host_for(crate::iax::tests::client_with_live_catalog(
+                    destroy,
+                    ptr::from_mut(&mut other_catalog).cast(),
+                ));
+                assert!(matches!(
+                    other_host.prepare_managed_playout(&mut peer, delays),
+                    Err(crate::iax::IaxError::Operation)
+                ));
+                assert!(peer.playout.is_none());
+                assert_eq!((probe.configured.get(), probe.set.get()), (0, 0));
+            }
+            let host = host_for(client.clone());
+            let control = match host.prepare_managed_playout(&mut peer, delays) {
                 Ok(control) => {
                     assert!(!refusal);
                     Some(control)
@@ -1636,6 +1651,14 @@ mod tests {
                 }
             };
             assert_eq!(peer.playout.is_some(), !refusal);
+            if !refusal {
+                let replacement = crate::iax::playout::Delays::new(20, 60, 100).unwrap();
+                assert!(matches!(
+                    host.prepare_managed_playout(&mut peer, replacement),
+                    Err(crate::iax::IaxError::Operation)
+                ));
+                assert!(peer.playout.is_some());
+            }
             drop(control);
             drop(host);
             drop(providers);
