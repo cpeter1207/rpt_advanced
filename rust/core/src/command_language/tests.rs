@@ -1532,6 +1532,129 @@ fn unknown_action_does_not_reinterpret_a_port_override() {
 }
 
 #[test]
+fn new_binding_waits_for_a_usable_action_after_both_configuration_layers() {
+    for (incomplete, completed, tone) in [
+        (
+            json!({"command":"A","protected":false,"action":"future"}),
+            json!({"action":"link_status"}),
+            false,
+        ),
+        (
+            json!({"command":"A"}),
+            json!({"action":"link_status","protected":false}),
+            false,
+        ),
+        (
+            json!({"command":"A","protected":false,"action":"radio","operation":"set_tone"}),
+            json!({"direction":"rx","frequency_hz":100}),
+            true,
+        ),
+    ] {
+        let site = json!({"mappings":{"custom":incomplete}});
+        assert_eq!(
+            CommandLanguage::resolve(&site, &json!({})).err(),
+            Some(LanguageError::Incomplete)
+        );
+        let port = json!({"mappings":{"custom":completed}});
+        let c = CommandLanguage::resolve(&site, &port).unwrap();
+        let decoded = c.match_completed("A").unwrap().decode().unwrap();
+        if tone {
+            assert!(matches!(
+                decoded,
+                Action::Radio(RadioAction::Command(RemoteCommand::Tone {
+                    encode: false,
+                    tenths_hz: 1000,
+                }))
+            ));
+        } else {
+            assert!(matches!(decoded, Action::Link(link) if link.action == LinkAction::Status));
+        }
+        assert_eq!(c.local[1]["mappings"], port["mappings"]);
+    }
+}
+
+#[test]
+fn sparse_radio_and_interface_mappings_keep_their_inherited_controls() {
+    let site = json!({"mappings":{
+        "rig":{"command":"A","protected":false,"action":"radio","operation":"set",
+               "state":{"mode":"FM","rx_frequency_mhz":146.52}},
+        "relay":{"command":"B","protected":true,"action":"interface_control","operation":"write_pin",
+                 "pin":{"domain":"parallel","pin":2},"state":"on"},
+        "channel":{"command":"C","protected":true,"action":"interface_control",
+                   "operation":"set_channel","channel":6}
+    }});
+    let port = json!({"mappings":{
+        "rig":{"command":"AB","protected":true},
+        "relay":{"state":"off"},
+        "channel":{"channel":7}
+    }});
+    let c = CommandLanguage::resolve(&site, &port).unwrap();
+    assert!(c.match_completed("A").is_none());
+    let rig = c.match_completed("AB").unwrap();
+    assert!(rig.mapping.protected);
+    let Action::Radio(RadioAction::Set(state)) = rig.decode().unwrap() else {
+        panic!("inherited radio settings");
+    };
+    assert_eq!((state.mode, state.rx_hz), (Some("FM"), Some(146_520_000)));
+    assert!(matches!(
+        c.match_completed("B").unwrap().decode(),
+        Ok(Action::Interface(InterfaceAction::Write(
+            Pin::Parallel(2),
+            false
+        )))
+    ));
+    assert!(matches!(
+        c.match_completed("C").unwrap().decode(),
+        Ok(Action::Interface(InterfaceAction::Channel(7)))
+    ));
+    assert_eq!(c.local[1]["mappings"], port["mappings"]);
+    assert!(c.warnings.is_empty());
+}
+
+#[test]
+fn incomplete_pin_overrides_leave_the_inherited_macro_intact() {
+    let site = json!({"macros":{"relay":{"actions":[
+        {"action":"interface_control","operation":"write_pin","pin":{"domain":"parallel","pin":2},"state":"on"}
+    ]}}});
+    for pin in [None, Some(json!({"domain":"future","pin":2}))] {
+        let mut action =
+            json!({"action":"interface_control","operation":"write_pin","state":"off"});
+        if let Some(pin) = pin {
+            action["pin"] = pin;
+        }
+        let port = json!({"macros":{"relay":{"actions":[action]}}});
+        let c = CommandLanguage::resolve(&site, &port).unwrap();
+        assert!(matches!(
+            &c.macros["relay"][0].action,
+            Action::Interface(InterfaceAction::Write(Pin::Parallel(2), true))
+        ));
+        assert_eq!(c.local[1]["macros"]["relay"], json!({}));
+        assert!(c.warnings.contains(&LanguageWarning::Invalid("actions")));
+    }
+}
+
+#[test]
+fn valid_source_bound_operations_are_rejected_as_authored_dtmf_mappings() {
+    for mut action in [
+        json!({"action":"actual_receiver_unkey"}),
+        json!({"action":"controller_lifecycle","operation":"stop"}),
+        json!({"action":"controller_input","operation":"dtmf","digits":"A#"}),
+        json!({"action":"phone_session","operation":"retire"}),
+    ] {
+        assert!(prepare_runtime_action(&action).is_ok());
+        action["command"] = json!("A");
+        action["protected"] = json!(true);
+        let mapping = json!({"mappings":{"control":action}});
+        for (site, port) in [(&mapping, &json!({})), (&json!({}), &mapping)] {
+            assert_eq!(
+                CommandLanguage::resolve(site, port).err(),
+                Some(LanguageError::SourcePolicy)
+            );
+        }
+    }
+}
+
+#[test]
 fn injected_lock_can_use_the_grant_but_cannot_submit_credentials() {
     let port =
         |digits| json!({"macros":{"lock":{"actions":[{"action":"execute_dtmf","digits":digits}]}}});
