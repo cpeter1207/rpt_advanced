@@ -149,6 +149,25 @@ unsafe fn cancel_ringing(
     let begin = provider.begin.unwrap();
     let poll = provider.poll.unwrap();
     let cancel = provider.cancel.unwrap();
+    let port = [1u8; 16];
+    let account = [2u8; 16];
+    for (generation, capacity) in [(0, 160), (7, 0)] {
+        assert_eq!(
+            unsafe {
+                begin(
+                    context,
+                    port.as_ptr(),
+                    account.as_ptr(),
+                    generation,
+                    dial,
+                    capacity,
+                    &mut pending,
+                )
+            },
+            -1
+        );
+        assert!(pending.is_null());
+    }
     assert_eq!(
         unsafe {
             begin(
@@ -164,6 +183,30 @@ unsafe fn cancel_ringing(
         0
     );
     assert!(!pending.is_null());
+
+    // Validate only the input header before any native INVITE starts. After a
+    // rejected buffer the same valid pending call must still work.
+    let size = progress.struct_size;
+    for (size, version, reserved, capacity) in [
+        (size - 1, 1, 0, 0),
+        (size, 0, 0, 0),
+        (size, 1, 1, 0),
+        (size, 1, 0, 160),
+    ] {
+        progress.struct_size = size;
+        progress.abi_version = version;
+        progress.reserved = reserved;
+        progress.capacity = capacity;
+        assert_eq!(
+            unsafe { poll(context, pending, &mut progress, &mut peer) },
+            -1
+        );
+        assert!(peer.is_null());
+    }
+    progress.struct_size = size;
+    progress.abi_version = 1;
+    progress.reserved = 0;
+    progress.capacity = 0;
     assert_eq!(
         unsafe { poll(context, pending, &mut progress, &mut peer) },
         1
