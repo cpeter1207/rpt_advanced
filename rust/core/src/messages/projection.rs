@@ -690,6 +690,124 @@ mod tests {
             "notice valid"
         );
     }
+
+    #[test]
+    fn an_optional_helper_cycle_keeps_the_dependent_announcement() {
+        let source = format!(
+            "{}\nhelper =\n    .text = Ready\nbridge =\n    .text = {{ helper.text }}",
+            super::super::ENGLISH
+        );
+        let mut installed = MessageCatalog::from_sources("en-US", &source, None).unwrap();
+        installed.add_overlay("en-US", "helper =\n    .text = { bridge.text }");
+        let definitions = BTreeMap::from([(
+            "notice".into(),
+            localized(&[
+                ("en-US", "text", "Net: { helper.text }"),
+                ("en-US", "tts", "Net is ready"),
+                ("en-US", "morse", "NET READY"),
+            ]),
+        )]);
+        let (catalog, _) = installed
+            .project_locales(&"en-US".parse().unwrap(), &definitions)
+            .unwrap();
+        assert_eq!(
+            catalog
+                .format_named("notice", &BTreeMap::new())
+                .unwrap()
+                .text,
+            "Net: Ready"
+        );
+        assert_eq!(catalog.translation_warnings().len(), 1);
+    }
+
+    #[test]
+    fn unusable_rendered_translation_recovers_the_installed_attribute() {
+        let too_long = format!(
+            "{} {{ $node-name }}",
+            "X".repeat(super::super::MAX_MESSAGE_BYTES - 1)
+        );
+        for pattern in [too_long.as_str(), r#"{ "\u0000" }"#] {
+            let mut installed =
+                MessageCatalog::from_sources("en-US", super::super::ENGLISH, None).unwrap();
+            installed.add_overlay("fr", "no-links =\n    .text = Aucune liaison");
+            let definitions =
+                BTreeMap::from([("no-links".into(), localized(&[("fr", "text", pattern)]))]);
+            let (catalog, _, rejected) = installed
+                .project_message_sources(
+                    &"fr".parse().unwrap(),
+                    &definitions,
+                    &BTreeSet::new(),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            assert_eq!(rejected.len(), 1, "{pattern}");
+            assert_eq!(rejected[0].name, "no-links");
+            assert_eq!(rejected[0].form, "text");
+            assert_eq!(
+                catalog
+                    .format_named("no-links", &BTreeMap::new())
+                    .unwrap()
+                    .text,
+                "Aucune liaison"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_reading_uses_the_inherited_binding_when_the_port_value_is_absent() {
+        let reading = |source| {
+            let mut entry = localized(&[
+                ("en-US", "text", "{ $reading }"),
+                ("en-US", "tts", "{ $reading }"),
+                ("en-US", "morse", "{ $reading }"),
+            ]);
+            entry.bindings.insert("reading".into(), source);
+            BTreeMap::from([("reading-part".into(), entry)])
+        };
+        let current = reading(BindingSource::Sensor("port-room".into()));
+        let previous = reading(BindingSource::Sensor("site-room".into()));
+        let (catalog, _, _) = MessageCatalog::from_sources("en-US", super::super::ENGLISH, None)
+            .unwrap()
+            .project_message_sources(
+                &"en-US".parse().unwrap(),
+                &current,
+                &BTreeSet::new(),
+                &previous,
+            )
+            .unwrap();
+        let fragment = catalog
+            .compile_text(
+                NativePattern::parse("ROOM { reading-part.text }").unwrap(),
+                &BTreeMap::new(),
+                &current,
+            )
+            .unwrap();
+        assert_eq!(
+            fragment.bindings["reading"],
+            BindingSource::Sensor("port-room".into())
+        );
+        assert_eq!(
+            fragment.inherited_bindings["reading"],
+            BindingSource::Sensor("site-room".into())
+        );
+        let inherited = super::super::InheritedArguments {
+            available: BTreeMap::from([("reading".into(), MessageArgument::Number(7.0))]),
+            unavailable: BTreeMap::new(),
+        };
+        let rendered = catalog
+            .format_text_scoped(&fragment, &BTreeMap::new(), Some(&inherited), true, false)
+            .unwrap();
+        assert_eq!(rendered.text, "ROOM 7");
+        assert_eq!(rendered.morse, "ROOM 7");
+        assert!(matches!(
+            catalog.compile_text(
+                NativePattern::parse("{ absent.text }").unwrap(),
+                &BTreeMap::new(),
+                &current,
+            ),
+            Err(CatalogError::InvalidMessage)
+        ));
+    }
     #[test]
     fn installed_helper_is_repaired_before_authored_required_english_is_judged() {
         let source = format!("{}\nhelper =\n    .text = valid", super::super::ENGLISH);
