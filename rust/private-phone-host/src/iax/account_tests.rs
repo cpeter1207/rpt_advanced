@@ -34,6 +34,13 @@ fn private_listener_requires_a_native_registration_before_it_accepts_any_call() 
     assert!(listener.poll().unwrap().is_none());
 }
 
+impl IaxClient {
+    pub(crate) fn omit_optional_dial_extension_for_test(&mut self) {
+        let owner = Arc::get_mut(&mut self.0).expect("test owns the opened provider");
+        assert!(owner.provider_dial.take().is_some());
+    }
+}
+
 #[test]
 fn released_iax_tables_reject_each_missing_required_callback() {
     let client = IaxClient::open(Path::new(RELEASED_IAX), Path::new(RELEASED_G711)).unwrap();

@@ -551,11 +551,7 @@ fn authenticated_incoming_iax_source_delivers_native_digits_and_playback() {
     host.release(remove).unwrap();
 }
 
-/// An unanswered authenticated NEW must not block a second dial on the same account.
-#[test]
-fn registered_iax_second_new_completes_while_first_is_unanswered() {
-    use std::io::Write;
-
+fn concurrent_iax_pbx() -> (Pbx, impl BufRead, u16) {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/iax_pbx.py");
     let mut pbx = Pbx(Command::new("python3")
         .arg(script)
@@ -568,6 +564,24 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
     let mut line = String::new();
     assert_ne!(replies.read_line(&mut line).unwrap(), 0);
     let port: u16 = line.trim().parse().unwrap();
+    (pbx, replies, port)
+}
+
+fn concurrent_iax_command(pbx: &mut Pbx, replies: &mut impl BufRead, command: &str) -> String {
+    use std::io::Write;
+
+    let input = pbx.0.stdin.as_mut().unwrap();
+    writeln!(input, "{command}").unwrap();
+    input.flush().unwrap();
+    let mut line = String::new();
+    assert_ne!(replies.read_line(&mut line).unwrap(), 0);
+    line.trim_end().to_owned()
+}
+
+/// An unanswered authenticated NEW must not block a second dial on the same account.
+#[test]
+fn registered_iax_second_new_completes_while_first_is_unanswered() {
+    let (mut pbx, mut replies, port) = concurrent_iax_pbx();
     let host = PhoneHost::new(
         NativePaths {
             sip: "/absent/sip".into(),
@@ -597,14 +611,7 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
     host.release(token).unwrap();
     assert_eq!(host.observe(&[1; 16], &[2; 16], 17).unwrap(), 2);
 
-    let input = pbx.0.stdin.as_mut().unwrap();
-    let mut pbx_command = |command: &str| {
-        writeln!(input, "{command}").unwrap();
-        input.flush().unwrap();
-        line.clear();
-        assert_ne!(replies.read_line(&mut line).unwrap(), 0);
-        line.trim_end().to_owned()
-    };
+    let mut pbx_command = |command| concurrent_iax_command(&mut pbx, &mut replies, command);
     let mut first = host.begin_dial([1; 16], [2; 16], 17, "998").unwrap();
     let start = Instant::now();
     let held = loop {
@@ -708,6 +715,124 @@ fn registered_iax_second_new_completes_while_first_is_unanswered() {
         second_while_first_pending && first_ended_by_cancel,
         "second IAX NEW must complete while the first waits, and cancellation must retire only the first"
     );
+}
+
+#[test]
+fn synchronous_iax_worker_drops_retired_dials_and_delivers_the_next_answer() {
+    use crate::{
+        JitterProvider,
+        accounts::Route,
+        iax::{Bank, IaxClient},
+        selection::{DialReply, Incoming},
+    };
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+    };
+
+    let (mut pbx, mut replies, port) = concurrent_iax_pbx();
+    let remote = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut client = IaxClient::open(
+        &test_provider("RPTADV_TEST_PRIVATE_IAX", "librptadviax2.so.2"),
+        &test_provider("RPTADV_TEST_PRIVATE_G711", "librptadv_codec_g711.so.1"),
+    )
+    .unwrap();
+    client.omit_optional_dial_extension_for_test();
+    let jitter = test_provider(
+        "RPTADV_JITTER_TEST_PROVIDER",
+        "librptadv_jitter_adapter.so.1",
+    );
+    // SAFETY: the fixture uses the pinned released native jitter descriptor.
+    let jitter = unsafe { JitterProvider::load(&jitter) }.unwrap();
+    let incoming: Incoming = Arc::new(|_| panic!("fixture only originates calls"));
+    let account = Arc::new(echo_account(port, [30, 85, 140]));
+    let local = account.port_id().to_string();
+    let binding = account.account_id().to_string();
+    let route = Arc::new(Route::new(account, remote).unwrap());
+    let mut bank = Bank::default();
+    let settle = |bank: &mut Bank, until: fn(&Bank) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !until(bank) {
+            bank.service(Some(&client), &jitter, &incoming).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "IAX account did not settle: {:?}",
+                bank.states()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    bank.select(BTreeMap::from([(binding.clone(), route)]))
+        .unwrap();
+    settle(&mut bank, |bank| bank.states().0);
+    let dial = |destination: &str, cancel: &Arc<AtomicBool>| {
+        let (reply, response) = mpsc::sync_channel(1);
+        let mut handoff = bank
+            .dial(
+                &local,
+                &binding,
+                17,
+                destination.into(),
+                Arc::clone(cancel),
+                reply,
+            )
+            .unwrap();
+        assert_eq!(handoff.submit(), Ok(true));
+        response
+    };
+
+    let cancel_held = Arc::new(AtomicBool::new(false));
+    let held = dial("998", &cancel_held);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while concurrent_iax_command(&mut pbx, &mut replies, "held") == "-" {
+        assert!(
+            Instant::now() < deadline,
+            "PBX did not receive the held dial"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The acknowledged Wait extension keeps the synchronous account owner inside dial.
+    let cancel_queued = Arc::new(AtomicBool::new(false));
+    let queued = dial("999", &cancel_queued);
+    cancel_queued.store(true, Ordering::Release);
+    cancel_held.store(true, Ordering::Release);
+    assert_eq!(
+        concurrent_iax_command(&mut pbx, &mut replies, "cleanup-held"),
+        "ended"
+    );
+    assert!(matches!(
+        held.recv_timeout(Duration::from_secs(12)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(matches!(
+        queued.recv_timeout(Duration::from_secs(2)),
+        Ok(DialReply::Final(Err(Error::Retired)))
+    ));
+
+    let successor = dial("999", &Arc::new(AtomicBool::new(false)));
+    let Ok(DialReply::Final(Ok(call))) = successor.recv_timeout(Duration::from_secs(12)) else {
+        panic!("the same registered account must deliver its next native answer");
+    };
+    assert!(matches!(&call.0, Transport::Iax(_)) && call.established());
+    assert_eq!(call.rate(), 8000);
+    assert_eq!(call.source(), remote);
+    assert_eq!(call.generations().0, 17);
+    let (actual_local, actual_binding, _) = call.identity();
+    assert_eq!(
+        (actual_local, actual_binding),
+        (local.as_str(), binding.as_str())
+    );
+    drop(call);
+    assert_eq!(
+        concurrent_iax_command(&mut pbx, &mut replies, "wait-all-ended"),
+        "ended"
+    );
+
+    bank.select(BTreeMap::new()).unwrap();
+    settle(&mut bank, Bank::empty);
 }
 
 /// Retry ordinary registration and release without replacing the uncertain listener.
