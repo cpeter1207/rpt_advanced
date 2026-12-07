@@ -440,12 +440,13 @@ impl Host {
         self.site_delivery.pending = pending;
     }
     fn live_ptt(&self, name: &str, now_ms: u64) -> Option<bool> {
-        let lease = live_station(
+        with_live_station(
             &self.leases,
             name,
             self.runtime.modular_configuration().is_some(),
-        )?;
-        lease.status.transmit_observation(now_ms)
+            |_, status| status.transmit_observation(now_ms),
+        )
+        .flatten()
     }
 
     fn site_output(
@@ -695,12 +696,10 @@ impl Host {
             .poll(now_ms, |node| self.runtime.equipment_work(node));
         let modular = self.runtime.modular_configuration().is_some();
         let radio = self.site_radio.poll(now_ms, |owner, bank, operation| {
-            live_station(&self.leases, owner, modular)
-                .ok_or(-7)?
-                .worker
-                .as_mut()
-                .ok_or(-7)?
-                .site_operation(bank, operation)
+            with_live_station(&self.leases, owner, modular, |worker, _| {
+                worker.site_operation(bank, operation)
+            })
+            .ok_or(-7)?
         });
         for (node, values) in radio {
             let entry = readings.entry(node).or_default();
@@ -712,26 +711,34 @@ impl Host {
     }
 }
 
-/// Use the committed live reservation; a stopped or merely staged same-name lease has no sample.
-pub(super) fn live_station<'a>(
-    leases: &'a [(String, Arc<Mutex<Lease>>)],
+/// Visit the committed live worker and its status together under the reservation lock.
+pub(super) fn with_live_station<T>(
+    leases: &[(String, Arc<Mutex<Lease>>)],
     name: &str,
     modular: bool,
-) -> Option<std::sync::MutexGuard<'a, Lease>> {
-    leases
-        .iter()
-        .rev()
-        .filter(|(key, _)| key == name)
-        .find_map(|(_, lease)| {
-            let lease = lease.lock().unwrap_or_else(|error| error.into_inner());
-            #[cfg(target_os = "linux")]
-            if modular && lease.binding.active.is_none() {
-                return None;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = modular;
-            (lease.worker.is_some() && !lease.quiescing && !lease.quiesced).then_some(lease)
-        })
+    visit: impl FnOnce(&mut RadioWorker, &crate::worker::RadioStatus) -> T,
+) -> Option<T> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = modular;
+    for (_, lease) in leases.iter().rev().filter(|(key, _)| key == name) {
+        let mut lease = lease.lock().unwrap_or_else(|error| error.into_inner());
+        #[cfg(target_os = "linux")]
+        if modular && lease.binding.active.is_none() {
+            continue;
+        }
+        if lease.quiescing || lease.quiesced {
+            continue;
+        }
+        if let Lease {
+            worker: Some(worker),
+            status,
+            ..
+        } = &mut *lease
+        {
+            return Some(visit(worker, status));
+        }
+    }
+    None
 }
 
 fn scope_name(scope: ResourceScope) -> String {

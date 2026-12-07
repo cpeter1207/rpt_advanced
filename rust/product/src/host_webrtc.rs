@@ -324,9 +324,10 @@ impl Host {
         {
             return Err(RuntimeError::Rejected);
         }
-        let source_clock = site::live_station(&self.leases, &local, true)
-            .map(|lease| Arc::clone(&lease.status.source_clock))
-            .ok_or(RuntimeError::Unavailable)?;
+        let source_clock = site::with_live_station(&self.leases, &local, true, |_, status| {
+            Arc::clone(&status.source_clock)
+        })
+        .ok_or(RuntimeError::Unavailable)?;
         self.applications
             .try_reserve(1)
             .map_err(|_| RuntimeError::Preparation)?;

@@ -353,17 +353,15 @@ impl Host {
                     &b.media_binding,
                 ))
             });
-            if let Some(mut lease) = site::live_station(&self.leases, &local, true) {
-                if let Some(worker) = lease.worker.as_mut() {
-                    port.meters = worker.meters();
-                    port.status_meters = worker.status_meters();
-                    port.physical_status = worker.physical_status(now_ms);
-                }
-                port.receive_sample_ms = lease.status.receive_sample_time();
-                port.physical_transmit = lease.status.physical_transmit(now_ms);
-                port.transmit_key_requested = lease.status.recent_transmit_request(now_ms);
-                port.transmit_policy = lease.status.recent_transmit_policy(now_ms);
-            }
+            let _ = site::with_live_station(&self.leases, &local, true, |worker, status| {
+                port.meters = worker.meters();
+                port.status_meters = worker.status_meters();
+                port.physical_status = worker.physical_status(now_ms);
+                port.receive_sample_ms = status.receive_sample_time();
+                port.physical_transmit = status.physical_transmit(now_ms);
+                port.transmit_key_requested = status.recent_transmit_request(now_ms);
+                port.transmit_policy = status.recent_transmit_policy(now_ms);
+            });
             domain.ports.insert(*id, port);
         }
         for (local, call, meters) in self.phone_calls.observations() {
