@@ -291,6 +291,30 @@ fn parrot_queue_holds_one_item_until_callback_reclaims_it() {
 }
 
 #[test]
+fn parrot_queue_retires_a_capture_from_the_previous_isolation_epoch() {
+    let (mut planner, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
+    control.parrot_enabled = true;
+    assert!(control.queue_prepared_parrot(parrot_media(&[0.4])));
+
+    // An admission racing the audio owner's epoch transition can reach the queue late.
+    planner.parrot_epoch.store(2, Ordering::Release);
+    planner.start_parrot(1);
+    assert!(planner.parrot.is_none());
+    let queued = control.take_telemetry_observation().unwrap();
+    let cancelled = control.take_telemetry_observation().unwrap();
+    assert_eq!(queued.phase, TelemetryPhase::Queued);
+    assert_eq!(cancelled.phase, TelemetryPhase::Cancelled);
+    assert_eq!(cancelled.id, queued.id);
+    assert_eq!(cancelled.reason, Some("parrot_interrupted"));
+    assert!(control.take_telemetry_observation().is_none());
+    assert_eq!(control.reclaim().count(), 1);
+
+    assert!(control.queue_prepared_parrot(parrot_media(&[0.5])));
+    planner.start_parrot(2);
+    assert!(planner.parrot.is_some());
+}
+
+#[test]
 fn empty_parrot_planner_and_unconfigured_capture_recycle_are_noops() {
     let (_, mut control, _) = TelemetryPlanner::new(MorseSettings::default(), -6);
     let (mut recorder, mut capture_control) = ParrotCapture::new();
@@ -566,11 +590,17 @@ fn display_copy_is_bounded_and_only_observed_at_public_pcm_start() {
     node.process_audio(false, false, &[], &mut audio);
     assert!(control.take_telemetry_observation().is_none());
 
+    let earlier = crate::link::PeerSignals::new();
+    earlier.set_radio_keyed(true);
     let peer = crate::link::PeerSignals::new();
+    let target = peer.reply_target();
     let reply = PreparedMedia::new_stream(sequence_reader(&[0.2], false))
         .unwrap()
-        .reply_to(Some(peer.reply_target()))
+        .wait_for_unkey(Some(earlier.reply_target()))
+        .reply_to(Some(target.clone()))
         .with_display_text("peer reply");
+    assert!(reply.private_reply());
+    assert_eq!(reply.3.as_ref(), Some(&target));
     assert!(control.queue_prepared_status(reply));
     node.process_audio(false, false, &[], &mut audio);
     for phase in [
