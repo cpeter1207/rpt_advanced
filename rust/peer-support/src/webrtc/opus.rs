@@ -295,5 +295,38 @@ mod tests {
         }
         assert_eq!(decoder.conceal(480, &mut pcm).unwrap(), 480);
         decoder.reset().unwrap();
+
+        // Use the released codec's base ABI as a provider without origin tracking
+        // would. It still reports packet duration and produces playable PCM.
+        let mut timing_only = OpusDecoder {
+            decoder: provider
+                .catalog
+                .decoder(ProfileId::Opus, provider.mode, PACKET_FRAMES, encoded.len())
+                .unwrap(),
+            provenance: false,
+        };
+        assert!(!timing_only.supports_provenance());
+        assert!(matches!(
+            timing_only.decode(packet, &mut short_pcm, &mut []),
+            Err(DecodeError {
+                status: Status::OutputFull,
+                required_pcm_capacity,
+                required_span_capacity: 0,
+            }) if required_pcm_capacity == PACKET_FRAMES as usize
+        ));
+        assert!(short_pcm.iter().all(|sample| *sample == 0.25));
+        let decoded = timing_only.decode(packet, &mut pcm, &mut []).unwrap();
+        assert_eq!(decoded.frames, PACKET_FRAMES as usize);
+        assert_eq!(decoded.span_count, None);
+        assert!(
+            pcm[..decoded.frames]
+                .iter()
+                .all(|sample| sample.abs() <= 1.0)
+        );
+        assert!(
+            pcm[..decoded.frames]
+                .iter()
+                .any(|sample| sample.abs() > 0.0001)
+        );
     }
 }
