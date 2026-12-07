@@ -2230,6 +2230,7 @@ pub(super) fn run(
         | "standalone-managed-asl-permanent" => native::managed_asl::activation(&scenario, case),
         "native-private-authorized"
         | "native-private-auto-attach"
+        | "native-private-registration-retirement"
         | "native-private-retained-vad"
         | "native-private-managed-iax"
         | "native-private-inband"

@@ -6,7 +6,7 @@ use std::{
 };
 
 #[path = "../../../../../../private-phone-host/tests/support/sip_digest.rs"]
-mod digest;
+pub(super) mod digest;
 #[path = "../../../../../../private-phone-host/tests/support/sip_registrar.rs"]
 pub(super) mod registrar;
 

@@ -39,6 +39,7 @@ CASES = (
     "native-private-mailbox-access",
     "equipment-inventory",
     "native-private-auto-attach",
+    "native-private-registration-retirement",
     "native-private-retained-vad",
     "native-private-managed-iax",
     "native-private-inband",

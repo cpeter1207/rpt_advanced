@@ -304,6 +304,114 @@ fn explicit_attachment(
     result
 }
 
+/// An established incoming dialog loses its private grant when the registrar
+/// challenges the current account again, even though the port configuration stays active.
+fn registration_retires_authenticated_caller(
+    client: &Client<'_>,
+    port: &str,
+    account: &str,
+    socket: &UdpSocket,
+    contact: SocketAddr,
+    registration_id: &str,
+    output: &fixture::ReviewOutput,
+) {
+    let calls = status_calls(port);
+    let status = account.replacen("/configuration/", "/status/", 1);
+    let station = || {
+        [
+            output.keyed.load(Ordering::Acquire),
+            output.audible.load(Ordering::Acquire),
+        ]
+    };
+    let quiet = station();
+    let mut caller = Caller::connect(socket, contact, 1, true);
+    assert!(caller.receive_private_audio() > 0);
+    caller.digits("741#1234#");
+    assert!(
+        caller.during(true, || live_status::wait_for(client, &calls, |doc| {
+            call(doc)["phase"] == "authenticated" && call(doc)["attached"] == false
+        }))
+    );
+
+    let original_timeout = socket.read_timeout().unwrap();
+    let receive = |deadline: Instant| {
+        socket
+            .set_read_timeout(Some(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("SIP registrar or established dialog did not progress"),
+            ))
+            .unwrap();
+        let (message, source) = registrar::receive_register(socket, &mut [0; 8192]).unwrap();
+        assert_eq!(source, contact);
+        message
+    };
+    let send = |message: String| socket.send_to(message.as_bytes(), contact).unwrap();
+    let refresh = receive(Instant::now() + Duration::from_secs(20));
+    assert!(refresh.starts_with("REGISTER "));
+    assert_eq!(registrar::header(&refresh, "Call-ID"), registration_id);
+    assert_ne!(registrar::header(&refresh, "Expires"), "0");
+    let challenge = registrar::response(&refresh, 401, true)
+        .replace("realm=\"fixture\"", "realm=\"fixture-refresh\"");
+    send(challenge.clone());
+
+    // The authenticated retry and the controller's BYE can arrive in either order.
+    // Keep the account unresolved until the old dialog has actually been revoked.
+    let mut retry = None;
+    let mut revoked = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while retry.is_none() || !revoked {
+        let message = receive(deadline);
+        if message.starts_with("BYE ") {
+            assert_eq!(
+                registrar::header(&message, "Call-ID"),
+                "grant1@fixture.invalid"
+            );
+            send(registrar::response(&message, 200, false));
+            revoked = true;
+        } else {
+            assert!(message.starts_with("REGISTER "));
+            assert_eq!(registrar::header(&message, "Call-ID"), registration_id);
+            if registrar::header(&message, "CSeq") == registrar::header(&refresh, "CSeq") {
+                send(challenge.clone());
+            } else {
+                // Sofia can retain the original realm's Authorization alongside
+                // the new one. Only a valid response for this challenge counts.
+                let credentials = message
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+                    .map(|(_, value)| value.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                super::private_phone::digest::check_realm(&credentials, "fixture-refresh");
+                retry = Some(message);
+            }
+        }
+    }
+    assert!(live_status::wait_for(client, &calls, |doc| {
+        doc["_embedded"]["item"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    }));
+    send(registrar::response(&retry.unwrap(), 200, false));
+    socket.set_read_timeout(original_timeout).unwrap();
+    assert!(live_status::wait_for(client, &status, |doc| {
+        doc["status"]["registration"]["state"] == "registered"
+    }));
+    let replacement = Caller::connect(socket, contact, 2, true);
+    assert!(replacement.receive_private_audio() > 0);
+    assert!(live_status::wait_for(client, &calls, |doc| {
+        call(doc)["phase"] == "private" && call(doc)["attached"] == false
+    }));
+    replacement.hangup();
+    assert_eq!(
+        station(),
+        quiet,
+        "both private dialogs must leave RF silent"
+    );
+}
+
 pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
     let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     fixture::REVIEW_CARRIER.store(false, Ordering::Release);
@@ -409,16 +517,18 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
     )
     .headers["location"]
         .clone();
-    let contact = thread::scope(|scope| {
+    let reauth = case.as_deref() == Ok("native-private-registration-retirement");
+    let (contact, registration_id) = thread::scope(|scope| {
         let network = scope.spawn(|| {
             let (validated, remote) = register(&socket);
             socket
                 .send_to(
-                    registrar::response(&validated, 200, false).as_bytes(),
+                    registrar::response_with_expiry(&validated, 200, false, reauth.then_some(16))
+                        .as_bytes(),
                     remote,
                 )
                 .unwrap();
-            remote
+            (remote, registrar::header(&validated, "Call-ID").to_owned())
         });
         put(
             &client,
@@ -433,6 +543,17 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         auto_attach = Some(explicit_attachment(
             &client, &path, &socket, contact, &output,
         ));
+        None
+    } else if reauth {
+        registration_retires_authenticated_caller(
+            &client,
+            &path,
+            &account,
+            &socket,
+            contact,
+            &registration_id,
+            &output,
+        );
         None
     } else if access {
         Some(mailbox_access(&client, &account, &socket, contact, &output))
@@ -802,6 +923,10 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         assert!(
             denied && unlisted && exact_allowed && acl_only_bye,
             "mailbox blocking must reject denied and unlisted IDs and revoke the newly denied live caller"
+        );
+    } else if reauth {
+        eprintln!(
+            "AUTHENTICATED_CALL_REVOKED refresh_challenged=true bye_200=true fresh_login_required=true withdrawn=true joined=true"
         );
     } else {
         eprintln!(
