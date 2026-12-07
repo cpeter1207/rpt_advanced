@@ -307,6 +307,62 @@ fn transmit_release_waits_for_the_exact_receive_result_across_rekey() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stale_or_superseded_receive_release_cannot_describe_the_next_rf_burst() {
+    use crate::management::status::edges::RadioSignal;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for superseded in [false, true] {
+        let (mut runtime, owners) = audio_owners();
+        let mut worker = worker();
+        assert!(worker.attach(owners).is_ok());
+        let status = &worker.receive.status;
+        let releases = || {
+            std::iter::from_fn(|| status.edges.pop())
+                .filter_map(|edge| match edge.signal {
+                    RadioSignal::ReceiveRelease(release) => Some(release.duration_samples),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        status.transmit_observation(100);
+        assert_eq!(rx(&worker, true, &mut [0.25; 8]), 0);
+        assert_eq!(tx(&worker, &mut [0.0; 8]), (0, 1));
+        // Split the RX handoff and its status publication, just as two independent
+        // native callbacks can straddle this point in receive().
+        status.update_qualification(false, &worker.handoff);
+        assert_eq!(tx(&worker, &mut [0.0; 8]).0, 0);
+        assert!(releases().is_empty());
+        status.observe_qualified(Some(false), 100);
+        if superseded {
+            // A whole second RF burst ends before TX can consume the first receipt.
+            assert_eq!(rx(&worker, true, &mut [0.25; 8]), 0);
+            assert_eq!(rx(&worker, false, &mut [0.0; 8]), 0);
+        } else {
+            // The management clock advances while no transmit callback arrives.
+            status.transmit_observation(100 + crate::radio_feedback::FRESH_MS + 1);
+        }
+        assert_eq!(tx(&worker, &mut [0.0; 8]).0, 0);
+        assert!(releases().is_empty());
+        assert_eq!(status.edges.lost(), superseded);
+
+        // A later, fully observed transmission still produces its own release.
+        assert_eq!(rx(&worker, true, &mut [0.25; 8]), 0);
+        assert_eq!(tx(&worker, &mut [0.0; 8]), (0, 1));
+        assert_eq!(rx(&worker, false, &mut [0.0; 8]), 0);
+        assert_eq!(tx(&worker, &mut [0.0; 8]).0, 0);
+        assert_eq!(releases(), [8]);
+        assert!(!status.edges.lost());
+
+        drop(worker.stop());
+        assert!(runtime.stop(1));
+    }
+}
+
 #[test]
 fn remote_metadata_applies_non_fm_on_the_serial_transmit_owner() {
     let _serial = crate::fixture::LIFECYCLE

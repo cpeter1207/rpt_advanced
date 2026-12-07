@@ -32,7 +32,6 @@ use tokio::{
     net::UdpSocket,
     runtime,
     sync::{mpsc, watch},
-    task::JoinHandle,
     time::{MissedTickBehavior, interval, sleep_until},
 };
 
@@ -79,7 +78,6 @@ struct Running {
     authorization: watch::Sender<Authorization>,
     commands: mpsc::Sender<Command>,
     receipts: mpsc::Receiver<Receipt>,
-    worker: JoinHandle<()>,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -238,8 +236,8 @@ impl Transport for Sessions {
         };
         let station = self.station.clone();
         let canceled = Arc::clone(&closed);
-        let worker = self.executor.spawn(async move {
-            // A dropped receipt sender reports terminal state without filling the queue.
+        // The task owns its receipt sender. Dropping the handle leaves it running.
+        drop(self.executor.spawn(async move {
             let _ = serve(start, rtc, answer).await;
             if let Some(&stage) = SETUP_STAGES.get(usize::from(progress.load(Ordering::Acquire)))
                 && !canceled.load(Ordering::Acquire)
@@ -247,7 +245,7 @@ impl Transport for Sessions {
             {
                 engine.webrtc_setup_notice(stage);
             }
-        });
+        }));
         self.running.insert(
             key.session,
             Running {
@@ -257,7 +255,6 @@ impl Transport for Sessions {
                 authorization,
                 commands,
                 receipts,
-                worker,
             },
         );
         Ok(())
@@ -319,11 +316,9 @@ impl Transport for Sessions {
         for running in self.running.values_mut() {
             match running.receipts.try_recv() {
                 Ok(receipt) => return Some(receipt),
+                // The task may enqueue its last receipt immediately after an empty read.
+                // A disconnected receiver has no remaining receipts to deliver.
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    ended = Some(running.key);
-                    break;
-                }
-                Err(mpsc::error::TryRecvError::Empty) if running.worker.is_finished() => {
                     ended = Some(running.key);
                     break;
                 }

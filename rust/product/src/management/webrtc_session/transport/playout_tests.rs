@@ -859,6 +859,85 @@ async fn playout_drops_expired_and_retired_source_spans_before_resuming() {
 }
 
 #[tokio::test]
+async fn retired_playout_endpoint_discards_retained_and_queued_audio() {
+    let (mut station, mut browser, mid) = connected_audio().await;
+    let track = (mid, station.opus_payload(mid).unwrap());
+    let provider = test_provider();
+    let (mut playout, observation) = test_playout(&provider);
+    let clock = Arc::new(SourceClock::new(Instant::now() - Duration::from_secs(1)));
+    clock.restart();
+    let (mut source, egress) = LinkAudioQueue::new(2 * FRAMES, 2).unwrap().into_endpoints();
+    let mut endpoint = Endpoint::for_playout_test(clock.clone(), egress);
+    let first = AudioSpan {
+        generation: 4,
+        burst: 5,
+        source_start: 96_000,
+        stream: clock.stream(),
+        born_ns: Some(clock.now_ns() - 90_000_000),
+    };
+    let pcm = [0.2; FRAMES];
+    assert_eq!(source.write(first, &pcm), 0);
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    let expected = observation.lock().unwrap().anchor.clone().unwrap();
+
+    // Retire while the encoder still has trailing samples from that endpoint.
+    endpoint.ingress.signals().end();
+    assert!(!endpoint.admitted());
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    let queued = AudioSpan {
+        source_start: first.source_start + FRAMES as u64,
+        born_ns: Some(clock.now_ns()),
+        ..first
+    };
+    assert_eq!(source.write(queued, &pcm), 0);
+    playout.send(&mut endpoint, &mut station, track).unwrap();
+    assert!(endpoint.egress.peek_span().is_none());
+    assert!(observation.lock().unwrap().anchor.is_none());
+
+    let mut packets = 0;
+    let mut anchors = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while packets == 0 || anchors == 0 {
+            tokio::select! {
+                event = station.next_event() => { event.unwrap(); }
+                event = browser.next_event() => match event.unwrap() {
+                    Event::RtpPacket(packet) => {
+                        assert_eq!(*packet.header.ssrc, expected.ssrc);
+                        packets += 1;
+                    }
+                    Event::ChannelData(data) => {
+                        assert_eq!(
+                            Control::decode(&data.data),
+                            Some(Control::Anchor { reference: expected.clone() })
+                        );
+                        anchors += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("the browser received the packet and anchor sent while admitted");
+    assert_eq!((packets, anchors), (1, 1));
+
+    let after_retirement = tokio::time::timeout(Duration::from_millis(60), async {
+        loop {
+            tokio::select! {
+                event = station.next_event() => { event.unwrap(); }
+                event = browser.next_event() => {
+                    if matches!(event.unwrap(), Event::RtpPacket(_) | Event::ChannelData(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    assert!(after_retirement.is_err());
+}
+
+#[tokio::test]
 async fn hot_station_mix_keeps_both_tones_below_clip_and_a_fresh_solo_run_at_unity() {
     const PACKETS: usize = 22; // Warm the 400 ms meter window and cover the final codec lookahead.
     const VOICE: f64 = 0.9375;
