@@ -1,4 +1,4 @@
-//! Terminal signaling, exact failure speech and a subsequent intentional cancellation.
+//! Terminal signaling, exact failure speech and retirement of pending calls.
 use super::*;
 
 pub(in super::super) struct Observation {
@@ -91,20 +91,61 @@ fn wire(socket: &UdpSocket, call: &Invite, method: &str) -> Option<String> {
         assert_eq!(from, call.source)
     })
     .ok()?;
-    let from_tag = registrar::header(&msg, "From");
-    let to = registrar::header(&msg, "To");
-    let expected = if method == "CANCEL" {
-        call.to.split(";tag=").next()?
-    } else {
-        call.to.as_str()
+    (from == call.source && matches_dialog(&msg, call, method)).then_some(msg)
+}
+
+fn matches_dialog(request: &str, call: &Invite, method: &str) -> bool {
+    let expected_to = match method {
+        "CANCEL" | "INVITE" => call.to.split(";tag=").next().unwrap(),
+        _ => call.to.as_str(),
     };
-    (from == call.source
-        && msg.starts_with(&format!("{method} "))
-        && registrar::header(&msg, "Call-ID") == call.call_id
-        && from_tag == call.from
-        && to == expected
-        && registrar::header(&msg, "CSeq") == format!("{} {method}", call.sequence))
-    .then_some(msg)
+    request.starts_with(&format!("{method} "))
+        && registrar::header(request, "Call-ID") == call.call_id
+        && registrar::header(request, "From") == call.from
+        && registrar::header(request, "To") == expected_to
+        && registrar::header(request, "CSeq") == format!("{} {method}", call.sequence)
+}
+
+fn withdraw_pending(socket: &UdpSocket, call: &Invite) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut bytes = [0; 8192];
+    let mut unregister: Option<String> = None;
+    let mut cancelled = false;
+    let mut acknowledged = false;
+    loop {
+        // Unregister and CANCEL may arrive in either order. Keep the registrar
+        // transaction alive until Sofia has acknowledged the call's final 487.
+        if acknowledged && let Some(request) = &unregister {
+            socket.send_to(request.as_bytes(), call.source).unwrap();
+            return;
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("pending dial and account did not withdraw");
+        socket.set_read_timeout(Some(remaining)).unwrap();
+        let (request, source) =
+            registrar::receive_with_keepalives(socket, &mut bytes, |_, from| {
+                assert_eq!(from, call.source);
+            })
+            .expect("pending dial and account withdrawal signaling");
+        assert_eq!(source, call.source);
+        if request.starts_with("REGISTER ") {
+            assert_eq!(registrar::header(&request, "Expires"), "0");
+            unregister = Some(registrar::response(&request, 200, false));
+        } else if matches_dialog(&request, call, "CANCEL") {
+            socket
+                .send_to(registrar::response(&request, 200, false).as_bytes(), source)
+                .unwrap();
+            response(socket, call, 487);
+            cancelled = true;
+        } else if matches_dialog(&request, call, "ACK") {
+            assert!(cancelled);
+            acknowledged = true;
+        } else {
+            assert!(matches_dialog(&request, call, "INVITE"));
+            response(socket, call, 100);
+        }
+    }
 }
 
 pub(super) fn marked(pcm: &[f32], hz: f64) -> bool {
@@ -129,6 +170,7 @@ pub(in super::super) fn exercise(
     invite: &mut Option<Invite>,
     voice: &Path,
     probes: Probes,
+    (account, phone_withdrawn): (&str, &mut bool),
 ) -> Observation {
     let command = |digits: String| {
         let reply = operation(
@@ -244,6 +286,57 @@ pub(in super::super) fn exercise(
     hangup.request(client, station, active, terminator, socket, final_call);
     let ended = hangup.command_ended_dialog();
     let retired = caller.media_quiet();
+
+    let old_id = final_call.call_id.clone();
+    dial();
+    let media = UdpSocket::bind("127.0.0.1:0").unwrap();
+    *invite = None;
+    await_invite(socket, &media, invite, false);
+    let pending = invite.as_ref().unwrap();
+    assert_eq!(pending.source, source);
+    assert_ne!(pending.call_id, old_id);
+    assert_eq!(
+        pending.target,
+        format!("sip:{NUMBER}@{}", socket.local_addr().unwrap())
+    );
+    response(socket, pending, 100);
+    let snapshot = format!("/api/v1/status/snapshot/?port={station}&topics=phone_patch");
+    assert!(
+        live_status::wait_for(client, &snapshot, |body| {
+            body["status"]["ports"][station]["phone_patch"]["progress"]
+                .as_object()
+                .is_some_and(|attempts| {
+                    attempts.len() == 1
+                        && attempts
+                            .values()
+                            .any(|attempt| attempt["phase"] == "dialing")
+                })
+        }),
+        "status did not publish the pending dial before the account edit"
+    );
+
+    let deleted = client.edit("DELETE", account, None);
+    assert_eq!(deleted.code, 202, "{}", deleted.body);
+    let revision = deleted.body["desired_revision"].as_str().unwrap();
+    assert_ne!(active.as_str(), Some(revision));
+    withdraw_pending(socket, pending);
+    *phone_withdrawn = true;
+    managed_asl::confirmed(client, revision, station);
+    assert_eq!(client.get(account).code, 404);
+    assert!(
+        live_status::wait_for(client, &snapshot, |body| {
+            let port = &body["status"]["ports"][station];
+            port["identity"]["state"] == "active"
+                && port["phone_patch"]["progress"]
+                    .as_object()
+                    .is_none_or(|attempts| attempts.is_empty())
+        }),
+        "the active station retained the retired dial"
+    );
+    eprintln!(
+        "PHONE_PENDING_WITHDRAWN cancel=true final_ack=true unregistered=true active_station=true"
+    );
+
     Observation {
         early_pcm,
         receive_only: before_answer,

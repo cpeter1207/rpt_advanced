@@ -303,7 +303,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
             json!({"squelch":{"source":"radio_interface_gpio","enabled":true}}),
         );
     }
-    edit(
+    let account = edit(
         &client,
         "POST",
         &format!("{port}protocols/phone-patch/"),
@@ -311,7 +311,9 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
             "provider":{"protocol":"sip","server":"127.0.0.1","port":authority.port(),"username":"desk"},
             "credentials":{"password":"fixture-only"},"vad":{"enabled":false}
         }}),
-    );
+    )
+    .headers["location"]
+        .clone();
 
     let (enabled, contact) = thread::scope(|scope| {
         let registrar = scope.spawn(|| {
@@ -338,6 +340,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
     let mut pending_result = None;
     let mut progress_result = None;
     let mut terminal_result = None;
+    let mut phone_withdrawn = false;
     let mut hangup_result = hangup::Observation::default();
     let checked = catch_unwind(AssertUnwindSafe(|| {
         assert_eq!(enabled.code, 202, "SIP radio activation");
@@ -484,6 +487,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
                     &mut invite,
                     model,
                     probes,
+                    (&account, &mut phone_withdrawn),
                 ));
             } else {
                 progress_result = Some(probes.exercise(&socket, media, call));
@@ -514,7 +518,9 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
     }));
 
     process.signal("-TERM");
-    withdraw(&socket, contact, invite.as_ref(), pending_result.as_ref());
+    if !phone_withdrawn {
+        withdraw(&socket, contact, invite.as_ref(), pending_result.as_ref());
+    }
     wait_stopped(&mut process);
     assert!(
         WorkingFiles::open(&scenario.fixture.0)
