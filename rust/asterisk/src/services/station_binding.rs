@@ -376,17 +376,23 @@ mod tests {
             finish: Some(finish),
             release: Some(release),
         }));
-        let first = Arc::new(Plan {
-            host: 0,
-            raw: NonNull::from(Box::leak(Box::new(0_u8))).cast(),
-            ops: provider,
-            _library: libloading::os::unix::Library::this().into(),
-        });
-        let raw = Box::into_raw(Box::new(first)).cast();
+        let plan = |host, ops: &'static ffi::UrpAstStationBindingDescriptor| {
+            Arc::new(Plan {
+                host,
+                raw: NonNull::from(Box::leak(Box::new(0_u8))).cast(),
+                ops,
+                _library: libloading::os::unix::Library::this().into(),
+            })
+        };
+        let other_provider = Box::leak(Box::new(*provider));
+        let raw = Box::into_raw(Box::new(plan(0, provider))).cast();
         let host = super::super::descriptor();
         let null = ptr::null_mut();
-        let foreign = ptr::from_ref(host).cast_mut().cast();
-        // SAFETY: the test owns the installed service table, dormant plan and serialized Asterisk radio.
+        let foreign_host = super::super::HostServicesOwner::new();
+        let foreign = foreign_host.descriptor().context;
+        let foreign_host_plan = plan(foreign as usize, provider);
+        let foreign_provider_plan = plan(0, other_provider);
+        // SAFETY: the test owns the installed service table, dormant plans and serialized Asterisk radio.
         unsafe {
             let ops = &*host.station_binding;
             let open = ops.open_prepared.unwrap();
@@ -425,6 +431,16 @@ mod tests {
 
             assert_eq!(open(null, raw, 960, &mut radio), 0);
             assert_eq!(update(foreign, radio, raw), -1);
+            assert_eq!(
+                update(null, radio, ptr::from_ref(&foreign_host_plan).cast()),
+                -1
+            );
+            assert_eq!(
+                update(null, radio, ptr::from_ref(&foreign_provider_plan).cast()),
+                -1
+            );
+            assert_eq!(crate::fixture::host(|state| state.channels), 1);
+            assert_eq!(RELEASES.with(Cell::get), 0);
             assert_eq!(finish(foreign, radio, 1), -1);
             assert_eq!(finish(null, radio, 0), -1);
             for expected in [1, 2, 0, -7] {
@@ -462,5 +478,10 @@ mod tests {
             ticket.destroy.unwrap()(ticket.context);
             assert_eq!(RELEASES.with(Cell::get), 1);
         }
+        drop(foreign_host_plan);
+        assert_eq!(RELEASES.with(Cell::get), 2);
+        drop(foreign_provider_plan);
+        assert_eq!(RELEASES.with(Cell::get), 3);
+        crate::fixture::host(|state| state.clean());
     }
 }
