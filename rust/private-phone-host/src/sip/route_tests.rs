@@ -135,18 +135,21 @@ fn accept_invite(
     assert!(Arc::ptr_eq(route, &receipt.account));
 }
 
-fn dial(worker: &Worker, route: &Route) -> Dial {
+fn jitter_provider() -> Arc<crate::JitterProvider> {
     let jitter = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
         .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
     // SAFETY: The fixture provisions the pinned jitter provider shared library.
-    let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&jitter)) }.unwrap();
+    unsafe { crate::JitterProvider::load(std::path::Path::new(&jitter)) }.unwrap()
+}
+
+fn dial(worker: &Worker, route: &Route) -> Dial {
     worker
         .client()
         .originate(
             route,
             "fixture-radio",
             format!("sip:742@{}", route.remote()),
-            jitter,
+            jitter_provider(),
             Arc::default(),
         )
         .unwrap()
@@ -441,6 +444,121 @@ fn pending_dial_retires_during_registrar_reauthentication() {
         registrar::header(&next, "Call-ID")
     );
     expect_dial_refusal(retried);
+    stop_registered(&mut worker, &[(&upstream, contact)]);
+}
+
+#[test]
+fn incoming_receipt_is_rechecked_during_registrar_reauthentication() {
+    let upstream = socket();
+    let account = route(&upstream, 3, 7);
+    let mut worker = worker();
+    let jitter = jitter_provider();
+    worker.apply(vec![Arc::clone(&account)]).unwrap();
+    let (contact, registered) = accept_registration_with_expiry(&upstream, Some(8));
+    let first = wait_for_state(&worker, &account, 2);
+
+    // Hold the same foreground handoff that the frontend normally prepares on its next turn.
+    invite(&upstream, contact, "already-offered");
+    let held = wait_for("first inbound offer was not handed off", || {
+        worker.incoming()
+    });
+    assert!(Arc::ptr_eq(&account, &held.account));
+
+    let receive = |deadline: Instant| {
+        upstream
+            .set_read_timeout(Some(
+                deadline.checked_duration_since(Instant::now()).unwrap(),
+            ))
+            .unwrap();
+        let (packet, source) = registrar::receive_register(&upstream, &mut [0; 8192]).unwrap();
+        assert_eq!(source, contact);
+        packet
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let refresh = loop {
+        let packet = receive(deadline);
+        if packet.starts_with("REGISTER ") {
+            assert_eq!(
+                registrar::header(&packet, "Call-ID"),
+                registrar::header(&registered, "Call-ID")
+            );
+            assert_ne!(registrar::header(&packet, "Expires"), "0");
+            break packet;
+        }
+    };
+    let challenge = registrar::response(&refresh, 401, true)
+        .replace("realm=\"fixture\"", "realm=\"fixture-refresh\"");
+    upstream.send_to(challenge.as_bytes(), contact).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let authenticated = loop {
+        let packet = receive(deadline);
+        if packet.starts_with("REGISTER ") {
+            assert_eq!(
+                registrar::header(&packet, "Call-ID"),
+                registrar::header(&registered, "Call-ID")
+            );
+            if registrar::header(&packet, "CSeq") != registrar::header(&refresh, "CSeq") {
+                assert!(packet.lines().filter_map(|line| line.split_once(':')).any(
+                    |(name, value)| {
+                        name.eq_ignore_ascii_case("Authorization")
+                            && value.contains("realm=\"fixture-refresh\"")
+                    }
+                ));
+                break packet;
+            }
+            upstream.send_to(challenge.as_bytes(), contact).unwrap();
+        }
+    };
+    assert_eq!(
+        wait_for_state(&worker, &account, 1).registrations,
+        first.registrations
+    );
+    assert!(matches!(
+        held.prepare(Arc::clone(&jitter)),
+        Err(Error::Call)
+    ));
+
+    invite(&upstream, contact, "during-refresh");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let packet = receive(deadline);
+        if packet.starts_with("SIP/2.0 ")
+            && !packet.starts_with("SIP/2.0 1")
+            && registrar::header(&packet, "Call-ID") == "phone-during-refresh@fixture.invalid"
+        {
+            assert!(
+                packet.starts_with("SIP/2.0 480 "),
+                "expected temporarily unavailable: {}",
+                packet.lines().next().unwrap()
+            );
+            break;
+        }
+    }
+    assert!(worker.incoming().is_none());
+    upstream
+        .send_to(
+            registrar::response_with_expiry(&authenticated, 200, false, Some(60)).as_bytes(),
+            contact,
+        )
+        .unwrap();
+    assert_eq!(
+        wait_for_state(&worker, &account, 2).registrations,
+        first.registrations + 1
+    );
+    invite(&upstream, contact, "renewed");
+    let fresh = wait_for("renewed registration did not deliver an offer", || {
+        worker.incoming()
+    });
+    assert!(Arc::ptr_eq(&account, &fresh.account));
+    let call = fresh
+        .prepare(jitter)
+        .expect("renewed inbound offer must prepare media");
+    assert_eq!(call.shared.generations().0, account.generation());
+    assert_eq!(call.shared.source, upstream.local_addr().unwrap());
+    drop(call);
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
     stop_registered(&mut worker, &[(&upstream, contact)]);
 }
 
