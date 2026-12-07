@@ -1435,6 +1435,9 @@ fn only_exact_numeric_alsa_pcm_selection_defaults_to_no_ptt_actuator() {
     for (selection, identifier, expected) in [
         ("exact", "hw:3", NoActuator),
         ("exact", "hw:3,0", NoActuator),
+        ("exact", "hw:3,", SoundChipGpio),
+        ("exact", "hw:+3", SoundChipGpio),
+        ("exact", "hw:4294967296", SoundChipGpio),
         ("exact", "plughw:3,0", SoundChipGpio),
         ("exact", "hw:PCH,0", SoundChipGpio),
         ("exact", "hw:3,DEV=0", SoundChipGpio),

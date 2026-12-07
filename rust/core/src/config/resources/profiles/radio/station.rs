@@ -165,9 +165,7 @@ impl InterfaceAudio {
         let Some(address) = self.device_identifier.strip_prefix("hw:") else {
             return false;
         };
-        let number = |s: &str| {
-            !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u32>().is_ok()
-        };
+        let number = |s: &str| s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u32>().is_ok();
         match address.split_once(',') {
             Some((card, pcm)) => number(card) && number(pcm),
             None => number(address),
