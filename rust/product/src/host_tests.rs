@@ -641,6 +641,91 @@ fn echo_policy_reload_retains_qso_and_credential_rotation_retires_it() {
 }
 
 #[test]
+fn direct_echo_binding_changes_retire_only_echo_and_fence_lookup_until_publication() {
+    use crate::management::native::AccountCredentials;
+    use rpt_advanced_core::config::resources::profiles::credentials::CredentialSlot;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let candidate = |profile| configuration("usb", &[(Kind::Echolink, "", profile)]);
+    for (field, value) in [
+        ("callsign", json!("N0TEST-R")),
+        ("node_number", json!(123457)),
+        ("bind_address", json!("127.0.0.1")),
+    ] {
+        let mut host = echo_station(candidate(echo_profile()), LOCAL, media());
+        let (station, account, label) = host.echo.observations().next().unwrap();
+        let slot = CredentialSlot::Directory;
+        let version = host
+            .radio_preparation
+            .credentials
+            .as_deref()
+            .unwrap()
+            .version(account, slot)
+            .unwrap();
+        let credentials = AccountCredentials::fixture(&[(account, slot, version, b"fixture")]);
+
+        let ordinary = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
+        let ordinary_generation = host.peers[0].control.connection_generation();
+        let (echo, qso) = crate::link::session::tests::source_peer_on(LOCAL);
+        qso.lock().unwrap().continuous_async = true;
+        host.incoming_peer(echo, "192.0.2.2", clock()).unwrap();
+        pump_until(&mut host, |host| {
+            named_peer_ready(host, "2000")
+                && named_peer_ready(host, "3002000")
+                && host
+                    .runtime
+                    .status(clock().now_ms)
+                    .iter()
+                    .all(|(_, status)| status.active.is_some() && status.retiring.is_none())
+        });
+        assert_eq!(
+            host.lookup(LOCAL, "3002001", None).unwrap(),
+            "EchoLink/2001"
+        );
+
+        let mut next = echo_profile();
+        next[field] = value;
+        let mut adoption = host
+            .fixture_begin_reload_with_credentials(candidate(next), clock(), None, credentials)
+            .unwrap_or_else(|error| panic!("{field}: begin replacement: {error:?}"));
+        assert_eq!(
+            host.lookup(LOCAL, "3002001", None),
+            Err(RuntimeError::Rejected),
+            "{field}: an outgoing QSO must wait for the replacement binding"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !adoption.poll(&mut host, clock()).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "{field}: account adoption stalled"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pump_until(&mut host, |host| {
+            named_peer_ready(host, "2000")
+                && host.peers.len() == 1
+                && qso.lock().unwrap().drops == 1
+        });
+        assert_eq!(
+            host.peers[0].control.connection_generation(),
+            ordinary_generation,
+            "{field}"
+        );
+        assert_eq!(ordinary.lock().unwrap().drops, 0, "{field}");
+        let (next_station, next_account, next_label) = host.echo.observations().next().unwrap();
+        assert_eq!((next_station, next_account), (station, account));
+        assert_ne!(next_label, label, "{field}");
+        assert_eq!(
+            host.lookup(LOCAL, "3002001", None).unwrap(),
+            "EchoLink/2001"
+        );
+        assert!(host.fixture_stop(20));
+    }
+}
+
+#[test]
 fn echo_ring_policy_survives_prepared_generation() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()

@@ -16,6 +16,15 @@ use std::{
 };
 
 impl Engine {
+    /// Observe a retained host's command selection while ordinary admission is closed.
+    pub(crate) fn fixture_pending_target_selection(&self) -> Option<bool> {
+        self.host
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Host::has_target_selections)
+    }
+
     /// Inspect a published generation once the core reload has left its publication fence.
     pub(crate) fn fixture_published_generation(&self, revision: &str, port: &str) -> Option<u64> {
         if self.reloading.load(Ordering::Acquire) {

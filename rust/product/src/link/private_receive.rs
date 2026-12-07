@@ -255,6 +255,124 @@ mod tests {
     }
 
     #[test]
+    fn concealed_phone_audio_retries_after_a_command_without_rekeying() {
+        use crate::link::ring::{InboundPolicy, InboundRing};
+        use rpt_advanced_core::{
+            audio::LinkAudioQueue,
+            config::resources::profiles::{PhoneLatencyTiming, PhoneVadSettings, VadMode},
+            link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        fn pcm(samples: &[f32], start: u64, born: u64, concealed: bool) -> Input<'_> {
+            Input::Audio {
+                start,
+                pcm: samples,
+                born_ns: Some(born),
+                concealed,
+            }
+        }
+        fn turn(receive: &mut Receive, radio: &mut Radio, input: Input<'_>, now: u64) -> usize {
+            let receipt = radio.begin(now);
+            receive
+                .input(input, Some(radio), now, receipt, now / 1_000_000)
+                .unwrap()
+        }
+        let keyed = |radio: &Radio| {
+            radio
+                .incoming
+                .signals()
+                .output_radio_keyed(radio.incoming.epoch())
+        };
+
+        let source = PhoneSource::new(
+            PhoneAccountId::new("native-account").unwrap(),
+            3,
+            PhoneCallId::new([7; 16]).unwrap(),
+            5,
+            9,
+        )
+        .unwrap();
+        let activity = Arc::new(PeerSignals::for_phone(source));
+        assert!(activity.authenticate_phone());
+        let (writer, mut reader) =
+            InboundRing::redirected(8000, InboundPolicy::Phone, &activity.reply_target()).unwrap();
+        let (_, egress) = LinkAudioQueue::new(960, 2).unwrap().into_endpoints();
+        let mut radio = Radio::new(
+            writer,
+            egress,
+            activity,
+            PhoneVadSettings {
+                enabled: false,
+                mode: VadMode::Continuous,
+                hang_ms: 100,
+            },
+            PhoneLatencyTiming {
+                target_latency_ms: 250,
+                maximum_latency_ms: 500,
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        radio.activate();
+        let (queue, mut pending) = rtrb::RingBuffer::new(1);
+        let released = Arc::new(AtomicU64::new(0));
+        let mut receive = Receive::new(8000, PhoneDigits::Events, queue, released.clone()).unwrap();
+
+        let start_ns = 1_000_000_000;
+        let original = [0.125; 240];
+        for packet in 0..10 {
+            let born = start_ns + packet * 30_000_000;
+            let cursor = packet * 240;
+            let front = pcm(&original, cursor, born, false);
+            assert_eq!(turn(&mut receive, &mut radio, front, born), 160);
+            let tail = pcm(&original[160..], cursor + 160, born, false);
+            assert_eq!(turn(&mut receive, &mut radio, tail, born), 80);
+        }
+        assert!(keyed(&radio));
+        let now = start_ns + 300_000_000;
+        let last_birth = now - 30_000_000;
+        assert_eq!(turn(&mut receive, &mut radio, Input::Digit('#'), now), 1);
+        assert!(!keyed(&radio));
+        let event = pending.pop().unwrap();
+        assert_eq!(event.symbol, '#');
+        released.store(event.revision, Ordering::Release);
+        receive.settle(Some(&mut radio));
+        assert!(!radio.incoming.signals().dtmf_muted());
+
+        // A lost 30 ms iLBC frame carries the last original's birth. The provider
+        // retains the uncredited suffix while the station ring catches up.
+        let concealed = [0.0625; 240];
+        let loss =
+            |offset: usize| pcm(&concealed[offset..], 2400 + offset as u64, last_birth, true);
+        assert_eq!(turn(&mut receive, &mut radio, loss(0), now), 0);
+        assert!(reader.render(&mut [0.0; 4096]).unwrap() > 0);
+        assert_eq!(
+            turn(&mut receive, &mut radio, loss(0), now + 1_000_000),
+            160
+        );
+        assert!(!keyed(&radio));
+        assert_eq!(
+            turn(&mut receive, &mut radio, loss(160), now + 2_000_000),
+            80
+        );
+        assert!(!keyed(&radio));
+
+        let next = now + 30_000_000;
+        assert_eq!(
+            turn(
+                &mut receive,
+                &mut radio,
+                pcm(&original, 2640, next, false),
+                next
+            ),
+            160
+        );
+        assert!(keyed(&radio));
+        assert!(pending.pop().is_err());
+    }
+
+    #[test]
     fn pcm_only_caller_retries_unanalyzed_audio_and_keeps_timing_before_attachment() {
         let (queue, mut pending) = rtrb::RingBuffer::new(1);
         let mut receive = Receive::new(8000, PhoneDigits::InBand, queue, Arc::default()).unwrap();

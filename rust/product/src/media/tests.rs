@@ -915,6 +915,7 @@ fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
 #[test]
 #[cfg(target_os = "linux")]
 fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use rpt_advanced_core::{
         audio::PcmRead,
         media::{MediaSource, UploadedSound},
@@ -937,6 +938,31 @@ fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
     adapter.validate_uploaded_sound(&upload).unwrap();
     let corrupt = UploadedSound::from_base64("ZkxhQ2ludmFsaWQgYXVkaW8=").unwrap();
     assert!(adapter.validate_uploaded_sound(&corrupt).is_err());
+    // The encoded FLAC fits the upload limit. Admission counts the decoded source samples.
+    for (count, expected) in [(960_000, Ok(())), (960_001, Err(MediaError::InvalidOutput))] {
+        let encoded = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=8000:cl=mono",
+            ])
+            .arg("-af")
+            .arg(format!("atrim=end_sample={count}"))
+            .args(["-c:a", "flac", "-f", "flac", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(encoded.status.success(), "failed to encode {count} samples");
+        let bounded = UploadedSound::from_base64(&STANDARD.encode(encoded.stdout)).unwrap();
+        assert_eq!(
+            adapter.validate_uploaded_sound(&bounded),
+            expected,
+            "{count} samples"
+        );
+    }
     let mut station = adapter.station("upload-fixture", 1).unwrap();
     let mut audio = station
         .register(MediaSource {

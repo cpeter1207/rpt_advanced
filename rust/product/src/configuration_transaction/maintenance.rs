@@ -218,11 +218,6 @@ impl Backup {
     ) -> Result<(), MaintenanceError> {
         self.reauthenticate()?;
         for (path, artifact) in &self.artifacts {
-            if path.len() > limits.max_path_bytes
-                || artifact.bytes().len() as u64 > limits.max_file_bytes.min(limits.max_total_bytes)
-            {
-                return Err(MaintenanceError::Limits);
-            }
             guard
                 .check_artifact_copy(path, artifact.bytes(), artifact_limits(limits))
                 .map_err(install_error)?;

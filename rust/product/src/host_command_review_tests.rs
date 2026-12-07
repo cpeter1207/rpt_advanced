@@ -619,6 +619,25 @@ fn round2_retained_port_reload_preserves_start_and_recovery_but_revokes_command_
 
 #[test]
 fn delayed_directory_selection_preserves_ingress_order_and_rejects_a_retired_connection() {
+    assert_eq!(
+        directory_selection_cases(&[DirectoryEnd::Complete, DirectoryEnd::ReplacePeer]),
+        [true, true],
+        "a blocked ASL command target must retain ordered symbols only for its current ingress"
+    );
+}
+
+#[test]
+fn stopping_during_command_target_lookup_cancels_selection_before_provider_retirement() {
+    assert_eq!(directory_selection_cases(&[DirectoryEnd::Stop]), [true]);
+}
+
+enum DirectoryEnd {
+    Complete,
+    ReplacePeer,
+    Stop,
+}
+
+fn directory_selection_cases(cases: &[DirectoryEnd]) -> Vec<bool> {
     use crate::link::session::tests::State;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -690,7 +709,8 @@ fn delayed_directory_selection_preserves_ingress_order_and_rejects_a_retired_con
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut passed = Vec::new();
-    for retire in [false, true] {
+    for case in cases {
+        let retire = matches!(case, DirectoryEnd::ReplacePeer);
         ANSWERED.store(false, Ordering::Release);
         let (signal, entered) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
@@ -738,6 +758,26 @@ fn delayed_directory_selection_preserves_ingress_order_and_rejects_a_retired_con
         let static_control = wait(|| digits(&observer, "6000") == b"1");
         input(&origin, b"C4000#56");
         let started = entered.recv_timeout(Duration::from_secs(1)).is_ok();
+        if matches!(case, DirectoryEnd::Stop) {
+            let before = engine.fixture_pending_target_selection();
+            let first = crate::lifecycle::rptadv_product_stop();
+            let after = engine.fixture_pending_target_selection();
+            let admission_closed = engine.run(|_| Ok(())).is_err();
+            let _ = release.send(());
+            let resolved = wait(|| ANSWERED.load(Ordering::Acquire));
+            let stopped = crate::lifecycle::tests::fixture_stop();
+            LOOKUP.lock().unwrap().take();
+            assert!(
+                static_control && started && resolved,
+                "lookup did not span stop"
+            );
+            assert_eq!(first, -1, "the provider callback still owns its directory");
+            assert_eq!((before, after), (Some(true), Some(false)));
+            assert!(admission_closed);
+            assert_eq!(stopped, 0);
+            passed.push(digits(&observer, "4000").is_empty());
+            continue;
+        }
         input(&observer, b"B#");
         let independent = wait(|| {
             engine
@@ -816,9 +856,5 @@ fn delayed_directory_selection_preserves_ingress_order_and_rejects_a_retired_con
         );
         passed.push(started && resolved && forwarded);
     }
-    assert_eq!(
-        passed,
-        [true, true],
-        "a blocked ASL command target must retain ordered symbols only for its current ingress"
-    );
+    passed
 }
