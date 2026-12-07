@@ -124,12 +124,15 @@ impl<'a> StaticSpeech<'a> {
         self.trail.push(key);
         let mut forms = vec![String::new()];
         for element in &pattern.elements {
-            if let PatternElement::TextElement { value } = element {
-                for form in &mut forms {
-                    form.push_str(value);
+            let expression = match element {
+                PatternElement::TextElement { value } => {
+                    for form in &mut forms {
+                        form.push_str(value);
+                    }
+                    continue;
                 }
-                continue;
-            }
+                PatternElement::Placeable { expression } => expression,
+            };
             // Fluent stays authoritative for argument-free selects, terms and formatting.
             let isolated = Pattern {
                 elements: vec![element.clone()],
@@ -143,7 +146,7 @@ impl<'a> StaticSpeech<'a> {
                 for form in &mut forms {
                     form.push_str(&value);
                 }
-            } else if let PatternElement::Placeable { expression } = element {
+            } else {
                 let choices = self.unresolved(expression);
                 forms = forms
                     .iter()
