@@ -245,10 +245,17 @@ fn recorded_media(
     let mut missing = deposit.clone();
     missing["number"] = json!("9999");
     assert_eq!(send("POST", deposits, None, Some(missing)).code, 404);
+    let mut long = deposit.clone();
+    long["pcm_s16le_8000"] = json!(STANDARD.encode(vec![0; 2 * 8_001]));
+    assert_eq!(send("POST", deposits, None, Some(long)).code, 422);
+    assert_eq!(send("GET", VOICE, None, None).body["unread_count"], 0);
     assert_eq!(
         send("POST", deposits, None, Some(deposit.clone())).code,
         201
     );
+    let full = send("POST", deposits, None, Some(deposit.clone()));
+    assert_eq!(full.code, 507);
+    assert_eq!(full.body["error"], "mailbox_full");
     assert_eq!(send("GET", VOICE, None, None).body["unread_count"], 1);
 
     let mailbox = send("GET", session, None, None);
@@ -308,6 +315,7 @@ fn recorded_media(
     );
     assert_eq!(send("DELETE", member, Some(saved_tag), None).code, 204);
     assert_eq!(send("GET", member, None, None).code, 404);
+    assert_eq!(send("GET", audio, None, None).code, 404);
 
     // A second, unplayed recording keeps its unread badge even after the owner saves it.
     assert_eq!(send("POST", deposits, None, Some(deposit)).code, 201);
@@ -724,7 +732,15 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
     .unwrap();
     let store = scenario.fixture.managed_store().unwrap();
     let voice_root = store.voice_root();
-    let voice = VoiceStore::open(voice_root.clone(), Default::default()).unwrap();
+    let voice = VoiceStore::open(
+        voice_root.clone(),
+        crate::voice_storage::Limits {
+            max_messages: 1,
+            max_duration_seconds: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let _cleanup = RemoveVoiceRoot(voice_root.clone());
     let runtime = Arc::new(RuntimeFixture::default());
     let app = Coordinator::for_service_with_access(
