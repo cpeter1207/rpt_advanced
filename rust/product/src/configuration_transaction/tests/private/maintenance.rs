@@ -2084,6 +2084,67 @@ fn fix3_retain_request() -> (Fixture, Value, ManifestRef) {
 }
 
 #[test]
+fn inspect_keeps_pending_retain_identifiable_when_store_files_are_unavailable() {
+    if fix1_keys(
+        "configuration_transaction::tests::private::maintenance::inspect_keeps_pending_retain_identifiable_when_store_files_are_unavailable",
+    ) {
+        return;
+    }
+    let (fixture, request, _) = fix3_retain_request();
+    let inspect = || command(1, &fix3_request(&fixture), None);
+    let before = inspect().unwrap();
+    for pending in [false, true] {
+        if pending {
+            let interrupt = |point| {
+                if point == Boundary::IntentRename {
+                    Err(TransactionError::StorageFault)
+                } else {
+                    Ok(())
+                }
+            };
+            assert_eq!(
+                command(6, &request, Some(&interrupt)),
+                Err(MaintenanceError::DurabilityUnknown)
+            );
+        }
+        let baseline = inspect().unwrap();
+        assert_eq!(
+            baseline["maintenance"]["status"],
+            if pending { "pending" } else { "none" }
+        );
+        assert_eq!(baseline["state_sha256"], before["state_sha256"]);
+        for directory in ["manifests", "working"] {
+            let path = fixture.0.join(directory);
+            let held = fixture.0.join("temporarily-offline");
+            fs::rename(&path, &held).unwrap();
+            let result = inspect();
+            fs::rename(&held, &path).unwrap();
+            if pending {
+                let partial = result.unwrap();
+                assert_eq!(partial["maintenance"], baseline["maintenance"]);
+                if directory == "manifests" {
+                    assert_eq!(partial["status"], "unavailable");
+                    assert!(partial.get("state_sha256").is_none());
+                    assert_eq!(partial["working_sha256"], before["working_sha256"]);
+                } else {
+                    assert_eq!(partial["status"], "complete");
+                    assert_eq!(partial["state_sha256"], before["state_sha256"]);
+                    assert!(partial.get("working_sha256").is_none());
+                }
+            } else {
+                assert_eq!(result, Err(MaintenanceError::InvalidGraph));
+            }
+            assert_eq!(inspect().unwrap(), baseline);
+        }
+    }
+    let retained = command(6, &request, None).unwrap();
+    let completed = inspect().unwrap();
+    assert_eq!(completed["maintenance"]["status"], "completed");
+    assert_eq!(completed["state_sha256"], retained["state_sha256"]);
+    assert_eq!(completed["working_sha256"], before["working_sha256"]);
+}
+
+#[test]
 fn retain_resumes_before_pin_selection() {
     if fix1_keys(
         "configuration_transaction::tests::private::maintenance::retain_resumes_before_pin_selection",

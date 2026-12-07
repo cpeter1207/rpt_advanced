@@ -1148,4 +1148,169 @@ mod tests {
         assert!(receiver.deadline().is_none());
         assert!(observed().is_empty());
     }
+
+    #[tokio::test]
+    async fn receive_backpressure_retires_a_retained_frame_at_its_original_deadline() {
+        use super::super::playout_tests::{connected_audio, test_provider};
+        use crate::link::ring::{InboundPolicy, InboundRing};
+        use rpt_advanced_core::link::PeerSignals;
+
+        const RTP_START: u32 = 96_000;
+        const CADENCE: Duration = Duration::from_millis(20);
+        let frames = u64::from(PACKET_FRAMES);
+        let (mut station, mut browser, mid) = connected_audio().await;
+        let payload = station.opus_payload(mid).unwrap();
+        let provider = test_provider();
+        let (mut receiver, key) = test_receiver(&provider);
+        let mut encoder = provider.encoder().unwrap();
+        let mut encoded = vec![0; provider.encoder_bytes()];
+        let pcm: [f32; PACKET_FRAMES as usize] =
+            std::array::from_fn(|i| (i as f32 * 0.13).sin() * 0.2);
+        let (_, egress) = LinkAudioQueue::new(PACKET_FRAMES as usize, 2)
+            .unwrap()
+            .into_endpoints();
+        let mut endpoint = Endpoint::for_playout_test(Arc::new(SourceClock::default()), egress);
+        let reply = PeerSignals::for_webrtc(key.session.uuid()).reply_target();
+        // Use the normal revocable receive signals and only render when releasing credit.
+        let (ingress, mut consumer) =
+            InboundRing::redirected(CLOCK_HZ, InboundPolicy::Peer, &reply).unwrap();
+        endpoint.ingress = ingress;
+        let ring = endpoint.ingress.observer();
+        let origin = Instant::now();
+        receiver
+            .control(
+                &Control::RequestObservedTalk {
+                    ice_generation: Coordinate(key.ice_generation),
+                }
+                .encode()
+                .unwrap(),
+                &endpoint,
+                &mut station,
+                origin,
+            )
+            .unwrap();
+        let grant = Coordinate(receiver.talk.as_ref().unwrap().id);
+        let mut lease = Lease {
+            grant,
+            epoch: grant,
+            sequence: Coordinate(0),
+            start: Coordinate(u64::from(RTP_START) + frames),
+            end: Coordinate(u64::from(RTP_START) + 32 * frames),
+        };
+        let mut renew = |receiver: &mut Receiver, endpoint: &Endpoint, now| {
+            lease.sequence.0 += 1;
+            receiver
+                .timing(&lease.encode().unwrap(), endpoint, now)
+                .unwrap();
+        };
+        let pending = |receiver: &Receiver| {
+            receiver
+                .waiting
+                .as_ref()
+                .map(|claim| (claim.rtp_start, claim.skip, claim.end, claim.birth))
+        };
+        let mut drained_credit = None;
+        let mut blocked = None;
+        let mut later_arrival = None;
+        for index in 0..32_u32 {
+            let now = origin + CADENCE * index;
+            if index != 0 {
+                renew(&mut receiver, &endpoint, now);
+            }
+            // Two missing coding units arrive when only a small amount of source space remains.
+            if !(18..20).contains(&index) {
+                let start = RTP_START + index * PACKET_FRAMES;
+                let frame = encoder.encode(&pcm, &mut encoded, false).unwrap();
+                assert_eq!(frame.packet_frames, PACKET_FRAMES);
+                browser
+                    .write_rtp(
+                        mid,
+                        RtpWrite::new(
+                            payload,
+                            SeqNo::from(u64::from(103 + index)),
+                            start,
+                            Instant::now(),
+                            encoded[..frame.encoded_bytes].to_vec(),
+                        ),
+                    )
+                    .unwrap();
+                let mut packet = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        tokio::select! {
+                            event = browser.next_event() => { event.unwrap(); }
+                            event = station.next_event() => {
+                                if let Event::RtpPacket(packet) = event.unwrap() { break packet; }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("the Opus packet reached the negotiated receiver");
+                assert_eq!(packet.header.timestamp, start);
+                packet.timestamp = now;
+                receiver
+                    .packet(&packet, &mut station, payload, &endpoint, now)
+                    .unwrap();
+                if blocked.is_some() {
+                    assert_eq!(pending(&receiver), blocked);
+                    assert!(!receiver.received.contains_key(&u64::from(start)));
+                    later_arrival = Some(now);
+                    break;
+                }
+            }
+            for offset in [0, 4, 8, 12, 16] {
+                let at = now + Duration::from_millis(offset);
+                receiver.tick(at, &mut endpoint).unwrap();
+                if let Some(claim) = &receiver.waiting {
+                    if claim.gap != 0 {
+                        assert!(drained_credit.is_none());
+                        let observation = ring.observe().unwrap();
+                        let capacity = observation.capacity_samples;
+                        assert_eq!(observation.available_samples, capacity);
+                        assert_eq!(claim.rtp_start, u64::from(RTP_START) + 20 * frames);
+                        assert_eq!(claim.gap, 2 * frames - (capacity - 17 * frames));
+                        // Release room for the gap tail and only part of this decoded packet.
+                        let mut output = vec![0.0; (claim.gap + frames / 2) as usize];
+                        assert!(consumer.render(&mut output).unwrap() > 0);
+                        let credit = capacity - ring.observe().unwrap().available_samples;
+                        assert!((claim.gap + 1..claim.gap + frames).contains(&credit));
+                        drained_credit = Some(credit);
+                    } else {
+                        let observation = ring.observe().unwrap();
+                        assert_eq!(observation.available_samples, observation.capacity_samples);
+                        assert_eq!(
+                            receiver.writer_frame,
+                            Some(observation.capacity_samples + drained_credit.unwrap())
+                        );
+                        assert!(claim.skip < claim.end);
+                        blocked = pending(&receiver);
+                        break;
+                    }
+                }
+            }
+        }
+        let retained = blocked.expect("the full ring kept an unaccepted PCM suffix");
+        let mut now = later_arrival.expect("a later packet arrived while the suffix was retained");
+        let expiry = retained.3 + MAX_MEDIA_AGE;
+        assert!(now < expiry);
+        assert!(endpoint.ingress.signals().radio_keyed());
+        let publications = endpoint.ingress.signals().pcm_epoch();
+        let written = receiver.writer_frame;
+        while now < expiry {
+            now = (now + Duration::from_millis(40)).min(expiry);
+            renew(&mut receiver, &endpoint, now);
+            assert_eq!(receiver.deadline(), Some(now + KEY_LIFETIME));
+            receiver.tick(now, &mut endpoint).unwrap();
+            if now < expiry {
+                assert_eq!(pending(&receiver), Some(retained));
+                assert_eq!(receiver.writer_frame, written);
+                assert!(endpoint.ingress.signals().radio_keyed());
+            }
+        }
+        assert!(receiver.waiting.is_none());
+        assert!(receiver.deadline().is_none());
+        assert_eq!(receiver.keys.key(), Some(false));
+        assert!(!endpoint.ingress.signals().radio_keyed());
+        assert_eq!(endpoint.ingress.signals().pcm_epoch(), publications);
+    }
 }
