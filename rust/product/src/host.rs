@@ -1955,8 +1955,7 @@ impl Host {
         }
         match effect {
             LinkEffect::PrivatePhoneMedia(reply, stream) => {
-                self.current_phone_reply(local, &reply)?;
-                let caller = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+                let caller = self.current_phone_reply(local, &reply)?;
                 self.queue_phone_reply(caller, &reply, stream)
             }
             LinkEffect::VerifyCommandTarget(operation) => {

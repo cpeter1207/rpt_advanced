@@ -14,14 +14,15 @@ use rpt_advanced_core::messages::PhoneAuthenticationPrompt;
 use std::num::NonZeroU64;
 
 impl Host {
-    pub(super) fn current_phone_reply(
+    /// Borrow the source of an authenticated reply that still belongs to this port.
+    pub(super) fn current_phone_reply<'reply>(
         &self,
         local: &str,
-        reply: &PeerReply,
-    ) -> Result<(), RuntimeError> {
+        reply: &'reply PeerReply,
+    ) -> Result<&'reply PhoneSource, RuntimeError> {
         let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
         (reply.phone_authenticated() && self.phone_calls.local(source, reply) == Some(local))
-            .then_some(())
+            .then_some(source)
             .ok_or(RuntimeError::Rejected)
     }
 
@@ -33,8 +34,7 @@ impl Host {
         echo_callsign: Option<&str>,
         reply: &PeerReply,
     ) -> Result<bool, RuntimeError> {
-        self.current_phone_reply(local, reply)?;
-        let caller = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+        let caller = self.current_phone_reply(local, reply)?;
         if let Some(stream) =
             self.runtime
                 .prepare_phone_link_event(local, remote, connected, echo_callsign, reply)?
@@ -52,8 +52,7 @@ impl Host {
         reply: &PeerReply,
         result: OperationResult,
     ) -> Result<(), RuntimeError> {
-        self.current_phone_reply(local, reply)?;
-        let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+        let source = self.current_phone_reply(local, reply)?;
         let stream = self
             .runtime
             .prepare_phone_operation_result(local, result, reply)?;

@@ -334,8 +334,7 @@ impl Host {
         now: u64,
     ) -> Result<(), RuntimeError> {
         let source = if let Some(reply) = phone {
-            let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
-            self.current_phone_reply(local, reply)?;
+            let source = self.current_phone_reply(local, reply)?;
             Source::Phone(source.clone())
         } else {
             Source::Rf(local.into())
