@@ -1789,7 +1789,7 @@ mod progress_tests {
         #[derive(Default)]
         struct Capture {
             blocks: Vec<Block>,
-            gaps: u32,
+            gaps: Vec<(u64, u32)>,
             originals: Vec<OfferedAudio>,
             concealment: Vec<OfferedAudio>,
         }
@@ -1843,8 +1843,8 @@ mod progress_tests {
             accepted
         }
 
-        unsafe extern "C" fn gap(context: *mut std::ffi::c_void, _: u64, frames: u32) -> u32 {
-            unsafe { (*context.cast::<Capture>()).gaps += frames };
+        unsafe extern "C" fn gap(context: *mut std::ffi::c_void, start: u64, frames: u32) -> u32 {
+            unsafe { (*context.cast::<Capture>()).gaps.push((start, frames)) };
             frames
         }
 
@@ -1891,6 +1891,7 @@ mod progress_tests {
             source_discontinuity: Some(discontinuity),
             ..unsafe { std::mem::zeroed() }
         };
+        const EMPTY_AFTER_ORIGINAL: u16 = 16;
         let mut first = None;
         for sequence in 1..=24u16 {
             packet[2..4].copy_from_slice(&sequence.to_be_bytes());
@@ -1901,6 +1902,10 @@ mod progress_tests {
                 0
             );
             assert_eq!(encoded.encoded_bytes, 50);
+            if matches!(sequence, 1 | EMPTY_AFTER_ORIGINAL) {
+                // RFC 3951's empty-frame indicator preserves the complete 50-byte unit.
+                packet[61] |= 1;
+            }
             if sequence == 1 {
                 first = Some(packet);
                 continue;
@@ -1927,18 +1932,21 @@ mod progress_tests {
 
         let observed = media.observe().unwrap();
         assert_eq!(observed.native_plc_frames, 240);
-        assert_eq!(observed.fallback_frames, 0);
-        assert_eq!(capture.gaps, 0);
+        assert_eq!(observed.decode_recovery_frames, 480);
+        assert_eq!(observed.fallback_frames, 240);
+        let first_start = (1u64 << 32) + 240;
+        assert_eq!(capture.gaps, [(first_start, 240)]);
         let [blocked, retried, original_tail] = capture.originals.as_slice() else {
             panic!("expected an original block, an identical retry and its retained suffix");
         };
-        let [concealed, concealed_tail] = capture.concealment.as_slice() else {
-            panic!("expected a concealed block and its retained suffix");
+        let [concealed, concealed_tail, recovered] = capture.concealment.as_slice() else {
+            panic!("expected retained packet-loss PLC and one decoded empty frame");
         };
         assert_eq!(blocked, retried);
         assert_eq!(
-            blocked.start as u32, 240,
-            "playout must start with the earlier RTP packet"
+            blocked.start,
+            first_start + 240,
+            "the earlier empty RTP packet must precede this original frame"
         );
         for (full, suffix) in [(retried, original_tail), (concealed, concealed_tail)] {
             assert_eq!((full.pcm.len(), suffix.pcm.len()), (240, 120));
@@ -1970,6 +1978,24 @@ mod progress_tests {
         assert_eq!(missed.receipt, before.receipt);
         assert_eq!(tail.receipt, before.receipt);
         assert!(before_birth > 0 && after_birth > 0);
+
+        let recovered_start = (1u64 << 32) + u64::from(EMPTY_AFTER_ORIGINAL) * 240;
+        assert_eq!(
+            (recovered.start, recovered.pcm.len()),
+            (recovered_start, 240)
+        );
+        let [prior, marked, successor] = capture
+            .blocks
+            .windows(3)
+            .find(|blocks| blocks[1].start == recovered_start)
+            .expect("original speech must surround the decoded empty frame")
+        else {
+            unreachable!()
+        };
+        assert!(!prior.concealed && marked.concealed && !successor.concealed);
+        assert!(prior.audible && successor.audible);
+        assert_eq!(recovered.receipt, prior.receipt);
+        assert_eq!(successor.start, recovered_start + 240);
     }
 
     #[test]
