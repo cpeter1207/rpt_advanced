@@ -253,3 +253,175 @@ fn product_finishes_acl_withdrawal_after_the_rejected_peer_detaches() {
         "FINISH acknowledged before selective detach and destruction"
     );
 }
+
+#[test]
+fn configured_asl_reloads_distinguish_native_and_directory_changes() {
+    use crate::fixture::station::{self, LOCAL, SITE};
+    use rpt_advanced_core::config::resources::candidate::{ResourceKind as Kind, ResourceScope};
+    use rpt_advanced_core::runtime::RuntimeClock;
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = crate::host::tests::host();
+    let services = host.services;
+    let local = LOCAL.parse().unwrap();
+    let mut settings = json!({
+        "credential_version": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "site": {"iax":{"codecs":["ulaw","alaw"]}},
+        "port": {
+            "node_number": 1000,
+            "lookup_method": "file",
+            "status_post": {"url":""},
+            "deny_nodes": [],
+            "directory_file": "fixture-directory-a",
+            "directory_file_contents": "[extnodes]\n2001 = radio@127.0.0.1:4572/2001,127.0.0.1\n",
+            "iax": {
+                "registration_url": "https://127.0.0.1/registrar-a",
+                "timing": {"registration_interval_s":60}
+            },
+            "static_nodes": {
+                "2000":{"host":"127.0.0.1","port":4569,"source":"127.0.0.1","codecs":["ulaw"]}
+            }
+        }
+    });
+    let epoch = host.epoch;
+    let clock = || RuntimeClock {
+        now_ms: 10 + u64::try_from(epoch.elapsed().as_millis()).unwrap(),
+        ..crate::host::tests::clock()
+    };
+    let mut reload = |label: &str, settings: &Value| {
+        // A confirmed reload can still have a retiring media dispatcher.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = clock();
+            host.pump(now).unwrap();
+            let statuses = host.runtime.status(now.now_ms);
+            if let [(_, status)] = statuses.as_slice()
+                && status.active.is_some()
+                && status.retiring.is_none()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}: previous station generation did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let configuration = station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    Kind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (LOCAL, Kind::Radio, "", json!({"duplex_mode":"full"})),
+                (LOCAL, Kind::Allstarlink, "", settings["port"].clone()),
+                (SITE, Kind::Allstarlink, "", settings["site"].clone()),
+            ],
+        );
+        let owner = configuration
+            .runtime()
+            .registry
+            .binding(ResourceScope::Port(local), Kind::Allstarlink)
+            .unwrap()
+            .id;
+        let credential = settings["credential_version"].as_str().unwrap();
+        let version = credential.parse().unwrap();
+        let credentials = AccountCredentials::fixture(&[(
+            owner,
+            CredentialSlot::AllStarLink,
+            version,
+            credential.as_bytes(),
+        )]);
+        host.fixture_reload_with_credentials(configuration, clock(), None, credentials)
+            .unwrap_or_else(|error| panic!("{label}: ASL reload failed: {error:?}"));
+        let selected = host.asl_account(local).unwrap();
+        assert_eq!(selected.version, Some(version));
+        (host.asl.basis, selected)
+    };
+
+    let (basis, initial) = reload("initial registrar", &settings);
+    let initial_identity = initial.identity();
+    let initial_route = initial.directory.resolve(services, "2000", None).unwrap();
+    let (mut previous_basis, mut selected) = reload("unchanged registrar", &settings);
+    assert_eq!(
+        previous_basis, basis,
+        "unchanged registration retains its receipt"
+    );
+    assert!(Arc::ptr_eq(&initial.directory, &selected.directory));
+
+    let mut edit = |field: &str, value, directory_replaced| {
+        *settings.pointer_mut(field).unwrap() = value;
+        let (basis, next) = reload(field, &settings);
+        assert!(
+            basis > previous_basis,
+            "{field} must publish a new native receipt"
+        );
+        assert_eq!(
+            !Arc::ptr_eq(&next.directory, &selected.directory),
+            directory_replaced,
+            "{field} directory replacement",
+        );
+        assert!(
+            next.matches(&initial_identity),
+            "{field} must retain the account owner"
+        );
+        (previous_basis, selected) = (basis, next);
+    };
+    for (field, value) in [
+        ("/port/iax/timing/registration_interval_s", json!(90)),
+        (
+            "/port/iax/registration_url",
+            json!("https://127.0.0.1/registrar-b"),
+        ),
+        (
+            "/credential_version",
+            json!("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+        ),
+        ("/site/iax/codecs", json!(["alaw", "ulaw"])),
+        ("/port/static_nodes/2000/codecs", json!(["alaw"])),
+    ] {
+        edit(field, value, false);
+    }
+    for (field, value) in [
+        ("/port/directory_file", json!("fixture-directory-b")),
+        (
+            "/port/directory_file_contents",
+            json!("[extnodes]\n2001 = radio@127.0.0.1:4573/2001,127.0.0.1\n"),
+        ),
+        ("/port/deny_nodes", json!(["3000"])),
+        ("/port/static_nodes/2000/port", json!(4571)),
+        (
+            "/port/static_nodes",
+            json!({
+                "2000":{"host":"127.0.0.1","port":4571,"source":"127.0.0.1","codecs":["alaw"]},
+                "3001":{"host":"127.0.0.1","port":4574,"source":"127.0.0.1"}
+            }),
+        ),
+    ] {
+        edit(field, value, true);
+    }
+
+    assert!(
+        initial_route
+            .destination(&selected.directory, "2000", None)
+            .is_none()
+    );
+    for (remote, destination) in [
+        ("2000", "radio@127.0.0.1:4571/2000"),
+        ("2001", "radio@127.0.0.1:4573/2001"),
+    ] {
+        let route = selected.directory.resolve(services, remote, None).unwrap();
+        assert_eq!(
+            route.destination(&selected.directory, remote, None),
+            Some(destination)
+        );
+    }
+    assert!(host.fixture_stop(clock().now_ms));
+}
