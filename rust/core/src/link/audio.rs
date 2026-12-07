@@ -199,12 +199,14 @@ enum AudioOrigin {
     Direct(String),
     Application {
         reply: super::PeerReply,
+        binding: uuid::Uuid,
         transceive: bool,
         admitted: Arc<AtomicBool>,
         courtesy_keyed: bool,
     },
     Phone {
         call: super::PeerReply,
+        ingress: u64,
         isolate: bool,
         staged: Option<(Arc<AtomicBool>, bool)>,
     },
@@ -235,6 +237,7 @@ impl AudioOrigin {
                 call,
                 isolate,
                 staged,
+                ..
             } => {
                 call.phone_media_allowed()
                     && staged
@@ -309,15 +312,14 @@ impl<P: PeerInput> AudioPeer<P> {
         outbound: LinkAudioProducer,
         maximum: usize,
     ) -> Result<Self, AdmissionError> {
-        if reply.ended()
-            || reply.webrtc_binding().is_none()
-            || input.signals().reply_target() != *reply
-        {
+        let binding = reply.webrtc_binding().ok_or(AdmissionError::Invalid)?;
+        if reply.ended() || input.signals().reply_target() != *reply {
             return Err(AdmissionError::Invalid);
         }
         Self::prepare(
             AudioOrigin::Application {
                 reply: reply.clone(),
+                binding,
                 transceive,
                 admitted,
                 courtesy_keyed: false,
@@ -354,6 +356,7 @@ impl<P: PeerInput> AudioPeer<P> {
         Self::prepare(
             AudioOrigin::Phone {
                 call: reply.clone(),
+                ingress: source.ingress(),
                 isolate: false,
                 staged: None,
             },
@@ -850,7 +853,7 @@ impl<P: PeerInput> LinkAudio<P> {
             let current = peer.origin.current() && !ended;
             let eligible = match &mut peer.origin {
                 AudioOrigin::Application {
-                    reply,
+                    binding,
                     transceive,
                     courtesy_keyed,
                     ..
@@ -858,21 +861,21 @@ impl<P: PeerInput> LinkAudio<P> {
                     let keyed =
                         qualified && peer.input.signals().webrtc_deadline_allows(block_end_ns);
                     let eligible = keyed && audio_active && peer.input.receive_audio_current();
-                    if *transceive && let Some(session) = reply.webrtc_binding() {
+                    if *transceive {
                         if !current || blocked {
                             *courtesy_keyed = false;
-                            controller.update_webrtc_courtesy(session, false);
+                            controller.update_webrtc_courtesy(*binding, false);
                         } else if !epoch_changed {
                             // An even epoch change may be an unkey during render. Decide next block.
                             if keyed {
                                 if !*courtesy_keyed {
-                                    controller.update_webrtc_courtesy(session, false);
+                                    controller.update_webrtc_courtesy(*binding, false);
                                 }
                                 *courtesy_keyed |= eligible;
                             } else if *courtesy_keyed && (!qualified || block_end_ns.is_some()) {
                                 // A missing audio block or timestamp alone does not release a key.
                                 *courtesy_keyed = false;
-                                controller.update_webrtc_courtesy(session, true);
+                                controller.update_webrtc_courtesy(*binding, true);
                             }
                         }
                     }
@@ -928,13 +931,12 @@ impl<P: PeerInput> LinkAudio<P> {
                 );
             }
             if active != peer.reported_active
-                && let AudioOrigin::Phone { call, .. } = &peer.origin
+                && let AudioOrigin::Phone { ingress, .. } = &peer.origin
                 && peer.origin.current()
                 && !peer.input.signals().ended()
                 && !peer.input.signals().rx_muted()
-                && let Some(source) = call.phone_source()
             {
-                controller.phone_voice_edge(source.ingress(), active);
+                controller.phone_voice_edge(*ingress, active);
             }
             peer.reported_active = active;
             peer.input.observe_station_mix(&peer.audio[..count], active);
