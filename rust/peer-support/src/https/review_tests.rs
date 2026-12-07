@@ -128,6 +128,13 @@ fn review_accept_failure_is_coalesced_recovered_and_stoppable() {
         fault.events().collect::<Vec<_>>(),
         [TransportEvent::AcceptFailed]
     );
+    assert_eq!(
+        fault
+            .events()
+            .map(TransportEvent::message)
+            .collect::<Vec<_>>(),
+        ["management listener failed to accept connections"]
+    );
     assert!(repeated.accept_unavailable());
     assert_eq!(repeated.events().count(), 0);
     let recovery = health.take();
@@ -135,6 +142,13 @@ fn review_accept_failure_is_coalesced_recovered_and_stoppable() {
     assert_eq!(
         recovery.events().collect::<Vec<_>>(),
         [TransportEvent::AcceptRecovered]
+    );
+    assert_eq!(
+        recovery
+            .events()
+            .map(TransportEvent::message)
+            .collect::<Vec<_>>(),
+        ["management listener resumed accepting connections"]
     );
 }
 #[test]
@@ -169,9 +183,17 @@ fn review_stop_joins_during_persistent_failure_and_reports_abnormal_task_once() 
             task.abort();
             health.joined(task.await);
         }
+        let abnormal = health.take();
         assert_eq!(
-            health.take().events().collect::<Vec<_>>(),
+            abnormal.events().collect::<Vec<_>>(),
             [TransportEvent::ConnectionTaskFailed]
+        );
+        assert_eq!(
+            abnormal
+                .events()
+                .map(TransportEvent::message)
+                .collect::<Vec<_>>(),
+            ["management connection task failed"]
         );
         assert_eq!(health.take().events().count(), 0);
     });

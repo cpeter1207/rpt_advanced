@@ -169,6 +169,16 @@ fn invalid_status_stream_upgrades_are_rejected_before_claim() {
         assert_eq!(status(&mut conn).unwrap(), expected);
         assert!(inbox.try_recv().is_none());
     }
+
+    let mut conn = connect(listener.local_addr(), config, "localhost");
+    send(&mut conn, GET).unwrap();
+    let request = claim(&mut inbox);
+    let (publisher, stream) =
+        StatusStream::new("boot".into(), vec![json!({"complete":true})], None);
+    assert!(!request.is_status_upgrade());
+    request.respond_status_stream(stream);
+    assert_eq!(status(&mut conn).unwrap(), 400);
+    assert!(!publisher.is_open());
 }
 
 type StatusSocket = WebSocket<StreamOwned<ClientConnection, TcpStream>>;
@@ -1238,6 +1248,7 @@ fn browser_principal_is_per_request_and_requires_an_exact_proxy_pin() {
 
     send(&mut proxy, assertion("subject-a").as_bytes()).unwrap();
     let first = accept(&mut inbox).unwrap();
+    assert_eq!(format!("{first:?}"), "BrowserPrincipal([redacted])");
     assert_eq!(status(&mut proxy).unwrap(), 204);
     send(&mut proxy, assertion("subject-b").as_bytes()).unwrap();
     let second = accept(&mut inbox).unwrap();
