@@ -1,6 +1,5 @@
 //! Hardware-free configuration and peer preparation from the matched USBRadioPlus product DSO.
 mod lifecycle;
-#[path = "../configuration_radio.rs"]
 mod resolved;
 pub use lifecycle::{NativeBindings, NativeStation, PreparedUpdate, UpdateStatus};
 mod policy;
