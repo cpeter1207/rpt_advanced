@@ -199,6 +199,65 @@ fn gc_deletes_only_registered_unreachable_artifacts_and_rechecks_selector() {
 }
 
 #[test]
+fn ordinary_writer_checks_the_store_and_preserves_a_protected_maintenance_receipt() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+
+    let id = STORE.parse().unwrap();
+    let wrong = SITE.parse().unwrap();
+    assert_eq!(
+        tx.ordinary_writer_admission(wrong),
+        Err(TransactionError::StorageFault)
+    );
+
+    let selector = fs::read(fixture.0.join("state.json")).unwrap();
+    let mut with_extension: serde_json::Value = serde_json::from_slice(&selector).unwrap();
+    with_extension["future_field"] = serde_json::json!(true);
+    let with_extension = serde_json::to_vec(&with_extension).unwrap();
+    assert!(
+        !StatePointer::decode(&with_extension)
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+    fixture.put("state.json", &with_extension);
+    assert_eq!(tx.ordinary_writer_admission(id), Ok(()));
+    assert_eq!(
+        fs::read(fixture.0.join("state.json")).unwrap(),
+        with_extension
+    );
+    fixture.put("state.json", &selector);
+
+    let lease = store.provisioning_writer_lease().unwrap();
+    let maintenance = Maintenance::new(&guard, id, LIMITS);
+    let plan = maintenance.plan_gc(lease).unwrap();
+    maintenance.collect(lease, &plan).unwrap();
+    let receipt = fs::read(fixture.0.join("maintenance.json")).unwrap();
+    let mut moved = StatePointer::decode(&selector).unwrap().value;
+    moved.store = wrong;
+    for rejected in [
+        with_extension,
+        moved.encode().unwrap(),
+        b"invalid selector".to_vec(),
+    ] {
+        fixture.put("state.json", &rejected);
+        assert_eq!(
+            tx.ordinary_writer_admission(id),
+            Err(TransactionError::StorageFault)
+        );
+        assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), rejected);
+        assert_eq!(
+            fs::read(fixture.0.join("maintenance.json")).unwrap(),
+            receipt
+        );
+    }
+    fixture.put("state.json", &selector);
+    assert_eq!(tx.ordinary_writer_admission(id), Ok(()));
+}
+
+#[test]
 fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
     let (fixture, store) = Fixture::new();
     let guard = store.try_edit().unwrap();
