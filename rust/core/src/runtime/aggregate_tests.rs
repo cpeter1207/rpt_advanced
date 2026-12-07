@@ -10375,11 +10375,18 @@ fn authenticated_phone_message_feedback_returns_pcm_only_to_its_caller() {
     let spoken = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = command_runtime_media(
         PORT,
-        json!({"mappings":{"notice":{"command":"A","action":"message","message":"{ notice }","destination":"local","protected":false}}}),
+        json!({"mappings":{
+            "notice":{"command":"A","action":"message","message":"{ notice }","destination":"local","protected":false},
+            "recorded_notice":{"command":"B","action":"message","protected":false}
+        }}),
         &[(
             "message",
             "notice",
-            json!({"locales":{"en-US":{"text":"Private notice.","tts":"Private notice.","morse":"NOTICE"}}}),
+            json!({
+                "dtmf_id":"7",
+                "locales":{"en-US":{"text":"Private notice.","tts":"Private notice.","morse":"NOTICE"}},
+                "playback":{"destination":"peers"}
+            }),
         )],
         &CapturingMedia(spoken.clone()),
     );
@@ -10394,26 +10401,29 @@ fn authenticated_phone_message_feedback_returns_pcm_only_to_its_caller() {
     let caller = PeerSignals::for_reverse_phone(source.clone());
     assert!(caller.authenticate_phone());
     let reply = caller.reply_target();
-    let links = runtime.node(PORT).unwrap().links();
-    assert!(
-        links
-            .phone_digit(&source, 'A', 1000, reply.clone())
-            .is_none()
+    for command in ["A#", "B7#"] {
+        let links = runtime.node(PORT).unwrap().links();
+        let mut completed = command
+            .chars()
+            .filter_map(|digit| links.phone_digit(&source, digit, 1000, reply.clone()));
+        let Some(DigitOutcome::Mapped(input)) = completed.next() else {
+            panic!("expected the caller's configured message command for {command}");
+        };
+        assert!(completed.next().is_none());
+        let LinkEffect::PrivatePhoneMedia(target, mut stream) =
+            runtime.dispatch_mapping(PORT, input, clock()).unwrap()
+        else {
+            panic!("expected a private message stream for {command}");
+        };
+        assert_eq!(target, reply);
+        let mut private = [0.0; 960];
+        assert_eq!(stream.render(&mut private), PcmRead::Samples(960));
+        assert!(private.iter().all(|&sample| sample == 0.25));
+    }
+    assert_eq!(
+        *spoken.lock().unwrap(),
+        ["Private notice.", "Private notice."]
     );
-    let Some(DigitOutcome::Mapped(input)) = links.phone_digit(&source, '#', 1000, reply.clone())
-    else {
-        panic!("expected the caller's configured message command");
-    };
-    let LinkEffect::PrivatePhoneMedia(target, mut stream) =
-        runtime.dispatch_mapping(PORT, input, clock()).unwrap()
-    else {
-        panic!("expected a private message stream");
-    };
-    assert_eq!(target, reply);
-    assert_eq!(*spoken.lock().unwrap(), ["Private notice."]);
-    let mut private = [0.0; 960];
-    assert_eq!(stream.render(&mut private), PcmRead::Samples(960));
-    assert!(private.iter().all(|&sample| sample == 0.25));
     let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
     let mut rf = vec![0.0; 12_016];
     tx.acquire()
@@ -10989,6 +10999,11 @@ fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
             .collect::<Vec<_>>()
     };
     assert!(forecasts(&runtime, 119).is_empty());
+    let unsynchronized = RuntimeClock {
+        civil: None,
+        ..at(120)
+    };
+    assert!(runtime.forecast_clock_speech(unsynchronized).is_empty());
     let forecast = forecasts(&runtime, 120);
     let [spoken] = forecast.as_slice() else {
         panic!("one pending link-change warning");
