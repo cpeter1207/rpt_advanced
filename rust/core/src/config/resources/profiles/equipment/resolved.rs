@@ -373,6 +373,7 @@ impl ScopedEquipment {
 fn endpoint_fields(
     endpoint: Option<&SiteEndpoint>,
     interface: Option<&BoundInterface>,
+    authored: Option<&Value>,
 ) -> Option<Value> {
     if let Some(i) = interface {
         return Some(
@@ -381,6 +382,9 @@ fn endpoint_fields(
     }
     let e = endpoint?;
     let (typ, leaf) = match e.backend {
+        SiteBackend::Gpiod if authored.is_some_and(|source| source.get("pin").is_some()) => {
+            ("gpiod", "pin")
+        }
         SiteBackend::Gpiod => ("gpiod", "line"),
         SiteBackend::Hwmon => ("hwmon", "channel"),
         SiteBackend::Iio => ("iio", "channel"),
@@ -397,22 +401,15 @@ impl ScopedEquipment {
     pub(super) fn materialize(&mut self) {
         use serde_json::json;
         let view = &mut self.effective;
-        let mut put = |kind, name: &str, fields: Value, source: Option<Value>, io: bool| {
+        let mut put = |kind, name: &str, fields: Value, io| {
             let target = &mut view
                 .get_mut(&(kind, PortKey::new(name)))
                 .expect("registered equipment")
                 .1;
             target.extend(fields.as_object().expect("typed equipment fields").clone());
-            if io {
+            if let Some((endpoint, interface)) = io {
                 let authored = target.remove("source");
-                if let Some(mut source) = source {
-                    if source["type"] == "gpiod"
-                        && authored.is_some_and(|value| value.get("pin").is_some())
-                        && let Some(line) =
-                            source.as_object_mut().and_then(|row| row.remove("line"))
-                    {
-                        source["pin"] = line;
-                    }
+                if let Some(source) = endpoint_fields(endpoint, interface, authored.as_ref()) {
                     target.insert("source".into(), source);
                 }
             }
@@ -435,8 +432,7 @@ impl ScopedEquipment {
                 ResourceKind::Sensor,
                 &s.name,
                 f,
-                endpoint_fields(s.endpoint.as_ref(), s.interface.as_ref()),
-                true,
+                Some((s.endpoint.as_ref(), s.interface.as_ref())),
             );
         }
         for i in &self.settings.inputs {
@@ -444,8 +440,7 @@ impl ScopedEquipment {
                 ResourceKind::Input,
                 &i.name,
                 json!({"enabled":i.enabled,"active_level":if i.active_high{"high"}else{"low"},"timing":{"debounce_ms":i.debounce_ms}}),
-                endpoint_fields(i.endpoint.as_ref(), i.interface.as_ref()),
-                true,
+                Some((i.endpoint.as_ref(), i.interface.as_ref())),
             );
         }
         for o in &self.settings.outputs {
@@ -453,8 +448,7 @@ impl ScopedEquipment {
                 ResourceKind::Output,
                 &o.name,
                 json!({"enabled":o.enabled,"active_level":if o.active_high{"high"}else{"low"},"startup_state":if o.startup_on{"on"}else{"off"},"safe_state":if o.safe_on{"on"}else{"off"},"timing":{"pulse_ms":o.pulse_ms}}),
-                endpoint_fields(o.endpoint.as_ref(), o.interface.as_ref()),
-                true,
+                Some((o.endpoint.as_ref(), o.interface.as_ref())),
             );
         }
         for a in &self.settings.alarms {
@@ -463,7 +457,6 @@ impl ScopedEquipment {
                 &a.name,
                 json!({"enabled":a.enabled,"source":a.source,"condition":match a.condition {AlarmCondition::Above=>"above",AlarmCondition::Below=>"below",AlarmCondition::Active=>"active",AlarmCondition::Inactive=>"inactive",AlarmCondition::Unavailable=>"unavailable"},"reading":if a.smoothed{"smoothed"}else{"current"},"latched":a.latched,"timing":{"trip_delay_ms":a.trip_delay_ms,"clear_delay_ms":a.clear_delay_ms,"repeat_interval_ms":a.repeat_interval_ms},"trip_message":a.trip_message,"clear_message":a.clear_message,"repeat_message":a.repeat_message}),
                 None,
-                false,
             );
         }
         for f in &self.settings.fans {
@@ -472,7 +465,6 @@ impl ScopedEquipment {
                 &f.name,
                 json!({"enabled":f.enabled,"output":f.output,"mode":match f.mode {FanMode::Ptt=>"ptt",FanMode::Combined=>"combined",FanMode::Temperature=>"temperature"},"ptt_nodes":f.ptt_nodes.iter().map(PortKey::as_str).collect::<Vec<_>>(),"temperature_sensor":f.temperature_sensor,"rpm_sensor":f.rpm_sensor,"timing":{"run_on_ms":f.run_on_ms,"spinup_ms":f.spinup_ms}}),
                 None,
-                false,
             );
         }
     }

@@ -318,6 +318,60 @@ fn allstarlink_static_nodes_select_one_valid_inheritance_layer() {
 }
 
 #[test]
+fn port_inherits_site_peers_and_reporting_url_when_its_overrides_are_invalid() {
+    let site_peer = json!({"host":"site.example.net","port":4569,"source":"192.0.2.1"});
+    let site_url = "https://status.example.net/update";
+    let defaults = section(
+        1,
+        site(),
+        ResourceKind::Allstarlink,
+        json!({
+            "static_nodes":{"741":site_peer},
+            "status_post":{"url":site_url},
+        }),
+    );
+    let local = section(
+        2,
+        port(FIRST),
+        ResourceKind::Allstarlink,
+        json!({
+            "node_number":1000,
+            "static_nodes":{
+                "800":{"host":"first.example.net","port":4569,"source":"192.0.2.2"},
+                "900":{"host":"second.example.net","port":4569,"source":"192.0.2.3","label":"Club"},
+            },
+            "status_post":{"url":"ftp://reports.example.net/update","timing":{"interval_s":120}},
+        }),
+    );
+    let binding = local.0;
+    let profiles = resolve(&[defaults, local]).unwrap();
+    let settings = &profiles
+        .port(id(FIRST))
+        .unwrap()
+        .allstarlink
+        .as_ref()
+        .unwrap()
+        .settings;
+
+    assert_eq!(settings.static_nodes.len(), 1);
+    assert_eq!(settings.static_nodes["741"].public_value(), site_peer);
+    assert_eq!(settings.status_post_url.as_deref(), Some(site_url));
+    assert_eq!(settings.status_post_interval_s, 120);
+    let authored = &profiles.local(binding.id).unwrap().configuration;
+    assert!(!authored.contains_key("static_nodes"));
+    assert_eq!(
+        authored["status_post"],
+        json!({"timing":{"interval_s":120}})
+    );
+    for field in ["static_nodes", "url"] {
+        assert!(profiles.warnings().iter().any(|warning| {
+            warning.resource == binding
+                && warning.warning == super::super::ResourceWarning::InvalidValue(field)
+        }));
+    }
+}
+
+#[test]
 fn site_defaults_do_not_attach_accounts_and_absent_ordinary_locals_remain_empty() {
     let default_asl = section(
         1,
