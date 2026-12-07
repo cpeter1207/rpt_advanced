@@ -328,3 +328,64 @@ fn site_acquisition_aborted_metadata_change_retains_old_retirement_level() {
     close(&mut service, &mut host);
     assert_eq!(PROBE.lock().unwrap().written.last(), Some(&0.0));
 }
+
+#[test]
+fn serial_parity_reload_resamples_the_retained_station_before_its_next_poll() {
+    use crate::site::equipment_fixture::native_gpio_fixture;
+    use rpt_advanced_core::config::resources::profiles::devices::{EquipmentDevice, SerialParity};
+
+    const DEVICE: &str = "/dev/fixture-serial-configured";
+    let line = |pin| endpoint(SiteBackend::Serial, DEVICE, pin);
+    let mut rts = output("rts", line("RTS"));
+    rts.active_high = false;
+    rts.startup_on = true;
+    let mut dtr = output("dtr", line("DTR"));
+    dtr.startup_on = true;
+    let settings = definitions(ResolvedSiteSettings {
+        inputs: vec![input("cts", line("CTS"))],
+        outputs: vec![rts, dtr],
+        ..Default::default()
+    });
+    let serial = |parity| EquipmentDevice::Serial {
+        baud: 19200,
+        data_bits: 7,
+        stop_half_bits: 4,
+        parity,
+    };
+    let key = (SiteBackend::Serial, DEVICE.to_owned());
+    let (fixture, mut initial) = native_gpio_fixture("acquisition-parity-reload");
+    initial
+        .devices
+        .insert(key.clone(), serial(SerialParity::None));
+    let epoch = Instant::now();
+    let mut station = host("1000");
+    let original = station.control().work().unwrap();
+    let mut service = Acquisition::prepare(&settings, Arc::new(initial), epoch).unwrap();
+    until(|| {
+        let old = service.poll(0, |_| station.control().work());
+        let cts = &old["1000"].inputs["cts"];
+        cts.quality == ReadingQuality::Valid && cts.value == Some(false)
+    });
+
+    let mut successor = fixture.backends();
+    successor.devices.insert(key, serial(SerialParity::Odd));
+    let candidate =
+        Acquisition::prepare_reload(&settings, Arc::new(successor), epoch, service.keys()).unwrap();
+    assert!(service.begin(candidate, &BTreeSet::new()).is_ok());
+    until(|| service.barrier().is_some());
+    assert!(service.stage());
+    until(|| service.barrier().is_some());
+    assert!(service.commit().unwrap().is_empty());
+    until(|| service.resume());
+
+    // CTS reflects the parity actually passed to serial_open. The old reading was due at 10 ms.
+    until(|| {
+        let new = service.poll(1, |_| station.control().work());
+        let cts = &new["1000"].inputs["cts"];
+        cts.quality == ReadingQuality::Valid && cts.value == Some(true)
+    });
+    assert!(original.is_current());
+    assert_eq!(station.control().work().unwrap().id(), original.id());
+    drop(original);
+    close(&mut service, &mut station);
+}

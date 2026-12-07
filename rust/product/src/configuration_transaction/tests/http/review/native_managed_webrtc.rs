@@ -108,6 +108,28 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
     let collection = href(&discovery.body, "rpt:webrtc-sessions");
     assert_eq!(client.get(collection).code, 403);
     let peers = format!("{status}peers/");
+    if !transceive {
+        let wrong_method = browser(&client, "DELETE", collection, None);
+        let wrong_media = client.send_as(
+            "GET",
+            collection,
+            Some(("Accept", "audio/opus")),
+            None,
+            Some(SUBJECT),
+        );
+        for (reply, code, error) in [
+            (wrong_method, 405, "method_not_allowed"),
+            (wrong_media, 406, "not_acceptable"),
+        ] {
+            assert_eq!(reply.code, code);
+            assert_eq!(reply.body["error"], error);
+            assert_eq!(reply.headers["allow"], "GET, POST");
+            assert_eq!(href(&reply.body, "self"), collection);
+        }
+        let status = client.get(&peers);
+        assert_eq!(status.code, 200);
+        assert!(!webrtc_peer(&status.body));
+    }
     let carrier = PathBuf::from(std::env::var_os("RPTADV_TEST_SIP_CARRIER_EDGE").unwrap());
     let ptt = PathBuf::from(std::env::var_os("RPTADV_TEST_SIP_PROGRESS_PTT").unwrap());
     assert!(!carrier.exists());

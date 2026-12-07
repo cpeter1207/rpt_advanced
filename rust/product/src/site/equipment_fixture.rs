@@ -63,6 +63,12 @@ pub(super) fn sensor(name: &str, endpoint: SiteEndpoint) -> SensorSettings {
 
 pub(super) struct NativeGpioFixture(PathBuf);
 
+impl NativeGpioFixture {
+    pub(super) fn backends(&self) -> SiteBackends {
+        SiteBackends::with_gpio_fixture(&self.0.join("gpio-fixture.so")).unwrap()
+    }
+}
+
 impl Drop for NativeGpioFixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
@@ -95,6 +101,6 @@ pub(super) fn native_gpio_fixture(case: &str) -> (NativeGpioFixture, SiteBackend
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let backends = SiteBackends::with_gpio_fixture(&provider).unwrap();
+    let backends = cleanup.backends();
     (cleanup, backends)
 }

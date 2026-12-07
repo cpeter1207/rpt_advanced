@@ -490,6 +490,8 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
     let denied = ResourceScope::Port(SECOND_LOCAL.parse().unwrap());
     let (_, _, _, mut contact) = door();
     contact["deny_ports"] = json!(["2000"]);
+    let (_, _, _, mut spare) = door();
+    spare["enabled"] = json!(false);
     let (_, _, _, mut relay) = pin(Kind::Output, "relay", 7);
     relay["startup_state"] = json!("on");
     let config = station::prepare(
@@ -501,6 +503,7 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
             (LOCAL, Kind::Interface, "", bridge_interface("3-1")),
             (SECOND_LOCAL, Kind::Interface, "", bridge_interface("3-2")),
             (station::SITE, Kind::Input, "door", contact),
+            (station::SITE, Kind::Input, "spare-contact", spare),
             (LOCAL, Kind::Input, "door", json!({"active_level":"low"})),
             (station::SITE, Kind::Output, "relay", relay),
             (
@@ -526,6 +529,7 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
             .id
     };
     let site_door = binding(site, Kind::Input, "door");
+    let spare = binding(site, Kind::Input, "spare-contact");
     let port_door = binding(allowed, Kind::Input, "door");
     let relay = binding(site, Kind::Output, "relay");
     let alarm = binding(site, Kind::Alarm, "open");
@@ -568,6 +572,13 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
         port_contact["observed_at_ms"]
     );
     assert!(!status.resources.contains_key(&(denied, site_door)));
+    for scope in [site, allowed, denied] {
+        let contact = &status.resources[&(scope, spare)];
+        assert_eq!(contact["key"], "spare-contact");
+        assert_eq!(contact["quality"], "unavailable");
+        assert_eq!(contact.get("value"), Some(&Value::Null));
+        assert_eq!(contact.get("observed_at_ms"), Some(&Value::Null));
+    }
 
     for resource in [relay, alarm, fan] {
         assert_eq!(
