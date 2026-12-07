@@ -910,19 +910,26 @@ mod tests {
                 assert_eq!(finish_update(table.context, radio, 2), 0);
                 assert_eq!(BEGINS.get(), 0);
             } else if scenario == Scenario::FailedBegin {
-                assert_eq!(ops.stage_update.unwrap()(table.context, radio, next), -6);
-                assert_eq!(BEGINS.get(), 1);
-                assert_eq!(policy(), 0);
-                assert_ne!(finish_update(table.context, radio, 1), 0);
-                assert_ne!(ops.stage_update.unwrap()(table.context, radio, next), 0);
-                FINISH_STATUS.set(-11);
-                assert_eq!(finish_update(table.context, radio, 2), -11);
-                FINISH_STATUS.set(1);
-                assert_eq!(finish_update(table.context, radio, 2), 2);
-                assert_ne!(finish_update(table.context, radio, 1), 0);
-                FINISH_STATUS.set(0);
-                assert_eq!(finish_update(table.context, radio, 2), 0);
-                assert_eq!(policy(), 0);
+                for (begin_status, expected) in [(-6, -6), (3, -7)] {
+                    BEGIN_STATUS.set(begin_status);
+                    BEGINS.set(0);
+                    assert_eq!(
+                        ops.stage_update.unwrap()(table.context, radio, next),
+                        expected
+                    );
+                    assert_eq!(BEGINS.get(), 1);
+                    assert_eq!(policy(), 0);
+                    assert_ne!(finish_update(table.context, radio, 1), 0);
+                    assert_ne!(ops.stage_update.unwrap()(table.context, radio, next), 0);
+                    FINISH_STATUS.set(-11);
+                    assert_eq!(finish_update(table.context, radio, 2), -11);
+                    FINISH_STATUS.set(1);
+                    assert_eq!(finish_update(table.context, radio, 2), 2);
+                    assert_ne!(finish_update(table.context, radio, 1), 0);
+                    FINISH_STATUS.set(0);
+                    assert_eq!(finish_update(table.context, radio, 2), 0);
+                    assert_eq!(policy(), 0);
+                }
             } else {
                 let stage = ops.stage_update.unwrap();
                 PREPARE_TRANSFERS_TOKEN.set(false);
@@ -933,6 +940,7 @@ mod tests {
                 PREPARE_TRANSFERS_TOKEN.set(true);
 
                 assert_eq!(stage(table.context, radio, next), 2);
+                assert_eq!(finish_update(table.context, radio, 3), -1);
                 assert_eq!(policy(), 0);
                 assert_eq!(table.radio_service.unwrap()(table.context, radio), -31);
                 assert_ne!(finish_update(table.context, radio, 1), 0);
