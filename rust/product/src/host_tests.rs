@@ -3971,6 +3971,106 @@ fn radio_status_overflow_reaches_stream_without_misattributing_edges() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn clock_speech_forecast_uses_distinct_notice_windows_when_local_time_is_available() {
+    unsafe extern "C" fn local_time(
+        _: *mut c_void,
+        seconds: i64,
+        output: *mut abi::rptadv_local_time_v1,
+    ) -> i32 {
+        let minute = match seconds {
+            60 => 1,
+            120 => 2,
+            _ => return -1,
+        };
+        // The host supplies a writable local-time result for this synchronous callback.
+        let Some(output) = (unsafe { output.as_mut() }) else {
+            return -1;
+        };
+        output.valid = 1;
+        output.year = 1970;
+        output.month = 1;
+        output.day = 1;
+        output.weekday = 4;
+        output.hour = 0;
+        output.minute = minute;
+        output.second = 0;
+        0
+    }
+
+    let mut table = service_table();
+    table.local_time = Some(local_time);
+    let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
+    let start = RuntimeClock {
+        wall_seconds: 100,
+        ..clock()
+    };
+    let mut host = Host::fixture_start(
+        configuration(
+            "usb",
+            &[
+                (
+                    Kind::Message,
+                    "station-clock",
+                    json!({"speech":{"text":"Station clock { $time }."},"morse":{"text":"TIME"}}),
+                ),
+                (
+                    Kind::Macro,
+                    "connect",
+                    json!({"actions":[{"action":"connect","parameter":"2000"}]}),
+                ),
+                (
+                    Kind::Macro,
+                    "countdown",
+                    json!({"actions":[{"action":"message","message":"{ scheduled-link-change }","destination":"local"}]}),
+                ),
+                (
+                    Kind::Event,
+                    "daily-link",
+                    json!({"start":{"at":"every day at 0:04 in UTC","macro":"connect","warnings":[{"at":"every day at 0:02 in UTC","macro":"countdown"}]}}),
+                ),
+            ],
+        ),
+        media(),
+        services,
+        Instant::now(),
+        start,
+    )
+    .unwrap();
+
+    let requests = host.forecast_speech_requests(start, 60);
+    let clock_speech: Vec<_> = requests
+        .iter()
+        .filter(|(source, _)| source.text.starts_with("Station clock "))
+        .collect();
+    let [next, current] = clock_speech.as_slice() else {
+        panic!("one local clock message per minute");
+    };
+    assert_eq!(next.1, (120, 180));
+    assert_eq!(current.1, (60, 120));
+    assert_ne!(next.0.text, current.0.text);
+
+    let (countdown, validity) = requests
+        .iter()
+        .find(|(source, _)| source.text.contains("Connecting"))
+        .expect("scheduled link warning");
+    assert!(countdown.text.contains("2 minutes"));
+    assert_eq!(*validity, (120, 121));
+
+    let later = RuntimeClock {
+        wall_seconds: 120,
+        ..start
+    };
+    let with_unavailable_next = host.forecast_speech_requests(later, 120);
+    let valid_current: Vec<_> = requests
+        .into_iter()
+        .filter(|(_, (from, _))| *from == 120)
+        .collect();
+    assert_eq!(with_unavailable_next, valid_current);
+    assert!(host.fixture_stop(20));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn status_keeps_a_calendar_issue_separate_from_an_independent_startup_event() {
     use rpt_advanced_core::{
         config::resources::{PortKey, candidate::ResourceScope},

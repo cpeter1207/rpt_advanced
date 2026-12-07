@@ -828,6 +828,15 @@ impl Host {
             return;
         }
         self.speech_forecast_minute = Some(minute);
+        worker.schedule(self.forecast_speech_requests(clock, minute));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn forecast_speech_requests(
+        &self,
+        clock: RuntimeClock,
+        minute: i64,
+    ) -> Vec<(SpeechSource, (i64, i64))> {
         let mut requests = Vec::new();
         // Prewarm the next minute during the prior minute. Also fill the active
         // minute if the controller or its configuration was just activated.
@@ -854,7 +863,7 @@ impl Host {
                 );
             }
         }
-        worker.schedule(requests);
+        requests
     }
 
     fn activate_dispatchers(&mut self, now_ms: u64) {

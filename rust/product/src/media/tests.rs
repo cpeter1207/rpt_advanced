@@ -32,6 +32,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     };
 
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
+    static STEPS: AtomicUsize = AtomicUsize::new(0);
     static DESTROYED: AtomicUsize = AtomicUsize::new(0);
     static WARM_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
     static WARM_BLOCKED: AtomicUsize = AtomicUsize::new(0);
@@ -62,6 +63,13 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
             assert_eq!(text, c"Test.");
             assert_eq!(request.level_db, 0);
             0
+        } else if model == b"mixed-rate.onnx" {
+            assert!(matches!(
+                text.to_bytes(),
+                b"Station ready." | b"Coverage clear."
+            ));
+            assert_eq!(request.level_db, 0);
+            0
         } else {
             assert_eq!(text, c"literal ${time}; $(not a command)");
             assert!(matches!(request.level_db, -6 | 0));
@@ -71,10 +79,10 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         if model == b"probe-rejected.onnx" {
             return -4;
         }
-        let rate = if matches!(model, b"invalid.onnx" | b"probe-invalid-rate.onnx") {
-            0
-        } else {
-            22050
+        let rate = match (model, text.to_bytes()) {
+            (b"invalid.onnx" | b"probe-invalid-rate.onnx", _) => 0,
+            (b"mixed-rate.onnx", b"Coverage clear.") => 16_000,
+            _ => 22_050,
         };
         unsafe {
             *stream = Box::into_raw(Box::new(Stream {
@@ -98,6 +106,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         if unsafe { cancel.is_cancelled.unwrap()(cancel.context) } != 0 {
             return -6;
         }
+        STEPS.fetch_add(1, Ordering::Relaxed);
         let stream = unsafe { &mut *handle.cast::<Stream>() };
         if stream.position == 1 && matches!(stream.warm_attempt, 1 | 3) {
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -276,6 +285,28 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     drop(scheduler);
     assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 4);
 
+    let render = |text: &str| {
+        let source = SpeechSource {
+            text: text.into(),
+            model: "mixed-rate.onnx".into(),
+            speed_percent: 100,
+            level_db: 0,
+        };
+        preparer.speech.render_speech(&source, None, 0, &|| false)
+    };
+    let before = CLOSED.load(Ordering::Relaxed);
+    assert!(matches!(
+        render("Station ready. Coverage clear."),
+        Err(MediaError::InvalidOutput)
+    ));
+    assert_eq!(CLOSED.load(Ordering::Relaxed) - before, 2);
+    for (text, rate) in [("Station ready.", 22_050), ("Coverage clear.", 16_000)] {
+        let clip = render(text).unwrap();
+        assert_eq!(clip.sample_rate_hz(), rate);
+        assert_eq!(clip.samples(), &[0.25]);
+    }
+    assert_eq!(CLOSED.load(Ordering::Relaxed) - before, 2);
+
     let before = CLOSED.load(Ordering::Relaxed);
     let mut stream = preparer
         .open_speech_stream(&SpeechRequest {
@@ -297,6 +328,9 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     assert_eq!(stream.read(&mut block, &|| false), Ok(1));
     assert_eq!(block[0], 0.25);
     assert_eq!(stream.read(&mut block, &|| false), Ok(0));
+    let steps = STEPS.load(Ordering::Relaxed);
+    assert_eq!(stream.read(&mut block, &|| false), Ok(0));
+    assert_eq!(STEPS.load(Ordering::Relaxed), steps);
     assert_eq!(
         stream.read(&mut block, &|| true),
         Err(MediaError::Cancelled)

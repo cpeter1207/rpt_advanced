@@ -690,7 +690,7 @@ mod tests {
             grant,
             epoch: grant,
             sequence: Coordinate(0),
-            start: Coordinate(u64::from(RTP_START) + frames),
+            start: Coordinate(u64::from(RTP_START)),
             end: Coordinate(u64::from(RTP_START) + 5 * frames),
         };
         let mut renew = |receiver: &mut Receiver, endpoint: &Endpoint, now| {
@@ -731,7 +731,7 @@ mod tests {
                     ),
                 )
                 .unwrap();
-            let packet = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut packet = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     tokio::select! {
                         event = browser.next_event() => { event.unwrap(); }
@@ -746,16 +746,41 @@ mod tests {
             .await
             .expect("the test coding unit reached the negotiated receiver");
             assert_eq!((packet.header.ssrc, packet.header.timestamp), (ssrc, start));
-            receiver
-                .packet(&packet, &mut station, payload, &endpoint, Instant::now())
-                .unwrap();
+            let mut deliver =
+                |receiver: &mut Receiver, packet: &RtpPacket, endpoint: &Endpoint, now| {
+                    receiver
+                        .packet(packet, &mut station, payload, endpoint, now)
+                        .unwrap();
+                };
+            let now = Instant::now();
+            if index == 0 {
+                // This media arrived but its receiver-local backlog exceeded the age bound.
+                let arrival = packet.timestamp;
+                packet.timestamp = now - MAX_MEDIA_AGE;
+                deliver(&mut receiver, &packet, &endpoint, now);
+                assert!(receiver.talk.as_ref().unwrap().reference.is_none());
+                packet.timestamp = arrival;
+            } else if index == 2 {
+                packet.timestamp = now - Duration::from_millis(1);
+            }
+            deliver(&mut receiver, &packet, &endpoint, now);
             if index == 0 {
                 let reference = receiver.talk.as_ref().unwrap().reference.as_ref().unwrap();
                 assert_eq!(
                     (reference.ssrc, reference.rtp_timestamp.0),
                     (*ssrc, u64::from(start))
                 );
+                // A lease covering the priming unit still cannot play it below the watermark.
+                renew(&mut receiver, &endpoint, now);
+                deliver(&mut receiver, &packet, &endpoint, now);
+                assert!(receiver.received.is_empty());
             } else {
+                if index == 2 {
+                    let arrival = packet.timestamp;
+                    packet.timestamp = now;
+                    deliver(&mut receiver, &packet, &endpoint, now);
+                    assert_eq!(receiver.received.get(&u64::from(start)), Some(&arrival));
+                }
                 let end = u64::from(start) + frames;
                 tokio::time::timeout(Duration::from_secs(2), async {
                     let mut playout = interval(Duration::from_millis(4));
@@ -768,6 +793,12 @@ mod tests {
                 })
                 .await
                 .unwrap_or_else(|_| panic!("receiver did not play RTP unit at {start}"));
+                if index == 2 {
+                    let replay = Instant::now();
+                    packet.timestamp = replay;
+                    deliver(&mut receiver, &packet, &endpoint, replay);
+                    assert!(receiver.received.is_empty());
+                }
             }
             assert_eq!(
                 receiver.writer_frame, expected_writer,
