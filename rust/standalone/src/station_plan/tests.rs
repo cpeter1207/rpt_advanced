@@ -73,6 +73,8 @@ fn station_plan_only_copies_complete_provider_operation_tables() {
 
 #[test]
 fn station_plan_checks_both_released_provider_extension_tables() {
+    type TableCase<T> = (&'static str, fn(&mut T));
+
     // SAFETY: the released product DSO supplies the documented immutable tables.
     let product = unsafe { libloading::Library::new("libusbradioplus_product.so.1") }.unwrap();
     // SAFETY: these exact typed getters and all their pointers outlive the checks.
@@ -90,7 +92,7 @@ fn station_plan_checks_both_released_provider_extension_tables() {
         checked_station_tables(ownership, physical).unwrap()
     };
 
-    let ownership_cases: [(&str, fn(&mut abi::UrpStationOwnershipDescriptor)); 3] = [
+    let ownership_cases: [TableCase<abi::UrpStationOwnershipDescriptor>; 3] = [
         ("ABI", |table| table.abi_version += 1),
         ("missing capability", |table| {
             table.capability_name = ptr::null()
@@ -110,7 +112,7 @@ fn station_plan_checks_both_released_provider_extension_tables() {
         );
     }
 
-    let physical_cases: [(&str, fn(&mut abi::UrpPreparationDescriptor)); 8] = [
+    let physical_cases: [TableCase<abi::UrpPreparationDescriptor>; 8] = [
         ("ABI", |table| table.abi_version += 1),
         ("missing capability", |table| {
             table.capability_name = ptr::null()
