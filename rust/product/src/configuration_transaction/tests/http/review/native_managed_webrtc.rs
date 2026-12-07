@@ -206,6 +206,7 @@ fn webrtc_peer(document: &Value) -> bool {
 
 struct Browser {
     driver: UdpDriver,
+    control_channel: rtc::ChannelId,
     media: Mid,
     payload: Pt,
     binding: String,
@@ -309,6 +310,29 @@ impl Browser {
         assert_eq!(closed.code, 200);
         assert_eq!(closed.body["phase"], "closed");
         assert!(closed.body.get("answer").is_none());
+        self.session
+    }
+
+    async fn close_control_channel(mut self, client: &Client<'_>) -> String {
+        assert_eq!(
+            browser(client, "GET", &self.session, None).body["phase"],
+            "active"
+        );
+        self.driver.close_channel(self.control_channel);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reply = browser(client, "GET", &self.session, None);
+                assert_eq!(reply.code, 200);
+                if reply.body["phase"] == "closed" {
+                    assert!(reply.body.get("answer").is_none());
+                    return;
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(50), self.driver.next_event()).await;
+            }
+        })
+        .await
+        .expect("closing the control data channel must retire the attached session");
         self.session
     }
 }
@@ -428,20 +452,20 @@ async fn connect(
     }
 
     let payload = driver.opus_payload(media);
-    let mut channels = [false; 2];
+    let mut channels = [None; 2];
     let mut binding = None;
     // The Product actor grants up to twenty seconds for initial setup.
     let setup = tokio::time::timeout(Duration::from_secs(25), async {
         while !(negotiated
             && payload.is_some()
             && driver.connection_state().secure_connected()
-            && channels.into_iter().all(|open| open)
+            && channels.iter().all(Option::is_some)
             && binding.is_some())
         {
             match driver.next_event().await.map_err(|_| "driver error")? {
                 Event::ChannelOpen(id, _) => match driver.bind_channel(id, TIMING_LIFETIME_MS) {
-                    Some(ChannelKind::Control) => channels[0] = true,
-                    Some(ChannelKind::Timing) => channels[1] = true,
+                    Some(ChannelKind::Control) => channels[0] = Some(id),
+                    Some(ChannelKind::Timing) => channels[1] = Some(id),
                     None => return Err("unexpected DCEP channel"),
                 },
                 Event::ChannelData(message) if !message.binary => {
@@ -487,8 +511,8 @@ async fn connect(
             transport.dtls_authenticated,
             negotiated,
             payload.is_some(),
-            channels[0],
-            channels[1],
+            channels[0].is_some(),
+            channels[1].is_some(),
             binding.is_some(),
             reply.code
         );
@@ -496,6 +520,7 @@ async fn connect(
     let payload = payload.unwrap();
     Browser {
         driver,
+        control_channel: channels[0].unwrap(),
         media,
         payload,
         binding: binding.unwrap(),
@@ -710,7 +735,7 @@ async fn receive_only(
     .await
     .expect("restarted RTC and station endpoint delivered the receiver marker");
     fs::remove_file(carrier).unwrap();
-    browser_peer.close(client)
+    browser_peer.close_control_channel(client).await
 }
 
 const TONE_HZ: f64 = 700.0;
