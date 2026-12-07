@@ -1078,6 +1078,59 @@ fn phone_status_keeps_private_authentication_and_both_mute_edges() {
     assert!(host.fixture_stop(now.now_ms));
 }
 
+#[test]
+fn phone_status_disconnects_the_old_generation_before_reporting_a_reused_call_id() {
+    use crate::{
+        link::session::tests::private_phone_peer_with_call, management::status::edges::Payload,
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mailbox_host();
+    let now = clock().now_ms;
+    let reused_id = b"00112233445566778899aabbccddeeff";
+    let (old, _) = private_phone_peer_with_call(LOCAL, reused_id, 9);
+    let (other, _) = private_phone_peer_with_call(LOCAL, b"112233445566778899aabbccddeeff00", 10);
+    let old = host.phone_calls.admit(old, now).unwrap();
+    let other = host.phone_calls.admit(other, now).unwrap();
+    host.collect_phone_status_edges(now);
+    assert_eq!(host.status_edges.drain().1.len(), 2);
+
+    // The provider can retire and reuse an ID before the status owner samples again.
+    assert!(host.phone_calls.retire(&old).unwrap().ended());
+    let (replacement, _) = private_phone_peer_with_call(LOCAL, reused_id, 11);
+    let replacement = host.phone_calls.admit(replacement, now + 1).unwrap();
+    host.collect_phone_status_edges(now + 1);
+    let (lost, edges) = host.status_edges.drain();
+    assert!(!lost);
+    let [removed, added] = edges.as_slice() else {
+        panic!("expected retirement followed by admission for the reused call ID");
+    };
+    let id = old.call_id().to_string();
+    assert!(matches!(
+        &removed.payload,
+        Payload::Phone {
+            id: actual,
+            call_generation: 9,
+            kind: "phone_patch.call_disconnected",
+            value: None,
+        } if actual == &id
+    ));
+    assert!(matches!(
+        &added.payload,
+        Payload::Phone {
+            id: actual,
+            call_generation: 11,
+            kind: "phone_patch.call_private",
+            value: Some(status),
+        } if actual == &id && status["attached"].as_bool() == Some(false)
+    ));
+    assert_eq!(host.phone_source(old.call_id()), Some(&replacement));
+    assert_eq!(host.phone_source(other.call_id()), Some(&other));
+    assert!(host.fixture_stop(now + 2));
+}
+
 fn stage_link_peer(host: &mut Host, remote: &str, io: PeerIo) -> (u64, PeerSession) {
     let (_, outgoing) = LinkAudioQueue::new(9600, 64).unwrap().into_endpoints();
     let (session, control) = PeerSession::prepare(io, outgoing, "1000", remote, true).unwrap();
