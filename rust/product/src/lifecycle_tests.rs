@@ -1739,6 +1739,180 @@ fn dtmf_macro_connect_from(
 }
 
 #[test]
+fn outgoing_asl_rechecks_peer_policy_and_generation_after_directory_lookup() {
+    use std::sync::atomic::AtomicUsize;
+    type Lookup = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    static LOOKUP: Mutex<Option<Lookup>> = Mutex::new(None);
+    static DIALS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn record(
+        _: *mut c_void,
+        _: *const std::ffi::c_char,
+        _: usize,
+        _: *const std::ffi::c_char,
+        _: usize,
+        sink: abi::rptadv_text_sink_v1,
+        context: *mut c_void,
+    ) -> i32 {
+        let lookup = LOOKUP.lock().unwrap().take();
+        if let Some((entered, resume)) = lookup
+            && (entered.send(()).is_err() || resume.recv_timeout(Duration::from_secs(10)).is_err())
+        {
+            return -1;
+        }
+        let Some(sink) = sink else {
+            return -1;
+        };
+        let answer = b"radio@127.0.0.1:4569/2000,127.0.0.1";
+        unsafe { sink(context, answer.as_ptr().cast(), answer.len()) };
+        0
+    }
+
+    unsafe extern "C" fn dial(
+        context: *mut c_void,
+        destination: *const std::ffi::c_char,
+        length: usize,
+        local: *const std::ffi::c_char,
+        local_length: usize,
+        maximum: usize,
+        current: abi::rptadv_current_v1,
+        state: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        DIALS.fetch_add(1, Ordering::AcqRel);
+        let native = unsafe { (*crate::fixture::host_descriptor()).peer_dial.unwrap() };
+        unsafe {
+            native(
+                context,
+                destination,
+                length,
+                local,
+                local_length,
+                maximum,
+                current,
+                state,
+                out,
+            )
+        }
+    }
+
+    let configuration = |name, deny| {
+        station::prepare(
+            &[(LOCAL, "1000", json!({"name":name}))],
+            &[
+                radio("usb"),
+                (
+                    LOCAL,
+                    Kind::Allstarlink,
+                    "",
+                    json!({
+                        "node_number":1000, "lookup_method":"file", "directory_file":"fixture",
+                        "deny_nodes": if deny { vec!["2000"] } else { vec![] },
+                        "iax":{"registration_url":""}
+                    }),
+                ),
+            ],
+        )
+    };
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    DIALS.store(0, Ordering::Release);
+    let mut table = unsafe { crate::fixture::host_descriptor().read() };
+    // Drive the test radio RX/TX callbacks so each published generation can retire.
+    table.context = ptr::without_provenance_mut(1);
+    table.directory_record = Some(record);
+    table.peer_dial = Some(dial);
+    assert_eq!(
+        unsafe { start_table(configuration("Station", false), &table) },
+        0
+    );
+    let (engine, call) = selected().unwrap();
+
+    let account = || {
+        engine
+            .run(|host| host.asl_account(LOCAL.parse().unwrap()))
+            .unwrap()
+    };
+    let await_handoff = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let clock = engine.clock();
+            engine.pump(clock, false).unwrap();
+            if engine
+                .run(move |host| {
+                    Ok(host
+                        .runtime
+                        .status(clock.now_ms)
+                        .iter()
+                        .any(|(name, state)| {
+                            name == LOCAL && state.active.is_some() && state.retiring.is_none()
+                        }))
+                })
+                .unwrap()
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "station callbacks did not acknowledge publication"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for deny in [false, true] {
+        await_handoff();
+        let before = account();
+        let (entered, waiting) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        *LOOKUP.lock().unwrap() = Some((entered, resumed));
+        std::thread::scope(|scope| {
+            let pending = scope
+                .spawn(|| engine.execute(LOCAL.into(), operation(LinkAction::Transceive, "2000")));
+            waiting
+                .recv_timeout(Duration::from_secs(5))
+                .expect("dial entered directory lookup");
+            let adopted = reload(&engine, configuration("Renamed station", deny));
+            resume.send(()).unwrap();
+            assert_eq!(
+                adopted,
+                Ok(AdoptionOutcome::Confirmed),
+                "directory edit deny={deny}"
+            );
+            let active = account();
+            assert_eq!(active.permits("2000"), !deny);
+            assert_eq!(Arc::ptr_eq(&before.directory, &active.directory), !deny);
+            assert_eq!(pending.join().unwrap(), Err(RuntimeError::Rejected));
+        });
+        assert_eq!(DIALS.load(Ordering::Acquire), 0);
+        assert!(
+            engine
+                .run(|host| Ok(host.fixture_peer_reply(LOCAL, "2000").is_none()))
+                .unwrap()
+        );
+    }
+
+    await_handoff();
+    assert_eq!(
+        reload(&engine, configuration("Renamed station", false)),
+        Ok(AdoptionOutcome::Confirmed)
+    );
+    await_handoff();
+    engine
+        .execute(LOCAL.into(), operation(LinkAction::Transceive, "2000"))
+        .unwrap();
+    assert_eq!(DIALS.load(Ordering::Acquire), 1);
+    wait_for_ingress(&engine, "2000");
+    engine
+        .execute(LOCAL.into(), operation(LinkAction::Disconnect, "2000"))
+        .unwrap();
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[test]
 fn dtmf_macro_stop_during_directory_lookup_prevents_provider_dial() {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     type PendingStop = (Arc<Engine>, u64, mpsc::SyncSender<()>);

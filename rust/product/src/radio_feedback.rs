@@ -151,7 +151,7 @@ impl PhysicalStatus {
     pub(crate) fn from_status(s: &abi::UrpNativePhysicalStatus, at_ms: u64) -> Option<Self> {
         (s.running == 1).then(|| Self {
             at_ms,
-            receiver: PhysicalReceive::from_status(s, at_ms),
+            receiver: PhysicalReceive::from_running_status(s, at_ms),
             rx: Some(ReceiveLevels {
                 input: Level::measured(s.receive_input_peak, s.receive_input_rms),
                 output: Level::measured(s.receive_output_peak, s.receive_output_rms),
@@ -192,8 +192,8 @@ pub(crate) struct PhysicalReceive {
 }
 
 impl PhysicalReceive {
-    pub(crate) fn from_status(status: &abi::UrpNativePhysicalStatus, at_ms: u64) -> Option<Self> {
-        if status.running != 1 || status.ctcss_decode_index < -1 {
+    fn from_running_status(status: &abi::UrpNativePhysicalStatus, at_ms: u64) -> Option<Self> {
+        if status.ctcss_decode_index < -1 {
             return None;
         }
         Some(Self {
@@ -405,17 +405,25 @@ mod tests {
     #[test]
     fn native_signal_status_never_treats_a_stopped_station_as_off() {
         let mut wire: abi::UrpNativePhysicalStatus = unsafe { std::mem::zeroed() };
-        assert!(PhysicalReceive::from_status(&wire, 50).is_none());
+        assert!(PhysicalStatus::from_status(&wire, 50).is_none());
         wire.running = 1;
         wire.carrier_active = 1;
         wire.subaudible_active = 1;
         wire.ctcss_decode_index = 13;
-        let sampled = PhysicalReceive::from_status(&wire, 50).unwrap();
+        let sampled = PhysicalStatus::from_status(&wire, 50)
+            .unwrap()
+            .receiver
+            .unwrap();
         assert_eq!(sampled.at_ms, 50);
         assert!(sampled.carrier_detected && sampled.subaudible_detected);
         assert_eq!(sampled.ctcss_decode_index, Some(13));
         assert!(!sampled.qualified && !sampled.dcs_valid);
         wire.ctcss_decode_index = -2;
-        assert!(PhysicalReceive::from_status(&wire, 51).is_none());
+        assert!(
+            PhysicalStatus::from_status(&wire, 51)
+                .unwrap()
+                .receiver
+                .is_none()
+        );
     }
 }

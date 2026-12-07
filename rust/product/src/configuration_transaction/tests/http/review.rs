@@ -1053,10 +1053,24 @@ fn equipment_devices(client: &Client<'_>) {
         ]),
     );
     assert_eq!(client.get(path).body["configuration"]["base_address"], 888);
-    assert_eq!(
-        client.get(&effective(path)).body["effective"]["base_address"],
-        888
-    );
+    let mut view = client.get("/api/v1/");
+    for relation in ["rpt:effective", "rpt:site", "rpt:devices"] {
+        view = client.get(view.body["_links"][relation]["href"].as_str().unwrap());
+        assert_eq!(view.code, 200, "{relation}: {}", view.body);
+    }
+    assert!(view.body.get("discovered").is_none());
+    let index = view.body["effective"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|id| id == &authored["id"])
+        .expect("authored parallel interface in the effective device collection");
+    let member = view.body["_links"]["item"][index]["href"].as_str().unwrap();
+    assert_eq!(member, effective(path));
+    let device = client.get(member);
+    assert_eq!(device.code, 200);
+    assert_eq!(device.body["effective"]["base_address"], 888);
+    assert_eq!(device.body["_links"]["rpt:source"]["href"], path.as_str());
 
     let output = json!({
         "key":"equipment-test",
@@ -1750,7 +1764,13 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
 
 fn event_timezones(client: &Client<'_>, runtime: &RuntimeFixture) {
     let port = port(client);
-    edit(
+    let closing = edit(
+        client,
+        "POST",
+        &format!("{SITE_PATH}command/macros/"),
+        json!({"key":"closing","configuration":{"actions":[{"action":"pause"}]}}),
+    );
+    let notice = edit(
         client,
         "POST",
         &format!("{port}command/macros/"),
@@ -1770,10 +1790,11 @@ fn event_timezones(client: &Client<'_>, runtime: &RuntimeFixture) {
     let calendar = create(json!({
         "key":"calendar",
         "name":"Calendar display name",
+        "sequence_number":2,
         "replace_permanent":"first",
         "start":{"at":"every day at 19:00 in America/Chicago","macro":"notice",
             "warnings":[{"at":"every day at 18:55 in Europe/London","macro":"notice"}]},
-        "end":{"at":"every day at 20:00 in America/New_York","macro":"notice"}
+        "end":{"at":"every day at 20:00 in America/New_York","macro":"closing"}
     }));
     let (doc, schema) = checked_schema(
         client,
@@ -1787,6 +1808,19 @@ fn event_timezones(client: &Client<'_>, runtime: &RuntimeFixture) {
             "/start/warnings/0/at":"Europe/London",
             "/end/at":"America/New_York"
         })
+    );
+    assert_eq!(doc["sequence_number"], 2);
+    assert_eq!(
+        doc["_links"]["rpt:start-macro"]["href"],
+        notice.headers["location"]
+    );
+    assert_eq!(
+        doc["_links"]["rpt:warning-macro"][0]["href"],
+        notice.headers["location"]
+    );
+    assert_eq!(
+        doc["_links"]["rpt:end-macro"]["href"],
+        closing.headers["location"]
     );
     assert_eq!(doc["meta"]["sources"]["/start/warnings"]["href"], calendar);
     assert_eq!(
