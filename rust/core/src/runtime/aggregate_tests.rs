@@ -8128,6 +8128,93 @@ fn registered_non_ingress_selection_preserves_the_receivers_own_target() {
 }
 
 #[test]
+fn receiver_macro_releases_selected_command_mode_after_one_addressed_digit() {
+    use crate::{command_language::MacroOutcome, link::Protocol, runtime::links::LinkEffect};
+
+    let mut runtime = command_runtime(
+        json!({"mappings":{"route":{"command":"A","action":"call_macro","macro":"route-digit","protected":false}}}),
+        &[(
+            "macro",
+            "route-digit",
+            json!({"actions":[
+                {"action":"select_command_target","parameter":"2000"},
+                {"action":"send_command_digit","parameter":"2000","digit":"D"},
+                {"action":"exit_command_mode"},
+                {"action":"controller_query","operation":"link_status"}
+            ]}),
+        )],
+    );
+    for peer in ["2000", "3000"] {
+        runtime.incoming(PORT, peer, true).unwrap();
+    }
+    let now = clock();
+    let LinkEffect::CommandQueued(result) =
+        enter_mapping(&mut runtime, PORT, None, "A#", now.now_ms).unwrap()
+    else {
+        panic!("receiver macro");
+    };
+    let Some((effect, receipt)) = runtime.advance_commands(PORT, now).unwrap() else {
+        panic!("command target verification");
+    };
+    let (LinkEffect::VerifyCommandTarget(lookup), _) = effect.into_response() else {
+        panic!("normal directory confirmation");
+    };
+    assert_eq!(lookup.command.node, "2000");
+    assert!(matches!(
+        runtime
+            .command(PORT, lookup, now, true)
+            .unwrap()
+            .into_response(),
+        (LinkEffect::SelectedRemote, _)
+    ));
+    receipt.settle(true);
+
+    let Some((effect, receipt)) = runtime.advance_commands(PORT, now).unwrap() else {
+        panic!("addressed digit");
+    };
+    let (LinkEffect::ForwardDigits(deliveries), _) = effect.into_response() else {
+        panic!("one peer-directed command digit");
+    };
+    let [(peer, text)] = deliveries.as_slice() else {
+        panic!("only the selected peer receives the digit");
+    };
+    assert_eq!(peer, "2000");
+    assert!(matches!(
+        Protocol::parse(text.as_bytes()),
+        Some(Protocol::RemoteDigit { destination, source, digit: 'D', .. })
+            if destination == "2000" && source == "1000"
+    ));
+    receipt.settle(true);
+
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, now).unwrap() else {
+        panic!("local exit needs no remote command");
+    };
+    receipt.settle(true);
+    let Some((effect, receipt)) = runtime.advance_commands(PORT, now).unwrap() else {
+        panic!("local status after exit");
+    };
+    assert!(matches!(
+        effect.into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, None), true)
+    ));
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, now).unwrap().is_none());
+    assert_eq!(result.outcome(), Some(MacroOutcome::Completed));
+    assert!(matches!(
+        enter_mapping(&mut runtime, PORT, None, "*70#", now.now_ms + 1)
+            .unwrap()
+            .into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, None), true)
+    ));
+
+    for peer in ["2000", "3000"] {
+        runtime.node(PORT).unwrap().links().ended(peer);
+        runtime.peer_detached(PORT, peer, now.now_ms + 2);
+    }
+    assert!(runtime.stop(now.now_ms + 2));
+}
+
+#[test]
 fn registered_receiver_holds_symbols_until_its_verified_target_selection_completes() {
     use crate::runtime::{
         dtmf::{DigitEvent, DigitOutcome},
