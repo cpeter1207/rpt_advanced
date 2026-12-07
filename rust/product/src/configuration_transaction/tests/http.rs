@@ -56,6 +56,7 @@ struct RuntimeFixture {
     inhibit_history: Mutex<Vec<(Option<String>, Fault)>>,
     inhibits: std::sync::atomic::AtomicUsize,
     warnings: std::sync::atomic::AtomicUsize,
+    recording_cleanup_warning: AtomicBool,
     resource_warnings:
         Mutex<Vec<rpt_advanced_core::config::resources::candidate::CandidateWarning>>,
 
@@ -261,6 +262,10 @@ impl Runtime for RuntimeFixture {
     fn diagnostic(&self, diagnostic: crate::management::Diagnostic) {
         if let crate::management::Diagnostic::Resource(warning) = diagnostic {
             self.resource_warnings.lock().unwrap().push(warning);
+        }
+        if diagnostic == crate::management::Diagnostic::RecordingCleanup {
+            self.recording_cleanup_warning
+                .store(true, Ordering::Release);
         }
         self.warnings.fetch_add(1, Ordering::AcqRel);
     }

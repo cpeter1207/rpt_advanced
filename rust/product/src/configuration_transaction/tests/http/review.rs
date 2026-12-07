@@ -1243,7 +1243,22 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
         .value;
     state.retained_recovery.push(state.desired.clone());
     scenario.fixture.put("state.json", &state.encode().unwrap());
+    let apply = |client: &Client<'_>| {
+        let receipt = operation(
+            client,
+            json!({
+                "submitted":true, "action":{"action":"apply_configuration"},
+                "desired_etag":client.etag(DESIRED)
+            }),
+        );
+        assert_eq!(receipt.code, 200, "{}", receipt.body);
+        assert_eq!(receipt.body["receipt"]["state"], "completed");
+    };
     scenario.serve(inputs(), |client, _| {
+        fs::write(&managed, b"unreferenced recording").unwrap();
+        apply(client);
+        assert!(pinned.is_file());
+        assert!(!managed.exists());
         assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
         client.ready();
         assert_eq!(client.get(&announcement).code, 404);
@@ -1252,6 +1267,30 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
         pinned.is_file(),
         "retained recovery still uses the recording"
     );
+
+    let retained = scenario
+        .fixture
+        .0
+        .join("manifests")
+        .join(format!("{}.json", state.desired.manifest.as_str()));
+    let held = scenario.fixture.0.join("test-held-recording-manifest");
+    scenario.serve(inputs(), |client, runtime| {
+        fs::write(&managed, b"unreferenced recording").unwrap();
+        fs::rename(&retained, &held).unwrap();
+        apply(client);
+        fs::rename(&held, &retained).unwrap();
+        assert!(
+            runtime
+                .recording_cleanup_warning
+                .swap(false, Ordering::AcqRel)
+        );
+        assert!(pinned.is_file() && managed.is_file());
+
+        apply(client);
+        assert!(!runtime.recording_cleanup_warning.load(Ordering::Acquire));
+        assert!(pinned.is_file());
+        assert!(!managed.exists());
+    });
 }
 
 fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Path) {
