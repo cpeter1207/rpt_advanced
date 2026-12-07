@@ -442,6 +442,25 @@ pub(super) fn response_name(route: &Route) -> String {
     let prefix = match route.view {
         Some(View::Configuration) => "configuration-",
         Some(View::Effective) => "effective-",
+        Some(View::Status)
+            if route.path.starts_with("/status/site/")
+                && matches!(
+                    route.target,
+                    Target::Section(
+                        Kind::Radio
+                            | Kind::RxSignaling
+                            | Kind::TxSignaling
+                            | Kind::RxAudio
+                            | Kind::TxAudio
+                            | Kind::Allstarlink
+                            | Kind::Echolink
+                            | Kind::PhonePatch
+                    )
+                ) =>
+        {
+            // Site defaults do not expose the observations of a live port.
+            "status-site-"
+        }
         Some(View::Status) => "status-",
         None => "",
     };

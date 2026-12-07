@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
+    status_schema_scopes(client);
     let port = port(client);
     let station: ResourceId = port
         .trim_end_matches('/')
@@ -181,6 +182,64 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
     assert!(withdrawn.body["status"]["owner_generation"].is_null());
     assert_ne!(withdrawn.headers["etag"], selected.headers["etag"]);
     assert_eq!(client.get(&account).headers["etag"], public.headers["etag"]);
+}
+
+fn status_schema_scopes(client: &Client<'_>) {
+    let openapi = client.get("/api/v1/openapi.json");
+    assert_eq!(openapi.code, 200);
+    for (profile, site_path, port_path, observation) in [
+        ("radio", "radio/", "radio/", "receiver"),
+        ("rx-audio", "rx/audio/", "rx/audio/", "meter"),
+        ("tx-audio", "tx/audio/", "tx/audio/", "meter"),
+        ("rx-signaling", "rx/signaling/", "rx/signaling/", "receiver"),
+        (
+            "tx-signaling",
+            "tx/signaling/",
+            "tx/signaling/",
+            "transmit_key_requested",
+        ),
+        (
+            "allstarlink",
+            "protocol-defaults/allstarlink/",
+            "protocols/allstarlink/{member}/",
+            "registration",
+        ),
+        (
+            "echolink",
+            "protocol-defaults/echolink/",
+            "protocols/echolink/{member}/",
+            "registration",
+        ),
+        (
+            "phone-patch",
+            "protocol-defaults/phone-patch/",
+            "protocols/phone-patch/{member}/",
+            "registration",
+        ),
+    ] {
+        for (scope, tail, prefix) in [
+            ("site", site_path, "status-site"),
+            ("ports/{port}", port_path, "status"),
+        ] {
+            let path = format!("/status/{scope}/{tail}");
+            let href = openapi.body["paths"][&path]["get"]["responses"]["200"]["content"]
+                ["application/hal+json"]["schema"]["$ref"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing schema for {path}"));
+            assert_eq!(
+                href,
+                format!("/api/v1/schemas/{prefix}-{profile}-response/")
+            );
+            let response = client.get(href);
+            assert_eq!(response.code, 200, "{href}");
+            let fields = &response.body["properties"]["status"]["properties"];
+            assert_eq!(
+                fields["owner_generation"]["type"],
+                json!(["integer", "null"])
+            );
+            assert_eq!(fields.get(observation).is_some(), scope != "site", "{href}");
+        }
+    }
 }
 
 fn physical_audio_levels(client: &Client<'_>, runtime: &RuntimeFixture, station: ResourceId) {
