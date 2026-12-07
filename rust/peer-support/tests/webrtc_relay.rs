@@ -548,6 +548,7 @@ mod rustls_lifecycle {
         sockets: &mut Vec<Socket>,
         start: Instant,
         peer: SocketAddr,
+        mut open_data: impl FnMut(SocketAddr) -> Option<Socket>,
         mut ready: impl FnMut(&mut TurnClientRustls, Option<TurnPeerData<Vec<u8>>>) -> Option<T>,
     ) -> T {
         let deadline = Instant::now() + WAIT;
@@ -566,13 +567,13 @@ mod rustls_lifecycle {
                     assert_eq!(socket.from, sockets[0].local());
                     assert_eq!(socket.to, client.remote_addr());
                     assert_eq!(socket.transport, TCP);
-                    let connection = Socket::connect(socket.to, false);
-                    let local = connection.local();
-                    assert_ne!(local, socket.from);
+                    let connection = open_data(socket.to);
+                    let local = connection.as_ref().map(Socket::local);
+                    assert_ne!(local, Some(socket.from));
                     client
-                        .allocated_tcp_socket(id, socket, peer, Some(local), now)
+                        .allocated_tcp_socket(id, socket, peer, local, now)
                         .unwrap();
-                    sockets.push(connection);
+                    sockets.extend(connection);
                 }
                 TurnPollRet::WaitUntil(_) => {}
                 _ => panic!("TURN closed before the TCP peer exchange completed"),
@@ -652,16 +653,42 @@ mod rustls_lifecycle {
             [(TCP, relay)]
         );
 
+        // Definitive peer CONNECT success can still be followed by local refusal of
+        // the additional data socket. The authenticated control allocation survives.
+        let declined_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let declined = declined_listener.local_addr().unwrap();
+        client
+            .tcp_connect(declined, TurnTime::ZERO + start.elapsed())
+            .unwrap();
+        let mut sockets = vec![control];
+        let allocation_offered = std::cell::Cell::new(false);
+        drive_tcp_peer(
+            &mut client,
+            &mut sockets,
+            start,
+            declined,
+            |_| {
+                allocation_offered.set(true);
+                None
+            },
+            |_, _| allocation_offered.get().then_some(()),
+        );
+        assert_eq!(sockets.len(), 1);
+        assert!(matches!(
+            client.send_to(TCP, declined, b"declined", TurnTime::ZERO + start.elapsed()),
+            Err(SendError::NoTcpSocket)
+        ));
+
         client
             .tcp_connect(destination, TurnTime::ZERO + start.elapsed())
             .unwrap();
-
-        let mut sockets = vec![control];
+        let open_data = |server| Some(Socket::connect(server, false));
         drive_tcp_peer(
             &mut client,
             &mut sockets,
             start,
             destination,
+            open_data,
             |client, _| match client.poll_event()? {
                 TurnEvent::TcpConnected(address) => {
                     assert_eq!(address, destination);
@@ -688,6 +715,14 @@ mod rustls_lifecycle {
         peer_stream.read_exact(&mut received).unwrap();
         assert_eq!(&received, outgoing);
 
+        // A zero-byte stream write leaves no TLS data to transmit on the bound socket.
+        assert!(
+            client
+                .send_to(TCP, destination, b"", TurnTime::ZERO + start.elapsed())
+                .unwrap()
+                .is_none()
+        );
+
         let reply = b"return on bound TCP socket";
         peer_stream.write_all(reply).unwrap();
         let mut received = Vec::new();
@@ -696,6 +731,7 @@ mod rustls_lifecycle {
             &mut sockets,
             start,
             destination,
+            open_data,
             |_, packet| {
                 let packet = packet?;
                 assert_eq!((packet.transport, packet.peer), (TCP, destination));
