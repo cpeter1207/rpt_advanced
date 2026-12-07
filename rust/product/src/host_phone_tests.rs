@@ -202,6 +202,116 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
 }
 
 #[test]
+fn abandoned_private_account_candidate_waits_for_native_release() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WAIT_FOR: AtomicU64 = AtomicU64::new(0);
+    unsafe extern "C" fn defer_release(
+        context: *mut std::ffi::c_void,
+        attempt: u64,
+        phase: u32,
+    ) -> i32 {
+        if phase == 4
+            && WAIT_FOR
+                .compare_exchange(attempt, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return 1;
+        }
+        // Preserve the real fixture's provider phase checks for all other calls.
+        unsafe { crate::fixture::echo::PROVIDER.step.unwrap()(context, attempt, phase) }
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut provider = crate::fixture::echo::PROVIDER;
+    provider.step = Some(defer_release);
+    let mut table = crate::link::session::tests::peer_table(true, true, true);
+    table.asl_provider = &crate::fixture::asl::PROVIDER;
+    table.context = std::ptr::without_provenance_mut(1);
+    table.managed_echo_provider = Box::leak(Box::new(provider));
+    // The host retains this descriptor through every native operation.
+    let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
+
+    let initial = configuration("usb", &[]);
+    let mut host =
+        Host::fixture_start(initial, media(), services, Instant::now(), clock()).unwrap();
+    let changed = configuration("usb", &[(Kind::Echolink, "", echo_profile())]);
+    let port = ResourceScope::Port(LOCAL.parse().unwrap());
+    let account = changed
+        .runtime()
+        .registry
+        .binding(port, Kind::Echolink)
+        .unwrap()
+        .id;
+    let version = "dddddddd-dddd-4ddd-8ddd-dddddddddddd".parse().unwrap();
+    let revision = host.runtime.revision();
+    let active = host.runtime.modular_configuration().unwrap().clone();
+
+    let stage = |host: &mut Host| {
+        let ticket = host.stage_radio_plans(changed.runtime()).unwrap();
+        host.prepare_core(&ticket, changed.runtime().clone(), clock())
+            .unwrap();
+        let credentials = AccountCredentials::fixture(&[(
+            account,
+            CredentialSlot::Directory,
+            version,
+            b"fixture",
+        )]);
+        host.bind_core_credentials(&ticket, changed.runtime(), credentials)
+            .unwrap();
+        ticket
+    };
+    let abandoned = stage(&mut host);
+    let old_attempt = abandoned.attempt();
+    assert!(matches!(
+        host.stage_radio_plans(changed.runtime()),
+        Err(RuntimeError::Busy)
+    ));
+
+    WAIT_FOR.store(old_attempt.get(), Ordering::Release);
+    drop(abandoned);
+    assert_eq!(host.reap_abandoned_accounts(), Ok(false));
+    assert_eq!(
+        host.radio_preparation
+            .account_owner
+            .as_ref()
+            .unwrap()
+            .attempt,
+        old_attempt
+    );
+    assert_eq!(WAIT_FOR.load(Ordering::Acquire), 0);
+    host.pump(clock()).unwrap();
+
+    assert!(host.radio_preparation.account_owner.is_none());
+    assert_eq!(host.runtime.revision(), revision);
+    assert!(Arc::ptr_eq(
+        host.runtime.modular_configuration().unwrap(),
+        &active
+    ));
+    assert_eq!(
+        host.apply_private_accounts(old_attempt),
+        Err(RuntimeError::Rejected)
+    );
+    let replacement = stage(&mut host);
+    assert_ne!(replacement.attempt(), old_attempt);
+    assert_eq!(
+        host.radio_preparation
+            .account_owner
+            .as_ref()
+            .unwrap()
+            .attempt,
+        replacement.attempt()
+    );
+
+    drop(replacement);
+    host.pump(clock()).unwrap();
+    assert!(host.radio_preparation.account_owner.is_none());
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn account_hangup_retires_the_exact_live_call_on_the_selected_port() {
     use rpt_advanced_core::command_language::PhoneHangupTarget;
 
