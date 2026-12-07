@@ -752,6 +752,114 @@ mod cadence_tests {
         assert!(provider.prepared.iter().all(|(bytes, _)| bytes.is_empty()));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn station_playout_requires_the_current_timed_stream_and_attachment() {
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::PhoneSource;
+
+        let (io, provider) = private_phone_peer_on("1000");
+        let (account_generation, call_generation) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account_generation,
+            io.identity().call_id().unwrap(),
+            call_generation,
+            1,
+        )
+        .unwrap();
+        let activity = Arc::new(PeerSignals::for_reverse_phone(source));
+        assert!(activity.authenticate_phone());
+        let epoch = Instant::now();
+        let reply = activity.reply_target();
+        let (mut session, control) = Session::new(io, reply.clone(), epoch, 2).unwrap();
+
+        let (mut route, _station_receive) = redirected_route(&activity);
+        let clock = Arc::new(SourceClock::new(epoch));
+        clock.restart();
+        route.bind(Arc::clone(&clock));
+        let (mut station, queue) = LinkAudioQueue::new(GENERATED_FRAMES, 1)
+            .unwrap()
+            .into_endpoints();
+        route.outgoing = queue;
+        control.redirect.lock().unwrap().pending = Some(route);
+        session.step().unwrap();
+        assert!(session.public_media);
+
+        let mut queue_station = |stamp: super::super::source_clock::Stamp, sample| {
+            assert_eq!(
+                station.write(
+                    AudioSpan {
+                        stream: stamp.stream,
+                        source_start: stamp.sample,
+                        born_ns: stamp.born_ns,
+                        ..AudioSpan::default()
+                    },
+                    &[sample; GENERATED_FRAMES],
+                ),
+                0
+            );
+        };
+
+        // The first callback can precede its clock mapping. Reopening also
+        // leaves an old, timestamped span behind.
+        let unstamped = clock.advance(0);
+        assert!(unstamped.born_ns.is_none());
+        queue_station(unstamped, 0.25);
+        session.step().unwrap();
+        clock.observe();
+        let previous = clock.advance(GENERATED_FRAMES);
+        assert!(previous.born_ns.is_some());
+        clock.restart();
+        queue_station(previous, 0.5);
+        session.step().unwrap();
+
+        // Already-queued station PCM must also stop when the caller returns
+        // to the private menu before that span is read.
+        clock.advance(0);
+        clock.observe();
+        let current = clock.advance(GENERATED_FRAMES);
+        assert!(current.born_ns.is_some());
+        queue_station(current, 0.75);
+        activity.set_reverse_phone_attachment(false);
+        session.step().unwrap();
+        assert!(session.radio.is_some());
+        assert!(!session.public_media);
+        assert!(
+            provider
+                .lock()
+                .unwrap()
+                .prepared
+                .iter()
+                .all(|(bytes, _)| bytes.is_empty())
+        );
+
+        // A fresh timed span can reach the same provider after reattachment.
+        activity.set_reverse_phone_attachment(true);
+        clock.advance(0);
+        clock.observe();
+        queue_station(clock.advance(GENERATED_FRAMES), 0.125);
+        let deadline = Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            session.step().unwrap();
+            if provider
+                .lock()
+                .unwrap()
+                .prepared
+                .iter()
+                .any(|(bytes, _)| bytes.iter().any(|&sample| sample >= 8))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "fresh attached PCM was not sent");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        reply.retire();
+        assert!(!session.stop.load(Ordering::Acquire));
+        assert_eq!(session.step(), Err(Error::Hangup));
+    }
+
     #[test]
     fn retains_the_birth_of_station_audio_read_ahead_of_its_clock() {
         let clock = SourceClock::new(Instant::now());
