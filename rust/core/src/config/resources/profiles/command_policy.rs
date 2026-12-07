@@ -123,12 +123,7 @@ impl ScopedCommandPolicy {
 impl ModularCandidate<'_> {
     /// Resolve policy in the real site namespace or an existing port's inherited namespace.
     pub fn command_policy(&self, scope: ResourceScope) -> Option<ScopedCommandPolicy> {
-        let site = ResourceScope::Site(self.registry().site_id());
-        let port = match scope {
-            ResourceScope::Site(_) if scope == site => None,
-            ResourceScope::Port(id) if self.port_metadata(id).is_some() => Some(scope),
-            _ => return None,
-        };
+        let (site, port) = self.profile_scopes(scope)?;
         let mut warnings = Vec::new();
         let layers = [Some(site), port]
             .into_iter()

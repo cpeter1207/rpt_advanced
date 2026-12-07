@@ -111,12 +111,9 @@ pub struct ScopedMailboxes {
 impl ModularCandidate<'_> {
     /// Resolve complete mailbox declarations, including the site with zero ports.
     pub fn mailbox_profiles(&self, scope: ResourceScope) -> Result<ScopedMailboxes, MailboxError> {
-        let site = ResourceScope::Site(self.registry().site_id());
-        let port = match scope {
-            ResourceScope::Site(_) if scope == site => None,
-            ResourceScope::Port(id) if self.port_metadata(id).is_some() => Some(scope),
-            _ => return Err(MailboxError::MissingScope),
-        };
+        let (site, port) = self
+            .profile_scopes(scope)
+            .ok_or(MailboxError::MissingScope)?;
         let mut effective = BTreeMap::<_, PublicMailbox>::new();
         let mut accounts = BTreeSet::new();
         let mut warnings = Vec::new();

@@ -622,6 +622,20 @@ impl<'registry> ModularCandidate<'registry> {
         self.ports.get(&port)
     }
 
+    /// Resolve the registered site and optional port for a layered profile.
+    pub(super) fn profile_scopes(
+        &self,
+        scope: ResourceScope,
+    ) -> Option<(ResourceScope, Option<ResourceScope>)> {
+        let site = ResourceScope::Site(self.registry.site_id());
+        let port = match scope {
+            ResourceScope::Site(_) if scope == site => None,
+            ResourceScope::Port(id) if self.ports.contains_key(&id) => Some(scope),
+            _ => return None,
+        };
+        Some((site, port))
+    }
+
     /// Borrow a named member's staging body within core domain preparation.
     pub(super) fn member_fields(&self, id: ResourceId) -> Option<&Map<String, Value>> {
         self.staged.get(&id).map(StagedResource::fields)

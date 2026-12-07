@@ -119,7 +119,13 @@ fn command_and_mailbox_public_profiles_follow_exact_scopes_and_warn_without_priv
         } else {
             assert!(policy.warnings.is_empty());
         }
-        assert!(c.command_policy(ResourceScope::Port(id(99))).is_none());
+        for missing in [ResourceScope::Port(id(99)), ResourceScope::Site(id(2))] {
+            assert!(c.command_policy(missing).is_none());
+            assert!(matches!(
+                c.mailbox_profiles(missing),
+                Err(MailboxError::MissingScope)
+            ));
+        }
         let boxes = c.mailbox_profiles(scope);
         if !complete {
             assert!(matches!(boxes, Err(MailboxError::Incomplete(b)) if b==port_box));

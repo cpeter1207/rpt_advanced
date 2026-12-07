@@ -501,12 +501,9 @@ impl ModularCandidate<'_> {
         speech: &ResolvedSpeechSettings,
         morse: &ResolvedMorseSettings,
     ) -> Result<ScopedMessages, PublicMessageError> {
-        let site = ResourceScope::Site(self.registry().site_id());
-        let port = match scope {
-            ResourceScope::Site(_) if scope == site => None,
-            ResourceScope::Port(id) if self.port_metadata(id).is_some() => Some(scope),
-            _ => return Err(PublicMessageError::MissingScope),
-        };
+        let (site, port) = self
+            .profile_scopes(scope)
+            .ok_or(PublicMessageError::MissingScope)?;
         let mut local = BTreeMap::new();
         let mut owners = BTreeMap::<String, Vec<ResourceBinding>>::new();
         let mut warnings = Vec::new();

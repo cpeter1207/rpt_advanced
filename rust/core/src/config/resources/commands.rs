@@ -47,14 +47,10 @@ impl ModularCandidate<'_> {
         mapping: impl FnMut(&str, &Value),
     ) -> Result<ScopedCommands, LanguageError> {
         let registry = self.registry();
-        let site = ResourceScope::Site(registry.site_id());
-        let scopes = match scope {
-            ResourceScope::Site(_) if scope == site => [Some(site), None],
-            ResourceScope::Port(port) if self.port_metadata(port).is_some() => {
-                [Some(site), Some(scope)]
-            }
-            _ => return Err(LanguageError::MissingResource),
-        };
+        let (site, port) = self
+            .profile_scopes(scope)
+            .ok_or(LanguageError::MissingResource)?;
+        let scopes = [Some(site), port];
         let mut bodies = [Value::Object(Map::new()), Value::Object(Map::new())];
         let mut macro_owners = BTreeMap::new();
         let mut names = BTreeSet::new();

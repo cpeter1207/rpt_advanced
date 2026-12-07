@@ -345,12 +345,7 @@ impl ModularCandidate<'_> {
         commands: &crate::config::resources::commands::ScopedCommands,
         messages: &super::public_messages::ScopedMessages,
     ) -> Result<ScopedEquipment, EquipmentError> {
-        let site = ResourceScope::Site(self.registry().site_id());
-        let port = match scope {
-            ResourceScope::Site(_) if scope == site => None,
-            ResourceScope::Port(id) if self.port_metadata(id).is_some() => Some(scope),
-            _ => return Err(EquipmentError::Scope),
-        };
+        let (site, port) = self.profile_scopes(scope).ok_or(EquipmentError::Scope)?;
         if commands.scope != scope || messages.scope != scope {
             return Err(EquipmentError::Scope);
         }
