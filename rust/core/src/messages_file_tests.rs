@@ -352,6 +352,148 @@ fn unsupported_translation_function_restores_only_the_affected_package_form() {
 }
 
 #[test]
+fn installed_translation_repairs_an_indirect_helper_cycle_and_keeps_other_overrides() {
+    let directories = TemporaryCatalogs::new();
+    fs::write(
+        directories.package().join("fr-CA.ftl"),
+        "label-a = BALISE\nlabel-b = BALISE\nroute-label = ANCIEN\nno-links =\n    .text = { route-label }\n",
+    )
+    .unwrap();
+    fs::write(
+        directories.admin().join("fr-CA.ftl"),
+        "route-label = ACTIF { label-a }\nlabel-a = { label-b }\nlabel-b = { label-a }\nno-links =\n    .tts = Aucun lien actif\n",
+    )
+    .unwrap();
+    let (catalog, _) = MessageCatalog::load_from_catalog_dirs(
+        "fr-CA",
+        &[directories.admin()],
+        &[directories.package()],
+    )
+    .unwrap()
+    .project_locales(&"fr-CA".parse().unwrap(), &Default::default())
+    .unwrap();
+    let actual = catalog.format(&Message::NoLinks).unwrap();
+    assert_eq!(actual.text, "ACTIF BALISE");
+    assert_eq!(actual.tts, "Aucun lien actif");
+    assert_eq!(actual.morse, "NO LINKS");
+    assert!(!catalog.translation_warnings().is_empty());
+}
+
+#[test]
+fn localized_notice_cannot_conflate_independently_bound_sensor_readings() {
+    use super::{
+        CatalogError, MessageArgument, patterns::NativePattern, projection::LocalizedMessage,
+    };
+    use crate::config::BindingSource;
+    use std::collections::BTreeMap;
+    use unic_langid::LanguageIdentifier;
+
+    let english: LanguageIdentifier = "en-US".parse().unwrap();
+    let french: LanguageIdentifier = "fr-CA".parse().unwrap();
+    let patterns = |[text, tts, morse]: [&str; 3]| {
+        [("text", text), ("tts", tts), ("morse", morse)]
+            .map(|(form, input)| (form.into(), NativePattern::parse(input).unwrap()))
+            .into()
+    };
+    let sensor = |source: &str| LocalizedMessage {
+        bindings: [("reading".into(), BindingSource::Sensor(source.into()))].into(),
+        locales: [
+            (
+                english.clone(),
+                patterns(["{ $reading }", "{ $reading }", "TEMP"]),
+            ),
+            (
+                french.clone(),
+                patterns(["{ $reading }", "{ $reading }", "TEMP"]),
+            ),
+        ]
+        .into(),
+    };
+    let collision = "{ intake.text } / { exhaust.text }";
+    let mut definitions = BTreeMap::from([
+        ("intake".into(), sensor("rack-inlet")),
+        ("exhaust".into(), sensor("rack-outlet")),
+        (
+            "rack-notice".into(),
+            LocalizedMessage {
+                locales: [
+                    (
+                        english.clone(),
+                        patterns(["Rack report", "Rack report", "RACK"]),
+                    ),
+                    (
+                        french.clone(),
+                        patterns([collision, "État de la baie", "RACK"]),
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let prior = BTreeMap::from([(
+        "rack-notice".into(),
+        LocalizedMessage {
+            locales: [(
+                french.clone(),
+                patterns(["Rapport de la baie", "Rapport", "BAIE"]),
+            )]
+            .into(),
+            ..Default::default()
+        },
+    )]);
+    let installed = || MessageCatalog::from_sources("en-US", ENGLISH, None).unwrap();
+    let (catalog, bindings, rejected) = installed()
+        .project_message_sources(&french, &definitions, &Default::default(), &prior)
+        .unwrap();
+    let [rejected] = rejected.as_slice() else {
+        panic!("only the conflicting translated attribute falls back");
+    };
+    assert_eq!(
+        (
+            rejected.name.as_str(),
+            &rejected.language,
+            rejected.form.as_str(),
+            rejected.inherited
+        ),
+        ("rack-notice", &french, "text", true)
+    );
+    let notice = catalog
+        .format_named("rack-notice", &Default::default())
+        .unwrap();
+    assert_eq!(notice.text, "Rapport de la baie");
+    assert_eq!(notice.tts, "État de la baie");
+
+    for (name, source, value) in [
+        ("intake", "rack-inlet", 14.0),
+        ("exhaust", "rack-outlet", 31.0),
+    ] {
+        assert_eq!(
+            bindings[name]["reading"],
+            BindingSource::Sensor(source.into())
+        );
+        let args = BTreeMap::from([("reading".into(), MessageArgument::Number(value))]);
+        assert!(
+            catalog
+                .format_named(name, &args)
+                .unwrap()
+                .text
+                .contains(&value.to_string())
+        );
+    }
+
+    definitions
+        .get_mut("rack-notice")
+        .unwrap()
+        .locales
+        .insert(english, patterns([collision, "Rack report", "RACK"]));
+    assert!(matches!(
+        installed().project_locales(&french, &definitions),
+        Err(CatalogError::InvalidEnglish)
+    ));
+}
+
+#[test]
 fn unread_mailbox_announcements_select_plural_forms_in_each_language() {
     let directories = TemporaryCatalogs::new();
     fs::write(
