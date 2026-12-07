@@ -1,6 +1,6 @@
 //! Release opportunities use traffic time, never telemetry's transmitter hang clock.
 
-use super::{ControllerError, PreparedMedia, observation::Trace, samples};
+use super::{ControllerError, PreparedMedia, TelemetryPhase, observation::Trace, samples};
 
 /// One configured release message prepared on control, with an explicit audience.
 pub struct Tail {
@@ -69,11 +69,10 @@ impl TailPlanner {
             for item in &mut self.items {
                 if item.pending && !item.started {
                     item.tail.media.0.cancel();
-                    let outcome = item.tail.media.0.outcome();
                     item.tail.media.observe_completion(
                         trace,
                         now,
-                        outcome,
+                        TelemetryPhase::Cancelled,
                         Some("receive_resumed"),
                     );
                     item.pending = false;

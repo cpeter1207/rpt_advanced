@@ -1,20 +1,5 @@
 use super::*;
 
-#[test]
-fn occurrence_replacement_cancels_only_audio_that_has_not_begun() {
-    let pending = MessageOccurrence::default();
-    pending.cancel_pending();
-    assert!(pending.cancelled());
-    assert!(!pending.begin());
-    let playing = MessageOccurrence::default();
-    assert!(playing.begin());
-    playing.cancel_pending();
-    assert!(
-        !playing.cancelled(),
-        "new occurrences cannot cut off audible playback"
-    );
-}
-
 struct SequenceTestReader {
     samples: Vec<f32>,
     offset: usize,
@@ -475,6 +460,59 @@ fn pending_command_replies_stop_keying_when_superseded_or_past_the_polite_deadli
     }
     assert!(control.take_telemetry_observation().is_none());
     assert_eq!(control.reclaim().count(), 2);
+}
+
+#[test]
+fn a_new_transmission_cancels_the_queued_link_reply_without_losing_other_audio() {
+    use super::super::{ControllerSettings, CourtesySettings, NodeController, TelemetryPhase};
+
+    for linked in [false, true] {
+        let (mut node, mut control) = NodeController::new(
+            ControllerSettings::default(),
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        let message =
+            |sample| PreparedMedia::new_stream(sequence_reader(&[sample], false)).unwrap();
+        assert!(control.queue_prepared_status(message(0.125)));
+        assert!(control.queue_prepared_status(message(0.5).with_terminal_link_response(0)));
+        assert!(control.queue_prepared_status(message(0.25)));
+
+        let mut occupied = [0.0; 48];
+        node.process_audio(!linked, linked, &[], &mut occupied);
+        assert_eq!(occupied, [0.0; 48]);
+        let [first, confirmation, last] = std::array::from_fn(|_| {
+            let observation = control.take_telemetry_observation().unwrap();
+            assert_eq!(observation.phase, TelemetryPhase::Queued);
+            observation.id
+        });
+        assert!(control.take_telemetry_observation().is_none());
+
+        let mut after_release = vec![0.0; super::super::samples(300) as usize];
+        node.process_audio(false, false, &[], &mut after_release);
+        let audible: Vec<_> = after_release
+            .into_iter()
+            .filter(|&sample| sample != 0.0)
+            .collect();
+        assert_eq!(audible, [0.125, 0.25]);
+
+        let observations: Vec<_> = std::iter::from_fn(|| control.take_telemetry_observation())
+            .map(|observation| (observation.id, observation.phase, observation.reason))
+            .collect();
+        assert_eq!(
+            observations,
+            [
+                (first, TelemetryPhase::Started, None),
+                (first, TelemetryPhase::Finished, None),
+                (confirmation, TelemetryPhase::Cancelled, Some("cancelled")),
+                (last, TelemetryPhase::Started, None),
+                (last, TelemetryPhase::Finished, None)
+            ]
+        );
+        assert_eq!(control.reclaim().count(), 3);
+    }
 }
 
 #[test]

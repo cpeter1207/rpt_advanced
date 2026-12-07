@@ -381,16 +381,16 @@ fn configured_message_waits_out_traffic_timeout_without_leaking_receive() {
 }
 
 #[test]
-fn replaced_occurrence_cannot_publish_a_first_sample_when_control_wins_during_render() {
-    struct CancelOnRender(Arc<MessageOccurrence>);
+fn superseded_notice_releases_at_the_next_sample_when_control_cancels_during_render() {
+    struct CancelOnRender(Arc<AtomicBool>);
     impl crate::audio::PcmStreamReader for CancelOnRender {
         fn render(&mut self, output: &mut [f32]) -> crate::audio::PcmRead {
-            self.0.cancel_pending();
+            self.0.store(true, Ordering::Release);
             output[0] = 0.75;
-            crate::audio::PcmRead::FinalSamples(1)
+            crate::audio::PcmRead::Samples(1)
         }
     }
-    let occurrence = Arc::new(MessageOccurrence::default());
+    let cancelled = Arc::new(AtomicBool::new(false));
     let (mut node, mut control) = NodeController::new(
         ControllerSettings::default(),
         vec![],
@@ -401,17 +401,28 @@ fn replaced_occurrence_cannot_publish_a_first_sample_when_control_wins_during_re
     node.now = 12_000;
     assert!(
         control.queue_prepared_status(
-            PreparedMedia::new_stream(Box::new(CancelOnRender(occurrence.clone())))
+            PreparedMedia::new_stream(Box::new(CancelOnRender(cancelled.clone())))
                 .unwrap()
-                .with_occurrence(Some(occurrence))
+                .cancel_when(cancelled)
         )
     );
     let mut output = [0.0; 2];
     node.process_audio(false, false, &[], &mut output);
-    assert_eq!(output, [0.0; 2]);
+    assert_eq!(output, [0.75, 0.0]);
     let retired = control.reclaim().collect::<Vec<_>>();
     assert_eq!(retired.len(), 1);
     assert_eq!(retired[0].0.outcome(), PlaybackOutcome::Cancelled);
+    let phases: Vec<_> = std::iter::from_fn(|| control.take_telemetry_observation())
+        .map(|event| event.phase)
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            TelemetryPhase::Queued,
+            TelemetryPhase::Started,
+            TelemetryPhase::Cancelled
+        ]
+    );
 }
 
 #[test]

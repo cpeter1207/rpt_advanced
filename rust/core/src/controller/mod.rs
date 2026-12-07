@@ -35,7 +35,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-pub(crate) use telemetry::MessageOccurrence;
 pub use telemetry::{
     ActivitySnapshot, CommandWait, ControllerControl, ControllerError, MorseSettings,
     PlaybackDestination, PlaybackPolicy, PoliteBusy, PoliteDelivery, PoliteExpiry, PreparedMedia,
@@ -997,7 +996,7 @@ impl NodeController {
                 id.media.observe_completion(
                     &mut self.telemetry.trace,
                     self.now,
-                    PlaybackOutcome::Cancelled,
+                    TelemetryPhase::Cancelled,
                     Some("identifier_satisfied"),
                 );
             }
@@ -1050,7 +1049,7 @@ impl NodeController {
                             tail.observe_completion(
                                 &mut self.telemetry.trace,
                                 self.now,
-                                PlaybackOutcome::Cancelled,
+                                TelemetryPhase::Cancelled,
                                 Some("alternate_delivery"),
                             );
                             self.tails.complete(index, self.now, true);
@@ -1436,15 +1435,13 @@ impl NodeController {
                     && self.telemetry.terminal_link_morse(self.now)))
             || matches!(rendered_source, Some(Source::Identifier(index))
                 if self.now >= self.id_speech_deadline && !self.ids[index].media.0.has_output());
-        let playback = self
-            .media(rendered_source)
-            .map(|media| (&mut media.0, media.6.as_deref()));
+        let playback = self.media(rendered_source).map(|media| &mut media.0);
         let mut telemetry_sample = [0.0];
         let mut made = 0;
         let mut continuing_media = false;
         let mut first_pcm = false;
         let mut outcome = None;
-        if let Some((playback, occurrence)) = playback {
+        if let Some(playback) = playback {
             let first_output = !playback.has_output();
             let interrupt = force_morse
                 || ((receive || source_activity || (local_media.is_some() && !peer_status))
@@ -1467,12 +1464,6 @@ impl NodeController {
                 made = playback.render(interrupt, &mut telemetry_sample);
             } else {
                 playback.defer(interrupt);
-            }
-            if first_output && made != 0 && occurrence.is_some_and(|occurrence| !occurrence.begin())
-            {
-                playback.cancel();
-                telemetry_sample[0] = 0.0;
-                made = 0;
             }
             // Preparation alone does not key. Once audible, a composition owns
             // PTT through pending segment boundaries until completion or failure.

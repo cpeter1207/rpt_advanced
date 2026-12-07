@@ -235,7 +235,7 @@ fn pending_or_failed_timeout_producer_cannot_leak_traffic_or_latch_ptt() {
     }
     let state = Arc::new(AtomicU8::new(0));
     let starts = Arc::new(AtomicUsize::new(0));
-    let (mut node, _) = protected_node();
+    let (mut node, mut control) = protected_node();
     node.set_timeout_media(std::array::from_fn(|_| {
         PreparedMedia::new_stream(Box::new(Stream {
             state: state.clone(),
@@ -256,6 +256,20 @@ fn pending_or_failed_timeout_producer_cannot_leak_traffic_or_latch_ptt() {
     state.store(2, Ordering::Release);
     assert!(!node.process_audio(false, false, &[], &mut [0.0; 4800]));
     assert_eq!(starts.load(Ordering::Relaxed), 2);
+    let trace: Vec<_> = std::iter::from_fn(|| control.take_telemetry_observation())
+        .filter(|event| event.category == "timeout")
+        .map(|event| (event.phase, event.reason))
+        .collect();
+    assert_eq!(
+        trace,
+        [
+            (TelemetryPhase::Queued, None),
+            (TelemetryPhase::Started, None),
+            (TelemetryPhase::Finished, None),
+            (TelemetryPhase::Queued, None),
+            (TelemetryPhase::Failed, Some("media_source"))
+        ]
+    );
     let mut restored = [0.8; 4];
     assert!(node.process_audio(true, false, &[], &mut restored));
     assert_eq!(restored, [0.8; 4]);

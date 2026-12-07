@@ -1,6 +1,8 @@
 //! Control-prepared playback and bounded status ownership transfer.
 
-use super::observation::{self, Observations, PlaybackLabel, PlaybackTicket, Trace};
+use super::observation::{
+    self, Observations, PlaybackLabel, PlaybackTicket, TelemetryPhase, Trace,
+};
 use super::parrot::{
     CapturedParrot, ParrotAck, ParrotCapture, ParrotCaptureControl, ParrotRequest,
 };
@@ -12,7 +14,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// Settings shared by control-prepared Morse fallbacks.
@@ -119,12 +121,11 @@ pub struct PreparedMedia(
     pub(super) Option<crate::link::PeerReply>,
     pub(super) Option<Arc<AtomicBool>>,
     pub(super) Option<(u64, PoliteDelivery, bool)>,
-    pub(super) Option<Arc<MessageOccurrence>>,
+    DisplayStatus,
     pub(super) Option<PlaybackPolicy>,
     pub(super) Option<usize>,
     pub(super) Option<PlaybackTicket>,
     CommandCue,
-    DisplayStatus,
 );
 
 enum DisplayStatus {
@@ -143,29 +144,6 @@ enum CommandCue {
         queued_at: u64,
         morse_start_deadline: Option<u64>,
     },
-}
-
-/// One occurrence's race-free transition: pending (0), audible (1), or cancelled (2).
-#[derive(Default)]
-pub(crate) struct MessageOccurrence(AtomicU8);
-
-impl MessageOccurrence {
-    /// Obsolete pending audio may be cancelled; already audible playback is never replaced.
-    pub(crate) fn cancel_pending(&self) {
-        let _ = self
-            .0
-            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
-    }
-    /// Terminal cancellation is visible before and after a first-sample render.
-    pub(crate) fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 2
-    }
-    /// Claim the first audible sample, losing safely to a concurrent replacement.
-    pub(super) fn begin(&self) -> bool {
-        self.0
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,16 +172,12 @@ impl PreparedMedia {
                 .as_ref()
                 .is_none_or(|cancelled| !cancelled.load(Ordering::Acquire))
             && self
-                .6
-                .as_ref()
-                .is_none_or(|occurrence| !occurrence.cancelled())
-            && self
                 .7
                 .is_none_or(|policy| policy.destination != PlaybackDestination::Peers)
     }
 
     pub(super) fn observe_queue(&mut self, trace: &mut Trace, now: u64, category: &'static str) {
-        if self.9.is_none() && !matches!(self.11, DisplayStatus::Private) {
+        if self.9.is_none() && !matches!(self.6, DisplayStatus::Private) {
             let audience = if self.3.is_some() {
                 "originating_peer"
             } else {
@@ -219,20 +193,20 @@ impl PreparedMedia {
 
     /// Keep RF-only private voice prompts and captures out of the public status feed.
     pub(crate) fn private_telemetry(mut self) -> Self {
-        self.11 = DisplayStatus::Private;
+        self.6 = DisplayStatus::Private;
         self
     }
 
     /// Attach display-only text from a known public producer on the control owner.
     pub(crate) fn with_display_text(mut self, text: &str) -> Self {
-        if !matches!(self.11, DisplayStatus::Private) {
-            self.11 = PlaybackLabel::new(text).map_or(DisplayStatus::Unnamed, DisplayStatus::Named);
+        if !matches!(self.6, DisplayStatus::Private) {
+            self.6 = PlaybackLabel::new(text).map_or(DisplayStatus::Unnamed, DisplayStatus::Named);
         }
         self
     }
 
     pub(super) fn display_label(&self) -> Option<PlaybackLabel> {
-        match self.11 {
+        match self.6 {
             DisplayStatus::Named(label) if self.3.is_none() => Some(label),
             _ => None,
         }
@@ -242,17 +216,9 @@ impl PreparedMedia {
         &mut self,
         trace: &mut Trace,
         now: u64,
-        outcome: crate::audio::PlaybackOutcome,
+        phase: TelemetryPhase,
         reason: Option<&'static str>,
     ) {
-        use super::TelemetryPhase;
-        use crate::audio::PlaybackOutcome;
-        let phase = match outcome {
-            PlaybackOutcome::Active => return,
-            PlaybackOutcome::Succeeded => TelemetryPhase::Finished,
-            PlaybackOutcome::Failed => TelemetryPhase::Failed,
-            PlaybackOutcome::Cancelled => TelemetryPhase::Cancelled,
-        };
         if let Some(ticket) = self.9.take() {
             trace.record(
                 ticket,
@@ -272,12 +238,11 @@ impl PreparedMedia {
             None,
             None,
             None,
-            None,
+            DisplayStatus::Unnamed,
             None,
             None,
             None,
             CommandCue::None,
-            DisplayStatus::Unnamed,
         ))
     }
 
@@ -360,13 +325,6 @@ impl PreparedMedia {
         self
     }
 
-    /// Retain the scheduler's single occurrence identity through queueing and reclamation.
-    #[cfg(test)]
-    pub(crate) fn with_occurrence(mut self, occurrence: Option<Arc<MessageOccurrence>>) -> Self {
-        self.6 = occurrence;
-        self
-    }
-
     /// Select expiry once; opening streams and later deferrals never renew its budget.
     fn expire(&mut self, now: u64, allowed: bool, busy: bool, primary_ready: bool) {
         let Some((deadline, policy, selected)) = &mut self.5 else {
@@ -412,12 +370,11 @@ impl PreparedMedia {
             None,
             None,
             None,
-            None,
+            DisplayStatus::Unnamed,
             None,
             None,
             None,
             CommandCue::None,
-            DisplayStatus::Unnamed,
         )
     }
 
@@ -465,12 +422,11 @@ impl PreparedMedia {
             None,
             None,
             None,
-            None,
+            DisplayStatus::Unnamed,
             None,
             None,
             None,
             CommandCue::None,
-            DisplayStatus::Unnamed,
         ))
     }
 }
@@ -1217,10 +1173,6 @@ impl TelemetryPlanner {
             }
             let Some(media) = self.status.as_mut().filter(|media| {
                 media.0.is_finished()
-                    || media
-                        .6
-                        .as_ref()
-                        .is_some_and(|occurrence| occurrence.cancelled())
                     || media.3.as_ref().is_some_and(|peer| peer.ended())
                     || media
                         .4
@@ -1237,7 +1189,12 @@ impl TelemetryPlanner {
                 "cancelled"
             };
             media.0.cancel();
-            media.observe_completion(&mut self.trace, now, media.0.outcome(), Some(reason));
+            media.observe_completion(
+                &mut self.trace,
+                now,
+                TelemetryPhase::Cancelled,
+                Some(reason),
+            );
             if self.active == Some(Source::Status) {
                 self.active = None;
             }
@@ -1282,7 +1239,7 @@ impl TelemetryPlanner {
         media.observe_completion(
             &mut self.trace,
             now,
-            media.0.outcome(),
+            TelemetryPhase::Cancelled,
             Some("parrot_interrupted"),
         );
         let _ = self.parrot_completed.push(media);

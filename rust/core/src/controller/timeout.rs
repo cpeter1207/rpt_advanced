@@ -1,6 +1,9 @@
 //! Sample-timed traffic watchdog and producer-backed station recovery notices.
 
-use super::{NodeController, PeerReplySample, PreparedMedia, ProgramSample, PublicTelemetry};
+use super::{
+    NodeController, PeerReplySample, PreparedMedia, ProgramSample, PublicTelemetry, TelemetryPhase,
+};
+use crate::audio::PlaybackOutcome;
 
 #[derive(Default)]
 enum Phase {
@@ -109,8 +112,13 @@ impl NodeController {
                 }
                 continuing = playback.has_output() && !playback.is_finished();
                 if playback.is_finished() {
-                    let outcome = playback.outcome();
-                    media.observe_completion(&mut self.telemetry.trace, self.now, outcome, None);
+                    // These notices render without a receive interrupt after an ordinary restart.
+                    let phase = if playback.outcome() == PlaybackOutcome::Succeeded {
+                        TelemetryPhase::Finished
+                    } else {
+                        TelemetryPhase::Failed
+                    };
+                    media.observe_completion(&mut self.telemetry.trace, self.now, phase, None);
                     self.timeout.phase = if index == 0 {
                         Phase::Waiting
                     } else {
