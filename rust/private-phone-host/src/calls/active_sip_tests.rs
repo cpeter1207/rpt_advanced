@@ -29,6 +29,17 @@ fn drive(host: &PhoneHost, ticket: usize, reverse: bool) {
     }
 }
 fn sdp_request(socket: &UdpSocket, address: SocketAddr, method: &str, to: &str, body: &str) {
+    transaction_request(socket, address, method, method, to, body);
+}
+
+fn transaction_request(
+    socket: &UdpSocket,
+    address: SocketAddr,
+    method: &str,
+    branch: &str,
+    to: &str,
+    body: &str,
+) {
     let port = socket.local_addr().unwrap().port();
     let cseq = if method == "BYE" { 2 } else { 1 };
     let header = if body.is_empty() {
@@ -37,7 +48,7 @@ fn sdp_request(socket: &UdpSocket, address: SocketAddr, method: &str, to: &str, 
         "Content-Type: application/sdp\r\n"
     };
     let packet = format!(
-        "{method} sip:desk@{address} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{port};branch=z9hG4bK-policy-{method};rport\r\nMax-Forwards: 70\r\nFrom: <sip:caller@fixture.invalid>;tag=policy\r\nTo: {to}\r\nCall-ID: policy@fixture.invalid\r\nCSeq: {cseq} {method}\r\nContact: <sip:caller@127.0.0.1:{port}>\r\n{header}Content-Length: {}\r\n\r\n{body}",
+        "{method} sip:desk@{address} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{port};branch=z9hG4bK-policy-{branch};rport\r\nMax-Forwards: 70\r\nFrom: <sip:caller@fixture.invalid>;tag=policy\r\nTo: {to}\r\nCall-ID: policy@fixture.invalid\r\nCSeq: {cseq} {method}\r\nContact: <sip:caller@127.0.0.1:{port}>\r\n{header}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     socket.send_to(packet.as_bytes(), address).unwrap();
@@ -456,6 +467,111 @@ fn withdraw_sip(host: &PhoneHost, signaling: &UdpSocket, contact: SocketAddr) {
         assert!(Instant::now() < end);
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn remote_cancel_before_answer_quiesces_only_the_offered_sip_call() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "C" fn count(context: *mut c_void) -> i32 {
+        // SAFETY: Each counter outlives its synchronous callback registration.
+        unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    let signaling = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rtp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (host, contact) = register_sip(
+        &signaling,
+        [20, 40, 100],
+        Arc::new(move |call| {
+            assert!(tx.try_send(call).is_ok(), "one pending incoming call");
+        }),
+    );
+    let to = "<sip:desk@fixture.invalid>";
+    let offer = format!(
+        "v=0\r\no=t 1 1 IN IP4 127.0.0.1\r\ns=fixture\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n",
+        rtp.local_addr().unwrap().port()
+    );
+    sdp_request(&signaling, contact, "INVITE", to, &offer);
+    let call = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    let pending_answer = call.answer_permit();
+    let original = AtomicUsize::new(0);
+    let replacement = AtomicUsize::new(0);
+    let attach = |counter: &AtomicUsize| unsafe {
+        call.attach(count, std::ptr::from_ref(counter).cast_mut().cast())
+    };
+    let lease = attach(&original).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut wire = [0; 8192];
+    let mut receive = || {
+        signaling
+            .set_read_timeout(Some(
+                deadline.checked_duration_since(Instant::now()).unwrap(),
+            ))
+            .unwrap();
+        let (reply, source) = registrar::receive_register(&signaling, &mut wire).unwrap();
+        assert_eq!(source, contact);
+        assert_eq!(
+            registrar::header(&reply, "Call-ID"),
+            "policy@fixture.invalid"
+        );
+        reply
+    };
+    let provisional = receive();
+    assert!(provisional.starts_with("SIP/2.0 1"));
+    assert_eq!(registrar::header(&provisional, "CSeq"), "1 INVITE");
+    // CANCEL and the negative-final ACK use the original INVITE transaction branch.
+    transaction_request(&signaling, contact, "CANCEL", "INVITE", to, "");
+    let mut cancel_ok = false;
+    let mut final_received = false;
+    while !(cancel_ok && final_received) {
+        let reply = receive();
+        match registrar::header(&reply, "CSeq") {
+            "1 CANCEL" => {
+                assert!(reply.starts_with("SIP/2.0 200 "));
+                cancel_ok = true;
+            }
+            "1 INVITE" if reply.starts_with("SIP/2.0 1") => {}
+            "1 INVITE" => {
+                assert!(
+                    reply.starts_with("SIP/2.0 487 "),
+                    "{}",
+                    reply.lines().next().unwrap()
+                );
+                transaction_request(
+                    &signaling,
+                    contact,
+                    "ACK",
+                    "INVITE",
+                    registrar::header(&reply, "To"),
+                    "",
+                );
+                final_received = true;
+            }
+            other => panic!("unexpected cancelled transaction: {other}"),
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(4);
+    while call.live() || original.load(Ordering::Relaxed) == 0 {
+        assert!(
+            Instant::now() < end,
+            "caller cancellation did not reach the attached product owner"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(pending_answer.answer(), Err(Error::Retired));
+    assert!(matches!(attach(&replacement), Err(Error::Retired)));
+    drop(lease);
+    assert_eq!(replacement.load(Ordering::Relaxed), 0);
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7).unwrap(), 2);
+    drop(call);
+    signaling
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    withdraw_sip(&host, &signaling, contact);
 }
 
 #[test]
