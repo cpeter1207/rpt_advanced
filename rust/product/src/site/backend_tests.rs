@@ -47,7 +47,59 @@ static rptadv_{name}_descriptor_v1 table = {{
 const rptadv_{name}_descriptor_v1 *rptadv_{name}_adapter_descriptor_v1(void) {{ {variant} return &table; }}
 "#
         );
+        self.build_provider(name, &header, &source);
+    }
+
+    fn sound_chip_provider(&self, descriptor: &str, discovery: &str) -> PathBuf {
+        let header = std::env::var_os("URP_PRODUCT_INCLUDE")
+            .map_or_else(|| PathBuf::from("/usr/include"), PathBuf::from);
+        let source = format!(
+            r#"
+#include <rptadv_gpio_adapter/rptadv_gpio_adapter.h>
+#define GPIO_ABI RPTADV_GPIO_ADAPTER_ABI_VERSION
+#define DEVICE(version, found, bus, count, ...) {{ \
+    .struct_size = sizeof(struct rptadv_gpio_device_info), .abi_version = (version), \
+    .present = (found), .usb_bus = (bus), .usb_port_number_count = (count), \
+    .usb_port_numbers = {{__VA_ARGS__}} \
+}}
+static enum rptadv_gpio_result discover(struct rptadv_gpio_device_list *output) {{
+    if (output->struct_size != sizeof(*output)) return RPTADV_GPIO_INVALID_ARGUMENT;
+    *output = (struct rptadv_gpio_device_list){{
+        .struct_size = sizeof(*output),
+        .abi_version = GPIO_ABI,
+        .matching_device_count = 8,
+        .returned_device_count = 8,
+        .devices = {{
+            DEVICE(GPIO_ABI, 1, 4, 1, 2),
+            DEVICE(GPIO_ABI, 0, 8, 1, 2),
+            DEVICE(GPIO_ABI + 1, 1, 9, 1, 2),
+            DEVICE(GPIO_ABI, 1, 0, 1, 2),
+            DEVICE(GPIO_ABI, 1, 5, 0, 0),
+            DEVICE(GPIO_ABI, 1, 6, 2, 2, 0),
+            DEVICE(GPIO_ABI, 1, 2, 2, 3, 5),
+            DEVICE(GPIO_ABI, 1, 4, 1, 2),
+        }},
+    }};
+    enum rptadv_gpio_result result = RPTADV_GPIO_OK;
+    {discovery}
+    return result;
+}}
+static struct rptadv_gpio_adapter_descriptor table = {{
+    .struct_size = sizeof(table), .abi_version = GPIO_ABI,
+    .capability_name = "rptadv.cm119-hid-gpio", .device_discover = discover,
+}};
+const struct rptadv_gpio_adapter_descriptor *rptadv_gpio_adapter_descriptor(void) {{
+    {descriptor}
+    return &table;
+}}
+"#
+        );
+        self.build_provider("gpio", &header, &source)
+    }
+
+    fn build_provider(&self, name: &str, header: &Path, source: &str) -> PathBuf {
         let input = self.0.join(format!("{name}.c"));
+        let library = self.0.join(format!("librptadv_{name}_adapter.so.1"));
         fs::write(&input, source).unwrap();
         let result = Command::new("cc")
             .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])
@@ -55,7 +107,7 @@ const rptadv_{name}_descriptor_v1 *rptadv_{name}_adapter_descriptor_v1(void) {{ 
             .arg(header)
             .arg(input)
             .arg("-o")
-            .arg(self.0.join(format!("librptadv_{name}_adapter.so.1")))
+            .arg(&library)
             .output()
             .unwrap();
         assert!(
@@ -63,6 +115,7 @@ const rptadv_{name}_descriptor_v1 *rptadv_{name}_adapter_descriptor_v1(void) {{ 
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        library
     }
 }
 impl Drop for Fixture {
@@ -93,6 +146,34 @@ fn config(backend: &str, enabled: bool) -> ResolvedSiteSettings {
         }
         _ => panic!("unexpected fixture backend"),
     }
+}
+
+#[test]
+fn sound_chip_discovery_ignores_unavailable_or_incompatible_providers() {
+    let missing = Fixture::new();
+    assert!(sound_chip_devices_at(&missing.0.join("librptadv_gpio_adapter.so.1")).is_empty());
+
+    for (case, descriptor, discovery) in [
+        ("unsupported descriptor", "table.abi_version += 1;", ""),
+        ("no discovery callback", "table.device_discover = 0;", ""),
+        (
+            "USB enumeration failed",
+            "",
+            "result = RPTADV_GPIO_USB_ERROR;",
+        ),
+        ("unsupported list", "", "output->abi_version += 1;"),
+    ] {
+        let fixture = Fixture::new();
+        let library = fixture.sound_chip_provider(descriptor, discovery);
+        assert!(sound_chip_devices_at(&library).is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn sound_chip_discovery_filters_unusable_rows_and_sorts_unique_topologies() {
+    let fixture = Fixture::new();
+    let library = fixture.sound_chip_provider("", "");
+    assert_eq!(sound_chip_devices_at(&library), ["2-3.5", "4-2"]);
 }
 
 #[test]

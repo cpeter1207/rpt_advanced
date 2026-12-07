@@ -267,10 +267,14 @@ fn valid_gpio(table: &rptadv_gpio_adapter_descriptor) -> bool {
 
 /// Enumerate stable USB topology keys without taking possession of a HID endpoint.
 pub(crate) fn sound_chip_devices() -> Vec<String> {
-    // SAFETY: the fixed installed GPIO ABI supplies a compatible immutable prefix.
+    sound_chip_devices_at(Path::new("librptadv_gpio_adapter.so.1"))
+}
+
+fn sound_chip_devices_at(path: &Path) -> Vec<String> {
+    // SAFETY: the installed provider or test fixture supplies the immutable GPIO ABI.
     let Ok(provider) = (unsafe {
         Provider::<rptadv_gpio_adapter_descriptor>::open_sized(
-            Path::new("librptadv_gpio_adapter.so.1"),
+            path,
             b"rptadv_gpio_adapter_descriptor",
             std::mem::offset_of!(rptadv_gpio_adapter_descriptor, device_read_eeprom),
         )
