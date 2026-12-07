@@ -461,6 +461,79 @@ fn explicit_history_blocks_gc_until_forget_and_gc_retries_after_unlink_fault() {
     assert!(f.0.join("manifests/first.json").exists());
 }
 #[test]
+fn initializer_leaves_interrupted_custom_publications_to_their_owner() {
+    use crate::configuration_transaction::maintenance::execute_test_request;
+
+    if super::private::maintenance::fix1_keys(
+        "configuration_transaction::tests::maintenance::initializer_leaves_interrupted_custom_publications_to_their_owner",
+    ) {
+        return;
+    }
+    let (fixture, owner) = Fixture::new();
+    let mut provisioning = Some(owner);
+    let request =
+        serde_json::json!({"store_root":fixture.0, "store_uuid":STORE, "write_key_id":"example"});
+    let working = fixture.0.join("working/site/metadata.json");
+    let mut previous = None;
+    for (revision, journal) in [
+        ("c26b40c5-7b60-4f35-b737-aca9ac00fbf7", JOURNAL),
+        ("custom-save", "3f08c9e7-d5a6-4881-b210-ef9a96d59db2"),
+    ] {
+        let (manifest, bytes) = prepared(revision);
+        {
+            let store = provisioning
+                .take()
+                .unwrap_or_else(|| WorkingFiles::open(&fixture.0).unwrap());
+            let guard = store.try_edit().unwrap();
+            let tx = Transaction::new(&guard, LIMITS);
+            let admission = if previous.is_none() {
+                Admission::Provision {
+                    store: STORE.parse().unwrap(),
+                }
+            } else {
+                Admission::Save {
+                    state: tx.inspect().unwrap().digest,
+                }
+            };
+            tx.commit(
+                admission,
+                &tx.inventory().unwrap(),
+                &manifest,
+                &[(SITE.parse().unwrap(), &bytes)],
+                journal.parse().unwrap(),
+            )
+            .unwrap();
+        }
+        let selector = fixture.0.join("state.json");
+        let journal = fixture.0.join(format!("journals/{journal}.json"));
+        let selected_bytes = fs::read(&selector).unwrap();
+        let journal_bytes = fs::read(&journal).unwrap();
+        assert_eq!(
+            execute_test_request(7, &request, None),
+            Err(MaintenanceError::Conflict)
+        );
+        assert_eq!(fs::read(selector).unwrap(), selected_bytes);
+        assert_eq!(fs::read(journal).unwrap(), journal_bytes);
+        match &previous {
+            None => assert!(!working.exists()),
+            Some(expected) => assert_eq!(&fs::read(&working).unwrap(), expected),
+        }
+
+        let store = WorkingFiles::open(&fixture.0).unwrap();
+        let guard = store.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        tx.reconcile().unwrap();
+        assert_eq!(fs::read(&working).unwrap(), bytes);
+        let selected = tx.inspect().unwrap();
+        assert_eq!(selected.state.desired.revision.as_str(), revision);
+        assert!(selected.state.journal.is_none());
+        tx.record_activation(&selected, Activation::Confirmed)
+            .unwrap();
+        previous = Some(bytes);
+    }
+}
+
+#[test]
 fn restore_preflights_conflicts_and_replays_a_fresh_pending_revision() {
     // A public-only restore also needs a delivered write key before immutable preflight.
     if super::private::maintenance::fix1_keys(
