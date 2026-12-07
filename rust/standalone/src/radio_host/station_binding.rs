@@ -352,6 +352,18 @@ mod tests {
             assert_eq!(physical_refs(), 0);
             request.product = product;
             if scenario == Scenario::Dormant {
+                let prepare = ops.prepare.unwrap();
+                assert_eq!(prepare(table.context, &request, ptr::null_mut()), -1);
+                let mut rejected = ptr::dangling_mut();
+                assert_eq!(prepare(ptr::null_mut(), &request, &mut rejected), -1);
+                assert!(rejected.is_null());
+                rejected = ptr::dangling_mut();
+                assert_eq!(prepare(table.context, ptr::null(), &mut rejected), -1);
+                assert!(rejected.is_null());
+                assert_eq!(physical_refs(), 0);
+
+                // The preparation remains owned by the application that supplied it.
+                let foreign_descriptor = *product;
                 for (rejected_request, status) in [
                     (
                         abi::rptadv_station_request_v1 {
@@ -377,6 +389,13 @@ mod tests {
                     (
                         abi::rptadv_station_request_v1 {
                             candidate_identity: 0,
+                            ..request
+                        },
+                        -1,
+                    ),
+                    (
+                        abi::rptadv_station_request_v1 {
+                            product: &foreign_descriptor,
                             ..request
                         },
                         -1,
@@ -440,6 +459,13 @@ mod tests {
             let mut a = ptr::null_mut();
             let mut b = ptr::null_mut();
             let mut rejected = ptr::dangling_mut();
+            if scenario == Scenario::Dormant {
+                let open = ops.open_prepared.unwrap();
+                assert_eq!(open(table.context, first, 960, ptr::null_mut()), -1);
+                assert_eq!(open(table.context, ptr::null(), 960, &mut rejected), -1);
+                assert!(rejected.is_null());
+                rejected = ptr::dangling_mut();
+            }
             assert_ne!(
                 ops.open_prepared.unwrap()(other.descriptor().context, first, 960, &mut rejected),
                 0
@@ -461,6 +487,9 @@ mod tests {
                 0
             );
             let stage = ops.stage_update.unwrap();
+            if scenario == Scenario::Dormant {
+                assert_eq!(stage(table.context, a, ptr::null()), -1);
+            }
             assert_ne!(stage(table.context, a, second), 0);
             assert_eq!(
                 stage(table.context, a, first),
