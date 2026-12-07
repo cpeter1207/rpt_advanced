@@ -906,6 +906,19 @@ fn exercise_phone_ivr(edit_existing: bool) {
             let retry = &host.voice.sessions[&rf];
             assert!(matches!(retry.stage, Stage::Login));
             assert_eq!(retry.mailbox, None);
+
+            account_enabled.store(true, Ordering::Release);
+            radio_keypad(&mut host, &mut now, "100#1234#");
+            let no_grants = &host.voice.sessions[&rf];
+            assert_eq!(no_grants.mailbox, Some(mailbox));
+            assert!(matches!(no_grants.stage, Stage::Menu));
+            assert!(matches!(
+                host.main_voice_prompt(no_grants),
+                Prompt::Unavailable
+            ));
+            radio_keypad(&mut host, &mut now, "1#2#4#");
+            assert!(matches!(host.voice.sessions[&rf].stage, Stage::Menu));
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
             host.voice_mode(LOCAL, None, true, now.now_ms).unwrap();
         } else {
             assert!(host.retire_phone(&source));
