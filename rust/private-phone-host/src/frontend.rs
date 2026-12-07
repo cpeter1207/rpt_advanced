@@ -481,3 +481,7 @@ pub unsafe fn read(
         Ok(0)
     })
 }
+
+#[cfg(test)]
+#[path = "frontend_tests.rs"]
+mod tests;
