@@ -80,3 +80,49 @@ fn site_inhibit_does_not_block_an_addressed_peer_reply() {
     assert!(!node.keyed);
     assert!(audio.iter().all(|sample| *sample == 0.0));
 }
+
+#[test]
+fn site_inhibit_holds_a_local_notice_until_rf_and_station_monitor_can_resume() {
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    node.process_audio(false, false, &[], &mut [0.0; 12_000]);
+    assert!(control.queue_prepared_status(media(0.5, 1)));
+
+    for inhibited in [true, false] {
+        control.set_site_inhibit(inhibited);
+        let mut rf = [0.0];
+        let mut replies = [PeerReplySample::default()];
+        let keyed = node.process_audio_with_parrot(
+            false,
+            false,
+            false,
+            &[],
+            &mut rf,
+            ParrotOutput {
+                branches: None,
+                samples: &mut [0.0],
+                active: &mut false,
+                replies: Some(&mut replies),
+                regeneration: None,
+                local_media: Default::default(),
+            },
+        );
+        assert_eq!(keyed, !inhibited);
+        if inhibited {
+            assert_eq!(rf, [0.0]);
+            assert!(replies[0].broadcast.is_none());
+        } else {
+            assert_eq!(rf, [0.5]);
+            assert!(matches!(
+                replies[0].broadcast,
+                Some(PublicTelemetry::StationMonitor(pcm)) if pcm == 0.5
+            ));
+        }
+    }
+    assert_eq!(control.reclaim().count(), 1);
+}

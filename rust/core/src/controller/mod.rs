@@ -1677,7 +1677,7 @@ impl NodeController {
                         None
                     } else if policy.is_some_and(|p| p.destination != PlaybackDestination::Local) {
                         Some(PublicTelemetry::Peers(telemetry_sample[0] * gain))
-                    } else if local_output && regeneration.is_none() && !inhibited {
+                    } else if regeneration.is_none() {
                         Some(PublicTelemetry::StationMonitor(telemetry))
                     } else {
                         None
