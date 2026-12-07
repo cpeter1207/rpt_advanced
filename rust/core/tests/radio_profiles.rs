@@ -1681,6 +1681,9 @@ fn parallel_control_preserves_saved_backends_and_projects_the_selected_device_an
         ParallelOutput::{High, Low, PushToTalk, Unassigned},
         SignalSource,
     };
+    use rpt_advanced_core::config::{
+        OutputSettings, ResolvedSiteSettings, SiteBackend, SiteEndpoint,
+    };
     let memory = json!({"frequency":146.94,"mode":"FM",
         "offset":{"enabled":false,"direction":"plus","frequency":0},
         "tx_ctcss":{"enabled":false,"frequency":100},
@@ -1745,7 +1748,7 @@ fn parallel_control_preserves_saved_backends_and_projects_the_selected_device_an
                 ),
             ],
             |c| {
-                let profiles = c.resolve_radio_profiles().unwrap();
+                let mut profiles = c.resolve_radio_profiles().unwrap();
                 let local = &profiles.local(id(3)).unwrap().configuration;
                 assert_eq!(local["backend"], "parallel");
                 assert_eq!(local["parallel"]["model"], model);
@@ -1777,6 +1780,57 @@ fn parallel_control_preserves_saved_backends_and_projects_the_selected_device_an
                 assert_eq!(dto["memories"][0]["state"]["channel"], channel);
                 if model == "16-channel" {
                     assert_eq!(dto["memories"][1]["state"]["channel"], 1);
+                }
+                let site = ResourceScope::Site(id(1));
+                let occupied = expected
+                    .iter()
+                    .position(|mode| *mode != Unassigned)
+                    .unwrap()
+                    + 2;
+                let free = expected
+                    .iter()
+                    .position(|mode| *mode == Unassigned)
+                    .unwrap()
+                    + 2;
+                for (pin, allowed) in [(occupied, false), (free, true)] {
+                    let endpoint = SiteEndpoint {
+                        backend: SiteBackend::Parallel,
+                        device: device.into(),
+                        channel: pin.to_string(),
+                    };
+                    let mut acquisition = std::collections::BTreeMap::from([(
+                        site,
+                        ResolvedSiteSettings {
+                            outputs: vec![OutputSettings {
+                                name: "relay".into(),
+                                enabled: true,
+                                endpoint: Some(endpoint.clone()),
+                                interface: None,
+                                active_high: true,
+                                startup_on: true,
+                                safe_on: false,
+                                pulse_ms: 100,
+                            }],
+                            ..Default::default()
+                        },
+                    )]);
+                    let result = profiles.borrow_equipment_pins(
+                        &mut acquisition,
+                        &Default::default(),
+                        |a, b| a == b,
+                    );
+                    let output = &acquisition[&site].outputs[0];
+                    if allowed {
+                        result.unwrap();
+                        let bound = output.interface.as_ref().unwrap();
+                        assert_eq!(bound.port, id(2));
+                        assert_eq!(bound.property, format!("/parallel/pins/{pin}"));
+                        assert!(output.endpoint.is_none());
+                    } else {
+                        assert!(result.is_err());
+                        assert_eq!(output.endpoint.as_ref(), Some(&endpoint));
+                        assert!(output.interface.is_none());
+                    }
                 }
             },
         );
@@ -3145,6 +3199,10 @@ fn c2_only_the_inheriting_port_projects_its_signaling_pin_onto_the_interface() {
 
 #[test]
 fn dedicated_serial_bindings_preserve_dte_names_and_fall_back_on_wrong_pin_direction() {
+    use rpt_advanced_core::config::{
+        InputSettings, ResolvedSiteSettings, SiteBackend, SiteEndpoint,
+    };
+
     with_port(
         &[
             (
@@ -3169,7 +3227,7 @@ fn dedicated_serial_bindings_preserve_dte_names_and_fall_back_on_wrong_pin_direc
             ),
         ],
         |candidate| {
-            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let mut profiles = candidate.resolve_radio_profiles().unwrap();
             let radio = profiles.port(id(2)).unwrap();
             let carrier = &radio.signals.rx.squelch.binding;
             assert_eq!(carrier.serial_pins().collect::<Vec<_>>(), ["DSR", "CTS"]);
@@ -3183,6 +3241,34 @@ fn dedicated_serial_bindings_preserve_dte_names_and_fall_back_on_wrong_pin_direc
                 w.warning,
                 rpt_advanced_core::config::resources::ResourceWarning::InvalidValue("pin")
             )));
+
+            let site = ResourceScope::Site(id(1));
+            let input = InputSettings {
+                name: "contact".into(),
+                enabled: true,
+                endpoint: Some(SiteEndpoint {
+                    backend: SiteBackend::Serial,
+                    device: "/dev/serial/by-id/site-relay".into(),
+                    channel: "DCD".into(),
+                }),
+                interface: None,
+                active_high: true,
+                debounce_ms: 20,
+                dtmf_id: None,
+                on_active: vec![],
+                on_inactive: vec![],
+            };
+            let mut acquisition = std::collections::BTreeMap::from([(
+                site,
+                ResolvedSiteSettings {
+                    inputs: vec![input.clone()],
+                    ..Default::default()
+                },
+            )]);
+            profiles
+                .borrow_equipment_pins(&mut acquisition, &Default::default(), |a, b| a == b)
+                .unwrap();
+            assert_eq!(acquisition[&site].inputs, [input]);
         },
     );
 }
@@ -3405,9 +3491,10 @@ fn shared_sound_chip_contacts_can_only_borrow_free_input_pins() {
     };
     use std::collections::BTreeMap;
 
-    for (gpio, rx, contacts) in [
+    for (gpio, rx, tx, contacts) in [
         (
             json!({"wiring_profile":"dudeusb","pins":{"1":"out0","4":"out1"},"clip_led_pin":4}),
+            json!({}),
             json!({}),
             &[
                 ("1", None),
@@ -3418,8 +3505,17 @@ fn shared_sound_chip_contacts_can_only_borrow_free_input_pins() {
         ),
         (
             json!({"wiring_profile":"sphusb"}),
-            json!({"ctcss":{"source":"radio_interface_gpio","pin":[2],"enabled":true}}),
-            &[("2", None), ("1", Some("/gpio/pins/1"))][..],
+            json!({
+                "squelch":{"source":"radio_interface_gpio","pin":[3]},
+                "ctcss":{"source":"radio_interface_gpio","pin":[2],"enabled":true}
+            }),
+            json!({"ptt":{"source":"radio_interface_gpio","pin":[4]}}),
+            &[
+                ("2", None),
+                ("3", None),
+                ("4", None),
+                ("1", Some("/gpio/pins/1")),
+            ][..],
         ),
     ] {
         with_port(
@@ -3430,6 +3526,7 @@ fn shared_sound_chip_contacts_can_only_borrow_free_input_pins() {
                     Some(json!({"audio":{"device_identifier":"fixture-radio"},"gpio":gpio})),
                 ),
                 (true, Kind::RxSignaling, Some(rx)),
+                (true, Kind::TxSignaling, Some(tx)),
             ],
             |candidate| {
                 let mut radio = candidate.resolve_radio_profiles().unwrap();
@@ -3545,6 +3642,24 @@ fn equipment_cannot_reassign_an_active_external_encoder_output() {
                         .borrow_equipment_pins(&mut acquisition, &Default::default(), |a, b| a == b)
                         .is_err()
                 );
+                if encoder == "ctcss" {
+                    let site = ResourceScope::Site(id(1));
+                    acquisition.get_mut(&site).unwrap().outputs[0].endpoint = Some(SiteEndpoint {
+                        backend: SiteBackend::Parallel,
+                        device: "/dev/parport7".into(),
+                        channel: "5".into(),
+                    });
+                    radio
+                        .borrow_equipment_pins(&mut acquisition, &Default::default(), |a, b| a == b)
+                        .unwrap();
+                    let output = &acquisition[&site].outputs[0];
+                    let bound = output.interface.as_ref().unwrap();
+                    assert_eq!(
+                        (bound.port, bound.property.as_str()),
+                        (id(2), "/parallel/pins/5")
+                    );
+                    assert!(output.endpoint.is_none());
+                }
             },
         );
     }

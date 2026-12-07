@@ -1,7 +1,7 @@
 //! Reuse an active radio's physical bank for site equipment on that device.
 use super::{
-    AudioBackend, GpioMode, ParallelInput, ParallelOutput, ResolvedRadioProfiles, SignalBinding,
-    SignalSource, claims,
+    AudioBackend, GpioMode, ParallelInput, ParallelOutput, ResolvedRadioProfiles, SignalSource,
+    claims,
 };
 use crate::config::{
     ResolvedSiteSettings, SiteBackend, SiteEndpoint,
@@ -130,18 +130,12 @@ impl ResolvedRadioProfiles {
         let section = match endpoint.backend {
             SiteBackend::Cm119 => {
                 let gpio = &mut profile.settings.interface.gpio;
-                let rx = &profile.settings.signals.rx;
-                let uses = |b: &SignalBinding| {
-                    b.source == SignalSource::SoundChipGpio && b.pins.contains(&index)
-                };
                 if profile.settings.interface.audio.backend != AudioBackend::SoundChip {
                     return Ok(None);
                 }
+                // Fixed carrier, decoder and PTT pins are outside the ordinary mask.
                 if !gpio.wiring_profile.ordinary_pin(index)
                     || gpio.clip_led_pin == Some(index)
-                    || rx.squelch.enabled && uses(&rx.squelch.binding)
-                    || rx.ctcss.enabled && uses(&rx.ctcss.binding)
-                    || uses(&tx.ptt)
                     || encoder_uses_pin(SignalSource::SoundChipGpio)
                 {
                     return Err(EquipmentPinConflict);
