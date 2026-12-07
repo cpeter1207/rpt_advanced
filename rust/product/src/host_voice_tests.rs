@@ -91,7 +91,9 @@ fn exercise_phone_ivr(edit_existing: bool) {
         .unwrap(),
     );
     let shutdown = AtomicBool::new(false);
+    let account_enabled = AtomicBool::new(true);
     let voice_allowed = AtomicBool::new(true);
+    let announcements_allowed = AtomicBool::new(true);
     thread::scope(|scope| {
         scope.spawn(|| {
             while !shutdown.load(Ordering::Acquire) {
@@ -105,23 +107,26 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 let result = match request["op"].as_str().unwrap() {
                     "authority" => {
                         assert_eq!(request["id"], OWNER);
-                        let mut grants =
-                            vec![json!({"permission":"announcement_management","port":LOCAL})];
+                        let mut grants = Vec::new();
+                        if announcements_allowed.load(Ordering::Acquire) {
+                            grants.push(json!({"permission":"announcement_management","port":LOCAL}));
+                        }
                         if voice_allowed.load(Ordering::Acquire) {
                             grants.push(json!({"permission":"voice_messaging"}));
                         }
                         json!({
                             "account_id":OWNER, "username":"operator", "managed":true,
-                            "enabled":true, "effective_grants":grants
+                            "enabled":account_enabled.load(Ordering::Acquire), "effective_grants":grants
                         })
                     }
                     "policy-edit" => {
-                        voice_allowed.store(
-                            request["value"]["grants"]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .any(|grant| grant["permission"] == "voice_messaging"),
+                        let grants = request["value"]["grants"].as_array().unwrap();
+                        let permits = |permission: &str| {
+                            grants.iter().any(|grant| grant["permission"] == permission)
+                        };
+                        voice_allowed.store(permits("voice_messaging"), Ordering::Release);
+                        announcements_allowed.store(
+                            permits("announcement_management"),
                             Ordering::Release,
                         );
                         json!({})
@@ -225,6 +230,10 @@ fn exercise_phone_ivr(edit_existing: bool) {
             credentials,
         )
         .unwrap();
+        assert_eq!(
+            host.voice_mode(LOCAL, None, false, now.now_ms),
+            Err(RuntimeError::Unavailable)
+        );
         let access = Arc::new(access);
         host.install_voice_services(Arc::clone(&store), Some(Arc::clone(&access)));
         let (published, announcements) = mpsc::channel();
@@ -323,6 +332,21 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert!(!exited.pending());
             assert!(!host.voice.sessions.contains_key(&key));
             assert!(!reply.phone_media_allowed());
+
+            access
+                .fixture_policy_edit(json!([{"permission":"voice_messaging"}]))
+                .unwrap();
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+            keypad(&mut host, &source, &mut now, "4#");
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
+            assert!(announcements.try_recv().is_err());
+            access
+                .fixture_policy_edit(json!([
+                    {"permission":"voice_messaging"},
+                    {"permission":"announcement_management"}
+                ]))
+                .unwrap();
             host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
                 .unwrap();
 
@@ -827,7 +851,10 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 Stage::Announcement
             ));
             access
-                .fixture_policy_edit(json!([{"permission":"voice_messaging"}]))
+                .fixture_policy_edit(json!([
+                    {"permission":"voice_messaging"},
+                    {"permission":"announcement_management"}
+                ]))
                 .unwrap();
             host.pump_voice(now);
             assert!(matches!(host.voice.sessions[&key].stage, Stage::Review(_)));
@@ -836,7 +863,9 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 access.authority_revision()
             );
 
-            access.fixture_policy_edit(json!([])).unwrap();
+            access
+                .fixture_policy_edit(json!([{"permission":"announcement_management"}]))
+                .unwrap();
             host.pump_voice(now);
             assert!(!host.voice.sessions.contains_key(&key));
             assert!(!prompt.pending());
@@ -851,9 +880,36 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 host.voice.sessions[&rf].authority_revision,
                 access.authority_revision()
             );
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+            keypad(&mut host, &source, &mut now, "1#2#4#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Announcement
+            ));
+            assert!(!reply.phone_media_allowed());
+            keypad(&mut host, &source, &mut now, "*0#1#2#");
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
+
+            account_enabled.store(false, Ordering::Release);
+            // A command can arrive before the next account reconciliation turn.
+            keypad(&mut host, &source, &mut now, "3#");
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
+            assert!(host.voice.sessions[&key].followup.is_some());
+            assert!(!reply.phone_media_allowed());
+            access.fixture_policy_edit(json!([])).unwrap();
+            host.pump_voice(now);
+            assert!(host.phone_reply(&source).is_none());
+            assert!(!host.voice.sessions.contains_key(&rf));
+            host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+            radio_keypad(&mut host, &mut now, "100#1234#");
+            let retry = &host.voice.sessions[&rf];
+            assert!(matches!(retry.stage, Stage::Login));
+            assert_eq!(retry.mailbox, None);
             host.voice_mode(LOCAL, None, true, now.now_ms).unwrap();
+        } else {
+            assert!(host.retire_phone(&source));
         }
-        assert!(host.retire_phone(&source));
         assert!(!host.voice.sessions.contains_key(&key));
         assert!(!prompt.pending());
         assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
