@@ -138,6 +138,33 @@ impl Leg {
     }
 }
 
+#[test]
+fn relay_requires_both_socket_addresses_and_both_credentials() {
+    let local = "127.0.0.1:51000".parse().unwrap();
+    let server = "127.0.0.1:3478".parse().unwrap();
+    for (local, server, username, password) in [
+        ("127.0.0.1:0".parse().unwrap(), server, "relay", "test"),
+        (local, "127.0.0.1:0".parse().unwrap(), "relay", "test"),
+        ("0.0.0.0:51000".parse().unwrap(), server, "relay", "test"),
+        (local, "[::]:3478".parse().unwrap(), "relay", "test"),
+        (local, server, "", "test"),
+        (local, server, "relay", ""),
+    ] {
+        assert_eq!(
+            Relay::new(
+                local,
+                server,
+                RelayTransport::Udp,
+                username,
+                password,
+                Instant::now()
+            )
+            .err(),
+            Some(RelayError::Configuration)
+        );
+    }
+}
+
 fn exercise(directory: &Path, name: &str, address: &str, transport: RelayTransport) {
     let server = address.parse().unwrap();
     let credentials =
@@ -220,6 +247,27 @@ fn exercise(directory: &Path, name: &str, address: &str, transport: RelayTranspo
         Err(RelayError::Route)
     ));
     outgoing.source = relay;
+    outgoing.proto = Protocol::Tcp;
+    assert!(matches!(
+        leg.relay.send(&outgoing, Instant::now()),
+        Err(RelayError::Route)
+    ));
+    let oversized = Transmit {
+        proto: Protocol::Udp,
+        source: relay,
+        destination: peer_addr,
+        contents: vec![0; 4097].into(),
+    };
+    assert!(matches!(
+        leg.relay.send(&oversized, Instant::now()),
+        Err(RelayError::TooLarge)
+    ));
+    assert!(matches!(
+        leg.relay.receive(&[0; 17_000], Instant::now()),
+        Err(RelayError::TooLarge)
+    ));
+    assert!(leg.relay.receive(&[], Instant::now()).unwrap().is_none());
+    outgoing.proto = Protocol::Udp;
     assert!(matches!(
         leg.relay.send(&outgoing, Instant::now()).unwrap(),
         RelaySend::AwaitingPermission
