@@ -140,18 +140,59 @@ impl Leg {
 
 fn exercise(directory: &Path, name: &str, address: &str, transport: RelayTransport) {
     let server = address.parse().unwrap();
-    let socket = Socket::connect(server, matches!(&transport, RelayTransport::Udp));
     let credentials =
         std::fs::read_to_string(directory.join(format!("{name}.credentials"))).unwrap();
     let mut credentials = credentials.lines();
-    let now = Instant::now();
+    let username = credentials.next().unwrap();
+    let password = credentials.next().unwrap();
+    if matches!(&transport, RelayTransport::Udp) {
+        let now = Instant::now();
+        let mut pending_socket = Socket::connect(server, true);
+        let mut pending = Relay::new(
+            pending_socket.local(),
+            server,
+            RelayTransport::Udp,
+            username,
+            password,
+            now,
+        )
+        .unwrap();
+        let RelayOutput::Network(allocate) = pending.poll(now).unwrap() else {
+            panic!("TURN allocation did not send its first request");
+        };
+        pending_socket.write(&allocate);
+        let mut reply = [0; 8192];
+        let deadline = Instant::now() + WAIT;
+        let count = loop {
+            if let Some(count) = pending_socket.read(&mut reply) {
+                break count;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "TURN allocation received no challenge"
+            );
+        };
+        pending.close(Instant::now());
+        assert!(
+            pending
+                .receive(&reply[..count], Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            pending.poll(Instant::now()).unwrap(),
+            RelayOutput::Closed
+        ));
+    }
+
+    let socket = Socket::connect(server, matches!(&transport, RelayTransport::Udp));
     let relay = Relay::new(
         socket.local(),
         server,
         transport,
-        credentials.next().unwrap(),
-        credentials.next().unwrap(),
-        now,
+        username,
+        password,
+        Instant::now(),
     )
     .unwrap();
     let mut leg = Leg {
@@ -889,7 +930,7 @@ async fn wait_for_secure_pair(caller: &mut UdpDriver, remote: &mut UdpDriver) {
         }
     })
     .await
-    .expect("relayed ICE and DTLS");
+    .expect("ICE nomination and DTLS");
 }
 
 #[test]
@@ -958,7 +999,87 @@ fn turn_tls_read_shutdown_retires_the_authenticated_relay_only_driver() {
         });
 }
 
-async fn verify_relay_rtp(
+#[test]
+#[ignore = "requires the loopback-only coturn fixture"]
+fn turn_tls_retirement_preserves_an_established_direct_media_route() {
+    let directory = fixture_directory();
+    let issuer = CertificateDer::from(std::fs::read(directory.join("ca.der")).unwrap());
+    let credentials = std::fs::read_to_string(directory.join("tls.credentials")).unwrap();
+    let mut credentials = credentials.lines();
+    let username = credentials.next().unwrap();
+    let password = credentials.next().unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let now = Instant::now();
+            let mut caller = webrtc::transport(now);
+            let mut change = caller.sdp_api();
+            let media = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+            let (offer, pending) = change.apply().unwrap();
+            let (remote, answer) = webrtc::accept_offer(now, offer).unwrap();
+            caller.sdp_api().accept_answer(pending, answer).unwrap();
+            let opus = caller.codec_config().params()[0].pt();
+            let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+            let mut caller = UdpDriver::new(caller, bind().await.unwrap()).unwrap();
+            let mut remote = UdpDriver::new(remote, bind().await.unwrap()).unwrap();
+            let direct = caller.candidate().to_owned();
+            caller.add_remote_candidate(remote.candidate()).unwrap();
+            remote.add_remote_candidate(&direct).unwrap();
+            wait_for_secure_pair(&mut caller, &mut remote).await;
+            let source = verify_peer_rtp(&mut caller, &mut remote, media, opus, 9, 9_600).await;
+
+            let connect = || tokio::net::TcpStream::connect("127.0.0.1:5349");
+            let tls = || RelayTransport::tls("localhost".into(), issuer.clone()).unwrap();
+            let stream = connect().await.unwrap().into_std().unwrap();
+            let shutdown = stream.try_clone().unwrap();
+            caller
+                .add_relay(
+                    RelaySocket::Tcp(tokio::net::TcpStream::from_std(stream).unwrap()),
+                    tls(),
+                    username,
+                    password,
+                    Instant::now() + WAIT,
+                )
+                .await
+                .unwrap();
+            let installed = caller.relay_candidate().unwrap().to_owned();
+
+            let duplicate = caller
+                .add_relay(
+                    RelaySocket::Tcp(connect().await.unwrap()),
+                    tls(),
+                    username,
+                    password,
+                    Instant::now() + WAIT,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(duplicate.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(caller.relay_candidate(), Some(installed.as_str()));
+
+            shutdown.shutdown(std::net::Shutdown::Read).unwrap();
+            drop(shutdown);
+            tokio::time::timeout(WAIT, async {
+                while caller.relay_candidate().is_some() {
+                    if let Ok(event) = tokio::time::timeout(TICK, caller.next_event()).await {
+                        event.unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("read shutdown retires the TURN leg");
+            assert_eq!(caller.candidate(), direct);
+            assert!(caller.connection_state().secure_connected());
+            assert_eq!(
+                verify_peer_rtp(&mut caller, &mut remote, media, opus, 10, 10_560).await,
+                source
+            );
+        });
+}
+
+async fn verify_peer_rtp(
     caller: &mut UdpDriver,
     remote: &mut UdpDriver,
     media: webrtc::Mid,
@@ -992,7 +1113,7 @@ async fn verify_relay_rtp(
         }
     })
     .await
-    .expect("RTP reached the peer through both allocations");
+    .expect("protected RTP reached the peer");
     source
 }
 
@@ -1026,7 +1147,7 @@ fn driver_exchanges_ice_dtls_and_rtp_using_only_relays() {
             remote.add_remote_candidate(caller.candidate()).unwrap();
 
             wait_for_secure_pair(&mut caller, &mut remote).await;
-            let source = verify_relay_rtp(&mut caller, &mut remote, media, opus, 9, 9_600).await;
+            let source = verify_peer_rtp(&mut caller, &mut remote, media, opus, 9, 9_600).await;
 
             if leg == "tls" {
                 let old_caller = caller.candidate().to_owned();
@@ -1052,7 +1173,7 @@ fn driver_exchanges_ice_dtls_and_rtp_using_only_relays() {
                 remote.add_remote_candidate(caller.candidate()).unwrap();
                 wait_for_secure_pair(&mut caller, &mut remote).await;
                 assert_eq!(
-                    verify_relay_rtp(&mut caller, &mut remote, media, opus, 10, 10_560).await,
+                    verify_peer_rtp(&mut caller, &mut remote, media, opus, 10, 10_560).await,
                     source
                 );
             }
