@@ -235,9 +235,6 @@ impl Drop for IaxServer {
     }
 }
 
-fn load_server_descriptor(client: &IaxClient) -> Result<ServerDescriptor, IaxError> {
-    Ok(client.0.server)
-}
 pub struct IaxPeer {
     _owner: IaxClient,
     api: ClientDescriptor,

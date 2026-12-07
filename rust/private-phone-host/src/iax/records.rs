@@ -190,8 +190,7 @@ impl IaxServer {
         local_nodes: &[String],
         accounts: &[ProviderAccount<'_>],
     ) -> Result<Self, IaxError> {
-        let api = super::load_server_descriptor(client)?;
-        check_account_support(&api)?;
+        let api = client.0.server;
         let address = address.to_string();
         let nodes = local_nodes.join(",");
         let handle = with_accounts(accounts, |records| {
@@ -224,10 +223,7 @@ impl IaxServer {
     ///
     /// This operation is not a multi-listener/product reload transaction.
     pub fn configure_accounts(&mut self, accounts: &[ProviderAccount<'_>]) -> Result<(), IaxError> {
-        let configure = self
-            .api
-            .configure_accounts
-            .ok_or(IaxError::IncompatibleAdapter)?;
+        let configure = self.api.configure_accounts.unwrap();
         with_accounts(accounts, |records| {
             // SAFETY: the provider copies every span before returning.
             status(unsafe { configure(self.handle.as_ptr(), records.as_ptr(), records.len()) })
@@ -241,10 +237,7 @@ impl IaxServer {
         &mut self,
         request: &RegistrationRequest<'_>,
     ) -> Result<RegistrationReceipt, IaxError> {
-        let register = self
-            .api
-            .register_account
-            .ok_or(IaxError::IncompatibleAdapter)?;
+        let register = self.api.register_account.unwrap();
         let options = abi::rptadv_iax2_registration_options_v1 {
             struct_size: size_of::<abi::rptadv_iax2_registration_options_v1>() as u32,
             abi_version: 1,
@@ -279,10 +272,7 @@ impl IaxServer {
         &mut self,
         request: &DialRequest<'_>,
     ) -> Result<ProviderCall, IaxError> {
-        let dial = self
-            .api
-            .dial_provider_account
-            .ok_or(IaxError::IncompatibleAdapter)?;
+        let dial = self.api.dial_provider_account.unwrap();
         let options = request.options();
         let mut receipt = empty_call_receipt();
         let mut handle = ptr::null_mut();
@@ -333,10 +323,7 @@ impl IaxServer {
         provider_accept: ProviderAccept,
         context: *mut std::ffi::c_void,
     ) -> Result<bool, IaxError> {
-        let poll = self
-            .api
-            .poll_accounts
-            .ok_or(IaxError::IncompatibleAdapter)?;
+        let poll = self.api.poll_accounts.unwrap();
         match unsafe {
             poll(
                 self.handle.as_ptr(),
@@ -397,18 +384,6 @@ pub(super) fn account_record(
         authentication_timeout_ms: account.authentication_timeout_ms,
         reserved: 0,
     }
-}
-
-/// Require the complete provider-account capability before binding any listener.
-fn check_account_support(api: &super::ServerDescriptor) -> Result<(), IaxError> {
-    if api.configure_accounts.is_none()
-        || api.register_account.is_none()
-        || api.poll_accounts.is_none()
-        || api.dial_provider_account.is_none()
-    {
-        return Err(IaxError::IncompatibleAdapter);
-    }
-    Ok(())
 }
 
 /// Preserve useful non-secret provider failures instead of treating all failures alike.
@@ -488,3 +463,7 @@ pub(crate) fn call_receipt(
         remote: endpoint(receipt.remote)?.ok_or(IaxError::Operation)?,
     })
 }
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod tests;
