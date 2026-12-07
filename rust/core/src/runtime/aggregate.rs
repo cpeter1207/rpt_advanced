@@ -2171,15 +2171,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         let port = self
             .modular_configuration()
             .and_then(|config| config.protocols.port(slot.parse().ok()?));
-        let display = port
-            .map(|p| {
-                if p.metadata.name.is_empty() {
-                    p.key.as_str()
-                } else {
-                    &p.metadata.name
-                }
-            })
-            .unwrap_or(endpoint);
+        let display = port.map_or(endpoint, |p| p.metadata.name.as_str());
         (slot.to_owned(), display.to_owned(), false)
     }
     fn link_notice_protocol(echo: Option<(&str, &str)>) -> crate::link::ProtocolId {

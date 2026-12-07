@@ -425,7 +425,7 @@ impl ModularCandidate<'_> {
                         name: key.as_str(),
                         fields: base,
                     };
-                    if definition.calibration().is_none() && sparse.contains_key("calibration") {
+                    if sparse.contains_key("calibration") && definition.calibration().is_none() {
                         normalize::warn(&mut result.warnings, *binding, "calibration");
                         sparse.remove("calibration");
                         match inherited.get("calibration") {
@@ -639,12 +639,7 @@ impl ModularCandidate<'_> {
                             .find(|v| *v > poll)
                             .unwrap_or_else(|| 5000.max(poll + 1))
                     };
-                    // Layer validation already retains the last valid calibration.
-                    let calibration = def.calibration().unwrap_or_else(|| {
-                        normalize::warn(&mut result.warnings, *binding, "calibration");
-                        enabled = false;
-                        Calibration::None
-                    });
+                    let calibration = def.calibration().ok_or_else(|| def.fail())?;
                     let label = def.text("label");
                     if !label.is_empty() {
                         result.labels.insert(
