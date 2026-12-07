@@ -174,6 +174,7 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
         client.get(account_status).body["status"]["registration"]["permanent_links_paused"],
         true
     );
+    physical_transmit_readback(client, runtime, station);
     physical_audio_levels(client, runtime, station);
     read_sections(false);
     runtime.observed.lock().unwrap().owners.remove(&station);
@@ -182,6 +183,52 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
     assert!(withdrawn.body["status"]["owner_generation"].is_null());
     assert_ne!(withdrawn.headers["etag"], selected.headers["etag"]);
     assert_eq!(client.get(&account).headers["etag"], public.headers["etag"]);
+}
+
+fn physical_transmit_readback(client: &Client<'_>, runtime: &RuntimeFixture, station: ResourceId) {
+    use crate::{
+        management::live::{Domain, Port},
+        radio_feedback::PhysicalTransmit,
+    };
+
+    let path = format!("/api/v1/status/snapshot/?port={station}&topics=radio");
+    let radio = format!("/status/ports/{station}/radio");
+    for (at_ms, readback, quality) in [
+        (110, Some(false), "valid"),
+        (120, None, "unavailable"),
+        (130, Some(true), "valid"),
+    ] {
+        runtime.observed.lock().unwrap().domain = Arc::new(Domain {
+            ports: BTreeMap::from([(
+                station,
+                Port {
+                    transmit_key_requested: Some(true),
+                    physical_transmit: Some(PhysicalTransmit {
+                        at_ms,
+                        rendered: Some(true),
+                        serviced: Some(true),
+                        observed: readback,
+                    }),
+                    ..Port::default()
+                },
+            )]),
+            ..Domain::default()
+        });
+        let stamp = at_ms.to_string();
+        assert!(wait_for(client, &path, |body| {
+            body.pointer(&radio)
+                .is_some_and(|row| row["feedback"]["monotonic_ms"] == stamp)
+        }));
+        let snapshot = client.get(&path).body;
+        let row = snapshot.pointer(&radio).unwrap();
+        let feedback = &row["feedback"];
+        assert_eq!(row["transmit_key_requested"], true);
+        assert_eq!(feedback["rendered_ptt"], true);
+        assert_eq!(feedback["serviced_ptt"], true);
+        assert_eq!(row.get("physical_ptt"), Some(&json!(readback)));
+        assert_eq!(feedback.get("observed_ptt"), Some(&json!(readback)));
+        assert_eq!(feedback["quality"], quality);
+    }
 }
 
 fn status_schema_scopes(client: &Client<'_>) {

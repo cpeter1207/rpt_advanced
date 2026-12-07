@@ -2087,6 +2087,31 @@ fn poll(client: &Client<'_>, fixture: &Fixture, rt: &RuntimeFixture) {
     ] {
         assert_eq!(client.get(path).code, 200);
     }
+    let site = "/api/v1/status/site/";
+    let radio = "/api/v1/status/site/radio/";
+    let initial = client.get(site);
+    let section = client.get(radio);
+    assert_eq!(initial.code, 200);
+    assert_eq!(section.code, 200);
+    assert!(initial.body["status"].get("resources").is_none());
+    assert!(section.body["status"].get("resources").is_none());
+
+    let sample = crate::management::resources::ResourceSampler::default()
+        .poll(1000, || None)
+        .unwrap();
+    let expected = serde_json::to_value(&sample).unwrap();
+    rt.observed.lock().unwrap().domain = Arc::new(crate::management::live::Domain {
+        site_resources: Some(Arc::new(sample)),
+        ..Default::default()
+    });
+    let sampled = client.get(site);
+    assert_eq!(sampled.code, 200);
+    assert_eq!(sampled.body["status"]["resources"], expected);
+    assert_ne!(sampled.headers["etag"], initial.headers["etag"]);
+    let unchanged = client.get(radio);
+    assert_eq!(unchanged.code, 200);
+    assert!(unchanged.body["status"].get("resources").is_none());
+    assert_eq!(unchanged.headers["etag"], section.headers["etag"]);
     assert_eq!(count(), before, "status reads rebuilt domain profiles");
     let file = "working/site/metadata.json";
     let original = fs::read(fixture.0.join(file)).unwrap();

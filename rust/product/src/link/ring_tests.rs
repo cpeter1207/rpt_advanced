@@ -298,6 +298,129 @@ fn local_scalar_playout_excludes_samples_accepted_before_carrier_opened() {
 }
 
 #[test]
+fn isolation_during_native_render_discards_the_entire_peer_block() {
+    use rpt_advanced_core::link::MediaIsolation;
+    use std::{
+        cell::Cell,
+        sync::mpsc::{Receiver, SyncSender, sync_channel},
+        thread,
+        time::Duration,
+    };
+
+    struct RenderCut {
+        remaining: usize,
+        timed: bool,
+        observed_audio: bool,
+        ready: SyncSender<()>,
+        isolated: Receiver<()>,
+    }
+    thread_local! {
+        static CUT: Cell<Option<RenderCut>> = const { Cell::new(None) };
+    }
+
+    fn at_boundary(code: i32, timed: bool, real: bool) -> i32 {
+        if code != 0 {
+            return code;
+        }
+        if let Some(mut cut) = CUT.take() {
+            if cut.timed != timed {
+                return -1;
+            }
+            cut.observed_audio |= real;
+            cut.remaining -= 1;
+            if cut.remaining != 0 {
+                CUT.set(Some(cut));
+            } else if !cut.observed_audio
+                || cut.ready.send(()).is_err()
+                || cut.isolated.recv_timeout(Duration::from_secs(3)).is_err()
+            {
+                return -1;
+            }
+        }
+        0
+    }
+
+    unsafe extern "C" fn timed(
+        ring: *mut ffi::rpcr3_ring,
+        sample: *mut f32,
+        timing: *mut ffi::rpcr3_timed_sample_v1,
+    ) -> i32 {
+        // SAFETY: forward the live native ring and the original writable outputs.
+        let code = unsafe {
+            ((*ffi::rpcr3_descriptor())
+                .ring_consumer_render_sample_timed
+                .unwrap())(ring, sample, timing)
+        };
+        at_boundary(code, true, code == 0 && unsafe { (*sample).abs() > 0.001 })
+    }
+
+    unsafe extern "C" fn bulk(
+        ring: *mut ffi::rpcr3_ring,
+        samples: *mut f32,
+        frames: u64,
+        real: *mut u64,
+    ) -> i32 {
+        // SAFETY: the unique ring consumer lends writable output storage to the real provider.
+        let code = unsafe {
+            ((*ffi::rpcr3_descriptor()).ring_consumer_render.unwrap())(ring, samples, frames, real)
+        };
+        at_boundary(code, false, code == 0 && unsafe { *real != 0 })
+    }
+
+    // SAFETY: retain the released descriptor and every unmodified callback until both drops.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_consumer_render_sample_timed = Some(timed);
+    api.ring_consumer_render = Some(bulk);
+    for first_block in [true, false] {
+        let (mut producer, mut consumer) =
+            unsafe { InboundRing::from_descriptor(8000, InboundPolicy::Peer, &api) }.unwrap();
+        let isolation = Arc::new(MediaIsolation::default());
+        producer
+            .signals()
+            .reply_target()
+            .bind_media_isolation(Arc::clone(&isolation));
+        // A completed programme cut starts a fresh, admitted media epoch.
+        drop(isolation.hold().unwrap());
+        assert_eq!(producer.write_tagged(&[0.25; 2048], 7, 0, &[]), Ok(2048));
+        let mut pcm = [0.0; 960];
+        if !first_block {
+            assert!(consumer.render(&mut pcm).unwrap() > 0);
+        }
+        assert_eq!(consumer.fresh(), !first_block);
+
+        let (ready, native_rendered) = sync_channel(1);
+        let (isolated, admitted_cut) = sync_channel(1);
+        let (release, rendered) = sync_channel(1);
+        thread::scope(|scope| {
+            let control_isolation = Arc::clone(&isolation);
+            let control = scope.spawn(move || {
+                native_rendered
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                let _claim = control_isolation.hold().unwrap();
+                isolated.send(()).unwrap();
+                rendered.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            // In the timed path, keep rendering real audio until the last sample of this block.
+            CUT.set(Some(RenderCut {
+                remaining: if first_block { pcm.len() } else { 1 },
+                timed: first_block,
+                observed_audio: false,
+                ready,
+                isolated: admitted_cut,
+            }));
+            let result = consumer.render(&mut pcm);
+            let cut_was_applied = CUT.take().is_none() && isolation.epoch() & 1 != 0;
+            release.send(()).unwrap();
+            control.join().unwrap();
+            assert!(cut_was_applied);
+            assert_eq!(result, Ok(0));
+            assert_eq!(pcm, [0.0; 960]);
+        });
+    }
+}
+
+#[test]
 fn untimed_local_ring_stays_muted_on_carrier_transition() {
     // SAFETY: the released descriptor is process-lifetime immutable.
     let mut api = unsafe { *ffi::rpcr3_descriptor() };
