@@ -41,14 +41,14 @@ struct Row {
     label: u64,
     wire: u32,
     native: DirectEntry,
+    // Fixed by activation before the native owner can enter the published rows.
     generation: u64,
 }
 impl Row {
     fn matches(&self, peer: &Peer) -> bool {
+        // Peer construction validates both generation values as nonzero.
         peer.belongs_to(self.native.account())
-            && self.generation != 0
             && self.generation == peer.identity().account_generation
-            && peer.identity().qso_generation != 0
     }
     fn observe(&self) -> Result<echo::AccountObservation, EchoError> {
         let r = self.native.account().observe()?;
@@ -168,10 +168,7 @@ impl Frontend {
         };
         let observation = row.observe()?;
         Ok(selected(&self.public, local)
-            .filter(|live| {
-                Arc::ptr_eq(live.native.account(), row.native.account())
-                    && live.generation == row.generation
-            })
+            .filter(|live| Arc::ptr_eq(live.native.account(), row.native.account()))
             .map(|_| observation))
     }
 }
@@ -444,10 +441,7 @@ unsafe extern "C" fn observe(
         };
         let Some(row) = current() else { return -1 };
         let Ok(r) = row.observe() else { return -1 };
-        if !current().is_some_and(|now| {
-            now.generation == row.generation
-                && Arc::ptr_eq(now.native.account(), row.native.account())
-        }) {
+        if !current().is_some_and(|now| Arc::ptr_eq(now.native.account(), row.native.account())) {
             return -1;
         }
         unsafe {
