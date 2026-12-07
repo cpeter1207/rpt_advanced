@@ -237,6 +237,8 @@ mod tests {
             };
             if let Measurement::Unavailable { quantity } = record.measurement {
                 assert_eq!(record.measurement.quantity(), quantity);
+            } else if matches!(record.measurement, Measurement::NoiseFloor { .. }) {
+                assert_eq!(record.measurement.quantity(), Quantity::NoiseFloor);
             }
             let bytes = record.encode().unwrap();
             assert_eq!(ReceiverQuality::decode(&bytes), Some(record));
