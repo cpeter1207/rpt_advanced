@@ -357,7 +357,7 @@ impl<'a> SelectedBudget<'a> {
                 Err(MaintenanceError::Conflict)
             };
         }
-        self.total = self
+        let total = self
             .total
             .checked_add(bytes.len() as u64)
             .ok_or(MaintenanceError::Limits)?;
@@ -365,11 +365,12 @@ impl<'a> SelectedBudget<'a> {
         if self.files.len().saturating_add(2) > self.limits.max_paths
             || path.len() > self.limits.max_path_bytes
             || bytes.len() as u64 > self.limits.max_file_bytes
-            || self.total > self.limits.max_total_bytes
+            || total > self.limits.max_total_bytes
         {
             return Err(MaintenanceError::Limits);
         }
         self.files.insert(path, bytes);
+        self.total = total;
         Ok(())
     }
 
@@ -1712,4 +1713,64 @@ fn rotated_index(
     let bytes = serde_json::to_vec(&serde_json::json!({"format_version":1,"records":output}))
         .map_err(|_| invalid)?;
     Ok(rptadv_peer_support::sealed_records::SecretBytes::new(bytes))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn refused_paths_leave_the_selected_generation_budget_available_for_retry() {
+        let limits = CaptureLimits {
+            max_paths: 3,
+            max_path_bytes: 32,
+            max_file_bytes: 4,
+            max_total_bytes: 8,
+        };
+        let mut budget = SelectedBudget::from_backups(limits, []).unwrap();
+        let object = "objects/site/first.json";
+        assert_eq!(budget.add(object.into(), b"same"), Ok(()));
+        assert_eq!(budget.add(object.into(), b"same"), Ok(()));
+        assert_eq!(
+            budget.add(object.into(), b"edit"),
+            Err(MaintenanceError::Conflict)
+        );
+        assert_eq!(budget.selector_limit(), 4);
+
+        for (path, bytes) in [
+            ("objects/site/an-overlong-artifact-path.json", &b"new"[..]),
+            ("manifests/large.json", &b"extra"[..]),
+        ] {
+            assert_eq!(
+                budget.add(path.into(), bytes),
+                Err(MaintenanceError::Limits)
+            );
+            assert_eq!(budget.selector_limit(), 4);
+        }
+        let manifest = "manifests/current.json";
+        assert_eq!(budget.add(manifest.into(), b"new"), Ok(()));
+        assert_eq!(budget.selector_limit(), 1);
+        assert_eq!(
+            budget.add("manifests/extra.json".into(), b"x"),
+            Err(MaintenanceError::Limits)
+        );
+        assert_eq!(budget.selector_limit(), 1);
+        assert_eq!(budget.files.len(), 2);
+
+        let mut bytes = SelectedBudget::from_backups(
+            CaptureLimits {
+                max_total_bytes: 7,
+                ..limits
+            },
+            [],
+        )
+        .unwrap();
+        assert_eq!(bytes.add(object.into(), b"same"), Ok(()));
+        assert_eq!(
+            bytes.add(manifest.into(), b"full"),
+            Err(MaintenanceError::Limits)
+        );
+        assert_eq!(bytes.add(manifest.into(), b"fit"), Ok(()));
+        assert_eq!(bytes.selector_limit(), 0);
+    }
 }
