@@ -434,6 +434,57 @@ fn empty_sources_are_skipped_and_receiver_and_peer_courtesy_are_owned() {
 }
 
 #[test]
+fn empty_telemetry_keeps_the_playable_recurring_member_scheduled() {
+    for (kind, on_release, playable) in [
+        (
+            ResourceKind::Identifier,
+            false,
+            json!({"timing":{"interval_ms":1},"regardless_of_activity":true,"morse":{"text":"ID"}}),
+        ),
+        (ResourceKind::Tail, true, json!({"morse":{"text":"TAIL"}})),
+    ] {
+        let config = configuration(
+            &[(PORT, "radio")],
+            &[
+                (PORT, ResourceKind::Radio, "", json!({"duplex_mode":"full"})),
+                (
+                    PORT,
+                    ResourceKind::TxSignaling,
+                    "",
+                    json!({"ptt":{"timing":{"hang_ms":0}}}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::RxSignaling,
+                    "",
+                    json!({"timing":{"kerchunk_max_ms":0}}),
+                ),
+                (PORT, kind, "empty", json!({})),
+                (PORT, kind, "ready", playable),
+            ],
+        );
+        let mut registered = Vec::new();
+        let (mut station, mut control) = config
+            .prepare_station_controller(PORT.parse().unwrap(), 7, |_, name, _| {
+                registered.push(name.to_owned());
+                Ok(registered.len() - 1)
+            })
+            .unwrap();
+        assert_eq!(registered, ["ready"], "{kind:?}");
+
+        if on_release {
+            station.process_audio(true, false, &[], &mut [0.25; 960]);
+            assert!(control.take_message_request().is_none());
+        }
+        station.process_audio(false, false, &[], &mut [0.0; 960]);
+        let request = control.take_message_request().expect("playable member");
+        assert_eq!(request.content_index, Some(0), "{kind:?}");
+        assert_eq!(request.attempt.generation, 7);
+        assert!(control.take_message_request().is_none());
+    }
+}
+
+#[test]
 fn prepared_station_requests_the_courtesy_for_the_released_source() {
     let courtesy = |key, body| (PORT, ResourceKind::Courtesy, key, body);
     let config = configuration(

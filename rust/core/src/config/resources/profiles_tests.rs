@@ -134,6 +134,65 @@ fn normalized_locals_keep_valid_siblings_and_omit_authored_secrets() {
 }
 
 #[test]
+fn permanent_group_name_fallback_preserves_the_port_route_priority() {
+    let key = PortKey::new("club");
+    let bounded = "A".repeat(63);
+    let overlong = format!("{bounded}B");
+    for (name, local_name) in [
+        ("   ", None),
+        (overlong.as_str(), None),
+        (bounded.as_str(), Some(bounded.as_str())),
+    ] {
+        let fixture = crate::capture::Fixture::new(
+            &[(FIRST, "radio")],
+            &[
+                (
+                    SITE,
+                    ResourceKind::PermanentGroup,
+                    "club",
+                    json!({
+                        "group_name":"Club net", "remote_node":["4000","4001"]
+                    }),
+                ),
+                (
+                    FIRST,
+                    ResourceKind::PermanentGroup,
+                    "club",
+                    json!({
+                        "group_name":name, "remote_node":["4001","4000"]
+                    }),
+                ),
+            ],
+        );
+        let candidate = fixture.candidate();
+        let groups = candidate
+            .permanent_groups(port(FIRST), &Default::default())
+            .unwrap();
+        let (binding, group) = &groups.effective[&key];
+        assert_eq!(binding.scope, port(FIRST));
+        assert_eq!(group.remote_nodes, ["4001", "4000"]);
+        assert_eq!(group.group_name.as_deref(), local_name.or(Some("Club net")));
+        assert_eq!(
+            groups.local[&binding.id]
+                .get("group_name")
+                .and_then(Value::as_str),
+            local_name
+        );
+        if local_name.is_some() {
+            assert!(groups.warnings.is_empty());
+        } else {
+            assert_eq!(
+                groups.warnings,
+                [CandidateWarning {
+                    resource: *binding,
+                    warning: super::super::ResourceWarning::InvalidValue("group_name"),
+                }]
+            );
+        }
+    }
+}
+
+#[test]
 fn allstarlink_static_nodes_normalize_complete_local_tables() {
     let default = section(
         1,
