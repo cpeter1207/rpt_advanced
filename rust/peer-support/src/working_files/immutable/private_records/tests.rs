@@ -112,6 +112,30 @@ fn explicit_provision_keeps_prepared_private_artifacts_separate_from_the_pointer
         )
         .unwrap();
     assert_eq!(opened.plaintext().expose_bytes(), PAYLOAD);
+
+    let replica = fixture.root.join("replica");
+    directory(&replica);
+    let destination =
+        crate::working_files::WorkingFiles::provision(&replica, scope().store_uuid()).unwrap();
+    let destination_guard = destination.try_edit().unwrap();
+    assert_eq!(
+        destination_guard
+            .prepare_authenticated_private_parent(OTHER_UUID.parse().unwrap(), &opened),
+        Err(CaptureError::UnsafePath)
+    );
+    assert!(!replica.join("private").join(RECORD_UUID).exists());
+    destination_guard
+        .prepare_authenticated_private_parent(scope().store_uuid(), &opened)
+        .unwrap();
+    for expected in [InstallOutcome::Created, InstallOutcome::Reused] {
+        let copy = destination_guard
+            .install_authenticated_private_record(&opened, ARTIFACT)
+            .unwrap();
+        assert_eq!(copy.outcome(), expected);
+        assert_eq!(copy.identity(), receipt.identity());
+        assert_eq!(copy.sha256(), receipt.sha256());
+    }
+    assert!(destination_guard.read_state(100).unwrap().is_none());
 }
 
 #[test]
@@ -306,14 +330,35 @@ fn enforces_limits_and_checks_digest_and_envelope_before_loading_key() {
             load_test_key,
         )
         .unwrap();
-    assert!(
-        PreparedPrivateRecord::seal(
-            &key(),
-            &scope(),
-            &SecretBytes::new(PAYLOAD.to_vec()),
+    let next = PreparedPrivateRecord::seal(
+        &key(),
+        &scope(),
+        &SecretBytes::new(PAYLOAD.to_vec()),
+        sealed_exact,
+    )
+    .unwrap();
+    assert_eq!(
+        OpenedPrivateRecord::from_witness(
+            next.identity(),
+            initial.sha256(),
+            next.sealed_bytes(),
             sealed_exact,
         )
-        .is_ok()
+        .unwrap_err(),
+        PrivateRecordError::Read(ReadError::DigestMismatch)
+    );
+    assert_eq!(
+        OpenedPrivateRecord::from_witness(
+            identity,
+            initial.sha256(),
+            &document,
+            SealedLimits {
+                max_document_bytes: document.len() - 1,
+                ..sealed_exact
+            },
+        )
+        .unwrap_err(),
+        PrivateRecordError::Sealed(SealedError::SizeLimit)
     );
 
     for limits in [
