@@ -802,6 +802,58 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_native_codec_orders_leave_the_retained_pcmu_listener_usable() {
+        let library = Path::new("librptadviax2.so.2");
+        let client = crate::iax::tests::selected_client(library, 1);
+        let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = reserved.local_addr().unwrap();
+        let local = account(1, address.port().try_into().unwrap());
+        let order = |codec: &str| {
+            CodecOrders::from([(
+                local.wire,
+                BTreeMap::from([("".into(), Arc::from([codec.to_owned()]))]),
+            )])
+        };
+        let incumbent = number(1);
+        let mut listeners = Listeners::default();
+        listeners.prepare(None, incumbent, &[local]).unwrap();
+        drop(reserved);
+        listeners.apply(incumbent, &client, |_| Ok(())).unwrap();
+        listeners.publish(incumbent).unwrap();
+        listeners.finish(incumbent).unwrap();
+
+        for (ticket, codec) in [(2, "opus"), (3, "slin@48000")] {
+            let ticket = number(ticket);
+            listeners
+                .prepare_with_codecs(Some(incumbent), ticket, &[local], order(codec))
+                .unwrap();
+            assert_eq!(
+                listeners.apply(ticket, &client, |_| panic!("the listener is already bound")),
+                Err(IaxError::Codec),
+                "the retained PCMU-only catalog cannot supply {codec}"
+            );
+            assert_eq!(listeners.authority(local.port, local.wire), Some(local));
+            listeners.reverse(ticket).unwrap();
+            assert_eq!(listeners.basis(), Some(incumbent));
+            assert!(UdpSocket::bind(address).is_err());
+        }
+        // Both peers of this ordinary loopback call use the native PCMU-only catalog.
+        check_wire(&mut listeners, client.clone(), local, None);
+
+        let next = number(4);
+        listeners
+            .prepare_with_codecs(Some(incumbent), next, &[local], order("ulaw"))
+            .unwrap();
+        listeners
+            .apply(next, &client, |_| panic!("the listener is already bound"))
+            .unwrap();
+        listeners.publish(next).unwrap();
+        listeners.finish(next).unwrap();
+        assert_eq!(listeners.basis(), Some(next));
+        check_wire(&mut listeners, client, local, None);
+    }
+
+    #[test]
     fn static_peer_order_selects_slin48_and_site_order_falls_back_to_opus() {
         let client = IaxClient::load(Path::new("librptadviax2.so.2")).unwrap();
         let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
