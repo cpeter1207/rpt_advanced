@@ -578,6 +578,46 @@ fn explicit_provisioning_and_guarded_pointer_replace_preserve_unexpected_data() 
 }
 
 #[test]
+fn complete_inventory_counts_directories_and_full_relative_paths() {
+    use inventory::CatalogEntry;
+
+    let fixture = Fixture::new();
+    let leaf = "ports/radio.json";
+    directory(&fixture.path("ports"));
+    write(&fixture.path(leaf), b"{}");
+    let store = fixture.open();
+    let guard = store.try_edit().unwrap();
+    let catalog = |path: &Path| match path.to_str()? {
+        "ports" => Some(CatalogEntry::Directory),
+        "ports/radio.json" => Some(CatalogEntry::File),
+        _ => None,
+    };
+    let exact = CaptureLimits {
+        max_paths: 2,
+        max_path_bytes: leaf.len(),
+        ..LIMITS
+    };
+    for bounds in [
+        CaptureLimits {
+            max_paths: 1,
+            ..exact
+        },
+        CaptureLimits {
+            max_path_bytes: leaf.len() - 1,
+            ..exact
+        },
+    ] {
+        assert_eq!(
+            guard.inventory(bounds, catalog).unwrap_err(),
+            CaptureError::Limits
+        );
+    }
+    let snapshot = guard.inventory(exact, catalog).unwrap();
+    assert_eq!(snapshot.directories().unwrap(), &[PathBuf::from("ports")]);
+    assert_eq!(snapshot.file(Path::new(leaf)), Some(b"{}".as_slice()));
+}
+
+#[test]
 fn immutable_inventory_and_removal_respect_caller_bounds() {
     use super::immutable::{ArtifactLimits, InstallError, maintenance::ArtifactPath};
 
@@ -648,17 +688,35 @@ fn immutable_inventory_and_removal_respect_caller_bounds() {
         .capture_artifact(ArtifactPath::parse(&object).unwrap(), artifact_bounds)
         .unwrap();
     assert_eq!(captured.bytes(), provisioned);
-    assert!(matches!(
+    assert_eq!(captured.path().relative(), object);
+    let short = ArtifactLimits {
+        max_path_bytes: object.len() - 1,
+        ..artifact_bounds
+    };
+    assert_eq!(
+        guard.check_artifact_copy(&object, provisioned, short),
+        Err(InstallError::Store(CaptureError::Limits))
+    );
+    let archived = b"{\"name\":\"previous-profile\"}";
+    assert_eq!(
+        guard.check_artifact_copy(&object, archived, artifact_bounds),
+        Err(InstallError::Conflict)
+    );
+    assert_eq!(
         guard.remove_artifact_checked(
             &lease,
             &object,
-            captured.sha256(),
-            ArtifactLimits {
-                max_path_bytes: object.len() - 1,
-                ..artifact_bounds
-            },
-            || panic!("over-budget removal must stop before rechecking the selection"),
+            &super::immutable::artifact_sha256(archived),
+            artifact_bounds,
+            || panic!("stale digest reached the removal recheck"),
         ),
+        Err(InstallError::Conflict)
+    );
+    assert_eq!(fs::read(fixture.root.join(&object)).unwrap(), provisioned);
+    assert!(matches!(
+        guard.remove_artifact_checked(&lease, &object, captured.sha256(), short, || panic!(
+            "over-budget removal must stop before rechecking the selection"
+        ),),
         Err(InstallError::Limits)
     ));
     assert_eq!(guard.discover_artifacts(bounds).unwrap(), expected);
