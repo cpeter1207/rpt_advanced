@@ -514,6 +514,40 @@ mod tests {
     }
 
     #[test]
+    fn evicts_old_records_to_keep_the_entry_budget() {
+        let dir = Scratch::new();
+        let cache = DiskCache::new(dir.0.join("cache"));
+        fs::create_dir(&cache.root).unwrap();
+        let entry_path = |index| cache.root.join(format!("{index:064x}.opus"));
+        for index in 0..=MAX_ENTRIES {
+            let entry = File::create(entry_path(index)).unwrap();
+            entry.set_len(1).unwrap();
+            if index < 2 {
+                let modified =
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(index as u64);
+                entry
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+            }
+        }
+
+        let incoming = key(&dir.0.join("voice.sherpa.onnx"), 100, "new recording");
+        cache.store(incoming, &clip(&[0.3]));
+        assert!(!entry_path(0).exists());
+        assert!(!entry_path(1).exists());
+        assert!(entry_path(2).is_file());
+        assert!(cache.get(incoming).is_some());
+        assert_eq!(
+            fs::read_dir(&cache.root)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "opus"))
+                .count(),
+            MAX_ENTRIES
+        );
+    }
+
+    #[test]
     fn evicts_old_records_to_keep_the_total_file_budget() {
         let dir = Scratch::new();
         let root = dir.0.join("cache");

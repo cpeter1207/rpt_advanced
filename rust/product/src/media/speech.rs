@@ -297,13 +297,18 @@ impl SpeechCache {
             entries.samples -= prior.samples.len();
         }
         while entries.samples + clip.samples.len() > MAX_SAMPLES {
-            let Some((oldest, _)) = entries.pcm.iter().min_by_key(|(_, (_, order))| *order) else {
-                break;
-            };
-            let oldest = *oldest;
-            if let Some((previous, _)) = entries.pcm.remove(&oldest) {
-                entries.samples -= previous.samples.len();
-            }
+            // The new clip fits by itself, so the excess comes from resident clips.
+            let oldest = *entries
+                .pcm
+                .iter()
+                .min_by_key(|(_, (_, order))| *order)
+                .expect("positive cached samples require a resident clip")
+                .0;
+            let (previous, _) = entries
+                .pcm
+                .remove(&oldest)
+                .expect("the selected clip stays present under the cache lock");
+            entries.samples -= previous.samples.len();
         }
         entries.use_order = entries.use_order.saturating_add(1);
         let order = entries.use_order;

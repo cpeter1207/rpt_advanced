@@ -124,6 +124,13 @@ fn speech_cache_rejects_unusable_clips_and_keeps_recent_pcm_within_its_budget() 
     assert_eq!(cache.lookup(first, now).unwrap().samples, short.samples);
     assert!(cache.lookup(third, now).is_some());
     assert!(cache.lookup(last, now).is_some());
+
+    let almost_full = stable("longer recording");
+    cache.insert(almost_full, clip(MAX_SAMPLES - 1));
+    let entries = cache.entries.lock().unwrap();
+    assert_eq!(entries.samples, MAX_SAMPLES - 1);
+    assert_eq!(entries.pcm.len(), 1);
+    assert!(entries.pcm.contains_key(&almost_full));
 }
 
 #[test]
