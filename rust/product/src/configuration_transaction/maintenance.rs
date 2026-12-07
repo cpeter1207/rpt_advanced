@@ -1693,38 +1693,20 @@ fn rotated_index(
     opened: &OpenedPrivateRecord,
     replacements: &BTreeMap<String, PrivateReference>,
 ) -> Result<rptadv_peer_support::sealed_records::SecretBytes, MaintenanceError> {
-    use rptadv_json::{BorrowedChildren, decode_borrowed};
+    #[derive(serde::Deserialize)]
+    struct IndexRows {
+        records: Vec<(serde_json::Value, serde_json::Value)>,
+    }
+
     let invalid = MaintenanceError::InvalidGraph;
-    let root = decode_borrowed(opened.plaintext().expose_bytes()).map_err(|_| invalid)?;
-    let BorrowedChildren::Object(fields) = root.children else {
-        return Err(invalid);
-    };
-    let Some(records) = fields.get("records") else {
-        return Err(invalid);
-    };
-    let BorrowedChildren::Array(rows) = &records.children else {
-        return Err(invalid);
-    };
-    let mut output = Vec::new();
-    for row in rows {
-        let BorrowedChildren::Array(pair) = &row.children else {
-            return Err(invalid);
-        };
-        let [owner, reference] = pair.as_slice() else {
-            return Err(invalid);
-        };
-        let BorrowedChildren::Object(fields) = &reference.children else {
-            return Err(invalid);
-        };
-        let text = |name: &str| {
-            serde_json::from_str::<String>(fields.get(name).ok_or(invalid)?.raw())
-                .map_err(|_| invalid)
-        };
-        let record = text("record")?;
-        let version = text("version")?;
-        let path = format!("private/{record}/{version}.sealed.json");
-        let reference = replacements.get(&path).ok_or(invalid)?;
-        let owner = rptadv_json::decode_value(owner.raw().as_bytes()).map_err(|_| invalid)?;
+    // Capture has already authenticated the index and its named owners. Keep the
+    // row order and use the manifest's reference decoder and path convention.
+    let index: IndexRows =
+        serde_json::from_slice(opened.plaintext().expose_bytes()).map_err(|_| invalid)?;
+    let mut output = Vec::with_capacity(index.records.len());
+    for (owner, reference) in index.records {
+        let reference = PrivateReference::decode(&reference).map_err(|_| invalid)?;
+        let reference = replacements.get(&private_path(reference)).ok_or(invalid)?;
         output.push(serde_json::json!([owner, reference.encode()]));
     }
     let bytes = serde_json::to_vec(&serde_json::json!({"format_version":1,"records":output}))
