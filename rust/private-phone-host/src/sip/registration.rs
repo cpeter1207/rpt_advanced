@@ -652,13 +652,31 @@ mod tests {
 
     #[test]
     fn unanswered_withdrawal_leaves_native_owner_until_shutdown_completes() {
-        let provider = provider();
+        use super::{Command, Error, Reactor, calls, mailbox, mpsc};
+        use std::sync::Arc;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sender, receiver) = mailbox::channel(1);
+        let (incoming, _receipts) = mpsc::sync_channel(8);
+        let mut reactor = Reactor::new(
+            provider(),
+            calls::Client::new(sender.clone()),
+            incoming,
+            Arc::new(crate::sip::codec::load_catalog().unwrap()),
+        );
         let registrar = socket();
         registrar
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
-        let mut registration = Entry::new(&provider, route(&registrar, 3, 7)).unwrap();
-        registration.activate(Instant::now()).unwrap();
+        let initial_route = route(&registrar, 3, 7);
+        let id = initial_route.account.account_id().to_string();
+        reactor.apply(vec![initial_route]).unwrap();
+        runtime.block_on(reactor.service());
+        let incumbent = reactor.active[&id].clone();
+        let mut registration = incumbent.borrow_mut();
         let mut wire = [0; 8192];
         let mut exchange = || {
             registration.service(Instant::now());
@@ -684,7 +702,10 @@ mod tests {
             (registration.last.state == 2).then_some(())
         });
 
-        registration.retire(Instant::now());
+        drop(registration);
+        reactor.apply(vec![route(&registrar, 3, 8)]).unwrap();
+        let replacement = reactor.active[&id].clone();
+        let mut registration = incumbent.borrow_mut();
         let (withdrawal, source) = wait_for("native SIP withdrawal was not sent", || {
             registration.service(Instant::now());
             receive_pending(&registrar, &mut wire)
@@ -704,8 +725,16 @@ mod tests {
         registration.service(shutdown_deadline);
         assert!(registration.done && registration.abandoned);
         assert!(registration.account.destroy().is_err());
+        drop(registration);
+
+        // Finish retirement, then give the prepared replacement a normal activation turn.
+        runtime.block_on(reactor.service());
+        runtime.block_on(reactor.service());
+        assert!(reactor.retiring.is_empty());
+        assert_eq!(replacement.borrow().account.status().unwrap().state, 0);
 
         // Drain that same native context explicitly because the owner retained it.
+        let registration = incumbent.borrow();
         registrar
             .send_to(
                 registrar::response(&withdrawal, 200, false).as_bytes(),
@@ -727,5 +756,19 @@ mod tests {
             },
         );
         registration.account.destroy().unwrap();
+        drop(registration);
+
+        let (reply, observed) = mpsc::sync_channel(1);
+        assert!(sender.try_send(Command::Observe(reply)).is_ok());
+        let (stopped, sent) = runtime
+            .block_on(async { tokio::join!(reactor.run(receiver), sender.send(Command::Stop)) });
+        assert!(sent.is_ok());
+        assert!(matches!(observed.try_recv(), Ok(Err(Error::Shutdown))));
+        let error = stopped.unwrap_err();
+        assert_eq!(error, Error::Shutdown);
+        assert_eq!(
+            error.to_string(),
+            "SIP shutdown did not quiesce; provider lease retained"
+        );
     }
 }

@@ -1511,6 +1511,116 @@ mod progress_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn sip_skipped_prefix_and_missing_packet_retire_concealment_until_original_audio() {
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The fixture uses the released jitter provider from the native SDK.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (peer, mut media) = pcmu_source(&catalog, jitter).await;
+        media.set_delays([10, 30, 100]).unwrap();
+        async fn admit(
+            media: &mut Media,
+            peer: &UdpSocket,
+            sequence: u16,
+            timestamp: u32,
+            now: u64,
+        ) {
+            let mut packet = [0x99; 12 + 240];
+            packet[..2].copy_from_slice(&[0x80, 0]);
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+            packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+            packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+            let local = media.endpoint.local_addr().unwrap();
+            assert_eq!(peer.send_to(&packet, local).unwrap(), packet.len());
+            // Tokio may have the socket cached unreadable. Keep arrival and
+            // release clocks separate until the real packet has been admitted.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    media.poll(now).unwrap();
+                    if media.receipt((1 << 32) + u64::from(timestamp)).is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("RTP datagram was not admitted before the simulated release");
+            assert!(media.pending.is_none());
+        }
+        let mut capture = SourceCapture {
+            credit: usize::MAX,
+            ..Default::default()
+        };
+        let mut sink = capture.sink();
+        let mut now = sink.reference_now_ns;
+        let mut read = |media: &mut Media, now| {
+            sink.reference_now_ns = now;
+            let (result, state, progress) = read_source(media, 0, &sink);
+            assert_eq!((result, state), (Ok(()), 1));
+            progress
+        };
+
+        // One real 30-ms PCMU packet per turn. The controlled sink clock gives
+        // the provider enough lead to reduce its delay while the queue is empty
+        // immediately after every release. No sleep or assumed adjustment ordinal.
+        let mut sequence = 0u16;
+        let (skipped, previous) = loop {
+            sequence += 1;
+            assert!(
+                sequence <= 100,
+                "native jitter must reduce the primed 30-ms delay"
+            );
+            admit(
+                &mut media,
+                &peer,
+                sequence,
+                1000 + u32::from(sequence - 1) * 240,
+                now,
+            )
+            .await;
+            now += 30_000_000;
+            assert_eq!(read(&mut media, now), 1);
+            let previous = *capture.audio.last().unwrap();
+            assert!(previous.original && previous.audible);
+            let skipped = media.observe().unwrap().jitter.skipped_span;
+            if skipped != 0 {
+                break (skipped, previous);
+            }
+        };
+        assert_eq!(capture.gaps, 0);
+        assert_eq!(media.last_birth, Some(previous.born));
+
+        // Withhold the next RTP packet. Native jitter has advanced past the
+        // last credited original; its miss and the skipped prefix form one gap.
+        let gap_start = previous.start + previous.frames as u64;
+        let audio_count = capture.audio.len();
+        now += 30_000_000;
+        assert_eq!(read(&mut media, now), 1);
+        let status = media.observe().unwrap();
+        assert!(status.jitter.missing_span > 0);
+        let gap_frames = skipped + status.jitter.missing_span;
+        assert_eq!(u64::from(capture.gaps), gap_frames);
+        assert_eq!(capture.audio.len(), audio_count);
+        assert_eq!((status.native_plc_frames, status.fallback_frames), (0, 0));
+        assert_eq!(media.last_birth, None);
+
+        let next_start = gap_start + gap_frames;
+        admit(&mut media, &peer, sequence + 2, next_start as u32, now).await;
+        now += 30_000_000;
+        assert_eq!(read(&mut media, now), 1);
+        let successor = *capture.audio.last().unwrap();
+        assert!(successor.original && successor.audible);
+        assert_eq!((successor.start, successor.frames), (next_start, 240));
+        assert_eq!(successor.epoch, previous.epoch);
+        assert!(successor.born > previous.born);
+        assert_eq!(media.last_birth, Some(successor.born));
+        assert_eq!(capture.audio.len(), audio_count + 1);
+        assert_eq!(u64::from(capture.gaps), gap_frames);
+        assert_eq!(capture.resets, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn partial_ilbc_loss_keeps_its_gap_until_the_consumer_accepts_it() {
         #[derive(Default)]
         struct Capture {
