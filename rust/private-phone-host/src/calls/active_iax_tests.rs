@@ -144,8 +144,7 @@ fn drive(host: &PhoneHost, token: usize, reverse: bool) {
     }
 }
 
-#[test]
-fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call() {
+fn registered_echo() -> (Pbx, PhoneHost, u16) {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/iax_pbx.py");
     let mut pbx = Pbx(Command::new("python3")
         .arg(script)
@@ -173,37 +172,49 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
         },
         Arc::new(|_| panic!("only the requested outgoing Echo call is admissible")),
     );
-    let row = |jitter_ms| {
-        PreparedAccount::copy(AccountRow {
-            port_id: [1; 16],
-            account_id: [2; 16],
-            generation: 17,
-            protocol: Protocol::Iax2,
-            server: "127.0.0.1",
-            port,
-            username: "club-account",
-            credential: b"fixture-only",
-            jitter_ms,
-        })
-        .unwrap()
-    };
-    let initial = host.prepare(vec![row([30, 85, 140])]).unwrap();
+    let initial = host
+        .prepare(vec![echo_account(port, [30, 85, 140])])
+        .unwrap();
     drive(&host, initial, false);
     host.release(initial).unwrap();
     assert_eq!(host.observe(&[1; 16], &[2; 16], 17).unwrap(), 2);
+    (pbx, host, port)
+}
+
+fn echo_account(port: u16, jitter_ms: [u32; 3]) -> PreparedAccount {
+    PreparedAccount::copy(AccountRow {
+        port_id: [1; 16],
+        account_id: [2; 16],
+        generation: 17,
+        protocol: Protocol::Iax2,
+        server: "127.0.0.1",
+        port,
+        username: "club-account",
+        credential: b"fixture-only",
+        jitter_ms,
+    })
+    .unwrap()
+}
+
+fn dial_echo(host: &PhoneHost) -> PrivateCall {
     let mut attempt = host.begin_dial([1; 16], [2; 16], 17, "999").unwrap();
     let deadline = Instant::now() + Duration::from_secs(35);
-    let call = loop {
-        if let Some(call) = attempt.poll(&host).expect("actual authenticated Echo leg") {
-            break call;
+    loop {
+        if let Some(call) = attempt.poll(host).expect("actual authenticated Echo leg") {
+            return call;
         }
         assert!(
             Instant::now() < deadline,
             "actual authenticated IAX call timed out"
         );
         std::thread::sleep(Duration::from_millis(5));
-    };
-    drop(attempt);
+    }
+}
+
+#[test]
+fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call() {
+    let (_pbx, host, port) = registered_echo();
+    let call = dial_echo(&host);
     let generation = call.generations();
     assert_eq!(generation.0, 17);
     assert_eq!(call.source(), SocketAddr::from(([127, 0, 0, 1], port)));
@@ -211,7 +222,9 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
         panic!("wrong native transport")
     };
     let (_, epoch, local) = native.test_playout().unwrap();
-    let before_attach = host.prepare(vec![row([20, 85, 160])]).unwrap();
+    let before_attach = host
+        .prepare(vec![echo_account(port, [20, 85, 160])])
+        .unwrap();
     drive(&host, before_attach, false);
     let (_, edited_epoch, edited_local) = native.test_playout().unwrap();
     assert_eq!((edited_epoch, edited_local), (epoch, local));
@@ -262,7 +275,7 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
         generation, before.4, before.5, before.0, before.1, base
     );
     let change = host
-        .prepare(vec![row([10, 20, 40])])
+        .prepare(vec![echo_account(port, [10, 20, 40])])
         .expect("retained actual IAX account must admit a live policy-only edit");
     drive(&host, change, false);
     wait_for(&echo, |s| {
@@ -304,6 +317,70 @@ fn registered_iax_account_applies_and_reverses_policy_on_its_attached_echo_call(
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn incompatible_source_sink_retires_only_its_authenticated_iax_call() {
+    type Sink = abi::rptadv_peer_source_sink_v1;
+    const DIGIT_EXTENT: u32 =
+        (std::mem::offset_of!(Sink, digit) + size_of::<abi::rptadv_peer_source_digit_v1>()) as u32;
+    type Case = (&'static str, u32, fn(&mut Sink));
+    let cases: [Case; 9] = [
+        ("unexpected completion", 1, |_| {}),
+        ("short digit tail", 0, |s| s.struct_size = DIGIT_EXTENT - 1),
+        ("unknown ABI", 0, |s| s.abi_version = 2),
+        ("missing epoch", 0, |s| s.host_clock_epoch = 0),
+        ("missing audio", 0, |s| s.audio_timed = None),
+        ("missing gap", 0, |s| s.gap = None),
+        ("missing digit", 0, |s| s.digit = None),
+        ("missing discontinuity", 0, |s| {
+            s.source_discontinuity = None
+        }),
+        ("changed epoch", 0, |s| {
+            s.host_clock_epoch = if s.host_clock_epoch == 1 { 2 } else { 1 }
+        }),
+    ];
+    let (_pbx, host, _) = registered_echo();
+    for (label, completion, edit) in cases {
+        let call = dial_echo(&host);
+        // Older consumers legitimately supply just the complete prefix through digit.
+        let mut prior = Audio::default();
+        source_capture::read_with(&call, &mut prior, 0, |s| s.struct_size = DIGIT_EXTENT).unwrap();
+        assert_eq!(prior.state, 1, "{label}");
+        let mut failed = Audio::default();
+        assert_eq!(
+            source_capture::read_with(&call, &mut failed, completion, edit),
+            Err(Error::Provider),
+            "{label}"
+        );
+        assert_eq!(failed.state, 3, "{label}");
+        assert!(!call.live(), "{label}");
+        assert_eq!(
+            source_capture::read(&call, &mut failed),
+            Err(Error::Retired),
+            "{label}"
+        );
+        assert_eq!(
+            (
+                failed.original,
+                failed.concealed,
+                failed.gaps,
+                failed.resets
+            ),
+            (0, 0, 0, 0),
+            "{label}"
+        );
+        assert!(failed.digits.is_empty(), "{label}");
+        assert_eq!(host.observe(&[1; 16], &[2; 16], 17).unwrap(), 2, "{label}");
+    }
+    let successor = dial_echo(&host);
+    let mut audio = Audio::default();
+    source_capture::read(&successor, &mut audio).unwrap();
+    assert_eq!(audio.state, 1);
+    drop(successor);
+    let remove = host.prepare(Vec::new()).unwrap();
+    drive(&host, remove, false);
+    host.release(remove).unwrap();
 }
 
 #[test]

@@ -69,6 +69,15 @@ unsafe extern "C" fn digit(context: *mut c_void, symbol: u32) -> i32 {
 }
 
 pub(super) fn read(call: &PrivateCall, capture: &mut Audio) -> Result<(), crate::Error> {
+    read_with(call, capture, 0, |_| {})
+}
+
+pub(super) fn read_with(
+    call: &PrivateCall,
+    capture: &mut Audio,
+    completion: u32,
+    edit: impl FnOnce(&mut abi::rptadv_peer_source_sink_v1),
+) -> Result<(), crate::Error> {
     let mut sink: abi::rptadv_peer_source_sink_v1 = unsafe { std::mem::zeroed() };
     sink.struct_size = size_of::<abi::rptadv_peer_source_sink_v1>() as u32;
     sink.abi_version = 1;
@@ -89,7 +98,8 @@ pub(super) fn read(call: &PrivateCall, capture: &mut Audio) -> Result<(), crate:
     sink.digit = Some(digit);
     sink.source_discontinuity = Some(discontinuity);
     let mut result = unsafe { std::mem::zeroed() };
-    let status = unsafe { call.read(0, &sink, &mut result) };
+    edit(&mut sink);
+    let status = unsafe { call.read(completion, &sink, &mut result) };
     capture.state = result.state;
     status
 }
