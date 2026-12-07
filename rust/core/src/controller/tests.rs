@@ -1510,7 +1510,7 @@ fn pending_media_does_not_key_transmitter_while_producer_starts() {
 }
 
 #[test]
-fn composition_pending_between_segments_retains_ptt_only_after_audio_starts() {
+fn started_station_id_keeps_ptt_and_primary_audio_through_the_synthesis_deadline() {
     struct Gapped {
         phase: Arc<std::sync::atomic::AtomicUsize>,
         started: bool,
@@ -1555,14 +1555,22 @@ fn composition_pending_between_segments_retains_ptt_only_after_audio_starts() {
     node.process_audio(false, false, &[], &mut [0.0; 64]);
     assert!(!node.keyed, "preparation alone must not key");
     phase.store(1, Ordering::Release);
-    node.process_audio(false, false, &[], &mut [0.0; 1]);
+    let mut sample = [0.0];
+    node.process_audio(false, false, &[], &mut sample);
+    assert_eq!(sample, [0.25]);
     assert!(node.keyed);
-    node.process_audio(false, false, &[], &mut [0.0; 3_000]);
-    assert!(
-        node.keyed,
-        "one admitted composition must not unkey between segments"
-    );
+
+    let mut pending = [0.0; 256];
+    for _ in 0..=samples(ID_SPEECH_WAIT_MS) / pending.len() as u64 {
+        node.process_audio(false, false, &[], &mut pending);
+        assert!(node.keyed, "a started ID must not unkey between segments");
+        assert!(pending.iter().all(|&sample| sample == 0.0));
+    }
+
     phase.store(2, Ordering::Release);
+    node.process_audio(false, false, &[], &mut sample);
+    assert_eq!(sample, [0.5]);
+    assert!(node.keyed);
     node.process_audio(false, false, &[], &mut [0.0; 3_000]);
     assert!(!node.keyed);
 }
