@@ -362,3 +362,102 @@ fn mailbox_recovery_waits_for_a_private_regular_index_within_its_budget() {
     drop(recovered);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn mailbox_counts_follow_completed_playback_and_repeat_save_is_idempotent() {
+    let root = scratch();
+    let limits = Limits {
+        max_duration_seconds: 1,
+        ..Limits::default()
+    };
+    let store = VoiceStore::open(root.clone(), limits).unwrap();
+    let alice = next_id().unwrap();
+    let bob = next_id().unwrap();
+    let alice_count = store.observe_unread(alice, 0).unwrap();
+    let bob_count = store.observe_unread(bob, 0).unwrap();
+    let audio = vec![0.2; 8001];
+    assert_eq!(
+        store.deposit(alice, bob, 8000, &audio, 1),
+        Err(Error::Invalid)
+    );
+    assert_eq!(alice_count.load(Ordering::Relaxed), 0);
+    assert!(store.list(alice, 1).unwrap().is_empty());
+
+    let first = store.deposit(alice, bob, 8000, &audio[..8000], 2).unwrap();
+    assert_eq!(first.duration_ms, 1000);
+    store.deposit(bob, alice, 8000, &audio[..160], 3).unwrap();
+    assert_eq!(store.unread(alice, 3).unwrap(), 1);
+    assert_eq!(bob_count.load(Ordering::Relaxed), 1);
+    drop(bob_count);
+
+    store.mark_played(alice, first.id, 4).unwrap();
+    store.save(alice, first.id, 4).unwrap();
+    assert_eq!(alice_count.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        store
+            .observe_unread(bob, 4)
+            .unwrap()
+            .load(Ordering::Relaxed),
+        1
+    );
+    let index = root.join(INDEX);
+    let published = File::open(&index).unwrap();
+    store.mark_played(alice, first.id, 5).unwrap();
+    store.save(alice, first.id, 5).unwrap();
+    assert_eq!(
+        fs::metadata(index).unwrap().ino(),
+        published.metadata().unwrap().ino()
+    );
+    drop(store);
+
+    let reopened = VoiceStore::open(root.clone(), limits).unwrap();
+    assert_eq!(reopened.unread(bob, 6).unwrap(), 1);
+    let messages = reopened.list(alice, 6).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, first.id);
+    assert!(messages[0].saved && !messages[0].unread);
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn incomplete_recording_stays_unread_and_plays_after_repair() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let root = scratch();
+    let owner = next_id().unwrap();
+    let store = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    let message = store
+        .deposit(owner, owner, 48_000, &[0.25; 960], 10)
+        .unwrap();
+    let count = store.observe_unread(owner, 10).unwrap();
+    let recording = root.join(format!("{}.opus", message.id));
+    // An operator's backup can retain a legacy filesystem encoding.
+    let backup = root.join(OsStr::from_bytes(b"r\xe9paration.opus"));
+    fs::rename(&recording, &backup).unwrap();
+    let original = fs::read(&backup).unwrap();
+    write_new(&recording, &original[..original.len() - 1]).unwrap();
+
+    assert_eq!(store.audio(owner, message.id, 11), Err(Error::Storage));
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(store.list(owner, 11).unwrap(), [message.clone()]);
+    drop(store);
+
+    fs::remove_file(&recording).unwrap();
+    fs::create_dir(&recording).unwrap();
+    assert!(matches!(
+        VoiceStore::open(root.clone(), Limits::default()),
+        Err(Error::Storage)
+    ));
+    fs::remove_dir(&recording).unwrap();
+    fs::copy(&backup, recording).unwrap();
+    let repaired = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    assert_eq!(fs::read(backup).unwrap(), original);
+    assert_eq!(repaired.unread(owner, 12).unwrap(), 1);
+    let audio = repaired.audio(owner, message.id, 12).unwrap();
+    assert_eq!(decode_clip(&audio, 960).unwrap().samples.len(), 960);
+    repaired.mark_played(owner, message.id, 13).unwrap();
+    assert_eq!(repaired.unread(owner, 13).unwrap(), 0);
+    drop(repaired);
+    fs::remove_dir_all(root).unwrap();
+}
