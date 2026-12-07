@@ -74,6 +74,18 @@ struct Socket {
     local_closed: bool,
 }
 
+impl Socket {
+    /// Drain ready TLS records into the growable memory buffer owned by the caller.
+    fn take_records(&mut self) -> Vec<u8> {
+        let mut records = Vec::new();
+        // Rustls passes encrypted records to Write::write_vectored on this Vec.
+        self.tls
+            .write_tls(&mut records)
+            .expect("Vec accepts every TLS record write");
+        records
+    }
+}
+
 impl TurnClientRustls {
     /// Allocate an address on a TURN server to relay data to and from peers.
     #[allow(clippy::too_many_arguments)]
@@ -210,33 +222,18 @@ impl TurnClientApi for TurnClientRustls {
 
     fn poll_transmit(&mut self, now: Instant) -> Option<Transmit<Data<'static>>> {
         let client_transport = self.transport();
+        let packet = |socket: &mut Socket| {
+            Transmit::new(
+                Data::from(socket.take_records().into_boxed_slice()),
+                client_transport,
+                socket.local_addr,
+                socket.remote_addr,
+            )
+        };
         for socket in self.sockets.iter_mut() {
             if socket.tls.is_handshaking() {
                 if socket.tls.wants_write() {
-                    // TODO: avoid this allocation
-                    let mut out = vec![];
-                    match socket.tls.write_tls(&mut out) {
-                        Ok(_written) => {
-                            return Some(Transmit::new(
-                                Data::from(out.into_boxed_slice()),
-                                client_transport,
-                                socket.local_addr,
-                                socket.remote_addr,
-                            ))
-                        }
-                        Err(e) => {
-                            warn!("error during handshake: {e:?}");
-                            if socket.local_addr == self.protocol.local_addr()
-                                && socket.remote_addr == self.protocol.remote_addr()
-                            {
-                                self.protocol.protocol_error();
-                                return None;
-                            } else {
-                                // TODO: remove socket?
-                                continue;
-                            }
-                        }
-                    }
+                    return Some(packet(socket));
                 }
                 if socket.local_addr == self.protocol.local_addr()
                     && socket.remote_addr == self.protocol.remote_addr()
@@ -246,35 +243,10 @@ impl TurnClientApi for TurnClientRustls {
             }
         }
         self.empty_transmit_queue(now);
-
-        for socket in self.sockets.iter_mut() {
-            if socket.tls.wants_write() {
-                // TODO: avoid this allocation
-                let mut out = vec![];
-                match socket.tls.write_tls(&mut out) {
-                    Ok(_written) => {
-                        return Some(Transmit::new(
-                            Data::from(out.into_boxed_slice()),
-                            client_transport,
-                            socket.local_addr,
-                            socket.remote_addr,
-                        ))
-                    }
-                    Err(e) => {
-                        warn!("error writing TLS: {e:?}");
-                        if socket.local_addr == self.protocol.local_addr()
-                            && socket.remote_addr == self.protocol.remote_addr()
-                        {
-                            self.protocol.protocol_error();
-                        } else {
-                            // TODO: remove socket?
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        None
+        self.sockets
+            .iter_mut()
+            .find(|socket| socket.tls.wants_write())
+            .map(packet)
     }
 
     fn poll_event(&mut self) -> Option<TurnEvent> {
@@ -414,28 +386,12 @@ impl TurnClientApi for TurnClientRustls {
             }
 
             if socket.tls.wants_write() {
-                let mut out = vec![];
-                match socket.tls.write_tls(&mut out) {
-                    Ok(_n) => {
-                        return Ok(Some(TransmitBuild::new(
-                            DelayedMessageOrChannelSend::OwnedData(out),
-                            client_transport,
-                            socket.local_addr,
-                            socket.remote_addr,
-                        )))
-                    }
-                    Err(e) => {
-                        warn!("Error when writing TLS records: {e:?}");
-                        if socket.local_addr == self.protocol.local_addr()
-                            && socket.remote_addr == self.protocol.remote_addr()
-                        {
-                            self.protocol.protocol_error();
-                            return Err(SendError::NoAllocation);
-                        } else {
-                            return Err(SendError::NoTcpSocket);
-                        }
-                    }
-                }
+                return Ok(Some(TransmitBuild::new(
+                    DelayedMessageOrChannelSend::OwnedData(socket.take_records()),
+                    client_transport,
+                    socket.local_addr,
+                    socket.remote_addr,
+                )));
             }
         }
 
