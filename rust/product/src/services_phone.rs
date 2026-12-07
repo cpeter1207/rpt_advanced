@@ -1,5 +1,6 @@
 //! Checked, process-lifetime private account provider. Ordinary hosts can omit this group.
 use super::{Error, HostServices, abi};
+use rpt_advanced_core::config::resources::candidate::ResourceId;
 use std::mem::{MaybeUninit, offset_of, size_of};
 
 impl HostServices {
@@ -103,5 +104,38 @@ impl HostServices {
             return Err(Error::Admission);
         }
         Ok(group)
+    }
+
+    /// Read a current native registration observation for use by both admission and status.
+    pub(crate) fn phone_account_status(
+        &self,
+        port: ResourceId,
+        account: ResourceId,
+        generation: u64,
+    ) -> Option<abi::rptadv_phone_account_status_v1> {
+        let observe = self.phone_provider().ok()?.observe.unwrap();
+        let mut status = abi::rptadv_phone_account_status_v1 {
+            struct_size: size_of::<abi::rptadv_phone_account_status_v1>() as u32,
+            abi_version: 1,
+            generation: 0,
+            state: 0,
+            reserved: 0,
+        };
+        let result = unsafe {
+            observe(
+                self.context(),
+                port.uuid().as_bytes().as_ptr(),
+                account.uuid().as_bytes().as_ptr(),
+                generation,
+                &mut status,
+            )
+        };
+        let expected_generation = if status.state == 0 { 0 } else { generation };
+        (result == 0
+            && status.struct_size as usize >= size_of::<abi::rptadv_phone_account_status_v1>()
+            && status.abi_version == 1
+            && status.reserved == 0
+            && status.generation == expected_generation)
+            .then_some(status)
     }
 }

@@ -16,7 +16,7 @@ unsafe extern "C" fn phone_status(
         struct_size: size_of::<rptadv_phone_account_status_v1>() as u32,
         abi_version: 1,
         generation: if mode == 0 { 0 } else { generation },
-        state: mode.min(5),
+        state: if mode >= 6 { 2 } else { mode },
         reserved: 0,
     };
     match mode {
@@ -24,12 +24,11 @@ unsafe extern "C" fn phone_status(
         7 => value.struct_size -= 1,
         8 => value.abi_version = 0,
         9 => value.reserved = 1,
-        10 => return -1,
         _ => (),
     }
     // SAFETY: the observer supplies one writable status record with the published extent.
     unsafe { output.write(value) };
-    0
+    if mode == 10 { -1 } else { 0 }
 }
 
 unsafe extern "C" fn echo_status(

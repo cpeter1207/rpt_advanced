@@ -83,30 +83,7 @@ impl Account {
                 (name, code == 3, generation)
             }
             Self::Phone { generation } => {
-                let mut result = abi::rptadv_phone_account_status_v1 {
-                    struct_size: size_of::<abi::rptadv_phone_account_status_v1>() as u32,
-                    abi_version: 1,
-                    generation: 0,
-                    state: 0,
-                    reserved: 0,
-                };
-                let observe = host.phone_provider().ok()?.observe?;
-                if unsafe {
-                    observe(
-                        host.context(),
-                        port.uuid().as_bytes().as_ptr(),
-                        account.uuid().as_bytes().as_ptr(),
-                        generation,
-                        &mut result,
-                    )
-                } != 0
-                    || result.struct_size < size_of::<abi::rptadv_phone_account_status_v1>() as u32
-                    || result.abi_version != 1
-                    || result.reserved != 0
-                    || result.generation != if result.state == 0 { 0 } else { generation }
-                {
-                    return None;
-                }
+                let result = host.phone_account_status(port, account, generation)?;
                 let name = *["inactive", "starting", "registered", "retiring", "failed"]
                     .get(result.state as usize)?;
                 (name, result.state == 2, result.generation)

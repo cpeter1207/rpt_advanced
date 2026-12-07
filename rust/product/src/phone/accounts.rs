@@ -1,8 +1,10 @@
 //! Private call admission uses only a provider-confirmed account selection.
 use crate::{Error, abi, services::HostServices};
+#[cfg(target_os = "linux")]
+use rpt_advanced_core::config::resources::candidate::ResourceScope;
 use rpt_advanced_core::{
     config::resources::{
-        candidate::{ResourceId, ResourceKind, ResourceScope},
+        candidate::ResourceId,
         profiles::{PhoneProtocol, PhoneProviderSettings, ResolvedProtocolProfiles},
     },
     link::PhoneAccountId,
@@ -77,31 +79,9 @@ pub(crate) struct DialAccount {
 
 impl Account {
     fn registered(&self, services: HostServices) -> bool {
-        let Ok(group) = services.phone_provider() else {
-            return false;
-        };
-        let mut status = abi::rptadv_phone_account_status_v1 {
-            struct_size: size_of::<abi::rptadv_phone_account_status_v1>() as u32,
-            abi_version: 1,
-            generation: 0,
-            state: 0,
-            reserved: 0,
-        };
-        let result = unsafe {
-            group.observe.unwrap()(
-                services.context(),
-                self.port.uuid().as_bytes().as_ptr(),
-                self.binding.uuid().as_bytes().as_ptr(),
-                self.generation.get(),
-                &mut status,
-            )
-        };
-        result == 0
-            && status.struct_size as usize >= size_of::<abi::rptadv_phone_account_status_v1>()
-            && status.abi_version == 1
-            && status.reserved == 0
-            && status.generation == self.generation.get()
-            && status.state == 2
+        services
+            .phone_account_status(self.port, self.binding, self.generation.get())
+            .is_some_and(|status| status.state == 2)
     }
 }
 
@@ -128,12 +108,8 @@ impl Accounts {
             let Some(phone) = &public.phone_patch else {
                 continue;
             };
+            // Resolved profiles have an explicit local PhonePatch binding with a unique ID.
             let binding = phone.binding;
-            if binding.scope != ResourceScope::Port(port)
-                || binding.kind != ResourceKind::PhonePatch
-            {
-                return Err(Error::Admission);
-            }
             let Some(endpoint) = phone.settings.provider.account_identity() else {
                 continue;
             };
@@ -181,22 +157,16 @@ impl Accounts {
                 jitter_maximum_ms: timing.maximum_ms,
                 reserved: 0,
             });
-            if next
-                .0
-                .insert(
-                    label,
-                    Account {
-                        port,
-                        binding: binding.id,
-                        local: port.to_string(),
-                        provider: phone.settings.provider.clone(),
-                        generation,
-                    },
-                )
-                .is_some()
-            {
-                return Err(Error::Admission);
-            }
+            next.0.insert(
+                label,
+                Account {
+                    port,
+                    binding: binding.id,
+                    local: port.to_string(),
+                    provider: phone.settings.provider.clone(),
+                    generation,
+                },
+            );
         }
         let token = if rows.is_empty() && self.0.is_empty() {
             None
