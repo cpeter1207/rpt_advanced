@@ -217,14 +217,33 @@ fn released_remote_engine_admits_a_policy_and_preserves_the_prepared_owner_when_
     });
     let current = current.unwrap();
     assert_eq!(current.remote_commands().unwrap().unwrap().prefix, "782");
+    let mut speaker_only = rows.clone();
+    speaker_only.push((K::TxSignaling, json!({"ptt":{"source":"none"}})));
+    station_with(&speaker_only, |p| {
+        let Err(error) = api.prepare_station(p, "782") else {
+            panic!("remote control requires a PTT actuator");
+        };
+        assert_eq!(error, PreparationError::Unsupported("ptt_source"));
+        assert_eq!(
+            error.to_string(),
+            "radio capability unavailable for ptt_source"
+        );
+    });
     // The public memory has no established RF power. The provider must enforce the authored ceiling.
     rows.push((K::Power, json!({"max_w":15.25})));
-    station_with(&rows, |p| match api.prepare_station(p, "782") {
-        Err(rptadv_product::configuration_radio::PreparationError::Rejected { field, status }) => {
-            assert_ne!(status, 0);
-            assert_eq!(field.as_deref(), Some("remote"));
-        }
-        _ => panic!("provider must enforce maximum RF power"),
+    station_with(&rows, |p| {
+        let Err(error) = api.prepare_station(p, "782") else {
+            panic!("provider must enforce maximum RF power");
+        };
+        let PreparationError::Rejected { field, status } = &error else {
+            panic!("expected a provider rejection, got {error}");
+        };
+        assert_ne!(*status, 0);
+        assert_eq!(field.as_deref(), Some("remote"));
+        assert_eq!(
+            error.to_string(),
+            format!("radio provider rejected remote ({status})")
+        );
     });
     assert_eq!(current.remote_commands().unwrap().unwrap().prefix, "782");
 }
