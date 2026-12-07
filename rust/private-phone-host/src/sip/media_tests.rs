@@ -302,12 +302,41 @@ fn audio_retry_is_identical_and_source_retirement_keeps_admitted_digits() {
         }),
         Ok(SendStatus::WouldBlock)
     );
-    let changed = TimedAudio {
-        payload: &[0x88; 160],
-        ..audio
+    for changed in [
+        TimedAudio {
+            payload: &[0x88; 160],
+            ..audio
+        },
+        TimedAudio {
+            timestamp: audio.timestamp + 160,
+            ..audio
+        },
+        TimedAudio {
+            marker: false,
+            ..audio
+        },
+        TimedAudio {
+            deadline_ms: audio.deadline_ms + 1,
+            ..audio
+        },
+    ] {
+        assert_eq!(
+            egress.send(changed, 101, |_| panic!("changed retry reached socket")),
+            Err(MediaError::InvalidPacket)
+        );
+    }
+    let other_payload_type = Packet {
+        payload: audio.payload,
+        payload_type: 8,
+        timestamp: audio.timestamp,
+        marker: audio.marker,
+        deadline_ms: audio.deadline_ms,
+        audio: true,
     };
     assert_eq!(
-        egress.send(changed, 101, |_| panic!("changed retry reached socket")),
+        egress.packet(other_payload_type, 101, |_| panic!(
+            "a different payload format reached the socket"
+        )),
         Err(MediaError::InvalidPacket)
     );
     assert_eq!(
