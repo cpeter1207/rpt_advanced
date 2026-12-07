@@ -18,7 +18,10 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         }
     };
     type Row = host_abi::rptadv_managed_echo_row_v1;
-    type Edit = fn(&mut Row, &mut echo::AccountConfig);
+    enum Edit {
+        Row(fn(&mut Row)),
+        Config(fn(&mut echo::AccountConfig)),
+    }
     let stage_row = |attempt, wire, role, account, credential, edit: Edit| {
         let mut config = echo::AccountConfig {
             enabled: 1,
@@ -44,28 +47,36 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
             data: b"fixture".as_ptr(),
             length: 7,
         };
-        edit(&mut row, &mut config);
+        if let Edit::Config(edit) = edit {
+            edit(&mut config);
+        }
         row.settings = ptr::from_ref(&config).cast();
+        if let Edit::Row(edit) = edit {
+            edit(&mut row);
+        }
         unsafe { group.row.unwrap()(host.context, attempt, &row) }
     };
     let stage = |attempt, wire, role, account, credential| {
-        stage_row(attempt, wire, role, account, credential, |_, _| {})
+        stage_row(attempt, wire, role, account, credential, Edit::Row(|_| {}))
     };
     let observe_status = group.observe.unwrap();
     let context = host.context.expose_provenance();
+    type Status = host_abi::rptadv_managed_echo_status_v1;
+    let observe_into = |station, account, label, out| unsafe {
+        observe_status(
+            ptr::with_exposed_provenance_mut(context),
+            station,
+            account,
+            label,
+            out,
+        )
+    };
+    let status_size = size_of::<Status>() as u32;
     let observe = |account| {
-        let mut o: host_abi::rptadv_managed_echo_status_v1 = unsafe { std::mem::zeroed() };
-        o.struct_size = size_of::<host_abi::rptadv_managed_echo_status_v1>() as u32;
+        let mut o: Status = unsafe { std::mem::zeroed() };
+        o.struct_size = status_size;
         o.abi_version = 1;
-        let result = unsafe {
-            observe_status(
-                ptr::with_exposed_provenance_mut(context),
-                [1; 16].as_ptr(),
-                [account; 16].as_ptr(),
-                524950,
-                &mut o,
-            )
-        };
+        let result = observe_into([1; 16].as_ptr(), [account; 16].as_ptr(), 524950, &mut o);
         (result, o.generation)
     };
     assert_eq!(begin(0, 1), 0);
@@ -88,6 +99,27 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     }
     assert_eq!(observe(2), (0, 4));
 
+    // Rejected observations never overwrite the caller's generation.
+    let station = [1u8; 16];
+    let account = [2u8; 16];
+    let (station, account) = (station.as_ptr(), account.as_ptr());
+    assert_eq!(observe_into(station, account, 524950, ptr::null_mut()), -1);
+    for (station, account, label, size, version) in [
+        (ptr::null(), account, 524950, status_size, 1),
+        (station, ptr::null(), 524950, status_size, 1),
+        (station, account, 524951, status_size, 1),
+        (station, account, 524950, status_size - 1, 1),
+        (station, account, 524950, status_size, 2),
+    ] {
+        let mut out: Status = unsafe { std::mem::zeroed() };
+        out.struct_size = size;
+        out.abi_version = version;
+        out.generation = u64::MAX;
+        assert_eq!(observe_into(station, account, label, &mut out), -1);
+        assert_eq!(out.generation, u64::MAX);
+        assert_eq!(observe(2), (0, 4));
+    }
+
     // A same-account update briefly withdraws observations and keeps its generation.
     assert_eq!(begin(2, 3), 0);
     assert_eq!(begin(2, 4), -1);
@@ -97,14 +129,35 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(stage(attempt, original_wire, role, account, credential), -1);
         assert_eq!(observe(2), (0, 4));
     }
+    assert_eq!(
+        unsafe { group.row.unwrap()(host.context, 3, ptr::null()) },
+        -1
+    );
     for edit in [
-        (|row: &mut Row, _: &mut echo::AccountConfig| row.abi_version = 0) as Edit,
-        |row, _| row.struct_size = 8,
-        |row, _| row.local_label = 0,
-        |row, _| row.local_label = 524951,
-        |row, _| row.directory_password.length = 0,
-        |_, config| config.abi_version = 0,
-        |_, config| config.struct_size = 8,
+        Edit::Row(|row| row.abi_version = 0),
+        Edit::Row(|row| row.struct_size = 8),
+        Edit::Row(|row| row.station_uuid = [0; 16]),
+        Edit::Row(|row| row.local_label = 0),
+        Edit::Row(|row| row.local_label = 524951),
+        Edit::Row(|row| row.directory_password.length = 0),
+        Edit::Row(|row| {
+            static OVER_LIMIT: [u8; 4097] = [b'x'; 4097];
+            row.directory_password.data = OVER_LIMIT.as_ptr();
+            row.directory_password.length = OVER_LIMIT.len();
+        }),
+        Edit::Row(|row| row.directory_password.data = ptr::null()),
+        Edit::Row(|row| row.settings = ptr::null()),
+        Edit::Row(|row| row.minimum_ms = 60), // Exceeds the initial 40 ms.
+        Edit::Config(|config| config.abi_version = 0),
+        Edit::Config(|config| config.struct_size = 8),
+        Edit::Config(|config| {
+            static OVER_LIMIT: [u8; 33] = [b'1'; 33];
+            config.local_node = echo::ByteSpan {
+                data: OVER_LIMIT.as_ptr(),
+                length: OVER_LIMIT.len(),
+            };
+        }),
+        Edit::Config(|config| config.local_node.data = ptr::null()),
     ] {
         assert_eq!(stage_row(3, original_wire, 2, 2, 3, edit), -1);
         assert_eq!(observe(2), (0, 4));
