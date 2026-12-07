@@ -66,7 +66,9 @@ enum UpdatePhase {
 /// Native station handle; its shared product owns every hardware and DSP resource.
 pub struct ActiveRadio {
     physical_providers: Option<PhysicalProviders>,
-    handle: Option<NonNull<c_void>>,
+    // The radio reservation represents absence. An active owner holds its
+    // native handle from successful creation through synchronous destruction.
+    handle: NonNull<c_void>,
     api: abi::UrpAstDescriptor,
     update: UpdatePhase,
     stop: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -80,7 +82,7 @@ impl std::fmt::Debug for ActiveRadio {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ActiveRadio")
-            .field("open", &self.handle.is_some())
+            .field("open", &true)
             .field("updating", &(self.update != UpdatePhase::Idle))
             .finish_non_exhaustive()
     }
@@ -189,7 +191,7 @@ impl ActiveRadio {
         let handle = NonNull::new(handle).ok_or(RadioActivationError::Product(-1))?;
         let active = Self {
             physical_providers,
-            handle: Some(handle),
+            handle,
             api: retain_operations(api),
             update: UpdatePhase::Idle,
             stop,
@@ -216,63 +218,51 @@ impl ActiveRadio {
 
     /// Query the same native owner's typed physical status on serialized control.
     pub(crate) fn physical_status(&mut self, output: &mut abi::UrpNativePhysicalStatus) -> i32 {
-        let Some((handle, read)) = self.handle.zip(self.api.native_get_status) else {
+        let Some(read) = self.api.native_get_status else {
             return -7;
         };
         // SAFETY: the retained exclusive owner lends the result for this synchronous read.
-        unsafe { read(handle.as_ptr(), output) }
+        unsafe { read(self.handle.as_ptr(), output) }
     }
 
     /// Queue spare-pin ownership on the existing worker; snapshots confirm service.
     pub(crate) fn site_bind(&mut self, bank: u32, request: &abi::UrpAstSiteBinding) -> i32 {
-        self.handle.map_or(-1, |handle| {
-            // SAFETY: this owner retains the handle and the request is borrowed for this call.
-            unsafe { (self.site_bind)(handle.as_ptr(), bank, request) }
-        })
+        // SAFETY: this owner retains the handle and the request is borrowed for this call.
+        unsafe { (self.site_bind)(self.handle.as_ptr(), bank, request) }
     }
 
     /// Queue steady output intent without opening a device or running I/O here.
     pub(crate) fn site_publish(&mut self, bank: u32, request: &abi::UrpAstSiteRequest) -> i32 {
-        self.handle.map_or(-1, |handle| {
-            // SAFETY: this owner serializes control operations on its retained native handle.
-            unsafe { (self.site_publish)(handle.as_ptr(), bank, request) }
-        })
+        // SAFETY: this owner serializes control operations on its retained native handle.
+        unsafe { (self.site_publish)(self.handle.as_ptr(), bank, request) }
     }
 
     /// Copy the hardware owner's observation without refreshing its acquisition time.
     pub(crate) fn site_snapshot(&mut self, bank: u32, output: &mut abi::UrpAstSiteSnapshot) -> i32 {
-        self.handle.map_or(-1, |handle| {
-            // SAFETY: the output is exclusively borrowed for this synchronous call.
-            unsafe { (self.site_snapshot)(handle.as_ptr(), bank, output) }
-        })
+        // SAFETY: the output is exclusively borrowed for this synchronous call.
+        unsafe { (self.site_snapshot)(self.handle.as_ptr(), bank, output) }
     }
 
     /// Pump the existing SDK control owner without a physical rig exchange.
     pub(crate) fn service(&mut self) -> i32 {
-        self.handle.map_or(-1, |handle| {
-            self.api.native_service.map_or(-7, |call| {
-                // SAFETY: the serialized caller retains its native station.
-                unsafe { call(handle.as_ptr()) }
-            })
+        self.api.native_service.map_or(-7, |call| {
+            // SAFETY: the serialized caller retains its native station.
+            unsafe { call(self.handle.as_ptr()) }
         })
     }
     /// Observe worker-side admission without waiting for a physical rig exchange.
     pub(crate) fn ready(&mut self) -> i32 {
-        self.handle.map_or(-1, |handle| {
-            self.api.native_activation_status.map_or(-7, |call| {
-                // SAFETY: this unique control owner retains the native handle.
-                unsafe { call(handle.as_ptr()) }
-            })
+        self.api.native_activation_status.map_or(-7, |call| {
+            // SAFETY: this unique control owner retains the native handle.
+            unsafe { call(self.handle.as_ptr()) }
         })
     }
 
     /// Keep callbacks and native ownership while physical retirement is pending.
     pub(crate) fn quiesce(&mut self) -> i32 {
-        self.handle.map_or(0, |handle| {
-            let call = self.api.native_quiesce.unwrap_or(self.stop);
-            // SAFETY: no handle or callback is released by this poll.
-            unsafe { call(handle.as_ptr()) }
-        })
+        let call = self.api.native_quiesce.unwrap_or(self.stop);
+        // SAFETY: no handle or callback is released by this poll.
+        unsafe { call(self.handle.as_ptr()) }
     }
 
     /// Copy intent into the shared physical owner's bounded queue.
@@ -282,8 +272,7 @@ impl ActiveRadio {
         flags: u32,
         output: &mut abi::rptadv_remote_ticket_v1,
     ) -> i32 {
-        let (Some(handle), Some(submit), Some(source), Some(take), Some(destroy)) = (
-            self.handle,
+        let (Some(submit), Some(source), Some(take), Some(destroy)) = (
             self.api.native_remote_submit,
             self.api.remote_source,
             self.api.remote_take,
@@ -293,7 +282,7 @@ impl ActiveRadio {
         };
         let mut ticket = std::ptr::null_mut();
         // SAFETY: inputs are borrowed and success transfers one independent SDK ticket.
-        let code = unsafe { submit(handle.as_ptr(), operation, flags, &mut ticket) };
+        let code = unsafe { submit(self.handle.as_ptr(), operation, flags, &mut ticket) };
         if code != 0 || ticket.is_null() {
             if !ticket.is_null() {
                 // SAFETY: even an erroneous partial transfer retains its matching destructor.
@@ -324,13 +313,11 @@ impl ActiveRadio {
 
 impl Drop for ActiveRadio {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            // SAFETY: this sole owner invokes the provider's synchronous destroy
-            // contract even when its best-effort preceding stop reports failure.
-            unsafe {
-                (self.stop)(handle.as_ptr());
-                (self.destroy)(handle.as_ptr());
-            }
+        // SAFETY: this sole owner invokes the provider's synchronous destroy
+        // contract even when its best-effort preceding stop reports failure.
+        unsafe {
+            (self.stop)(self.handle.as_ptr());
+            (self.destroy)(self.handle.as_ptr());
         }
     }
 }
@@ -345,9 +332,6 @@ impl ActiveRadio {
         if self.update != UpdatePhase::Idle {
             return Err(-5);
         }
-        let Some(handle) = self.handle else {
-            return Err(-7);
-        };
         let (Some(begin), Some(_), Some(_), Some(destroy)) = (
             self.api.native_begin_update,
             self.api.native_accept_update,
@@ -370,7 +354,7 @@ impl ActiveRadio {
         // request and all source spans are borrowed only for this preparation.
         let code = unsafe {
             (plan.physical.prepare_update.expect("validated"))(
-                handle.as_ptr(),
+                self.handle.as_ptr(),
                 plan.prepared.as_ptr(),
                 &args,
                 &mut prepared,
@@ -392,7 +376,7 @@ impl ActiveRadio {
         self.update = UpdatePhase::AwaitingAcceptance;
         // SAFETY: this uniquely owned token is transferred into its original
         // station mailbox. Destroying its emptied wrapper never frees live ports.
-        let code = unsafe { begin(handle.as_ptr(), token.handle) };
+        let code = unsafe { begin(self.handle.as_ptr(), token.handle) };
         if code == 0 {
             Ok(Some(token))
         } else {
@@ -403,11 +387,11 @@ impl ActiveRadio {
     }
 
     fn accept_once(&self) -> i32 {
-        let (Some(handle), Some(accept)) = (self.handle, self.api.native_accept_update) else {
+        let Some(accept) = self.api.native_accept_update else {
             return -7;
         };
         // SAFETY: this serialized native station owns the same in-flight update.
-        unsafe { accept(handle.as_ptr()) }
+        unsafe { accept(self.handle.as_ptr()) }
     }
 
     /// Stage on this native owner and poll once. Only a preparation-time incompatibility
@@ -465,11 +449,11 @@ impl ActiveRadio {
         if !self.has_typed_update() || (commit && !self.candidate_acknowledged()) {
             return -7;
         }
-        let (Some(handle), Some(finish)) = (self.handle, self.api.native_finish_update) else {
+        let Some(finish) = self.api.native_finish_update else {
             return -7;
         };
         // SAFETY: the exact candidate and station remain retained between these bounded polls.
-        match unsafe { finish(handle.as_ptr(), u32::from(commit)) } {
+        match unsafe { finish(self.handle.as_ptr(), u32::from(commit)) } {
             0 => {
                 self.update = UpdatePhase::Idle;
                 0
@@ -493,9 +477,7 @@ impl ActiveRadio {
         sink: abi::rptadv_text_sink_v1,
         context: *mut c_void,
     ) -> i32 {
-        let Some(handle) = self.handle else {
-            return -7;
-        };
+        let handle = self.handle;
         // SAFETY: the serialized caller retains the native owner and request;
         // this composition retains every copied provider operation through drop.
         unsafe {
@@ -709,7 +691,6 @@ pub(crate) mod tests {
         api.native_quiesce = Some(quiesce);
         let mut radio = fixture_active_radio(api);
         assert_eq!(radio.quiesce(), 1);
-        assert!(radio.handle.is_some());
         READY.set(true);
         assert_eq!(radio.quiesce(), 0);
         CALLS.with(|calls| assert_eq!(&*calls.borrow(), &["quiesce", "quiesce"]));
@@ -732,8 +713,7 @@ pub(crate) mod tests {
             FINISH_STATUS.get()
         }
 
-        let mut radio = empty_active_radio();
-        radio.handle = Some(NonNull::<u8>::dangling().cast());
+        let mut radio = radio_without_optional_operations();
         radio.api.native_accept_update = Some(accept);
         radio.api.native_finish_update = Some(finish);
         for (provider_status, expected) in [(-23, -23), (3, -7)] {
@@ -783,19 +763,9 @@ pub(crate) mod tests {
         -1
     }
 
-    pub(crate) fn empty_active_radio() -> ActiveRadio {
-        ActiveRadio {
-            physical_providers: None,
-            handle: None,
-            // SAFETY: test operations are nullable pointers until assigned explicitly.
-            api: unsafe { std::mem::zeroed() },
-            update: UpdatePhase::Idle,
-            stop,
-            destroy,
-            site_bind,
-            site_publish,
-            site_snapshot,
-        }
+    fn radio_without_optional_operations() -> ActiveRadio {
+        // SAFETY: test operations are nullable pointers until assigned explicitly.
+        fixture_active_radio(unsafe { std::mem::zeroed() })
     }
 
     pub(crate) fn fixture_station_radio(
@@ -808,10 +778,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn fixture_active_radio(api: abi::UrpAstDescriptor) -> ActiveRadio {
-        let mut active = empty_active_radio();
-        active.handle = Some(NonNull::<u8>::dangling().cast());
-        active.api = api;
-        active
+        ActiveRadio {
+            physical_providers: None,
+            handle: NonNull::<u8>::dangling().cast(),
+            api,
+            update: UpdatePhase::Idle,
+            stop,
+            destroy,
+            site_bind,
+            site_publish,
+            site_snapshot,
+        }
     }
 
     unsafe extern "C" fn remote_service(handle: *mut c_void) -> i32 {
@@ -903,23 +880,19 @@ pub(crate) mod tests {
     #[test]
     fn native_remote_control_preserves_status_and_independent_ticket_ownership() {
         let operation = remote_operation();
-        let mut radio = empty_active_radio();
-        assert_eq!(radio.service(), -1);
-        assert_eq!(radio.ready(), -1);
-        radio.handle = Some(NonNull::<u8>::dangling().cast());
+        let mut radio = radio_without_optional_operations();
         assert_eq!(radio.service(), -7);
         assert_eq!(radio.ready(), -7);
         radio.api = remote_fixture_api();
         assert_eq!(radio.service(), -31);
         assert_eq!(radio.ready(), 1);
-        for missing in 0..5 {
+        for missing in 0..4 {
             radio.api = remote_fixture_api();
             CALLS.with(|calls| calls.borrow_mut().clear());
             match missing {
-                0 => radio.handle = None,
-                1 => radio.api.native_remote_submit = None,
-                2 => radio.api.remote_source = None,
-                3 => radio.api.remote_take = None,
+                0 => radio.api.native_remote_submit = None,
+                1 => radio.api.remote_source = None,
+                2 => radio.api.remote_take = None,
                 _ => radio.api.remote_destroy = None,
             }
             // SAFETY: an empty ticket consists solely of valid scalar/pointer values.
@@ -933,7 +906,6 @@ pub(crate) mod tests {
                     "incomplete SDK tables must not dispatch"
                 )
             });
-            radio.handle = Some(NonNull::<u8>::dangling().cast());
         }
         radio.api = remote_fixture_api();
         for (code, transferred, expected) in [
@@ -1031,8 +1003,7 @@ pub(crate) mod tests {
                 .unwrap(),
             );
         }
-        let mut active = empty_active_radio();
-        active.handle = Some(NonNull::<u8>::dangling().cast());
+        let mut active = radio_without_optional_operations();
         active.api.native_command = Some(command);
         active.api.native_set_transmit = Some(manual);
         active.api.native_clear_manual = Some(clear);
@@ -1091,11 +1062,6 @@ pub(crate) mod tests {
         assert_eq!(
             active.maintenance(&mut request, None, std::ptr::null_mut()),
             -1
-        );
-        active.handle = None;
-        assert_eq!(
-            active.maintenance(&mut request, None, std::ptr::null_mut()),
-            -7
         );
     }
 
@@ -1248,8 +1214,7 @@ pub(crate) mod tests {
             0
         }
         CALLS.with(|calls| calls.borrow_mut().clear());
-        let mut radio = empty_active_radio();
-        radio.handle = Some(NonNull::<u8>::dangling().cast());
+        let mut radio = radio_without_optional_operations();
         radio.api.native_get_status = Some(read_physical);
         radio.site_bind = bind;
         radio.site_publish = publish;
