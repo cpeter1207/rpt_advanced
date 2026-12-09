@@ -163,6 +163,8 @@ impl Prewarm {
 #[cfg(test)]
 thread_local! {
     static TEST_START_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_DISPATCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl Drop for Prewarm {
@@ -274,6 +276,10 @@ fn run(selection: &Selection, media: &NativeMediaPreparer) {
                 || selection.revision.load(Ordering::Acquire) != revision
                 || media.activity.interferes(epoch, media.activity.now())
         };
+        #[cfg(test)]
+        if let Some(pause) = BEFORE_DISPATCH.take() {
+            pause();
+        }
         if cancelled() {
             continue;
         }
@@ -352,6 +358,32 @@ mod tests {
         assert_eq!(samples, [0.25]);
         assert_eq!(spoken.read(&mut samples, &|| false), Ok(0));
         assert_eq!(*provider.opened.lock().unwrap(), ["foreground"]);
+    }
+
+    #[test]
+    fn stopping_selected_prewarm_before_dispatch_leaves_speech_idle() {
+        use crate::media::text::tests::{SpeechFixture, preparer};
+
+        let provider = Arc::new(SpeechFixture::default());
+        let media = preparer(Arc::clone(&provider));
+        let (selected, at_dispatch) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let warm = Prewarm::start_with_priority(media.clone(), move || {
+            BEFORE_DISPATCH.set(Some(Box::new(move || {
+                selected.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            })));
+            true
+        })
+        .unwrap();
+
+        let now = media.speech_wall_time();
+        warm.schedule(vec![(source("scheduled speech"), (now, now + 60))]);
+        at_dispatch.recv_timeout(Duration::from_secs(5)).unwrap();
+        warm.request_stop();
+        resume.send(()).unwrap();
+        drop(warm);
+        assert!(provider.opened.lock().unwrap().is_empty());
     }
 
     #[test]

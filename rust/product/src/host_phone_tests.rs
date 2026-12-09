@@ -1402,6 +1402,15 @@ fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
         )],
     );
     let now = clock();
+    // Keep an actual retired audio generation alive through the attachment turn.
+    assert!(host.leases[0].1.lock().unwrap().quiesce());
+    let prior = host.runtime.node(LOCAL).unwrap().work().unwrap();
+    assert!(host.try_refresh(LOCAL, now).unwrap());
+    assert_eq!(
+        host.runtime.status(now.now_ms)[0].1.retiring,
+        Some(prior.id())
+    );
+
     let (source, reply) = admit_command_phone(&mut host, now.now_ms);
     let mut replies = host
         .phone_calls
@@ -1411,6 +1420,16 @@ fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
     host.phone_calls.attach_radio(&source, &reply).unwrap();
     let pending = host.phone_calls.pending_radio_attachments();
     assert!(pending[LOCAL].contains(&reply.identity()));
+
+    host.poll_phone_attachments(now);
+    assert_eq!(host.phone_calls.pending_radio_attachments(), pending);
+    assert!(reply.phone_authenticated() && !reply.ended());
+    assert!(replies.pop().is_none());
+    assert_eq!(
+        host.runtime.status(now.now_ms)[0].1.retiring,
+        Some(prior.id())
+    );
+    drop(prior);
 
     // A second authenticated caller on this port has a full private playback queue.
     let (second, _) = crate::link::session::tests::private_phone_peer_with_call(
