@@ -59,6 +59,29 @@ impl Engine {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn media_admission_rejects_closed_reloading_and_stale_generations() {
+    let admission = MediaAdmission {
+        accepting: Arc::new(AtomicBool::new(true)),
+        reloading: Arc::new(AtomicBool::new(false)),
+        revision: Arc::new(AtomicU64::new(7)),
+        expected: 7,
+    };
+    assert!(admission.current());
+
+    admission.revision.store(8, Ordering::Release);
+    assert!(!admission.current());
+    admission.revision.store(7, Ordering::Release);
+
+    admission.reloading.store(true, Ordering::Release);
+    assert!(!admission.current());
+    admission.reloading.store(false, Ordering::Release);
+
+    admission.accepting.store(false, Ordering::Release);
+    assert!(!admission.current());
+}
+
 fn descriptor() -> &'static abi::rptadv_product_descriptor_v1 {
     unsafe { &*rptadv_product_descriptor_v1() }
 }
