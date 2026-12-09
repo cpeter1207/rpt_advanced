@@ -2719,8 +2719,33 @@ fn gc_retry_during_a_pending_save_checks_survivors_and_working_state() {
     );
 }
 
+fn spawn_isolated_maintenance_test(test: &str) -> bool {
+    // A parallel sibling's fork can retain our flock between parent close and child exec.
+    const CHILD: &str = "RPTADV_TEST_ISOLATED_MAINTENANCE";
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+        return false;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && report.contains("1 passed"),
+        "{report}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    true
+}
+
 #[test]
 fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
+    if spawn_isolated_maintenance_test(
+        "configuration_transaction::tests::private::maintenance::fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped",
+    ) {
+        return;
+    }
     let (fixture, store) = fix1_public("gc-selected");
     let state_path = fixture.0.join("state.json");
     let approved = fs::read(&state_path).unwrap();
@@ -3341,21 +3366,9 @@ fn retain_rechecks_a_completed_receipt_that_becomes_visible() {
 
 #[test]
 fn fix3_reservation_fsync_conflict_and_completion_receipt_survive_reopen() {
-    // A parallel sibling's fork can retain our flock between parent close and child exec.
-    const CHILD: &str = "RPTADV_TEST_ISOLATED_RESERVATION_REOPEN";
-    const TEST: &str = "configuration_transaction::tests::private::maintenance::fix3_reservation_fsync_conflict_and_completion_receipt_survive_reopen";
-    if std::env::var_os(CHILD).is_none() {
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let report = String::from_utf8_lossy(&result.stdout);
-        assert!(
-            result.status.success() && report.contains("1 passed"),
-            "{report}\n{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+    if spawn_isolated_maintenance_test(
+        "configuration_transaction::tests::private::maintenance::fix3_reservation_fsync_conflict_and_completion_receipt_survive_reopen",
+    ) {
         return;
     }
     let (f, store) = fix1_public("selected");
