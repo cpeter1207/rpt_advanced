@@ -43,6 +43,11 @@ where independent, before the native Debian 13 platform matrix. Run platform
 tests concurrently. Keep failures tied to real validation failures, not fragile
 environmental or timing assumptions.
 
+For isolated timing trials, `make platform-verify INTEGRATION_JOBS=2` and
+`make coverage INTEGRATION_JOBS=2` overlap the serial Asterisk fixture group
+with the standalone reviewer. The default is one job; test selection and
+coverage requirements do not change.
+
 `make check` runs the Rust workspace tests. `make rust-check` runs Rustfmt,
 Clippy with warnings denied, Rustdoc with warnings denied, and the workspace
 tests. `make rust-coverage` reports production Rust coverage on Debian 13 amd64

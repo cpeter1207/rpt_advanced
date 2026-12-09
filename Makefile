@@ -42,7 +42,8 @@ DIST_FILES += tests/managed_station_fixture/audio.c tests/managed_station_fixtur
 DIST_FILES += repeater-management.schema.json
 
 .PHONY: all rust-build standalone-build standalone-check standalone-install artifacts quality lint static-analysis docs dependency-boundary product-surface product-abi-check rust-quality rust-check rust-coverage loader-check loader-coverage check coverage install install-check integration dist distcheck platform-verify ci clean
-.PHONY: coverage-install-check coverage-integration sip-adapter-check
+.PHONY: coverage-install-check coverage-integration sip-adapter-check integration-asterisk integration-standalone
+INTEGRATION_JOBS ?= 1
 # The small loader must reflect directory overrides even when Rust DSOs are unchanged.
 .PHONY: build/app_rpt_advanced.so
 .PHONY: install-jitter-development jitter-ring-check radio-interlock-check
@@ -163,6 +164,8 @@ check: rust-build sherpa-check loader-check jitter-ring-check radio-interlock-ch
 rust-check: rust-quality check
 
 # Missing branch instrumentation is a failure, never an implicit coverage pass.
+# Select TURN's workspace test executables before package-specific builds change
+# Cargo's test build inputs.
 COVERAGE_TOOLCHAIN ?= nightly-2025-06-24
 rust-coverage: | build
 	mkdir -p build/coverage
@@ -177,14 +180,14 @@ rust-coverage: | build
 		export LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH"; \
 		integration_status=0; \
 		$(CARGO) test --locked --release --workspace --all-targets --no-fail-fast || integration_status=$$?; \
-		$(CARGO) test --locked --release -p rptadv-peer-support --lib \
-			webrtc::opus::tests::released_opus_negotiates_and_exports_frames_and_provenance \
-			-- --ignored --exact || integration_status=$$?; \
-		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
 		if [ -n "$${RPTADV_TURN_COVERAGE_RUNNER:-}" ]; then \
 			python3 rust/peer-support/tests/fixtures/run-webrtc-turn.py \
 				--coverage "$(CARGO)" "$$RPTADV_TURN_COVERAGE_RUNNER" || integration_status=$$?; \
 		fi; \
+		$(CARGO) test --locked --release -p rptadv-peer-support --lib \
+			webrtc::opus::tests::released_opus_negotiates_and_exports_frames_and_provenance \
+			-- --ignored --exact || integration_status=$$?; \
+		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
 		if [ -n "$${RPTADV_ECHO_COVERAGE_RUNNER:-}" ]; then \
 			sh "$$RPTADV_ECHO_COVERAGE_RUNNER" "$(CARGO)" || integration_status=$$?; \
 		fi; \
@@ -354,14 +357,24 @@ integration: install-check
 coverage-integration: coverage-install-check
 integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixture/libusbradioplus_asterisk.so.1 site-gpio-check site-hwmon-check sip-adapter-check
 	install -m 0755 build/chan_rpt_fixture.so build/stage$(asteriskmoddir)/
-	@status=0; export RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)"; \
+	$(MAKE) --jobs=$(INTEGRATION_JOBS) --keep-going \
+		RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" \
+		REVIEW_PROFILE="$(if $(filter coverage-integration,$@),--release)" \
+		integration-asterisk integration-standalone
+
+# Keep the Asterisk fixtures serial; the standalone reviewer owns its own
+# temporary workspace, providers, and child processes.
+integration-asterisk: export RPT_TEST_MODULE_DIR := $(RPT_TEST_MODULE_DIR)
+integration-asterisk:
+	@status=0; \
 		python3 tests/test_rust_asterisk_lifecycle.py || status=$$?; \
 		python3 tests/test_asterisk_integration.py || status=$$?; \
 		python3 tests/test_link_integration.py || status=$$?; \
-		$(TEST_ENV) CC="$(CC)" RPTADV_TEST_OPERATOR_CLI="$(RUST_OUTPUT)/rpt-advanced-cli" \
-			python3 $(NATIVE_REVIEW_TEST) \
-			"$(CURDIR)/build/rpt-advanced" --cargo "$(CARGO)" $(if $(filter coverage-integration,$@),--release) || status=$$?; \
 		exit "$$status"
+
+integration-standalone:
+	$(TEST_ENV) CC="$(CC)" RPTADV_TEST_OPERATOR_CLI="$(RUST_OUTPUT)/rpt-advanced-cli" \
+		python3 $(NATIVE_REVIEW_TEST) "$(CURDIR)/build/rpt-advanced" --cargo "$(CARGO)" $(REVIEW_PROFILE)
 
 dist: | build
 	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
