@@ -239,4 +239,52 @@ mod tests {
         assert!(debug.contains("MappedInput") && debug.contains("owner"));
         assert!(!debug.contains("506315"));
     }
+
+    #[test]
+    fn only_an_authenticated_attached_reverse_caller_collects_the_private_menu_return() {
+        use crate::link::{PhoneAccountId, PhoneCallId, PhoneSource};
+
+        let source = PhoneSource::new(
+            PhoneAccountId::new("account").unwrap(),
+            1,
+            PhoneCallId::new([1; 16]).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let profile = Arc::new(CommandProfile {
+            owner: ResourceScope::Port("00000000-0000-4000-8000-000000000001".parse().unwrap()),
+            public_key: PortKey::new("repeater"),
+            network_node: None,
+            route_generation: None,
+            language: Arc::new(CommandLanguage::standard()),
+        });
+        let collect = |reply| {
+            let mut collector =
+                MappedCollector::new(Arc::clone(&profile), 1).with_phone(Some(reply));
+            for digit in RETURN_TO_PHONE_MENU.chars() {
+                assert!(
+                    collector
+                        .feed(DigitEvent::Digit { digit, now_ms: 0 }, false)
+                        .is_none()
+                );
+            }
+            collector.feed(DigitEvent::Unkey { now_ms: 1 }, false)
+        };
+
+        let incoming = PeerSignals::for_reverse_phone(source.clone());
+        let outgoing = PeerSignals::for_outgoing_phone(source);
+        assert!(outgoing.reply_target().phone_media_allowed());
+        assert!(collect(outgoing.reply_target()).is_none());
+        assert!(collect(incoming.reply_target()).is_none());
+
+        assert!(incoming.authenticate_phone());
+        incoming.set_reverse_phone_attachment(false);
+        assert!(collect(incoming.reply_target()).is_none());
+        incoming.set_reverse_phone_attachment(true);
+        let Some(DigitOutcome::Mapped(input)) = collect(incoming.reply_target()) else {
+            panic!("expected a return to the attached caller's private menu");
+        };
+        assert_eq!(input.symbols.as_str(), RETURN_TO_PHONE_MENU);
+    }
 }

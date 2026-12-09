@@ -202,11 +202,8 @@ fn target(uri: &Uri) -> Result<PathAndQuery, StatusCode> {
         .path_and_query()
         .ok_or(StatusCode::BAD_REQUEST)?
         .as_str();
-    if uri.scheme().is_some()
-        || uri.authority().is_some()
-        || !path.starts_with('/')
-        || path.starts_with("//")
-    {
+    // Authority-form has no path_and_query; absolute-form carries a scheme.
+    if uri.scheme().is_some() || !path.starts_with('/') || path.starts_with("//") {
         return Err(StatusCode::BAD_REQUEST);
     }
     if path.len() > TARGET_BYTES {
@@ -283,7 +280,7 @@ struct Upgrade {
     stream: StatusStream,
 }
 
-struct Connection {
+pub(super) struct Connection {
     state: Shared,
     policy: Arc<OriginPolicy>,
     chain: Chain,
@@ -292,6 +289,25 @@ struct Connection {
 }
 
 impl Connection {
+    // The connection proof stays live exactly while the authenticated HTTP task owns it.
+    pub(super) async fn while_authenticated(
+        chain: Option<Chain>,
+        state: Shared,
+        policy: Arc<OriginPolicy>,
+        serve: impl AsyncFnOnce(Arc<Self>),
+    ) {
+        let Some(chain) = chain else { return };
+        let owner = super::ConnectionOwner(super::ConnectionProof(Arc::new(true.into())));
+        let connection = Arc::new(Self {
+            state,
+            policy,
+            chain,
+            proof: owner.0.clone(),
+            upgrade: Mutex::new(None),
+        });
+        serve(connection).await;
+    }
+
     async fn handle(
         &self,
         mut request: Request<Incoming>,
@@ -533,41 +549,46 @@ pub(super) async fn serve(
                     let tls = timeout(HANDSHAKE_TIME, TlsAcceptor::from(config).accept(socket)).await;
                     drop(permit);
                     let Ok(Ok(stream)) = tls else { return; };
-                    let Some(certs) = stream.get_ref().1.peer_certificates() else { return; };
-                    let chain: Chain = Arc::from(certs);
-                    let owner = super::ConnectionOwner(super::ConnectionProof(Arc::new(true.into())));
-                    let connection = Arc::new(Connection {
-                        state, policy, chain, proof: owner.0.clone(), upgrade: Mutex::new(None),
-                    });
-                    let http_connection = connection.clone();
-                    let service = service_fn(move |req| {
-                        let http_connection = http_connection.clone();
-                        async move {
-                            Ok::<_, Infallible>(http_connection.handle(req).await
-                                .unwrap_or_else(|fault| encode(empty(fault))))
+                    let peer = stream.get_ref().1.peer_certificates().map(Arc::from);
+                    Connection::while_authenticated(peer, state, policy, async move |connection| {
+                        let http_connection = connection.clone();
+                        let service = service_fn(move |req| {
+                            let http_connection = http_connection.clone();
+                            async move {
+                                Ok::<_, Infallible>(http_connection.handle(req).await
+                                    .unwrap_or_else(|fault| encode(empty(fault))))
+                            }
+                        });
+                        let mut http = http1::Builder::new();
+                        http.timer(TokioTimer::new()).header_read_timeout(HEADER_TIME)
+                            .max_headers(HEADERS).max_header_size(HEADER_BYTES).max_buf_size(HEADER_BYTES);
+                        let run = http.serve_connection(TokioIo::new(stream), service).with_upgrades();
+                        tokio::select! {
+                            _ = shutdown.wait_for(|stopping| *stopping) => return,
+                            _ = timeout(CONNECTION_TIME, run) => {}
                         }
-                    });
-                    let mut http = http1::Builder::new();
-                    http.timer(TokioTimer::new()).header_read_timeout(HEADER_TIME)
-                        .max_headers(HEADERS).max_header_size(HEADER_BYTES).max_buf_size(HEADER_BYTES);
-                    let run = http.serve_connection(TokioIo::new(stream), service).with_upgrades();
-                    tokio::select! {
-                        _ = shutdown.wait_for(|stopping| *stopping) => return,
-                        _ = timeout(CONNECTION_TIME, run) => {}
-                    }
-                    let upgrade = connection.upgrade.lock().expect("upgraded connection").take();
-                    if let Some(Upgrade { offer, actor, stream, compressed }) = upgrade {
-                        // Return HTTP capacity at upgrade; the same task remains owned by
-                        // the listener's JoinSet with the TLS proof through stream shutdown.
-                        drop(http_slot);
-                        status::run(offer, stream, compressed, connection.stream_authorization(&actor), shutdown).await;
-                    }
+                        let upgrade = connection.upgrade.lock().expect("upgraded connection").take();
+                        if let Some(Upgrade { offer, actor, stream, compressed }) = upgrade {
+                            // Return HTTP capacity at upgrade; the same task remains owned by
+                            // the listener's JoinSet with the TLS proof through stream shutdown.
+                            drop(http_slot);
+                            status::run(offer, stream, compressed, connection.stream_authorization(&actor), shutdown).await;
+                        }
+                    }).await;
                 });
             }
         }
     }
     stopping.send_replace(true);
-    if timeout(SHUTDOWN_TIME, async {
+    drain_clients(clients, &health, SHUTDOWN_TIME).await;
+}
+
+pub(super) async fn drain_clients(
+    mut clients: JoinSet<()>,
+    health: &super::Health,
+    grace: Duration,
+) {
+    if timeout(grace, async {
         while let Some(result) = clients.join_next().await {
             health.joined(result);
         }

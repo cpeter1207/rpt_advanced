@@ -21,6 +21,33 @@ use std::{
 #[path = "../../tests/support/sip_digest.rs"]
 mod digest;
 
+struct SipFixtureFrontend<const HANDLE_AVAILABLE: bool>;
+
+unsafe impl<const HANDLE_AVAILABLE: bool> crate::frontend::Frontend
+    for SipFixtureFrontend<HANDLE_AVAILABLE>
+{
+    unsafe fn host<'a>(context: *mut c_void) -> Option<&'a PhoneHost> {
+        unsafe { context.cast::<PhoneHost>().as_ref() }
+    }
+
+    unsafe fn call<'a>(peer: *mut c_void) -> Option<&'a PrivateCall> {
+        unsafe { peer.cast::<PrivateCall>().as_ref() }
+    }
+
+    fn wrap(call: PrivateCall) -> *mut c_void {
+        if HANDLE_AVAILABLE {
+            Box::into_raw(Box::new(call)).cast()
+        } else {
+            drop(call);
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe fn discard(peer: *mut c_void) {
+        drop(unsafe { Box::from_raw(peer.cast::<PrivateCall>()) });
+    }
+}
+
 fn drive(host: &PhoneHost, ticket: usize, reverse: bool) {
     let end = Instant::now() + Duration::from_secs(4);
     while !host.drive(ticket, reverse).unwrap() {
@@ -117,11 +144,11 @@ fn reject_source_reset(call: &PrivateCall) {
     assert_eq!(call.elapsed_ms(), Err(crate::Error::Retired));
 }
 
-fn sip_account(upstream: SocketAddr, jitter_ms: [u32; 3]) -> PreparedAccount {
+fn sip_account(upstream: SocketAddr, jitter_ms: [u32; 3], generation: u64) -> PreparedAccount {
     PreparedAccount::copy(AccountRow {
         port_id: [1; 16],
         account_id: [2; 16],
-        generation: 7,
+        generation,
         protocol: Protocol::Sip,
         server: "127.0.0.1",
         port: upstream.port(),
@@ -154,7 +181,7 @@ fn register_sip(
         incoming,
     );
     let ticket = host
-        .prepare(vec![sip_account(upstream, jitter_ms)])
+        .prepare(vec![sip_account(upstream, jitter_ms, 7)])
         .unwrap();
     assert!(!host.drive(ticket, false).unwrap());
     let mut bytes = [0; 8192];
@@ -186,7 +213,7 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
             assert!(tx.try_send(call).is_ok());
         }),
     );
-    let row = |jitter_ms| sip_account(upstream, jitter_ms);
+    let row = |jitter_ms| sip_account(upstream, jitter_ms, 7);
     let expect_rejected = |ticket| {
         assert_eq!(host.drive(ticket, false), Ok(false));
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -266,6 +293,13 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
     // No telephone-event payload was negotiated in this dialog's actual SDP.
     // The grouped frontend metadata must preserve the native receive mode.
     let mut info: crate::abi::rptadv_peer_info_v1 = unsafe { std::mem::zeroed() };
+    info.struct_size = std::mem::size_of_val(&info) as u32 - 1;
+    assert_eq!(
+        unsafe { crate::frontend::info(&call, std::ptr::null_mut()) },
+        -1
+    );
+    assert_eq!(unsafe { crate::frontend::info(&call, &mut info) }, -1);
+    assert_eq!(info.qso_generation, 0);
     info.struct_size = std::mem::size_of_val(&info) as u32;
     assert_eq!(unsafe { crate::frontend::info(&call, &mut info) }, 0);
     assert_eq!(
@@ -275,7 +309,21 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
     );
     let generations = call.generations();
     assert_eq!(generations.0, 7);
-    call.answer_permit().answer().unwrap();
+    let mut admitted = None;
+    crate::frontend::incoming::<SipFixtureFrontend<true>>(
+        call,
+        |request, peer| {
+            assert!(!peer.is_null());
+            assert_eq!(unsafe { (*request).protocol }, 3);
+            0
+        },
+        |_, peer| {
+            // The fixture takes the unique handle when it accepts the offered call.
+            admitted = Some(*unsafe { Box::from_raw(peer.cast::<PrivateCall>()) });
+            0
+        },
+    );
+    let call = admitted.expect("the frontend must transfer the admitted call");
     let response = loop {
         let (message, remote) = registrar::receive_register(&signaling, &mut bytes).unwrap();
         assert_eq!(remote, contact);
@@ -463,11 +511,22 @@ fn active_dialog_keeps_queued_rtp_pcm_and_private_identity_through_policy_edits(
         assert!(Instant::now() < end);
         thread::sleep(Duration::from_millis(2));
     }
+    assert_eq!(unsafe { crate::frontend::info(&call, &mut info) }, -1);
+    assert_eq!(info.qso_generation, generations.1);
     drop(call);
     withdraw_sip(&host, &signaling, contact);
 }
 
 fn withdraw_sip(host: &PhoneHost, signaling: &UdpSocket, contact: SocketAddr) {
+    withdraw_sip_before_ack(host, signaling, contact, || {});
+}
+
+fn withdraw_sip_before_ack(
+    host: &PhoneHost,
+    signaling: &UdpSocket,
+    contact: SocketAddr,
+    before_ack: impl FnOnce(),
+) {
     let mut bytes = [0; 8192];
     let withdraw = host.prepare(Vec::new()).unwrap();
     assert!(!host.drive(withdraw, false).unwrap());
@@ -476,6 +535,7 @@ fn withdraw_sip(host: &PhoneHost, signaling: &UdpSocket, contact: SocketAddr) {
         assert_eq!(remote, contact);
         if message.starts_with("REGISTER ") {
             assert_eq!(registrar::header(&message, "Expires"), "0");
+            before_ack();
             signaling
                 .send_to(registrar::response(&message, 200, false).as_bytes(), remote)
                 .unwrap();
@@ -519,6 +579,7 @@ fn remote_cancel_before_answer_quiesces_only_the_offered_sip_call() {
     sdp_request(&signaling, contact, "INVITE", to, &offer);
     let call = rx.recv_timeout(Duration::from_secs(4)).unwrap();
     let pending_answer = call.answer_permit();
+    let retiring_answer = call.answer_permit();
     let original = AtomicUsize::new(0);
     let replacement = AtomicUsize::new(0);
     let attach = |counter: &AtomicUsize| unsafe {
@@ -586,19 +647,43 @@ fn remote_cancel_before_answer_quiesces_only_the_offered_sip_call() {
     }
     assert_eq!(pending_answer.answer(), Err(Error::Retired));
     assert!(matches!(attach(&replacement), Err(Error::Retired)));
-    drop(lease);
-    assert_eq!(replacement.load(Ordering::Relaxed), 0);
     assert_eq!(host.observe(&[1; 16], &[2; 16], 7).unwrap(), 2);
-    drop(call);
     signaling
         .set_read_timeout(Some(Duration::from_secs(4)))
         .unwrap();
-    withdraw_sip(&host, &signaling, contact);
+    withdraw_sip_before_ack(&host, &signaling, contact, || {
+        // The native offer is terminal, but its callback still holds the call
+        // slot and the unacknowledged withdrawal keeps its account retiring.
+        assert_eq!(retiring_answer.answer(), Err(Error::Retired));
+        drop(lease);
+        assert_eq!(replacement.load(Ordering::Relaxed), 0);
+        drop(call);
+    });
 }
 
 #[test]
 fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
     use registrar::{header, receive_register, response};
+    use std::{
+        ptr,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct CompletingStep<'a> {
+        call: &'a PrivateCall,
+        steps: AtomicUsize,
+        complete: AtomicBool,
+    }
+
+    unsafe extern "C" fn complete_call(context: *mut c_void) -> i32 {
+        // SAFETY: The context and its call outlive the synchronously detached lease.
+        let step = unsafe { &*context.cast::<CompletingStep<'_>>() };
+        if step.steps.load(Ordering::Relaxed) == 0 && step.call.set_deadline(250_000_000).is_err() {
+            return 0;
+        }
+        step.steps.fetch_add(1, Ordering::Release);
+        i32::from(step.complete.load(Ordering::Acquire))
+    }
 
     let signaling = UdpSocket::bind("127.0.0.1:0").unwrap();
     let authority = signaling.local_addr().unwrap();
@@ -607,14 +692,50 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
         [20, 40, 100],
         Arc::new(|_| panic!("unexpected incoming dialog")),
     );
+    let callbacks = crate::frontend::operations::<SipFixtureFrontend<true>>();
+    let context = ptr::from_ref(&host).cast_mut().cast();
+    let begin = |destination: &[u8]| {
+        let mut pending = ptr::null_mut();
+        let destination = abi::rptadv_peer_bytes_v1 {
+            data: destination.as_ptr(),
+            length: destination.len(),
+        };
+        // The returned handle owns one DialAttempt until the caller cancels it.
+        assert_eq!(
+            unsafe {
+                callbacks.begin.unwrap()(
+                    context,
+                    [1; 16].as_ptr(),
+                    [2; 16].as_ptr(),
+                    7,
+                    destination,
+                    160,
+                    &mut pending,
+                )
+            },
+            0
+        );
+        assert!(!pending.is_null());
+        // Use the same ownership guard as cancel, including when an assertion fails.
+        unsafe { Box::from_raw(pending.cast::<crate::selection::DialAttempt>()) }
+    };
+    let poll = |attempt: &mut crate::selection::DialAttempt, progress| {
+        let mut peer = ptr::null_mut();
+        let status = unsafe {
+            callbacks.poll.unwrap()(context, ptr::from_mut(attempt).cast(), progress, &mut peer)
+        };
+        let call = (!peer.is_null()).then(|| unsafe { Box::from_raw(peer.cast::<PrivateCall>()) });
+        (status, call)
+    };
     let early_media = UdpSocket::bind("127.0.0.1:0").unwrap();
     let final_media = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut wire = [0; 8192];
-    let send_answer = |invite: &str, code, media: SocketAddr| {
+    let pcmu = (0, "PCMU/8000");
+    let send_sdp_answer = |invite: &str, code, media: SocketAddr, (payload, format), direction| {
         let family = if media.is_ipv4() { "IP4" } else { "IP6" };
         let ip = media.ip();
         let sdp = format!(
-            "v=0\r\no=fixture 1 1 IN {family} {ip}\r\ns=private\r\nc=IN {family} {ip}\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n",
+            "v=0\r\no=fixture 1 1 IN {family} {ip}\r\ns=private\r\nc=IN {family} {ip}\r\nt=0 0\r\nm=audio {} RTP/AVP {payload}\r\na=rtpmap:{payload} {format}\r\na=ptime:20\r\na={direction}\r\n",
             media.port(),
         );
         let reply = response(invite, code, false).replace(
@@ -625,6 +746,9 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
             ),
         );
         signaling.send_to(reply.as_bytes(), contact).unwrap();
+    };
+    let send_answer = |invite: &str, code, media, format| {
+        send_sdp_answer(invite, code, media, format, "sendrecv");
     };
     let receive = |wire: &mut [u8], method: &str| {
         let (request, source) = receive_register(&signaling, wire).unwrap();
@@ -637,44 +761,104 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
         request
     };
 
-    let mut rejected = host.begin_dial([1; 16], [2; 16], 7, "741").unwrap();
-    assert!(rejected.poll(&host).unwrap().is_none());
+    let play_early_pcmu = |attempt: &mut crate::selection::DialAttempt, invite: &str| {
+        let port = invite
+            .lines()
+            .find_map(|line| line.strip_prefix("m=audio "))
+            .and_then(|media| media.split_whitespace().next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut packet = [0x99; 172];
+        packet[..2].copy_from_slice(&[0x80, 0]);
+        packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+        let mut pcm = [0.0; 160];
+        let mut progress = abi::rptadv_phone_progress_v1 {
+            struct_size: size_of::<abi::rptadv_phone_progress_v1>() as u32,
+            abi_version: 1,
+            ringing: 0,
+            final_status: 0,
+            pcm: pcm.as_mut_ptr(),
+            capacity: pcm.len(),
+            frames: 0,
+            sample_rate: 0,
+            reserved: 0,
+        };
+        let start = Instant::now();
+        for sequence in 1u16.. {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "missing early RTP playout"
+            );
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+            packet[4..8].copy_from_slice(&(u32::from(sequence) * 160).to_be_bytes());
+            early_media.send_to(&packet, ("127.0.0.1", port)).unwrap();
+            let (status, peer) = poll(attempt, &mut progress);
+            assert_eq!(status, 1);
+            assert!(peer.is_none());
+            if progress.frames != 0 {
+                assert_eq!(progress.sample_rate, 8_000);
+                assert!(pcm[..progress.frames].iter().any(|sample| *sample > 0.01));
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let mut rejected = begin(b"741");
+    let (status, peer) = poll(&mut rejected, ptr::null_mut());
+    assert_eq!(status, 1);
+    assert!(peer.is_none());
     let invite = receive(&mut wire, "INVITE sip:741@");
     let rejected_id = header(&invite, "Call-ID");
-    let port = invite
-        .lines()
-        .find_map(|line| line.strip_prefix("m=audio "))
-        .and_then(|media| media.split_whitespace().next())
-        .unwrap()
-        .parse()
-        .unwrap();
 
-    send_answer(&invite, 183, early_media.local_addr().unwrap());
-    let mut packet = [0x99; 172];
-    packet[..2].copy_from_slice(&[0x80, 0]);
-    packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+    send_answer(&invite, 183, early_media.local_addr().unwrap(), pcmu);
     let mut pcm = [0.0; 160];
-    let start = Instant::now();
-    for sequence in 1u16.. {
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "missing early RTP playout"
-        );
-        packet[2..4].copy_from_slice(&sequence.to_be_bytes());
-        packet[4..8].copy_from_slice(&(u32::from(sequence) * 160).to_be_bytes());
-        early_media.send_to(&packet, ("127.0.0.1", port)).unwrap();
-        assert!(rejected.poll(&host).unwrap().is_none());
-        // SAFETY: copy writes to the supplied PCM buffer for the duration of the call.
-        let (_, _, frames, rate) = unsafe { rejected.progress.copy(pcm.as_mut_ptr(), pcm.len()) };
-        if frames != 0 {
-            assert_eq!(rate, 8_000);
-            assert!(pcm[..frames].iter().any(|sample| *sample > 0.01));
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
+    // Header probes use the same complete descriptor and caller-owned PCM storage.
+    let progress_size = size_of::<abi::rptadv_phone_progress_v1>() as u32;
+    let mut progress: abi::rptadv_phone_progress_v1 = unsafe { std::mem::zeroed() };
+    let unaligned = ptr::from_mut(&mut progress)
+        .cast::<u8>()
+        .wrapping_add(1)
+        .cast();
+    let (status, peer) = poll(&mut rejected, unaligned);
+    assert_eq!(status, -1);
+    assert!(peer.is_none());
+    progress.capacity = pcm.len();
+    progress.pcm = pcm.as_mut_ptr();
+    for (size, version, reserved) in [
+        (progress_size - 1, 1, 0),
+        (progress_size, 2, 0),
+        (progress_size, 1, 1),
+    ] {
+        progress.struct_size = size;
+        progress.abi_version = version;
+        progress.reserved = reserved;
+        let (status, peer) = poll(&mut rejected, &mut progress);
+        assert_eq!(status, -1);
+        assert!(peer.is_none());
     }
+    progress.reserved = 0;
+    progress.pcm = ptr::null_mut();
+    let (status, peer) = poll(&mut rejected, &mut progress);
+    assert_eq!(status, -1);
+    assert!(peer.is_none());
+    progress.capacity = pcm.len() - 1;
+    progress.pcm = pcm.as_mut_ptr().cast::<u8>().wrapping_add(1).cast();
+    let (status, peer) = poll(&mut rejected, &mut progress);
+    assert_eq!(status, -1);
+    assert!(peer.is_none());
+    progress.capacity = 0;
+    progress.pcm = ptr::null_mut();
+    let (status, peer) = poll(&mut rejected, &mut progress);
+    assert_eq!(status, 1);
+    assert!(peer.is_none());
+    assert_eq!((progress.frames, progress.sample_rate), (0, 0));
+    progress.capacity = pcm.len();
+    progress.pcm = pcm.as_mut_ptr();
+    play_early_pcmu(&mut rejected, &invite);
 
-    send_answer(&invite, 200, final_media.local_addr().unwrap());
+    send_answer(&invite, 200, final_media.local_addr().unwrap(), pcmu);
     assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), rejected_id);
     let bye = receive(&mut wire, "BYE ");
     assert_eq!(header(&bye, "Call-ID"), rejected_id);
@@ -683,9 +867,11 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        match rejected.poll(&host) {
-            Err(Error::Retired) => break,
-            Ok(None) => assert!(
+        let (status, peer) = poll(&mut rejected, &mut progress);
+        assert!(peer.is_none());
+        match status {
+            -1 => break,
+            1 => assert!(
                 Instant::now() < deadline,
                 "changed final answer was not retired"
             ),
@@ -693,62 +879,140 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
         }
         thread::sleep(Duration::from_millis(2));
     }
-    // SAFETY: copy writes to the supplied PCM buffer for the duration of the call.
-    let (ring, _, frames, _) = unsafe { rejected.progress.copy(pcm.as_mut_ptr(), pcm.len()) };
-    assert_eq!((ring, frames), (0, 0));
+    assert_eq!((progress.ringing, progress.frames), (0, 0));
     assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
 
-    // A dual-stack upstream can offer media on a different address family.
-    // This IPv4 offer cannot adopt it. Settle only that provisional dialog.
+    let mut upgrade = begin(b"745");
+    let (status, peer) = poll(&mut upgrade, ptr::null_mut());
+    assert_eq!(status, 1);
+    assert!(peer.is_none());
+    let invite = receive(&mut wire, "INVITE sip:745@");
+    let upgraded_id = header(&invite, "Call-ID");
+    let endpoint = early_media.local_addr().unwrap();
+    send_answer(&invite, 183, endpoint, pcmu);
+    play_early_pcmu(&mut upgrade, &invite);
+    send_answer(&invite, 200, endpoint, pcmu);
+    assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), upgraded_id);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let upgraded = loop {
+        let (status, peer) = poll(&mut upgrade, &mut progress);
+        if let Some(call) = peer {
+            assert_eq!(status, 0);
+            assert_eq!((progress.ringing, progress.frames), (0, 0));
+            break call;
+        }
+        assert_eq!(status, 1);
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    };
+    while !upgraded.established() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(upgraded.source(), authority);
+    assert_eq!(upgraded.generations().0, 7);
+    assert_eq!(upgraded.rate(), 8_000);
+
+    let completing = CompletingStep {
+        call: &upgraded,
+        steps: AtomicUsize::new(0),
+        complete: AtomicBool::new(false),
+    };
+    // SAFETY: The step context is live until its callback registration is dropped below.
+    let lease =
+        unsafe { upgraded.attach(complete_call, ptr::from_ref(&completing).cast_mut().cast()) }
+            .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while completing.steps.load(Ordering::Acquire) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "SIP owner did not schedule its deadline"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(upgraded.established());
+    completing.complete.store(true, Ordering::Release);
+    let bye = receive(&mut wire, "BYE ");
+    assert_eq!(header(&bye, "Call-ID"), upgraded_id);
+    assert!(!upgraded.live());
+    signaling
+        .send_to(response(&bye, 200, false).as_bytes(), contact)
+        .unwrap();
+    let stopped = completing.steps.load(Ordering::Acquire);
+    drop(lease);
+    assert_eq!(completing.steps.load(Ordering::Acquire), stopped);
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+
+    // The IPv4 offer cannot adopt an IPv6 endpoint or negotiate receive-only media.
     let ipv6_media = SocketAddr::new(
         std::net::Ipv6Addr::LOCALHOST.into(),
         early_media.local_addr().unwrap().port(),
     );
-    let mut incompatible = host.begin_dial([1; 16], [2; 16], 7, "743").unwrap();
-    assert!(incompatible.poll(&host).unwrap().is_none());
-    let offered = receive(&mut wire, "INVITE sip:743@");
-    let incompatible_id = header(&offered, "Call-ID");
-    assert_ne!(incompatible_id, rejected_id);
-    assert!(offered.contains("c=IN IP4 127.0.0.1\r\n"));
-    send_answer(&offered, 183, ipv6_media);
-    let cancel = receive(&mut wire, "CANCEL ");
-    assert_eq!(header(&cancel, "Call-ID"), incompatible_id);
-    for (request, status) in [(&cancel, 200), (&offered, 487)] {
-        signaling
-            .send_to(response(request, status, false).as_bytes(), contact)
-            .unwrap();
-    }
-    assert_eq!(
-        header(&receive(&mut wire, "ACK "), "Call-ID"),
-        incompatible_id
-    );
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match incompatible.poll(&host) {
-            Err(Error::Retired) => break,
-            Ok(None) => assert!(
-                Instant::now() < deadline,
-                "incompatible provisional answer was not retired"
-            ),
-            _ => panic!("incompatible provisional answer transferred the call"),
+    let incompatible_ids = [
+        ("743", ipv6_media, "sendrecv"),
+        ("746", early_media.local_addr().unwrap(), "recvonly"),
+    ]
+    .map(|(destination, media, direction)| {
+        let mut incompatible = host.begin_dial([1; 16], [2; 16], 7, destination).unwrap();
+        assert!(incompatible.poll(&host).unwrap().is_none());
+        let offered = receive(&mut wire, &format!("INVITE sip:{destination}@"));
+        let incompatible_id = header(&offered, "Call-ID");
+        assert_ne!(incompatible_id, rejected_id);
+        assert!(offered.contains("c=IN IP4 127.0.0.1\r\n"));
+        send_sdp_answer(&offered, 183, media, pcmu, direction);
+        let cancel = receive(&mut wire, "CANCEL ");
+        assert_eq!(header(&cancel, "Call-ID"), incompatible_id);
+        for (request, status) in [(&cancel, 200), (&offered, 487)] {
+            signaling
+                .send_to(response(request, status, false).as_bytes(), contact)
+                .unwrap();
         }
-        thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+        assert_eq!(
+            header(&receive(&mut wire, "ACK "), "Call-ID"),
+            incompatible_id
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match incompatible.poll(&host) {
+                Err(Error::Retired) => break,
+                Ok(None) => assert!(
+                    Instant::now() < deadline,
+                    "incompatible provisional answer was not retired: {destination}"
+                ),
+                _ => panic!("incompatible provisional answer transferred the call"),
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+        incompatible_id.to_owned()
+    });
+    assert_ne!(incompatible_ids[0], incompatible_ids[1]);
 
-    let mut next = host.begin_dial([1; 16], [2; 16], 7, "742").unwrap();
-    assert!(next.poll(&host).unwrap().is_none());
+    let mut next = begin(b"742");
+    let (status, peer) = poll(&mut next, ptr::null_mut());
+    assert_eq!(status, 1);
+    assert!(peer.is_none());
     let invite = receive(&mut wire, "INVITE sip:742@");
     let dialog = header(&invite, "Call-ID");
     assert_ne!(dialog, rejected_id);
-    assert_ne!(dialog, incompatible_id);
-    send_answer(&invite, 200, final_media.local_addr().unwrap());
+    assert!(incompatible_ids.iter().all(|id| id.as_str() != dialog));
+    send_answer(
+        &invite,
+        200,
+        final_media.local_addr().unwrap(),
+        (9, "G722/8000"),
+    );
     assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), dialog);
     let deadline = Instant::now() + Duration::from_secs(4);
     let call = loop {
-        if let Some(call) = next.poll(&host).unwrap() {
+        let (status, peer) = poll(&mut next, &mut progress);
+        if let Some(call) = peer {
+            assert_eq!(status, 0);
+            assert_eq!((progress.ringing, progress.frames), (0, 0));
             break call;
         }
+        assert_eq!(status, 1);
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(2));
     };
@@ -758,13 +1022,83 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
     }
     assert_eq!(call.generations().0, 7);
     assert_eq!(call.source(), authority);
-    assert_eq!(call.rate(), 8_000);
-    drop(call);
+    assert_eq!(call.rate(), 16_000);
+    // SAFETY: The caller initializes the size before the synchronous ABI writes
+    // this otherwise zeroed, fully allocated result.
+    let mut result: abi::rptadv_codec_encode_result_v1 = unsafe { std::mem::zeroed() };
+    result.struct_size = size_of::<abi::rptadv_codec_encode_result_v1>() as u32;
+    let mut encoded = [0; 160];
+    let samples = [0.25; 320];
+    call.reset_encoder().unwrap();
+    assert_eq!(
+        unsafe {
+            crate::frontend::prepare_audio(
+                &call,
+                samples.as_ptr(),
+                samples.len(),
+                encoded.as_mut_ptr(),
+                encoded.len(),
+                0,
+                &mut result,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        (
+            result.consumed_frames,
+            result.packet_frames,
+            result.encoded_bytes
+        ),
+        (320, 320, 160)
+    );
+    assert_eq!(call.answer_permit().answer(), Err(Error::Retired));
     let bye = receive(&mut wire, "BYE ");
     assert_eq!(header(&bye, "Call-ID"), dialog);
     signaling
         .send_to(response(&bye, 200, false).as_bytes(), contact)
         .unwrap();
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
+    drop(call);
+
+    let declined = crate::frontend::operations::<SipFixtureFrontend<false>>()
+        .poll
+        .unwrap();
+    let mut attempt = begin(b"744");
+    let mut peer = ptr::null_mut();
+    let drive_declined = |attempt: &mut crate::selection::DialAttempt, peer: &mut *mut c_void| unsafe {
+        declined(
+            context,
+            ptr::from_mut(attempt).cast(),
+            ptr::null_mut(),
+            peer,
+        )
+    };
+    assert_eq!(drive_declined(&mut attempt, &mut peer), 1);
+    let invite = receive(&mut wire, "INVITE sip:744@");
+    let refused = header(&invite, "Call-ID");
+    send_answer(&invite, 200, final_media.local_addr().unwrap(), pcmu);
+    assert_eq!(header(&receive(&mut wire, "ACK "), "Call-ID"), refused);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let status = drive_declined(&mut attempt, &mut peer);
+        assert!(peer.is_null());
+        if status == -1 {
+            break;
+        }
+        assert_eq!(status, 1);
+        assert!(
+            Instant::now() < deadline,
+            "frontend never declined the answered call"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let bye = receive(&mut wire, "BYE ");
+    assert_eq!(header(&bye, "Call-ID"), refused);
+    signaling
+        .send_to(response(&bye, 200, false).as_bytes(), contact)
+        .unwrap();
+    assert_eq!(host.observe(&[1; 16], &[2; 16], 7), Ok(2));
     withdraw_sip(&host, &signaling, contact);
 }
 
@@ -775,8 +1109,48 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     use crate::{JitterProvider, accounts::Route, sip_provider::Provider};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
+
+    #[derive(Default)]
+    struct DeclinedStep {
+        lease: Mutex<Option<super::Registration>>,
+        steps: AtomicUsize,
+    }
+
+    unsafe extern "C" fn detach_declined(context: *mut c_void) -> i32 {
+        // SAFETY: This context outlives the owning reactor and its callback.
+        let step = unsafe { &*context.cast::<DeclinedStep>() };
+        let lease = step.lease.lock().unwrap().take();
+        drop(lease);
+        step.steps.fetch_add(1, Ordering::Release);
+        0
+    }
+
+    struct StopSibling<'a> {
+        steps: &'a AtomicUsize,
+        sibling_steps: &'a AtomicUsize,
+        sibling: Mutex<Option<super::Registration>>,
+        sibling_final_steps: AtomicUsize,
+    }
+
+    unsafe extern "C" fn count_and_stop_sibling(context: *mut c_void) -> i32 {
+        // SAFETY: The callback and both counters live through reactor shutdown.
+        let step = unsafe { &*context.cast::<StopSibling<'_>>() };
+        let sibling = step.sibling.lock().unwrap().take();
+        if let Some(sibling) = sibling {
+            drop(sibling);
+            step.sibling_final_steps.store(
+                step.sibling_steps.load(Ordering::Relaxed),
+                Ordering::Release,
+            );
+        }
+        step.steps.fetch_add(1, Ordering::Relaxed);
+        0
+    }
 
     fn wait(mut ready: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(5);
@@ -820,6 +1194,15 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     );
     let provider = unsafe { Provider::load(&provider_path) }.unwrap();
     let jitter = unsafe { JitterProvider::load(&jitter_path) }.unwrap();
+    // Keep the context alive until the reactor has stopped, including on unwind.
+    let declined_step = DeclinedStep::default();
+    let counters: Box<[AtomicUsize; 9]> = Box::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    let stop_sibling = StopSibling {
+        steps: &counters[0],
+        sibling_steps: &counters[1],
+        sibling: Mutex::new(None),
+        sibling_final_steps: AtomicUsize::new(0),
+    };
     let mut phones = SipPhones::new(provider, jitter).unwrap();
     let deferred = Arc::clone(&phones.worker.client().handoff_deferred);
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -827,30 +1210,41 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let registrar = socket.local_addr().unwrap();
-    let route = |address| {
-        Arc::new(Route::new(Arc::new(sip_account(address, [20, 40, 100])), address).unwrap())
+    let route = |address, generation| {
+        let account = sip_account(address, [20, 40, 100], generation);
+        Arc::new(Route::new(Arc::new(account), address).unwrap())
     };
-    let selected = route(registrar);
-    phones.select(std::slice::from_ref(&selected)).unwrap();
+    let iax = super::echo_account_generation(registrar.port(), 7, [20, 40, 100]);
+    let iax = Arc::new(Route::new(Arc::new(iax), registrar).unwrap());
+    assert_eq!(phones.select(&[iax]), Err(Error::Input));
+    let register = |socket: &UdpSocket, bytes: &mut [u8]| {
+        let (first, peer) = registrar::receive_register(socket, bytes).unwrap();
+        socket
+            .send_to(registrar::response(&first, 401, true).as_bytes(), peer)
+            .unwrap();
+        let (auth, source) = registrar::receive_register(socket, bytes).unwrap();
+        assert_eq!(source, peer);
+        digest::check(registrar::header(&auth, "Authorization"));
+        socket
+            .send_to(registrar::response(&auth, 200, false).as_bytes(), peer)
+            .unwrap();
+        peer
+    };
+    let registered = |phones: &SipPhones, generation| {
+        let (ready, rows) = phones.observe().unwrap();
+        ready && rows.len() == 1 && rows[0].1.generation == generation && rows[0].1.state == 2
+    };
+    let previous_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let previous_registrar = previous_socket.local_addr().unwrap();
+    previous_socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let previous = route(previous_registrar, 7);
+    let selected = route(registrar, 8);
+    phones.select(std::slice::from_ref(&previous)).unwrap();
     let mut bytes = [0; 8192];
-    let (first, peer) = registrar::receive_register(&socket, &mut bytes).unwrap();
-    socket
-        .send_to(registrar::response(&first, 401, true).as_bytes(), peer)
-        .unwrap();
-    let (auth, source) = registrar::receive_register(&socket, &mut bytes).unwrap();
-    assert_eq!(source, peer);
-    digest::check(registrar::header(&auth, "Authorization"));
-    socket
-        .send_to(registrar::response(&auth, 200, false).as_bytes(), peer)
-        .unwrap();
-    wait(|| {
-        phones
-            .observe()
-            .unwrap()
-            .1
-            .iter()
-            .any(|(_, state)| state.state == 2)
-    });
+    let previous_peer = register(&previous_socket, &mut bytes);
+    wait(|| registered(&phones, 7));
 
     let media: Vec<_> = (0..10)
         .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
@@ -861,22 +1255,76 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
             rtp.local_addr().unwrap().port()
         )
     };
-    for (n, rtp) in media.iter().enumerate() {
-        request(
-            &socket,
-            peer,
-            n,
-            "INVITE",
-            "INVITE",
-            "<sip:desk@fixture.invalid>",
-            &offer(n, rtp),
-        );
+    let send_offers = |socket: &UdpSocket, peer, start| {
+        for (n, rtp) in (start..).zip(&media) {
+            request(
+                socket,
+                peer,
+                n,
+                "INVITE",
+                "INVITE",
+                "<sip:desk@fixture.invalid>",
+                &offer(n, rtp),
+            );
+        }
+    };
+
+    let previous_ids = media.len() + 1..2 * media.len() + 1;
+    send_offers(&previous_socket, previous_peer, previous_ids.start);
+    wait(|| deferred.load(Ordering::Acquire));
+    // Replace the account while its admitted receipts still occupy the foreground queue.
+    phones.select(std::slice::from_ref(&selected)).unwrap();
+    for _ in 0..8 {
+        assert!(matches!(phones.incoming(), Err(Error::Retired)));
     }
+    assert!(matches!(phones.incoming(), Ok(None)));
+
+    let mut withdrew = false;
+    let mut refused = BTreeSet::new();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !withdrew || refused.len() != media.len() {
+        previous_socket
+            .set_read_timeout(Some(end.checked_duration_since(Instant::now()).unwrap()))
+            .unwrap();
+        let (packet, source) = registrar::receive_register(&previous_socket, &mut bytes).unwrap();
+        assert_eq!(source, previous_peer);
+        if packet.starts_with("REGISTER ") {
+            assert_eq!(registrar::header(&packet, "Expires"), "0");
+            previous_socket
+                .send_to(registrar::response(&packet, 200, false).as_bytes(), source)
+                .unwrap();
+            withdrew = true;
+        } else if packet.starts_with("SIP/2.0 480 ") {
+            assert_eq!(registrar::header(&packet, "CSeq"), "1 INVITE");
+            let n = registrar::header(&packet, "Call-ID")
+                .strip_suffix("@fixture.invalid")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            assert!(previous_ids.contains(&n));
+            request(
+                &previous_socket,
+                previous_peer,
+                n,
+                "ACK",
+                "INVITE",
+                registrar::header(&packet, "To"),
+                "",
+            );
+            refused.insert(n);
+        } else {
+            assert!(packet.starts_with("SIP/2.0 1"));
+        }
+    }
+
+    let peer = register(&socket, &mut bytes);
+    wait(|| registered(&phones, 8));
+    deferred.store(false, Ordering::Release);
+    send_offers(&socket, peer, 0);
     wait(|| deferred.load(Ordering::Acquire));
     // Selection errors must preserve the account owning the pending incoming calls.
-    let other_registrar = UdpSocket::bind("127.0.0.1:0").unwrap();
     assert_eq!(
-        phones.select(&[route(other_registrar.local_addr().unwrap())]),
+        phones.select(&[route(previous_registrar, 8)]),
         Err(Error::Input)
     );
     assert_eq!(
@@ -886,7 +1334,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     let account = selected.account.account_id().to_string();
     let port = selected.account.port_id().to_string();
     let other_port = uuid::Uuid::from_bytes([3; 16]).to_string();
-    for (owner, generation) in [(&other_port, 7), (&port, 6)] {
+    for (owner, generation) in [(&other_port, 8), (&port, 7)] {
         assert!(matches!(
             phones.originate(owner, &account, generation, "741"),
             Err(Error::Retired)
@@ -897,7 +1345,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     wait(|| {
         if let Some(call) = phones.incoming().unwrap() {
             assert_eq!(call.source(), registrar);
-            assert_eq!(call.generations().0, 7);
+            assert_eq!(call.generations().0, 8);
             if calls.len() == 9 {
                 unanswered = Some(call);
             } else {
@@ -918,16 +1366,26 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     let unanswered = unanswered.unwrap();
     assert!(unanswered.live());
     assert!(!unanswered.established());
-    let declined_steps = AtomicUsize::new(0);
-    let declined_lease =
-        unsafe { unanswered.attach(count, std::ptr::from_ref(&declined_steps).cast_mut().cast()) }
-            .unwrap();
-    assert_eq!(declined_steps.load(Ordering::Relaxed), 0);
-    drop(unanswered);
-    // The local close must wake its product callback without a remote final ACK.
-    wait(|| declined_steps.load(Ordering::Relaxed) > 0);
-    drop(declined_lease);
-    let stopped_decline = declined_steps.load(Ordering::Relaxed);
+    // SAFETY: The context was created before the reactor and lives through its shutdown.
+    let declined_lease = unsafe {
+        unanswered.attach(
+            detach_declined,
+            std::ptr::from_ref(&declined_step).cast_mut().cast(),
+        )
+    }
+    .unwrap();
+    *declined_step.lease.lock().unwrap() = Some(declined_lease);
+    assert_eq!(declined_step.steps.load(Ordering::Relaxed), 0);
+    // A frontend that cannot retain the handle must close the offer before admission.
+    crate::frontend::incoming::<SipFixtureFrontend<false>>(
+        unanswered,
+        |_, _| panic!("missing handle cannot be authorized"),
+        |_, _| panic!("missing handle cannot be adopted"),
+    );
+    // The declined call can stop its own callback without waiting on its reactor.
+    wait(|| declined_step.steps.load(Ordering::Acquire) > 0);
+    assert!(declined_step.lease.lock().unwrap().is_none());
+    let stopped_decline = declined_step.steps.load(Ordering::Relaxed);
 
     let mut tags = BTreeMap::new();
     let mut declined = None;
@@ -961,9 +1419,18 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     assert!(!tags.contains_key(&declined.unwrap()));
     wait(|| calls.iter().all(|call| call.established()));
 
-    let counters: Box<[AtomicUsize; 9]> = Box::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    // The first two call tokens are inspected in that order in the same service batch.
+    calls.sort_unstable_by_key(|call| call.generations().1);
+    // SAFETY: The context was created before the reactor and lives through its shutdown.
+    let first_lease = unsafe {
+        calls[0].attach(
+            count_and_stop_sibling,
+            std::ptr::from_ref(&stop_sibling).cast_mut().cast(),
+        )
+    }
+    .unwrap();
     let mut leases = Vec::new();
-    for (call, counter) in calls.iter().zip(counters.iter()) {
+    for (call, counter) in calls[1..].iter().zip(&counters[1..]) {
         leases.push(
             unsafe { call.attach(count, std::ptr::from_ref(counter).cast_mut().cast()) }.unwrap(),
         );
@@ -973,13 +1440,26 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     let attach_again =
         || unsafe { calls[0].attach(count, std::ptr::from_ref(&competing).cast_mut().cast()) };
     assert!(matches!(attach_again(), Err(crate::Error::Retired)));
+    calls[0].set_deadline(0).unwrap();
     let after_attempt = counters[0].load(Ordering::Relaxed);
     wait(|| {
-        counters[0].load(Ordering::Relaxed) > after_attempt
+        counters[0].load(Ordering::Relaxed) > after_attempt + 1
             && counters
                 .iter()
                 .all(|counter| counter.load(Ordering::Relaxed) >= 2)
     });
+    calls[0].set_deadline(u64::MAX).unwrap();
+
+    // Stopping the next callback on its owner must also skip its already queued turn.
+    *stop_sibling.sibling.lock().unwrap() = Some(leases.remove(0));
+    wait(|| stop_sibling.sibling_final_steps.load(Ordering::Acquire) > 0);
+    let sibling_final_steps = stop_sibling.sibling_final_steps.load(Ordering::Acquire);
+    let running = counters[0].load(Ordering::Relaxed);
+    wait(|| counters[0].load(Ordering::Relaxed) > running);
+    assert_eq!(counters[1].load(Ordering::Relaxed), sibling_final_steps);
+    assert!(calls[1].established());
+
+    drop(first_lease);
     drop(leases);
     assert!(calls[0].established());
     assert!(matches!(attach_again(), Err(crate::Error::Retired)));
@@ -1092,7 +1572,7 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     });
     phones.stop().unwrap();
     assert_eq!(snapshot(), stopped, "callback after synchronous detach");
-    assert_eq!(declined_steps.load(Ordering::Relaxed), stopped_decline);
+    assert_eq!(declined_step.steps.load(Ordering::Relaxed), stopped_decline);
     assert_eq!(competing.load(Ordering::Relaxed), 0);
     eprintln!(
         "SIP_HOST_CAPACITY_CLOSED full=true established=9 callbacks=9 every_callback_repeated=true byes_200=9 detached_quiet=true withdrew=true joined=true"

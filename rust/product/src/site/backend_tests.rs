@@ -155,6 +155,16 @@ fn sound_chip_discovery_ignores_unavailable_or_incompatible_providers() {
 
     for (case, descriptor, discovery) in [
         ("unsupported descriptor", "table.abi_version += 1;", ""),
+        (
+            "unaligned descriptor",
+            "return (const struct rptadv_gpio_adapter_descriptor *)((const unsigned char *)&table + 1);",
+            "",
+        ),
+        (
+            "missing GPIO capability name",
+            "table.capability_name = 0;",
+            "",
+        ),
         ("no discovery callback", "table.device_discover = 0;", ""),
         (
             "USB enumeration failed",
@@ -173,6 +183,37 @@ fn sound_chip_discovery_ignores_unavailable_or_incompatible_providers() {
 fn sound_chip_discovery_filters_unusable_rows_and_sorts_unique_topologies() {
     let fixture = Fixture::new();
     let library = fixture.sound_chip_provider("", "");
+    assert_eq!(sound_chip_devices_at(&library), ["2-3.5", "4-2"]);
+}
+
+#[test]
+fn sized_site_descriptor_can_only_copy_a_prefix_that_fits_its_local_table() {
+    let fixture = Fixture::new();
+    let library = fixture.sound_chip_provider(
+        r#"
+        static struct { struct rptadv_gpio_adapter_descriptor known; uint64_t extension; } newer;
+        newer.known = table;
+        newer.known.struct_size = sizeof(newer);
+        return &newer.known;
+        "#,
+        "",
+    );
+    let read = |minimum| {
+        // SAFETY: this fixture provides an aligned, immutable larger GPIO descriptor.
+        unsafe {
+            Provider::<rptadv_gpio_adapter_descriptor>::open_sized(
+                &library,
+                b"rptadv_gpio_adapter_descriptor",
+                minimum,
+            )
+        }
+    };
+    let known = size_of::<rptadv_gpio_adapter_descriptor>();
+    let provider = read(known).unwrap();
+    let published = provider.table.struct_size as usize;
+    assert!(published > known);
+    assert!(valid_gpio(&provider.table));
+    assert!(matches!(read(published), Err(RuntimeError::Preparation)));
     assert_eq!(sound_chip_devices_at(&library), ["2-3.5", "4-2"]);
 }
 
@@ -458,9 +499,18 @@ fn site_backends_complete_selected_tables_load_and_reload_without_new_code() {
 #[test]
 fn site_backends_reject_incomplete_or_incompatible_descriptor() {
     for name in ["hwmon", "gpiod"] {
+        let newer_layout = format!(
+            r#"
+            static struct {{ rptadv_{name}_descriptor_v1 known; uint64_t extension; }} newer;
+            newer.known = table;
+            newer.known.struct_size = sizeof(newer);
+            return &newer.known;
+            "#
+        );
         for variant in [
             "return 0;",
             "table.struct_size=4;",
+            &newer_layout,
             "table.abi_version=2;",
             "table.capability[0]='?';",
             "table.open=0;",
@@ -477,5 +527,48 @@ fn site_backends_reject_incomplete_or_incompatible_descriptor() {
                 "{name}: {variant}"
             );
         }
+    }
+}
+
+#[test]
+fn radio_preparation_requires_both_hardware_free_sdk_capabilities() {
+    use crate::configuration_radio::{PreparationError, RadioPreparationApi};
+
+    let header = std::env::var_os("URP_PRODUCT_INCLUDE")
+        .map_or_else(|| PathBuf::from("/usr/include"), PathBuf::from);
+    let ordinary = r#"
+#include <usbradioplus_product.h>
+
+const UrpAstDescriptor *usbradioplus_product_descriptor_v1(void) {
+    static const UrpAstDescriptor product = {
+        .struct_size = sizeof(product),
+        .abi_version = 1,
+        .capability_name = "usbradioplus.product1",
+    };
+    return &product;
+}
+"#;
+    let physical = r#"
+const UrpPreparationDescriptor *usbradioplus_physical_preparation_descriptor(void) {
+    static const UrpPreparationDescriptor product = {
+        .struct_size = sizeof(product),
+        .abi_version = 1,
+        .capability_name = "usbradioplus.physical-preparation1",
+    };
+    return &product;
+}
+"#;
+    for (missing, additions) in [("physical", ""), ("link", physical)] {
+        let fixture = Fixture::new();
+        let library = fixture.build_provider("radio", &header, &format!("{ordinary}{additions}"));
+        // SAFETY: each fixture DSO exposes only immutable tables with the published ABI.
+        let _loaded = unsafe { Library::new(&library) }.unwrap();
+        assert!(
+            matches!(
+                unsafe { RadioPreparationApi::open_at(&library) },
+                Err(PreparationError::Unavailable)
+            ),
+            "missing {missing} preparation must reject the load"
+        );
     }
 }

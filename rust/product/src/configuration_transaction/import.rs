@@ -57,6 +57,14 @@ pub fn import_working(
     snapshot: &WorkingSnapshot,
     old: &ResourceRegistry,
 ) -> Result<ReloadDraft, TransactionError> {
+    import_working_with(snapshot, old, allocate)
+}
+
+pub(super) fn import_working_with(
+    snapshot: &WorkingSnapshot,
+    old: &ResourceRegistry,
+    mut allocate: impl FnMut() -> Result<ResourceId, TransactionError>,
+) -> Result<ReloadDraft, TransactionError> {
     let invalid = TransactionError::InvalidCandidate;
     if snapshot.directories().is_none() {
         return Err(invalid);

@@ -1436,6 +1436,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn codec_update_requires_the_prepared_provider_receipt() {
+        unsafe extern "C" fn prepare_without_receipt(
+            _: *const abi::rptadv_iax2_configuration_entry_v2,
+            _: usize,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn commit_unexpected_receipt(_: *mut c_void) {
+            // Returning from this callback would make the outer assertion fail.
+        }
+        let mut api = server_descriptor();
+        api.prepare_configuration_batch_with_catalogs = Some(prepare_without_receipt);
+        api.commit_configuration_batch = Some(commit_unexpected_receipt);
+        let mut server = IaxServer {
+            _owner: fixture_client(descriptor()),
+            api,
+            handle: NonNull::dangling(),
+        };
+        assert_eq!(
+            server.configure_codecs(&["1001".to_owned()], []),
+            Err(IaxError::Operation)
+        );
+    }
+
+    #[test]
     fn server_poll_and_node_update_report_adapter_failures() {
         let mut server = IaxServer {
             _owner: fixture_client(descriptor()),
@@ -1596,6 +1622,7 @@ pub(crate) mod tests {
         let client = fixture_client(descriptor());
         let peer = unsafe { client.adopt_inbound(std::ptr::dangling_mut::<c_void>()) }.unwrap();
         assert_eq!(peer.sample_rate_hz(), 8000);
+        assert_eq!(peer.codec(), None);
     }
 
     #[test]

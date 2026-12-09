@@ -222,3 +222,51 @@ fn composition_configuration_retains_inherited_media_defaults_and_registered_bin
     assert!(!BindingSource::TimeRemaining.available_in_context(false));
     assert!(BindingSource::TimeRemaining.available_in_context(true));
 }
+
+#[test]
+fn nested_tone_must_parse_even_when_the_same_media_has_a_usable_spoken_form() {
+    let (_, messages, _) = projected_telemetry(&[]).unwrap();
+    let sources = BTreeMap::from([(
+        "attention".into(),
+        PublicMessageSource::Media {
+            speech: Some(NativePattern::parse("Attention").unwrap()),
+            morse: Some(NativePattern::parse("ATTN").unwrap()),
+        },
+    )]);
+    for (sequence, accepted) in [("1000/0", false), ("1000/20", true)] {
+        let mut settings = messages.renderer_defaults().clone();
+        settings.media.speech = Some(crate::media::SpeechSource {
+            text: "Attention".into(),
+            model: "fixture.onnx".into(),
+            speed_percent: 100,
+            level_db: -6,
+        });
+        settings.media.morse = Some(crate::media::MorseSource {
+            text: "ATTN".into(),
+            speed_wpm: 20,
+            frequency_hz: 800.0,
+            level_db: -6,
+        });
+        settings.media.tone = Some(crate::media::ToneSource {
+            sequence: sequence.into(),
+            level_db: -6,
+        });
+        let recipe = Composition::compile_public(
+            messages.renderer_defaults().clone(),
+            &PublicMessageSource::Content(NativePattern::parse("{ attention }").unwrap()),
+            Arc::new(BTreeMap::from([("attention".into(), settings)])),
+            &sources,
+            &BTreeMap::new(),
+            &messages.catalog,
+            MorseRequirement::Required,
+        );
+        if accepted {
+            assert!(matches!(
+                recipe.unwrap().segments(),
+                [Segment::FluentMedia { .. }]
+            ));
+        } else {
+            assert_eq!(recipe, Err(CompositionError::MissingDefinition));
+        }
+    }
+}

@@ -42,16 +42,10 @@ unsafe extern "C" fn prepare(
     let Some(host) = (unsafe { context.cast::<StandaloneHostContext>().as_ref() }) else {
         return -1;
     };
-    if request.is_null()
-        || !request.is_aligned()
-        // SAFETY: this aligned, non-null ABI pointer supplies at least the leading size word.
-        || (unsafe { request.cast::<u32>().read() } as usize)
-            < size_of::<abi::rptadv_station_request_v1>()
-    {
+    // SAFETY: the caller lends a request with a readable size prefix through preparation.
+    let Ok(request) = (unsafe { crate::station_plan::complete(request) }) else {
         return -1;
-    }
-    // SAFETY: the complete readable request size was checked before borrowing its tail.
-    let request = unsafe { &*request };
+    };
     if request.abi_version != 1 {
         return -2;
     }
@@ -61,7 +55,7 @@ unsafe extern "C" fn prepare(
     let Ok(providers) = host.radio.station_providers() else {
         return -2;
     };
-    let plan = match StationPlan::prepare(providers, request) {
+    let plan = match StationPlan::prepare(providers, &request) {
         Ok(value) => value,
         Err(status) => return status,
     };
@@ -188,6 +182,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Scenario {
         Dormant,
+        ProviderRetry,
         SiteBridge,
         ControlLifecycle,
         Ticket,
@@ -201,6 +196,56 @@ mod tests {
     fn standalone_dormant_plans_survive_source_release_and_open_only_their_own_ports() {
         exercise(Scenario::Dormant);
     }
+    const GPIO: &str = "librptadv_gpio_adapter.so.1";
+    const IAX: &str = "librptadviax2.so.2";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standalone_retries_unavailable_network_and_physical_providers() {
+        use std::{env, fs, os::unix::fs::symlink, path::Path, process::Command};
+        const CHILD: &str = "RPTADV_TEST_STATION_PROVIDER_RETRY";
+        if env::var_os(CHILD).is_some() {
+            // Finish the physical retry before a selected network keeps the
+            // resolver library loaded under any name registered with dlopen.
+            exercise(Scenario::ProviderRetry);
+            let host = HostServicesOwner::new(None).unwrap();
+            assert!(matches!(
+                host.managed_iax_client(),
+                Err(crate::providers::ProviderError::MissingDescriptor(IAX))
+            ));
+            assert!(fs::symlink_metadata(IAX).unwrap().file_type().is_symlink());
+            fs::remove_file(IAX).unwrap();
+            assert!(host.managed_iax_client().is_ok());
+            return;
+        }
+
+        // Broken provider registrations affect this child only.
+        let directory =
+            env::temp_dir().join(format!("rptadv-station-provider-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let resolver =
+            Path::new(env!("RPT_ADVANCED_LIBDIR")).join("librptadv_resolver_adapter.so.1");
+        for library in [GPIO, IAX] {
+            symlink(&resolver, directory.join(library)).unwrap();
+        }
+        let search = env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let search = std::iter::once(directory.clone()).chain(env::split_paths(&search));
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "radio_host::station_binding::tests::standalone_retries_unavailable_network_and_physical_providers"])
+            .env("LD_LIBRARY_PATH", env::join_paths(search).unwrap())
+            .env(CHILD, "1")
+            .current_dir(&directory)
+            .output();
+        fs::remove_dir_all(directory).unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn standalone_station_site_bank_updates_use_the_current_radio_owner() {
         exercise(Scenario::SiteBridge);
@@ -348,6 +393,25 @@ mod tests {
             let physical_refs = || context.radio.physical.lock().unwrap().strong_count();
             assert_eq!(physical_refs(), 0);
             let mut first = ptr::null_mut();
+            if scenario == Scenario::ProviderRetry {
+                let prepare = ops.prepare.unwrap();
+                assert_eq!(prepare(table.context, &request, &mut first), -2);
+                assert!(first.is_null());
+                assert_eq!(physical_refs(), 0);
+
+                // Retry the same still-owned native request after the provider link is repaired.
+                let resolver = std::path::Path::new(env!("RPT_ADVANCED_LIBDIR"))
+                    .join("librptadv_resolver_adapter.so.1");
+                assert_eq!(std::fs::read_link(GPIO).unwrap(), resolver);
+                std::fs::remove_file(GPIO).unwrap();
+                assert_eq!(prepare(table.context, &request, &mut first), 0);
+                assert!(!first.is_null());
+                assert_eq!(physical_refs(), 1);
+                ops.release_plan.unwrap()(table.context, first);
+                product.native_configuration_destroy.unwrap()(prepared);
+                assert_eq!(physical_refs(), 0);
+                return;
+            }
             let mut second = ptr::null_mut();
             request.product = ptr::null();
             assert_ne!(ops.prepare.unwrap()(table.context, &request, &mut first), 0);
@@ -365,6 +429,7 @@ mod tests {
                 assert!(rejected.is_null());
                 assert_eq!(physical_refs(), 0);
 
+                check_visit_refusal(&request);
                 // The preparation remains owned by the application that supplied it.
                 let foreign_descriptor = *product;
                 for (rejected_request, status) in [
@@ -526,6 +591,34 @@ mod tests {
             let stage = ops.stage_update.unwrap();
             if scenario == Scenario::Dormant {
                 assert_eq!(stage(table.context, a, ptr::null()), -1);
+
+                // The last generation can be reserved once. Missing audio callbacks
+                // stop this attempt before the native provider opens any devices.
+                context
+                    .radio
+                    .next_generation
+                    .store(u64::MAX - 1, std::sync::atomic::Ordering::Relaxed);
+                let activate = table.radio_activate.unwrap();
+                let attempt = || {
+                    activate(
+                        table.context,
+                        a,
+                        None,
+                        ptr::null_mut(),
+                        None,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_eq!(attempt(), -1);
+                assert_eq!(
+                    context
+                        .radio
+                        .next_generation
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    u64::MAX
+                );
+                assert_eq!(attempt(), -1);
+                assert!((*a.cast::<RadioHandle>()).active.is_none());
             }
             assert_ne!(stage(table.context, a, second), 0);
             assert_eq!(
@@ -671,6 +764,33 @@ mod tests {
             }
             assert_eq!(physical_refs(), 0);
         }
+    }
+
+    fn check_visit_refusal(request: &abi::rptadv_station_request_v1) {
+        use crate::providers::{PhysicalProviders, ProviderSet, tests::replace_descriptor};
+
+        unsafe extern "C" fn refuse(
+            _: *const c_void,
+            _: abi::UrpNativeConfigurationSink,
+            _: *mut c_void,
+        ) -> i32 {
+            abi::URP_AST_NOT_READY
+        }
+
+        let library = "libusbradioplus_product.so.1";
+        let mut set = ProviderSet::load_selected(None, |name| name == library).unwrap();
+        let mut descriptor = *set.native_product_descriptor().unwrap();
+        descriptor.native_configuration_visit = Some(refuse);
+        replace_descriptor(&mut set, library, descriptor);
+        let set = Box::leak(Box::new(set));
+        let request = abi::rptadv_station_request_v1 {
+            product: set.native_product_descriptor().unwrap(),
+            ..*request
+        };
+        assert_eq!(
+            StationPlan::prepare(PhysicalProviders::Existing(set), &request).err(),
+            Some(abi::URP_AST_NOT_READY)
+        );
     }
 
     unsafe fn check_control_lifecycle(
@@ -864,11 +984,13 @@ mod tests {
         status.status.abi_version = 1;
         let mut wrong_size = status;
         wrong_size.request.struct_size -= 4;
+        let mut reserved_status = status;
+        reserved_status.reserved = 1;
         let mut short_status = status;
         short_status.status.struct_size -= 4;
         let mut wrong_version = status;
         wrong_version.status.abi_version += 1;
-        for mut invalid in [wrong_size, short_status, wrong_version] {
+        for mut invalid in [wrong_size, reserved_status, short_status, wrong_version] {
             assert_eq!(invoke(active, ptr::from_mut(&mut invalid).cast()), -1);
             assert_eq!(invalid.accepted_abi_version, 0);
         }
@@ -941,6 +1063,21 @@ mod tests {
                 scenario,
                 Scenario::FailedPrepare | Scenario::RequiresHandoff
             ) {
+                if scenario == Scenario::RequiresHandoff {
+                    let plan = &*(*next.cast::<Binding>()).plan;
+                    let mut operations =
+                        *plan.providers.as_ref().native_product_descriptor().unwrap();
+                    operations.native_finish_update = None;
+                    let mut legacy = crate::radio_activation::tests::fixture_station_radio(
+                        operations,
+                        plan.providers.clone(),
+                    );
+                    PREPARE_STATUS.set(-11);
+                    assert_eq!(legacy.stage_typed(plan, 2, 960), 1);
+                    assert!(!legacy.has_typed_update());
+                    assert_eq!(BEGINS.get(), 0);
+                    PREPARE_STATUS.set(-3);
+                }
                 let status = if scenario == Scenario::RequiresHandoff {
                     1
                 } else {
@@ -985,6 +1122,19 @@ mod tests {
                 PREPARE_TRANSFERS_TOKEN.set(true);
 
                 assert_eq!(stage(table.context, radio, next), 2);
+                // A duplicate direct stage leaves the admitted update available to poll.
+                let context = &*table.context.cast::<StandaloneHostContext>();
+                let generation = context
+                    .radio
+                    .next_generation
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let handle = &mut *radio.cast::<RadioHandle>();
+                let plan = &(*next.cast::<Binding>()).plan;
+                let active = handle.active.as_mut().unwrap();
+                assert_eq!(
+                    active.stage_typed(plan, generation, handle.reservation.maximum_frames),
+                    -5
+                );
                 assert_eq!(finish_update(table.context, radio, 3), -1);
                 assert_eq!(policy(), 0);
                 assert_eq!(table.radio_service.unwrap()(table.context, radio), -31);
@@ -1015,6 +1165,10 @@ mod tests {
                 assert_eq!(policy(), 0);
                 assert_eq!(table.radio_ready.unwrap()(table.context, radio), 1);
 
+                let host = &*table.context.cast::<StandaloneHostContext>();
+                host.radio
+                    .next_generation
+                    .store(u64::MAX - 1, std::sync::atomic::Ordering::Relaxed);
                 ACCEPT_STATUS.set(0);
                 FINISH_STATUS.set(1);
                 assert_eq!(stage(table.context, radio, next), 0);
@@ -1025,6 +1179,12 @@ mod tests {
                 FINISH_STATUS.set(0);
                 assert_eq!(finish_update(table.context, radio, 1), 0);
                 assert_eq!(policy(), 2);
+
+                // The last generation belongs to the committed owner and cannot be reissued.
+                assert_eq!(stage(table.context, radio, competing), -1);
+                assert_eq!(BEGINS.get(), 2);
+                assert_eq!(policy(), 2);
+                assert_eq!(finish_update(table.context, radio, 1), -7);
             }
         }
     }

@@ -606,6 +606,10 @@ impl<'a, 's> Maintenance<'a, 's> {
         if selected.bookkeeping_fault {
             return Err(MaintenanceError::Conflict);
         }
+        #[cfg(test)]
+        self.tx
+            .at(Boundary::MaintenanceWorkingInspected)
+            .map_err(MaintenanceError::from)?;
         self.tx.inventory().map_err(MaintenanceError::from)
     }
     fn add_graph(
@@ -1088,17 +1092,18 @@ impl<'a, 's> Maintenance<'a, 's> {
             private.push(prepared);
             Ok(())
         };
+        let mut opened_indices = Vec::with_capacity(indices.len());
         for (path, artifact) in &backup.artifacts {
-            if let Artifact::Private(opened) = artifact
-                && !indices.contains(path)
-            {
+            let Artifact::Private(opened) = artifact else {
+                continue;
+            };
+            if indices.contains(path) {
+                opened_indices.push((path, opened));
+            } else {
                 prepare(path, opened, opened.plaintext())?;
             }
         }
-        for path in &indices {
-            let Some(Artifact::Private(opened)) = backup.artifacts.get(path) else {
-                return Err(MaintenanceError::InvalidGraph);
-            };
+        for (path, opened) in opened_indices {
             let rows = rotated_index(opened, &replacements)?;
             let prepared = seal(opened, &rows)?;
             let identity = prepared.identity();
@@ -1370,8 +1375,10 @@ impl<'a, 's> Maintenance<'a, 's> {
         }
         let mut state = backup.state.clone();
         state.retained_recovery = retained;
-        let state_bytes = state.encode().map_err(|_| MaintenanceError::InvalidGraph)?;
-        if state_bytes.len() as u64 > self.tx.limits.max_file_bytes {
+        let final_state = state
+            .encode_text()
+            .map_err(|_| MaintenanceError::InvalidGraph)?;
+        if final_state.len() as u64 > self.tx.limits.max_file_bytes {
             return Err(MaintenanceError::Limits);
         }
         let record = Record::new(
@@ -1379,7 +1386,7 @@ impl<'a, 's> Maintenance<'a, 's> {
             self.tx.limits,
             Self::pin_request(expected, references, key),
             Working::capture(&working)?,
-            &state_bytes,
+            final_state,
             None,
             Work::Retain,
         )?;
@@ -1463,9 +1470,6 @@ impl<'a, 's> Maintenance<'a, 's> {
                 self.tx.limits.max_path_bytes,
             )
             .map_err(|_| MaintenanceError::InvalidGraph)?;
-            if !manifest.warnings.is_empty() || !journal.warnings.is_empty() {
-                return Err(MaintenanceError::InvalidGraph);
-            }
             (
                 manifest.value.id().as_str().to_owned(),
                 manifest.value.revision().as_str().to_owned(),
@@ -1628,6 +1632,10 @@ impl<'a, 's> Maintenance<'a, 's> {
         if let Some(result) = self.resume_published_restore(lease, &record)? {
             return Ok(result);
         }
+        #[cfg(test)]
+        self.tx
+            .at(Boundary::RestoreReservationRecheck)
+            .map_err(MaintenanceError::from)?;
         let Some(intent) = self.reserve(lease, &record)? else {
             return record.state();
         };
@@ -1711,8 +1719,249 @@ fn rotated_index(
 }
 
 #[cfg(test)]
+mod storage_tests {
+    use super::*;
+    use crate::configuration_transaction::tests::with_public_transaction;
+
+    #[test]
+    fn capture_rejects_a_stale_selection_after_activation_changes() {
+        with_public_transaction(|guard, store, limits| {
+            let tx = Transaction::new(guard, limits);
+            let maintenance = Maintenance::new(guard, store, limits);
+            let previous = tx.inspect().unwrap();
+            assert_eq!(previous.state.activation, Activation::Confirmed);
+            let before = maintenance.capture().unwrap();
+            assert_eq!(before.digest(), previous.digest);
+
+            tx.record_activation(&previous, Activation::RecoveryRequired)
+                .unwrap();
+            let current = tx.inspect().unwrap();
+            assert_eq!(current.state.activation, Activation::RecoveryRequired);
+            assert_eq!(current.state.desired, previous.state.desired);
+            assert_ne!(current.digest, previous.digest);
+            let selector = guard.read_state(limits.max_file_bytes).unwrap();
+
+            assert_eq!(
+                maintenance.capture_selected(previous).err(),
+                Some(MaintenanceError::Conflict)
+            );
+            let fresh = maintenance.capture().unwrap();
+            assert_eq!(fresh.digest(), current.digest);
+            assert_eq!(fresh.state(), &current.state);
+            assert!(fresh.artifacts().eq(before.artifacts()));
+            assert_eq!(guard.read_state(limits.max_file_bytes).unwrap(), selector);
+        });
+    }
+
+    #[test]
+    fn restore_retry_requires_the_original_source_capture_limits() {
+        with_public_transaction(|guard, store, limits| {
+            let source = Maintenance::new(guard, store, limits).capture().unwrap();
+            let narrower = CaptureLimits {
+                max_total_bytes: limits.max_total_bytes - 1,
+                ..limits
+            };
+            let recaptured = Maintenance::new(guard, store, narrower).capture().unwrap();
+            assert_eq!(recaptured.digest(), source.digest());
+            assert!(recaptured.artifacts().eq(source.artifacts()));
+
+            let digest = record::hex(source.digest());
+            let bounds = record::Bounds::from(limits);
+            let mut retry = Some(recaptured);
+            assert_eq!(
+                recovery::take_restore_source(&mut retry, &digest, &bounds).err(),
+                Some(MaintenanceError::Conflict)
+            );
+            assert!(retry.is_none());
+
+            let mut retry = Some(source);
+            let accepted = recovery::take_restore_source(&mut retry, &digest, &bounds).unwrap();
+            assert_eq!(record::hex(accepted.digest()), digest);
+            assert!(retry.is_none());
+            assert_eq!(
+                Maintenance::new(guard, store, limits)
+                    .capture()
+                    .unwrap()
+                    .state(),
+                accepted.state()
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn selected_role_rejects_a_backup_missing_its_verified_private_index() {
+        use crate::configuration_transaction::tests::{fix1_keys, with_private_transaction};
+
+        if fix1_keys(concat!(
+            "configuration_transaction::maintenance::budget_tests::",
+            "selected_role_rejects_a_backup_missing_its_verified_private_index"
+        )) {
+            return;
+        }
+        with_private_transaction(|guard, store, limits| {
+            let maintenance = Maintenance::new(guard, store, limits);
+            let mut backup = maintenance.capture().unwrap();
+            let desired = backup.state().desired.clone();
+            let key = KeyId::new("example").unwrap();
+            assert_eq!(backup.check_role_key(&desired, &key), Ok(()));
+            let bytes = backup.artifacts[&manifest_path(&desired)].bytes();
+            let manifest = PublicManifest::decode(bytes).unwrap().value;
+            let path = private_path(manifest.private().unwrap());
+
+            // Remove the index from the captured backup only. The selected store
+            // still has its authenticated index and leaves.
+            let index = backup.artifacts.remove(&path).unwrap();
+            assert!(matches!(&index, Artifact::Private(_)));
+            assert_eq!(
+                backup.check_role_key(&desired, &key),
+                Err(MaintenanceError::InvalidGraph)
+            );
+
+            let fresh = maintenance.capture().unwrap();
+            assert_eq!(fresh.digest(), backup.digest());
+            assert_eq!(fresh.state(), backup.state());
+            assert_eq!(fresh.check_role_key(&desired, &key), Ok(()));
+            assert!(backup.artifacts.insert(path, index).is_none());
+            assert!(fresh.artifacts().eq(backup.artifacts()));
+        });
+    }
+
+    #[test]
+    fn backup_artifact_admission_preserves_the_selected_public_bytes_on_refusal() {
+        use crate::configuration_transaction::tests::with_public_transaction;
+
+        with_public_transaction(|guard, store, limits| {
+            let maintenance = Maintenance::new(guard, store, limits);
+            let initial = maintenance.capture().unwrap();
+            let path = manifest_path(&initial.state.desired);
+            let bytes = initial.artifacts[&path].bytes().to_vec();
+            let bounded = CaptureLimits {
+                max_path_bytes: initial.artifacts.keys().map(String::len).max().unwrap(),
+                max_file_bytes: initial
+                    .artifacts
+                    .values()
+                    .map(|a| a.bytes().len())
+                    .chain([initial.raw_state.len()])
+                    .max()
+                    .unwrap() as u64
+                    + 1,
+                ..limits
+            };
+            let mut backup = Maintenance::new(guard, store, bounded).capture().unwrap();
+
+            let version = "v".repeat(bounded.max_path_bytes);
+            let long_path = format!("manifests/{version}.json");
+            assert!(ArtifactPath::parse(&long_path).is_some());
+            assert_eq!(
+                backup.add(long_path, Artifact::Public(bytes.clone())),
+                Err(MaintenanceError::Limits)
+            );
+            // Trailing JSON whitespace preserves the public document but still consumes bytes.
+            let mut oversized = bytes.clone();
+            oversized.resize(bounded.max_file_bytes as usize + 1, b' ');
+            assert_eq!(
+                backup.add(path.clone(), Artifact::Public(oversized)),
+                Err(MaintenanceError::Limits)
+            );
+            let mut different = bytes.clone();
+            different.push(b' ');
+            assert_eq!(
+                backup.add(path.clone(), Artifact::Public(different)),
+                Err(MaintenanceError::InvalidGraph)
+            );
+            assert_eq!(
+                backup.add(path.clone(), Artifact::Public(bytes.clone())),
+                Ok(())
+            );
+            assert!(backup.artifacts().eq(initial.artifacts()));
+
+            let below = ArtifactLimits {
+                max_file_bytes: bytes.len() as u64 - 1,
+                ..artifact_limits(limits)
+            };
+            assert_eq!(
+                guard
+                    .install_public_copy(&path, &bytes, below)
+                    .map_err(install_error),
+                Err(MaintenanceError::Limits)
+            );
+            assert_eq!(maintenance.capture().unwrap().digest(), initial.digest());
+        });
+    }
+
+    #[test]
+    fn captured_public_graph_obeys_file_and_remaining_byte_bounds_during_replay() {
+        use crate::configuration_transaction::tests::with_public_gc_plan;
+
+        with_public_gc_plan(|guard, lease, store, limits| {
+            let maintenance = Maintenance::new(guard, store, limits);
+            let plan = maintenance.plan_gc(lease).unwrap();
+            let orphan = plan
+                .registered
+                .graphs
+                .iter()
+                .find(|reference| {
+                    let path = manifest_path(reference);
+                    plan.paths().any(|candidate| candidate == path.as_str())
+                })
+                .unwrap();
+            let orphan_path = manifest_path(orphan);
+            let archived = plan
+                .paths()
+                .map(|path| {
+                    (
+                        path,
+                        std::str::from_utf8(plan.registered.artifacts[path].bytes()).unwrap(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let manifest_bytes = archived[orphan_path.as_str()];
+            let object_bytes = archived
+                .iter()
+                .find_map(|(path, bytes)| path.starts_with("objects/").then_some(*bytes))
+                .unwrap();
+            let selected = guard.read_state(limits.max_file_bytes).unwrap();
+            maintenance.collect(lease, &plan).unwrap();
+            let receipt = guard.read_maintenance(record::limit(limits)).unwrap();
+            assert_eq!(
+                maintenance.load_with(orphan, &BTreeMap::new()).err(),
+                Some(MaintenanceError::InvalidGraph)
+            );
+            let replayed = maintenance.load_with(orphan, &archived).unwrap();
+            assert_eq!(replayed.manifest_bytes(), manifest_bytes.as_bytes());
+            assert_eq!(
+                replayed.verified_objects().next().unwrap().1,
+                object_bytes.as_bytes()
+            );
+
+            let manifest_file = CaptureLimits {
+                max_file_bytes: manifest_bytes.len() as u64 - 1,
+                ..limits
+            };
+            let remaining_object = CaptureLimits {
+                max_total_bytes: (manifest_bytes.len() + object_bytes.len() - 1) as u64,
+                ..limits
+            };
+            for tighter in [manifest_file, remaining_object] {
+                assert_eq!(
+                    Maintenance::new(guard, store, tighter)
+                        .load_with(orphan, &archived)
+                        .err(),
+                    Some(MaintenanceError::InvalidGraph)
+                );
+            }
+            assert_eq!(guard.read_state(limits.max_file_bytes).unwrap(), selected);
+            assert_eq!(
+                guard.read_maintenance(record::limit(limits)).unwrap(),
+                receipt
+            );
+        });
+    }
 
     #[test]
     fn refused_paths_leave_the_selected_generation_budget_available_for_retry() {

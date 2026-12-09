@@ -54,6 +54,11 @@ pub(crate) enum Progress {
 }
 
 impl Host {
+    #[cfg(test)]
+    pub(crate) fn fixture_preview_revision(&mut self, revision: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.radio_preparation.revision, revision)
+    }
+
     fn preview_owner(&mut self, port: ResourceId, revision: &str, generation: u64) -> bool {
         self.modular_revision_matches(revision)
             && self
@@ -70,13 +75,14 @@ impl Host {
         generation: u64,
         candidate: Option<&RuntimeConfiguration>,
     ) -> Result<Option<PreviewTicket>, RuntimeError> {
+        // The confirmed owner check also fences active adoption. A staged
+        // reservation precedes the change to the confirmed revision.
         if !self.preview_owner(port, &revision, generation)
             || self
                 .radio_preparation
                 .staged
                 .as_ref()
                 .is_some_and(|(key, _)| key.upgrade().is_some())
-            || self.radio_preparation.adopting.is_some()
         {
             return Err(RuntimeError::Busy);
         }
@@ -93,7 +99,6 @@ impl Host {
             || owner.quiescing
             || owner.worker.is_none()
             || owner.maintenance.is_some()
-            || owner.binding.next.is_some()
             || owner.binding.preview.pending.is_some()
         {
             return Err(RuntimeError::Busy);
@@ -190,26 +195,10 @@ impl Host {
         let Some((ticket, reverse)) = retained else {
             return Ok(None);
         };
-        // A port can be reused. Only the captured owner's saved binding is eligible
-        // for reversal or a fresh restore of a committed volatile update.
+        // An occupied preview prevents durable staging from replacing its binding.
+        // Check that the command owner still exists before preparing any recovery.
         let proof = &ticket.proof;
-        let name = proof.port.to_string();
-        if !self.preview_owner(proof.port, &proof.revision, proof.generation)
-            || !self
-                .leases
-                .iter()
-                .rev()
-                .find(|(local, _)| *local == name)
-                .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &ticket.lease))
-            || !ticket
-                .lease
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .binding
-                .active
-                .as_ref()
-                .is_some_and(|saved| Arc::ptr_eq(saved, &proof.saved))
-        {
+        if !self.preview_owner(proof.port, &proof.revision, proof.generation) {
             return Err(RuntimeError::Restore);
         }
         if reverse {

@@ -33,18 +33,14 @@ pub(super) fn binding_id(s: &Snapshot, r: &Route, p: Parameters<'_>) -> Option<I
     }
 }
 
+#[cfg(test)]
 impl Api {
     pub fn new(mount: &str) -> Result<Self, Fault> {
         Self::with_webrtc(mount, false)
     }
 
-    /// Register signaling routes only when a live provider handles them.
     pub fn with_webrtc(mount: &str, available: bool) -> Result<Self, Fault> {
-        Self::with_live_owners(mount, available, false)
-    }
-
-    pub fn with_live_owners(mount: &str, webrtc: bool, preview: bool) -> Result<Self, Fault> {
-        Self::with_access_owner(mount, webrtc, preview, false)
+        Self::with_service_owners(mount, available, false, false, false)
     }
 
     pub fn with_access_owner(
@@ -55,7 +51,9 @@ impl Api {
     ) -> Result<Self, Fault> {
         Self::with_service_owners(mount, webrtc, preview, access, false)
     }
+}
 
+impl Api {
     pub(super) fn with_service_owners(
         mount: &str,
         webrtc: bool,
@@ -232,7 +230,14 @@ impl Api {
             Target::Relation => {
                 let name = p.name.ok_or(Fault::Missing)?;
                 let registered = self.routes.values().any(|r| {
-                    r.relation() == name || (name == "close" && r.target == Target::WebRtcSession)
+                    r.relation() == name
+                        || matches!(
+                            (name, r.target),
+                            ("close", Target::WebRtcSession)
+                                | ("allstarlink-codecs", Target::Section(Kind::Allstarlink))
+                                | ("recorded-announcements", Target::VoiceAnnouncements)
+                                | ("voice-messaging", Target::VoiceSessions)
+                        )
                 });
                 if !registered
                     && ![
@@ -513,7 +518,7 @@ impl Api {
                     let data = match (r.view, binding) {
                         (Some(View::Effective), id) => {
                             match id
-                                .and_then(|id| projections.effective.get(&(scope, id)))
+                                .and_then(|id| projections.effective(scope, id))
                                 .or_else(|| projections.fixed_effective.get(&(scope, kind)))
                             {
                                 Some(fields) => fields.clone(),
@@ -528,7 +533,8 @@ impl Api {
                             }
                             _ => return Err(Fault::Unavailable),
                         },
-                        (_, None) if logical => json!({}),
+                        // Configuration member routes always have a parsed member ID.
+                        (Some(View::Configuration), None) => json!({}),
                         _ => return Err(Fault::Missing),
                     };
                     let member = kind.is_named().then_some(binding).flatten();
@@ -618,7 +624,7 @@ impl Api {
                     links["rpt:warning-macro"] =
                         Value::Array(event.warnings.iter().map(macro_link).collect());
                 }
-                self.children(r, p, relative, snapshot, &mut links);
+                self.children(r, p, snapshot, &mut links);
             }
         }
         if r.view == Some(View::Status) {
@@ -649,30 +655,18 @@ impl Api {
     }
 
     pub fn parent_link(&self, r: &Route, p: Parameters<'_>) -> Value {
-        let mut template = r.path.trim_end_matches('/');
-        let mut parent = "/";
-        while let Some((up, _)) = template.rsplit_once('/') {
-            let test = format!("{up}/");
-            if self.routes.contains_key(&test) {
-                parent = &r.path[..test.len()];
-                break;
-            }
-            template = up;
-        }
+        let parent = r
+            .path
+            .trim_end_matches('/')
+            .rmatch_indices('/')
+            .map(|(slash, _)| &r.path[..=slash])
+            .find(|path| self.routes.contains_key(*path))
+            .unwrap_or("/");
         self.href(&expand(parent, p))
     }
 
-    fn children(
-        &self,
-        r: &Route,
-        p: Parameters<'_>,
-        relative: &str,
-        s: &Snapshot,
-        links: &mut Value,
-    ) {
-        if relative != "/" {
-            links["up"] = self.parent_link(r, p);
-        }
+    fn children(&self, r: &Route, p: Parameters<'_>, s: &Snapshot, links: &mut Value) {
+        links["up"] = self.parent_link(r, p);
         let mut children = Vec::new();
         for child in self
             .routes
@@ -745,6 +739,254 @@ mod tests {
     }
 
     #[test]
+    fn public_configuration_reads_keep_empty_sections_and_registered_members_distinct() {
+        use super::super::{ManifestRef, Observed, PreparedViews};
+        use crate::fixture::station::{LOCAL, SITE, prepare};
+        use rpt_advanced_core::config::resources::{PortKey, manifest::ContentHash};
+        use std::sync::Arc;
+
+        let prepared = prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[(
+                SITE,
+                Kind::Macro,
+                "pause",
+                json!({"actions":[{"action":"pause"}]}),
+            )],
+        );
+        let registry = prepared.runtime().registry.clone();
+        let site = Scope::Site(registry.site_id());
+        let member = registry
+            .named_binding(site, Kind::Macro, &PortKey::new("pause"))
+            .unwrap();
+        let snapshot = Snapshot {
+            registry,
+            revision: "test-revision".into(),
+            last_good: None,
+            activation: "confirmed",
+            storage: "ready",
+            working: None,
+            versions: BTreeMap::from([(member.id, "test-version".into())]),
+            views: Arc::new(PreparedViews {
+                selection: ManifestRef {
+                    manifest: "test-manifest".parse().unwrap(),
+                    revision: "test-revision".parse().unwrap(),
+                    sha256: ContentHash::from_bytes([0; 32]),
+                },
+                result: Ok(prepared),
+                credential_slots: Vec::new(),
+            }),
+            secrets_state: "ready",
+            configured: BTreeMap::new(),
+        };
+        let api = Api::new("/review/v1").unwrap();
+        let read = |path: &str| {
+            let path_in_mount = format!("{}{path}", api.mount);
+            let (route, parameters) = api.lookup(&path_in_mount)?;
+            api.read(
+                route,
+                parameters,
+                path,
+                Some(&snapshot),
+                &Observed::default(),
+                None,
+            )
+        };
+
+        let empty = read("/configuration/site/radio/").unwrap();
+        assert_eq!(empty["configuration"], json!({}));
+        assert!(empty.get("id").is_none());
+
+        let site_macro = format!("/configuration/site/command/macros/{}/", member.id);
+        let configured = read(&site_macro).unwrap();
+        assert_eq!(configured["id"], member.id.to_string());
+        assert_eq!(
+            configured["configuration"]["actions"],
+            json!([{"action":"pause"}]),
+        );
+
+        let port_macro = format!("/configuration/ports/{LOCAL}/command/macros/{}/", member.id);
+        assert_eq!(read(&port_macro), Err(Fault::Missing));
+        let effective_macro = port_macro.replacen("/configuration/", "/effective/", 1);
+        let inherited = read(&effective_macro).unwrap();
+        assert_eq!(inherited["id"], member.id.to_string());
+        assert_eq!(
+            inherited["effective"]["actions"],
+            configured["configuration"]["actions"],
+        );
+        assert_eq!(
+            inherited["_links"]["rpt:source"]["href"],
+            format!("{}{site_macro}", api.mount)
+        );
+    }
+
+    #[test]
+    fn management_mount_accepts_only_complete_static_path_segments() {
+        for invalid in ["v1", "/", "/review//v1", "/review/v1/", "/review/v 1"] {
+            assert!(
+                matches!(Api::new(invalid), Err(Fault::Invalid)),
+                "{invalid}"
+            );
+        }
+        let api = Api::new("/station-settings/v1_2").unwrap();
+        let root = read_without_snapshot(&api, "/").unwrap();
+        assert_eq!(root["_links"]["self"]["href"], "/station-settings/v1_2/");
+        assert!(root["_links"].get("up").is_none());
+        assert_eq!(
+            root["_links"]["rpt:status"]["href"],
+            "/station-settings/v1_2/status/"
+        );
+    }
+
+    #[test]
+    fn configuration_links_use_the_nearest_registered_parent() {
+        let api = Api::new("/review/v1").unwrap();
+        let port = "/configuration/ports/3e492339-a018-49fd-8643-7e257cbbbad0/";
+        for (child, parent) in [
+            ("/configuration/".to_owned(), "/"),
+            (port.to_owned(), "/configuration/ports/"),
+            (format!("{port}rx/audio/"), port),
+        ] {
+            let path = format!("{}{child}", api.mount);
+            let (route, parameters) = api.lookup(&path).unwrap();
+            assert_eq!(api.parent_link(route, parameters), api.href(parent));
+        }
+    }
+
+    #[test]
+    fn relation_discovery_rejects_unknown_relations_and_preserves_registered_aliases() {
+        let api = Api::with_webrtc("/review/v1", true).unwrap();
+        for relation in ["status", "warning-macro", "close"] {
+            let definition = read_without_snapshot(&api, &format!("/rels/{relation}/")).unwrap();
+            assert_eq!(definition["relation"], relation);
+        }
+        assert!(matches!(
+            read_without_snapshot(&api, "/rels/not-a-controller-relation/"),
+            Err(Fault::Missing)
+        ));
+    }
+
+    #[test]
+    fn read_only_operation_representation_cannot_fabricate_a_live_receipt() {
+        let api = Api::new("/review/v1").unwrap();
+        let operations = read_without_snapshot(&api, "/operations/").unwrap();
+        assert_eq!(operations["_links"]["up"]["href"], "/review/v1/");
+        assert_eq!(operations["_links"]["item"], json!([]));
+        let boot = "ef799025-03dd-4540-b13a-dc1bc64e93c5";
+        let request = "f7000000-0000-4000-8000-000000000002";
+        assert!(matches!(
+            read_without_snapshot(&api, &format!("/operations/{boot}/{request}/")),
+            Err(Fault::Missing)
+        ));
+    }
+
+    #[test]
+    fn incomplete_public_projection_reports_unavailable_without_hiding_a_valid_selection() {
+        use super::super::{
+            Admission, Graph, Observed, PreparedConfiguration, PreparedViews, ProfileInputs,
+            StatusCode, Transaction, fresh,
+        };
+        use crate::configuration_transaction::tests::with_confirmed_management_store;
+        use std::sync::Arc;
+
+        with_confirmed_management_store(|store| {
+            let guard = store.files.try_edit().unwrap();
+            let tx = Transaction::new(&guard, store.limits);
+            let base = tx.inspect().unwrap();
+            let scope = Scope::Site(base.desired.manifest().registry().site_id());
+            let mut graph = Graph::selected(&base.desired);
+            let binding = graph.ensure_section(scope, Kind::Radio).unwrap();
+            let fields = json!({"duplex_mode":"full"});
+            graph
+                .replace(binding, fields.as_object().unwrap().clone())
+                .unwrap();
+            tx.commit(
+                Admission::Save { state: base.digest },
+                &tx.inventory().unwrap(),
+                &graph.manifest(fresh().unwrap()).unwrap(),
+                &graph.changed(),
+                fresh().unwrap(),
+            )
+            .unwrap();
+            tx.reconcile().unwrap();
+            let selected = tx.inspect().unwrap();
+            let candidate = selected.desired.assemble_candidate().unwrap();
+            let prepared =
+                PreparedConfiguration::prepare(&candidate, None, &ProfileInputs::installed())
+                    .unwrap();
+            let mut snapshot = Snapshot::from_selected(
+                &selected,
+                Arc::new(PreparedViews {
+                    selection: selected.state.desired.clone(),
+                    result: Ok(prepared),
+                    credential_slots: Vec::new(),
+                }),
+            );
+            let api = Api::with_service_owners("/review/v1", false, false, true, true).unwrap();
+            let read = |snapshot: &Snapshot, path: &str| {
+                let target = format!("{}{path}", api.mount);
+                let (route, parameters) = api.lookup(&target)?;
+                api.read(
+                    route,
+                    parameters,
+                    path,
+                    Some(snapshot),
+                    &Observed::default(),
+                    None,
+                )
+            };
+            let configured = "/configuration/site/radio/";
+            let effective = "/effective/site/radio/";
+            let before = read(&snapshot, configured).unwrap();
+            assert_eq!(before["configuration"], fields);
+            assert!(before["meta"]["resource_version"].is_string());
+            assert_eq!(
+                read(&snapshot, effective).unwrap()["effective"]["duplex_mode"],
+                "full"
+            );
+
+            // Voice sessions have their own worker and cannot be rendered from configuration.
+            let sessions = "/voice-messaging/sessions/";
+            assert_eq!(api.routes[sessions].target, Target::VoiceSessions);
+            let fault = read(&snapshot, sessions).unwrap_err();
+            assert_eq!(fault, Fault::Missing);
+            assert_eq!(fault.wire(), (StatusCode::NOT_FOUND, "not_found"));
+
+            // Withhold the renderer's entries in this in-memory view. The registry
+            // and selected immutable objects still come from the verified store.
+            let projections = &mut Arc::get_mut(&mut snapshot.views)
+                .unwrap()
+                .result
+                .as_mut()
+                .unwrap()
+                .public;
+            assert!(projections.local.remove(&binding.id).is_some());
+            assert!(
+                projections
+                    .fixed_effective
+                    .remove(&(scope, Kind::Radio))
+                    .is_some()
+            );
+
+            for path in [configured, effective] {
+                let fault = read(&snapshot, path).unwrap_err();
+                assert_eq!(fault, Fault::Unavailable);
+                assert_eq!(
+                    fault.wire(),
+                    (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+                );
+            }
+            let optional = "/effective/site/protocol-defaults/phone-patch/";
+            assert_eq!(read(&snapshot, optional).unwrap()["effective"], json!({}));
+            let desired = read(&snapshot, "/status/desired/").unwrap();
+            assert_eq!(desired["desired_revision"], snapshot.revision);
+            let unchanged = tx.inspect().unwrap();
+            assert_eq!(unchanged.digest, selected.digest);
+            assert_eq!(unchanged.observed_working, selected.observed_working);
+        });
+    }
+
+    #[test]
     fn recovery_status_keeps_owner_and_revision_links_before_a_store_is_readable() {
         let api = Api::new("/review/v1").unwrap();
         let status = read_without_snapshot(&api, "/status/").unwrap();
@@ -773,6 +1015,31 @@ mod tests {
             read_without_snapshot(&api, "/status/desired/"),
             Err(Fault::Unavailable)
         ));
+    }
+
+    #[test]
+    fn published_voice_and_codec_relation_names_resolve_in_curies() {
+        for voice in [false, true] {
+            let api = Api::with_service_owners("/review/v1", false, false, false, voice).unwrap();
+            let root = read_without_snapshot(&api, "/").unwrap();
+            let template = root["_links"]["curies"][0]["href"].as_str().unwrap();
+            for (name, available) in [
+                ("allstarlink-codecs", true),
+                ("recorded-announcements", voice),
+                ("voice-messaging", voice),
+            ] {
+                let target = template.replace("{rel}", name);
+                let path = target.strip_prefix(&api.mount).unwrap();
+                let reply = read_without_snapshot(&api, path);
+                if available {
+                    let relation = reply.unwrap();
+                    assert_eq!(relation["relation"], name);
+                    assert_eq!(relation["_links"]["self"]["href"], target);
+                } else {
+                    assert!(matches!(reply, Err(Fault::Missing)));
+                }
+            }
+        }
     }
 
     #[test]

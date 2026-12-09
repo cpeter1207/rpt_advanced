@@ -13,6 +13,85 @@ fn offline(
     let lease = store.try_writer_lease().unwrap();
     (store, lease)
 }
+
+#[test]
+fn matching_selector_digest_cannot_confirm_a_different_store() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let selected = tx.inspect().unwrap();
+    let mut crossed = tx.inspect().unwrap();
+    let selector = fs::read(fixture.0.join("state.json")).unwrap();
+    assert_eq!(selected.check_activation(&crossed), Ok(()));
+
+    // Preserve the captured digest and switch only the supplied store owner.
+    crossed.state.store = SITE.parse().unwrap();
+    assert_ne!(selected.state.store, crossed.state.store);
+    assert_eq!(
+        selected.check_activation(&crossed),
+        Err(TransactionError::Conflict)
+    );
+    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+    tx.record_activation(&selected, Activation::Confirmed)
+        .unwrap();
+    assert_eq!(
+        tx.inspect().unwrap().state.activation,
+        Activation::Confirmed
+    );
+}
+
+#[test]
+fn offline_gc_waits_for_confirmation_of_the_visible_activation_receipt() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let selected = tx.inspect().unwrap();
+    let lease = store.provisioning_writer_lease().unwrap();
+    let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+    let eligible = maintenance
+        .plan_gc(lease)
+        .unwrap()
+        .paths()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let interrupted = |point| {
+        if point == Boundary::FinalSync {
+            Err(TransactionError::DurabilityUnknown)
+        } else {
+            Ok(())
+        }
+    };
+    let failed = Transaction::new(&guard, LIMITS)
+        .with_checkpoint(&interrupted)
+        .record_activation(&selected, Activation::RecoveryRequired)
+        .unwrap_err();
+    assert_eq!(failed.error, TransactionError::DurabilityUnknown);
+    let visible = tx.inspect().unwrap();
+    assert_eq!(visible.state.activation, Activation::RecoveryRequired);
+    assert!(visible.bookkeeping_fault);
+    let selector = fs::read(fixture.0.join("state.json")).unwrap();
+    assert_eq!(
+        maintenance.plan_gc(lease).err(),
+        Some(MaintenanceError::Conflict)
+    );
+    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+
+    tx.record_activation(&visible, Activation::RecoveryRequired)
+        .unwrap();
+    assert!(!tx.inspect().unwrap().bookkeeping_fault);
+    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+    assert_eq!(
+        maintenance
+            .plan_gc(lease)
+            .unwrap()
+            .paths()
+            .collect::<Vec<_>>(),
+        eligible
+    );
+}
+
 #[test]
 fn verified_backup_preserves_exact_graph_without_writer_downtime() {
     let (fixture, store) = Fixture::new();
@@ -71,6 +150,11 @@ fn backup_limits_account_for_both_saved_and_active_graphs() {
     };
     assert_eq!(capture(exact).unwrap().digest(), backup.digest());
     for limits in [
+        // Each revision fits with its own manifest and metadata object.
+        CaptureLimits {
+            max_paths: 2,
+            ..exact
+        },
         CaptureLimits {
             max_paths: exact.max_paths - 1,
             ..exact
@@ -99,8 +183,30 @@ fn backup_retry_repairs_the_same_snapshot_and_preserves_it_after_a_new_save() {
     let original = backup().unwrap();
     let pointer = destination.0.join("state.json");
     let selected = fs::read(&pointer).unwrap();
+    // The destination already contains the requested bytes. A mismatched
+    // externally pinned store UUID must still prevent publication.
+    let captured = {
+        let guard = store.try_edit().unwrap();
+        Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS)
+            .capture()
+            .unwrap()
+    };
+    for (expected, result) in [(SITE, Err(MaintenanceError::InvalidGraph)), (STORE, Ok(()))] {
+        let owner = WorkingFiles::open(&destination.0)
+            .unwrap()
+            .with_identity(expected.parse().unwrap());
+        let lease = owner.try_writer_lease().unwrap();
+        let guard = owner.try_edit().unwrap();
+        assert_eq!(captured.write_to(&guard, &lease), result);
+        assert_eq!(fs::read(&pointer).unwrap(), selected);
+    }
     let object = destination.0.join(format!("objects/{SITE}/first.json"));
     fs::remove_file(&object).unwrap();
+    fs::create_dir(&object).unwrap();
+    assert_eq!(backup(), Err(MaintenanceError::InvalidGraph));
+    assert!(object.is_dir());
+    assert_eq!(fs::read(&pointer).unwrap(), selected);
+    fs::remove_dir(&object).unwrap();
     destination.put("working/site/metadata.json", b"local draft");
     assert_eq!(backup().unwrap(), original);
     assert_eq!(fs::read(&object).unwrap(), prepared("first").1);
@@ -275,7 +381,18 @@ fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
     let terminal = document["final_state"].as_str().unwrap();
     let before = maintenance.capture().unwrap().digest();
     let write_key = KeyId::new("example").unwrap();
+    let directories = document["working"]["directories"].as_array().unwrap().len();
+    let survivors = document["gc"]["survivors"].as_array().unwrap().len();
+    assert!(directories > 0 && directories < survivors);
     for limits in [
+        CaptureLimits {
+            max_paths: directories - 1,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_paths: survivors - 1,
+            ..LIMITS
+        },
         CaptureLimits {
             max_total_bytes: receipt.len() as u64 - 1,
             ..LIMITS
@@ -289,6 +406,8 @@ fn garbage_collection_rejects_a_changed_or_unreadable_maintenance_receipt() {
             Maintenance::new(&guard, id, limits).retain(lease, before, &[], &write_key),
             Err(MaintenanceError::Limits)
         );
+        assert_eq!(fs::read(&path).unwrap(), receipt);
+        assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), state);
     }
 
     let mut moved = document.clone();
@@ -351,10 +470,43 @@ fn gc_requires_an_archived_journal_to_match_its_store_and_graph() {
         assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
     }
     fixture.put(&path, &original);
+
+    fix1_orphan(&guard, "archived");
+    let manifest_path = "manifests/archived.json";
+    let object_path = format!("objects/{SITE}/archived.json");
+    let manifest = fs::read(fixture.0.join(manifest_path)).unwrap();
+    let object = fs::read(fixture.0.join(&object_path)).unwrap();
+    let mut annotated: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    annotated["future_archive_annotation"] = serde_json::json!("preserve");
+    let annotated = serde_json::to_vec(&annotated).unwrap();
+    let mut oversized = manifest.clone();
+    oversized.resize(LIMITS.max_file_bytes as usize + 1, b' ');
+    let (_, other_revision) = prepared("different-revision");
+
+    for (file, original, replacement) in [
+        (manifest_path, &manifest, &annotated),
+        (manifest_path, &manifest, &oversized),
+        (object_path.as_str(), &object, &other_revision),
+    ] {
+        fixture.put(file, replacement);
+        assert_eq!(
+            m.plan_gc(lease).err(),
+            Some(MaintenanceError::InvalidGraph),
+            "{file}"
+        );
+        assert_eq!(
+            fs::read(fixture.0.join(file)).unwrap().as_slice(),
+            replacement.as_slice()
+        );
+        assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
+        fixture.put(file, original);
+    }
     let plan = m.plan_gc(lease).unwrap();
     assert!(plan.paths().any(|candidate| candidate == path));
     m.collect(lease, &plan).unwrap();
     assert!(!fixture.0.join(path).exists());
+    assert!(!fixture.0.join(manifest_path).exists());
+    assert!(!fixture.0.join(object_path).exists());
     assert_eq!(guard.read_state(LIMITS.max_file_bytes).unwrap(), selector);
     assert_eq!(
         m.capture().unwrap().state().desired.manifest.as_str(),
@@ -600,7 +752,7 @@ fn restore_preflights_conflicts_and_replays_a_fresh_pending_revision() {
     ) {
         return;
     }
-    let (_source, store) = Fixture::new();
+    let (source, store) = Fixture::new();
     let guard = store.try_edit().unwrap();
     first(&Transaction::new(&guard, LIMITS));
     let backup = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS)
@@ -630,6 +782,57 @@ fn restore_preflights_conflicts_and_replays_a_fresh_pending_revision() {
     assert_eq!(
         fs::read(destination.0.join(format!("objects/{SITE}/first.json"))).unwrap(),
         b"conflicting immutable bytes"
+    );
+
+    let (clean, clean_store) = Fixture::new();
+    let clean_guard = clean_store.try_edit().unwrap();
+    let lease = clean_store.provisioning_writer_lease().unwrap();
+    let maintenance = Maintenance::new(&clean_guard, STORE.parse().unwrap(), LIMITS);
+    let tx = Transaction::new(&clean_guard, LIMITS);
+    let backup = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS)
+        .capture()
+        .unwrap();
+    let key = KeyId::new("example").unwrap();
+    let plan = maintenance
+        .prepare_restore(lease, backup, None, digest(&tx.inventory().unwrap()), &key)
+        .unwrap();
+    let restored = maintenance.restore(lease, &plan).unwrap();
+    assert_eq!(restored.activation, Activation::Pending);
+    assert!(restored.journal.is_none());
+    let selected = tx.inspect().unwrap();
+    let receipt_path = clean.0.join("maintenance.json");
+    let restore_receipt = fs::read(&receipt_path).unwrap();
+
+    // Keeping the same recovery pins completes another request without changing the selected revision.
+    maintenance
+        .retain(lease, selected.digest, &restored.retained_recovery, &key)
+        .unwrap();
+    assert_eq!(tx.inspect().unwrap().digest, selected.digest);
+    assert_eq!(maintenance.restore(lease, &plan).unwrap(), restored);
+    assert_eq!(tx.inspect().unwrap().digest, selected.digest);
+
+    maintenance
+        .retain(lease, selected.digest, &restored.retained_recovery, &key)
+        .unwrap();
+    let receipt_changed = std::cell::Cell::new(false);
+    let checkpoint = |boundary| {
+        if boundary == Boundary::RestoreReservationRecheck {
+            fs::write(&receipt_path, &restore_receipt).unwrap();
+            receipt_changed.set(true);
+        }
+        assert_ne!(boundary, Boundary::Objects);
+        Ok(())
+    };
+    let restored_at_reservation = Maintenance::new(&clean_guard, STORE.parse().unwrap(), LIMITS)
+        .with_checkpoint(&checkpoint)
+        .restore(lease, &plan)
+        .unwrap();
+    assert!(receipt_changed.get());
+    assert_eq!(restored_at_reservation, restored);
+    assert_eq!(tx.inspect().unwrap().digest, selected.digest);
+    assert_eq!(
+        fs::read(clean.0.join("working/site/metadata.json")).unwrap(),
+        fs::read(source.0.join("working/site/metadata.json")).unwrap()
     );
 }
 
@@ -739,4 +942,55 @@ fn fix1_unknown_selector_cannot_authorize_gc_of_its_graph() {
         .unwrap(),
         prepared("future-history").1
     );
+}
+
+#[test]
+fn initializer_reports_a_late_site_name_edit_without_overwriting_it() {
+    use crate::configuration_transaction::maintenance::execute_test_request;
+
+    if super::private::maintenance::fix1_keys(
+        "configuration_transaction::tests::maintenance::initializer_reports_a_late_site_name_edit_without_overwriting_it",
+    ) {
+        return;
+    }
+    let (fixture, _) = Fixture::new();
+    let root = fixture.0.join("station");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let working = root.join("working/site/metadata.json");
+    let edit_name = |at| {
+        if at == Boundary::Clean {
+            let mut draft: serde_json::Value =
+                serde_json::from_slice(&fs::read(&working).unwrap()).unwrap();
+            draft["configuration"]["name"] = serde_json::json!("East relay");
+            fs::write(&working, serde_json::to_vec(&draft).unwrap()).unwrap();
+        }
+        Ok(())
+    };
+    let request =
+        serde_json::json!({"store_root":root,"store_uuid":STORE,"write_key_id":"example"});
+    assert_eq!(
+        execute_test_request(7, &request, Some(&edit_name)),
+        Err(MaintenanceError::Conflict)
+    );
+    let draft: serde_json::Value = serde_json::from_slice(&fs::read(&working).unwrap()).unwrap();
+    assert_eq!(draft["configuration"]["name"], "East relay");
+
+    let store = WorkingFiles::open(&root).unwrap();
+    let guard = store.try_edit().unwrap();
+    let key = KeyId::new("example").unwrap();
+    let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+    let selected = tx.inspect().unwrap();
+    assert_eq!(selected.status, StartupStatus::ExternalEdit);
+    let site = selected.desired.manifest().registry().site_id();
+    let accepted = selected
+        .desired
+        .verified_objects()
+        .find(|(id, _)| *id == site)
+        .unwrap()
+        .1;
+    fs::write(&working, accepted).unwrap();
+    let repaired = tx.inspect().unwrap();
+    assert_eq!(repaired.digest, selected.digest);
+    assert_eq!(repaired.status, StartupStatus::Interrupted);
+    assert_eq!(repaired.state.activation, Activation::Pending);
 }

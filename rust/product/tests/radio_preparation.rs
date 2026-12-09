@@ -198,6 +198,8 @@ fn native_create_rejects_an_empty_provider_manifest_and_keeps_the_prepared_stati
 #[test]
 fn released_remote_engine_admits_a_policy_and_preserves_the_prepared_owner_when_another_is_rejected()
  {
+    use rpt_advanced_core::remote_base_command::RemoteDtmfAccess;
+
     let radio = json!({"startup_memory":1,"duplex_mode":"full"});
     let mem = json!({"entries":[{"frequency":146.940001,"offset":{"enabled":true,"direction":"minus","frequency":0.600001},"mode":"FM","tx_ctcss":{"enabled":false,"frequency":100},"rx_ctcss":{"enabled":false,"frequency":100}}]});
     let control = json!({"enabled":true,"backend":"hamlib","access":"open","hamlib":{"model":"RIG_MODEL_DUMMY","device":" /optional #; device ","options":{"literal":" a;b# "}}});
@@ -220,7 +222,22 @@ fn released_remote_engine_admits_a_policy_and_preserves_the_prepared_owner_when_
         current = Some(api.prepare_station(p, "782").unwrap());
     });
     let current = current.unwrap();
-    assert_eq!(current.remote_commands().unwrap().unwrap().prefix, "782");
+    let open = current.remote_commands().unwrap().unwrap();
+    assert_eq!(open.prefix, "782");
+    assert_eq!(open.access, RemoteDtmfAccess::Open);
+
+    let mut default_access = rows.clone();
+    let (_, control) = default_access
+        .iter_mut()
+        .find(|(kind, _)| *kind == K::Control)
+        .unwrap();
+    control.as_object_mut().unwrap().remove("access");
+    station_with(&default_access, |p| {
+        let station = api.prepare_station(p, "782").unwrap();
+        let locked = station.remote_commands().unwrap().unwrap();
+        assert_eq!(locked.prefix, open.prefix);
+        assert_eq!(locked.access, RemoteDtmfAccess::Locked);
+    });
     let mut speaker_only = rows.clone();
     speaker_only.push((K::TxSignaling, json!({"ptt":{"source":"none"}})));
     station_with(&speaker_only, |p| {
@@ -249,7 +266,7 @@ fn released_remote_engine_admits_a_policy_and_preserves_the_prepared_owner_when_
             format!("radio provider rejected remote ({status})")
         );
     });
-    assert_eq!(current.remote_commands().unwrap().unwrap().prefix, "782");
+    assert_eq!(current.remote_commands().unwrap(), Some(open));
 }
 
 #[test]
@@ -649,12 +666,17 @@ fn inherited_serial_stop_bits_prepare_with_independent_port_overrides() {
 }
 
 #[test]
-fn physical_inverted_radio_interface_roles_use_native_usb_qualifiers() {
+fn physical_radio_interface_roles_preserve_both_native_polarities() {
     let api = RadioPreparationApi::open().unwrap();
-    for (carrier, expected) in [(true, (4, 0)), (false, (8, 2))] {
+    for (carrier, inverted, expected) in [
+        (true, false, (3, 0)),
+        (true, true, (4, 0)),
+        (false, false, (8, 1)),
+        (false, true, (8, 2)),
+    ] {
         let rx = json!({
-            "squelch":{"enabled":carrier,"source":"radio_interface_gpio","inverted":true},
-            "ctcss":{"enabled":!carrier,"source":"radio_interface_gpio","inverted":true}
+            "squelch":{"enabled":carrier,"source":"radio_interface_gpio","inverted":inverted},
+            "ctcss":{"enabled":!carrier,"source":"radio_interface_gpio","inverted":inverted}
         });
         station_with(&[(K::RxSignaling, rx)], |profile| {
             let prepared = api.prepare_station(profile, "6").unwrap();

@@ -84,6 +84,83 @@ fn tone_origin_waits_for_control_to_reclaim_the_finished_source() {
 }
 
 #[test]
+fn regenerated_digit_waits_for_the_playout_marker_to_drain() {
+    use crate::link::regeneration::RegenerationProducer;
+    use rpt_advanced_core::{audio::DtmfGenerator, config::ResolvedDtmfRegenerationSettings};
+    use std::time::{Duration, Instant};
+
+    let (mut writer, mut reader) = InboundRing::regeneration().unwrap();
+    // Model a full marker lane without needing a long backlog of radio commands.
+    let (publish, receive) = rtrb::RingBuffer::new(1);
+    writer.next = publish;
+    reader.1.as_mut().unwrap().next = receive;
+    let delay = writer.output_delay_samples().unwrap() as usize;
+    let (mut digits, pending) = rtrb::RingBuffer::new(2);
+    let mut regeneration = RegenerationProducer::new(
+        ResolvedDtmfRegenerationSettings {
+            enabled: true,
+            duration_ms: 60,
+            gap_ms: 20,
+            level_dbfs: -12,
+        },
+        pending,
+        writer,
+        960,
+    )
+    .unwrap();
+    digits.push('5'.into()).unwrap();
+    digits.push('6'.into()).unwrap();
+
+    let now = Instant::now();
+    let due = now + Duration::from_millis(500);
+    regeneration.pump(now).unwrap();
+    for _ in 0..5 {
+        regeneration.pump(due).unwrap();
+    }
+    assert_eq!(reader.available(), 3840);
+    assert_eq!(digits.slots(), 1);
+    regeneration.pump(due).unwrap();
+    assert_eq!(reader.available(), 3840);
+    assert_eq!(
+        digits.slots(),
+        1,
+        "marker backpressure consumed the second digit"
+    );
+
+    let mut actual: Vec<_> = (0..960)
+        .filter_map(|_| reader.render_sample().unwrap())
+        .collect();
+    assert!(actual.iter().any(|sample| sample.abs() > 0.05));
+    regeneration.pump(due).unwrap();
+    assert_eq!(digits.slots(), 2);
+    for _ in 0..12 {
+        regeneration.pump(due).unwrap();
+        actual.extend((0..960).filter_map(|_| reader.render_sample().unwrap()));
+    }
+    let mut expected = vec![0.0; delay];
+    for digit in ['5', '6'] {
+        let mut pcm = [0.0; 3840];
+        assert_eq!(
+            DtmfGenerator::new(digit, 60, 20, -12)
+                .unwrap()
+                .render(&mut pcm)
+                .unwrap(),
+            pcm.len()
+        );
+        expected.extend(pcm);
+    }
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(
+        actual
+            .iter()
+            .zip(&expected)
+            .position(|(received, expected)| received != expected),
+        None,
+        "the drained samples must preserve both digits and their gaps"
+    );
+}
+
+#[test]
 fn tagged_source_muting_follows_finite_resets_without_becoming_loss_or_plc() {
     let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Echo).unwrap();
     for (start, interval_only, current_mute, expected_audible) in [
@@ -272,6 +349,36 @@ fn receiver_and_regeneration_require_tagged_and_timed_ring_operations() {
 }
 
 #[test]
+fn ordinary_untagged_peer_remains_silent_after_receive_epoch_changes() {
+    use rpt_advanced_core::link::MediaIsolation;
+
+    // SAFETY: retain the real callbacks and keep the copied descriptor live for both endpoints.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_producer_push_tagged = None;
+    api.ring_consumer_render_sample_timed = None;
+    // SAFETY: the ordinary ring supports a provider without these optional operations.
+    let (mut producer, mut consumer) =
+        unsafe { InboundRing::from_descriptor(8000, InboundPolicy::Peer, &api) }.unwrap();
+    let isolation = Arc::new(MediaIsolation::default());
+    producer
+        .signals()
+        .reply_target()
+        .bind_media_isolation(Arc::clone(&isolation));
+
+    let mut output = [0.0; 960];
+    assert_eq!(producer.write(&[0.25; 4096]), Ok(4096));
+    assert!(consumer.render(&mut output).unwrap() > 0);
+    assert!(output.iter().any(|sample| sample.abs() > 0.1));
+
+    drop(isolation.hold().unwrap());
+    assert_ne!(producer.epoch(), 0);
+    assert_eq!(producer.write(&[0.25; 160]), Ok(160));
+    assert_eq!(consumer.render(&mut output), Ok(0));
+    assert_eq!(output, [0.0; 960]);
+    assert!(!consumer.fresh());
+}
+
+#[test]
 fn local_scalar_playout_excludes_samples_accepted_before_carrier_opened() {
     let policy = InboundPolicy::Local {
         squelch_delay_ms: 0,
@@ -307,9 +414,16 @@ fn isolation_during_native_render_discards_the_entire_peer_block() {
         time::Duration,
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Delivery {
+        FirstBlock,
+        StableBlock,
+        SingleSample,
+    }
+
     struct RenderCut {
         remaining: usize,
-        timed: bool,
+        delivery: Delivery,
         observed_audio: bool,
         ready: SyncSender<()>,
         isolated: Receiver<()>,
@@ -318,12 +432,12 @@ fn isolation_during_native_render_discards_the_entire_peer_block() {
         static CUT: Cell<Option<RenderCut>> = const { Cell::new(None) };
     }
 
-    fn at_boundary(code: i32, timed: bool, real: bool) -> i32 {
+    fn at_boundary(code: i32, delivery: Delivery, real: bool) -> i32 {
         if code != 0 {
             return code;
         }
         if let Some(mut cut) = CUT.take() {
-            if cut.timed != timed {
+            if cut.delivery != delivery {
                 return -1;
             }
             cut.observed_audio |= real;
@@ -351,7 +465,11 @@ fn isolation_during_native_render_discards_the_entire_peer_block() {
                 .ring_consumer_render_sample_timed
                 .unwrap())(ring, sample, timing)
         };
-        at_boundary(code, true, code == 0 && unsafe { (*sample).abs() > 0.001 })
+        at_boundary(
+            code,
+            Delivery::FirstBlock,
+            code == 0 && unsafe { (*sample).abs() > 0.001 },
+        )
     }
 
     unsafe extern "C" fn bulk(
@@ -364,14 +482,38 @@ fn isolation_during_native_render_discards_the_entire_peer_block() {
         let code = unsafe {
             ((*ffi::rpcr3_descriptor()).ring_consumer_render.unwrap())(ring, samples, frames, real)
         };
-        at_boundary(code, false, code == 0 && unsafe { *real != 0 })
+        at_boundary(
+            code,
+            Delivery::StableBlock,
+            code == 0 && unsafe { *real != 0 },
+        )
+    }
+
+    unsafe extern "C" fn scalar(
+        ring: *mut ffi::rpcr3_ring,
+        sample: *mut f32,
+        real: *mut bool,
+    ) -> i32 {
+        // SAFETY: the unique consumer forwards its original writable sample and flag.
+        let code = unsafe {
+            ((*ffi::rpcr3_descriptor())
+                .ring_consumer_render_sample
+                .unwrap())(ring, sample, real)
+        };
+        at_boundary(code, Delivery::SingleSample, code == 0 && unsafe { *real })
     }
 
     // SAFETY: retain the released descriptor and every unmodified callback until both drops.
     let mut api = unsafe { *ffi::rpcr3_descriptor() };
     api.ring_consumer_render_sample_timed = Some(timed);
     api.ring_consumer_render = Some(bulk);
-    for first_block in [true, false] {
+    api.ring_consumer_render_sample = Some(scalar);
+    for delivery in [
+        Delivery::FirstBlock,
+        Delivery::StableBlock,
+        Delivery::SingleSample,
+    ] {
+        let first_block = delivery == Delivery::FirstBlock;
         let (mut producer, mut consumer) =
             unsafe { InboundRing::from_descriptor(8000, InboundPolicy::Peer, &api) }.unwrap();
         let isolation = Arc::new(MediaIsolation::default());
@@ -404,12 +546,20 @@ fn isolation_during_native_render_discards_the_entire_peer_block() {
             // In the timed path, keep rendering real audio until the last sample of this block.
             CUT.set(Some(RenderCut {
                 remaining: if first_block { pcm.len() } else { 1 },
-                timed: first_block,
+                delivery,
                 observed_audio: false,
                 ready,
                 isolated: admitted_cut,
             }));
-            let result = consumer.render(&mut pcm);
+            let result = match delivery {
+                Delivery::SingleSample => {
+                    pcm.fill(0.0);
+                    consumer
+                        .render_sample()
+                        .map(|sample| usize::from(sample.is_some()))
+                }
+                _ => consumer.render(&mut pcm),
+            };
             let cut_was_applied = CUT.take().is_none() && isolation.epoch() & 1 != 0;
             release.send(()).unwrap();
             control.join().unwrap();
@@ -418,6 +568,75 @@ fn isolation_during_native_render_discards_the_entire_peer_block() {
             assert_eq!(pcm, [0.0; 960]);
         });
     }
+}
+
+thread_local! {
+    static BEFORE_TIMED_EPOCH_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_timed_receive_epoch_recheck() {
+    if let Some(callback) = BEFORE_TIMED_EPOCH_RECHECK.take() {
+        callback();
+    }
+}
+
+#[test]
+fn timed_peer_sample_is_discarded_when_isolation_changes_after_freshness_check() {
+    use rpt_advanced_core::link::MediaIsolation;
+    use std::{sync::mpsc::sync_channel, time::Duration};
+
+    let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Phone).unwrap();
+    let isolation = Arc::new(MediaIsolation::default());
+    producer
+        .signals()
+        .reply_target()
+        .bind_media_isolation(Arc::clone(&isolation));
+    drop(isolation.hold().unwrap());
+    let original_epoch = producer.epoch();
+    assert_ne!(original_epoch, 0);
+    for packet in 0..12 {
+        assert_eq!(
+            producer.write_tagged(&[0.25; 160], 7, packet * 160, &[]),
+            Ok(160)
+        );
+    }
+    assert!((0..12_000).any(|_| {
+        let sample = consumer.render_timed_sample().unwrap();
+        consumer.fresh() && sample.sample > 0.1
+    }));
+
+    let (rendered, ready) = sync_channel(1);
+    let (released, revoked) = sync_channel(1);
+    let station = std::thread::spawn(move || {
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(isolation.hold().unwrap());
+        released.send(()).unwrap();
+    });
+    BEFORE_TIMED_EPOCH_RECHECK.set(Some(Box::new(move || {
+        rendered.send(()).unwrap();
+        revoked.recv_timeout(Duration::from_secs(3)).unwrap();
+    })));
+    let stale = consumer.render_timed_sample().unwrap();
+    station.join().unwrap();
+    assert!(BEFORE_TIMED_EPOCH_RECHECK.take().is_none());
+    assert_ne!(producer.epoch(), original_epoch);
+    assert_eq!(stale.sample, 0.0);
+    let timing = stale.provenance.unwrap();
+    assert!(timing.muted && !timing.real);
+    assert!(!consumer.fresh());
+
+    let mut source_frame = 12 * 160;
+    assert!((0..24).any(|_| {
+        let accepted = producer
+            .write_tagged(&[-0.25; 160], 7, source_frame, &[])
+            .unwrap();
+        source_frame += accepted as u64;
+        (0..960).any(|_| {
+            let sample = consumer.render_timed_sample().unwrap();
+            consumer.fresh() && sample.sample < -0.1
+        })
+    }));
 }
 
 #[test]
@@ -799,6 +1018,192 @@ fn timed_phone_prefix_gap_mute_and_reset_keep_actual_source_provenance() {
 }
 
 #[test]
+fn retired_timed_source_cannot_mark_the_current_receive_epoch_fresh() {
+    use rpt_advanced_core::link::MediaIsolation;
+
+    // A provider completion can still carry the previous decoder generation.
+    let flags = ffi::RPCR3_TIMED_REAL | ffi::RPCR3_TIMED_POSITION_VALID;
+    let (mut producer, mut consumer) = progress_timing_endpoints(flags, 7);
+    let isolation = Arc::new(MediaIsolation::default());
+    producer
+        .signals()
+        .reply_target()
+        .bind_media_isolation(Arc::clone(&isolation));
+    drop(isolation.hold().unwrap());
+    assert_ne!(producer.epoch(), 0);
+    assert_eq!(producer.write_tagged(&[0.25; 960], 1, 0, &[]), Ok(960));
+
+    let retired = consumer.render_timed_sample().unwrap();
+    let provenance = retired.provenance.unwrap();
+    assert_eq!(provenance.position.unwrap().generation, 7);
+    assert_eq!(retired.sample, 0.0);
+    assert!(provenance.muted);
+    assert!(!provenance.real);
+    assert!(!consumer.fresh());
+
+    let current = consumer.render_timed_sample().unwrap();
+    let provenance = current.provenance.unwrap();
+    assert_eq!(provenance.position.unwrap().generation, 1);
+    assert!(current.sample > 0.1);
+    assert!(provenance.real);
+    assert!(!provenance.muted);
+    assert!(consumer.fresh());
+}
+
+#[test]
+fn late_phone_pcm_keeps_its_original_receipt_across_a_receive_epoch_change() {
+    use rpt_advanced_core::link::MediaIsolation;
+
+    let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Phone).unwrap();
+    let isolation = Arc::new(MediaIsolation::default());
+    producer
+        .signals()
+        .reply_target()
+        .bind_media_isolation(Arc::clone(&isolation));
+    drop(isolation.hold().unwrap());
+    let offered = producer.epoch();
+    assert_ne!(offered, 0);
+
+    // The decoder's already-owned offer completes after the programme cut.
+    drop(isolation.hold().unwrap());
+    assert_ne!(producer.epoch(), offered);
+    assert_eq!(
+        producer.write_received_tagged(&[0.625; 160], 7, 0, &[], offered),
+        Ok(160)
+    );
+    assert!(!consumer.fresh());
+
+    for start in [160, 320, 480] {
+        assert_eq!(producer.write_tagged(&[-0.5; 160], 7, start, &[]), Ok(160));
+    }
+    assert_eq!(producer.gap(8), Ok(8));
+    for packet in 0..6 {
+        assert_eq!(
+            producer.write_tagged(&[-0.5; 160], 7, 648 + packet * 160, &[]),
+            Ok(160)
+        );
+    }
+
+    let (mut saw_late, mut heard_fresh, mut concealed) = (false, false, false);
+    for _ in 0..10_000 {
+        let sample = consumer.render_timed_sample().unwrap();
+        let timing = sample.provenance.unwrap();
+        let Some(position) = timing.position.filter(|position| !position.negative) else {
+            continue;
+        };
+        assert_eq!(position.generation, 7);
+        if position.frame < 160 {
+            assert!(timing.muted && !timing.real);
+            assert_eq!(sample.sample, 0.0);
+            assert!(!consumer.fresh());
+            saw_late = true;
+        } else if timing.gap && timing.plc {
+            assert!(!timing.real);
+            assert!(consumer.fresh());
+            concealed = true;
+        } else if timing.real && sample.sample < -0.25 {
+            heard_fresh = true;
+        }
+        if saw_late && heard_fresh && concealed {
+            break;
+        }
+    }
+    assert!(saw_late && heard_fresh && concealed);
+
+    // A quiescent native source reset keeps the receive authorization epoch.
+    let epoch = producer.epoch();
+    consumer.reset().unwrap();
+    let empty = consumer.render_timed_sample().unwrap();
+    assert_eq!(empty.sample, 0.0);
+    assert!(!empty.provenance.unwrap().real);
+    assert_eq!(producer.epoch(), epoch);
+    for packet in 0..10 {
+        assert_eq!(
+            producer.write_tagged(&[0.25; 160], 8, packet * 160, &[]),
+            Ok(160)
+        );
+    }
+    assert!((0..1920).any(|_| {
+        let sample = consumer.render_timed_sample().unwrap();
+        let timing = sample.provenance.unwrap();
+        timing.real
+            && timing
+                .position
+                .is_some_and(|position| position.generation == 8)
+            && sample.sample > 0.1
+    }));
+}
+
+#[test]
+fn current_timed_phone_epoch_distinguishes_restart_padding_muted_loss_and_starvation() {
+    use rpt_advanced_core::link::MediaIsolation;
+
+    let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Phone).unwrap();
+    let isolation = Arc::new(MediaIsolation::default());
+    producer
+        .signals()
+        .reply_target()
+        .bind_media_isolation(Arc::clone(&isolation));
+    drop(isolation.hold().unwrap());
+    let epoch = producer.epoch();
+    assert_ne!(epoch, 0);
+
+    // Discard an unplayed burst, then continue the same timestamped source.
+    let packet = [0.5; 160];
+    assert_eq!(producer.write_tagged(&packet, 7, 0, &[]), Ok(160));
+    consumer.reset().unwrap();
+    assert!(!consumer.fresh());
+    for start in [160, 320, 480, 640] {
+        assert_eq!(producer.write_tagged(&packet, 7, start, &[]), Ok(160));
+    }
+    assert_eq!(producer.gap(32), Ok(32));
+    assert_eq!(
+        producer.mute(
+            7,
+            &[MuteSpan {
+                start: 808,
+                end: 824,
+            }],
+        ),
+        Ok(1)
+    );
+    for packet_index in 0..6 {
+        assert_eq!(
+            producer.write_tagged(&packet, 7, 832 + packet_index * 160, &[]),
+            Ok(160)
+        );
+    }
+
+    let (mut saw_padding, mut heard_speech, mut saw_muted_gap) = (false, false, false);
+    for _ in 0..12_000 {
+        let (sample, timing) = consumer.render_timed_sample_with_provenance().unwrap();
+        if timing.zero_extension && consumer.native_real_count(0) != 0 {
+            let position = timing.position.unwrap();
+            assert_eq!(position.generation, 7);
+            assert!(!position.negative && position.frame < 160);
+            assert!(timing.muted && !timing.real);
+            assert_eq!(sample, 0.0);
+            assert!(!consumer.fresh());
+            saw_padding = true;
+        } else if timing.gap && timing.muted && timing.real {
+            assert!(!timing.plc);
+            assert_eq!(sample, 0.0);
+            assert!(consumer.fresh());
+            saw_muted_gap = true;
+        } else if saw_muted_gap && timing.plc && timing.position.is_none() {
+            assert!(saw_padding && heard_speech);
+            assert!(!timing.muted && !timing.real);
+            assert!(consumer.fresh());
+            assert_eq!(producer.epoch(), epoch);
+            return;
+        } else if timing.real && sample > 0.25 {
+            heard_speech = true;
+        }
+    }
+    panic!("timed playout did not reach starvation after the muted gap");
+}
+
+#[test]
 fn phone_ring_prepares_one_preroll_owner_and_bounded_source_prefixes() {
     for rate in [0, 7999, 48001] {
         assert!(InboundRing::open(rate, InboundPolicy::Phone).is_err());
@@ -971,6 +1376,36 @@ fn peer_preparation_reserves_one_maximum_callback_and_producer_write() {
 }
 
 #[test]
+fn ingress_cursor_counts_only_the_native_accepted_prefix() {
+    let samples = [0.25; 160];
+    for gap in [false, true] {
+        let (mut producer, consumer) = invalid_ingress_endpoints(gap, true);
+        let rejected = if gap {
+            producer.gap(samples.len() as u64)
+        } else {
+            producer.write(&samples).map(|n| n as u64)
+        };
+        assert_eq!(rejected, Err(RingError), "gap={gap}");
+        assert_eq!(producer.0.writer_frame.load(Ordering::Relaxed), 0);
+        assert_eq!(consumer.observe().unwrap().available_samples, 0);
+    }
+    for (script, first) in [(1, 0), (2, samples.len() / 2)] {
+        let (mut producer, consumer) = scripted_push_endpoints(script);
+        assert_eq!(producer.write(&samples), Ok(first));
+        assert_eq!(
+            producer.0.writer_frame.load(Ordering::Relaxed),
+            first as u64
+        );
+        assert_eq!(producer.write(&samples[first..]), Ok(samples.len() - first));
+        assert_eq!(
+            producer.0.writer_frame.load(Ordering::Relaxed),
+            samples.len() as u64
+        );
+        assert_eq!(consumer.observe().unwrap().available_samples, 160);
+    }
+}
+
+#[test]
 fn peer_gap_accepts_only_the_available_source_prefix() {
     let (mut producer, mut consumer) = InboundRing::open(48000, InboundPolicy::Peer).unwrap();
     for _ in 0..4 {
@@ -978,7 +1413,9 @@ fn peer_gap_accepts_only_the_available_source_prefix() {
     }
     assert_eq!(producer.gap(4096), Ok(192));
     assert_eq!(consumer.observe().unwrap().available_samples, 16576);
+    assert_eq!(producer.0.writer_frame.load(Ordering::Relaxed), 16576);
     assert_eq!(producer.gap(1), Ok(0));
+    assert_eq!(producer.0.writer_frame.load(Ordering::Relaxed), 16576);
     assert_eq!(producer.gap(4097), Err(RingError));
     let mut output = [0.0; 4096];
     assert_eq!(consumer.render(&mut output), Ok(3916));
@@ -1161,11 +1598,34 @@ fn peer_tail_drains_before_courtesy_instead_of_replaying_on_next_burst() {
     assert_eq!(producer.observer().observe().unwrap().discarded_samples, 0);
 }
 
+/// Refuse the next radio redirect belonging to this exact live phone reply.
+pub(crate) static REFUSE_PHONE_REDIRECT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn refused_phone_redirect(
+    descriptor: *const ffi::rpcr3_descriptor,
+    policy: InboundPolicy,
+    reply: &rpt_advanced_core::link::PeerReply,
+) -> Result<Option<ffi::rpcr3_descriptor>, RingError> {
+    if !matches!(policy, InboundPolicy::Phone)
+        || REFUSE_PHONE_REDIRECT
+            .compare_exchange(reply.identity(), 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return Ok(None);
+    }
+    // SAFETY: redirected supplies the provider's immutable descriptor, which
+    // outlives the test. The copy only changes the one creation operation.
+    let mut descriptor = unsafe { checked_descriptor(descriptor)? };
+    descriptor.ring_create = Some(failed_create);
+    Ok(Some(descriptor))
+}
+
 unsafe extern "C" fn failed_create(
     _: *const ffi::rpcr3_config,
     _: *mut *mut ffi::rpcr3_ring,
 ) -> i32 {
-    -1
+    -2 // RPCR3_NO_MEMORY
 }
 unsafe extern "C" fn empty_create(
     _: *const ffi::rpcr3_config,
@@ -1187,21 +1647,18 @@ unsafe extern "C" fn failed_gap(_: *mut ffi::rpcr3_ring, _: u64, _: *mut u64) ->
 unsafe extern "C" fn rejected_tagged(
     _: *mut ffi::rpcr3_ring,
     _: *const f32,
-    _: u64,
+    offered: u64,
     _: u64,
     _: u64,
     _: *const ffi::rpcr3_mute_span,
     _: u32,
     accepted: *mut u64,
 ) -> i32 {
+    let mode = PUSH_SCRIPT.get();
     unsafe {
-        *accepted = 0;
+        *accepted = if mode == 2 { offered + 1 } else { 0 };
     }
-    if PUSH_SCRIPT.with(|mode| mode.get()) == 0 {
-        -1
-    } else {
-        0
-    }
+    if mode == 0 { -1 } else { 0 }
 }
 unsafe extern "C" fn rejected_finish(_: *mut ffi::rpcr3_ring, token: *mut u64) -> i32 {
     unsafe {
@@ -1461,9 +1918,10 @@ fn finite_and_tagged_ring_failures_do_not_publish_success_or_played_audio() {
         let (mut producer, _) =
             InboundRing::from_descriptor(8000, InboundPolicy::Echo, Box::leak(Box::new(api)))
                 .unwrap();
-        for (mode, expected) in [(0, Err(RingError)), (1, Ok(0))] {
+        for (mode, expected) in [(0, Err(RingError)), (1, Ok(0)), (2, Err(RingError))] {
             PUSH_SCRIPT.with(|script| script.set(mode));
             assert_eq!(producer.write_tagged(&[0.25], 1, 0, &[]), expected);
+            assert_eq!(producer.0.writer_frame.load(Ordering::Relaxed), 0);
             assert_eq!(producer.finish(), Err(RingError));
         }
         for (mode, expected) in [
@@ -1499,6 +1957,137 @@ pub(crate) fn failed_finish_status_endpoints() -> (InboundProducer, InboundConsu
         api.ring_finish_status = Some(scripted_finish_status);
         InboundRing::from_descriptor(8000, InboundPolicy::Echo, Box::leak(Box::new(api))).unwrap()
     }
+}
+
+pub(crate) fn refused_tagged_ingress_endpoints() -> (InboundProducer, InboundConsumer) {
+    // Keep the released ring's ownership and conversion callbacks.
+    unsafe {
+        let mut api = *ffi::rpcr3_descriptor();
+        PUSH_SCRIPT.with(|mode| mode.set(0));
+        api.ring_producer_push_tagged = Some(rejected_tagged);
+        InboundRing::from_descriptor(8000, InboundPolicy::Echo, Box::leak(Box::new(api))).unwrap()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn refused_tagged_phone_ingress(
+    reply: &rpt_advanced_core::link::PeerReply,
+) -> (InboundProducer, InboundConsumer) {
+    // SAFETY: retain the released create/destroy pair and all original callbacks
+    // except the owned ring's signed write refusal.
+    unsafe {
+        let mut api = *ffi::rpcr3_descriptor();
+        PUSH_SCRIPT.with(|mode| mode.set(0));
+        api.ring_producer_push_tagged = Some(rejected_tagged);
+        InboundRing::receiver_from_descriptor(
+            8000,
+            InboundPolicy::Phone,
+            Box::leak(Box::new(api)),
+            PeerSignals::redirected(reply),
+        )
+        .unwrap()
+    }
+}
+
+thread_local! {
+    static REFUSE_TIMED_SAMPLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_REAL_BLOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn after_next_receive_block(callback: impl FnOnce() + 'static) {
+    AFTER_REAL_BLOCK.set(Some(Box::new(callback)));
+}
+
+pub(crate) fn refuse_next_receive_timed_sample() {
+    REFUSE_TIMED_SAMPLE.set(true);
+}
+
+pub(crate) fn progress_timing_endpoints(
+    flags: u32,
+    generation: u64,
+) -> (InboundProducer, InboundConsumer) {
+    thread_local! {
+        static FIRST_SAMPLE: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+    }
+    unsafe extern "C" fn timed(
+        _: *mut ffi::rpcr3_ring,
+        sample: *mut f32,
+        timing: *mut ffi::rpcr3_timed_sample_v1,
+    ) -> i32 {
+        let first = FIRST_SAMPLE.take();
+        let (flags, generation) =
+            first.unwrap_or((ffi::RPCR3_TIMED_REAL | ffi::RPCR3_TIMED_POSITION_VALID, 1));
+        // SAFETY: the concrete ring consumer lends these complete output records.
+        unsafe {
+            *sample = if first.is_some() { -0.25 } else { 0.25 } / RING_HEADROOM;
+            (*timing).flags = flags;
+            (*timing).generation = generation;
+            (*timing).source_frame = u64::from(first.is_none());
+        }
+        0
+    }
+
+    FIRST_SAMPLE.set(Some((flags, generation)));
+    // SAFETY: allocation, destruction and stamped writes use the real provider.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_consumer_render_sample_timed = Some(timed);
+    unsafe { InboundRing::from_descriptor(48000, InboundPolicy::Media, &api) }.unwrap()
+}
+
+pub(crate) fn receive_render_endpoints() -> (InboundProducer, InboundConsumer, impl FnOnce()) {
+    thread_local! {
+        static UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    unsafe extern "C" fn render(
+        ring: *mut ffi::rpcr3_ring,
+        output: *mut f32,
+        frames: u64,
+        real: *mut u64,
+    ) -> i32 {
+        if UNAVAILABLE.with(std::cell::Cell::get) {
+            return -1;
+        }
+        // The released ring owns conversion state and receives the original arguments.
+        let code = unsafe {
+            (*ffi::rpcr3_descriptor()).ring_consumer_render.unwrap()(ring, output, frames, real)
+        };
+        // SAFETY: the successful callback initialized the consumer's real-frame count.
+        if code == 0
+            && unsafe { *real } != 0
+            && let Some(callback) = AFTER_REAL_BLOCK.take()
+        {
+            callback();
+        }
+        code
+    }
+
+    unsafe extern "C" fn timed(
+        ring: *mut ffi::rpcr3_ring,
+        sample: *mut f32,
+        timing: *mut ffi::rpcr3_timed_sample_v1,
+    ) -> i32 {
+        if REFUSE_TIMED_SAMPLE.replace(false) {
+            return -1;
+        }
+        // SAFETY: the consumer supplies the original live handle and complete output records.
+        unsafe {
+            (*ffi::rpcr3_descriptor())
+                .ring_consumer_render_sample_timed
+                .unwrap()(ring, sample, timing)
+        }
+    }
+
+    REFUSE_TIMED_SAMPLE.set(false);
+    UNAVAILABLE.with(|status| status.set(false));
+    let (producer, consumer) = unsafe {
+        let mut api = *ffi::rpcr3_descriptor();
+        api.ring_consumer_render = Some(render);
+        api.ring_consumer_render_sample_timed = Some(timed);
+        InboundRing::from_descriptor(8000, InboundPolicy::Echo, Box::leak(Box::new(api))).unwrap()
+    };
+    (producer, consumer, || {
+        UNAVAILABLE.with(|status| status.set(true))
+    })
 }
 
 pub(crate) fn invalid_ingress_endpoints(

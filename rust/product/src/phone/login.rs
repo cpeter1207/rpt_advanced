@@ -85,3 +85,44 @@ impl Collector {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_at_the_digit_limit_still_clears_and_restarts_after_overflow() {
+        for password in [false, true] {
+            let mut collector = Collector::default();
+            let prompt = if password {
+                assert!(collector.digit('7', 0).is_none());
+                assert!(matches!(
+                    collector.digit('#', 1),
+                    Some(LoginField::Password)
+                ));
+                PhoneAuthenticationPrompt::Password
+            } else {
+                assert!(!collector.waiting_for_prompt(PhoneAuthenticationPrompt::Password));
+                PhoneAuthenticationPrompt::Login
+            };
+            assert!(collector.waiting_for_prompt(prompt));
+            assert!(!collector.waiting_for_prompt(PhoneAuthenticationPrompt::Unavailable));
+            for now in 2..34 {
+                assert!(collector.digit('0', now).is_none());
+            }
+            let limit = if password {
+                collector.pin.len()
+            } else {
+                collector.number.len()
+            };
+            assert_eq!(limit, 32);
+            assert!(!collector.waiting_for_prompt(prompt));
+            assert!(collector.digit('0', 34).is_none());
+            assert!(!collector.waiting_for_prompt(prompt));
+            assert!(matches!(collector.digit('#', 35), Some(LoginField::Retry)));
+            assert!(collector.waiting_for_prompt(PhoneAuthenticationPrompt::Retry));
+            assert!(collector.number.is_empty());
+            assert!(collector.pin.is_empty());
+        }
+    }
+}

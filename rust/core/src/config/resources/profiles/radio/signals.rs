@@ -414,7 +414,7 @@ impl RadioSignals {
             let choices = [rx, tx].map(|inputs| {
                 inputs
                     .values(&["ctcss", "tones_hz"])
-                    .filter_map(|(v, b)| Some((Some(v.as_array()?.as_slice()), Some(b))))
+                    .filter_map(|(v, b)| Some((Some(v.as_array()?.as_slice()), b)))
                     .collect()
             });
             let [receive, transmit] = super::inputs::choose_pair(

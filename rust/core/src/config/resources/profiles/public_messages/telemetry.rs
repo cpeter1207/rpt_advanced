@@ -277,6 +277,12 @@ impl PreparedTelemetry {
             })
     }
 
+    /// Compiled playback for a supported telemetry member, when it has media.
+    pub fn recipe(&self, kind: ResourceKind, name: &str) -> Option<&Composition> {
+        let family = Family::for_kind(kind)?;
+        self.recipes.get(&(family.recipe_group(), name.into()))
+    }
+
     /// Effective uploaded telemetry files for native admission.
     pub fn uploaded_sounds(&self) -> impl Iterator<Item = &UploadedSound> {
         self.recipes
@@ -1544,7 +1550,7 @@ mod tests {
     #[test]
     fn uploaded_telemetry_uses_stable_keys_and_nearest_file_source() {
         let clip = "UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=";
-        for (kind, family) in FAMILIES {
+        for (kind, _) in FAMILIES {
             for (site_file, port_file, site_value, port_value) in [
                 ("file", "file_contents", "/configured/audio.wav", clip),
                 ("file_contents", "file", clip, "/configured/audio.wav"),
@@ -1571,7 +1577,9 @@ mod tests {
                             Some(*binding)
                         );
                         assert!(settings.member_source(kind, "clip", &[site_file]).is_none());
-                        let recipe = &result.recipes[&(family.recipe_group(), "clip".into())];
+                        assert!(result.recipe(ResourceKind::Message, "clip").is_none());
+                        assert!(result.recipe(kind, "missing").is_none());
+                        let recipe = result.recipe(kind, "clip").unwrap();
                         let program = recipe
                             .prepare(&messages.catalog, &attempt_without_deadline())
                             .unwrap();

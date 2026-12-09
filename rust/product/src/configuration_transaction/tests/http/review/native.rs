@@ -114,7 +114,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
         -1
     }
     let preview = matches!(case, "native-preview-orphan" | "native-preview-committed");
-    host.radio_update = if preview {
+    host.radio_update = if preview || case == "native-maintenance-session" {
         Some(preview_update)
     } else {
         Some(no_radio_update)
@@ -381,11 +381,30 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                         health["status"]["last_known_good"],
                         health["status"]["active_revision"]
                     );
-                    assert!(runtime.observed().owners.contains_key(&port_id));
+                    let inhibited = runtime.observed();
+                    assert!(inhibited.owners.contains_key(&port_id));
+                    assert_eq!(
+                        inhibited.active_revision.as_deref(),
+                        health["status"]["active_revision"].as_str()
+                    );
                     assert!(matches!(
                         WorkingFiles::open(&path).unwrap().try_writer_lease(),
                         Err(CaptureError::Busy)
                     ));
+
+                    // The resource observer continues independently of the inhibited radio.
+                    let prior = inhibited.domain.site_resources.as_ref();
+                    wait_until(|| {
+                        let observed = runtime.observed();
+                        assert_eq!(observed.active_revision, inhibited.active_revision);
+                        assert!(!observed.status_ready);
+                        assert!(observed.domain.ports.is_empty());
+                        observed
+                            .domain
+                            .site_resources
+                            .as_ref()
+                            .is_some_and(|latest| prior.is_none_or(|old| !Arc::ptr_eq(old, latest)))
+                    });
                     fixture::REVIEW_CARRIER.store(true, Ordering::Release);
                     wait_until(|| fixture::REVIEW_CALLBACKS.load(Ordering::Acquire) > 8);
                     assert_eq!(fixture::REVIEW_OUTPUT.load(Ordering::Acquire), 0);
@@ -458,7 +477,14 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 generation
             );
             if case == "native-preview-committed" {
-                committed_preview_recovery(client, &resource, &counters);
+                committed_preview_recovery(
+                    client,
+                    &resource,
+                    port_id,
+                    &runtime,
+                    &counters,
+                    &scenario.fixture.0,
+                );
                 return;
             }
             if case == "native-preview-orphan" {
@@ -466,7 +492,247 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                 return;
             }
             if case == "native-maintenance-session" {
-                maintenance_session::exercise(client, &resource, &counters);
+                use rpt_advanced_core::command_language::{
+                    CommandSource, InvocationContext, MaintenanceAction, MixerTarget,
+                    PreparedAction, prepare_runtime_action,
+                };
+
+                let revision = runtime.observed().active_revision.unwrap();
+                maintenance_session::disconnected_acquisition(
+                    client,
+                    &resource,
+                    &revision,
+                    &coordinator,
+                );
+                let query = prepare_runtime_action(&json!({
+                    "action":"radio_maintenance",
+                    "operation":"get_mixer",
+                    "target":"receive",
+                }))
+                .unwrap();
+                let admit = |target, revision: &str, action: &PreparedAction| {
+                    let owner = runtime.operation_owner(target, revision, action).unwrap();
+                    let context = InvocationContext {
+                        owner: owner.scope,
+                        generation: owner.generation,
+                        requires_grant: owner.requires_grant,
+                        source: CommandSource::Management("cli".into()),
+                        authorization: None,
+                    };
+                    action.admit(&context, false).unwrap()
+                };
+                let admitted_query = |revision: &str| admit(port_id, revision, &query);
+                maintenance_session::exercise(
+                    client,
+                    &resource,
+                    &counters,
+                    |lease| {
+                        let drops = fixture::RADIO_DROPS.load(Ordering::Acquire);
+                        let now_ms = engine.elapsed_ms();
+                        let grant = coordinator.fixture_maintenance_grant(port_id, lease);
+                        assert!(!grant.valid());
+                        let intent = admitted_query(&grant.revision);
+                        assert_eq!(intent.context.generation.id(), grant.generation);
+                        assert!(matches!(
+                            runtime.maintenance(Arc::clone(&grant), intent),
+                            Effect::Rejected
+                        ));
+                        let (preview, stop) = engine
+                            .run(move |host| {
+                                assert!(matches!(
+                                    host.execute_maintenance(
+                                        grant,
+                                        MaintenanceAction::GetMixer(MixerTarget::Receive)
+                                    ),
+                                    Effect::Rejected
+                                ));
+                                let preview =
+                                    host.begin_radio_preview(port_id, revision, generation, None);
+                                Ok((preview.map(|_| ()), host.poll_stop(now_ms)))
+                            })
+                            .unwrap();
+                        assert_eq!(preview, Err(rpt_advanced_core::runtime::RuntimeError::Busy));
+                        assert_eq!(stop, Err("radio maintenance has not cleared"));
+                        assert_eq!(fixture::RADIO_DROPS.load(Ordering::Acquire), drops);
+                    },
+                    |lease, blocked| {
+                        let grant = coordinator.fixture_maintenance_grant(port_id, lease);
+                        engine
+                            .run(move |host| {
+                                maintenance_session::cancel_while_clearing(host, grant, blocked);
+                                Ok(())
+                            })
+                            .unwrap();
+                    },
+                    |lease| {
+                        let grant = coordinator.fixture_maintenance_grant(port_id, lease);
+                        let current = runtime.observed().active_revision.unwrap();
+                        assert_ne!(current, grant.revision);
+                        assert!(matches!(
+                            runtime.maintenance(Arc::clone(&grant), admitted_query(&current)),
+                            Effect::Rejected
+                        ));
+                        let commands = counters.maintenance.lock().unwrap().len();
+                        engine
+                            .run(move |host| {
+                                assert!(!host.modular_revision_matches(&grant.revision));
+                                assert!(matches!(
+                                    host.execute_maintenance(
+                                        grant,
+                                        MaintenanceAction::GetMixer(MixerTarget::Receive)
+                                    ),
+                                    Effect::Rejected
+                                ));
+                                Ok(())
+                            })
+                            .unwrap();
+                        assert_eq!(counters.maintenance.lock().unwrap().len(), commands);
+                    },
+                    (
+                        |lease| {
+                            let grant = coordinator.fixture_maintenance_grant(port_id, lease);
+                            assert!(grant.valid());
+                            let intent = admitted_query(&grant.revision);
+                            assert_eq!(intent.context.generation.id(), grant.generation);
+                            intent
+                        },
+                        |lease, previous| {
+                            let grant = coordinator.fixture_maintenance_grant(port_id, lease);
+                            assert!(grant.valid());
+                            assert!(previous.context.recheck(false).is_err());
+                            assert!(matches!(
+                                runtime.maintenance(Arc::clone(&grant), previous),
+                                Effect::Rejected
+                            ));
+                            let current = admitted_query(&grant.revision);
+                            assert_ne!(current.context.generation.id(), grant.generation);
+                            assert!(matches!(
+                                runtime.maintenance(Arc::clone(&grant), current),
+                                Effect::Rejected
+                            ));
+                            engine
+                                .run(move |host| {
+                                    assert!(grant.valid());
+                                    assert!(host.modular_revision_matches(&grant.revision));
+                                    let current = host.handoff_owner(&port_id.to_string()).unwrap();
+                                    assert_ne!(current, grant.generation);
+                                    let result = host.execute_maintenance(
+                                        Arc::clone(&grant),
+                                        MaintenanceAction::GetMixer(MixerTarget::Receive),
+                                    );
+                                    assert!(matches!(result, Effect::Rejected));
+                                    assert!(grant.valid());
+                                    Ok(())
+                                })
+                                .unwrap();
+                        },
+                        |lease| {
+                            let grant = coordinator.fixture_maintenance_grant(port_id, lease);
+                            assert!(grant.valid());
+                            let gate = grant.gate.get().expect("HAL status query bound the gate");
+                            assert!(!gate.load(Ordering::Acquire));
+                            let retained = Arc::clone(&grant);
+                            let commands = counters.maintenance.lock().unwrap().len();
+                            engine
+                                .run(move |host| {
+                                    let contender = retained.fixture_competing_grant();
+                                    assert!(matches!(
+                                        host.execute_maintenance(
+                                            Arc::clone(&retained),
+                                            MaintenanceAction::CtcssInhibit(false)
+                                        ),
+                                        Effect::Admitted
+                                    ));
+                                    assert!(contender.valid());
+                                    assert!(matches!(
+                                        host.execute_maintenance(
+                                            contender,
+                                            MaintenanceAction::GetMixer(MixerTarget::Receive)
+                                        ),
+                                        Effect::Rejected
+                                    ));
+                                    assert!(retained.valid());
+                                    assert!(matches!(
+                                        host.execute_maintenance(
+                                            retained,
+                                            MaintenanceAction::ClearManual
+                                        ),
+                                        Effect::Admitted
+                                    ));
+                                    Ok(())
+                                })
+                                .unwrap();
+                            assert_eq!(
+                                counters.maintenance.lock().unwrap()[commands..],
+                                [(crate::abi::URP_AST_COMMAND_SET_CTCSS_INHIBIT, 0), (101, 0)]
+                            );
+                            let intent = admitted_query(&grant.revision);
+                            let commands = counters.maintenance.lock().unwrap().len();
+                            let site = SITE.parse().unwrap();
+                            // Both invocations have valid authority for their own normal dispatcher.
+                            for (target, scope, action) in [
+                                (
+                                    site,
+                                    ResourceScope::Site(site),
+                                    json!({"action":"reset_extrema","name":"sense"}),
+                                ),
+                                (
+                                    port_id,
+                                    ResourceScope::Port(port_id),
+                                    json!({"action":"link_status"}),
+                                ),
+                            ] {
+                                let action = prepare_runtime_action(&action).unwrap();
+                                let other = admit(target, &grant.revision, &action);
+                                assert_eq!(other.context.owner, scope);
+                                assert_eq!(other.context.generation.id(), grant.generation);
+                                assert!(other.context.recheck(false).is_ok());
+                                assert!(matches!(
+                                    runtime.maintenance(Arc::clone(&grant), other),
+                                    Effect::Rejected
+                                ));
+                                assert!(grant.valid());
+                            }
+                            assert_eq!(counters.maintenance.lock().unwrap().len(), commands);
+
+                            let working = path.join("working");
+                            let parked = path.join("test-parked-maintenance-working");
+                            fs::rename(&working, &parked).unwrap();
+                            let inspection =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    wait_until(|| {
+                                        client.get(STORAGE).body["storage"] == "storage_fault"
+                                    });
+                                }));
+                            fs::rename(&parked, &working).unwrap();
+                            inspection.unwrap();
+
+                            let observed = runtime.observed();
+                            assert_eq!(
+                                observed.active_revision.as_deref(),
+                                Some(grant.revision.as_str())
+                            );
+                            assert_eq!(observed.owners.get(&port_id), Some(&grant.generation));
+                            assert!(intent.context.recheck(false).is_ok());
+                            assert!(gate.load(Ordering::Acquire));
+                            assert!(matches!(
+                                runtime.maintenance(Arc::clone(&grant), intent),
+                                Effect::Rejected
+                            ));
+                            assert!(!grant.valid());
+                            assert_eq!(counters.maintenance.lock().unwrap().len(), commands);
+                        },
+                        |lease| {
+                            let grant = coordinator.fixture_maintenance_grant(port_id, lease);
+                            engine
+                                .run(move |host| {
+                                    host.fixture_check_maintenance_after_device_close(grant);
+                                    Ok(())
+                                })
+                                .unwrap();
+                        },
+                    ),
+                );
                 return;
             }
             if case == "native-reopen" {
@@ -993,6 +1259,18 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     "shutdown returned before the site acknowledged its safe value"
                 );
                 assert_eq!(held, 0x40);
+
+                let desired = client.etag(DESIRED);
+                let plans = counters.prepared.load(Ordering::Acquire);
+                let refused = operation(
+                    client,
+                    json!({"submitted":true,"action":{"action":"apply_configuration"},"desired_etag":desired}),
+                );
+                assert_eq!(refused.code, 503, "{}", refused.body);
+                assert_eq!(refused.body["error"], "unavailable");
+                assert_eq!(client.etag(DESIRED), desired);
+                assert_eq!(counters.prepared.load(Ordering::Acquire), plans);
+
                 let owned = WorkingFiles::open(&path).unwrap();
                 assert!(matches!(
                     owned.try_writer_lease(),
@@ -1308,7 +1586,14 @@ fn speech_upload_availability(client: &Client<'_>, runtime: &NativeRuntime) {
     );
 }
 
-fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counters) {
+fn committed_preview_recovery(
+    client: &Client<'_>,
+    port: &str,
+    port_id: rpt_advanced_core::config::resources::candidate::ResourceId,
+    runtime: &NativeRuntime,
+    counters: &Counters,
+    store_root: &Path,
+) {
     let section = format!("{port}rx/audio/");
     let saved = client.get(&section);
     let session = format!(
@@ -1332,6 +1617,41 @@ fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counte
     let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
     let saved_plan = counters.opened_plan.load(Ordering::Acquire);
     assert_ne!(saved_plan, 0);
+
+    let stages = counters.stages.load(Ordering::Acquire);
+    // A saved radio remains live during an editor's uncommitted working change.
+    let active = runtime.observed();
+    let working = store_root.join("working/site/metadata.json");
+    let original = fs::read(&working).unwrap();
+    let mut edited: Value = serde_json::from_slice(&original).unwrap();
+    edited["configuration"]["name"] = json!("Unsaved station name");
+    let edited = serde_json::to_vec(&edited).unwrap();
+    fs::write(&working, &edited).unwrap();
+    let refused = create();
+    assert_eq!(fs::read(&working).unwrap(), edited);
+    fs::write(&working, original).unwrap();
+    assert_eq!(
+        (refused.code, refused.body["error"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert_eq!(read().code, 404);
+    assert_eq!(client.etag(DESIRED), desired);
+    let observed = runtime.observed();
+    assert_eq!(observed.active_revision, active.active_revision);
+    assert_eq!(observed.owners.get(&port_id), active.owners.get(&port_id));
+    assert_eq!(counters.stages.load(Ordering::Acquire), stages);
+
+    // Disabling received programme requires a new controller generation.
+    let controller_only = client.send_as(
+        "PUT",
+        &session,
+        Some(("If-None-Match", "*")),
+        Some(&json!({"base_etag":saved.headers["etag"],"configuration":{"enabled":false}})),
+        Some("alice"),
+    );
+    assert_eq!(controller_only.code, 422, "{}", controller_only.body);
+    assert_eq!(read().code, 404);
+    assert_eq!(counters.stages.load(Ordering::Acquire), stages);
 
     // A persisted station change can use a device handoff. A volatile preview cannot.
     counters.stage.store(2, Ordering::Release);
@@ -1389,14 +1709,25 @@ fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counte
     assert_ne!(preview_plan, 0);
     assert_ne!(preview_plan, saved_plan);
     assert_eq!(counters.preview_finishes.lock().unwrap().len(), 1);
-    let mismatch = client.send_as(
-        "PATCH",
-        &session,
-        Some(("If-Match", &created.headers["etag"])),
-        Some(&json!([{"op":"test","path":"/configuration/input_gain_db","value":-99}])),
-        Some("alice"),
-    );
-    assert_eq!(mismatch.code, 409, "{}", mismatch.body);
+    for (patch, status) in [
+        (
+            json!({"op":"test","path":"/configuration/input_gain_db","value":-4}),
+            400,
+        ),
+        (
+            json!([{"op":"test","path":"/configuration/input_gain_db","value":-99}]),
+            409,
+        ),
+    ] {
+        let rejected = client.send_as(
+            "PATCH",
+            &session,
+            Some(("If-Match", &created.headers["etag"])),
+            Some(&patch),
+            Some("alice"),
+        );
+        assert_eq!(rejected.code, status, "{}", rejected.body);
+    }
     assert_eq!(read().headers["etag"], created.headers["etag"]);
     assert_eq!(counters.preview_finishes.lock().unwrap().len(), 1);
     assert_eq!(
@@ -1421,6 +1752,23 @@ fn committed_preview_recovery(client: &Client<'_>, port: &str, counters: &Counte
         client.get(&section).body["configuration"],
         saved.body["configuration"]
     );
+
+    let previous = runtime.observed();
+    let previous_revision = previous.active_revision.as_deref().unwrap();
+    let mut site = client.get(SITE_PATH).body["configuration"].clone();
+    site["name"] = json!("Station after preview");
+    put(client, SITE_PATH, site);
+    assert_ne!(
+        runtime.observed().active_revision.as_deref(),
+        Some(previous_revision)
+    );
+    let stages = counters.stages.load(Ordering::Acquire);
+    assert_eq!(
+        runtime.apply_radio_preview(port_id, previous_revision, previous.owners[&port_id], None,),
+        Err(Fault::Conflict)
+    );
+    assert_eq!(counters.stages.load(Ordering::Acquire), stages);
+    assert_eq!(read().code, 404);
 }
 
 fn first_preview_recovery(
@@ -2735,6 +3083,17 @@ pub(super) fn bootstrap(scenario: &Scenario<'_>) {
     let mut raw = provision.clone();
     raw["aead_key"] = json!("injected");
     assert_eq!(start(&serde_json::to_vec(&raw).unwrap()), -1);
+    if std::env::var(CASE).as_deref() == Ok("managed-bootstrap") {
+        let mut document = serde_json::to_vec(&provision).unwrap();
+        assert!(document.len() < 64 * 1024);
+        document.resize(64 * 1024, b' ');
+        assert_eq!(managed_check(&document, None), 0);
+        document.push(b'\n');
+        let mut records = Vec::new();
+        assert_eq!(managed_check(&document, Some(&mut records)), -1);
+        assert!(records.is_empty());
+        assert_eq!(start(&document), -1);
+    }
     let client = Client {
         pki: scenario.client.pki,
         port: address.port(),
@@ -2905,6 +3264,69 @@ pub(super) fn bootstrap(scenario: &Scenario<'_>) {
         assert!(owner.try_writer_lease().is_ok());
         return;
     }
+    if std::env::var(CASE).as_deref() == Ok("managed-bootstrap-webrtc") {
+        let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
+        for enabled in [true, false] {
+            let mut document = provision.clone();
+            if enabled {
+                document["webrtc_bind_address"] = json!("127.0.0.1");
+            }
+            assert_eq!(start(&serde_json::to_vec(&document).unwrap()), 0);
+            client.ready();
+            let api = client.get("/api/v1/openapi.json");
+            assert_eq!(api.code, 200);
+            let paths = api.body["paths"].as_object().unwrap();
+            let sessions = "/webrtc/ports/{port}/sessions/";
+            assert_eq!(paths.contains_key(sessions), enabled);
+            assert_eq!(
+                client.get("/api/v1/health/").body["status"]["active_revision"],
+                "first"
+            );
+            assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
+            assert!(store.try_writer_lease().is_ok());
+        }
+        return;
+    }
+    let check_restart = std::env::var(CASE).as_deref() == Ok("managed-bootstrap");
+    if check_restart {
+        let bytes = serde_json::to_vec(&provision).unwrap();
+        let occupied = std::net::TcpListener::bind(address).unwrap();
+        assert_eq!(start(&bytes), -1);
+        let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
+        assert!(
+            store.try_writer_lease().is_ok(),
+            "failed listen retained the store writer"
+        );
+        drop(occupied);
+
+        let mut missing_store = provision.clone();
+        missing_store["store_path"] = json!(scenario.fixture.0.join("missing-store"));
+        assert_eq!(start(&serde_json::to_vec(&missing_store).unwrap()), -1);
+
+        let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
+        fixture::CONTROL_SUBMIT_MODE.store(1, Ordering::Release);
+        assert_eq!(start(&bytes), -1, "initial control task was refused");
+        assert_eq!(fixture::CONTROL_SUBMIT_MODE.load(Ordering::Acquire), 0);
+        assert!(store.try_writer_lease().is_ok());
+
+        // Refuse the ticker after the control owner has been installed.
+        for (drain, result) in [(0, -1), (1, -2)] {
+            crate::lifecycle::tests::fixture_fail_next_ticker_start();
+            fixture::CONTROL_STOP_RESULT.store(drain, Ordering::Release);
+            assert_eq!(start(&bytes), result);
+            assert_eq!(fixture::CONTROL_STOP_RESULT.load(Ordering::Acquire), 0);
+            if drain != 0 {
+                assert_eq!(
+                    start(&bytes),
+                    -1,
+                    "the pending stop retains the process owner"
+                );
+                assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
+            }
+            assert!(store.try_writer_lease().is_ok());
+        }
+        assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    }
     for expected in [None, Some("first")] {
         fixture_key_available(expected.is_some());
         let bytes = serde_json::to_vec(&provision).unwrap();
@@ -2916,7 +3338,14 @@ pub(super) fn bootstrap(scenario: &Scenario<'_>) {
         }
         let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
         assert!(store.try_writer_lease().is_ok());
-        assert_eq!(start(&serde_json::to_vec(&provision).unwrap()), 0);
+        assert_eq!(start(&bytes), 0);
+        if check_restart && expected.is_some() {
+            assert_eq!(
+                start(&bytes),
+                -1,
+                "an installed service already owns this process"
+            );
+        }
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let health = client.get("/api/v1/health/");

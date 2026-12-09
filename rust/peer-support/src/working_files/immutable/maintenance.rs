@@ -1,6 +1,6 @@
 //! Canonical protected artifact operations; reachability policy stays in the product.
 use super::*;
-use crate::working_files::{CaptureLimits, WriterLease};
+use crate::working_files::{CaptureLimits, WriterLease, recheck_protected_directory};
 use rustix::fs::Dir;
 use std::{collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt};
 
@@ -100,8 +100,8 @@ impl EditGuard<'_> {
         let mut paths = BTreeSet::new();
         let mut count = 0usize;
         for namespace in ["objects", "manifests", "journals", "private"] {
-            let parent =
-                protected_directory(&self.store.root, Path::new(namespace), self.store.uid)?;
+            let path = Path::new(namespace);
+            let parent = protected_directory(&self.store.root, path, self.store.uid)?;
             for entry in
                 Dir::read_from(super::super::transaction::readable(&parent)?).map_err(open_error)?
             {
@@ -156,18 +156,12 @@ impl EditGuard<'_> {
                             paths.insert(path);
                         }
                     }
-                    check_inode(
-                        &child,
-                        &protected_directory(&parent, Path::new(name), self.store.uid)?,
-                    )?;
+                    recheck_protected_directory(&child, &parent, Path::new(name), self.store.uid)?;
                 } else if ArtifactPath::parse(&prefix).is_some() {
                     paths.insert(prefix);
                 }
             }
-            check_inode(
-                &parent,
-                &protected_directory(&self.store.root, Path::new(namespace), self.store.uid)?,
-            )?;
+            recheck_protected_directory(&parent, &self.store.root, path, self.store.uid)?;
         }
         self.check_lock()?;
         Ok(paths.into_iter().collect())

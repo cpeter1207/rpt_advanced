@@ -153,6 +153,7 @@ fn link_unkey_delivers_the_buffered_read_only_rig_status_to_its_radio() {
     MODE.set(0);
     EXPECTED_FLAGS.set(0);
     EXPECT_STATUS.set(true);
+    STATUS_REQUESTS.set(0);
     let mut host = Host::fixture_start(
         remote_configuration(),
         media(),
@@ -161,13 +162,20 @@ fn link_unkey_delivers_the_buffered_read_only_rig_status_to_its_radio() {
         clock(),
     )
     .unwrap();
-    host.runtime.incoming(LOCAL, "2000", true).unwrap();
-    let (io, state) = peer(48_000);
-    host.attach_peer(LOCAL, "2000", Mode::TRANSCEIVE, io, clock())
-        .unwrap();
-    pump_until(&mut host, |host| {
-        named_peer_ready(host, "2000") && host.runtime.status(10)[0].1.retiring.is_none()
-    });
+    let state = attach(
+        &mut host,
+        "2000",
+        LinkAction::PermanentTransceive,
+        Mode::TRANSCEIVE,
+    );
+    let node = host.runtime.node(LOCAL).unwrap();
+    assert!(
+        node.links()
+            .manager()
+            .snapshot()
+            .iter()
+            .any(|link| { link.name == "2000" && link.permanent && !link.retrying })
+    );
     state.lock().unwrap().input.extend([
         Input::Text(b"!NEWKEY!"),
         Input::RadioKey,
@@ -180,6 +188,47 @@ fn link_unkey_delivers_the_buffered_read_only_rig_status_to_its_radio() {
     assert!(host.remote_pending.is_empty());
     state.lock().unwrap().input.push_back(Input::RadioUnkey);
     pump_until(&mut host, |host| host.remote_pending.len() == 1);
+    READY.set(true);
+    host.pump(clock()).unwrap();
+    assert!(host.remote_pending.is_empty());
+    assert_eq!(STATUS_REQUESTS.get(), 1);
+    READY.set(false);
+
+    // Both the unkey and the remote hangup can arrive between controller polls.
+    state.lock().unwrap().input.extend([
+        Input::RadioKey,
+        Input::Digit(b'*'),
+        Input::Digit(b'6'),
+        Input::Digit(b'5'),
+        Input::Digit(b'1'),
+        Input::RadioUnkey,
+        Input::Text(b"!!DISCONNECT!!"),
+    ]);
+    let control = &host.peers[0].control;
+    let reply = control.reply_target();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !control.remote_hung_up() || !reply.ended() {
+        assert!(Instant::now() < deadline, "remote peer did not hang up");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    pump_until(&mut host, |host| host.peers.is_empty());
+    assert!(host.remote_pending.is_empty());
+    assert_eq!(
+        STATUS_REQUESTS.get(),
+        1,
+        "ended peer cannot issue rig commands"
+    );
+    let node = host.runtime.node(LOCAL).unwrap();
+    assert!(
+        node.links()
+            .manager()
+            .snapshot()
+            .iter()
+            .any(|link| link.name == "2000" && link.permanent && link.retrying && link.paused),
+        "remote hangup must leave permanent link intent paused"
+    );
+    let work = node.work().unwrap();
+    assert!(node.links().take_retry(u64::MAX, work).is_none());
     assert!(host.fixture_stop(20));
     assert_eq!(DESTROYED.get(), 1, "one read-only status ticket");
     EXPECT_STATUS.set(false);
@@ -326,13 +375,31 @@ fn host_keeps_reload_configuration_until_radio_activation_is_ready() {
     table.radio_ready = Some(ready);
     let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
     let mut host = Host::fixture_start(
-        configuration("usb", &[]),
+        stations(&[], &[]),
         media(),
         services,
         Instant::now(),
         clock(),
     )
     .unwrap();
+    let published_meters = |host: &Host| {
+        crate::host::site::with_live_station(&host.leases, LOCAL, |worker, _| worker.meters())
+    };
+    ACTIVATION.set(1);
+    let mut first_port = host
+        .fixture_begin_reload(configuration("usb", &[]), clock())
+        .unwrap();
+    assert!(!first_port.poll(&mut host, clock()).unwrap());
+    assert!(host.leases[0].1.lock().unwrap().worker.is_some());
+    assert!(published_meters(&host).is_none());
+    ACTIVATION.set(0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !first_port.poll(&mut host, clock()).unwrap() {
+        assert!(Instant::now() < deadline, "first port did not activate");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(published_meters(&host).is_some());
+
     let revision = host.runtime.revision();
     ACTIVATION.set(1);
     let mut adoption = host
@@ -383,6 +450,15 @@ fn host_keeps_reload_configuration_until_radio_activation_is_ready() {
             .iter()
             .any(|notice| notice.contains(&format!("radio {LOCAL} activation failed: -123")))
     );
+    // The fixture's readiness callback reports its activation fault once.
+    // Retry the same station plan after the incumbent has been restored.
+    assert!(published_meters(&host).is_some());
+    host.fixture_reload(configuration("rejected", &[]), clock())
+        .unwrap();
+    assert_eq!(active_device(&host), "rejected");
+    assert!(host.runtime.revision() > revision);
+    assert!(published_meters(&host).is_some());
+    assert_eq!(host.poll_reload(clock()), Ok(true));
     host.stop(1000);
 }
 

@@ -87,5 +87,13 @@ mod tests {
         assert_eq!(measured.true_peak_dbtp, None);
         wire.struct_size -= 1;
         assert!(ProviderOutputMeasurement::from_wire(&wire).is_none());
+
+        wire.struct_size = std::mem::size_of_val(&wire) as u32;
+        for (abi_version, loudness_valid, true_peak_valid) in [(2, 1, 1), (1, 2, 1), (1, 1, 2)] {
+            wire.abi_version = abi_version;
+            wire.loudness_valid = loudness_valid;
+            wire.true_peak_valid = true_peak_valid;
+            assert!(ProviderOutputMeasurement::from_wire(&wire).is_none());
+        }
     }
 }

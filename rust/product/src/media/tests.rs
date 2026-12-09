@@ -23,9 +23,35 @@ fn finite_source_count_preserves_the_shared_ring_api_limit() {
 }
 
 #[test]
+fn incomplete_media_worker_start_can_be_retried_for_a_station() {
+    use super::text::tests::{SpeechFixture, preparer};
+    use rpt_advanced_core::runtime::NativeMediaPreparer as _;
+
+    let adapter = preparer(Arc::new(SpeechFixture::default()));
+    // Refuse the first setup worker after the cleanup workers already exist.
+    worker::Lifecycle::refuse_next_open_worker_start();
+    assert!(matches!(adapter.station("1000", 1), Err(MediaError::Io)));
+    assert!(adapter.lifecycle.lock().unwrap().is_none());
+
+    let mut station = adapter.station("1000", 1).unwrap();
+    station.start().unwrap();
+    let workers = Arc::clone(adapter.lifecycle.lock().unwrap().as_ref().unwrap());
+    let mut replacement = adapter.station("1001", 2).unwrap();
+    replacement.start().unwrap();
+    assert!(Arc::ptr_eq(
+        &workers,
+        adapter.lifecycle.lock().unwrap().as_ref().unwrap()
+    ));
+}
+
+#[test]
 fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
-    use crate::management::{Fault, speech_voices::probe};
-    use rpt_advanced_core::media::SpeechSource;
+    use crate::{
+        fixture::station::{LOCAL, prepare},
+        management::{Fault, speech_voices::probe},
+    };
+    use rpt_advanced_core::{config::resources::candidate::ResourceKind, media::SpeechSource};
+    use serde_json::json;
     use std::{
         thread,
         time::{Duration, Instant},
@@ -55,10 +81,16 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         let warm_attempt = if model == b"scheduler.onnx" {
             assert!(matches!(
                 text.to_bytes(),
-                b"tick" | b"expiry" | b"successor"
+                b"tick" | b"expiry" | b"successor" | b"reselected"
             ));
             assert_eq!(request.level_db, 0);
             WARM_ATTEMPTS.fetch_add(1, Ordering::AcqRel) + 1
+        } else if model == b"static-scheduler.onnx" {
+            if text == c"Static notice." {
+                WARM_ATTEMPTS.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                0
+            }
         } else if model.starts_with(b"probe-") {
             assert_eq!(text, c"Test.");
             assert_eq!(request.level_db, 0);
@@ -108,7 +140,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         }
         STEPS.fetch_add(1, Ordering::Relaxed);
         let stream = unsafe { &mut *handle.cast::<Stream>() };
-        if stream.position == 1 && matches!(stream.warm_attempt, 1 | 3) {
+        if stream.position == 1 && matches!(stream.warm_attempt, 1 | 3 | 5..=8) {
             let deadline = Instant::now() + Duration::from_secs(8);
             WARM_BLOCKED.store(stream.warm_attempt, Ordering::Release);
             while unsafe { cancel.is_cancelled.unwrap()(cancel.context) } == 0 {
@@ -118,7 +150,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
                 thread::sleep(Duration::from_millis(1));
             }
             WARM_CANCELLED.store(stream.warm_attempt, Ordering::Release);
-            return -6;
+            return if stream.warm_attempt == 8 { -4 } else { -6 };
         }
         let (kind, sample_rate_hz, samples) = match stream.position {
             0 => (1, stream.rate, 0),
@@ -278,12 +310,72 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         "scheduler did not advance past the expired clock clip",
         &|| cached("successor", (120, 180), 120),
     );
+    let replacement = crate::fixture::station::prepare(&[], &[]);
+    scheduler.schedule(vec![(source("reselected"), (120, 180))]);
+    until("clock clip did not start before reselecting", &|| {
+        WARM_BLOCKED.load(Ordering::Acquire) == 5
+    });
+    scheduler.select(Arc::clone(replacement.runtime()));
+    until(
+        "current clock clip was not retried after reselecting",
+        &|| WARM_BLOCKED.load(Ordering::Acquire) == 6,
+    );
+    assert_eq!(WARM_CANCELLED.load(Ordering::Acquire), 5);
+
     scheduler.request_stop();
     until("speech warm worker did not stop", &|| {
         scheduler.is_finished()
     });
     drop(scheduler);
-    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 4);
+    assert_eq!(WARM_CANCELLED.load(Ordering::Acquire), 6);
+    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 6);
+    assert!(!cached("reselected", (120, 180), 120));
+
+    let scheduler = prewarm::Prewarm::start(preparer.clone()).unwrap();
+    let configuration = prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"static-scheduler.onnx"}}),
+            ),
+            (
+                LOCAL,
+                ResourceKind::Identifier,
+                "id",
+                json!({
+                    "speech":{"text":"Static notice.","model":"static-scheduler.onnx"},
+                    "morse":{"text":"ID"}
+                }),
+            ),
+        ],
+    );
+    let model = Path::new("static-scheduler.onnx");
+    assert!(configuration.runtime().speech_prewarm().iter().any(|clip| {
+        clip.model == model && clip.speed_percent == 100 && clip.text == "Static notice."
+    }));
+    let voice = speech_disk::DiskCache::voice_key(model);
+    let key = speech::Key::new(voice, 100, "Static notice.", None);
+    scheduler.select(Arc::clone(configuration.runtime()));
+    for attempt in [7, 8] {
+        until("static identifier synthesis did not start", &|| {
+            WARM_BLOCKED.load(Ordering::Acquire) == attempt
+        });
+        let foreground = preparer.activity.begin();
+        until(
+            "foreground audio did not interrupt static synthesis",
+            &|| WARM_CANCELLED.load(Ordering::Acquire) == attempt,
+        );
+        assert!(preparer.speech.pcm.lookup(key, 120).is_none());
+        drop(foreground);
+    }
+    until("interrupted static identifier was not retried", &|| {
+        preparer.speech.pcm.lookup(key, 120).is_some()
+    });
+    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 9);
+    drop(scheduler);
 
     let render = |text: &str| {
         let source = SpeechSource {
@@ -673,6 +765,40 @@ fn finite_conversion_rejects_broken_ring_contracts_and_bounded_storage_failure()
 }
 
 #[test]
+fn cancelling_after_the_first_native_push_stops_finite_conversion() {
+    thread_local! {
+        static TOKEN: Cancellation = Cancellation::default();
+    }
+    unsafe extern "C" fn push(
+        ring: *mut ffi::rpcr3_ring,
+        samples: *const f32,
+        frames: u64,
+        accepted: *mut u64,
+    ) -> i32 {
+        // SAFETY: forward the unchanged arguments to the released ring that owns this handle.
+        let code = unsafe {
+            ((*ffi::rpcr3_descriptor()).ring_producer_push.unwrap())(
+                ring, samples, frames, accepted,
+            )
+        };
+        PUSH_CALLS.set(PUSH_CALLS.get() + 1);
+        TOKEN.with(Cancellation::cancel);
+        code
+    }
+
+    // SAFETY: the linked descriptor is immutable and the copied callback table
+    // lives through the synchronous conversion.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_producer_push = Some(push);
+    PUSH_CALLS.set(0);
+    // SAFETY: the local descriptor and its released ring callbacks are live for this call.
+    let result =
+        TOKEN.with(|token| unsafe { native_with_descriptor(22_050, &[0.25; 1024], token, &api) });
+    assert_eq!(result, Err(MediaError::Cancelled));
+    assert_eq!(PUSH_CALLS.get(), 1);
+}
+
+#[test]
 fn finite_conversion_rejects_delay_and_context_refill_failures() {
     let token = Cancellation::default();
     let convert = |api| unsafe { native_with_descriptor(48000, &[0.5], &token, api) };
@@ -720,6 +846,126 @@ fn invalid_file_and_speech_strings_fail_before_provider_dispatch() {
             }),
             Err(MediaError::InvalidRequest)
         );
+    }
+}
+
+#[test]
+fn stream_preserves_provider_clock_and_rejects_invalid_sample_events() {
+    use ffi::{
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_EOF as EOF,
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_FORMAT_READY as FORMAT,
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_PENDING as PENDING,
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_SAMPLES as SAMPLES,
+    };
+    type Events = std::vec::IntoIter<ffi::rptadv_media_step>;
+    unsafe extern "C" fn step(
+        stream: *mut c_void,
+        _: *const ffi::rptadv_media_cancellation,
+        output: *mut f32,
+        _: usize,
+        event: *mut ffi::rptadv_media_step,
+    ) -> i32 {
+        // SAFETY: the stream borrows this fixture's live iterator and writable output.
+        let next = unsafe { (&mut *stream.cast::<Events>()).next() }.unwrap();
+        unsafe {
+            if next.kind == SAMPLES && next.samples != 0 {
+                *output = 0.5;
+            }
+            *event = next;
+        }
+        0
+    }
+    unsafe extern "C" fn no_op(_: *mut c_void) {}
+    let context = Arc::new(Context {
+        pcm: Default::default(),
+        handle: NonNull::dangling(),
+        destroy: no_op,
+        step_stream: step,
+        close_stream: no_op,
+        open_file: None,
+        open_speech: None,
+    });
+    let cancellation = Cancellation::default();
+    let control = raw_cancellation(&cancellation);
+    let pending = || ffi::rptadv_media_step {
+        kind: PENDING,
+        sample_rate_hz: 0,
+        samples: 0,
+    };
+    let mut block = [0.0];
+    for (kind, samples) in [(SAMPLES, 1), (EOF, 0)] {
+        let mut events = vec![
+            pending(),
+            ffi::rptadv_media_step {
+                kind,
+                sample_rate_hz: 0,
+                samples,
+            },
+        ]
+        .into_iter();
+        let mut stream = context
+            .open(|out| {
+                // SAFETY: the stream uses this live iterator only in this block.
+                unsafe { *out = std::ptr::from_mut(&mut events).cast() };
+                0
+            })
+            .unwrap();
+
+        assert_eq!(
+            stream.await_format(&control),
+            Err(MediaError::InvalidOutput)
+        );
+        assert!(stream.rate.is_none());
+        assert!(!stream.has_pcm);
+    }
+
+    for (kind, sample_rate_hz, samples) in [
+        (SAMPLES, 0, 1),
+        (SAMPLES, 24_000, 1),
+        (SAMPLES, 0, 0),
+        (FORMAT, 48_000, 0),
+    ] {
+        let mut events = vec![
+            pending(),
+            ffi::rptadv_media_step {
+                kind: FORMAT,
+                sample_rate_hz: 48_000,
+                samples: 0,
+            },
+            pending(),
+            ffi::rptadv_media_step {
+                kind,
+                sample_rate_hz,
+                samples,
+            },
+            pending(),
+            ffi::rptadv_media_step {
+                kind: EOF,
+                sample_rate_hz: 0,
+                samples: 0,
+            },
+        ]
+        .into_iter();
+        let mut stream = context
+            .open(|out| {
+                // SAFETY: the output slot and event iterator outlive the open call.
+                unsafe { *out = std::ptr::from_mut(&mut events).cast() };
+                0
+            })
+            .unwrap();
+        stream.await_format(&control).unwrap();
+        assert_eq!(stream.rate, Some(48_000));
+        if (kind, sample_rate_hz, samples) == (SAMPLES, 0, 1) {
+            assert_eq!(stream.blocking_read(&mut block, &control), Ok(1));
+            assert_eq!(block, [0.5]);
+            assert_eq!(stream.blocking_read(&mut block, &control), Ok(0));
+            assert_eq!(stream.blocking_read(&mut block, &control), Ok(0));
+        } else {
+            assert_eq!(
+                stream.blocking_read(&mut block, &control),
+                Err(MediaError::InvalidOutput)
+            );
+        }
     }
 }
 
@@ -912,30 +1158,115 @@ fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
     fs::remove_dir(directory).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+const WAVE: &str = "UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=";
+
+#[test]
+#[cfg(target_os = "linux")]
+fn uploaded_sound_can_retry_after_process_descriptor_exhaustion() {
+    use rpt_advanced_core::media::UploadedSound;
+
+    const CHILD: &str = "RPTADV_TEST_UPLOAD_FD_LIMIT";
+    const CASE: &str = "media::tests::uploaded_sound_can_retry_after_process_descriptor_exhaustion";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let upload = UploadedSound::from_base64(WAVE).unwrap();
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the isolated child owns its descriptor limits and a valid rlimit value.
+    let reported = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) };
+    assert_eq!(reported, 0);
+    let limited = libc::rlimit {
+        rlim_cur: 0,
+        ..original
+    };
+    // SAFETY: change only the child's soft limit, then restore it before assertions.
+    let applied = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) };
+    assert_eq!(applied, 0);
+    let result = super::upload::with_path(&upload, |_| Ok(()));
+    // SAFETY: the original soft limit still fits within the unchanged hard limit.
+    let restored = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) };
+    assert_eq!(restored, 0);
+    assert_eq!(result, Err(MediaError::Io));
+    let uploaded =
+        super::upload::with_path(&upload, |path| fs::read(path).map_err(|_| MediaError::Io));
+    assert_eq!(uploaded.unwrap(), upload.bytes());
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
+    use crate::fixture::station::{SITE, prepare};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use rpt_advanced_core::{
         audio::PcmRead,
+        config::resources::candidate::ResourceKind,
         media::{MediaSource, UploadedSound},
-        runtime::NativeMediaPreparer as _,
+        runtime::{NativeMediaPreparer as _, RuntimeError},
     };
+    use serde_json::json;
     unsafe extern "C" fn no_reaper() {}
     // Use isolated callbacks so this case does not change the legacy reaper counters.
-    let adapter = unsafe {
-        NativeMediaPreparer::from_descriptors(
-            rptadv_file_adapter_descriptor().cast(),
-            rptadv_speech_adapter_descriptor().cast(),
-            Path::new("ffmpeg"),
-            Path::new("missing-piper"),
-            30_000,
-            (no_reaper, no_reaper),
+    let open = |decoder: &Path| {
+        // SAFETY: the linked descriptors and this test's reaper code outlive the adapter.
+        unsafe {
+            NativeMediaPreparer::from_descriptors(
+                rptadv_file_adapter_descriptor().cast(),
+                rptadv_speech_adapter_descriptor().cast(),
+                decoder,
+                Path::new("missing-piper"),
+                30_000,
+                (no_reaper, no_reaper),
+            )
+        }
+        .unwrap()
+    };
+    let adapter = open(Path::new("ffmpeg"));
+    let upload = UploadedSound::from_base64(WAVE).unwrap();
+    let configuration = |name| {
+        prepare(
+            &[],
+            &[(
+                SITE,
+                ResourceKind::Announcement,
+                "native-clip",
+                json!({"name": name, "file_contents": WAVE}),
+            )],
         )
-    }
-    .unwrap();
-    let upload = UploadedSound::from_base64("UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=").unwrap();
-    adapter.validate_uploaded_sound(&upload).unwrap();
+    };
+    let accepted = configuration("Accepted clip");
+    let renamed = configuration("Renamed clip");
+    adapter
+        .validate_message_uploads(accepted.runtime(), None)
+        .unwrap();
+
+    // A misconfigured decoder is reported when a new selection needs its
+    // bytes checked. The already validated audio survives metadata-only edits.
+    let unavailable = open(Path::new("/dev/null/ffmpeg"));
+    assert_eq!(
+        unavailable.validate_uploaded_sound(&upload),
+        Err(MediaError::Io)
+    );
+    assert_eq!(
+        unavailable.validate_message_uploads(renamed.runtime(), None),
+        Err(RuntimeError::Preparation)
+    );
+    unavailable
+        .validate_message_uploads(renamed.runtime(), Some(accepted.runtime()))
+        .unwrap();
+    adapter
+        .validate_message_uploads(renamed.runtime(), None)
+        .unwrap();
     let corrupt = UploadedSound::from_base64("ZkxhQ2ludmFsaWQgYXVkaW8=").unwrap();
     assert!(adapter.validate_uploaded_sound(&corrupt).is_err());
     // The encoded FLAC fits the upload limit. Admission counts the decoded source samples.

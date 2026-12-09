@@ -7,6 +7,11 @@ use rpt_advanced_core::config::resources::{
 };
 use rptadv_peer_support::working_files::WorkingSnapshot;
 
+pub(super) enum RestoreTarget {
+    Desired,
+    LastKnownGood,
+}
+
 pub(super) struct Recovery<P> {
     expected: ContentHash,
     target: String,
@@ -52,6 +57,7 @@ impl<R: Runtime> Backend<R> {
         tx: &Transaction<'_, '_>,
         selected: &Selected,
         body: &Value,
+        restore: Option<RestoreTarget>,
     ) -> Result<Recovery<R::Prepared>, Fault> {
         let snapshot = self.snapshot(selected, None)?;
         if body["desired_etag"].as_str() != Some(&self.desired_validator(&snapshot)?) {
@@ -88,11 +94,10 @@ impl<R: Runtime> Backend<R> {
         }
         let target = fresh()?;
         let zone = crate::schedule_zone::capture();
-        let (manifest, objects, admission, compiled, prepared) = if name == "restore_configuration"
-        {
-            let (loaded, retained) = match body["restore"].as_str() {
-                Some("desired") => (&selected.desired, &selected.state.desired),
-                Some("last_known_good") => {
+        let (manifest, objects, admission, compiled, prepared) = if let Some(restore) = restore {
+            let (loaded, retained) = match restore {
+                RestoreTarget::Desired => (&selected.desired, &selected.state.desired),
+                RestoreTarget::LastKnownGood => {
                     let r = selected
                         .state
                         .last_known_good
@@ -107,7 +112,6 @@ impl<R: Runtime> Backend<R> {
                         r,
                     )
                 }
-                _ => return Err(Fault::Invalid),
             };
             let candidate = loaded.assemble_candidate().map_err(|_| Fault::Invalid)?;
             let compiled =
@@ -180,6 +184,8 @@ impl<R: Runtime> Backend<R> {
     }
 
     pub(super) fn execute_recovery(&self, mut r: Recovery<R::Prepared>) -> Result<(), Fault> {
+        #[cfg(test)]
+        self.runtime.before_recovery_recheck();
         {
             let guard = self.store.files.try_edit().map_err(lock_error)?;
             self.admit_writer(&guard, None)?;

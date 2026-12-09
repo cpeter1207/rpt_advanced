@@ -12,6 +12,7 @@ use hyper_util::rt::TokioIo;
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::{
@@ -640,8 +641,6 @@ impl Outgoing {
     }
 }
 
-type Socket = WebSocketStream<TokioIo<upgrade::Upgraded>>;
-
 /// Authorization against the listener's current trust snapshot.
 pub(super) enum Authorization {
     Allowed,
@@ -649,7 +648,11 @@ pub(super) enum Authorization {
     Stopped,
 }
 
-async fn close(socket: &mut Socket, code: CloseCode, reason: &'static str) {
+async fn close(
+    socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    code: CloseCode,
+    reason: &'static str,
+) {
     let _ = timeout(
         FINISH_TIME,
         socket.send(Message::Close(Some(CloseFrame {
@@ -660,7 +663,10 @@ async fn close(socket: &mut Socket, code: CloseCode, reason: &'static str) {
     .await;
 }
 
-async fn close_if_unauthorized(socket: &mut Socket, authorization: Authorization) -> bool {
+async fn close_if_unauthorized(
+    socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    authorization: Authorization,
+) -> bool {
     let (code, reason) = match authorization {
         Authorization::Allowed => return false,
         Authorization::Denied => (CloseCode::Policy, "authorization_expired"),
@@ -673,10 +679,10 @@ async fn close_if_unauthorized(socket: &mut Socket, authorization: Authorization
 /// Keep the socket and subscription on the exact TLS listener connection owner.
 pub(super) async fn run(
     upgraded: upgrade::OnUpgrade,
-    mut stream: StatusStream,
+    stream: StatusStream,
     compressed: bool,
-    mut authorization: impl FnMut() -> Authorization,
-    mut stop: watch::Receiver<bool>,
+    authorization: impl FnMut() -> Authorization,
+    stop: watch::Receiver<bool>,
 ) {
     let Ok(Ok(upgraded)) = timeout(WRITE_TIME, upgraded).await else {
         return;
@@ -687,11 +693,22 @@ pub(super) async fn run(
         .max_write_buffer_size(DATA_BYTES + 2048)
         .max_message_size(Some(1024))
         .max_frame_size(Some(1024));
-    let mut socket =
+    let socket =
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
+    stream_status(socket, stream, compressed, authorization, stop, IDLE).await;
+}
+
+async fn stream_status(
+    mut socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    mut stream: StatusStream,
+    compressed: bool,
+    mut authorization: impl FnMut() -> Authorization,
+    mut stop: watch::Receiver<bool>,
+    idle_period: Duration,
+) {
     let mut encoder = compressed.then(compression::Encoder::new);
     let mut policy = tokio::time::interval(Duration::from_secs(1));
-    let mut idle = Instant::now() + IDLE;
+    let mut idle = Instant::now() + idle_period;
     let mut awaiting_pong = None;
     let mut ping_nonce = 0u64;
     let mut seq = 1u64;
@@ -719,7 +736,7 @@ pub(super) async fn run(
                     break;
                 }
                 awaiting_pong = Some(payload);
-                idle = Instant::now() + IDLE;
+                idle = Instant::now() + idle_period;
             }
             incoming = socket.next() => {
                 match incoming {
@@ -750,7 +767,7 @@ pub(super) async fn run(
                     Some(Err(_)) | None => break,
                 }
                 if awaiting_pong.is_none() {
-                    idle = Instant::now() + IDLE;
+                    idle = Instant::now() + idle_period;
                 }
             }
             outgoing = stream.next(seq == 1) => {
@@ -796,7 +813,7 @@ pub(super) async fn run(
                 }
                 seq = seq.saturating_add(1);
                 if awaiting_pong.is_none() {
-                    idle = Instant::now() + IDLE;
+                    idle = Instant::now() + idle_period;
                 }
             }
         }
@@ -807,6 +824,190 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::io::{DuplexStream, ReadBuf, duplex};
+
+    struct FailedWrite {
+        socket: DuplexStream,
+        attempted: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncRead for FailedWrite {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.socket).poll_read(cx, buffer)
+        }
+    }
+
+    impl AsyncWrite for FailedWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(first) = bytes.first() {
+                self.attempted.lock().unwrap().push(first & 0x0f);
+            }
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_retires_after_required_control_or_snapshot_writes_fail() {
+        for (role, incoming, pages, idle, first_opcode) in [
+            (Role::Client, None, Vec::new(), Duration::ZERO, 9),
+            (
+                Role::Client,
+                Some(Message::Ping(b"status".to_vec().into())),
+                Vec::new(),
+                IDLE,
+                10,
+            ),
+            (Role::Client, None, vec![json!({"port":"radio"})], IDLE, 1),
+            (
+                Role::Server,
+                Some(Message::text("status")),
+                Vec::new(),
+                IDLE,
+                8,
+            ),
+        ] {
+            let (server, peer) = duplex(4096);
+            let attempted = Arc::new(Mutex::new(Vec::new()));
+            let server = FailedWrite {
+                socket: server,
+                attempted: Arc::clone(&attempted),
+            };
+            let socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let mut peer = WebSocketStream::from_raw_socket(peer, role, None).await;
+            if let Some(message) = incoming {
+                peer.send(message).await.unwrap();
+            }
+            let (_stop, stopping) = watch::channel(false);
+            let (publisher, stream) = StatusStream::new("boot".into(), pages, None);
+            timeout(
+                Duration::from_secs(1),
+                stream_status(
+                    socket,
+                    stream,
+                    false,
+                    || Authorization::Allowed,
+                    stopping,
+                    idle,
+                ),
+            )
+            .await
+            .expect("failed status stream must retire");
+            assert_eq!(attempted.lock().unwrap().first(), Some(&first_opcode));
+            assert!(!publisher.is_open());
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_http_upgrade_releases_the_status_subscription() {
+        let mut request = hyper::Request::new(());
+        let (publisher, stream) =
+            StatusStream::new("boot".into(), vec![json!({"port":"radio"})], None);
+        let (_stop, stopping) = watch::channel(false);
+        run(
+            upgrade::on(&mut request),
+            stream,
+            false,
+            || panic!("no connection was upgraded"),
+            stopping,
+        )
+        .await;
+        assert!(!publisher.is_open());
+    }
+
+    #[tokio::test]
+    async fn websocket_rechecks_encoded_meter_data_before_sending() {
+        use std::cell::Cell;
+
+        let (server, peer) = duplex(4096);
+        let socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
+        let (publisher, stream) =
+            StatusStream::new("boot".into(), vec![json!({"port":"radio"})], Some(15));
+        let (_stop, stopping) = watch::channel(false);
+        let published = Cell::new(false);
+        let superseded = Cell::new(false);
+        let recent = json!({"level":-20});
+        let authorize = || {
+            if published.get() && !superseded.replace(true) {
+                publisher.meters(&[reading("rx", recent.clone())]);
+            }
+            Authorization::Allowed
+        };
+        let read_and_send = async {
+            let snapshot = peer.next().await.unwrap().unwrap();
+            let value: Value = serde_json::from_str(snapshot.to_text().unwrap()).unwrap();
+            assert_eq!(value["type"], "snapshot");
+
+            publisher.meters(&[reading("rx", json!({"level":-40}))]);
+            published.set(true);
+            let meter = peer.next().await.unwrap().unwrap();
+            let value: Value = serde_json::from_str(meter.to_text().unwrap()).unwrap();
+            assert_eq!(value["data"], json!([recent]));
+            peer.send(Message::Close(None)).await.unwrap();
+        };
+        timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                stream_status(socket, stream, false, authorize, stopping, IDLE),
+                read_and_send,
+            );
+        })
+        .await
+        .expect("both status-stream peers must complete");
+        assert!(superseded.get());
+    }
+
+    #[test]
+    fn meter_frame_at_capacity_leaves_the_next_observation_whole() {
+        let sample = |data| reading("rx", json!({ "data": data }));
+        let batch = MeterBatch {
+            records: Arc::from([sample(String::new())]),
+            serial: 1,
+            offset: 0,
+        };
+        let overhead = batch
+            .encode("boot", 1, 0)
+            .unwrap()
+            .0
+            .into_text()
+            .unwrap()
+            .len();
+        let data = "0".repeat(super::super::http::RESPONSE_BYTES - overhead);
+        let first = sample(data);
+        let batch = MeterBatch {
+            records: Arc::from([first.clone(), sample("next".to_owned())]),
+            serial: 1,
+            offset: 0,
+        };
+        let (message, used) = batch.encode("boot", 1, 0).unwrap();
+        assert_eq!(used, 1);
+        let message = message.into_text().unwrap();
+        assert_eq!(message.len(), super::super::http::RESPONSE_BYTES);
+        let decoded: Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(decoded["data"][0], *first.value);
+
+        let mut buffer = BoundedFrame::new(1);
+        buffer.write_all(b"a").unwrap();
+        buffer.flush().unwrap();
+        assert_eq!(buffer.bytes, b"a");
+    }
 
     #[test]
     fn websocket_compression_is_negotiated_only_for_supported_offers() {

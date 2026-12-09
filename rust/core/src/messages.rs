@@ -9,6 +9,7 @@ pub mod projection;
 use crate::schedule::{CivilTime, Weekday};
 use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -449,6 +450,23 @@ pub enum MessageArgument {
     Number(f64),
     /// Already localized identity, time, status, or unavailable-value wording.
     Forms(MessageForms),
+}
+
+enum BuiltInArgument<'a> {
+    Text(Cow<'a, str>),
+    Number(f64),
+}
+
+struct BuiltInArguments<F>(F);
+
+impl<'a, F: FnMut(&'static str, BuiltInArgument<'a>)> BuiltInArguments<F> {
+    fn set(&mut self, name: &'static str, value: impl Into<Cow<'a, str>>) {
+        (self.0)(name, BuiltInArgument::Text(value.into()));
+    }
+
+    fn number(&mut self, name: &'static str, value: f64) {
+        (self.0)(name, BuiltInArgument::Number(value));
+    }
 }
 
 /// Catalog loading, validation, or formatting failure.
@@ -1215,30 +1233,37 @@ impl Message<'_> {
     }
 
     pub(crate) fn captured_arguments(&self) -> BTreeMap<String, MessageArgument> {
-        self.args()
-            .into_iter()
-            .map(|(name, value)| {
-                let argument = match value {
-                    fluent_bundle::FluentValue::String(value) => {
-                        let value = value.into_owned();
-                        MessageArgument::Forms(MessageForms {
-                            text: value.clone(),
-                            tts: value.clone(),
-                            morse: value,
-                        })
-                    }
-                    fluent_bundle::FluentValue::Number(value) => {
-                        MessageArgument::Number(value.value)
-                    }
-                    _ => unreachable!("built-in requests supply only string and number arguments"),
-                };
-                (name.into_owned(), argument)
-            })
-            .collect()
+        let mut captured = BTreeMap::new();
+        self.write_arguments(BuiltInArguments(|name: &'static str, value| {
+            let argument = match value {
+                BuiltInArgument::Text(value) => {
+                    let value = value.into_owned();
+                    MessageArgument::Forms(MessageForms {
+                        text: value.clone(),
+                        tts: value.clone(),
+                        morse: value,
+                    })
+                }
+                BuiltInArgument::Number(value) => MessageArgument::Number(value),
+            };
+            captured.insert(name.into(), argument);
+        }));
+        captured
     }
 
     fn args(&self) -> FluentArgs<'_> {
         let mut args = FluentArgs::new();
+        self.write_arguments(BuiltInArguments(|name, value| match value {
+            BuiltInArgument::Text(value) => args.set(name, value),
+            BuiltInArgument::Number(value) => args.set(name, value),
+        }));
+        args
+    }
+
+    fn write_arguments<'a>(
+        &'a self,
+        mut args: BuiltInArguments<impl FnMut(&'static str, BuiltInArgument<'a>)>,
+    ) {
         match self {
             Self::PhoneDialFailure { status } => {
                 args.set(
@@ -1280,7 +1305,7 @@ impl Message<'_> {
                     phone,
                 } = *prompt
                 else {
-                    return args;
+                    return;
                 };
                 for (key, allowed) in [
                     ("voice", voice),
@@ -1301,7 +1326,7 @@ impl Message<'_> {
             }
             Self::VoiceUnread { callsign, count } => {
                 args.set("callsign", *callsign);
-                args.set("count", *count);
+                args.number("count", *count as f64);
             }
             Self::PhoneAuthentication { prompt } => {
                 args.set(
@@ -1347,7 +1372,7 @@ impl Message<'_> {
                 },
             ),
             Self::LinkStatus { count, peer, mode } => {
-                args.set("count", *count as i64);
+                args.number("count", (*count as i64) as f64);
                 args.set("peer", *peer);
                 args.set(
                     "mode",
@@ -1396,7 +1421,7 @@ impl Message<'_> {
                 args.set("time_remaining", *time_remaining);
             }
             Self::DurationPart { count, unit } => {
-                args.set("count", *count as i64);
+                args.number("count", (*count as i64) as f64);
                 args.set("unit", unit.key());
             }
             Self::RepeaterTimedOut { duration } => args.set("duration", *duration),
@@ -1404,11 +1429,10 @@ impl Message<'_> {
                 peak_dbfs,
                 rms_dbfs,
             } => {
-                args.set("peak_dbfs", i64::from(*peak_dbfs));
-                args.set("rms_dbfs", i64::from(*rms_dbfs));
+                args.number("peak_dbfs", f64::from(*peak_dbfs));
+                args.number("rms_dbfs", f64::from(*rms_dbfs));
             }
         }
-        args
     }
 }
 

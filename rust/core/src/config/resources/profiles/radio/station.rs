@@ -306,12 +306,7 @@ impl Interface {
     ) -> Self {
         let choices = ["data_bits", "stop_bits"].map(|field| {
             v.values(&["serial", field])
-                .map(|(value, source)| {
-                    (
-                        value.as_f64().expect("normalized serial framing"),
-                        Some(source),
-                    )
-                })
+                .map(|(value, source)| (value.as_f64().expect("normalized serial framing"), source))
                 .collect()
         });
         let [data_bits, stop_bits] = super::inputs::choose_pair(

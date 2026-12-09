@@ -41,7 +41,7 @@ impl Inputs<'_> {
     ) -> [f64; 2] {
         let choices = [low, high].map(|path| {
             self.values(path)
-                .map(|(v, b)| (v.as_f64().expect("normalized frequency"), Some(b)))
+                .map(|(v, b)| (v.as_f64().expect("normalized frequency"), b))
                 .collect::<Vec<_>>()
         });
         choose_pair(
@@ -56,26 +56,27 @@ impl Inputs<'_> {
 
 /// Preserve the largest number of compatible authored values, preferring the nearest scope.
 pub(super) fn choose_pair<T: Copy>(
-    choices: [Vec<(T, Option<ResourceBinding>)>; 2],
+    choices: [Vec<(T, ResourceBinding)>; 2],
     defaults: [T; 2],
     names: [&'static str; 2],
     valid: impl Fn(T, T) -> bool + Copy,
     w: &mut Vec<CandidateWarning>,
 ) -> [T; 2] {
-    let [mut lows, mut highs] = choices;
-    lows.push((defaults[0], None));
-    highs.push((defaults[1], None));
+    let options = |field: usize| {
+        choices[field]
+            .iter()
+            .map(|&(value, binding)| (value, Some(binding)))
+            .chain([(defaults[field], None)])
+    };
     let rank = |source: Option<ResourceBinding>| match source.map(|b| b.scope) {
         Some(ResourceScope::Port(_)) => 2,
         Some(ResourceScope::Site(_)) => 1,
         None => 0,
     };
-    let (li, hi) = lows
-        .iter()
+    let ((li, low), (hi, high)) = options(0)
         .enumerate()
         .flat_map(|(li, l)| {
-            highs
-                .iter()
+            options(1)
                 .enumerate()
                 .filter(move |(_, h)| valid(l.0, h.0))
                 .map(move |(hi, h)| {
@@ -86,21 +87,19 @@ pub(super) fn choose_pair<T: Copy>(
                             ranks.iter().filter(|&&r| r == 2).count(),
                             ranks,
                         ),
-                        (li, hi),
+                        ((li, l.0), (hi, h.0)),
                     )
                 })
         })
         .max_by_key(|(score, _)| *score)
         .expect("built-in pair satisfies the relationship")
         .1;
-    for (candidates, cut, field) in [(&lows, li, names[0]), (&highs, hi, names[1])] {
+    for (candidates, cut, field) in [(&choices[0], li, names[0]), (&choices[1], hi, names[1])] {
         for &(_, binding) in &candidates[..cut] {
-            if let Some(b) = binding {
-                warn(w, b, field);
-            }
+            warn(w, binding, field);
         }
     }
-    [lows[li].0, highs[hi].0]
+    [low, high]
 }
 
 impl<'a> Inputs<'a> {

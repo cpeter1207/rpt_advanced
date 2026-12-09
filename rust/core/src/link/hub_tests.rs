@@ -274,6 +274,16 @@ fn ungrouped_permanent_recovery_only_satisfies_an_active_matching_link() {
     hub.resume_permanent_retries(10);
     assert!(hub.active_permanent("2000", Mode::MONITOR));
 
+    let answered = hub.take_retry(10).unwrap();
+    hub.publish_retry(&answered).unwrap();
+    assert!(hub.active_permanent("2000", Mode::MONITOR));
+    hub.end("2000");
+    // The ended direct transport still reserves this name while being reclaimed.
+    assert!(!hub.active_permanent("2000", Mode::MONITOR));
+    hub.finish_retry(answered, true, 11);
+    hub.reclaim("2000", 12);
+    assert!(hub.active_permanent("2000", Mode::MONITOR));
+
     hub.retain_retry_group("3000", Mode::MONITOR, 10, Some("north"))
         .unwrap();
     assert!(!hub.active_permanent("3000", Mode::MONITOR));

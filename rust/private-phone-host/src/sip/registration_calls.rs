@@ -8,6 +8,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     ffi::c_void,
+    net::SocketAddr,
     ops::Bound::{Excluded, Included, Unbounded},
     sync::{
         Arc, Mutex, OnceLock,
@@ -141,6 +142,55 @@ impl Drop for Dial {
             self.client.wake.notify_one();
         }
     }
+}
+
+/// Check that the foreground still owns this outgoing attempt.
+fn require_dial_open(close: &AtomicBool) -> Result<(), Error> {
+    if close.load(Ordering::Acquire) {
+        Err(Error::Call)
+    } else {
+        Ok(())
+    }
+}
+
+/// Match the provider-observed socket to the selected registration route.
+fn require_route_source(
+    observation: &Observation,
+    expected: SocketAddr,
+) -> Result<SocketAddr, Error> {
+    let source = observation.source()?;
+    if source != expected {
+        Err(Error::Call)
+    } else {
+        Ok(source)
+    }
+}
+
+fn observed_final_status(call: &Observation) -> u32 {
+    if call.state == 2 && (200..300).contains(&call.sip_status) {
+        call.sip_status
+    } else {
+        call.invite_failure_status
+    }
+}
+
+fn require_current_outgoing_answer(
+    retiring: bool,
+    closed: &AtomicBool,
+    observation: &Observation,
+) -> Result<(), Error> {
+    if retiring
+        || closed.load(Ordering::Acquire)
+        || observation.state != 2
+        || observation.direction != 1
+    {
+        return Err(Error::Call);
+    }
+    Ok(())
+}
+
+fn native_call_can_end(state: u32, owner_stopped: bool) -> bool {
+    state < 4 && !owner_stopped
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -318,6 +368,14 @@ pub(super) struct Slot {
     step: Option<Step>,
 }
 impl Slot {
+    fn awaiting_handoff(&self, retiring: bool) -> bool {
+        !self.dispatched
+            && !self.close.load(Ordering::Acquire)
+            && !retiring
+            && self.observation.state == 1
+            && self.observation.direction == 0
+    }
+
     pub(super) fn set_delays(&self, delays_ms: [u32; 3]) -> Result<(), Error> {
         if let Some(shared) = &self.shared {
             shared
@@ -346,6 +404,10 @@ impl Slot {
 pub(super) const SERVICE_BATCH: usize = 8;
 
 impl Entry {
+    pub(super) fn blocks_outgoing_answer(&self) -> bool {
+        self.retiring || self.done || self.last.state != 2
+    }
+
     pub(super) fn next_call_batch(&mut self, restart: bool) -> bool {
         if restart {
             self.batch_cursor = 0;
@@ -390,9 +452,7 @@ impl Entry {
                         .and_then(|early| {
                             early
                                 .map(|early| {
-                                    if early.source()? != self.settings.remote() {
-                                        return Err(Error::Call);
-                                    }
+                                    require_route_source(&early, self.settings.remote())?;
                                     crate::sip::media::MediaDescription::parse_answer(early.offer())
                                         .map_err(|_| Error::Call)
                                 })
@@ -404,13 +464,11 @@ impl Entry {
                     }
                 }
                 if let Some(dial) = &slot.outgoing {
-                    let final_status = if call.state == 2 && (200..300).contains(&call.sip_status) {
-                        call.sip_status
-                    } else {
-                        call.invite_failure_status
-                    };
-                    dial.progress
-                        .observe(call.alerting_seen != 0, call.state != 1, final_status);
+                    dial.progress.observe(
+                        call.alerting_seen != 0,
+                        call.state != 1,
+                        observed_final_status(&call),
+                    );
                 }
                 slot.state(call);
             } else if !terminal {
@@ -469,6 +527,16 @@ impl Reactor {
             .min()
     }
     pub(super) fn service_calls(&mut self) {
+        self.service_calls_with_release(crate::sip_provider::Account::release_call);
+    }
+
+    fn service_calls_with_release(
+        &mut self,
+        mut release: impl FnMut(
+            &crate::sip_provider::Account,
+            u64,
+        ) -> Result<(), crate::sip_provider::Error>,
+    ) {
         // Start after the last accepted account so a full handoff cannot starve another account.
         let after = self.last_incoming_account.clone();
         let active = self
@@ -489,7 +557,8 @@ impl Reactor {
             {
                 let mut entry = owner.borrow_mut();
                 let done = entry.done;
-                let registered = entry.last.state == 2 && entry.last.generation == generation;
+                // Account::status checks the immutable generation used to open this entry.
+                let registered = entry.last.state == 2;
                 let retiring = entry.retiring || done;
                 let Entry {
                     account: native,
@@ -502,16 +571,15 @@ impl Reactor {
                     .take_while(|(_, token)| **token != 0)
                 {
                     let slot = calls.get_mut(token).expect("current service batch");
-                    if !done && slot.close.load(Ordering::Acquire) && slot.observation.state < 4 {
+                    if slot.close.load(Ordering::Acquire)
+                        && native_call_can_end(slot.observation.state, done)
+                    {
                         let _ = native.hangup_call(*token);
                     }
-                    if !slot.dispatched
-                        && !slot.close.load(Ordering::Acquire)
-                        && !retiring
-                        && slot.observation.state == 1
-                        && slot.observation.direction == 0
-                    {
-                        if !registered || slot.observation.source().ok() != Some(account.remote()) {
+                    if slot.awaiting_handoff(retiring) {
+                        if !registered
+                            || require_route_source(&slot.observation, account.remote()).is_err()
+                        {
                             slot.dispatched = true;
                             slot.close.store(true, Ordering::Release);
                             let _ = native.respond_call(*token, 403, &[]);
@@ -589,24 +657,26 @@ impl Reactor {
                     if slot.observation.state != 5 || slot.step.is_some() {
                         continue;
                     }
-                    if !done && native.release_call(token).is_err() {
+                    if !done && release(native, token).is_err() {
                         continue;
                     }
                     if let Some(shared) = &slot.shared {
-                        match shared.media.lock() {
-                            Ok(media) => match media.observe() {
-                                Ok(observation) => eprintln!(
-                                    "phone SIP playout: jitter={:?} decode_recovery_frames={} native_plc_frames={} fallback_frames={}",
-                                    observation.jitter,
-                                    observation.decode_recovery_frames,
-                                    observation.native_plc_frames,
-                                    observation.fallback_frames
-                                ),
-                                Err(_) => eprintln!("phone SIP: playout observation unavailable"),
-                            },
-                            Err(_) => {
-                                eprintln!("phone SIP: media owner unavailable for observation")
-                            }
+                        let observation = shared
+                            .media
+                            .lock()
+                            .or(Err("media owner unavailable for observation"))
+                            .and_then(|media| {
+                                media.observe().or(Err("playout observation unavailable"))
+                            });
+                        match observation {
+                            Ok(observation) => eprintln!(
+                                "phone SIP playout: jitter={:?} decode_recovery_frames={} native_plc_frames={} fallback_frames={}",
+                                observation.jitter,
+                                observation.decode_recovery_frames,
+                                observation.native_plc_frames,
+                                observation.fallback_frames
+                            ),
+                            Err(reason) => eprintln!("phone SIP: {reason}"),
                         }
                     }
                     calls.remove(&token);
@@ -622,10 +692,7 @@ impl Reactor {
             for token in batch.into_iter().take_while(|token| *token != 0) {
                 let (outgoing, observation, closed, retiring, account, delays_ms) = {
                     let mut entry = owner.borrow_mut();
-                    let retiring = entry.retiring
-                        || entry.done
-                        || entry.last.state != 2
-                        || entry.last.generation != entry.settings.generation();
+                    let retiring = entry.blocks_outgoing_answer();
                     let account = Arc::clone(&entry.settings);
                     let delays_ms = entry.delays_ms;
                     let slot = entry.calls.get_mut(&token).expect("retained outgoing slot");
@@ -699,13 +766,7 @@ impl Reactor {
                     reply,
                 } = outgoing;
                 let result = async {
-                    if retiring
-                        || closed.load(Ordering::Acquire)
-                        || observation.state != 2
-                        || observation.direction != 1
-                    {
-                        return Err(Error::Call);
-                    }
+                    require_current_outgoing_answer(retiring, &closed, &observation)?;
                     let media = if let Some(mut media) = early {
                         let answer =
                             crate::sip::media::MediaDescription::parse_answer(observation.offer())
@@ -728,13 +789,8 @@ impl Reactor {
                             .map_err(|_| Error::Call)?
                     };
                     // The serial reactor owns the registration snapshot throughout preparation.
-                    if closed.load(Ordering::Acquire) {
-                        return Err(Error::Call);
-                    }
-                    let source = observation.source()?;
-                    if source != account.remote() {
-                        return Err(Error::Call);
-                    }
+                    require_dial_open(&closed)?;
+                    let source = require_route_source(&observation, account.remote())?;
                     let mut entry = owner.borrow_mut();
                     entry.account.acknowledge_call(token)?;
                     let id = account.account.account_id().to_string();
@@ -769,7 +825,7 @@ impl Reactor {
                 .await;
                 if result.is_err() {
                     closed.store(true, Ordering::Release);
-                    if observation.state < 4 && !owner.borrow().done {
+                    if native_call_can_end(observation.state, owner.borrow().done) {
                         let _ = owner.borrow().account.hangup_call(token);
                     }
                 }
@@ -802,17 +858,13 @@ impl Reactor {
                 reply,
             ) => {
                 let result = async {
-                    if close.load(Ordering::Acquire) {
-                        return Err(Error::Call);
-                    }
+                    require_dial_open(&close)?;
                     let owner = self.active.get(&id).cloned().ok_or(Error::Call)?;
                     let route = {
                         let entry = owner.borrow();
-                        if entry.retiring
-                            || entry.done
+                        if entry.done
                             || entry.settings.generation() != generation
                             || entry.last.state != 2
-                            || entry.last.generation != generation
                         {
                             return Err(Error::Call);
                         }
@@ -821,9 +873,7 @@ impl Reactor {
                     let offer = Offer::new(route, generation, Arc::clone(&self.catalog))
                         .await
                         .map_err(|_| Error::Call)?;
-                    if close.load(Ordering::Acquire) {
-                        return Err(Error::Call);
-                    }
+                    require_dial_open(&close)?;
                     let token = owner
                         .borrow_mut()
                         .account
@@ -871,8 +921,8 @@ impl Reactor {
                         let slot = entry.calls.get(&key.call).ok_or(Error::Call)?;
                         if entry.retiring
                             || entry.last.state != 2
-                            || entry.last.generation != key.generation
-                            || slot.observation.source().ok() != Some(entry.settings.remote())
+                            || require_route_source(&slot.observation, entry.settings.remote())
+                                .is_err()
                             || slot.observation.direction != 0
                             || slot.observation.state != 1
                             || slot.shared.is_some()
@@ -960,7 +1010,12 @@ pub(super) fn empty() -> BTreeMap<u64, Slot> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sip::route_tests::{route, socket};
+    use crate::{
+        sip::route_tests::{invite, provider, route, socket, wait_for},
+        sip_provider::Error as ProviderError,
+        test_sip_registrar as registrar,
+    };
+    use std::{io::ErrorKind, time::Instant};
 
     #[test]
     fn pending_dial_survives_queue_pressure_and_can_be_cancelled() {
@@ -1023,5 +1078,644 @@ mod tests {
         assert!(matches!(originate(), Err(Error::Owner)));
         client.owner.set(std::thread::current().id()).unwrap();
         assert!(matches!(originate(), Err(Error::Owner)));
+    }
+
+    #[test]
+    fn a_withdrawn_sip_receipt_consumer_rejects_its_call_and_releases_the_native_token() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (commands, mut pending_commands) = mpsc::channel(1);
+        let (incoming, receipts) = std::sync::mpsc::sync_channel(1);
+        let mut reactor = Reactor::new(
+            provider(),
+            Client::new(commands),
+            incoming,
+            Arc::new(crate::sip::codec::load_catalog().unwrap()),
+        );
+        let registrar = socket();
+        registrar.set_nonblocking(true).unwrap();
+        let row = route(&registrar, 3, 7);
+        let account = row.account.account_id().to_string();
+        reactor.apply(vec![Arc::clone(&row)]).unwrap();
+        let owner = reactor.active[&account].clone();
+        let mut wire = [0; 8192];
+        let mut receive = || match registrar::receive_register(&registrar, &mut wire) {
+            Ok(packet) => Some(packet),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => None,
+            Err(error) => panic!("unexpected SIP fixture receive: {error}"),
+        };
+        let (request, contact) = wait_for("registration did not start", || {
+            runtime.block_on(reactor.service());
+            receive()
+        });
+        assert!(request.starts_with("REGISTER "));
+        registrar
+            .send_to(registrar::response(&request, 401, true).as_bytes(), contact)
+            .unwrap();
+        let (request, source) = wait_for("registrar did not receive Digest retry", || {
+            runtime.block_on(reactor.service());
+            receive()
+        });
+        assert_eq!(source, contact);
+        assert!(registrar::header(&request, "Authorization").contains("username=\"desk\""));
+        registrar
+            .send_to(
+                registrar::response(&request, 200, false).as_bytes(),
+                contact,
+            )
+            .unwrap();
+        wait_for("registration never became active", || {
+            runtime.block_on(reactor.service());
+            (owner.borrow().last.state == 2).then_some(())
+        });
+
+        let jitter_path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The loopback fixture provisions the released jitter adapter.
+        let jitter =
+            unsafe { crate::JitterProvider::load(std::path::Path::new(&jitter_path)) }.unwrap();
+        let client = reactor.calls.clone();
+        let mut queue_dial = |extension| {
+            let dial = client
+                .originate(
+                    &row,
+                    "fixture-radio",
+                    format!("sip:{extension}@{}", row.remote()),
+                    Arc::clone(&jitter),
+                    Arc::default(),
+                )
+                .unwrap();
+            let Ok(OwnerCommand::Call(command)) = pending_commands.try_recv() else {
+                panic!("expected the foreground's SIP dial command");
+            };
+            (dial, command)
+        };
+
+        let (queued, command) = queue_dial("741");
+        let close = Arc::clone(&queued.close);
+        // Complete ordinary media preparation before the foreground drops its dial.
+        let offer = runtime
+            .block_on(Offer::new(
+                row.remote(),
+                row.generation(),
+                Arc::clone(&reactor.catalog),
+            ))
+            .unwrap();
+        assert_eq!(require_dial_open(&close), Ok(()));
+        drop(queued);
+        assert_eq!(require_dial_open(&close), Err(Error::Call));
+        drop(offer);
+        runtime.block_on(reactor.call_command(command));
+        assert!(owner.borrow().calls.is_empty());
+
+        let (active, command) = queue_dial("742");
+        runtime.block_on(reactor.call_command(command));
+        let token = *owner.borrow().calls.first_key_value().unwrap().0;
+        let (outgoing, source) = wait_for("the second SIP attempt did not send INVITE", || {
+            runtime.block_on(reactor.service());
+            receive()
+        });
+        assert_eq!(source, contact);
+        assert!(outgoing.starts_with("INVITE sip:742@"));
+        let call_id = registrar::header(&outgoing, "Call-ID");
+        registrar
+            .send_to(
+                registrar::response(&outgoing, 180, false).as_bytes(),
+                contact,
+            )
+            .unwrap();
+        wait_for("the native SIP attempt never observed ringing", || {
+            runtime.block_on(reactor.service());
+            (owner.borrow().calls[&token].observation.alerting_seen != 0).then_some(())
+        });
+        {
+            let entry = owner.borrow();
+            let ringing = &entry.calls[&token].observation;
+            assert!(ringing.offer().is_empty());
+            assert_eq!(observed_final_status(ringing), 0);
+            // A status outside a successful final response cannot establish the leg.
+            let mut failed = ringing.clone();
+            failed.state = 2;
+            failed.sip_status = 180;
+            failed.invite_failure_status = 488;
+            assert_eq!(observed_final_status(&failed), 488);
+            let mut answer = ringing.clone();
+            answer.state = 2;
+            answer.sip_status = 200;
+            answer.direction = 1;
+            let open = AtomicBool::new(false);
+            assert_eq!(
+                require_current_outgoing_answer(false, &open, &answer),
+                Ok(())
+            );
+            assert_eq!(
+                require_current_outgoing_answer(true, &open, &answer),
+                Err(Error::Call)
+            );
+            answer.direction = 0;
+            assert_eq!(
+                require_current_outgoing_answer(false, &open, &answer),
+                Err(Error::Call)
+            );
+            assert!(native_call_can_end(answer.state, false));
+            assert!(!native_call_can_end(answer.state, true));
+            assert!(!native_call_can_end(5, false));
+            assert_eq!(
+                require_route_source(ringing, row.remote()),
+                Err(Error::Provider(ProviderError::Contract))
+            );
+        }
+
+        // Once origination has started, dropping its claim must retire the wire dialog.
+        drop(active);
+        let mut receive_dialog = |kind: &str| {
+            wait_for(kind, || {
+                runtime.block_on(reactor.service());
+                let (packet, source) = receive()?;
+                assert_eq!(source, contact);
+                assert_eq!(registrar::header(&packet, "Call-ID"), call_id);
+                (packet.starts_with(kind)).then_some(packet)
+            })
+        };
+        let cancel = receive_dialog("CANCEL ");
+        for (request, status) in [(&cancel, 200), (&outgoing, 487)] {
+            registrar
+                .send_to(
+                    registrar::response(request, status, false).as_bytes(),
+                    contact,
+                )
+                .unwrap();
+        }
+        receive_dialog("ACK ");
+        wait_for(
+            "the cancelled outgoing SIP token remained in the owner",
+            || {
+                runtime.block_on(reactor.service());
+                owner.borrow().calls.is_empty().then_some(())
+            },
+        );
+        assert_eq!(owner.borrow().last.state, 2);
+
+        let port = registrar.local_addr().unwrap().port();
+        let send_invite_transaction = |method: &str, to: &str, id: &str| {
+            let request = format!(
+                "{method} sip:desk@{contact} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{port};branch=z9hG4bK-{id};rport\r\nMax-Forwards: 70\r\nFrom: <sip:caller@fixture.invalid>;tag=caller-{id}\r\nTo: {to}\r\nCall-ID: phone-{id}@fixture.invalid\r\nCSeq: 1 {method}\r\nContent-Length: 0\r\n\r\n"
+            );
+            registrar.send_to(request.as_bytes(), contact).unwrap();
+        };
+        let ack_invite = |packet: &str, id: &str| {
+            send_invite_transaction("ACK", registrar::header(packet, "To"), id);
+        };
+
+        let prepared_id = "single-prepared-owner";
+        invite(&registrar, contact, prepared_id);
+        let receipt = wait_for("the incoming offer did not reach the foreground", || {
+            runtime.block_on(reactor.service());
+            receipts.try_recv().ok()
+        });
+        let reject_unowned_prepare = |reactor: &mut Reactor| {
+            let (reply, result) = std::sync::mpsc::sync_channel(1);
+            runtime.block_on(reactor.call_command(Command::Prepare(
+                receipt.key.clone(),
+                Arc::clone(&jitter),
+                "unmatched-receipt".into(),
+                reply,
+            )));
+            assert!(matches!(result.try_recv().unwrap(), Err(Error::Call)));
+            assert!(owner.borrow().calls[&receipt.key.call].shared.is_none());
+        };
+        let other_registrar = socket();
+        let prior = std::mem::replace(
+            &mut owner.borrow_mut().settings,
+            route(&other_registrar, 3, 7),
+        );
+        reject_unowned_prepare(&mut reactor);
+        owner.borrow_mut().settings = prior;
+        let token = receipt.key.call;
+        owner
+            .borrow_mut()
+            .calls
+            .get_mut(&token)
+            .unwrap()
+            .observation
+            .direction = 1;
+        reject_unowned_prepare(&mut reactor);
+        owner
+            .borrow_mut()
+            .calls
+            .get_mut(&token)
+            .unwrap()
+            .observation
+            .direction = 0;
+
+        let first_jitter = Arc::clone(&jitter);
+        let foreground = std::thread::spawn(move || receipt.prepare(first_jitter));
+        let OwnerCommand::Call(command) = wait_for("the incoming prepare was not queued", || {
+            pending_commands.try_recv().ok()
+        }) else {
+            panic!("expected foreground call preparation");
+        };
+        runtime.block_on(reactor.call_command(command));
+        let handle = foreground.join().unwrap().unwrap();
+        let key = handle.shared.key.clone();
+
+        // An already claimed, unanswered offer cannot replace its foreground owner.
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        runtime.block_on(reactor.call_command(Command::Prepare(
+            key.clone(),
+            Arc::clone(&jitter),
+            handle.shared.remote.clone(),
+            reply,
+        )));
+        assert!(matches!(result.try_recv().unwrap(), Err(Error::Call)));
+        {
+            let entry = owner.borrow();
+            let slot = &entry.calls[&key.call];
+            assert_eq!(
+                (
+                    entry.last.state,
+                    slot.observation.direction,
+                    slot.observation.state
+                ),
+                (2, 0, 1)
+            );
+            assert_eq!(slot.observation.source().unwrap(), row.remote());
+            assert!(!entry.retiring && handle.shared.live());
+            assert!(Arc::ptr_eq(slot.shared.as_ref().unwrap(), &handle.shared));
+        }
+
+        unsafe extern "C" fn close_step(_: *mut c_void) -> i32 {
+            1
+        }
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        runtime.block_on(reactor.call_command(Command::Attach(
+            key.clone(),
+            Step {
+                callback: close_step,
+                context: 0,
+            },
+            reply,
+        )));
+        assert_eq!(result.try_recv().unwrap(), Ok(()));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _deadline = handle.shared.deadline.lock().unwrap();
+            let _media = handle.shared.media.lock().unwrap();
+            panic!("simulate deadline and media ownership unwinding before cleanup");
+        }));
+        assert!(poisoned.is_err());
+        drop(handle);
+        let held_release = std::cell::Cell::new(false);
+        let service_with_pending_release = |reactor: &mut Reactor| {
+            {
+                let mut entry = owner.borrow_mut();
+                entry.service(std::time::Instant::now());
+                entry.next_call_batch(true);
+            }
+            runtime.block_on(reactor.service_outgoing());
+            reactor.service_calls_with_release(|native, token| {
+                if token == key.call {
+                    held_release.set(true);
+                    Err(crate::sip_provider::Error::Status(1))
+                } else {
+                    native.release_call(token)
+                }
+            });
+        };
+        let rejected = wait_for(
+            "dropping the prepared handle did not retire its offer",
+            || {
+                service_with_pending_release(&mut reactor);
+                let (packet, source) = receive()?;
+                assert_eq!(source, contact);
+                (!packet.starts_with("SIP/2.0 1")).then_some(packet)
+            },
+        );
+        assert!(rejected.starts_with("SIP/2.0 480 "));
+        assert_eq!(
+            registrar::header(&rejected, "Call-ID"),
+            "phone-single-prepared-owner@fixture.invalid"
+        );
+        ack_invite(&rejected, prepared_id);
+        wait_for("the native token was not ready to release", || {
+            service_with_pending_release(&mut reactor);
+            held_release.get().then_some(())
+        });
+        assert!(owner.borrow().calls.contains_key(&key.call));
+        wait_for("the prepared native token was not reclaimed", || {
+            runtime.block_on(reactor.service());
+            (!owner.borrow().calls.contains_key(&key.call)).then_some(())
+        });
+
+        // Keep the first receipt queued as a second caller cancels its deferred offer.
+        let terminal_id = "adoption-after-terminal";
+        invite(&registrar, contact, terminal_id);
+        let queued = wait_for("the first SIP receipt did not fill the queue", || {
+            runtime.block_on(reactor.service());
+            let owner = owner.borrow();
+            let (&token, slot) = owner.calls.first_key_value()?;
+            slot.dispatched.then_some(token)
+        });
+        let cancelled_id = "caller-cancelled-before-handoff";
+        invite(&registrar, contact, cancelled_id);
+        let deferred = wait_for("the second SIP offer was not deferred", || {
+            runtime.block_on(reactor.service());
+            let owner = owner.borrow();
+            let (&token, slot) = owner.calls.last_key_value()?;
+            if token == queued {
+                return None;
+            }
+            // This turn admitted both offers, but the first still owns the queue slot.
+            assert_eq!(owner.last.state, 2);
+            assert!(owner.calls[&queued].dispatched);
+            assert!(!owner.calls[&queued].close.load(Ordering::Acquire));
+            assert_eq!(slot.observation.state, 1);
+            assert!(!slot.dispatched);
+            assert!(!slot.close.load(Ordering::Acquire));
+            Some(token)
+        });
+        {
+            let mut entry = owner.borrow_mut();
+            let slot = entry.calls.get_mut(&deferred).unwrap();
+            assert!(slot.awaiting_handoff(false));
+            assert!(!slot.awaiting_handoff(true));
+            slot.close.store(true, Ordering::Release);
+            assert!(!slot.awaiting_handoff(false));
+            slot.close.store(false, Ordering::Release);
+            slot.observation.direction = 1;
+            assert!(!slot.awaiting_handoff(false));
+            slot.observation.direction = 0;
+            slot.observation.state = 5;
+            assert!(!slot.awaiting_handoff(false));
+            slot.observation.state = 1;
+        }
+
+        let deferred_call_id = format!("phone-{cancelled_id}@fixture.invalid");
+        let mut deferred_reply = || {
+            let (packet, source) = receive()?;
+            assert_eq!(source, contact);
+            (packet.starts_with("SIP/2.0 ")
+                && registrar::header(&packet, "Call-ID") == deferred_call_id)
+                .then_some(packet)
+        };
+        wait_for(
+            "the deferred INVITE did not receive a provisional reply",
+            || {
+                runtime.block_on(reactor.service());
+                deferred_reply()?.starts_with("SIP/2.0 1").then_some(())
+            },
+        );
+        send_invite_transaction("CANCEL", &format!("<sip:desk@{contact}>"), cancelled_id);
+        let mut cancel_ok = false;
+        let mut invite_terminated = false;
+        wait_for("the deferred SIP transaction did not cancel", || {
+            runtime.block_on(reactor.service());
+            let packet = deferred_reply()?;
+            match registrar::header(&packet, "CSeq") {
+                "1 CANCEL" => {
+                    assert!(packet.starts_with("SIP/2.0 200 "));
+                    cancel_ok = true;
+                }
+                "1 INVITE" if packet.starts_with("SIP/2.0 1") => {}
+                "1 INVITE" => {
+                    assert!(packet.starts_with("SIP/2.0 487 "));
+                    ack_invite(&packet, cancelled_id);
+                    invite_terminated = true;
+                }
+                other => panic!("unexpected deferred SIP transaction: {other}"),
+            }
+            (cancel_ok && invite_terminated).then_some(())
+        });
+        wait_for("the cancelled SIP token was not reclaimed", || {
+            runtime.block_on(reactor.service());
+            (!owner.borrow().calls.contains_key(&deferred)).then_some(())
+        });
+        assert!(matches!(
+            owner.borrow().account.first_provisional(deferred),
+            Err(ProviderError::Status(-2))
+        ));
+        let terminal_receipt = receipts.try_recv().unwrap();
+        assert_eq!(terminal_receipt.key.call, queued);
+        {
+            let entry = owner.borrow();
+            let offer = &entry.calls[&queued].observation;
+            assert_eq!(require_route_source(offer, row.remote()), Ok(row.remote()));
+            assert_eq!(require_route_source(offer, contact), Err(Error::Call));
+        }
+        assert!(matches!(
+            receipts.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        let retiring_id = "adoption-during-retirement";
+        let mut hold_offer = |identity| {
+            invite(&registrar, contact, identity);
+            wait_for("the live inbound SIP receipt did not arrive", || {
+                runtime.block_on(reactor.service());
+                receipts.try_recv().ok()
+            })
+        };
+        let retiring_receipt = hold_offer(retiring_id);
+        let expiring_id = "adoption-after-binding-expiry";
+        let expiring_receipt = hold_offer(expiring_id);
+        let expiring_token = expiring_receipt.key.call;
+        let held_tokens = [
+            terminal_receipt.key.call,
+            retiring_receipt.key.call,
+            expiring_token,
+        ];
+
+        // The product can disappear after this exact offer reaches the native owner.
+        // Keep the real receipt unissued until the subsequent handoff turn.
+        invite(&registrar, contact, "consumer-retired");
+        let token = wait_for("incoming SIP offer never reached the account", || {
+            owner.borrow_mut().service(Instant::now());
+            owner
+                .borrow()
+                .calls
+                .keys()
+                .copied()
+                .find(|token| !held_tokens.contains(token))
+        });
+        drop(receipts);
+        let rejected = wait_for("unclaimed SIP offer was not refused", || {
+            runtime.block_on(reactor.service());
+            let (packet, source) = receive()?;
+            assert_eq!(source, contact);
+            if packet.starts_with("SIP/2.0 1") {
+                return None;
+            }
+            assert_eq!(
+                registrar::header(&packet, "Call-ID"),
+                "phone-consumer-retired@fixture.invalid"
+            );
+            Some(packet)
+        });
+        assert!(rejected.starts_with("SIP/2.0 480 "));
+        let key = Key {
+            account,
+            generation: 7,
+            call: token,
+        };
+        ack_invite(&rejected, "consumer-retired");
+        wait_for("the terminal native call was not reclaimed", || {
+            runtime.block_on(reactor.service());
+            (!owner.borrow().calls.contains_key(&token)).then_some(())
+        });
+        {
+            let owner = owner.borrow();
+            assert_eq!(owner.last.state, 2);
+            assert!(matches!(
+                owner.account.first_provisional(token),
+                Err(ProviderError::Status(-2))
+            ));
+            assert_eq!(
+                owner.account.respond_call(token, 480, &[]),
+                Err(ProviderError::Status(-2))
+            );
+            assert_eq!(
+                owner.account.release_call(token),
+                Err(ProviderError::Status(-2))
+            );
+        }
+
+        // Drive only the native context until it has coalesced the live offer into
+        // a terminal observation. The host has never assigned a receipt to this call.
+        let identity = "terminal-before-handoff";
+        invite(&registrar, contact, identity);
+        // The released adapter assigns its next token consecutively on this owner.
+        let terminal = token.checked_add(1).unwrap();
+        wait_for(
+            "the native SIP context did not retain the new offer",
+            || {
+                let owner = owner.borrow();
+                owner.account.service().unwrap();
+                match owner.account.first_provisional(terminal) {
+                    Ok(None) => Some(()),
+                    Err(ProviderError::Status(-2)) => None,
+                    _ => panic!("expected a pending incoming offer on the next native token"),
+                }
+            },
+        );
+        assert_eq!(owner.borrow().calls.len(), held_tokens.len());
+
+        let mut refuse = |reactor: &mut Reactor, receipt: Receipt| {
+            let jitter = Arc::clone(&jitter);
+            let foreground = std::thread::spawn(move || receipt.prepare(jitter));
+            let command =
+                wait_for(
+                    "foreground SIP preparation was not queued",
+                    || match pending_commands.try_recv() {
+                        Ok(OwnerCommand::Call(command)) => Some(command),
+                        Err(mpsc::error::TryRecvError::Empty) => None,
+                        _ => panic!("expected one SIP call preparation"),
+                    },
+                );
+            runtime.block_on(reactor.call_command(command));
+            assert!(matches!(foreground.join().unwrap(), Err(Error::Call)));
+        };
+
+        // Expiry closes the live receipts before native service publishes their terminal state.
+        {
+            let mut owner = owner.borrow_mut();
+            let deadline = owner.binding.unwrap();
+            owner.service(deadline);
+            owner.next_call_batch(true);
+        }
+        runtime.block_on(reactor.service_outgoing());
+        reactor.service_calls();
+        {
+            let owner = owner.borrow();
+            let slot = &owner.calls[&expiring_token];
+            assert!(!owner.retiring);
+            assert_eq!(owner.last.state, 2);
+            assert!(owner.shutdown.is_some());
+            assert!(slot.dispatched);
+            assert_eq!(slot.observation.state, 1);
+            assert_eq!(slot.observation.direction, 0);
+            assert_eq!(slot.observation.source().unwrap(), row.remote());
+            assert!(slot.shared.is_none());
+            assert!(slot.close.load(Ordering::Acquire));
+        }
+        refuse(&mut reactor, expiring_receipt);
+        assert!(owner.borrow().calls[&expiring_token].shared.is_none());
+
+        let pending_ids = [terminal_id, retiring_id, expiring_id, identity];
+        wait_for(
+            "native shutdown did not retire the uncollected offer",
+            || {
+                let owner = owner.borrow();
+                owner.account.service().unwrap();
+                if let Some((packet, source)) = receive() {
+                    assert_eq!(source, contact);
+                    if packet.starts_with("REGISTER ") {
+                        assert_eq!(registrar::header(&packet, "Expires"), "0");
+                        registrar
+                            .send_to(registrar::response(&packet, 200, false).as_bytes(), source)
+                            .unwrap();
+                    } else if packet.starts_with("SIP/2.0 ")
+                        && !packet.starts_with("SIP/2.0 1")
+                        && let Some(id) = registrar::header(&packet, "Call-ID")
+                            .strip_prefix("phone-")
+                            .and_then(|id| id.strip_suffix("@fixture.invalid"))
+                            .filter(|id| pending_ids.contains(id))
+                    {
+                        assert!(!packet.starts_with("SIP/2.0 2"));
+                        ack_invite(&packet, id);
+                    }
+                }
+                (owner.account.status().unwrap().state == 7).then_some(())
+            },
+        );
+        {
+            let mut owner = owner.borrow_mut();
+            owner.collect_calls().unwrap();
+            assert_eq!(owner.last.state, 2);
+            assert_eq!(owner.calls.len(), held_tokens.len());
+            for token in held_tokens {
+                assert_eq!(owner.calls[&token].observation.state, 5);
+            }
+            assert!(matches!(
+                owner.account.first_provisional(terminal),
+                Err(ProviderError::Status(-2))
+            ));
+        }
+
+        // The foreground still holds both receipts. Drive their actual prepare
+        // requests at different points in the serial owner's retirement.
+        refuse(&mut reactor, terminal_receipt);
+        reactor.apply(Vec::new()).unwrap();
+        assert!(owner.borrow().retiring);
+        refuse(&mut reactor, retiring_receipt);
+        wait_for("the native registration did not withdraw", || {
+            runtime.block_on(reactor.service());
+            if let Some((packet, source)) = receive()
+                && packet.starts_with("REGISTER ")
+            {
+                assert_eq!(source, contact);
+                assert_eq!(registrar::header(&packet, "Expires"), "0");
+                registrar
+                    .send_to(registrar::response(&packet, 200, false).as_bytes(), source)
+                    .unwrap();
+            }
+            reactor.retiring.is_empty().then_some(())
+        });
+        assert!(reactor.active.is_empty());
+        {
+            let mut owner = owner.borrow_mut();
+            assert!(owner.done);
+            assert!(!owner.next_call_batch(false));
+            assert_eq!(owner.batch_through, 0);
+            assert_eq!(owner.call_batch, [0; SERVICE_BATCH]);
+            assert_eq!(owner.account.status(), Err(ProviderError::Contract));
+            assert!(
+                owner.calls.is_empty(),
+                "tracked terminal calls survived destruction"
+            );
+        }
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        runtime.block_on(reactor.call_command(Command::Detach(key, reply)));
+        assert_eq!(result.try_recv().unwrap(), Ok(()));
     }
 }

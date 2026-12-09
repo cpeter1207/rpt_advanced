@@ -60,22 +60,7 @@ impl FixtureAdoption {
         }
         host.begin_account_release(attempt)?;
         if finish_phone {
-            host.finish_private_accounts(attempt, |local, mailbox| {
-                let Ok(port) = local.parse() else {
-                    return false;
-                };
-                self.domain
-                    .scopes
-                    .get(&ResourceScope::Port(port))
-                    .is_some_and(|scope| {
-                        scope.mailboxes.effective.values().any(|current| {
-                            Some(current.binding.id) == mailbox.binding
-                                && current.number == mailbox.id
-                                && current.first_name == mailbox.first_name
-                                && current.callsign == mailbox.callsign
-                        })
-                    })
-            })?;
+            host.finish_private_accounts(attempt, Some(&self.domain))?;
         }
         if !host.step_network_accounts(attempt, 4)? {
             return Ok(false);
@@ -107,7 +92,7 @@ fn restore_attempt(
     let attempt = ticket.attempt();
     until(host, |host| host.step_network_accounts(attempt, 3))?;
     until(host, |host| host.restore_private_accounts(attempt))?;
-    host.finish_private_accounts(attempt, |_, _| true)?;
+    host.finish_private_accounts(attempt, None)?;
     until(host, |host| host.step_network_accounts(attempt, 4))?;
     host.finish_asl_selection(attempt)
 }
@@ -132,6 +117,19 @@ impl Host {
             .iter()
             .find(|peer| peer.local == local && peer.remote == remote && !peer.superseded)
             .map(|peer| peer.control.reply_target())
+    }
+
+    /// Observe the exact live outgoing transport before the station acknowledges it.
+    pub(crate) fn fixture_unique_outgoing_phone_reply(
+        &self,
+        local: &str,
+    ) -> Option<rpt_advanced_core::link::PeerReply> {
+        let mut calls = self.phone_calls.outgoing_sources(local);
+        let source = calls.next()?;
+        if calls.next().is_some() {
+            return None;
+        }
+        self.phone_calls.reply(source)
     }
 
     /// Poll the real managed shutdown through account withdrawal and physical detachment.
@@ -196,7 +194,7 @@ impl Host {
         backends: Option<Arc<crate::site::backends::SiteBackends>>,
         credentials: AccountCredentials,
     ) -> Result<Self, RuntimeError> {
-        let mut host = Self::management_only(media, services, epoch)?;
+        let mut host = Self::management_only(media, services, epoch, Runtime::idle())?;
         host.fixture_reload_with_credentials(configuration, clock, backends, credentials)?;
         Ok(host)
     }

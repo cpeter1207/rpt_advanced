@@ -188,38 +188,90 @@ fn composition_handoff_stale_failure_cannot_fail_a_new_attempt() {
 }
 
 #[test]
+fn zero_sample_clock_reads_publish_no_audio_or_extra_request_until_the_owner_needs_one() {
+    struct EmptyRead(PcmRead);
+    impl PcmStreamReader for EmptyRead {
+        fn render(&mut self, _: &mut [f32]) -> PcmRead {
+            self.0
+        }
+    }
+    for read in [PcmRead::Samples(0), PcmRead::FinalSamples(0)] {
+        let mut control = MessagePreparation::new(1);
+        let mut stream = control.register_clock();
+        control.update_clock(59);
+        stream.start();
+        let first = control.take_request().unwrap();
+        let empty = PreparedMedia::new_stream(Box::new(EmptyRead(read))).unwrap();
+        assert!(control.complete(first.attempt, Ok(empty)).is_ok());
+        let mut audio = [0.0; 2];
+        assert_eq!(stream.render(&mut audio), read);
+        assert_eq!(audio, [0.0; 2]);
+        assert!(control.take_request().is_none());
+        control.update_clock(60);
+        if read == PcmRead::FinalSamples(0) {
+            // A terminal producer is cancelled without a second read.
+            stream.cancel();
+            assert!(control.take_request().is_none());
+        } else {
+            assert_eq!(stream.render(&mut audio), PcmRead::Pending);
+            let next = control.take_request().unwrap();
+            assert_ne!(first.attempt, next.attempt);
+            let drops = Arc::new(AtomicUsize::new(0));
+            assert!(
+                control
+                    .complete(next.attempt, Ok(prepared(0.5, &drops)))
+                    .is_ok()
+            );
+            assert_eq!(stream.render(&mut audio), PcmRead::Samples(2));
+            assert_eq!(audio, [0.5; 2]);
+        }
+    }
+}
+
+#[test]
 fn a_buffered_clock_restarts_before_its_first_frame_and_finishes_afterwards() {
-    let mut control = MessagePreparation::new(1);
+    use crate::controller::{ControllerSettings, CourtesySettings, NodeController};
+    let (_node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    control.update_message_clock(0);
+    assert!(control.prepare_clock().is_err());
+    assert!(control.take_message_request().is_none());
+    control.set_message_preparation(MessagePreparation::new(1));
     let dropped = Arc::new(AtomicUsize::new(0));
-    let mut stream = control.register_clock();
-    control.update_clock(45);
+    let mut stream = control.prepare_clock().unwrap();
+    control.update_message_clock(45);
     stream.start();
-    let old = control.take_request().unwrap();
+    let old = control.take_message_request().unwrap();
     assert_eq!(old.content_index, None);
     assert!(
         control
-            .complete(old.attempt, Ok(prepared(0.25, &dropped)))
+            .complete_message(old.attempt, Ok(prepared(0.25, &dropped)))
             .is_ok()
     );
 
-    control.update_clock(60);
+    control.update_message_clock(60);
     let mut audio = [0.0];
     assert_eq!(stream.render(&mut audio), PcmRead::Pending);
-    let current = control.take_request().unwrap();
+    let current = control.take_message_request().unwrap();
     assert_ne!(old.attempt, current.attempt);
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
     assert!(
         control
-            .complete(current.attempt, Ok(prepared(0.5, &dropped)))
+            .complete_message(current.attempt, Ok(prepared(0.5, &dropped)))
             .is_ok()
     );
     assert_eq!(stream.render(&mut audio), PcmRead::Samples(1));
     assert_eq!(audio, [0.5]);
 
-    control.update_clock(120);
+    control.update_message_clock(120);
     assert_eq!(stream.render(&mut audio), PcmRead::Samples(1));
     assert_eq!(audio, [0.5]);
-    assert!(control.take_request().is_none());
+    assert!(control.take_message_request().is_none());
 }
 
 #[test]

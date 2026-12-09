@@ -230,7 +230,7 @@ impl From<CaptureError> for InstallError {
 
 /// Per-call commit boundaries used by the real-filesystem tests.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum InstallBoundary {
+pub(super) enum InstallBoundary {
     BeforePublish,
     BeforeParentSync,
 }
@@ -341,20 +341,10 @@ impl EditGuard<'_> {
         scratch.check_name().map_err(on_recheck)?;
         self.check_artifact_parent(target, parent)?;
         let leaf = Path::new(&target.leaf);
-        match fs::renameat_with(
-            parent,
-            scratch.name.as_str(),
-            parent,
-            leaf,
-            RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => scratch.published = true,
-            Err(Errno::EXIST) => {
-                drop(scratch);
-                let existing = file_handle(parent, leaf, self.store.uid)?;
-                return self.reuse(target, parent, existing, bytes);
-            }
-            Err(_) => return Err(InstallError::Io),
+        if !scratch.try_publish(parent, leaf, RenameFlags::NOREPLACE)? {
+            drop(scratch);
+            let existing = file_handle(parent, leaf, self.store.uid)?;
+            return self.reuse(target, parent, existing, bytes);
         }
 
         // Rename may change ctime. Recheck against the published version.
@@ -445,7 +435,7 @@ pub(super) struct Scratch<'a> {
     parent: &'a File,
     pub(super) name: String,
     pub(super) file: File,
-    pub(super) published: bool,
+    published: bool,
 }
 
 impl<'a> Scratch<'a> {
@@ -474,6 +464,23 @@ impl<'a> Scratch<'a> {
         };
         fs::fchmod(&scratch.file, permissions).map_err(|_| InstallError::Io)?;
         Ok(scratch)
+    }
+
+    /// Publish the staged inode. An existing destination can be handled by the caller.
+    pub(super) fn try_publish(
+        &mut self,
+        destination: &File,
+        leaf: &Path,
+        flags: RenameFlags,
+    ) -> Result<bool, InstallError> {
+        match fs::renameat_with(self.parent, self.name.as_str(), destination, leaf, flags) {
+            Ok(()) => {
+                self.published = true;
+                Ok(true)
+            }
+            Err(Errno::EXIST) => Ok(false),
+            Err(_) => Err(InstallError::Io),
+        }
     }
 
     /// Confirm that the scratch basename still identifies our created inode.

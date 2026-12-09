@@ -47,10 +47,9 @@ fn key(name: &str, attribute: Option<&str>, term: bool) -> NativeReference {
     }
 }
 
-fn installed(layer: &CatalogLayer, forms: &mut Forms) -> Result<(), CatalogError> {
-    let ast = parser::parse_runtime(layer.resource.source().to_owned())
-        .map_err(|_| CatalogError::InvalidMessage)?;
-    for entry in ast.body {
+fn installed_forms(resource: ast::Resource<String>) -> Forms {
+    let mut forms = Forms::new();
+    for entry in resource.body {
         let (term, id, value, attributes) = match entry {
             ast::Entry::Message(m) => (false, m.id.name, m.value, m.attributes),
             ast::Entry::Term(t) => (true, t.id.name, Some(t.value), t.attributes),
@@ -66,7 +65,7 @@ fn installed(layer: &CatalogLayer, forms: &mut Forms) -> Result<(), CatalogError
             );
         }
     }
-    Ok(())
+    forms
 }
 
 fn bundle(locale: &LanguageIdentifier, forms: Forms) -> Result<CatalogLayer, CatalogError> {
@@ -314,9 +313,9 @@ impl MessageCatalog {
                 if !forms.is_empty() {
                     lower.push((forms.clone(), false));
                 }
-                let mut add = Forms::new();
-                installed(layer, &mut add)?;
-                for (form, pattern) in add {
+                let resource = parser::parse_runtime(layer.resource.source().to_owned())
+                    .map_err(|_| CatalogError::InvalidMessage)?;
+                for (form, pattern) in installed_forms(resource) {
                     if !form.term && media.contains(&form.name) {
                         continue;
                     }
@@ -787,6 +786,66 @@ remote-unit =
     }
 
     #[test]
+    fn installed_helper_forms_and_inherited_locales_agree_on_the_captured_sensor() {
+        let en = "en-US".parse().unwrap();
+        let fr = "fr".parse().unwrap();
+        for second in ["north", "south"] {
+            let sensor = |name: &str| BindingSource::Sensor(name.into());
+            let reading = |name: &str| {
+                let mut entry = localized(&[
+                    ("en-US", "text", "{ $reading }"),
+                    ("en-US", "tts", "{ $reading }"),
+                    ("en-US", "morse", "{ $reading }"),
+                    ("fr", "text", "{ $reading }"),
+                    ("fr", "tts", "{ $reading }"),
+                    ("fr", "morse", "{ $reading }"),
+                ]);
+                entry.bindings.insert("reading".into(), sensor(name));
+                entry
+            };
+            let forms = BTreeMap::from([
+                ("north-reading".into(), reading("north")),
+                ("south-reading".into(), reading(second)),
+            ]);
+            let english = format!(
+                "{}\nreading-summary =\n    .text = {{ north-reading.text }}\n    .tts = {{ south-reading.tts }}\n",
+                super::super::ENGLISH
+            );
+            let result = MessageCatalog::from_sources("en-US", &english, None)
+                .unwrap()
+                .project_locales(&en, &forms);
+            if second == "north" {
+                let (_, bindings) = result.unwrap();
+                assert_eq!(bindings["reading-summary"]["reading"], sensor("north"));
+            } else {
+                assert!(matches!(result, Err(CatalogError::InvalidMessage)));
+            }
+
+            let english = format!(
+                "{}\nselected-reading = {{ north-reading.text }}\n",
+                super::super::ENGLISH
+            );
+            let french = "selected-reading = { south-reading.text }";
+            let (catalog, _, _) = MessageCatalog::from_sources("fr", &english, Some(french))
+                .unwrap()
+                .project_message_sources(&fr, &forms, &BTreeSet::new(), &forms)
+                .unwrap();
+            let fragment = catalog.compile_text(
+                NativePattern::parse("ROOM { selected-reading }").unwrap(),
+                &BTreeMap::new(),
+                &forms,
+            );
+            if second == "north" {
+                let text = fragment.unwrap();
+                assert_eq!(text.bindings["reading"], sensor("north"));
+                assert_eq!(text.inherited_bindings["reading"], sensor("north"));
+            } else {
+                assert!(matches!(fragment, Err(CatalogError::InvalidMessage)));
+            }
+        }
+    }
+
+    #[test]
     fn inline_reading_uses_the_inherited_binding_when_the_port_value_is_absent() {
         let reading = |source| {
             let mut entry = localized(&[
@@ -877,9 +936,12 @@ remote-unit =
     #[test]
     fn a_recording_replaces_installed_text_under_the_same_id() {
         let source = format!(
-            "{}\n-name = Workshop\nnotice =\n    .text = {{ -name }}\n    .tts = Workshop\n    .morse = WORKSHOP",
+            "{}\n### Local workshop label\n-name = Workshop\nnotice =\n    .text = {{ -name }}\n    .tts = Workshop\n    .morse = WORKSHOP",
             super::super::ENGLISH
         );
+        let complete = parser::parse(source.clone()).unwrap();
+        let runtime = parser::parse_runtime(source.clone()).unwrap();
+        assert_eq!(installed_forms(complete), installed_forms(runtime));
         let installed = || MessageCatalog::from_sources("en-US", &source, None).unwrap();
         let locale = "en-US".parse().unwrap();
         let (text, _) = installed()
@@ -1156,10 +1218,17 @@ impl CompiledText {
         if !self.languages.contains(language) {
             return None;
         }
-        let ast::Entry::Message(message) = self.resource.get_entry(0)? else {
-            return None;
-        };
-        message.value.as_ref()
+        self.resource
+            .get_entry(0)
+            .and_then(message_entry)
+            .and_then(|message| message.value.as_ref())
+    }
+}
+
+fn message_entry<S>(entry: &ast::Entry<S>) -> Option<&ast::Message<S>> {
+    match entry {
+        ast::Entry::Message(message) => Some(message),
+        _ => None,
     }
 }
 
@@ -1182,15 +1251,16 @@ impl Eq for CompiledText {}
 impl MessageCatalog {
     /// Materialized English messages with all three native attributes.
     pub(crate) fn named_ids(&self) -> impl Iterator<Item = &str> {
-        self.english.resource.entries().filter_map(|entry| {
-            let ast::Entry::Message(message) = entry else {
-                return None;
-            };
-            ATTRIBUTES
-                .iter()
-                .all(|attr| message.attributes.iter().any(|a| a.id.name == *attr))
-                .then_some(message.id.name)
-        })
+        self.english
+            .resource
+            .entries()
+            .filter_map(message_entry)
+            .filter_map(|message| {
+                ATTRIBUTES
+                    .iter()
+                    .all(|attr| message.attributes.iter().any(|a| a.id.name == *attr))
+                    .then_some(message.id.name)
+            })
     }
 
     /// Compile an ordinary textual part against the projected English and selected-locale

@@ -107,6 +107,16 @@ pub enum Event {
     Redirected(InboundObserver),
 }
 
+/// Events handed to the station owner carry the receipt for each transport signal.
+pub(crate) enum ReceivedEvent {
+    Text(Vec<u8>, SignalReceipt),
+    Digit(char, SignalReceipt),
+    Unkey(SignalReceipt),
+    HumanText(HumanMessage),
+    LegacyDigitBoundary,
+    Redirected(InboundObserver),
+}
+
 /// Whether the remote `app_rpt` negotiated explicit radio key controls.
 #[derive(Clone, Copy)]
 enum RadioControlState {
@@ -157,7 +167,7 @@ pub struct PeerControl {
     text_identity: Arc<TextIdentity>,
     egress: Arc<EgressStatistics>,
     commands: Producer<Command>,
-    events: Consumer<Event>,
+    events: Consumer<ReceivedEvent>,
     stop: Arc<AtomicBool>,
     remote_hung_up: Arc<AtomicBool>,
     wake: PeerWake,
@@ -230,33 +240,35 @@ impl PeerControl {
     pub(crate) fn remote_hung_up(&self) -> bool {
         self.remote_hung_up.load(Ordering::Acquire)
     }
-    /// Read one copied event for current-policy processing outside the IAX owner.
+    /// Read one copied event using the compatibility view of transport signaling.
     pub fn event(&mut self) -> Option<Event> {
         self.received_event().map(|event| match event {
-            Event::ReceivedDigit(d, _) => Event::Digit(d),
-            Event::ReceivedUnkey(r) => Event::RemoteUnkey(r.at),
-            Event::ReceivedText(text, _) => Event::Text(text),
-            other => other,
+            ReceivedEvent::Text(text, _) => Event::Text(text),
+            ReceivedEvent::Digit(digit, _) => Event::Digit(digit),
+            ReceivedEvent::Unkey(receipt) => Event::RemoteUnkey(receipt.at),
+            ReceivedEvent::HumanText(message) => Event::HumanText(message),
+            ReceivedEvent::LegacyDigitBoundary => Event::LegacyDigitBoundary,
+            ReceivedEvent::Redirected(observer) => Event::Redirected(observer),
         })
     }
     /// Preserve receipt metadata for the real serialized command owner.
-    pub(crate) fn received_event(&mut self) -> Option<Event> {
+    pub(crate) fn received_event(&mut self) -> Option<ReceivedEvent> {
         // ACCEPT can reach the caller before this station's first audio
         // generation is published. Keep that first human message queued.
         let queued = self.events.peek().ok()?;
-        if matches!(queued, Event::HumanText(message)
+        if matches!(queued, ReceivedEvent::HumanText(message)
                 if message.origin.station_generation == 0
                     && self.text_identity.station.load(Ordering::Acquire) == 0)
         {
             return None;
         }
         let mut event = self.events.pop().ok()?;
-        if let Event::HumanText(message) = &mut event {
+        if let ReceivedEvent::HumanText(message) = &mut event {
             if message.origin.station_generation == 0 {
                 message.origin = self.text_origin();
             }
         }
-        if let Event::Redirected(observer) = &event {
+        if let ReceivedEvent::Redirected(observer) = &event {
             self.observer = observer.clone();
         }
         Some(event)
@@ -376,7 +388,7 @@ pub struct PeerSession {
     local: String,
     remote: String,
     commands: Consumer<Command>,
-    events: Producer<Event>,
+    events: Producer<ReceivedEvent>,
     pending_remote_unkey: Option<SignalReceipt>,
     stop: Arc<AtomicBool>,
     remote_hung_up: Arc<AtomicBool>,
@@ -396,11 +408,14 @@ static NEXT_TEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
 // Keep one copied edge under queue pressure; stop reading further source events
 // until it is queued, preserving digit/unkey order without closing the call.
-fn flush_remote_unkey(events: &mut Producer<Event>, pending: &mut Option<SignalReceipt>) -> bool {
+fn flush_remote_unkey(
+    events: &mut Producer<ReceivedEvent>,
+    pending: &mut Option<SignalReceipt>,
+) -> bool {
     let Some(receipt) = pending.as_ref() else {
         return true;
     };
-    if events.push(Event::ReceivedUnkey(receipt.clone())).is_err() {
+    if events.push(ReceivedEvent::Unkey(receipt.clone())).is_err() {
         return false;
     }
     *pending = None;
@@ -855,7 +870,7 @@ impl PeerSession {
         });
         SignalReceipt::capture(&self.inbound, at)
     }
-    fn event(&mut self, event: Event) -> Result<(), Error> {
+    fn event(&mut self, event: ReceivedEvent) -> Result<(), Error> {
         self.events.push(event).map_err(|_| Error::Write)
     }
     #[cfg(test)]
@@ -869,7 +884,7 @@ impl PeerSession {
             {
                 // A full local event queue rejects only the newest human message,
                 // never a healthy peer connection or its unrelated audio/control.
-                let _ = self.events.push(Event::HumanText(message));
+                let _ = self.events.push(ReceivedEvent::HumanText(message));
             }
             return Ok(());
         };
@@ -914,10 +929,10 @@ impl PeerSession {
                         }
                     }
                 }
-                self.event(Event::ReceivedText(bytes, receipt))?;
+                self.event(ReceivedEvent::Text(bytes, receipt))?;
             }
             // Addressed D messages retain their source and sequence through shared control.
-            _ => self.event(Event::ReceivedText(bytes, receipt))?,
+            _ => self.event(ReceivedEvent::Text(bytes, receipt))?,
         }
         Ok(())
     }
@@ -935,28 +950,24 @@ impl PeerSession {
     fn flush_pending_input(&mut self, now_ms: u64) -> Result<(), Error> {
         let finished = match self.pending_input.as_mut() {
             Some(PendingInput::Audio { next, len, epoch }) => {
+                let pending = &self.pending_pcm[*next..*len];
                 let accepted = self
                     .inbound
-                    .write_received(&self.pending_pcm[*next..*len], *epoch)
+                    .write_received(pending, *epoch)
                     .map_err(|_| Error::Write)?;
-                if let Some(consumed) = self.pending_pcm.get(*next..*next + accepted) {
-                    self.decoded_meter.accept(
-                        self.ingress_graph_generation.load(Ordering::Relaxed),
-                        self.text_identity.connection,
-                        None,
-                        now_ms,
-                        consumed,
-                    );
-                }
+                self.decoded_meter.accept(
+                    self.ingress_graph_generation.load(Ordering::Relaxed),
+                    self.text_identity.connection,
+                    None,
+                    now_ms,
+                    &pending[..accepted],
+                );
                 *next += accepted;
                 *next == *len
             }
             Some(PendingInput::Gap(remaining)) => {
                 let chunk = (*remaining).min(MAX_PEER_INPUT_SAMPLES as u64);
                 let accepted = self.inbound.gap(chunk).map_err(|_| Error::Write)?;
-                if accepted > chunk {
-                    return Err(Error::Write);
-                }
                 *remaining -= accepted;
                 *remaining == 0
             }
@@ -1035,7 +1046,7 @@ impl PeerSession {
                             |digit| {
                                 peer.digit(digit, now_ms);
                                 if events
-                                    .push(Event::ReceivedDigit(digit, receipt.clone()))
+                                    .push(ReceivedEvent::Digit(digit, receipt.clone()))
                                     .is_err()
                                 {
                                     admission_error = Some(Error::Write);
@@ -1043,15 +1054,13 @@ impl PeerSession {
                             },
                         );
                         if let Ok(n) = credit {
-                            if let Some(consumed) = samples.get(..n) {
-                                meter.accept(
-                                    self.ingress_graph_generation.load(Ordering::Relaxed),
-                                    identity.connection,
-                                    Some(start),
-                                    now_ms,
-                                    consumed,
-                                );
-                            }
+                            meter.accept(
+                                self.ingress_graph_generation.load(Ordering::Relaxed),
+                                identity.connection,
+                                Some(start),
+                                now_ms,
+                                &samples[..n],
+                            );
                             if n < samples.len() {
                                 self.deferred_source = Some((start + n as u64, receipt.clone()));
                             }
@@ -1063,7 +1072,7 @@ impl PeerSession {
                         source.gap(inbound, start, count, |digit| {
                             peer.digit(digit, now_ms);
                             if events
-                                .push(Event::ReceivedDigit(digit, receipt.clone()))
+                                .push(ReceivedEvent::Digit(digit, receipt.clone()))
                                 .is_err()
                             {
                                 admission_error = Some(Error::Write);
@@ -1075,7 +1084,7 @@ impl PeerSession {
                         body,
                         represented_node_number,
                     } => {
-                        let _ = events.push(Event::HumanText(HumanMessage {
+                        let _ = events.push(ReceivedEvent::HumanText(HumanMessage {
                             origin: identity.snapshot(),
                             source: sender.to_owned(),
                             represented_source: (represented_node_number != 0).then(|| {
@@ -1137,7 +1146,7 @@ impl PeerSession {
                         self.peer.digit(digit, now_ms);
                         overflow |= self
                             .events
-                            .push(Event::ReceivedDigit(digit, receipt.clone()))
+                            .push(ReceivedEvent::Digit(digit, receipt.clone()))
                             .is_err();
                     })? {
                         return Ok(true);
@@ -1146,7 +1155,7 @@ impl PeerSession {
                         return Err(Error::Write);
                     }
                     if self.peer.finish_digits() {
-                        self.event(Event::LegacyDigitBoundary)?;
+                        self.event(ReceivedEvent::LegacyDigitBoundary)?;
                     }
                     self.source_finish = Some(self.inbound.finish().map_err(|_| Error::Write)?);
                 }
@@ -1257,7 +1266,7 @@ impl PeerSession {
                     self.peer.activity(false, now_ms);
                     self.edge = 0;
                     self.query_epoch = None;
-                    self.event(Event::Redirected(self.inbound.observer()))?;
+                    self.event(ReceivedEvent::Redirected(self.inbound.observer()))?;
                 }
             }
         }
@@ -1316,7 +1325,7 @@ impl PeerSession {
                         admission_error = Some(Error::InvalidFrame);
                     } else {
                         match inbound.write_received(samples, receive_epoch) {
-                            Ok(accepted) if accepted <= samples.len() => {
+                            Ok(accepted) => {
                                 meter.accept(
                                     self.ingress_graph_generation.load(Ordering::Relaxed),
                                     identity.connection,
@@ -1333,7 +1342,7 @@ impl PeerSession {
                                     });
                                 }
                             }
-                            _ => admission_error = Some(Error::Write),
+                            Err(_) => admission_error = Some(Error::Write),
                         }
                     }
                 }
@@ -1341,13 +1350,13 @@ impl PeerSession {
                     meter.discontinuity();
                     let chunk = samples.min(MAX_PEER_INPUT_SAMPLES) as u64;
                     match inbound.gap(chunk) {
-                        Ok(accepted) if accepted <= chunk => {
+                        Ok(accepted) => {
                             let remaining = samples as u64 - accepted;
                             if remaining != 0 {
                                 *pending_input = Some(PendingInput::Gap(remaining));
                             }
                         }
-                        _ => admission_error = Some(Error::Write),
+                        Err(_) => admission_error = Some(Error::Write),
                     }
                 }
                 PeerInput::RadioKey => radio_keyed = Some(true),
@@ -1372,7 +1381,7 @@ impl PeerSession {
                 Some(Event::Text(bytes)) => self.received_text(bytes, receipt)?,
                 Some(Event::Digit(digit)) => {
                     self.peer.digit(digit, now_ms);
-                    self.event(Event::ReceivedDigit(digit, receipt))?;
+                    self.event(ReceivedEvent::Digit(digit, receipt))?;
                 }
                 _ => (),
             }
@@ -1381,7 +1390,7 @@ impl PeerSession {
             }
         }
         if self.pending_remote_unkey.is_none() && self.peer.expire_digit(now_ms) {
-            self.event(Event::LegacyDigitBoundary)?;
+            self.event(ReceivedEvent::LegacyDigitBoundary)?;
             if let Some(source) = &mut self.source {
                 source.timeout(&self.inbound);
             }

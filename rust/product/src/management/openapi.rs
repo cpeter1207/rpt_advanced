@@ -58,16 +58,13 @@ pub(super) fn media(route: &Route) -> &'static str {
     }
 }
 
-fn method(name: &str) -> HttpMethod {
-    match name {
-        "GET" => HttpMethod::Get,
-        "PUT" => HttpMethod::Put,
-        "POST" => HttpMethod::Post,
-        "PATCH" => HttpMethod::Patch,
-        "DELETE" => HttpMethod::Delete,
-        _ => unreachable!("registered method"),
-    }
-}
+const DOCUMENTED_METHODS: [(&str, HttpMethod); 5] = [
+    ("GET", HttpMethod::Get),
+    ("PUT", HttpMethod::Put),
+    ("PATCH", HttpMethod::Patch),
+    ("POST", HttpMethod::Post),
+    ("DELETE", HttpMethod::Delete),
+];
 
 pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
     let mut api = ManagementApi::openapi();
@@ -142,16 +139,20 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
         if !parameters.is_empty() {
             item = item.parameters(Some(parameters));
         }
-        for &name in route.methods {
+        for (name, method) in DOCUMENTED_METHODS
+            .into_iter()
+            .filter(|(name, _)| route.methods.contains(name))
+        {
             let account_member = matches!(
                 route.target,
                 Target::AccessUser | Target::AccessRole | Target::AccessRoleGroup
             );
-            let account_created = name == "POST"
-                && matches!(
-                    route.target,
-                    Target::AccessUsers | Target::AccessRoles | Target::AccessRoleGroups
-                );
+            let created_account_member = match (name, route.target) {
+                ("POST", Target::AccessUsers) => Some(Target::AccessUser),
+                ("POST", Target::AccessRoles) => Some(Target::AccessRole),
+                ("POST", Target::AccessRoleGroups) => Some(Target::AccessRoleGroup),
+                _ => None,
+            };
             let mut op = OperationBuilder::new().summary(Some(format!("{name} {}", route.profile)));
             if mailbox {
                 let description = if route.target == Target::VoiceAnnouncements {
@@ -205,27 +206,22 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 _ if browser_signaling => "Current private signaling representation",
                 _ => "Current representation or operation receipt",
             });
-            let read = if (!access && !mailbox || account_member || account_created)
-                && (name == "GET"
-                    || browser_signaling
-                    || radio_preview
-                    || speech_voice
-                    || account_created
-                    || account_member
-                    || matches!(route.target, Target::Operation | Target::MaintenanceLease))
-            {
+            let has_response_profile = account_member
+                || created_account_member.is_some()
+                || !access
+                    && !mailbox
+                    && (name == "GET"
+                        || browser_signaling
+                        || radio_preview
+                        || speech_voice
+                        || matches!(route.target, Target::Operation | Target::MaintenanceLease));
+            let read = if has_response_profile {
                 let response_route = if created_session {
                     routes
                         .values()
                         .find(|route| route.target == Target::WebRtcSession)
                         .expect("registered WebRTC session resource")
-                } else if account_created {
-                    let target = match route.target {
-                        Target::AccessUsers => Target::AccessUser,
-                        Target::AccessRoles => Target::AccessRole,
-                        Target::AccessRoleGroups => Target::AccessRoleGroup,
-                        _ => unreachable!("account collection"),
-                    };
+                } else if let Some(target) = created_account_member {
                     routes
                         .values()
                         .find(|route| route.target == target)
@@ -332,7 +328,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 || (speech_voice && name != "DELETE")
                 || (route.target == Target::VoiceMessage && name != "DELETE")
                 || (account_member && name != "DELETE")
-                || account_created
+                || created_account_member.is_some()
             {
                 result = result.header("ETag", Header::new(Object::with_type(Type::String)));
             }
@@ -468,7 +464,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                         .build(),
                 ));
             }
-            item = item.operation(method(name), op);
+            item = item.operation(method, op);
         }
         paths = paths.path(&route.path, item.build());
     }
@@ -553,6 +549,51 @@ fn voice_messaging_schema(api: &mut Value) {
 mod tests {
     use super::super::{Api, Observed};
     use super::*;
+
+    #[test]
+    fn openapi_lists_every_registered_route_method() {
+        use std::collections::BTreeSet;
+
+        let api = Api::with_service_owners("/api/v1", true, true, true, true).unwrap();
+        let document = document(&api.mount, &api.routes);
+        for route in api.routes.values() {
+            let methods = document["paths"][&route.path]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|key| key.as_str() != "parameters")
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let registered = route
+                .methods
+                .iter()
+                .map(|method| method.to_ascii_lowercase())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(methods, registered, "{}", route.path);
+        }
+    }
+
+    #[test]
+    fn openapi_creation_describes_the_registered_member_resource() {
+        let api = Api::with_access_owner("/api/v1", false, false, true).unwrap();
+        let document = document(&api.mount, &api.routes);
+        for (collection, member) in [
+            ("/access/users/", "/access/users/{username}/"),
+            ("/access/roles/", "/access/roles/{request}/"),
+            ("/access/role-groups/", "/access/role-groups/{request}/"),
+        ] {
+            let created = &document["paths"][collection]["post"]["responses"]["201"];
+            let read = &document["paths"][member]["get"]["responses"]["200"];
+            let reference = &created["content"]["application/hal+json"]["schema"]["$ref"];
+            assert!(reference.is_string(), "{collection}");
+            assert_eq!(
+                reference, &read["content"]["application/hal+json"]["schema"]["$ref"],
+                "{collection}"
+            );
+            assert!(created["headers"]["ETag"].is_object(), "{collection}");
+            assert!(created["headers"]["Location"].is_object(), "{collection}");
+        }
+    }
 
     #[test]
     fn voice_inventory_requires_its_owner_and_describes_private_writes() {

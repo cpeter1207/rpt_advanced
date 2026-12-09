@@ -178,13 +178,9 @@ pub(super) fn fragments(mut text: &str) -> Vec<Fragment> {
         pause = 50;
         text = after;
     }
-    if text.contains(TIME_PART) {
-        for component in text.split(TIME_PART) {
-            literal(&mut parts, component, &mut pause);
-            pause = 100;
-        }
-    } else {
-        literal(&mut parts, text, &mut pause);
+    for component in text.split(TIME_PART) {
+        literal(&mut parts, component, &mut pause);
+        pause = 100;
     }
     parts
 }

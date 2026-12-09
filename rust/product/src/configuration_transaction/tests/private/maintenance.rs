@@ -33,19 +33,23 @@ fn maintenance_descriptor_inspects_the_store_and_releases_borrowed_output() {
     const INSPECT: u32 = 1;
     let (fixture, owner) = Fixture::new();
     let request = serde_json::to_vec(&json!({"store_root":&fixture.0,"store_uuid":STORE})).unwrap();
-    let inspect = || {
+    let call = |operation, request: &[u8]| {
         let mut bytes = Vec::<u8>::new();
         let status = unsafe {
             run(
-                INSPECT,
+                operation,
                 request.as_ptr().cast(),
                 request.len(),
                 Some(copy),
                 (&mut bytes as *mut Vec<u8>).cast(),
             )
         };
+        (status, rptadv_json::decode_value(&bytes).unwrap())
+    };
+    let inspect = || {
+        let (status, value) = call(INSPECT, &request);
         assert_eq!(status, 0);
-        rptadv_json::decode_value(&bytes).unwrap()
+        value
     };
     let unselected = inspect();
     assert_eq!(unselected["status"], "unselected");
@@ -80,11 +84,55 @@ fn maintenance_descriptor_inspects_the_store_and_releases_borrowed_output() {
         )
     };
     assert_eq!(status, 0);
-    let guard = owner.try_edit().unwrap();
+    drop(owner);
+    let selector = fixture.0.join("state.json");
+    let held = fixture.0.join("held-selector");
+    fs::rename(&selector, &held).unwrap();
     assert_eq!(
-        guard.read_state(LIMITS.max_file_bytes).unwrap(),
-        Some(state)
+        call(INSPECT, &request),
+        (-1, json!({"status":"failed", "error":"invalid_graph"}))
     );
+    assert!(!selector.exists());
+    fs::rename(held, &selector).unwrap();
+    let gc = serde_json::to_vec(&json!({
+        "store_root": &fixture.0, "store_uuid": STORE, "expected_state_sha256": selected["state_sha256"]
+    })).unwrap();
+    let metadata = "working/site/metadata.json";
+    let original = fs::read(fixture.0.join(metadata)).unwrap();
+    let edited = prepared("offline-edit").1;
+    fixture.put(metadata, &edited);
+    let (source, _source_owner) = fix1_public("restore-source");
+    let request = json!({
+        "store_root": &fixture.0, "store_uuid": STORE,
+        "expected_state_sha256": selected["state_sha256"], "write_key_id": "example"
+    });
+    let mut restore = request.clone();
+    restore["other_root"] = json!(&source.0);
+    restore["working_sha256"] = selected["working_sha256"].clone();
+    let mut rotate = request;
+    rotate["new_key_id"] = json!("alternate");
+
+    // A hand edit after inspection must survive every operation that relies on that baseline.
+    for (operation, request) in [
+        (2, gc.clone()),
+        (4, serde_json::to_vec(&restore).unwrap()),
+        (5, serde_json::to_vec(&rotate).unwrap()),
+    ] {
+        assert_eq!(
+            call(operation, &request),
+            (-1, json!({"status":"failed", "error":"external_edit"})),
+            "operation {operation}"
+        );
+        assert_eq!(fs::read(fixture.0.join(metadata)).unwrap(), edited);
+        assert_eq!(fs::read(&selector).unwrap(), state);
+        assert_eq!(inspect()["maintenance"]["status"], "none");
+    }
+    fixture.put(metadata, &original);
+    let (status, completed) = call(2, &gc);
+    assert_eq!(status, 0);
+    assert_eq!(call(2, &gc), (0, completed));
+    assert_eq!(inspect()["maintenance"]["status"], "completed");
+    assert_eq!(fs::read(selector).unwrap(), state);
 }
 
 const TEST: &str = "configuration_transaction::tests::private::maintenance::retained_rotation_and_backup_use_real_keys_and_atomic_selectors";
@@ -422,7 +470,7 @@ fn retained_rotation_and_backup_use_real_keys_and_atomic_selectors() {
     }
 }
 
-pub(in crate::configuration_transaction::tests) fn fix1_keys(test: &str) -> bool {
+pub(crate) fn fix1_keys(test: &str) -> bool {
     if std::env::var_os("TASK43_FIX1_KEYS")
         .is_some_and(|dir| std::env::var_os("CREDENTIALS_DIRECTORY") == Some(dir))
     {
@@ -507,6 +555,169 @@ fn fix1_private() -> (Fixture, WorkingFiles) {
         activate(&tx);
     }
     (fixture, store)
+}
+
+pub(in crate::configuration_transaction) fn with_private_transaction(
+    test: impl FnOnce(&EditGuard<'_>, ResourceId, CaptureLimits),
+) {
+    let (_fixture, files) = fix1_private();
+    let guard = files.try_edit().unwrap();
+    test(&guard, STORE.parse().unwrap(), LIMITS);
+}
+
+#[cfg(target_os = "linux")]
+fn refuse_getrandom_on_test_thread() {
+    let instruction = |code: u32, k| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let mut filter = [
+        instruction(
+            libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+            std::mem::offset_of!(libc::seccomp_data, nr) as u32,
+        ),
+        libc::sock_filter {
+            jf: 1,
+            ..instruction(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                libc::SYS_getrandom as u32,
+            )
+        },
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::EIO as u32,
+        ),
+        instruction(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    let zero: libc::c_ulong = 0;
+    // SAFETY: the scalars have the prctl variadic widths. The kernel copies the
+    // valid filter and applies it only to this dedicated test thread.
+    unsafe {
+        assert_eq!(
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                zero,
+                zero,
+                zero
+            ),
+            0,
+            "prepare getrandom fault filter: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::c_ulong::from(libc::SECCOMP_MODE_FILTER),
+                std::ptr::addr_of!(program),
+                zero,
+                zero,
+            ),
+            0,
+            "install getrandom fault filter: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_sealing_refuses_unavailable_entropy_without_publishing() {
+    use crate::configuration_private::PrivateStore;
+
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "private_sealing_refuses_unavailable_entropy_without_publishing"
+    )) {
+        return;
+    }
+    let (_fixture, files) = fix1_private();
+    let guard = files.try_edit().unwrap();
+    let store = STORE.parse().unwrap();
+    let key = KeyId::new("example").unwrap();
+    let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+    let selected = tx.inspect().unwrap();
+    let owners = selected
+        .desired
+        .assemble_candidate()
+        .unwrap()
+        .credential_owners()
+        .unwrap();
+    let prior = selected.private.credentials().unwrap();
+    let resource = INSTANCE.parse().unwrap();
+    let slot = CredentialSlot::AllStarLink;
+    assert!(prior.retain(resource, slot).is_some());
+    let edits = [write(Some(json!("replacement fixture")), resource, slot)];
+    let private = PrivateStore {
+        guard: &guard,
+        store,
+        limits: LIMITS,
+        write_key: Some(&key),
+    };
+    let maintenance = Maintenance::new(&guard, store, LIMITS);
+    let before = maintenance.capture().unwrap();
+    let inventory = guard.discover_artifacts(LIMITS).unwrap();
+
+    let result = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // Replacing an existing credential retains its record ID and
+                // reaches fresh sealed-version/nonce generation directly.
+                refuse_getrandom_on_test_thread();
+                private.prepare(prior, &owners, &edits)
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(result, Err(TransactionError::StorageFault));
+
+    let after = maintenance.capture().unwrap();
+    assert_eq!(after.digest(), before.digest());
+    assert_eq!(after.state(), before.state());
+    assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+    assert!(after.artifacts().eq(before.artifacts()));
+}
+
+#[test]
+fn inspect_checks_private_key_for_the_last_known_good_revision() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "inspect_checks_private_key_for_the_last_known_good_revision"
+    )) {
+        return;
+    }
+    let (_fixture, store) = fix1_private();
+    let guard = store.try_edit().unwrap();
+    let key = KeyId::new("example").unwrap();
+    let alternate = KeyId::new("alternate").unwrap();
+    let original = Transaction::new(&guard, LIMITS).with_write_key(&key);
+    commit_account(&original, "public-only", None, &[]).unwrap();
+    original.reconcile().unwrap();
+
+    let before = original.inspect().unwrap();
+    assert_eq!(before.status, StartupStatus::Interrupted);
+    assert!(before.desired.manifest().private().is_none());
+    let retained = before.last_known_good.as_ref().unwrap();
+    assert!(retained.manifest().private().is_some());
+
+    let selected = Transaction::new(&guard, LIMITS)
+        .with_write_key(&alternate)
+        .inspect()
+        .unwrap();
+    assert_eq!(selected.private.state(), SecretsState::Ready);
+    assert_eq!(
+        selected.last_known_good_private.unwrap().state(),
+        SecretsState::Locked
+    );
+    assert_eq!(selected.status, StartupStatus::SecretsUnavailable);
+    assert_eq!(selected.digest, before.digest);
+    assert_eq!(original.inspect().unwrap().status, before.status);
 }
 
 #[test]
@@ -641,6 +852,43 @@ fn fix1_unknown_authenticated_index_refuses_lossy_rotation() {
         .desired
         .manifest()
         .encode_with_private(Some(replacement));
+
+    // Inspect only checks warnings on selected roles. Retain must check the
+    // independently acquired history graph before it reserves a change.
+    let mut history: Value = serde_json::from_slice(&bytes).unwrap();
+    history["id"] = json!("future-history");
+    let history_bytes = serde_json::to_vec(&history).unwrap();
+    let manifest = PublicManifest::decode(&history_bytes).unwrap();
+    assert!(manifest.warnings.is_empty());
+    let history = ManifestRef {
+        manifest: manifest.value.id().clone(),
+        revision: manifest.value.revision().clone(),
+        sha256: hash(&history_bytes),
+    };
+    g.install_immutable(
+        &ImmutableTarget::manifest(history.manifest.as_str()).unwrap(),
+        &history_bytes,
+        tx.artifact_limits(),
+    )
+    .unwrap();
+    let lease = store.provisioning_writer_lease().unwrap();
+    let m = Maintenance::new(&g, STORE.parse().unwrap(), LIMITS);
+    let before = tx.inspect().unwrap();
+    assert_eq!(before.status, StartupStatus::Ready);
+    assert!(before.warnings.is_empty());
+    let inventory = g.discover_artifacts(LIMITS).unwrap();
+    assert_eq!(
+        m.retain(lease, before.digest, &[history], &old),
+        Err(MaintenanceError::InvalidGraph)
+    );
+    assert_eq!(tx.inspect().unwrap().digest, before.digest);
+    assert_eq!(g.discover_artifacts(LIMITS).unwrap(), inventory);
+    assert!(
+        g.read_maintenance(LIMITS.max_total_bytes)
+            .unwrap()
+            .is_none()
+    );
+
     let mut state = selected.state;
     state.desired.sha256 = hash(&bytes);
     state.last_known_good = Some(state.desired.clone());
@@ -648,10 +896,8 @@ fn fix1_unknown_authenticated_index_refuses_lossy_rotation() {
     f.put("state.json", &state.encode().unwrap());
     assert!(tx.inspect().unwrap().private.warning_count() > 0);
     let original = g.read_state(10000).unwrap();
-    let m = Maintenance::new(&g, STORE.parse().unwrap(), LIMITS);
     assert!(
-        m.prepare_rotation(store.provisioning_writer_lease().unwrap(), &old, &new)
-            .is_err(),
+        m.prepare_rotation(lease, &old, &new).is_err(),
         "rotation accepted an authenticated unknown private-index selector"
     );
     assert_eq!(g.read_state(10000).unwrap(), original);
@@ -690,6 +936,32 @@ fn fix1_restore_plan_cannot_cross_trusted_store_uuid() {
     let lease = store.provisioning_writer_lease().unwrap();
     let m = Maintenance::new(&g, id.parse().unwrap(), LIMITS);
     let working = digest(&Transaction::new(&g, LIMITS).inventory().unwrap());
+    // The source is valid, but this destination was provisioned for the other store.
+    let source_id = STORE.parse().unwrap();
+    assert_eq!(
+        Maintenance::new(&g, source_id, LIMITS)
+            .prepare_restore(lease, fix1_capture(&source), None, working, &key)
+            .err(),
+        Some(MaintenanceError::Conflict)
+    );
+    assert_eq!(g.bootstrap_identity().unwrap(), Some(id.parse().unwrap()));
+
+    // The inverse mix-up must not plan collection against the selected source.
+    {
+        let source_guard = source.try_edit().unwrap();
+        let source_lease = source.provisioning_writer_lease().unwrap();
+        assert_eq!(
+            Maintenance::new(&source_guard, id.parse().unwrap(), LIMITS)
+                .plan_gc(source_lease)
+                .err(),
+            Some(MaintenanceError::InvalidGraph)
+        );
+        assert!(
+            Maintenance::new(&source_guard, source_id, LIMITS)
+                .plan_gc(source_lease)
+                .is_ok()
+        );
+    }
     let backup = fix1_capture(&source);
     assert_eq!(
         m.prepare_restore(lease, backup, None, working, &key).err(),
@@ -803,8 +1075,8 @@ fn restore_rejects_a_plan_after_the_destination_selector_changes() {
     ) {
         return;
     }
-    let (_source, source) = fix1_public("source-one");
-    let (_destination, dest) = fix1_public("target-one");
+    let (source_fixture, source) = fix1_public("source-one");
+    let (destination, dest) = fix1_public("target-one");
     let guard = dest.try_edit().unwrap();
     let lease = dest.provisioning_writer_lease().unwrap();
     let tx = Transaction::new(&guard, LIMITS);
@@ -812,6 +1084,7 @@ fn restore_rejects_a_plan_after_the_destination_selector_changes() {
     let key = KeyId::new("example").unwrap();
     let history =
         crate::configuration_transaction::tests::maintenance::fix1_orphan(&guard, "target-history");
+    let previous_selector = fs::read(destination.0.join("state.json")).unwrap();
     let previous = maintenance.capture().unwrap().digest();
     let working = digest(&tx.inventory().unwrap());
     let plan = maintenance
@@ -837,6 +1110,98 @@ fn restore_rejects_a_plan_after_the_destination_selector_changes() {
     assert_eq!(maintenance.capture().unwrap().digest(), current);
     assert_eq!(digest(&tx.inventory().unwrap()), working);
     assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), inventory);
+    drop(guard);
+    drop(dest);
+    drop(source);
+    let mut request = fix3_request(&destination);
+    let selected = command(1, &request, None).unwrap();
+    request["other_root"] = json!(&source_fixture.0);
+    request["expected_state_sha256"] = selected["state_sha256"].clone();
+    request["working_sha256"] = selected["working_sha256"].clone();
+    request["write_key_id"] = json!("example");
+    let interrupt = |point| {
+        if point == Boundary::Pointer {
+            Err(TransactionError::StorageFault)
+        } else {
+            Ok(())
+        }
+    };
+    assert!(command(4, &request, Some(&interrupt)).is_err());
+    let pending = fs::read(destination.0.join("state.json")).unwrap();
+    assert!(
+        StatePointer::decode(&pending)
+            .unwrap()
+            .value
+            .journal
+            .is_some()
+    );
+    let receipt = fs::read(destination.0.join("maintenance.json")).unwrap();
+    {
+        let record: Value = serde_json::from_slice(&receipt).unwrap();
+        let work = &record["pending"]["restore"];
+        let size = work["pending_state"].as_str().unwrap().len() as u64;
+        assert_eq!(size, pending.len() as u64);
+        for other in [
+            &record["final_state"],
+            &work["manifest"]["bytes"],
+            &work["journal"]["bytes"],
+        ] {
+            assert!((other.as_str().unwrap().len() as u64) < size);
+        }
+        let store = WorkingFiles::open(&destination.0).unwrap();
+        let guard = store.try_edit().unwrap();
+        for (max_file_bytes, error) in [
+            (size - 1, TransactionError::StorageFault),
+            (size, TransactionError::Conflict),
+        ] {
+            let tx = Transaction::new(
+                &guard,
+                CaptureLimits {
+                    max_file_bytes,
+                    ..LIMITS
+                },
+            );
+            assert_eq!(
+                tx.ordinary_writer_admission(STORE.parse().unwrap()),
+                Err(error)
+            );
+        }
+        assert_eq!(
+            fs::read(destination.0.join("maintenance.json")).unwrap(),
+            receipt
+        );
+    }
+    drop(source_fixture);
+    for at_barrier in [false, true] {
+        if !at_barrier {
+            destination.put("state.json", &previous_selector);
+        }
+        let select_previous = |point| {
+            if at_barrier && point == Boundary::IntentBarrier {
+                destination.put("state.json", &previous_selector);
+            }
+            Ok(())
+        };
+        assert_eq!(
+            command(4, &request, Some(&select_previous)),
+            Err(MaintenanceError::Conflict)
+        );
+        assert_eq!(
+            fs::read(destination.0.join("state.json")).unwrap(),
+            previous_selector
+        );
+        assert_eq!(
+            fs::read(destination.0.join("maintenance.json")).unwrap(),
+            receipt
+        );
+        destination.put("state.json", &pending);
+    }
+    let completed = command(4, &request, None).unwrap();
+    assert_eq!(command(4, &request, None).unwrap(), completed);
+    assert_eq!(
+        fs::read(destination.0.join("working/site/metadata.json")).unwrap(),
+        prepared("source-one").1
+    );
 }
 
 #[test]
@@ -1021,6 +1386,64 @@ fn rotation_preserves_distinct_retained_history() {
     assert_ne!(rotated_history.manifest, history.manifest);
     assert!(after.required_keys().contains(&old));
     assert!(after.required_keys().contains(&new));
+}
+
+#[test]
+fn public_rotation_keeps_an_editor_save_after_working_inspection() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "public_rotation_keeps_an_editor_save_after_working_inspection"
+    )) {
+        return;
+    }
+    let (fixture, owner) = fix1_public("before");
+    let guard = owner.try_edit().unwrap();
+    let lease = owner.provisioning_writer_lease().unwrap();
+    let store = STORE.parse().unwrap();
+    let maintenance = Maintenance::new(&guard, store, LIMITS);
+    let before = maintenance.capture().unwrap();
+    assert!(before.required_keys().is_empty());
+    let plan = maintenance
+        .prepare_rotation(
+            lease,
+            &KeyId::new("example").unwrap(),
+            &KeyId::new("alternate").unwrap(),
+        )
+        .unwrap();
+    let path = "working/site/metadata.json";
+    let original = fs::read(fixture.0.join(path)).unwrap();
+    let edited = prepared("editor-save").1;
+    let receipt = guard.read_maintenance(LIMITS.max_total_bytes).unwrap();
+    let artifacts = guard.discover_artifacts(LIMITS).unwrap();
+    let save = |point| {
+        if point == Boundary::MaintenanceWorkingInspected {
+            fixture.put(path, &edited);
+        }
+        Ok(())
+    };
+    assert_eq!(
+        Maintenance::new(&guard, store, LIMITS)
+            .with_checkpoint(&save)
+            .rotate(lease, &plan),
+        Err(MaintenanceError::ExternalEdit)
+    );
+    assert_eq!(fs::read(fixture.0.join(path)).unwrap(), edited);
+    assert_eq!(maintenance.capture().unwrap().digest(), before.digest());
+    assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), artifacts);
+    assert_eq!(
+        guard.read_maintenance(LIMITS.max_total_bytes).unwrap(),
+        receipt
+    );
+
+    fixture.put(path, &original);
+    maintenance.rotate(lease, &plan).unwrap();
+    assert_eq!(fs::read(fixture.0.join(path)).unwrap(), original);
+    let after = maintenance.capture().unwrap();
+    assert_ne!(after.digest(), before.digest());
+    assert_eq!(
+        after.state().desired.revision,
+        before.state().desired.revision
+    );
 }
 
 #[test]
@@ -1332,22 +1755,25 @@ fn fix1_restore_preflights_full_selected_graph_path_and_byte_union() {
         let b = m.capture().unwrap();
         union = (b.artifacts().count(), fix1_size(&b));
     }
-    for paths in [true, false] {
+    for limits in [
+        // Both existing graphs have two distinct paths. Their union also needs a selector.
+        CaptureLimits {
+            max_paths: 4,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_paths: union.0 - 1,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_total_bytes: union.1 - 1,
+            ..LIMITS
+        },
+    ] {
         let (_f, dest) = fix1_public("target-one");
         let g = dest.try_edit().unwrap();
         let before = g.read_state(10000).unwrap();
         let inventory = g.discover_artifacts(LIMITS).unwrap();
-        let limits = if paths {
-            CaptureLimits {
-                max_paths: union.0 - 1,
-                ..LIMITS
-            }
-        } else {
-            CaptureLimits {
-                max_total_bytes: union.1 - 1,
-                ..LIMITS
-            }
-        };
         let m = Maintenance::new(&g, STORE.parse().unwrap(), limits);
         let previous = m.capture().unwrap();
         // Both input graphs fit these same limits independently; only their selected union exceeds them.
@@ -1452,6 +1878,29 @@ fn restore_replans_after_receiver_limits_tighten() {
     assert_eq!(restored.activation, Activation::Pending);
     assert!(restored.journal.is_none());
     assert_eq!(fs::read(&path).unwrap(), prepared("backup-one").1);
+
+    // Reapplying the same backup keeps the shared source graph just once.
+    let backup = Maintenance::new(&source_guard, store, narrowed)
+        .capture()
+        .unwrap();
+    let source_root = backup.state().desired.clone();
+    let current = maintenance.capture().unwrap();
+    let work = digest(&tx.inventory().unwrap());
+    let repeat = maintenance
+        .prepare_restore(lease, backup, Some(current.digest()), work, &key)
+        .unwrap();
+    let repeated = maintenance.restore(lease, &repeat).unwrap();
+    assert_eq!(
+        repeated.retained_recovery,
+        [
+            source_root,
+            restored.desired.clone(),
+            previous.state.desired.clone(),
+        ]
+    );
+    assert_eq!(repeated.last_known_good, previous.state.last_known_good);
+    assert_eq!(repeated.activation, Activation::Pending);
+    assert_ne!(repeated.desired.revision, restored.desired.revision);
 }
 
 #[test]
@@ -1749,6 +2198,43 @@ fn fix3_request(fixture: &Fixture) -> Value {
 }
 
 #[test]
+fn completed_rotation_returns_the_new_selector_and_preserves_its_receipt_on_stale_gc() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "completed_rotation_returns_the_new_selector_and_preserves_its_receipt_on_stale_gc"
+    )) {
+        return;
+    }
+    let (fixture, store) = fix1_private();
+    drop(store);
+    let mut request = fix3_request(&fixture);
+    let before = command(1, &request, None).unwrap()["state_sha256"].clone();
+    request["expected_state_sha256"] = before.clone();
+    request["write_key_id"] = json!("example");
+    request["new_key_id"] = json!("alternate");
+    let result = command(5, &request, None).unwrap();
+    let inspected = command(1, &request, None).unwrap();
+    assert_eq!(result["status"], "complete");
+    assert_ne!(result["state_sha256"], before);
+    for field in ["state_sha256", "required_key_ids", "artifacts"] {
+        assert_eq!(result[field], inspected[field]);
+    }
+    assert!(
+        result["required_key_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("alternate"))
+    );
+    let receipt = fs::read(fixture.0.join("maintenance.json")).unwrap();
+    assert_eq!(command(2, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(command(5, &request, None).unwrap(), result);
+    assert_eq!(
+        fs::read(fixture.0.join("maintenance.json")).unwrap(),
+        receipt
+    );
+}
+
+#[test]
 fn fix3_rotation_resumes_exact_sealed_versions_after_owner_is_dropped() {
     if fix1_keys(
         "configuration_transaction::tests::private::maintenance::fix3_rotation_resumes_exact_sealed_versions_after_owner_is_dropped",
@@ -1788,6 +2274,66 @@ fn fix3_rotation_resumes_exact_sealed_versions_after_owner_is_dropped() {
             .collect()
     };
     assert_eq!(installed.len(), 2);
+    let selector = fs::read(fixture.0.join("state.json")).unwrap();
+    let receipt = fs::read(fixture.0.join("maintenance.json")).unwrap();
+
+    let record: Value = serde_json::from_slice(&receipt).unwrap();
+    let frozen = &record["pending"]["rotate"]["ciphertext"][0];
+    let path = frozen["path"].as_str().unwrap();
+    let scope = path.rsplit_once('/').unwrap().0;
+    let original_path = original
+        .iter()
+        .find(|p| {
+            p.rsplit_once('/')
+                .is_some_and(|(parent, _)| parent == scope)
+        })
+        .unwrap();
+    let mut envelope: Value = serde_json::from_str(frozen["bytes"].as_str().unwrap()).unwrap();
+    envelope["future_metadata"] = json!(true);
+    for replacement in [
+        json!({
+            "path": original_path,
+            "bytes": fs::read_to_string(fixture.0.join(original_path)).unwrap(),
+        }),
+        json!({"path": path, "bytes": envelope.to_string()}),
+    ] {
+        let mut changed = record.clone();
+        changed["pending"]["rotate"]["ciphertext"][0] = replacement;
+        let changed = serialize_receipt_fixture(&changed).unwrap();
+        fixture.put("maintenance.json", &changed);
+        assert_eq!(
+            command(5, &request, None),
+            Err(MaintenanceError::InvalidGraph)
+        );
+        assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+        assert_eq!(
+            fs::read(fixture.0.join("maintenance.json")).unwrap(),
+            changed
+        );
+        for (path, bytes) in &installed {
+            assert_eq!(fs::read(fixture.0.join(path)).unwrap(), *bytes);
+        }
+    }
+    fixture.put("maintenance.json", &receipt);
+
+    let ports = fixture.0.join("working/ports");
+    fs::DirBuilder::new().mode(0o700).create(&ports).unwrap();
+    assert_eq!(
+        command(5, &request, None),
+        Err(MaintenanceError::Conflict),
+        "retry must use the directory inventory it reserved with the ciphertext"
+    );
+    assert!(ports.is_dir());
+    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+    assert_eq!(
+        fs::read(fixture.0.join("maintenance.json")).unwrap(),
+        receipt
+    );
+    for (path, bytes) in &installed {
+        assert_eq!(fs::read(fixture.0.join(path)).unwrap(), *bytes);
+    }
+    fs::remove_dir(&ports).unwrap();
+
     command(5, &request, None).unwrap();
     let owner = WorkingFiles::open(&fixture.0).unwrap();
     let selected = fix1_capture(&owner);
@@ -1912,6 +2458,57 @@ fn bounded_retain_preserves_an_interrupted_multi_root_rotation() {
         assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
         assert_eq!(fs::read(&selector_path).unwrap(), selector);
     }
+    let record_scope = |blob: &Value| {
+        blob["path"]
+            .as_str()
+            .unwrap()
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let scope = record_scope(&sealed[0]);
+    let another_version = sealed
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, blob)| record_scope(blob) == scope)
+        .map(|(index, _)| index)
+        .unwrap();
+    let mut versions = record.clone();
+    versions["pending"]["rotate"]["ciphertext"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, another_version);
+
+    let previous_path = "manifests/recovery-a.json";
+    let history_position = rotation["manifests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|blob| {
+            let manifest: Value = serde_json::from_str(blob["bytes"].as_str().unwrap()).unwrap();
+            manifest["revision"] == "recovery-a"
+        })
+        .unwrap();
+    let mut history = record.clone();
+    history["pending"]["rotate"]["manifests"][history_position] = json!({
+        "path": previous_path,
+        "bytes": fs::read_to_string(fixture.0.join(previous_path)).unwrap()
+    });
+
+    for (changed, error) in [
+        (versions, MaintenanceError::InvalidGraph),
+        (history, MaintenanceError::Conflict),
+    ] {
+        let changed = serialize_receipt_fixture(&changed).unwrap();
+        fixture.put("maintenance.json", &changed);
+        assert_eq!(command(5, &request, None), Err(error));
+        assert_eq!(fs::read(&receipt_path).unwrap(), changed);
+        assert_eq!(fs::read(&selector_path).unwrap(), selector);
+    }
+    fixture.put("maintenance.json", &receipt);
+
     let result = command(5, &request, None).unwrap();
     assert_eq!(result["status"], "complete");
     assert_eq!(command(5, &request, None).unwrap(), result);
@@ -1982,6 +2579,48 @@ fn gc_resumes_between_removing_a_forgotten_credential_leaf_and_its_index() {
         assert!(command(2, &request, Some(&fail)).is_err());
         assert!(!fixture.0.join(removed).exists());
         assert!(fixture.0.join(parent).is_file());
+        if removed == &leaf {
+            {
+                let owner = WorkingFiles::open(&fixture.0).unwrap();
+                let lease = owner.try_writer_lease().unwrap();
+                let guard = owner.try_edit().unwrap();
+                let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), LIMITS);
+                assert_eq!(
+                    maintenance.plan_gc(&lease).err(),
+                    Some(MaintenanceError::SecretsUnavailable)
+                );
+            }
+
+            // The missing leaf requires the archived envelope's exact bytes.
+            let receipt = fs::read(fixture.0.join("maintenance.json")).unwrap();
+            let mut edited: Value = serde_json::from_slice(&receipt).unwrap();
+            let witness = edited["pending"]["gc"]["registered"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|artifact| artifact["path"].as_str() == Some(leaf.as_str()))
+                .unwrap();
+            let mut bytes = witness["bytes"].as_str().unwrap().to_owned();
+            bytes.push('\n');
+            witness["bytes"] = Value::String(bytes);
+            let edited = serialize_receipt_fixture(&edited).unwrap();
+            fixture.put("maintenance.json", &edited);
+            assert_eq!(
+                command(1, &fix3_request(&fixture), None).unwrap()["maintenance"]["status"],
+                "pending"
+            );
+            assert_eq!(
+                command(2, &request, None),
+                Err(MaintenanceError::SecretsUnavailable)
+            );
+            assert_eq!(
+                fs::read(fixture.0.join("maintenance.json")).unwrap(),
+                edited
+            );
+            assert!(fixture.0.join(parent).is_file());
+            assert!(!fixture.0.join(removed).exists());
+            fixture.put("maintenance.json", &receipt);
+        }
     }
     let completed = command(2, &request, None).unwrap();
     assert!(!fixture.0.join(manifest).exists());
@@ -2083,6 +2722,20 @@ fn gc_retry_during_a_pending_save_checks_survivors_and_working_state() {
 #[test]
 fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
     let (fixture, store) = fix1_public("gc-selected");
+    let state_path = fixture.0.join("state.json");
+    let approved = fs::read(&state_path).unwrap();
+    let prior_recovery = {
+        let guard = store.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        tx.record_activation(&tx.inspect().unwrap(), Activation::RecoveryRequired)
+            .unwrap();
+        let recovery = fs::read(&state_path).unwrap();
+        tx.record_activation(&tx.inspect().unwrap(), Activation::Confirmed)
+            .unwrap();
+        assert_ne!(recovery, approved);
+        assert_eq!(fs::read(&state_path).unwrap(), approved);
+        recovery
+    };
     let survivor = format!("objects/{SITE}/unregistered.json");
     fixture.put(&survivor, b"unregistered survivor");
     let registered_paths = {
@@ -2100,6 +2753,14 @@ fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
     drop(store);
     let mut request = fix3_request(&fixture);
     request["expected_state_sha256"] = command(1, &request, None).unwrap()["state_sha256"].clone();
+    let (archive, archive_owner) = Fixture::new();
+    drop(archive_owner);
+    let backup_to = |source: &Fixture, destination: &Fixture| {
+        let mut request = fix3_request(source);
+        request["other_root"] = json!(destination.0);
+        command(3, &request, None)
+    };
+    backup_to(&fixture, &archive).unwrap();
     let fail = |point| {
         if point == Boundary::Garbage && !fixture.0.join(orphan_manifest).exists() {
             Err(TransactionError::StorageFault)
@@ -2110,6 +2771,59 @@ fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
     assert!(command(2, &request, Some(&fail)).is_err());
     assert!(!fixture.0.join(orphan_manifest).exists());
     let receipt = fs::read(fixture.0.join("maintenance.json")).unwrap();
+    // A matching public backup cannot republish the selected graph during pending collection.
+    assert_eq!(
+        backup_to(&archive, &fixture),
+        Err(MaintenanceError::Conflict)
+    );
+
+    // A partial archive copy restores only its manifest, which names a different
+    // version of the metadata bytes at the same immutable object path.
+    let (manifest, _) = prepared("gc-orphan");
+    let (_, different_bytes) = prepared("other-archived-name");
+    let alternate = PublicManifest::new(
+        manifest.id().clone(),
+        manifest.revision().clone(),
+        manifest.registry().site_id(),
+        &[],
+        [(
+            manifest.registry().bindings().next().unwrap(),
+            Some(ObjectReference::new(
+                "gc-orphan".parse().unwrap(),
+                hash(&different_bytes),
+            )),
+        )],
+    )
+    .unwrap()
+    .encode();
+    fixture.put(orphan_manifest, &alternate);
+    assert!(!fixture.0.join(&orphan_object).exists());
+    assert_eq!(
+        command(2, &request, None),
+        Err(MaintenanceError::InvalidGraph)
+    );
+    assert_eq!(
+        fs::read(fixture.0.join(orphan_manifest)).unwrap(),
+        alternate
+    );
+    assert_eq!(
+        fs::read(fixture.0.join("maintenance.json")).unwrap(),
+        receipt
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), approved);
+    fs::remove_file(fixture.0.join(orphan_manifest)).unwrap();
+    fixture.put("state.json", &prior_recovery);
+    assert_eq!(command(2, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(fs::read(&state_path).unwrap(), prior_recovery);
+    assert_eq!(
+        fs::read(fixture.0.join("maintenance.json")).unwrap(),
+        receipt
+    );
+    assert_eq!(
+        fs::read(fixture.0.join(&survivor)).unwrap(),
+        b"unregistered survivor"
+    );
+    fixture.put("state.json", &approved);
     let added = format!("objects/{SITE}/added.json");
     fixture.put(&added, b"new after interruption");
     assert_eq!(command(2, &request, None), Err(MaintenanceError::Conflict));
@@ -2125,6 +2839,33 @@ fn fix3_gc_resumes_original_registered_candidates_after_owner_is_dropped() {
         receipt
     );
     fixture.put(&survivor, b"unregistered survivor");
+    // A public working directory may appear before the initial comparison or
+    // after that comparison, while the original pending plan is reconstructed.
+    let ports = fixture.0.join("working/ports");
+    for (inspection, error) in [
+        (1, MaintenanceError::ExternalEdit),
+        (2, MaintenanceError::Conflict),
+    ] {
+        let seen = std::cell::Cell::new(0);
+        let edit = |point| {
+            if point == Boundary::MaintenanceWorkingInspected {
+                seen.set(seen.get() + 1);
+                if seen.get() == inspection {
+                    fs::DirBuilder::new().mode(0o700).create(&ports).unwrap();
+                }
+            }
+            Ok(())
+        };
+        assert_eq!(command(2, &request, Some(&edit)), Err(error));
+        assert_eq!(seen.get(), inspection);
+        assert!(ports.is_dir());
+        assert_eq!(fs::read(&state_path).unwrap(), approved);
+        assert_eq!(
+            fs::read(fixture.0.join("maintenance.json")).unwrap(),
+            receipt
+        );
+        fs::remove_dir(&ports).unwrap();
+    }
     let resumed = command(2, &request, None).unwrap();
     assert_eq!(
         resumed["removed"],
@@ -2207,11 +2948,7 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
     // A restart must use a receipt that still describes its own published
     // selector, immutable artifacts, and working-tree transition.
     let different_digest = "fe".repeat(32);
-    let reject = |pointer: &str, replacement: Value, context: &str| {
-        let mut edited = good.clone();
-        let field = edited.pointer_mut(pointer).unwrap();
-        assert_ne!(*field, replacement, "the fixture must change {context}");
-        *field = replacement;
+    let reject = |edited: Value, context: &str| {
         let edited = serialize_receipt_fixture(&edited).expect("well-formed pending record");
         dest.put("maintenance.json", &edited);
         assert_eq!(
@@ -2222,6 +2959,13 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
         assert!(command(4, &request, None).is_err(), "{context}");
         assert_eq!(fs::read(dest.0.join("state.json")).unwrap(), state_bytes);
         assert_eq!(fs::read(&record_path).unwrap(), edited);
+    };
+    let reject_field = |pointer: &str, replacement: Value, context: &str| {
+        let mut edited = good.clone();
+        let field = edited.pointer_mut(pointer).unwrap();
+        assert_ne!(*field, replacement, "the fixture must change {context}");
+        *field = replacement;
+        reject(edited, context);
     };
     for (pointer, replacement) in [
         (
@@ -2242,7 +2986,7 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
         ),
         ("/pending/restore/target_working/directories", json!([])),
     ] {
-        reject(pointer, replacement, pointer);
+        reject_field(pointer, replacement, pointer);
     }
 
     let embedded = |pointer: &str| -> Value {
@@ -2269,7 +3013,7 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
         let mut document = embedded(pointer);
         assert_ne!(document[key], replacement);
         document[key] = replacement;
-        reject(
+        reject_field(
             pointer,
             json!(document.to_string()),
             &format!("{pointer}/{key}"),
@@ -2278,8 +3022,48 @@ fn fix3_restore_resumes_the_published_revision_after_owner_is_dropped() {
     // Even a semantically identical export has different immutable bytes.
     for pointer in [journal, manifest] {
         let bytes = serde_json::to_string_pretty(&embedded(pointer)).unwrap();
-        reject(pointer, json!(bytes), &format!("{pointer} formatting"));
+        reject_field(pointer, json!(bytes), &format!("{pointer} formatting"));
     }
+
+    // A matching digest still requires the embedded documents to agree on identity.
+    let sha256 = |bytes: &str| {
+        Value::String(
+            hash(bytes.as_bytes())
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    };
+    for (manifest_field, context) in [
+        (None, "journal desired revision"),
+        (Some("id"), "manifest identity"),
+        (Some("revision"), "manifest revision"),
+    ] {
+        let mut edited = good.clone();
+        let mut pending = embedded(pending_document);
+        let mut journal_document = embedded(journal);
+        if let Some(field) = manifest_field {
+            let mut manifest_document = embedded(manifest);
+            manifest_document[field] = json!("different-revision");
+            let bytes = manifest_document.to_string();
+            let digest = sha256(&bytes);
+            *edited.pointer_mut(manifest).unwrap() = Value::String(bytes);
+            let mut final_state = embedded("/final_state");
+            for document in [&mut final_state, &mut pending, &mut journal_document] {
+                document["desired"]["sha256"] = digest.clone();
+            }
+            edited["final_state"] = Value::String(final_state.to_string());
+        } else {
+            journal_document["desired"]["revision"] = json!("different-revision");
+        }
+        let bytes = journal_document.to_string();
+        pending["publication_journal"]["sha256"] = sha256(&bytes);
+        *edited.pointer_mut(journal).unwrap() = Value::String(bytes);
+        *edited.pointer_mut(pending_document).unwrap() = Value::String(pending.to_string());
+        reject(edited, context);
+    }
+
     dest.put("maintenance.json", &good_bytes);
 
     let resumed = command(4, &request, None);
@@ -2366,6 +3150,31 @@ fn inspect_keeps_pending_retain_identifiable_when_store_files_are_unavailable() 
             assert_eq!(inspect().unwrap(), baseline);
         }
     }
+    let metadata = "working/site/metadata.json";
+    let original = fs::read(fixture.0.join(metadata)).unwrap();
+    let (_, edited) = prepared("offline-name");
+    let pending = inspect().unwrap();
+    fixture.put(metadata, &edited);
+    assert_eq!(
+        command(6, &request, None),
+        Err(MaintenanceError::ExternalEdit)
+    );
+    assert_eq!(fs::read(fixture.0.join(metadata)).unwrap(), edited);
+    fixture.put(metadata, &original);
+    assert_eq!(inspect().unwrap(), pending);
+
+    // An empty directory changes the reserved inventory but leaves the file digest intact.
+    let ports = fixture.0.join("working/ports");
+    fs::DirBuilder::new().mode(0o700).create(&ports).unwrap();
+    assert_eq!(
+        inspect().unwrap()["working_sha256"],
+        pending["working_sha256"]
+    );
+    assert_eq!(command(6, &request, None), Err(MaintenanceError::Conflict));
+    assert!(ports.is_dir());
+    fs::remove_dir(&ports).unwrap();
+    assert_eq!(inspect().unwrap(), pending);
+
     let retained = command(6, &request, None).unwrap();
     let completed = inspect().unwrap();
     assert_eq!(completed["maintenance"]["status"], "completed");
@@ -2423,6 +3232,37 @@ fn retain_resumes_before_pin_selection() {
     assert_eq!(completed["maintenance"]["status"], "completed");
     assert_eq!(completed["state_sha256"], resumed["state_sha256"]);
     assert_eq!(command(6, &request, None).unwrap(), resumed);
+    // Both operations must still own their original selection after an intent-only crash.
+    let mut rotate = fix3_request(&fixture);
+    rotate["write_key_id"] = json!("example");
+    rotate["new_key_id"] = json!("alternate");
+    let mut forget = fix3_request(&fixture);
+    forget["write_key_id"] = json!("alternate");
+    forget["retained_recovery"] = json!([]);
+    for (operation, mut next) in [(5, rotate), (6, forget)] {
+        let inspect = command(1, &next, None).unwrap();
+        next["expected_state_sha256"] = inspect["state_sha256"].clone();
+        let selected_path = fixture.0.join("state.json");
+        let intent_path = fixture.0.join("maintenance.json");
+        let approved = fs::read(&selected_path).unwrap();
+        assert_ne!(approved, state);
+        assert_eq!(
+            command(operation, &next, Some(&fail)),
+            Err(MaintenanceError::DurabilityUnknown)
+        );
+        let intent = fs::read(&intent_path).unwrap();
+        fixture.put("state.json", &state);
+        assert_eq!(
+            command(operation, &next, None),
+            Err(MaintenanceError::Conflict)
+        );
+        assert_eq!(fs::read(&selected_path).unwrap(), state);
+        assert_eq!(fs::read(&intent_path).unwrap(), intent);
+        fixture.put("state.json", &approved);
+        let completed = command(operation, &next, None).unwrap();
+        assert_eq!(command(operation, &next, None).unwrap(), completed);
+    }
+    assert!(capture().state().retained_recovery.is_empty());
 }
 
 #[test]
@@ -2433,6 +3273,9 @@ fn fix3_retain_resumes_its_own_visible_pin_selection() {
         return;
     }
     let (fixture, request, _) = fix3_retain_request();
+    let mut repeated = request.clone();
+    let pin = request["retained_recovery"][0].clone();
+    repeated["retained_recovery"] = json!([pin, pin]);
     let fail = |point| {
         if point == Boundary::FinalSync {
             Err(TransactionError::StorageFault)
@@ -2441,7 +3284,7 @@ fn fix3_retain_resumes_its_own_visible_pin_selection() {
         }
     };
     assert_eq!(
-        command(6, &request, Some(&fail)),
+        command(6, &repeated, Some(&fail)),
         Err(MaintenanceError::DurabilityUnknown)
     );
     let observed = command(1, &fix3_request(&fixture), None).unwrap()["state_sha256"].clone();
@@ -2450,11 +3293,71 @@ fn fix3_retain_resumes_its_own_visible_pin_selection() {
         resumed.is_ok(),
         "fresh retain rejected its own already-visible pin selection"
     );
-    assert_eq!(resumed.unwrap()["state_sha256"], observed);
+    let resumed = resumed.unwrap();
+    assert_eq!(resumed["state_sha256"], observed);
+    assert_eq!(command(6, &repeated, None).unwrap(), resumed);
+}
+
+#[test]
+fn retain_rechecks_a_completed_receipt_that_becomes_visible() {
+    use std::os::unix::fs::MetadataExt;
+
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "retain_rechecks_a_completed_receipt_that_becomes_visible"
+    )) {
+        return;
+    }
+    let (fixture, mut request, _) = fix3_retain_request();
+    request["retained_recovery"] = json!([]);
+    let state_path = fixture.0.join("state.json");
+    let working_path = fixture.0.join("working/site/metadata.json");
+    let receipt_path = fixture.0.join("maintenance.json");
+    let parked_path = fixture.0.join("parked-receipt.json");
+    let selected = fs::read(&state_path).unwrap();
+    let working = fs::read(&working_path).unwrap();
+    let completed = command(6, &request, None).unwrap();
+    assert_eq!(fs::read(&state_path).unwrap(), selected);
+    let receipt = fs::read(&receipt_path).unwrap();
+    let inode = fs::metadata(&receipt_path).unwrap().ino();
+
+    // The initial replay lookup misses the receipt. The guarded reservation
+    // must honor the same completed request once its original receipt returns.
+    fs::rename(&receipt_path, &parked_path).unwrap();
+    let restored = std::cell::Cell::new(false);
+    let restore_receipt = |point| {
+        if point == Boundary::MaintenanceWorkingInspected && !restored.replace(true) {
+            fs::rename(&parked_path, &receipt_path).unwrap();
+        }
+        Ok(())
+    };
+    assert_eq!(command(6, &request, Some(&restore_receipt)), Ok(completed));
+    assert!(restored.get());
+    assert_eq!(fs::read(&state_path).unwrap(), selected);
+    assert_eq!(fs::read(&working_path).unwrap(), working);
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
+    assert_eq!(fs::metadata(&receipt_path).unwrap().ino(), inode);
 }
 
 #[test]
 fn fix3_reservation_fsync_conflict_and_completion_receipt_survive_reopen() {
+    // A parallel sibling's fork can retain our flock between parent close and child exec.
+    const CHILD: &str = "RPTADV_TEST_ISOLATED_RESERVATION_REOPEN";
+    const TEST: &str = "configuration_transaction::tests::private::maintenance::fix3_reservation_fsync_conflict_and_completion_receipt_survive_reopen";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && report.contains("1 passed"),
+            "{report}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let (f, store) = fix1_public("selected");
     {
         let g = store.try_edit().unwrap();
@@ -2708,6 +3611,27 @@ fn fix3_restore_source_is_required_only_before_original_selector_publication() {
         };
         assert!(command(4, &req, Some(&fault)).is_err(), "{boundary:?}");
         let pending = fs::read(dst.0.join("maintenance.json")).unwrap();
+        if boundary == Boundary::IntentBarrier {
+            let owner = WorkingFiles::open(&dst.0).unwrap();
+            let guard = owner.try_edit().unwrap();
+            let store = STORE.parse().unwrap();
+            for (limits, expected) in [
+                (
+                    CaptureLimits {
+                        max_paths: 0,
+                        ..LIMITS
+                    },
+                    TransactionError::StorageFault,
+                ),
+                (LIMITS, TransactionError::Conflict),
+            ] {
+                assert_eq!(
+                    Transaction::new(&guard, limits).ordinary_writer_admission(store),
+                    Err(expected)
+                );
+                assert_eq!(fs::read(dst.0.join("maintenance.json")).unwrap(), pending);
+            }
+        }
         assert_eq!(
             command(1, &req, None).unwrap()["maintenance"]["status"],
             "pending"
@@ -2779,6 +3703,15 @@ fn interrupted_restore_rejects_a_replaced_backup_and_keeps_the_confirmed_revisio
 
     interrupt(Boundary::Manifest);
     let receipt = read("maintenance.json");
+    {
+        let destination_store = WorkingFiles::open(&destination.0).unwrap();
+        let _editing = destination_store.try_edit().unwrap();
+        assert_eq!(command(4, &request, None), Err(MaintenanceError::Conflict));
+        assert!(destination_store.try_writer_lease().is_ok());
+        assert_eq!(read("maintenance.json"), receipt);
+        assert_eq!(read("state.json"), selector);
+        assert_eq!(read("working/site/metadata.json"), working);
+    }
     assert_eq!(read("state.json"), selector);
     assert_eq!(
         command(1, &request, None).unwrap()["maintenance"]["status"],
@@ -2863,6 +3796,23 @@ fn interrupted_restore_rejects_a_replaced_backup_and_keeps_the_confirmed_revisio
     assert_eq!(read("state.json"), completed);
     assert_eq!(read("maintenance.json"), complete_receipt);
 
+    // An editor can save working JSON while the completed restore is being checked.
+    let save_during_inspection = |point| {
+        if point == Boundary::MaintenanceWorkingInspected {
+            destination.put(metadata, &edited);
+        }
+        Ok(())
+    };
+    assert_eq!(
+        command(4, &request, Some(&save_during_inspection)),
+        Err(MaintenanceError::Conflict)
+    );
+    assert_eq!(read(metadata), edited);
+    assert_eq!(read("state.json"), completed);
+    assert_eq!(read("maintenance.json"), complete_receipt);
+    destination.put(metadata, &restored_working);
+    assert_eq!(command(4, &request, None).unwrap(), complete);
+
     {
         let owner = WorkingFiles::open(&destination.0).unwrap();
         let guard = owner.try_edit().unwrap();
@@ -2934,6 +3884,151 @@ fn fix3_rotation_pointer_recovery_reauthenticates_delivered_keys() {
 fn fix4_restore_request(source: &Fixture, destination: &std::path::Path) -> Value {
     json!({"store_root":destination, "store_uuid":STORE, "other_root":source.0,
         "expected_state_sha256":null, "working_sha256":"empty", "write_key_id":"example"})
+}
+
+#[test]
+fn restore_rejects_a_replayed_journal_colliding_with_its_source() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "restore_rejects_a_replayed_journal_colliding_with_its_source"
+    )) {
+        return;
+    }
+    let (source, owner) = fix1_public("restore-source");
+    let journal = {
+        let guard = owner.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        commit_account(&tx, "source-pending", None, &[]).unwrap();
+        tx.inspect().unwrap().journal.unwrap()
+    };
+    drop(owner);
+    let source_selector = fs::read(source.0.join("state.json")).unwrap();
+    let (destination, owner) = Fixture::new();
+    drop(owner);
+    let request = fix4_restore_request(&source, &destination.0);
+    let stop = |point| {
+        if point == Boundary::IntentRename {
+            Err(TransactionError::DurabilityUnknown)
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(
+        command(4, &request, Some(&stop)),
+        Err(MaintenanceError::DurabilityUnknown)
+    );
+    let receipt_path = destination.0.join("maintenance.json");
+    let original = fs::read(&receipt_path).unwrap();
+    let mut record: Value = serde_json::from_slice(&original).unwrap();
+    let work = &mut record["pending"]["restore"];
+    let mut frozen: Value =
+        serde_json::from_str(work["journal"]["bytes"].as_str().unwrap()).unwrap();
+    let mut selected: Value =
+        serde_json::from_str(work["pending_state"].as_str().unwrap()).unwrap();
+    let id = journal.id.to_string();
+    frozen["id"] = json!(id);
+    let bytes = frozen.to_string();
+    let sha256: String = hash(bytes.as_bytes())
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    selected["publication_journal"] = json!({"id": id, "sha256": sha256});
+    work["journal"] = json!({"path": format!("journals/{id}.json"), "bytes": bytes});
+    work["pending_state"] = Value::String(selected.to_string());
+    let changed = serialize_receipt_fixture(&record).unwrap();
+    destination.put("maintenance.json", &changed);
+    assert_eq!(
+        command(1, &fix3_request(&destination), None).unwrap()["maintenance"]["status"],
+        "pending"
+    );
+
+    assert_eq!(command(4, &request, None), Err(MaintenanceError::Conflict));
+    assert_eq!(fs::read(&receipt_path).unwrap(), changed);
+    assert_eq!(
+        fs::read(source.0.join("state.json")).unwrap(),
+        source_selector
+    );
+    {
+        let owner = WorkingFiles::open(&destination.0).unwrap();
+        let guard = owner.try_edit().unwrap();
+        assert!(guard.read_state(LIMITS.max_file_bytes).unwrap().is_none());
+        assert!(guard.discover_artifacts(LIMITS).unwrap().is_empty());
+    }
+    destination.put("maintenance.json", &original);
+    assert_eq!(command(4, &request, None).unwrap()["status"], "complete");
+}
+
+#[test]
+fn initializer_preserves_an_interrupted_restore_into_an_unselected_store() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "initializer_preserves_an_interrupted_restore_into_an_unselected_store"
+    )) {
+        return;
+    }
+    let (source, owner) = fix1_public("backup-site");
+    let selected_backup = fix1_capture(&owner).state().desired.clone();
+    drop(owner);
+    let restored = fs::read(source.0.join("working/site/metadata.json")).unwrap();
+
+    for has_draft in [false, true] {
+        let (dest, owner) = Fixture::new();
+        let working = dest.0.join("working/site/metadata.json");
+        let mut request = fix4_restore_request(&source, &dest.0);
+        let draft = has_draft.then(|| prepared("operator-draft").1);
+        if let Some(bytes) = &draft {
+            dest.put("working/site/metadata.json", bytes);
+            let guard = owner.try_edit().unwrap();
+            let snapshot = Transaction::new(&guard, LIMITS).inventory().unwrap();
+            request["working_sha256"] = json!(
+                digest(&snapshot)
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+        }
+        drop(owner);
+
+        let interrupted = |point| {
+            if point == Boundary::Pointer {
+                Err(TransactionError::DurabilityUnknown)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            command(4, &request, Some(&interrupted)),
+            Err(MaintenanceError::DurabilityUnknown)
+        );
+        let state = dest.0.join("state.json");
+        let selector = fs::read(&state).unwrap();
+        let selected = StatePointer::decode(&selector).unwrap().value;
+        assert!(selected.journal.is_some() && selected.last_known_good.is_none());
+        assert!(selected.retained_recovery.contains(&selected_backup));
+        let reservation = fs::read(dest.0.join("maintenance.json")).unwrap();
+
+        let init = json!({"store_root":dest.0, "store_uuid":STORE, "write_key_id":"example"});
+        assert_eq!(command(7, &init, None), Err(MaintenanceError::Conflict));
+        assert_eq!(fs::read(&state).unwrap(), selector);
+        assert_eq!(
+            fs::read(dest.0.join("maintenance.json")).unwrap(),
+            reservation
+        );
+        assert_eq!(
+            working
+                .try_exists()
+                .unwrap()
+                .then(|| fs::read(&working).unwrap()),
+            draft
+        );
+
+        let answer = command(4, &request, None).unwrap();
+        assert_eq!(answer["status"], "complete");
+        assert_eq!(answer["revision"], selected.desired.revision.as_str());
+        assert_eq!(fs::read(&working).unwrap(), restored);
+    }
 }
 
 #[test]
@@ -3036,6 +4131,62 @@ fn fix4_typed_gc_caps_record_items_before_reserving() {
 }
 
 #[test]
+fn typed_retain_caps_working_directories_before_reserving() {
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "typed_retain_caps_working_directories_before_reserving"
+    )) {
+        return;
+    }
+    let (fixture, owner) = fix1_public("bounded-retention");
+    let guard = owner.try_edit().unwrap();
+    let lease = owner.provisioning_writer_lease().unwrap();
+    let limits = CaptureLimits {
+        max_paths: 10_000,
+        max_total_bytes: 8 * 1024 * 1024,
+        ..LIMITS
+    };
+    let ports = fixture.0.join("working/ports");
+    let mut directory = fs::DirBuilder::new();
+    directory
+        .mode(0o700)
+        .recursive(true)
+        .create(&ports)
+        .unwrap();
+    let tx = Transaction::new(&guard, limits);
+    let initial = tx.inventory().unwrap().directories().unwrap().len();
+    // The typed caller may set a wider inventory bound than the receipt format.
+    let directory_count = 8193;
+    for index in 0..(directory_count - initial) {
+        directory
+            .create(ports.join(format!("42000000-0000-4000-8000-{index:012x}")))
+            .unwrap();
+    }
+    assert_eq!(
+        tx.inventory().unwrap().directories().unwrap().len(),
+        directory_count
+    );
+    let history =
+        crate::configuration_transaction::tests::maintenance::fix1_orphan(&guard, "saved-history");
+    let before = tx.inspect().unwrap();
+    assert_eq!(before.status, StartupStatus::Ready);
+    let maintenance = Maintenance::new(&guard, STORE.parse().unwrap(), limits);
+    let key = KeyId::new("example").unwrap();
+    assert_eq!(maintenance.capture().unwrap().digest(), before.digest);
+    assert_eq!(
+        maintenance.retain(lease, before.digest, &[history], &key),
+        Err(MaintenanceError::Limits)
+    );
+    assert_eq!(tx.inspect().unwrap().digest, before.digest);
+    assert!(
+        guard
+            .read_maintenance(limits.max_total_bytes)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn fix4_completed_receipts_check_their_own_request_and_selector() {
     if fix1_keys(
         "configuration_transaction::tests::private::maintenance::fix4_completed_receipts_check_their_own_request_and_selector",
@@ -3132,6 +4283,191 @@ fn init_reconciles_the_same_revision_after_the_first_pointer() {
         assert!(state.journal.is_some());
         state.desired
     };
+
+    let path = fixture.0.join("state.json");
+    let pending = fs::read(&path).unwrap();
+
+    let retired = format!("ports/{JOURNAL}");
+    let ports = fixture.0.join("working/ports");
+    let existing_ports = ports.is_dir();
+    let retired_path = fixture.0.join("working").join(&retired);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&retired_path)
+        .unwrap();
+    for (case, status) in [
+        ("prune", StartupStatus::Interrupted),
+        ("source", StartupStatus::ExternalEdit),
+        ("count", StartupStatus::ExternalEdit),
+    ] {
+        let (replacement, working, artifacts) = {
+            let owner = WorkingFiles::open(&fixture.0).unwrap();
+            let guard = owner.try_edit().unwrap();
+            let tx = Transaction::new(&guard, LIMITS);
+            let selected = tx.inspect().unwrap();
+            let mut state = selected.state;
+            let mut journal = selected.journal.unwrap();
+            journal.id = rptadv_peer_support::working_files::transaction::new_identity()
+                .unwrap()
+                .to_string()
+                .parse()
+                .unwrap();
+            match case {
+                "prune" => journal.prune_directories.push(retired.clone()),
+                "source" => journal.changes[0].source = Some(hash(&prepared("draft").1)),
+                _ => {
+                    journal.changes.pop().unwrap();
+                }
+            }
+            let bytes = journal
+                .encode(LIMITS.max_paths, LIMITS.max_path_bytes)
+                .unwrap();
+            let sha256 = guard
+                .install_journal(journal.id.uuid(), &bytes, tx.artifact_limits())
+                .unwrap();
+            state.journal = Some(JournalRef {
+                id: journal.id,
+                sha256: ContentHash::from_bytes(sha256),
+            });
+            let replacement = state.encode().unwrap();
+            guard
+                .replace_state(
+                    Some(hash(&pending).as_bytes()),
+                    &replacement,
+                    LIMITS.max_file_bytes,
+                )
+                .unwrap();
+            let observed = tx.inspect().unwrap();
+            assert_eq!(observed.status, status, "{case}");
+            assert!(observed.warnings.is_empty(), "{case}");
+            assert_eq!(
+                observed
+                    .journal
+                    .unwrap()
+                    .encode(LIMITS.max_paths, LIMITS.max_path_bytes)
+                    .unwrap(),
+                bytes,
+                "{case}"
+            );
+            (
+                replacement,
+                tx.inventory().unwrap(),
+                guard.discover_artifacts(LIMITS).unwrap(),
+            )
+        };
+        assert_eq!(
+            command(7, &request, None),
+            Err(MaintenanceError::Conflict),
+            "{case}"
+        );
+        let owner = WorkingFiles::open(&fixture.0).unwrap();
+        let guard = owner.try_edit().unwrap();
+        let actual = Transaction::new(&guard, LIMITS).inventory().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), replacement, "{case}");
+        assert_eq!(
+            guard.discover_artifacts(LIMITS).unwrap(),
+            artifacts,
+            "{case}"
+        );
+        assert!(actual.files().eq(working.files()), "{case}");
+        assert_eq!(actual.directories(), working.directories(), "{case}");
+        guard
+            .replace_state(
+                Some(hash(&replacement).as_bytes()),
+                &pending,
+                LIMITS.max_file_bytes,
+            )
+            .unwrap();
+    }
+    fs::remove_dir(retired_path).unwrap();
+    if !existing_ports {
+        fs::remove_dir(ports).unwrap();
+    }
+
+    for observed in [Activation::Pending, Activation::RecoveryRequired] {
+        let written = std::cell::Cell::new(false);
+        let change_after_clean = |point| {
+            if point == Boundary::Clean {
+                let replacement = if observed == Activation::Pending {
+                    pending.clone()
+                } else {
+                    let clean = StatePointer::decode(&fs::read(&path).unwrap())
+                        .unwrap()
+                        .value;
+                    with_observed_activation(clean, observed).encode().unwrap()
+                };
+                fixture.put("state.json", &replacement);
+                written.set(true);
+            }
+            Ok(())
+        };
+        assert_eq!(
+            command(7, &request, Some(&change_after_clean)),
+            Err(MaintenanceError::Conflict)
+        );
+        assert!(written.get());
+        let actual = StatePointer::decode(&fs::read(&path).unwrap())
+            .unwrap()
+            .value;
+        assert_eq!(actual.desired, before);
+        assert_eq!(actual.activation, observed);
+        assert_eq!(actual.journal.is_some(), observed == Activation::Pending);
+        // Resume only after the operator restores the retained first selector.
+        fixture.put("state.json", &pending);
+    }
+
+    let alternate = {
+        let owner = WorkingFiles::open(&fixture.0).unwrap();
+        let guard = owner.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        let selected = tx.inspect().unwrap();
+        let mut manifest: Value =
+            serde_json::from_slice(selected.desired.manifest_bytes()).unwrap();
+        let id = rptadv_peer_support::working_files::transaction::new_identity()
+            .unwrap()
+            .to_string();
+        manifest["id"] = json!(id);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        guard
+            .install_immutable(
+                &ImmutableTarget::manifest(&id).unwrap(),
+                &bytes,
+                tx.artifact_limits(),
+            )
+            .unwrap();
+        ManifestRef {
+            manifest: id.parse().unwrap(),
+            revision: before.revision.clone(),
+            sha256: hash(&bytes),
+        }
+    };
+    let select_alternate = |point| {
+        if point == Boundary::Clean {
+            let mut clean = StatePointer::decode(&fs::read(&path).unwrap())
+                .unwrap()
+                .value;
+            clean.desired = alternate.clone();
+            fixture.put("state.json", &clean.encode().unwrap());
+        }
+        Ok(())
+    };
+    assert_eq!(
+        command(7, &request, Some(&select_alternate)),
+        Err(MaintenanceError::Conflict)
+    );
+    {
+        let owner = WorkingFiles::open(&fixture.0).unwrap();
+        let guard = owner.try_edit().unwrap();
+        let selected = Transaction::new(&guard, LIMITS).inspect().unwrap();
+        assert_eq!(selected.state.desired, alternate);
+        assert_eq!(selected.state.activation, Activation::Pending);
+        assert_eq!(selected.status, StartupStatus::Interrupted);
+        assert!(selected.state.journal.is_none());
+        assert!(selected.state.clean_working.is_some());
+        assert_eq!(selected.state.clean_working, selected.observed_working);
+    }
+    fixture.put("state.json", &pending);
 
     let resumed = command(7, &request, None).unwrap();
     assert_eq!(resumed["revision"], before.revision.as_str());

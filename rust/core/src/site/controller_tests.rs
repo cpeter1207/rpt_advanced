@@ -134,6 +134,7 @@ fn site_reload_preserves_pulse_fan_alarm_and_measurement_state() {
     assert!(restored.alarms["high"].acknowledged);
     assert!(restored.transmit_inhibited);
     let unkeyed = BTreeMap::from([(node, false)]);
+    site.retry_actuator_delivery(ResourceKind::Sensor, "supply");
     assert!(site.advance(1200, &readings, &unkeyed).is_empty());
     site.retry_actuator_delivery(ResourceKind::Output, "relay");
     assert_eq!(

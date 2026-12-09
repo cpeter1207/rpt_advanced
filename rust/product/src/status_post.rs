@@ -128,17 +128,11 @@ impl StatusPostService {
                 .insert(station, (node.node.clone(), schedule));
             selected.push(node);
         }
-        let config = selected;
-        self.destinations.clone_from(&config);
-        if config.is_empty() {
-            if let Some(worker) = &self.worker {
-                worker.replace(self.generation, config);
-            }
-            return;
-        }
-        self.ensure_worker();
+        self.destinations.clone_from(&selected);
         if let Some(worker) = &self.worker {
-            worker.replace(self.generation, config);
+            worker.replace(self.generation, selected);
+        } else if !selected.is_empty() {
+            self.ensure_worker();
         }
     }
 

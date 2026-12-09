@@ -107,7 +107,20 @@ pub struct SiteBackends {
 unsafe impl Send for SiteBackends {}
 unsafe impl Sync for SiteBackends {}
 
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_MODULAR_DIRECTORY: std::cell::Cell<Option<&'static Path>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 impl SiteBackends {
+    /// Supply the installed-provider directory for the next modular load on this test caller.
+    #[cfg(test)]
+    pub(crate) fn fixture_modular_directory(directory: &'static Path) {
+        FIXTURE_MODULAR_DIRECTORY.set(Some(directory));
+    }
+
     /// Load the existing synthetic GPIO provider without discovering host devices.
     #[cfg(test)]
     pub(super) fn with_gpio_fixture(path: &Path) -> Result<Self, RuntimeError> {
@@ -146,11 +159,10 @@ impl SiteBackends {
         scopes: impl IntoIterator<Item = &'a ResolvedSiteSettings>,
         devices: EquipmentDevices,
     ) -> Result<Self, RuntimeError> {
-        Self::load(
-            scopes,
-            Path::new(env!("RPT_ADVANCED_LIBDIR")),
-            Some(devices),
-        )
+        let directory = Path::new(env!("RPT_ADVANCED_LIBDIR"));
+        #[cfg(test)]
+        let directory = FIXTURE_MODULAR_DIRECTORY.take().unwrap_or(directory);
+        Self::load(scopes, directory, Some(devices))
     }
 
     fn load<'a>(

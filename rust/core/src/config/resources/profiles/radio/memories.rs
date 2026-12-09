@@ -17,6 +17,18 @@ pub enum MemoryMode {
     Lsb,
 }
 
+impl MemoryMode {
+    fn read(value: &Value) -> Option<Self> {
+        Some(match value.as_str()? {
+            "FM" => Self::Fm,
+            "AM" => Self::Am,
+            "USB" => Self::Usb,
+            "LSB" => Self::Lsb,
+            _ => return None,
+        })
+    }
+}
+
 /// Tone programming retained independently from its enablement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryTone {
@@ -89,10 +101,13 @@ fn offset(v: &Value) -> Option<Value> {
 fn tone(v: &Value) -> Option<Value> {
     (500..=3000).contains(&scaled(v, 1)?).then(|| v.clone())
 }
+fn mode(v: &Value) -> Option<Value> {
+    MemoryMode::read(v).map(|_| v.clone())
+}
 const TONE: Fields = &[("enabled", Rule::Bool), ("frequency", Rule::Value(tone))];
 const MEMORY: Fields = &[
     ("frequency", Rule::Value(frequency)),
-    ("mode", Rule::Choice(&["AM", "FM", "USB", "LSB"])),
+    ("mode", Rule::Value(mode)),
     ("tx_ctcss", Rule::Object(TONE)),
     ("rx_ctcss", Rule::Object(TONE)),
     (
@@ -131,13 +146,6 @@ impl Memory {
                 tenths_hz: u16::try_from(scaled(t.get("frequency")?, 1)?).ok()?,
             })
         };
-        let mode = match row.get("mode")?.as_str()? {
-            "FM" => MemoryMode::Fm,
-            "AM" => MemoryMode::Am,
-            "USB" => MemoryMode::Usb,
-            "LSB" => MemoryMode::Lsb,
-            _ => return None,
-        };
         Some(Self {
             selector,
             receive_hz,
@@ -146,7 +154,7 @@ impl Memory {
             offset_enabled: split.get("enabled")?.as_bool()?,
             offset_minus: negative,
             offset_magnitude_hz: u64::try_from(magnitude).ok()?,
-            mode,
+            mode: MemoryMode::read(row.get("mode")?)?,
             rx_ctcss: read_tone("rx_ctcss")?,
             tx_ctcss: read_tone("tx_ctcss")?,
         })
@@ -365,7 +373,7 @@ pub(super) fn scans(
             sources
                 .into_iter()
                 .flatten()
-                .filter_map(|(row, b)| Some((row.get("timing")?.get(key)?.as_u64()?, Some(b))))
+                .filter_map(|(row, b)| Some((row.get("timing")?.get(key)?.as_u64()?, b)))
                 .collect()
         });
         let [dwell_ms, settle_ms] = super::inputs::choose_pair(
@@ -391,8 +399,11 @@ pub(super) fn scans(
                 );
             }
             (selector, members) => {
-                if let Some(partial) = partial_site_scans.as_deref_mut() {
-                    partial.insert(
+                // Incomplete port scans already continued when either required field was absent.
+                partial_site_scans
+                    .as_deref_mut()
+                    .expect("only a site scan can retain missing fields")
+                    .insert(
                         name.clone(),
                         PartialSiteScan {
                             selector: selector.map(|(s, _)| s),
@@ -403,7 +414,6 @@ pub(super) fn scans(
                             resume_delay_ms,
                         },
                     );
-                }
             }
         }
     }

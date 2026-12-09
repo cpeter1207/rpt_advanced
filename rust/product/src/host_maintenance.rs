@@ -28,6 +28,10 @@ fn request(operation: u32) -> abi::rptadv_radio_control_v1 {
     }
 }
 impl Lease {
+    pub(super) fn maintenance_blocked(&self) -> bool {
+        self.quiesced || self.quiescing || self.worker.is_none()
+    }
+
     pub(super) fn clear_manual(&mut self) -> Result<(), i32> {
         if self.maintenance.is_some() {
             self.worker
@@ -72,16 +76,16 @@ impl Host {
     }
     pub(crate) fn execute_maintenance(&mut self, grant: Arc<Grant>, action: M) -> Effect {
         let local = grant.port.to_string();
-        if !grant.valid()
-            || self
-                .runtime
-                .node(&local)
-                .and_then(|node| node.command_work())
-                .is_none_or(|w| !w.is_current() || w.id() != grant.generation)
-        {
+        if !self.modular_revision_matches(&grant.revision) || !grant.valid() {
             return Effect::Rejected;
         }
-        let Some((_, owner)) = self.leases.iter().rev().find(|(name, _)| *name == local) else {
+        let Some((_, owner)) = self
+            .runtime
+            .node(&local)
+            .and_then(|node| node.command_work())
+            .filter(|work| work.id() == grant.generation)
+            .and_then(|_| self.leases.iter().rev().find(|(name, _)| *name == local))
+        else {
             return Effect::Rejected;
         };
         let mut lease = owner.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,7 +93,7 @@ impl Host {
         if lease.binding.preview.occupied() {
             return Effect::Rejected;
         }
-        if lease.quiesced || lease.quiescing || lease.worker.is_none() {
+        if lease.maintenance_blocked() {
             return Effect::Rejected;
         }
         if let Some(old) = &lease.maintenance
@@ -98,14 +102,9 @@ impl Host {
         {
             return Effect::Rejected;
         }
-        if !grant.valid()
-            || !self.modular_revision_matches(&grant.revision)
-            || self
-                .runtime
-                .node(&local)
-                .and_then(|node| node.command_work())
-                .is_none_or(|w| !w.is_current() || w.id() != grant.generation)
-        {
+        // This control turn retains the port owner and revision. A provider
+        // callback can still revoke the grant or close the configuration gate.
+        if !grant.valid() {
             return Effect::Rejected;
         }
         let mut req = request(2);

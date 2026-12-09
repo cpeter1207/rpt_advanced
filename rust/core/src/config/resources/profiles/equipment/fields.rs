@@ -65,10 +65,32 @@ fn temperature_curve(v: &Value) -> Option<Value> {
     ))
 }
 
+use SiteBackend::{Cm119, Gpiod, Hwmon, Iio, Parallel, Serial};
+
+/// Physical channel selectors in lookup order for a normalized source type.
+pub(super) fn physical_source(name: &str) -> Option<(SiteBackend, &'static [&'static str])> {
+    Some(match name {
+        "gpiod" => (Gpiod, &["pin", "line"]),
+        "radio_interface_gpio" => (Cm119, &["pin"]),
+        "parallel" => (Parallel, &["pin"]),
+        "serial" => (Serial, &["pin"]),
+        "hwmon" => (Hwmon, &["channel"]),
+        "iio" => (Iio, &["channel"]),
+        _ => return None,
+    })
+}
+
+fn source_type(value: &Value, allowed: &[SiteBackend]) -> Option<Value> {
+    let name = value.as_str()?;
+    (name == "interface"
+        || physical_source(name).is_some_and(|(backend, _)| allowed.contains(&backend)))
+    .then(|| value.clone())
+}
+
 const INTERFACE_NODE: Rule = Rule::Value(|value| value.as_str().map(Value::from));
 
 const SENSOR_SOURCE: Fields = &[
-    ("type", Rule::Choice(&["hwmon", "iio", "interface"])),
+    ("type", Rule::Value(|v| source_type(v, &[Hwmon, Iio]))),
     ("device", Rule::Value(device)),
     ("channel", Rule::Value(device)),
     ("node", INTERFACE_NODE),
@@ -77,13 +99,7 @@ const SENSOR_SOURCE: Fields = &[
 const INPUT_SOURCE: Fields = &[
     (
         "type",
-        Rule::Choice(&[
-            "gpiod",
-            "radio_interface_gpio",
-            "parallel",
-            "serial",
-            "interface",
-        ]),
+        Rule::Value(|v| source_type(v, &[Gpiod, Cm119, Parallel, Serial])),
     ),
     ("device", Rule::Value(device)),
     ("line", Rule::Value(device)),
@@ -94,14 +110,7 @@ const INPUT_SOURCE: Fields = &[
 const OUTPUT_SOURCE: Fields = &[
     (
         "type",
-        Rule::Choice(&[
-            "hwmon",
-            "gpiod",
-            "radio_interface_gpio",
-            "parallel",
-            "serial",
-            "interface",
-        ]),
+        Rule::Value(|v| source_type(v, &[Hwmon, Gpiod, Cm119, Parallel, Serial])),
     ),
     ("device", Rule::Value(device)),
     ("line", Rule::Value(device)),

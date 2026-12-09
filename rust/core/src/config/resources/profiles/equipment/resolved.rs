@@ -58,7 +58,7 @@ impl ScopedEquipment {
             if matches!(kind, ResourceKind::Sensor | ResourceKind::Input) {
                 self.acquisition_owners
                     .get(&key)
-                    .is_some_and(|binding| binding.scope == scope)
+                    .is_some_and(|source| source.binding.scope == scope)
             } else {
                 self.effective[&key].0.scope == scope
             }
@@ -152,7 +152,31 @@ impl ScopedEquipment {
 
     /// Physical owner of an enabled sensor or input viewed in this scope.
     pub fn acquisition_owner(&self, kind: ResourceKind, key: &PortKey) -> Option<ResourceBinding> {
-        self.acquisition_owners.get(&(kind, key.clone())).copied()
+        self.acquisition_owners
+            .get(&(kind, key.clone()))
+            .map(|source| source.binding)
+    }
+
+    fn acquisitions(
+        &self,
+        kind: ResourceKind,
+    ) -> impl Iterator<Item = (&str, &AcquisitionSource)> + '_ {
+        self.acquisition_owners
+            .iter()
+            .filter(move |((member, _), _)| *member == kind)
+            .map(|((_, name), source)| (name.as_str(), source))
+    }
+
+    /// Names and physical owners of enabled sensors observed by this scope.
+    pub fn sensor_acquisitions(&self) -> impl Iterator<Item = (&str, ResourceScope)> + '_ {
+        self.acquisitions(ResourceKind::Sensor)
+            .map(|(name, source)| (name, source.binding.scope))
+    }
+
+    /// Names and physical owners of enabled inputs, with whether to invert the owner's reading.
+    pub fn input_acquisitions(&self) -> impl Iterator<Item = (&str, ResourceScope, bool)> + '_ {
+        self.acquisitions(ResourceKind::Input)
+            .map(|(name, source)| (name, source.binding.scope, source.invert_input))
     }
 
     /// Prepare one physical acquisition per owning source across the actual site and ports.
@@ -169,8 +193,8 @@ impl ScopedEquipment {
             .collect::<BTreeMap<_, _>>();
         for view in views {
             for sensor in view.settings.sensors.iter().filter(|s| s.enabled) {
-                let owner =
-                    view.acquisition_owners[&(ResourceKind::Sensor, PortKey::new(&sensor.name))];
+                let key = (ResourceKind::Sensor, PortKey::new(&sensor.name));
+                let owner = view.acquisition_owners[&key].binding;
                 let job = plan
                     .get_mut(&owner.scope)
                     .and_then(|s| {

@@ -20,6 +20,7 @@ const ADAPTATION_TAIL_SIZE: usize =
     std::mem::offset_of!(abi::rptadv_peer_source_sink_v1, source_adaptation)
         + size_of::<abi::rptadv_peer_source_adaptation_v1>();
 
+#[derive(Default)]
 pub(super) struct Phone {
     pending: Option<Event>,
     offset: usize,
@@ -29,7 +30,6 @@ pub(super) struct Phone {
     closed: bool,
 }
 
-include!("media.rs");
 struct Media {
     peer: IaxPeer,
     source: Phone,
@@ -75,14 +75,7 @@ impl Call {
         }
         let local = route.account.port_id().to_string();
         let account = route.account.account_id().to_string();
-        let mut source = Phone {
-            pending: None,
-            offset: 0,
-            acknowledged: 0,
-            host_epoch: None,
-            egress_epoch: None,
-            closed: false,
-        };
+        let mut source = Phone::default();
         let client = &owned.peer._owner.0;
         unsafe {
             client
@@ -199,18 +192,14 @@ impl Call {
     }
     pub(crate) fn deadline(&self, after: u64) -> Result<(), Error> {
         self.with(|m| {
-            if unsafe {
+            let result = unsafe {
                 m.peer
                     ._owner
                     .0
                     .executor
                     .set_deadline(m.peer.raw_handle(), after)
-            } == 0
-            {
-                Ok(())
-            } else {
-                Err(IaxError::Operation)
-            }
+            };
+            super::records::status(result).map_err(|_| IaxError::Operation)
         })
     }
     fn apply_delays(&self, delays: [u32; 3]) -> Result<(), Error> {
@@ -346,6 +335,78 @@ impl Drop for Registration {
 
 #[cfg(test)]
 impl Call {
+    pub(crate) fn test_policy_pending(&self) -> bool {
+        self.policy.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn test_change_delays(&self, delays: [u32; 3]) -> Result<(), Error> {
+        self.change_delays(delays)
+    }
+
+    pub(crate) fn test_finish_source(&self) -> Result<(), Error> {
+        self.with(|media| {
+            media.source.close();
+            // A terminal source keeps reporting final state and never reopens its encoder.
+            let mut final_status = unsafe { std::mem::zeroed() };
+            unsafe {
+                media.source.read(
+                    &mut media.peer,
+                    &mut media.samples,
+                    0,
+                    ptr::null(),
+                    &mut final_status,
+                )
+            }?;
+            assert_eq!(final_status.state, 3);
+            assert!(!media.source.encoding_ready());
+            assert_eq!(
+                media.source.retire_egress(&mut media.peer),
+                Err(IaxError::Operation)
+            );
+            assert_eq!(
+                media.source.send_prepared(&mut media.peer, &[], 0, 0, 0),
+                Err(IaxError::Operation)
+            );
+            Ok(())
+        })
+    }
+
+    pub(crate) fn test_refuse_encoder_without_egress_epoch(&self) {
+        self.media.lock().unwrap().source.egress_epoch = None;
+        let mut result: abi::rptadv_codec_encode_result_v1 = unsafe { std::mem::zeroed() };
+        result.struct_size = size_of::<abi::rptadv_codec_encode_result_v1>() as u32;
+        assert_eq!(
+            self.prepare(&[0.; 160], &mut [0; 160], 0, &mut result),
+            Err(Error::Provider)
+        );
+        assert_eq!(result.consumed_frames, 0);
+        assert!(!self.live());
+    }
+
+    pub(crate) fn test_dispatch_refuses_unavailable_owner(self: &Arc<Self>) {
+        assert_eq!(unsafe { dispatch(ptr::null_mut()) }, -1);
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _policy = self.policy.lock().unwrap();
+            panic!("simulate a policy owner unwinding");
+        }));
+        assert!(poisoned.is_err());
+        unsafe extern "C" fn unexpected_turn(_: *mut c_void) -> i32 {
+            7
+        }
+        let mut callback = Callback {
+            call: Arc::clone(self),
+            step: unexpected_turn,
+            context: ptr::null_mut(),
+        };
+        let result = unsafe { dispatch(ptr::from_mut(&mut callback).cast()) };
+        self.policy.clear_poison();
+        assert_eq!(
+            result, -1,
+            "a failed policy mailbox must not run the media turn"
+        );
+    }
+
     /// Read genuine observations only while this fixture holds the native callback turn.
     pub(crate) fn test_playout(
         &self,
@@ -376,3 +437,5 @@ impl Call {
         })
     }
 }
+
+include!("media.rs");

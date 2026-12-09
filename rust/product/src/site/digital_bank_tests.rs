@@ -236,12 +236,19 @@ fn direct_banks_apply_wiring_and_safe_levels_through_the_native_fixture() {
         )
     };
     let sound = output(SiteBackend::Cm119, "3-1", "1");
-    let incompatible = EquipmentDevice::SoundChipGpio {
-        wiring_profile: Some("nhrc".to_owned()),
-        clip_led_pin: None,
-    };
+    for profile in ["nhrc", "unrecognized-interface"] {
+        let incompatible = EquipmentDevice::SoundChipGpio {
+            wiring_profile: Some(profile.to_owned()),
+            clip_led_pin: None,
+        };
+        assert!(matches!(
+            Bank::open(&backends, std::slice::from_ref(&sound), Some(&incompatible)),
+            Err(ReadingQuality::Unavailable)
+        ));
+    }
+    let separate_gpio = output(SiteBackend::Gpiod, "/dev/gpiochip0", "1");
     assert!(matches!(
-        Bank::open(&backends, std::slice::from_ref(&sound), Some(&incompatible)),
+        Bank::open(&backends, &[separate_gpio], None),
         Err(ReadingQuality::Unavailable)
     ));
     let raw = output(SiteBackend::Parallel, "/dev/port", "2");

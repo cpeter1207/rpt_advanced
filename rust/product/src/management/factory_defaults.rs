@@ -139,6 +139,15 @@ mod tests {
         let mut id = Map::new();
         new_member(Kind::Identifier, &mut id);
         assert_eq!(id["timing"]["interval_ms"], 300_000);
+        for timing in [Value::Null, json!({"interval_ms":120_000})] {
+            let mut authored = Map::from_iter([("timing".into(), timing.clone())]);
+            new_member(Kind::Identifier, &mut authored);
+            assert_eq!(authored["timing"], timing);
+        }
+
+        let mut untargeted = Map::new();
+        new_member(Kind::Courtesy, &mut untargeted);
+        assert!(untargeted.is_empty());
         let mut tone = json!({"input":"receiver"}).as_object().unwrap().clone();
         new_member(Kind::Courtesy, &mut tone);
         assert_eq!(tone["tone"]["sequence"], "660Hz+880Hz / 150ms");

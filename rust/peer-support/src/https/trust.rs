@@ -80,12 +80,17 @@ pub(super) fn configure(
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;
+    require_disabled_ticketer(&config)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn require_disabled_ticketer(config: &ServerConfig) -> Result<(), TransportError> {
     // Rustls' server builder starts with a disabled stateless ticketer.
     if config.ticketer.enabled() {
         return Err(TransportError::Tls);
     }
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
+    Ok(())
 }
 
 impl Drop for ServerIdentity {
@@ -229,5 +234,36 @@ impl ClientCertVerifier for ServiceTrust {
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.webpki.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_identifier_rejects_out_of_policy_values() {
+        let too_long = "a".repeat(65);
+        for value in ["", too_long.as_str(), "service with spaces"] {
+            assert!(matches!(ServiceId::new(value), Err(TransportError::Policy)));
+        }
+        let allowed = "a".repeat(64);
+        assert_eq!(ServiceId::new(&allowed).unwrap().as_str(), allowed);
+    }
+
+    #[test]
+    fn management_requires_disabled_stateless_session_tickets() {
+        let mut tls =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        assert!(require_disabled_ticketer(&tls).is_ok());
+        tls.ticketer = rustls::crypto::ring::Ticketer::new().unwrap();
+        assert!(matches!(
+            require_disabled_ticketer(&tls),
+            Err(TransportError::Tls)
+        ));
     }
 }

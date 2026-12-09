@@ -8,10 +8,25 @@ use crate::{management::native::AccountCredentials, phone::accounts::MailboxChan
 use rpt_advanced_core::config::resources::{
     candidate::{ResourceId, ResourceScope},
     generation::RuntimeConfiguration,
-    profiles::credentials::CredentialSlot,
+    profiles::{PhonePatchProfileSettings, ProtocolProfile, credentials::CredentialSlot},
 };
+use rpt_advanced_core::link::{MailboxId, PhoneAccountId};
 use rpt_advanced_core::messages::PhoneAuthenticationPrompt;
 use std::num::NonZeroU64;
+
+/// Verify that the selected profile still permits this authenticated caller.
+pub(super) fn validate_phone_grammar_profile(
+    profile: &ProtocolProfile<PhonePatchProfileSettings>,
+    account: &PhoneAccountId,
+    mailbox: &MailboxId,
+) -> Result<(), RuntimeError> {
+    if profile.binding.id.to_string() != account.as_str()
+        || !profile.settings.allows_mailbox(mailbox)
+    {
+        return Err(RuntimeError::Rejected);
+    }
+    Ok(())
+}
 
 impl Host {
     /// Borrow the source of an authenticated reply that still belongs to this port.
@@ -106,7 +121,7 @@ impl Host {
             .map_err(|_| RuntimeError::Preparation)
     }
     pub(super) fn reap_abandoned_accounts(&mut self) -> Result<bool, RuntimeError> {
-        let Some(owner) = &mut self.radio_preparation.account_owner else {
+        let Some(owner) = &self.radio_preparation.account_owner else {
             return Ok(true);
         };
         if owner.key.upgrade().is_some() {
@@ -118,16 +133,17 @@ impl Host {
         if !self.echo.abandon(self.services, owner.attempt)? {
             return Ok(false);
         }
-        if owner.asl {
+        if self.asl.has_staged(owner.attempt) {
             if !self.asl.dormant(owner.attempt)
-                || !self.asl.step(self.services, owner.attempt, 4)?
+                || !self
+                    .asl
+                    .step(self.services, owner.attempt, asl::Phase::Finish)?
             {
                 return Ok(false);
             }
             self.asl.release(owner.attempt)?;
-            owner.asl = false;
         }
-        if owner.phone
+        if self.phone_accounts.has_pending(owner.attempt)
             && !self
                 .phone_accounts
                 .abandon(owner.attempt)
@@ -156,7 +172,7 @@ impl Host {
         self.recheck_phone_dials();
         // Once adoption starts, changed accounts lose ingress and command grants
         // even if a registrar remains pending or the overall transaction reverses.
-        self.reconcile_private_calls(|_, _| true);
+        self.reconcile_private_calls(None);
         result
     }
     pub(crate) fn restore_private_accounts(
@@ -167,38 +183,47 @@ impl Host {
             .restore(attempt)
             .map_err(|_| RuntimeError::Device)
     }
+    /// Finish the phone owner transition, checking retained mailboxes against
+    /// the adopted configuration. A rollback retains the prior mailbox policy.
     pub(crate) fn finish_private_accounts(
         &mut self,
         attempt: NonZeroU64,
-        mailbox_current: impl FnMut(&str, &CallerMailbox) -> bool,
+        adopted: Option<&RuntimeConfiguration>,
     ) -> Result<(), RuntimeError> {
         self.phone_accounts
             .finish(attempt)
             .map_err(|_| RuntimeError::Device)?;
-        if let Some(owner) = &mut self.radio_preparation.account_owner {
-            owner.phone = false;
-        }
-        self.reconcile_private_calls(mailbox_current);
+        self.reconcile_private_calls(adopted);
         Ok(())
     }
-    fn reconcile_private_calls(
-        &mut self,
-        mut mailbox_current: impl FnMut(&str, &CallerMailbox) -> bool,
-    ) {
+
+    fn reconcile_private_calls(&mut self, adopted: Option<&RuntimeConfiguration>) {
         let accounts = &self.phone_accounts;
         let ended = self.phone_calls.retain_current(|local, source, mailbox| {
-            accounts.admits(local, source.account(), source.account_generation())
-                && mailbox.is_none_or(|record| {
-                    let retained = record.binding.is_none_or(|binding| {
-                        local
-                            .parse::<ResourceId>()
-                            .is_ok_and(|port| accounts.admits_mailbox(port, binding))
-                    });
-                    retained && mailbox_current(local, record)
-                })
+            let Some(port) =
+                accounts.admitted_port(local, source.account(), source.account_generation())
+            else {
+                return false;
+            };
+            mailbox.is_none_or(|record| {
+                record
+                    .binding
+                    .is_none_or(|binding| accounts.admits_mailbox(port, binding))
+                    && adopted.is_none_or(|configuration| {
+                        configuration
+                            .scopes
+                            .get(&ResourceScope::Port(port))
+                            .and_then(|scope| scope.mailboxes.effective.get(record.id.as_str()))
+                            .is_some_and(|current| {
+                                Some(current.binding.id) == record.binding
+                                    && current.first_name == record.first_name
+                                    && current.callsign == record.callsign
+                            })
+                    })
+            })
         });
-        for reply in ended {
-            self.retire_phone_source(&reply);
+        for retired in ended {
+            self.retire_phone_source(retired);
         }
     }
 
@@ -214,8 +239,8 @@ impl Host {
                     source.account_generation(),
                 )
             });
-            for reply in retired {
-                self.retire_phone_source(&reply);
+            for call in retired {
+                self.retire_phone_source(call);
             }
         }
         for (local, source, reply, digit) in self.phone_calls.poll_inputs() {
@@ -280,7 +305,6 @@ impl Host {
         local: &str,
         reply: PeerReply,
         action: rpt_advanced_core::command_language::HostAction,
-        clock: RuntimeClock,
     ) -> Result<(), RuntimeError> {
         use rpt_advanced_core::{
             command_language::HostAction as H, phone_dtmf::PhoneDtmfAction as P,
@@ -291,13 +315,6 @@ impl Host {
         }
         self.authorize_phone_owner(local, source.account(), source.account_generation())?;
         match action {
-            H::PhoneRetire => self
-                .retire_phone(&source)
-                .then_some(())
-                .ok_or(RuntimeError::Rejected),
-            H::PhoneAuthenticate(number, pin) => self
-                .authenticate_phone(&source, &reply, &number, &pin, clock)
-                .map(|_| ()),
             H::PhoneGrammar(grammar) => {
                 let domain = self
                     .runtime
@@ -310,11 +327,7 @@ impl Host {
                     .phone_calls
                     .mailbox(&source, &reply)
                     .ok_or(RuntimeError::Rejected)?;
-                if profile.binding.id.to_string() != source.account().as_str()
-                    || !profile.settings.allows_mailbox(&mailbox.id)
-                {
-                    return Err(RuntimeError::Rejected);
-                }
+                validate_phone_grammar_profile(profile, source.account(), &mailbox.id)?;
                 match grammar.as_ref() {
                     P::Attach(None) => self
                         .phone_calls
@@ -542,10 +555,12 @@ impl Host {
         now_ms: u64,
         pending: &mut std::collections::BTreeSet<usize>,
     ) {
-        if let Some(node) = self.runtime.node(local)
-            && let Some(generation) = node.status(now_ms).active
-            && let Some(control) = node.adapter_control_mut(generation)
-        {
+        let control = self.runtime.node(local).and_then(|node| {
+            node.status(now_ms)
+                .active
+                .and_then(|generation| node.adapter_control_mut(generation))
+        });
+        if let Some(control) = control {
             for route in &control.phones {
                 pending.remove(&route.grant().identity());
             }
@@ -573,5 +588,25 @@ impl Host {
         self.phone_calls
             .queue_login_prompt(source, reply, stream, prompt)
             .map_err(|_| RuntimeError::Rejected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn phone_redirect_filter_keeps_pending_work_without_a_station_owner() {
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut host = crate::host::tests::host();
+        let expected = std::collections::BTreeSet::from([1]);
+        let mut pending = expected.clone();
+        host.exclude_active_phone_redirects(
+            crate::fixture::station::SECOND_LOCAL,
+            10,
+            &mut pending,
+        );
+        assert_eq!(pending, expected);
+        assert!(host.fixture_stop(20));
     }
 }

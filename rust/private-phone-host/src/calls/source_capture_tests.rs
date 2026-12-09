@@ -10,6 +10,8 @@ pub(super) struct Audio {
     pub(super) gap_offers: Option<Vec<(u64, u32)>>,
     pub(super) digits: Vec<u8>,
     pub(super) refuse_first_digit: bool,
+    pub(super) hold_digits: bool,
+    pub(super) first_held_digit: Option<(u8, u32)>,
     pub(super) concealed: usize,
     pub(super) resets: u32,
     pub(super) refuse_first_reset: bool,
@@ -61,6 +63,12 @@ unsafe extern "C" fn discontinuity(context: *mut c_void) -> i32 {
 }
 unsafe extern "C" fn digit(context: *mut c_void, symbol: u32) -> i32 {
     let capture = unsafe { &mut *context.cast::<Audio>() };
+    if capture.hold_digits {
+        capture
+            .first_held_digit
+            .get_or_insert((symbol as u8, capture.resets));
+        return 1;
+    }
     if std::mem::take(&mut capture.refuse_first_digit) {
         return 1;
     }
@@ -85,14 +93,8 @@ pub(super) fn read_with(
     sink.host_clock_epoch = call.generations().1;
     // The oldest kernel receipt can predate this dialog and its SELECT.
     // Use the same absolute monotonic clock as the production frontend.
-    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, now.as_mut_ptr()) },
-        0
-    );
-    let now = unsafe { now.assume_init() };
-    sink.reference_now_ns =
-        u64::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap();
+    sink.reference_now_ns = crate::frontend::monotonic_ns();
+    assert_ne!(sink.reference_now_ns, 0);
     sink.audio_timed = Some(audio);
     sink.gap = Some(gap);
     sink.digit = Some(digit);

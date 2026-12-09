@@ -41,6 +41,10 @@ pub(crate) struct State {
     pub(crate) no_async_thread: bool,
     pub(crate) finish_first_step_before_registration: bool,
     pub(crate) continuous_async: bool,
+    pub(crate) next_wake_pause: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     pub(crate) observe_calls: usize,
     pub(crate) echo_observation: Option<abi::rptadv_peer_observation_v1>,
     pub(crate) fail_observe: bool,
@@ -59,23 +63,25 @@ pub(crate) struct State {
     pub(crate) prepared: Vec<(Vec<u8>, u32)>,
     pub(in crate::link) prepared_frames: Vec<u32>,
     pub(crate) prepared_result: i32,
-    call_elapsed: u32,
+    pub(in crate::link) call_elapsed: u32,
     deadlines: Vec<u64>,
     source_position: u64,
     before_audio: Option<Arc<std::sync::Barrier>>,
+    retire_before_audio: Option<PeerReply>,
     source_keyed: bool,
-    source_closed: bool,
+    pub(crate) source_closed: bool,
     source_finish: bool,
     source_interleave: bool,
     source_acknowledgements: usize,
     source_completions: Vec<u32>,
-    source_credits: Vec<(u64, usize)>,
+    pub(crate) source_credits: Vec<(u64, usize)>,
+    pub(crate) retry_blocked_timed_audio: bool,
     source_text: VecDeque<(&'static [u8], &'static [u8], u32)>,
 }
 type Shared = Arc<Mutex<State>>;
 const DEFAULT_PHONE_CALL: (&[u8; 32], u64) = (b"aabbccddeeff00112233445566778899", 2);
 
-pub(super) fn five_tone(count: usize) -> Vec<f32> {
+pub(in crate::link) fn five_tone(count: usize) -> Vec<f32> {
     (0..count)
         .map(|n| {
             let phase = n as f32 * std::f32::consts::TAU / 8000.0;
@@ -86,6 +92,15 @@ pub(super) fn five_tone(count: usize) -> Vec<f32> {
 
 #[test]
 fn echo_source_never_detects_a_new_burst_before_the_previous_finite_token_retires() {
+    check_echo_source_burst(false);
+}
+
+#[test]
+fn echo_source_retries_a_new_burst_gap_after_the_previous_audio_drains() {
+    check_echo_source_burst(true);
+}
+
+fn check_echo_source_burst(with_gap: bool) {
     let (io, state) = source_peer();
     let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
         .unwrap()
@@ -121,6 +136,9 @@ fn echo_source_never_detects_a_new_burst_before_the_previous_finite_token_retire
         state
             .source_text
             .push_back((b"W1XYZ-R", b"tail chat", 123456));
+        if with_gap {
+            state.input.push_back(Input::Gap(160));
+        }
         state.input.push_back(Input::Audio(tone));
     }
     session.step(10).unwrap();
@@ -130,6 +148,12 @@ fn echo_source_never_detects_a_new_burst_before_the_previous_finite_token_retire
     assert_eq!(message.origin, origin);
     assert_eq!(&*message.body, "tail chat");
     assert_eq!(state.lock().unwrap().source_acknowledgements, 0);
+    if with_gap {
+        assert!(matches!(
+            state.lock().unwrap().input.front(),
+            Some(Input::Gap(160))
+        ));
+    }
     assert_eq!(
         state
             .lock()
@@ -338,7 +362,9 @@ fn echo_source_drains_the_finite_burst_before_unkey_without_asl_signaling() {
     assert_eq!(consumer.finite_playout(), Some(false));
     while control.event().is_some() {}
     for _ in 0..64 {
-        session.event(Event::Digit('1')).unwrap();
+        session
+            .event(ReceivedEvent::Digit('1', session.signal_receipt(0)))
+            .unwrap();
     }
     session.step(20).unwrap();
     session.step(30).unwrap();
@@ -789,7 +815,9 @@ fn echo_source_event_overflow_is_fatal_for_commands_but_drops_only_chat() {
         let (mut session, control) =
             PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
         for _ in 0..if row == 3 { 63 } else { 64 } {
-            session.event(Event::Digit('1')).unwrap();
+            session
+                .event(ReceivedEvent::Digit('1', session.signal_receipt(0)))
+                .unwrap();
         }
         let input = match row {
             0 => vec![Input::Audio(five_tone(640)), Input::Audio(vec![0.0; 640])],
@@ -1259,7 +1287,9 @@ fn remote_dtmf_actual_unkey_survives_event_backpressure_without_hangup() {
     assert!(session.inbound.signals().radio_keyed());
     while control.event().is_some() {}
     for _ in 0..64 {
-        session.event(Event::Digit('1')).unwrap();
+        session
+            .event(ReceivedEvent::Digit('1', session.signal_receipt(0)))
+            .unwrap();
     }
     state
         .lock()
@@ -1491,6 +1521,11 @@ pub(crate) fn source_peer() -> (PeerIo, Shared) {
 pub(crate) fn source_peer_on(local: &'static str) -> (PeerIo, Shared) {
     make_peer(8000, true, true, Some(local), true, None)
 }
+pub(crate) fn source_peer_with_paused_wake(local: &'static str) -> (PeerIo, Shared) {
+    make_peer_configuring_table(8000, true, true, Some(local), true, None, |table| {
+        table.peer_step_wake = Some(pausable_wake);
+    })
+}
 pub(crate) fn phone_peer() -> (PeerIo, Shared) {
     phone_peer_on("1000")
 }
@@ -1571,6 +1606,18 @@ pub(crate) fn private_phone_peer_on(local: &'static str) -> (PeerIo, Shared) {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn pending_phone_answer(local: &'static str) -> Shared {
+    Arc::new(Mutex::new(State {
+        rate: 8000,
+        capabilities: 1 | 2 | 16 | 32,
+        protocol_local: Some(local),
+        phone_call: Some(DEFAULT_PHONE_CALL),
+        ready_without_input: true,
+        ..State::default()
+    }))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn private_phone_peer_with_call(
     local: &'static str,
     call_id: &'static [u8; 32],
@@ -1585,6 +1632,45 @@ pub(crate) fn private_phone_peer_with_call(
         Some((call_id, call_generation)),
     )
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_audio_digit_modes_keep_calls_on_the_private_media_path() {
+    use crate::services::{PhoneDigits, SourceCompletion};
+
+    let mut table = peer_table(true, true, true);
+    table.phone_provider = ptr::from_ref(fixture_phone_provider()).cast();
+    let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
+    for (flag, mode) in [
+        (abi::RPTADV_PEER_PHONE_INBAND_DIGITS, PhoneDigits::InBand),
+        (
+            abi::RPTADV_PEER_PHONE_RECEIVE_ONLY_DIGITS,
+            PhoneDigits::ReceiveOnly,
+        ),
+    ] {
+        let state = Arc::new(Mutex::new(State {
+            rate: 8000,
+            capabilities: 1 | 2 | 16 | 32 | flag,
+            protocol_local: Some("1000"),
+            phone_call: Some(DEFAULT_PHONE_CALL),
+            ..State::default()
+        }));
+        let handle = Box::into_raw(Box::new(Arc::clone(&state))).cast();
+        let mut peer = unsafe { services.peer(handle) }.unwrap();
+        assert!(peer.phone_digits() == Some(mode));
+        assert_eq!(peer.send_digit('5'), Err(crate::Error::Operation));
+        assert!(matches!(
+            peer.read_source(SourceCompletion::Pending, |_| panic!(
+                "node source callback"
+            )),
+            Err(crate::Error::Operation)
+        ));
+        assert!(state.lock().unwrap().digits.is_empty());
+        drop(peer);
+        assert_eq!(state.lock().unwrap().drops, 1);
+    }
+}
+
 pub(crate) fn peer_without_text(rate_hz: u32) -> (PeerIo, Shared) {
     make_peer(rate_hz, false, false, None, false, None)
 }
@@ -1595,6 +1681,26 @@ fn make_peer(
     protocol_local: Option<&'static str>,
     forward_text: bool,
     phone_call: Option<(&'static [u8; 32], u64)>,
+) -> (PeerIo, Shared) {
+    make_peer_configuring_table(
+        rate_hz,
+        async_enabled,
+        egress,
+        protocol_local,
+        forward_text,
+        phone_call,
+        |_| {},
+    )
+}
+
+fn make_peer_configuring_table(
+    rate_hz: u32,
+    async_enabled: bool,
+    egress: bool,
+    protocol_local: Option<&'static str>,
+    forward_text: bool,
+    phone_call: Option<(&'static [u8; 32], u64)>,
+    configure: impl FnOnce(&mut abi::rptadv_host_services_v11),
 ) -> (PeerIo, Shared) {
     let source = phone_call.is_none() && protocol_local.is_some();
     let private_phone = phone_call.is_some() && async_enabled && egress;
@@ -1620,6 +1726,7 @@ fn make_peer(
     if source && protocol_local.is_some_and(|local| local.len() == 36) {
         table.managed_echo_provider = &crate::fixture::echo::PROVIDER;
     }
+    configure(&mut table);
     let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
     let handle = Box::into_raw(Box::new(state.clone())).cast();
     (unsafe { services.peer(handle) }.unwrap(), state)
@@ -1758,6 +1865,9 @@ unsafe extern "C" fn read_source(
         let (accepted, offered, remaining) = match input {
             Input::Audio(mut pcm) | Input::Concealed(mut pcm) => {
                 let offered = pcm.len();
+                if let Some(reply) = state.retire_before_audio.take() {
+                    reply.retire();
+                }
                 if let Some(gate) = state.before_audio.take() {
                     gate.wait();
                     gate.wait();
@@ -1779,7 +1889,7 @@ unsafe extern "C" fn read_source(
                         host_clock_epoch: sink.host_clock_epoch,
                         born_ns: sink.reference_now_ns,
                     };
-                    unsafe {
+                    let offer = || unsafe {
                         audio(
                             sink.context,
                             start,
@@ -1788,6 +1898,13 @@ unsafe extern "C" fn read_source(
                             u32::from(concealed),
                             &birth,
                         )
+                    };
+                    let accepted = offer();
+                    if accepted == 0 && std::mem::take(&mut state.retry_blocked_timed_audio) {
+                        state.source_credits.push((start, accepted));
+                        offer()
+                    } else {
+                        accepted
                     }
                 } else {
                     return -1;
@@ -1925,6 +2042,15 @@ unsafe extern "C" fn elapsed(_: *mut c_void, peer: *mut c_void) -> u32 {
     unsafe { state(peer) }.lock().unwrap().call_elapsed
 }
 unsafe extern "C" fn wake_only(_: *mut c_void, _: *mut c_void) {}
+unsafe extern "C" fn pausable_wake(_: *mut c_void, registration: *mut c_void) {
+    // SAFETY: the wake gate retains the fixture registration until this call returns.
+    let registration = unsafe { &*registration.cast::<AsyncRegistration>() };
+    let pause = registration.state.lock().unwrap().next_wake_pause.take();
+    if let Some((entered, release)) = pause {
+        let _ = entered.send(());
+        let _ = release.recv_timeout(Duration::from_secs(3));
+    }
+}
 unsafe extern "C" fn deadline(_: *mut c_void, peer: *mut c_void, after: u64) -> i32 {
     unsafe { state(peer) }.lock().unwrap().deadlines.push(after);
     0
@@ -1971,6 +2097,104 @@ fn outbound_codec_tail_retry_keeps_packets_and_timestamp_before_unkey() {
         [2000, 2020, 2020, 2020, 2040, 2060]
     );
     assert!(state.prepared.last().unwrap().0.is_empty());
+}
+
+#[test]
+fn prepared_link_retires_after_provider_closes_a_blocked_packet() {
+    // Extended linear audio admits nonintegral codec-meter windows.
+    let (io, state) = peer_with_egress(8_001, true, true);
+    let (mut output, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(960, 1)
+        .unwrap()
+        .into_endpoints();
+    let (mut session, control) = PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+    let meters = control.status_meters();
+    assert!(meters.mix_minus.available);
+    assert_eq!(meters.codec_input.rate, 8_001);
+    assert!(!meters.codec_input.available);
+    state.lock().unwrap().prepared_result = 1;
+
+    let blocked_at = (0..4)
+        .find_map(|block| {
+            let now = 1000 + 20 * block;
+            assert_eq!(output.write(timed_span(960 * block, now), &[0.25; 960]), 0);
+            session.step(now).unwrap();
+            (control.snapshot().unwrap().egress.blocked == 1).then_some(now)
+        })
+        .expect("codec must submit a packet while the provider is blocked");
+    assert!(!control.ended());
+    let first = {
+        let mut state = state.lock().unwrap();
+        assert_eq!(state.prepared.len(), 1);
+        assert!(!state.prepared[0].0.is_empty());
+        state.prepared_result = -1;
+        state.prepared[0].clone()
+    };
+
+    assert_eq!(session.step(blocked_at + 1), Err(Error::Write));
+    assert!(control.ended());
+    assert_eq!(session.step(blocked_at + 2), Err(Error::Hangup));
+    let state = state.lock().unwrap();
+    assert_eq!(state.prepared, [first.clone(), first]);
+    assert!(state.writes.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_phone_prompt_discards_pcm_held_only_by_the_codec() {
+    use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+    let (mut io, state) = make_peer(
+        48_000,
+        true,
+        true,
+        Some("1000"),
+        false,
+        Some(DEFAULT_PHONE_CALL),
+    );
+    let (account, call) = io.generations();
+    let source = PhoneSource::new(
+        io.phone_account().unwrap().clone(),
+        account,
+        io.identity().call_id().unwrap(),
+        call,
+        1,
+    )
+    .unwrap();
+    let reply = PeerSignals::for_phone(source.clone()).reply_target();
+    let (mut output, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(960, 1)
+        .unwrap()
+        .into_endpoints();
+    let mut outbound = Outbound::private(io.rate(), outbound, reply).unwrap();
+    state.lock().unwrap().encode_unit = Some(960);
+    let span = |io: &mut PeerIo, source_start| rpt_advanced_core::audio::AudioSpan {
+        generation: source.call_generation(),
+        stream: source.ingress(),
+        source_start,
+        born_ns: Some(io.private_now().unwrap()),
+        ..rpt_advanced_core::audio::AudioSpan::default()
+    };
+
+    assert_eq!(output.write(span(&mut io, 0), &[0.25; 480]), 0);
+    outbound.step(&mut io, 0).unwrap();
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.encode_pending, [0.25; 480]);
+        assert!(state.prepared.is_empty());
+    }
+    assert!(outbound.ready_for_private_input());
+    assert_eq!(outbound.private_losses(), 0);
+
+    outbound.cancel_private_prompt(&mut io).unwrap();
+    assert_eq!(outbound.private_losses(), 1);
+    assert!(state.lock().unwrap().encode_pending.is_empty());
+
+    assert_eq!(output.write(span(&mut io, 480), &[0.75; 960]), 0);
+    outbound.step(&mut io, 1).unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(state.prepared_frames, [960]);
+    assert_eq!(state.prepared.len(), 1);
+    assert_eq!(state.prepared[0].0, [75; 960]);
+    assert_eq!(outbound.private_losses(), 1);
 }
 
 #[test]
@@ -2771,6 +2995,88 @@ fn synchronous_owner_retires_a_failed_peer_and_rejects_attach_after_stop() {
     assert_eq!(state.lock().unwrap().drops, 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stopped_worker_releases_an_unattached_private_call_once() {
+    use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+    let mut worker = PeerIoWorker::start(Instant::now()).unwrap();
+    worker.stop();
+    let (io, provider) = private_phone_peer_on("1000");
+    let (account_generation, call_generation) = io.generations();
+    let source = PhoneSource::new(
+        io.phone_account().unwrap().clone(),
+        account_generation,
+        io.identity().call_id().unwrap(),
+        call_generation,
+        1,
+    )
+    .unwrap();
+    let reply = PeerSignals::for_outgoing_phone(source).reply_target();
+    assert!(matches!(
+        worker.attach_private(io, reply, 2),
+        Err(Error::Thread)
+    ));
+    assert!(worker.async_peers.is_empty());
+    let provider = provider.lock().unwrap();
+    assert_eq!(
+        (
+            provider.async_attaches,
+            provider.async_detaches,
+            provider.drops
+        ),
+        (0, 0, 1)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unsupported_private_phone_rate_releases_the_provider_before_worker_attach() {
+    use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+    let mut worker = PeerIoWorker::start(Instant::now()).unwrap();
+    // This rate is usable by the general PCM converter, but not by phone tone detection.
+    let (io, provider) = make_peer(
+        44_100,
+        true,
+        true,
+        Some("1000"),
+        false,
+        Some(DEFAULT_PHONE_CALL),
+    );
+    let (account_generation, call_generation) = io.generations();
+    let source = PhoneSource::new(
+        io.phone_account().unwrap().clone(),
+        account_generation,
+        io.identity().call_id().unwrap(),
+        call_generation,
+        1,
+    )
+    .unwrap();
+    let reply = PeerSignals::for_outgoing_phone(source).reply_target();
+    assert!(matches!(
+        worker.attach_private(io, reply, 2),
+        Err(Error::UnsupportedFormat)
+    ));
+    assert!(worker.thread.is_none());
+    assert!(worker.async_peers.is_empty());
+    let provider = provider.lock().unwrap();
+    assert_eq!(provider.drops, 1);
+    assert_eq!(provider.async_attaches, 0);
+    assert_eq!(provider.async_stops, 0);
+    assert_eq!(provider.async_detaches, 0);
+    assert!(provider.prepared.is_empty());
+}
+
+#[test]
+fn late_remote_hangup_preserves_the_local_stop_reason() {
+    let (session, control, _, _) = make_session("1000");
+    session.stop();
+    session.fail("late arrival", Error::RemoteHangup);
+    assert!(control.ended());
+    assert!(!control.remote_hung_up());
+}
+
 #[test]
 fn disconnected_async_peer_is_reaped_before_the_worker_stops() {
     let (session, control, state, _) = make_async_session("1000");
@@ -3431,6 +3737,44 @@ fn failed_or_overreported_ring_admission_ends_audio_and_gap_ingress() {
 }
 
 #[test]
+fn echo_source_ring_rejection_ends_receive_without_source_credit() {
+    let (io, provider) = source_peer();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(960, 64)
+        .unwrap()
+        .into_endpoints();
+    let (mut session, mut control) =
+        PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+    let (inbound, mut consumer) = crate::link::ring::tests::refused_tagged_ingress_endpoints();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(960, 64)
+        .unwrap()
+        .into_endpoints();
+    assert!(
+        control
+            .send(Command::Redirect {
+                inbound,
+                ingress_graph_generation: 0,
+                outbound,
+                dtmf_muting: false,
+            })
+            .is_ok()
+    );
+    session.step(0).unwrap();
+    provider
+        .lock()
+        .unwrap()
+        .input
+        .push_back(Input::Audio(vec![0.25; 160]));
+
+    assert_eq!(session.step(20), Err(Error::Write));
+    assert_eq!(provider.lock().unwrap().source_credits, [(0, 0)]);
+    assert!(consumer.signals().ended());
+    assert!(!consumer.signals().radio_keyed());
+    let mut samples = [1.0; 960];
+    assert_eq!(consumer.render(&mut samples), Ok(0));
+    assert_eq!(samples, [0.0; 960]);
+}
+
+#[test]
 fn pending_gap_rejects_a_ring_that_overreports_its_next_acceptance() {
     let (mut session, mut control, state, _) = make_session("1000");
     let (inbound, _consumer) = crate::link::ring::tests::pending_overreported_gap_endpoints();
@@ -3661,7 +4005,9 @@ fn fatal_io_and_full_events_end_ingress_but_advisory_failure_does_not() {
             }
             "events" => {
                 for _ in 0..64 {
-                    session.event(Event::Digit('1')).unwrap();
+                    session
+                        .event(ReceivedEvent::Digit('1', session.signal_receipt(0)))
+                        .unwrap();
                 }
                 state.lock().unwrap().input.push_back(Input::Digit(b'2'));
             }
@@ -3855,7 +4201,7 @@ fn registered_ordinary_resident_pcm_pending_suffix_and_first_signal_lose_muted_e
             .unwrap();
         let stamped = std::iter::from_fn(|| control.received_event())
             .find_map(|e| match e {
-                Event::ReceivedDigit('5', r) => Some(r),
+                ReceivedEvent::Digit('5', r) => Some(r),
                 _ => None,
             })
             .unwrap();
@@ -4309,4 +4655,69 @@ fn round3_deferred_echo_burst_keeps_first_key_epoch_through_retry_and_finite_ack
         assert!(!session.inbound.signals().radio_keyed());
         session.stop();
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retiring_an_outgoing_call_during_media_delivery_before_station_attachment_stops_the_owner() {
+    use crate::link::private_phone;
+    use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+    let (io, provider) = private_phone_peer_on("1000");
+    let (account_generation, call_generation) = io.generations();
+    let source = PhoneSource::new(
+        io.phone_account().unwrap().clone(),
+        account_generation,
+        io.identity().call_id().unwrap(),
+        call_generation,
+        1,
+    )
+    .unwrap();
+    let activity = PeerSignals::for_outgoing_phone(source);
+    let reply = activity.reply_target();
+    let (mut session, control) =
+        private_phone::Session::new(io, reply.clone(), std::time::Instant::now(), 2).unwrap();
+    let turn = |owner: &mut private_phone::Session| {
+        // SAFETY: The synchronous callback has exclusive access to this live owner.
+        unsafe { private_phone::step(std::ptr::from_mut(owner).cast()) }
+    };
+
+    assert!(reply.phone_media_allowed());
+    provider
+        .lock()
+        .unwrap()
+        .input
+        .extend([Input::Audio(vec![0.25; 160]), Input::Gap(80)]);
+    assert_eq!(turn(&mut session), 0);
+    assert_eq!(turn(&mut session), 0);
+    assert_eq!(
+        provider.lock().unwrap().source_credits,
+        [(0, 160), (160, 80)]
+    );
+    let readings = control.status_meters(call_generation);
+    assert!(readings.decoded.measurement.is_none());
+    assert!(readings.native_ingress.is_none());
+
+    {
+        let mut state = provider.lock().unwrap();
+        state.retire_before_audio = Some(reply.clone());
+        state
+            .input
+            .extend([Input::Audio(vec![0.25; 160]), Input::Gap(80)]);
+    }
+    assert_eq!(turn(&mut session), -1);
+    assert!(session.stop.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!reply.phone_media_allowed());
+    assert_eq!(turn(&mut session), -1);
+    let state = provider.lock().unwrap();
+    assert!(!state.source_closed);
+    assert_eq!(state.source_credits, [(0, 160), (160, 80), (240, 160)]);
+    assert!(matches!(state.input.front(), Some(Input::Gap(80))));
+    assert!(
+        control
+            .status_meters(call_generation)
+            .decoded
+            .measurement
+            .is_none()
+    );
 }

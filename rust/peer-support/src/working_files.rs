@@ -33,6 +33,13 @@ const PATH_FLAGS: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CL
 /// Read the service's public bootstrap document from a bounded pinned regular file.
 /// Certificate/password material is supplied independently through systemd credentials.
 pub fn read_service_provisioning(path: &Path) -> Result<Vec<u8>, CaptureError> {
+    read_service_provisioning_with(path, || {})
+}
+
+fn read_service_provisioning_with(
+    path: &Path,
+    before_recheck: impl FnOnce(),
+) -> Result<Vec<u8>, CaptureError> {
     const LIMIT: u64 = 64 * 1024;
     let name = path.file_name().ok_or(CaptureError::UnsafePath)?;
     let parent = path.parent().ok_or(CaptureError::UnsafePath)?;
@@ -51,16 +58,21 @@ pub fn read_service_provisioning(path: &Path) -> Result<Vec<u8>, CaptureError> {
     let metadata = handle.metadata().map_err(|_| CaptureError::Io)?;
     if !metadata.is_file()
         || metadata.mode() & 0o022 != 0
-        || metadata.uid() != 0 && metadata.uid() != geteuid().as_raw()
+        || !provisioning_owner_allowed(metadata.uid(), geteuid().as_raw())
     {
         return Err(CaptureError::UnsafeFile);
     }
     let captured = read_pinned_regular(&handle, &metadata, LIMIT)?;
+    before_recheck();
     check_version(
         &path_handle(&directory, Path::new(name))?,
         &captured.version,
     )?;
     Ok(captured.bytes)
+}
+
+fn provisioning_owner_allowed(owner: u32, service_uid: u32) -> bool {
+    owner == 0 || owner == service_uid
 }
 
 /// Open descriptor for a trusted, service-owned configuration store.
@@ -504,6 +516,16 @@ fn protected_directory(parent: &File, name: &Path, uid: u32) -> Result<File, Cap
     let directory = directory_handle(parent, name)?;
     checked_metadata(&directory, uid, 0o700)?;
     Ok(directory)
+}
+
+/// Verify that a protected directory still names the descriptor's original inode.
+fn recheck_protected_directory(
+    original: &File,
+    parent: &File,
+    name: &Path,
+    uid: u32,
+) -> Result<(), CaptureError> {
+    check_inode(original, &protected_directory(parent, name, uid)?)
 }
 
 /// Open a leaf for inspection without following it or opening it for I/O.

@@ -61,7 +61,7 @@ pub(in crate::link) struct SourceIngress {
     pending_mute: Option<MuteSpan>,
 }
 
-// PeerIo admits at most 4096 samples, divided into 64-sample partitions.
+// PeerIo admits at most 4096 samples, divided into partitions of at least 64 samples.
 // Each pass appends at most 64 ranges; merging can only reduce that count.
 fn span(spans: &mut [MuteSpan; 64], count: &mut usize, start: u64, end: u64) {
     if start >= end {
@@ -87,7 +87,7 @@ impl SourceIngress {
     }
 
     fn at_rate(muting: bool, rate: u32, private: bool) -> Result<Self, Error> {
-        if !matches!(rate, 8000 | 48000) {
+        if !matches!(rate, 8000 | 16000 | 48000) {
             return Err(Error::UnsupportedFormat);
         }
         Ok(Self {
@@ -522,6 +522,45 @@ mod tests {
             );
             assert_eq!(digits, [digit]);
         }
+    }
+
+    #[test]
+    fn receive_source_rejects_invalid_blocks_without_spending_sample_credit() {
+        assert!(matches!(
+            SourceIngress::phone(44_100),
+            Err(Error::UnsupportedFormat)
+        ));
+        let mut source = SourceIngress::phone(48_000).unwrap();
+        let mut scratch = [0.0; MAX_PEER_INPUT_SAMPLES];
+        let too_large = [0.0; MAX_PEER_INPUT_SAMPLES + 1];
+        let quiet = [0.0; 120];
+        let mut offer = |source: &mut SourceIngress, start, pcm| {
+            source.prepare(
+                None,
+                &mut scratch,
+                &Decoded {
+                    epoch: 0,
+                    start,
+                    pcm,
+                    concealed: false,
+                },
+                |_| panic!("silence cannot contain a digit"),
+                || panic!("silence cannot start a digit"),
+            )
+        };
+        for (start, pcm) in [(0, &[][..]), (0, too_large.as_slice()), (u64::MAX, &quiet)] {
+            assert_eq!(offer(&mut source, start, pcm), Err(Error::InvalidFrame));
+            assert!(source.release());
+        }
+
+        offer(&mut source, 300, &quiet).unwrap();
+        source.accepted(80).unwrap();
+        assert_eq!(source.accepted(41), Err(Error::InvalidFrame));
+        assert_eq!(source.limit(120), 40);
+        offer(&mut source, 380, &quiet[80..]).unwrap();
+        source.accepted(40).unwrap();
+        assert!(source.release());
+        assert_eq!(source.limit(120), 120);
     }
 
     #[test]

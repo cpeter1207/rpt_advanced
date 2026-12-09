@@ -139,3 +139,89 @@ fn native_phone_voice_releases_during_healthy_silence_before_station_hang_ends()
         "fresh silence must outlast both timers"
     );
 }
+
+#[test]
+fn expired_private_audio_retry_stays_silent_and_yields_to_fresh_pcm() {
+    let source = PhoneSource::new(
+        PhoneAccountId::new("fixture").unwrap(),
+        1,
+        PhoneCallId::new([3; 16]).unwrap(),
+        1,
+        1,
+    )
+    .unwrap();
+    let activity = Arc::new(PeerSignals::for_outgoing_phone(source));
+    let (writer, mut reader) =
+        InboundRing::redirected(8000, InboundPolicy::Phone, &activity.reply_target()).unwrap();
+    let (_, egress) = LinkAudioQueue::new(960, 2).unwrap().into_endpoints();
+    let mut radio = Radio::new(
+        writer,
+        egress,
+        activity,
+        PhoneVadSettings {
+            enabled: false,
+            mode: VadMode::Continuous,
+            hang_ms: 100,
+        },
+        PhoneLatencyTiming {
+            target_latency_ms: 250,
+            maximum_latency_ms: 500,
+        },
+        Arc::new(AtomicBool::new(true)),
+    )
+    .unwrap();
+    radio.activate();
+    let offer = |radio: &mut Radio, start, pcm: &[f32], born, now| {
+        let receipt = radio.begin(now);
+        radio.input(
+            Input::Audio {
+                start,
+                pcm,
+                born_ns: Some(born),
+                concealed: false,
+            },
+            now,
+            receipt,
+        )
+    };
+
+    let first = 1_000_000_000;
+    for packet in 0..15 {
+        let born = first + packet * 20_000_000;
+        assert_eq!(
+            offer(&mut radio, packet * 160, &[0.0; 160], born, born),
+            Ok(160)
+        );
+    }
+
+    // The outgoing call's decoded input can outlive its playout budget while
+    // the station's consumer is stalled. A retry keeps the wire birth and position.
+    let born = first + 300_000_000;
+    let retry = born + 600_000_000;
+    let expired = [-0.625; 160];
+    assert_eq!(offer(&mut radio, 2400, &expired, born, retry), Ok(0));
+    assert!(reader.render(&mut [0.0; 4096]).unwrap() > 0);
+    assert_eq!(
+        offer(&mut radio, 2400, &expired, born, retry + 1_000_000),
+        Ok(160)
+    );
+    assert_eq!(radio.take_meter_credit(), None);
+    assert_eq!(radio.deadline(retry + 1_000_000), None);
+
+    let mut heard_fresh = false;
+    for packet in 0..20 {
+        let at = retry + (packet + 1) * 20_000_000;
+        assert_eq!(
+            offer(&mut radio, 2560 + packet * 160, &[0.25; 160], at, at),
+            Ok(160)
+        );
+        let mut output = [0.0; 960];
+        reader.render(&mut output).unwrap();
+        assert!(output.iter().all(|sample| *sample > -0.1));
+        heard_fresh |= output.iter().any(|sample| *sample > 0.1);
+    }
+    assert!(
+        heard_fresh,
+        "the existing phone route did not resume fresh PCM"
+    );
+}

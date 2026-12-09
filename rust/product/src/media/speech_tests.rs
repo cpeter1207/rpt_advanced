@@ -31,6 +31,36 @@ fn fragment_plan_restores_contextual_pauses_and_keeps_units_reusable() {
 }
 
 #[test]
+fn clock_component_pauses_are_independent_of_time_cache_validity() {
+    let components = "nine\u{2063}oh\u{2063}seven\u{2063}AM";
+    for (text, period) in [
+        (components.to_owned(), None),
+        (format!("\u{2067}{components}\u{2069}"), Some(60)),
+        (format!("\u{2068}{components}\u{2069}"), Some(1)),
+    ] {
+        let parts = fragments(&text);
+        assert_eq!(
+            parts
+                .iter()
+                .map(|p| (p.text.as_str(), p.pause_ms, p.period))
+                .collect::<Vec<_>>(),
+            [
+                ("nine", 0, period),
+                ("oh", 100, period),
+                ("seven", 100, period),
+                ("AM", 100, period)
+            ]
+        );
+    }
+    let plain = fragments("nine oh seven AM");
+    assert_eq!(plain.len(), 1);
+    assert_eq!(
+        (plain[0].text.as_str(), plain[0].pause_ms, plain[0].period),
+        ("nine oh seven AM", 0, None)
+    );
+}
+
+#[test]
 fn clock_audio_expires_at_the_wall_clock_boundary() {
     let valid_from = 120;
     let valid_until = 180;
@@ -45,6 +75,10 @@ fn clock_audio_expires_at_the_wall_clock_boundary() {
 fn trims_cached_speech_without_modifying_internal_silence() {
     let trimmed = trim(vec![0.0, 0.001, 0.15, 0.0, -0.18, 0.0]);
     assert_eq!(trimmed, [0.15, 0.0, -0.18]);
+
+    // An all-quiet clip still owns its original timing.
+    let quiet = vec![0.0, 0.001, -0.002, 0.0];
+    assert_eq!(trim(quiet.clone()), quiet);
 }
 
 #[test]
@@ -55,6 +89,24 @@ fn numeric_meter_uses_static_cardinals_and_decimal_digits() {
         names,
         [
             "Battery.", "minus", "one", "hundred", "23", "point", "zero", "nine", "volts."
+        ]
+    );
+}
+
+#[test]
+fn a_finite_meter_value_outside_the_cardinal_range_remains_one_speech_fragment() {
+    // This valid finite reading is exactly representable in f64 but exceeds the u64 cardinal table.
+    let reading = format!("{:.0}", 2.0_f64.powi(64));
+    let parts = fragments(&format!("Meter \u{2062}{reading}\u{2069} counts."));
+    assert_eq!(
+        parts
+            .iter()
+            .map(|p| (p.text.as_str(), p.pause_ms, p.period))
+            .collect::<Vec<_>>(),
+        [
+            ("Meter", 0, None),
+            ("18446744073709551616", 50, None),
+            ("counts.", 50, None)
         ]
     );
 }
@@ -71,7 +123,9 @@ fn warmed_clock_entry_is_reused_through_validity_then_physically_retired() {
     let timed = Key::new(voice, 100, "next minute", Some((120, 180)));
     let permanent = Key::new(voice, 100, "one", None);
     cache.insert(timed, clip.clone());
-    cache.insert(permanent, clip);
+    cache.insert(permanent, clip.clone());
+    // Idle warmup can reuse a timed fragment before its presentation window opens.
+    assert_eq!(cache.lookup(timed, 119).unwrap().samples, clip.samples);
     assert!(cache.lookup(timed, 120).is_some());
     assert!(cache.lookup(timed, 180).is_none());
     cache.expire(180);

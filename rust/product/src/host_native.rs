@@ -95,8 +95,6 @@ pub(super) struct RadioPreparation {
 pub(super) struct AccountReservation {
     pub(super) key: Weak<()>,
     pub(super) attempt: std::num::NonZeroU64,
-    pub(super) phone: bool,
-    pub(super) asl: bool,
     pub(super) started: bool,
 }
 
@@ -138,7 +136,10 @@ impl Host {
         }) {
             return Err(RuntimeError::Busy);
         }
-        if !self.reap_abandoned_accounts()? || self.radio_preparation.account_owner.is_some() {
+        if self.radio_preparation.adopting.is_some()
+            || !self.reap_abandoned_accounts()?
+            || self.radio_preparation.account_owner.is_some()
+        {
             return Err(RuntimeError::Busy);
         }
         let owner = &mut self.radio_preparation;
@@ -248,7 +249,7 @@ impl Host {
             .staged
             .as_ref()
             .ok_or(RuntimeError::Rejected)?;
-        if !key.ptr_eq(&Arc::downgrade(&ticket.key)) {
+        if !ticket.matches(key) {
             return Err(RuntimeError::Rejected);
         }
         Ok(plans)

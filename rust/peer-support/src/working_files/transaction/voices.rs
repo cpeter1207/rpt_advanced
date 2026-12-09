@@ -22,7 +22,7 @@ pub struct VoiceUpload {
 
 fn write_leaf(dir: &File, leaf: &str, bytes: &[u8]) -> Result<(), InstallError> {
     let mut scratch = stage(dir, bytes)?;
-    publish(&mut scratch, dir, dir, Path::new(leaf), true)
+    publish(&mut scratch, dir, Path::new(leaf), true)
 }
 
 impl EditGuard<'_> {
@@ -100,13 +100,8 @@ impl EditGuard<'_> {
     ) -> Result<(), InstallError> {
         self.check_writer_lease(lease)?;
         let root = ensure_dir(&self.store.root, Path::new(VOICE_DIRECTORY), self.store.uid)?;
-        fs::mkdirat(&root, id.to_string().as_str(), DIRECTORY).map_err(|error| {
-            if error == Errno::EXIST {
-                InstallError::Conflict
-            } else {
-                open_error(error).into()
-            }
-        })?;
+        fs::mkdirat(&root, id.to_string().as_str(), DIRECTORY)
+            .map_err(|error| directory_mutation_error(error, Errno::EXIST))?;
         let dir = self.voice_dir(&root, id)?;
         write_leaf(&dir, STAGED_VOICE_MODEL, &[])?;
         write_leaf(&dir, CONFIG, config)?;
@@ -126,6 +121,18 @@ impl EditGuard<'_> {
         offset: u64,
         size: u64,
         chunk: &[u8],
+    ) -> Result<bool, InstallError> {
+        self.append_voice_with(lease, id, offset, size, chunk, || {})
+    }
+
+    pub(in crate::working_files) fn append_voice_with(
+        &self,
+        lease: &WriterLease,
+        id: Uuid,
+        offset: u64,
+        size: u64,
+        chunk: &[u8],
+        before_rollback: impl FnOnce(),
     ) -> Result<bool, InstallError> {
         self.check_writer_lease(lease)?;
         let next = offset
@@ -157,6 +164,7 @@ impl EditGuard<'_> {
             .and_then(|()| file.sync_all())
             .is_err()
         {
+            before_rollback();
             if file.set_len(offset).and_then(|()| file.sync_all()).is_err() {
                 return Err(InstallError::DurabilityUnknown);
             }

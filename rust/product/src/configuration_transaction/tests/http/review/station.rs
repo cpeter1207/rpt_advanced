@@ -515,6 +515,33 @@ pub(super) fn source_fallback(client: &Client<'_>, rt: &RuntimeFixture) {
     source(&doc, "/ctcss/frequency_hz", &site_rx);
     source(&doc, "/ctcss/tones_hz", &rx);
 
+    // A disabled decoder uses the built-in tone list even when the frequency is authored.
+    let check_tones = |enabled: bool, frequency: u32, origin: Value| {
+        let reply = client.get(&effective(&rx));
+        assert_eq!(reply.code, 200);
+        let ctcss = &reply.body["effective"]["ctcss"];
+        assert_eq!(ctcss["enabled"], enabled);
+        assert_eq!(ctcss["source"], "dsp");
+        assert_eq!(ctcss["frequency_hz"], frequency);
+        assert_eq!(ctcss["tones_hz"], json!([100]));
+        source(&reply.body, "/ctcss/frequency_hz", &site_rx);
+        assert_eq!(reply.body["meta"]["sources"]["/ctcss/tones_hz"], origin);
+    };
+    put(client, &rx, json!({"ctcss":{"enabled":false}}));
+    check_tones(false, 123, json!({"kind":"built-in"}));
+    put(
+        client,
+        &site_rx,
+        json!({"ctcss":{"source":"dsp","enabled":true,"frequency_hz":100}}),
+    );
+    check_tones(false, 100, json!({"kind":"built-in"}));
+    put(client, &rx, json!({}));
+    check_tones(
+        true,
+        100,
+        json!({"kind":"derived","sources":[{"href":site_rx}]}),
+    );
+
     put(client, &site_rx, json!({"dcs":{"code":"023I"}}));
     for (fields, code, author) in [
         (json!({}), "023I", &site_rx),
@@ -526,5 +553,26 @@ pub(super) fn source_fallback(client: &Client<'_>, rt: &RuntimeFixture) {
         assert_eq!(row.code, 200);
         assert_eq!(row.body["effective"]["dcs"]["code"], code);
         source(&row.body, "/dcs/code", author);
+    }
+
+    let site_memories = format!("{SITE_PATH}memories/");
+    let memories = format!("{port}memories/");
+    let rows = json!([{
+        "frequency":146.52,"mode":"FM",
+        "offset":{"enabled":false,"direction":"plus","frequency":0.6},
+        "rx_ctcss":{"enabled":false,"frequency":100},
+        "tx_ctcss":{"enabled":false,"frequency":100}
+    }]);
+    put(client, &site_memories, json!({"entries":rows}));
+    for (fields, expected, author) in [
+        (json!({"entries":[]}), json!([]), &memories),
+        (json!({}), rows, &site_memories),
+    ] {
+        put(client, &memories, fields.clone());
+        assert_eq!(client.get(&memories).body["configuration"], fields);
+        let resolved = client.get(&effective(&memories));
+        assert_eq!(resolved.code, 200);
+        assert_eq!(resolved.body["effective"]["entries"], expected);
+        source(&resolved.body, "/entries", author);
     }
 }

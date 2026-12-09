@@ -70,11 +70,30 @@ struct Socket {
     local_addr: SocketAddr,
     remote_addr: SocketAddr,
     tls: ClientConnection,
-    peer_closed: bool,
     local_closed: bool,
 }
 
 impl Socket {
+    fn matches(&self, local: SocketAddr, remote: SocketAddr) -> bool {
+        (self.local_addr, self.remote_addr) == (local, remote)
+    }
+
+    fn receive_plaintext(&mut self, bytes: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+        self.tls.read_tls(&mut std::io::Cursor::new(bytes))?;
+        let available = self
+            .tls
+            .process_new_packets()
+            .map_err(std::io::Error::other)?
+            .plaintext_bytes_to_read();
+        if available == 0 {
+            return Ok(None);
+        }
+        let mut plaintext = vec![0; available.min(2048)];
+        let read = self.tls.reader().read(&mut plaintext)?;
+        plaintext.truncate(read);
+        Ok(Some(plaintext))
+    }
+
     /// Drain ready TLS records into the growable memory buffer owned by the caller.
     fn take_records(&mut self) -> Vec<u8> {
         let mut records = Vec::new();
@@ -87,6 +106,64 @@ impl Socket {
 }
 
 impl TurnClientRustls {
+    fn attach_pending_socket(&mut self, five_tuple: Socket5Tuple, local_addr: SocketAddr) {
+        if let Some(idx) = self
+            .pending_allocates
+            .iter()
+            .position(|pending| pending.1 == five_tuple)
+        {
+            self.pending_allocates.swap_remove(idx);
+            self.sockets.push(Socket {
+                local_addr,
+                remote_addr: self.remote_addr(),
+                tls: ClientConnection::new(self.tls_config.clone(), self.server_name.clone())
+                    .unwrap(),
+                local_closed: false,
+            });
+        }
+    }
+
+    fn send_prepared<T: AsRef<[u8]> + core::fmt::Debug>(
+        &mut self,
+        prepared: Option<TransmitBuild<DelayedMessageOrChannelSend<T>>>,
+    ) -> Result<Option<TransmitBuild<DelayedMessageOrChannelSend<T>>>, SendError> {
+        if let Some(transmit) = prepared {
+            let client_transport = self.transport();
+            let transmit = transmit.build();
+            let Some(socket) = self.sockets.iter_mut().find(|socket| {
+                socket.local_addr == transmit.from
+                    && socket.remote_addr == transmit.to
+                    && !socket.local_closed
+            }) else {
+                warn!(
+                    "no socket for transmit from {} to {}",
+                    transmit.from, transmit.to
+                );
+                return Err(SendError::NoTcpSocket);
+            };
+            if let Err(e) = socket.tls.writer().write_all(&transmit.data) {
+                warn!("Error when writing plaintext: {e:?}");
+                if socket.matches(self.protocol.local_addr(), self.protocol.remote_addr()) {
+                    self.protocol.protocol_error();
+                    return Err(SendError::NoAllocation);
+                } else {
+                    return Err(SendError::NoTcpSocket);
+                }
+            }
+
+            if socket.tls.wants_write() {
+                return Ok(Some(TransmitBuild::new(
+                    DelayedMessageOrChannelSend::OwnedData(socket.take_records()),
+                    client_transport,
+                    socket.local_addr,
+                    socket.remote_addr,
+                )));
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Allocate an address on a TURN server to relay data to and from peers.
     #[allow(clippy::too_many_arguments)]
     pub fn allocate(
@@ -103,7 +180,6 @@ impl TurnClientRustls {
                 remote_addr,
                 tls: ClientConnection::new(tls_config.clone(), server_name.clone()).unwrap(),
                 local_closed: false,
-                peer_closed: false,
             }],
             tls_config,
             server_name,
@@ -148,9 +224,7 @@ impl TurnClientApi for TurnClientRustls {
                 Ok(io_state) => io_state,
                 Err(e) => {
                     warn!("Error processing TLS: {e:?}");
-                    if socket.local_addr == self.protocol.local_addr()
-                        && socket.remote_addr == self.protocol.remote_addr()
-                    {
+                    if socket.matches(self.protocol.local_addr(), self.protocol.remote_addr()) {
                         self.protocol.protocol_error();
                         return TurnPollRet::Closed;
                     } else {
@@ -159,30 +233,25 @@ impl TurnClientApi for TurnClientRustls {
                     }
                 }
             };
-            if io_state.peer_has_closed() {
-                socket.peer_closed = true;
-                if !socket.local_closed {
-                    socket.tls.send_close_notify();
-                    socket.local_closed = true;
-                    trace!("sending close notify");
-                    return TurnPollRet::WaitUntil(now);
-                }
+            if io_state.peer_has_closed() && !socket.local_closed {
+                socket.tls.send_close_notify();
+                socket.local_closed = true;
+                trace!("sending close notify");
+                return TurnPollRet::WaitUntil(now);
             }
             let tls_write_bytes = io_state.tls_bytes_to_write();
             if tls_write_bytes > 0 {
                 trace!("have {tls_write_bytes} bytes to write");
                 return TurnPollRet::WaitUntil(now);
             }
-            if socket.peer_closed && socket.local_closed && !socket.tls.wants_write() {
+            if io_state.peer_has_closed() {
                 let socket = self.sockets.remove(idx);
                 return TurnPollRet::TcpClose {
                     local_addr: socket.local_addr,
                     remote_addr: socket.remote_addr,
                 };
             }
-            if socket.local_addr == self.protocol.local_addr()
-                && socket.remote_addr == self.protocol.remote_addr()
-            {
+            if socket.matches(self.protocol.local_addr(), self.protocol.remote_addr()) {
                 protocol_ret = self.protocol.poll(now);
             }
             is_handshaking |= socket.tls.is_handshaking();
@@ -235,9 +304,7 @@ impl TurnClientApi for TurnClientRustls {
                 if socket.tls.wants_write() {
                     return Some(packet(socket));
                 }
-                if socket.local_addr == self.protocol.local_addr()
-                    && socket.remote_addr == self.protocol.remote_addr()
-                {
+                if socket.matches(self.protocol.local_addr(), self.protocol.remote_addr()) {
                     return None;
                 }
             }
@@ -314,21 +381,7 @@ impl TurnClientApi for TurnClientRustls {
             .allocated_tcp_socket(id, five_tuple, peer_addr, local_addr, now)?;
 
         if let Some(local_addr) = local_addr {
-            if let Some(idx) = self
-                .pending_allocates
-                .iter()
-                .position(|pending| pending.1 == five_tuple)
-            {
-                self.pending_allocates.swap_remove(idx);
-                self.sockets.push(Socket {
-                    local_addr,
-                    remote_addr: self.remote_addr(),
-                    tls: ClientConnection::new(self.tls_config.clone(), self.server_name.clone())
-                        .unwrap(),
-                    local_closed: false,
-                    peer_closed: false,
-                });
-            }
+            self.attach_pending_socket(five_tuple, local_addr);
         }
 
         self.empty_transmit_queue(now);
@@ -359,43 +412,8 @@ impl TurnClientApi for TurnClientRustls {
         data: T,
         now: Instant,
     ) -> Result<Option<TransmitBuild<DelayedMessageOrChannelSend<T>>>, SendError> {
-        if let Some(transmit) = self.protocol.send_to(transport, to, data, now)? {
-            let client_transport = self.transport();
-            let transmit = transmit.build();
-            let Some(socket) = self.sockets.iter_mut().find(|socket| {
-                socket.local_addr == transmit.from
-                    && socket.remote_addr == transmit.to
-                    && !socket.local_closed
-            }) else {
-                warn!(
-                    "no socket for transmit from {} to {}",
-                    transmit.from, transmit.to
-                );
-                return Err(SendError::NoTcpSocket);
-            };
-            if let Err(e) = socket.tls.writer().write_all(&transmit.data) {
-                warn!("Error when writing plaintext: {e:?}");
-                if socket.local_addr == self.protocol.local_addr()
-                    && socket.remote_addr == self.protocol.remote_addr()
-                {
-                    self.protocol.protocol_error();
-                    return Err(SendError::NoAllocation);
-                } else {
-                    return Err(SendError::NoTcpSocket);
-                }
-            }
-
-            if socket.tls.wants_write() {
-                return Ok(Some(TransmitBuild::new(
-                    DelayedMessageOrChannelSend::OwnedData(socket.take_records()),
-                    client_transport,
-                    socket.local_addr,
-                    socket.remote_addr,
-                )));
-            }
-        }
-
-        Ok(None)
+        let prepared = self.protocol.send_to(transport, to, data, now)?;
+        self.send_prepared(prepared)
     }
 
     #[tracing::instrument(
@@ -427,58 +445,19 @@ impl TurnClientApi for TurnClientRustls {
             );
             return TurnRecvRet::Ignored(transmit);
         };
-        let mut data = std::io::Cursor::new(transmit.data.as_ref());
-
-        let io_state = match socket.tls.read_tls(&mut data) {
-            Ok(_written) => match socket.tls.process_new_packets() {
-                Ok(io_state) => io_state,
-                Err(e) => {
-                    self.protocol.protocol_error();
-                    warn!("Error processing TLS: {e:?}");
-                    return TurnRecvRet::Ignored(transmit);
-                }
-            },
-            Err(e) => {
-                warn!("Error receiving data: {e:?}");
-                self.protocol.protocol_error();
-                return TurnRecvRet::Ignored(transmit);
+        match socket.receive_plaintext(transmit.data.as_ref()) {
+            Ok(Some(plaintext)) => {
+                let transmit =
+                    Transmit::new(plaintext, transmit.transport, transmit.from, transmit.to);
+                after_tls_recv(self.protocol.recv(transmit, now))
             }
-        };
-        if io_state.plaintext_bytes_to_read() > 0 {
-            let mut out = vec![0; 2048];
-            let n = match socket.tls.reader().read(&mut out) {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!("Error receiving data: {e:?}");
-                    self.protocol.protocol_error();
-                    return TurnRecvRet::Ignored(transmit);
-                }
-            };
-            out.resize(n, 0);
-            let transmit = Transmit::new(out, transmit.transport, transmit.from, transmit.to);
-
-            return match self.protocol.recv(transmit, now) {
-                // The authenticated TLS record was already consumed. No plaintext
-                // datagram should be forwarded if the TURN client ignores it.
-                TurnRecvRet::Ignored(_) | TurnRecvRet::Handled => TurnRecvRet::Handled,
-                TurnRecvRet::PeerData(peer_data) => TurnRecvRet::PeerData(peer_data.into_owned()),
-                TurnRecvRet::PeerIcmp {
-                    transport,
-                    peer,
-                    icmp_type,
-                    icmp_code,
-                    icmp_data,
-                } => TurnRecvRet::PeerIcmp {
-                    transport,
-                    peer,
-                    icmp_type,
-                    icmp_code,
-                    icmp_data,
-                },
-            };
+            Ok(None) => TurnRecvRet::Handled,
+            Err(error) => {
+                warn!("Error receiving TLS data: {error:?}");
+                self.protocol.protocol_error();
+                TurnRecvRet::Ignored(transmit)
+            }
         }
-
-        TurnRecvRet::Handled
     }
 
     fn poll_recv(&mut self, now: Instant) -> Option<TurnPeerData<Vec<u8>>> {
@@ -489,3 +468,29 @@ impl TurnClientApi for TurnClientRustls {
         self.protocol.protocol_error()
     }
 }
+
+/// Return a typed TURN result without returning consumed TLS plaintext to the caller.
+fn after_tls_recv<T: AsRef<[u8]> + core::fmt::Debug>(
+    result: TurnRecvRet<Vec<u8>>,
+) -> TurnRecvRet<T> {
+    match result {
+        TurnRecvRet::Ignored(_) | TurnRecvRet::Handled => TurnRecvRet::Handled,
+        TurnRecvRet::PeerData(peer_data) => TurnRecvRet::PeerData(peer_data.into_owned()),
+        TurnRecvRet::PeerIcmp {
+            transport,
+            peer,
+            icmp_type,
+            icmp_code,
+            icmp_data,
+        } => TurnRecvRet::PeerIcmp {
+            transport,
+            peer,
+            icmp_type,
+            icmp_code,
+            icmp_data,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;

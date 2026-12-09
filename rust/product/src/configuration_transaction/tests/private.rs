@@ -283,6 +283,22 @@ fn check_inheritance_and_hashes(tx: &Transaction<'_, '_>, key: &KeyId) {
     ];
     let (base, _) = prepare(&Credentials::default(), false, &edits).unwrap();
     let base = select(base, false);
+    // A caller may lower its preparation limit after selecting the existing graph.
+    // Carrying forward unchanged rows still needs room for the index itself.
+    let bounded = PrivateStore {
+        guard: tx.guard,
+        store: STORE.parse().unwrap(),
+        limits: CaptureLimits {
+            max_paths: edits.len(),
+            ..LIMITS
+        },
+        write_key: Some(key),
+    };
+    assert!(matches!(
+        bounded.prepare(&base, &owners(false), &[]),
+        Err(TransactionError::InvalidCandidate)
+    ));
+    assert_eq!(prepare(&base, false, &[]).unwrap(), (base.reference(), 0));
     assert_eq!(base.configured(id(4), CredentialSlot::Unlock), Some(true));
     assert_eq!(base.configured(id(8), CredentialSlot::Phone), Some(true));
     // Both live accounts select one authenticated allocation in this generation.

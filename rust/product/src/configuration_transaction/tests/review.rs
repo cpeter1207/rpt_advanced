@@ -106,6 +106,59 @@ fn confirmed(tx: &Transaction<'_, '_>) {
 }
 
 #[test]
+fn first_publication_retries_after_object_and_working_path_limits() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let (manifest, objects) = graph("r", &[(PORT1, "north")], None);
+    let submit = |limits| {
+        install(
+            &Transaction::new(&guard, limits),
+            &manifest,
+            &objects,
+            initial(),
+            JOURNAL,
+        )
+    };
+    let largest = objects.iter().map(|(_, b)| b.len()).max().unwrap();
+    let total: usize = objects.iter().map(|(_, b)| b.len()).sum();
+    let before = guard.discover_artifacts(LIMITS).unwrap();
+    for limits in [
+        CaptureLimits {
+            max_file_bytes: largest as u64 - 1,
+            ..LIMITS
+        },
+        CaptureLimits {
+            max_total_bytes: total as u64 - 1,
+            ..LIMITS
+        },
+    ] {
+        assert_eq!(submit(limits), Err(TransactionError::InvalidCandidate));
+        assert_eq!(guard.discover_artifacts(LIMITS).unwrap(), before);
+    }
+
+    let port_file = format!("ports/{PORT1}/metadata.json");
+    assert_eq!(
+        submit(CaptureLimits {
+            max_path_bytes: port_file.len() - 1,
+            ..LIMITS
+        }),
+        Err(TransactionError::InvalidCandidate)
+    );
+    assert!(guard.read_state(LIMITS.max_file_bytes).unwrap().is_none());
+    let working = fixture.0.join("working").join(&port_file);
+    assert!(!working.try_exists().unwrap());
+    submit(LIMITS).unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    confirmed(&tx);
+    assert_eq!(tx.inspect().unwrap().status, StartupStatus::Ready);
+    let port = objects
+        .iter()
+        .find(|(id, _)| id.to_string() == PORT1)
+        .unwrap();
+    assert_eq!(fs::read(working).unwrap(), port.1);
+}
+
+#[test]
 fn review_pointer_barrier_precedes_any_working_write_and_clean_acknowledgment() {
     let (fx, store) = Fixture::new();
     let g = store.try_edit().unwrap();
@@ -160,6 +213,21 @@ fn review_pointer_barrier_precedes_any_working_write_and_clean_acknowledgment() 
     tx.boundary = Some(&fail);
     assert_eq!(tx.reconcile(), Err(TransactionError::DurabilityUnknown));
     assert!(!fx.0.join("working/site/metadata.json").exists());
+
+    let selected = g.read_state(LIMITS.max_file_bytes).unwrap();
+    let working = fx.0.join("working");
+    let held = fx.0.join("offline-working");
+    let interrupt_tree = |point| {
+        if point == Boundary::PointerBarrier {
+            fs::rename(&working, &held).unwrap();
+        }
+        Ok(())
+    };
+    tx.boundary = Some(&interrupt_tree);
+    assert_eq!(tx.reconcile(), Err(TransactionError::StorageFault));
+    assert_eq!(g.read_state(LIMITS.max_file_bytes).unwrap(), selected);
+    assert!(!held.join("site/metadata.json").exists());
+    fs::rename(&held, &working).unwrap();
     let clean = |p| {
         if p == Boundary::FinalSync {
             Err(TransactionError::DurabilityUnknown)
@@ -314,6 +382,88 @@ fn garbage_planning_preserves_the_selected_port_when_registered_history_is_incon
     maintenance.collect(lease, &plan).unwrap();
     assert!(!fixture.0.join(archived).exists());
     unchanged();
+}
+
+#[test]
+fn publication_reports_working_conflicts_separately_from_store_conflicts() {
+    use TransactionError::{Conflict, DurabilityUnknown, ExternalEdit, StorageFault};
+
+    for (error, store, working) in [
+        (InstallError::Conflict, Conflict, ExternalEdit),
+        (
+            InstallError::DurabilityUnknown,
+            DurabilityUnknown,
+            DurabilityUnknown,
+        ),
+        (
+            InstallError::Store(CaptureError::Changed),
+            ExternalEdit,
+            ExternalEdit,
+        ),
+        (
+            InstallError::Store(CaptureError::Io),
+            StorageFault,
+            StorageFault,
+        ),
+        (InstallError::InvalidTarget, StorageFault, StorageFault),
+        (InstallError::Limits, StorageFault, StorageFault),
+        (InstallError::Io, StorageFault, StorageFault),
+    ] {
+        assert_eq!(write_error(error), store);
+        assert_eq!(working_write_error(error), working);
+    }
+}
+
+#[test]
+fn current_publication_cannot_prune_a_port_in_its_target_manifest() {
+    let (fixture, store) = Fixture::new();
+    let guard = store.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let (initial_manifest, initial_objects) = graph("initial", &[(PORT1, "north")], None);
+    install(&tx, &initial_manifest, &initial_objects, initial(), JOURNAL).unwrap();
+    confirmed(&tx);
+
+    let old = tx.inspect().unwrap();
+    let (next, objects) = graph("next", &[(PORT1, "north")], None);
+    install(
+        &tx,
+        &next,
+        &objects,
+        Admission::Save { state: old.digest },
+        NEXT,
+    )
+    .unwrap();
+    let pending = tx.inspect().unwrap();
+    let mut journal = pending.journal.unwrap();
+    journal.prune_directories = vec![format!("ports/{PORT1}")];
+    let altered_journal = journal
+        .encode(LIMITS.max_paths, LIMITS.max_path_bytes)
+        .unwrap();
+    let mut selector = pending.state;
+    selector.journal.as_mut().unwrap().sha256 = hash(&altered_journal);
+    let altered_selector = selector.encode().unwrap();
+
+    let journal_path = fixture.0.join(format!("journals/{NEXT}.json"));
+    let selector_path = fixture.0.join("state.json");
+    let original_journal = fs::read(&journal_path).unwrap();
+    let original_selector = fs::read(&selector_path).unwrap();
+    let port = fixture
+        .0
+        .join(format!("working/ports/{PORT1}/metadata.json"));
+    let original_port = fs::read(&port).unwrap();
+    fs::write(&journal_path, &altered_journal).unwrap();
+    fs::write(&selector_path, &altered_selector).unwrap();
+
+    assert!(matches!(tx.inspect(), Err(TransactionError::StorageFault)));
+    assert_eq!(tx.reconcile(), Err(TransactionError::StorageFault));
+    assert_eq!(fs::read(&port).unwrap(), original_port);
+    assert_eq!(fs::read(&journal_path).unwrap(), altered_journal);
+    assert_eq!(fs::read(&selector_path).unwrap(), altered_selector);
+
+    fs::write(journal_path, original_journal).unwrap();
+    fs::write(selector_path, original_selector).unwrap();
+    confirmed(&tx);
+    assert_eq!(fs::read(&port).unwrap(), original_port);
 }
 
 #[test]
@@ -575,11 +725,31 @@ fn review_post_promotion_recovery_capacity_before_first_selection() {
         } else {
             result.unwrap();
             confirmed(&tx);
-            assert_eq!(guard.read_state(limit).unwrap().unwrap().len(), 10_023);
+            let confirmed = guard.read_state(limit).unwrap().unwrap();
+            assert_eq!(confirmed.len(), 10_023);
+            // A narrower reader can open the selected graph but cannot write the longer receipt.
+            let narrowed = Transaction::new(
+                &guard,
+                CaptureLimits {
+                    max_file_bytes: limit - 1,
+                    ..LIMITS
+                },
+            );
+            let prior = narrowed.inspect().unwrap();
+            assert_eq!(prior.state.activation, Activation::Confirmed);
+            let error = narrowed
+                .record_activation(&prior, Activation::RecoveryRequired)
+                .unwrap_err();
+            assert_eq!(error.observed, Activation::RecoveryRequired);
+            assert_eq!(error.error, TransactionError::StorageFault);
+            assert_eq!(guard.read_state(limit).unwrap().unwrap(), confirmed);
+            assert!(narrowed.inspect().unwrap().bookkeeping_fault);
+
             tx.record_activation(&tx.inspect().unwrap(), Activation::RecoveryRequired)
                 .unwrap();
             assert_eq!(guard.read_state(limit).unwrap().unwrap().len(), 10_031);
             let selected = tx.inspect().unwrap();
+            assert!(!selected.bookkeeping_fault);
             assert_eq!(
                 selected.state.last_known_good.as_ref(),
                 Some(&selected.state.desired)

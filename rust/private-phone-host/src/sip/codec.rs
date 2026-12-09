@@ -2,7 +2,8 @@
 use super::media::{AudioParameters, AudioProfile, MAX_RECEIVE_MS, MediaError};
 use crate::abi;
 use rptadv_codec_client::{
-    CodecCatalog, DecodeSpan, Decoder, EncodeResult, Encoder, Error, ProviderSelection, Status,
+    CodecCatalog, DecodeResult, DecodeSpan, Decoder, EncodeResult, Encoder, Error, PacketInfo,
+    ProviderSelection, Status,
 };
 
 fn codec_error(status: Status) -> Error {
@@ -14,11 +15,41 @@ fn codec_error(status: Status) -> Error {
 }
 
 /// A completed provider turn must describe the exact wire and source extent.
-fn matches_completed_packet(result: &EncodeResult, bytes: usize, frames: u32) -> bool {
-    result.status == Status::Complete
+fn require_completed_packet(
+    result: &EncodeResult,
+    bytes: usize,
+    frames: u32,
+    expected_input: usize,
+) -> Result<(), Error> {
+    if result.status == Status::Complete
         && result.encoded_bytes == bytes
         && result.packet_frames == frames
         && result.source_frames == frames
+        && result.consumed_frames == expected_input
+    {
+        Ok(())
+    } else {
+        Err(codec_error(Status::Failed))
+    }
+}
+
+/// Validate the provider's non-consuming inspection against negotiated SIP framing.
+fn inspected_frames(
+    result: Result<PacketInfo, Error>,
+    profile: AudioParameters,
+    bytes: usize,
+) -> Result<u32, MediaError> {
+    let info = result.map_err(|error| match error.status {
+        Status::Malformed => MediaError::InvalidPacket,
+        _ => MediaError::Codec,
+    })?;
+    if info.mode != profile.mode_id
+        || u64::from(info.frames) * profile.packet_bytes as u64
+            != bytes as u64 * u64::from(profile.packet_frames)
+    {
+        return Err(MediaError::Codec);
+    }
+    Ok(info.frames)
 }
 
 /// Startup-only verification; calls and reloads reuse this immutable provider catalog.
@@ -87,6 +118,22 @@ pub struct AudioCodec {
     decode_span_count: usize,
 }
 
+/// The native mode must packetize the negotiated SIP duration and byte extent without lookahead.
+fn validate_packetization(
+    profile: AudioParameters,
+    lookahead_frames: u32,
+    mode: &rptadv_codec_client::Mode,
+) -> Result<(), MediaError> {
+    if lookahead_frames != 0
+        || profile.packet_frames % mode.frame_samples != 0
+        || profile.packet_frames / mode.frame_samples * mode.frame_bytes
+            != profile.packet_bytes as u32
+    {
+        return Err(MediaError::Codec);
+    }
+    Ok(())
+}
+
 impl AudioCodec {
     pub(crate) fn from_catalog(
         catalog: &CodecCatalog,
@@ -101,14 +148,7 @@ impl AudioCodec {
             .iter()
             .find(|mode| mode.id == profile.mode_id)
             .ok_or(MediaError::Codec)?;
-        if metadata.lookahead_frames != 0
-            || metadata.sample_rate_hz != profile.pcm_rate_hz
-            || profile.packet_frames % mode.frame_samples != 0
-            || profile.packet_frames / mode.frame_samples * mode.frame_bytes
-                != profile.packet_bytes as u32
-        {
-            return Err(MediaError::Codec);
-        }
+        validate_packetization(profile, metadata.lookahead_frames, mode)?;
         let encoder = catalog
             .encoder(
                 profile.provider_profile,
@@ -209,7 +249,7 @@ impl AudioCodec {
         packet: &mut [u8],
         flush: bool,
     ) -> Result<EncodeResult, Error> {
-        let encoded = self.encode_native_packet(pcm, packet, flush)?;
+        let encoded = self.encode_native_packet(pcm, packet, flush, Encoder::encode)?;
         if !self.decode_native.is_empty() {
             // The IAX-compatible PCM16 provider is little endian; RTP L16 is big endian.
             for sample in packet[..encoded.encoded_bytes].chunks_exact_mut(2) {
@@ -223,6 +263,7 @@ impl AudioCodec {
         pcm: &[f32],
         packet: &mut [u8],
         flush: bool,
+        mut encode: impl FnMut(&mut Encoder, &[f32], &mut [u8], bool) -> Result<EncodeResult, Error>,
     ) -> Result<EncodeResult, Error> {
         if self.finishing && (!pcm.is_empty() || !flush) {
             return Err(codec_error(Status::Malformed));
@@ -233,57 +274,38 @@ impl AudioCodec {
                 ..codec_error(Status::OutputFull)
             });
         }
-        let mut encoded = self.encoder.encode(pcm, packet, false)?;
-        let retained = self
-            .retained
-            .checked_add(encoded.consumed_frames as u32)
-            .filter(|count| *count <= self.profile.packet_frames)
-            .ok_or_else(|| codec_error(Status::Failed))?;
+        let mut encoded = encode(&mut self.encoder, pcm, packet, false)?;
         if encoded.encoded_bytes != 0 {
-            if !matches_completed_packet(
+            require_completed_packet(
                 &encoded,
                 self.profile.packet_bytes,
                 self.profile.packet_frames,
-            ) || retained != self.profile.packet_frames
-            {
-                return Err(codec_error(Status::Failed));
-            }
+                (self.profile.packet_frames - self.retained) as usize,
+            )?;
             self.retained = 0;
             self.finishing = flush && encoded.consumed_frames == pcm.len();
             return Ok(encoded);
         }
-        // The codec client guarantees that source frames fit within the packet.
-        if encoded.packet_frames != 0 || retained >= self.profile.packet_frames {
-            return Err(codec_error(Status::Failed));
-        }
-        self.retained = retained;
+        self.record_buffered_input(&encoded, pcm.len(), flush)?;
         if !flush {
             return Ok(encoded);
         }
-        if encoded.consumed_frames != pcm.len() {
-            return Err(codec_error(Status::Failed));
-        }
+        let retained = self.retained;
         if retained == 0 {
             // Native flush can now only finish an empty, zero-lookahead encoder.
             self.finishing = true;
-            let finished = self.encoder.encode(&[], packet, true)?;
-            if !matches_completed_packet(&finished, 0, 0) {
-                return Err(codec_error(Status::Failed));
-            }
+            let finished = encode(&mut self.encoder, &[], packet, true)?;
+            require_completed_packet(&finished, 0, 0, 0)?;
             return Ok(finished);
         }
         let padding = (self.profile.packet_frames - retained) as usize;
-        let padded = self
-            .encoder
-            .encode(&self.silence[..padding], packet, false)?;
-        if !matches_completed_packet(
+        let padded = encode(&mut self.encoder, &self.silence[..padding], packet, false)?;
+        require_completed_packet(
             &padded,
             self.profile.packet_bytes,
             self.profile.packet_frames,
-        ) || padded.consumed_frames != padding
-        {
-            return Err(codec_error(Status::Failed));
-        }
+            padding,
+        )?;
         // Neither consumed input nor source provenance may include local silence.
         encoded.status = padded.status;
         encoded.encoded_bytes = padded.encoded_bytes;
@@ -294,6 +316,28 @@ impl AudioCodec {
         self.finishing = true;
         Ok(encoded)
     }
+    /// Retain exactly the accepted prefix, even if a short finite input turn fails.
+    fn record_buffered_input(
+        &mut self,
+        result: &EncodeResult,
+        supplied: usize,
+        flush: bool,
+    ) -> Result<(), Error> {
+        // Source frames already fit in the returned packet by the codec-client contract.
+        if result.packet_frames != 0 {
+            return Err(codec_error(Status::Failed));
+        }
+        self.retained = u32::try_from(result.consumed_frames)
+            .ok()
+            .and_then(|consumed| self.retained.checked_add(consumed))
+            .filter(|retained| *retained < self.profile.packet_frames)
+            .ok_or_else(|| codec_error(Status::Failed))?;
+        if flush && result.consumed_frames != supplied {
+            return Err(codec_error(Status::Failed));
+        }
+        Ok(())
+    }
+
     pub(super) fn reset_decoder(&mut self) -> Result<(), MediaError> {
         self.decoder.reset().map_err(|_| MediaError::Codec)?;
         self.decode_span_count = 0;
@@ -319,24 +363,7 @@ impl AudioCodec {
         if packet.is_empty() || packet.len() > self.receive_bytes {
             return Err(MediaError::InvalidPacket);
         }
-        let info = self.decoder.inspect(packet).map_err(|error| {
-            if error.status == Status::Malformed {
-                MediaError::InvalidPacket
-            } else {
-                MediaError::Codec
-            }
-        })?;
-        // Every currently enabled profile has fixed native coding units. A
-        // successful provider result must agree with that verified byte/PCM ratio.
-        if info.frames == 0
-            || info.frames > self.receive_frames
-            || info.mode != self.profile.mode_id
-            || u64::from(info.frames) * self.profile.packet_bytes as u64
-                != packet.len() as u64 * u64::from(self.profile.packet_frames)
-        {
-            return Err(MediaError::Codec);
-        }
-        Ok(info.frames)
+        inspected_frames(self.decoder.inspect(packet), self.profile, packet.len())
     }
     /// Decode once and retain exhaustive coding-unit origins before overlap trimming.
     /// Failure never grants successful PCM or permission to call native PLC again.
@@ -364,6 +391,15 @@ impl AudioCodec {
             .decoder
             .decode_with_provenance(packet, pcm, &mut self.decode_spans)
             .map_err(|_| MediaError::Codec)?;
+        self.publish_decoded_spans(decoded, frames)
+    }
+
+    /// Publish the native spans only when they cover the entire inspected packet.
+    fn publish_decoded_spans(
+        &mut self,
+        decoded: DecodeResult,
+        frames: usize,
+    ) -> Result<DecodeProvenance, MediaError> {
         // The codec client validates exhaustive nonempty spans for positive
         // frame counts. Our single-span buffer already bounds the span count.
         if decoded.frames != frames {

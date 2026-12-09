@@ -3,7 +3,13 @@ use super::host_abi;
 use rptadv_peer_support::echolink::abi as echo;
 use std::{ffi::c_void, mem::size_of, ptr};
 
-pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepare_drain: bool) {
+pub(crate) fn check(
+    host: &host_abi::rptadv_host_services_v11,
+    wire: u32,
+    prepare_drain: bool,
+    exercise_recovery: bool,
+    incoming_calls: impl Fn() -> usize,
+) {
     let group = unsafe { host.managed_echo_provider.as_ref() }.unwrap();
     let begin = |basis, attempt| unsafe { group.begin.unwrap()(host.context, basis, attempt) };
     let phase = |attempt, phase| {
@@ -50,7 +56,8 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         if let Edit::Config(edit) = edit {
             edit(&mut config);
         }
-        row.settings = ptr::from_ref(&config).cast();
+        let configs = [config, echo::AccountConfig::default()];
+        row.settings = configs.as_ptr().cast();
         if let Edit::Row(edit) = edit {
             edit(&mut row);
         }
@@ -79,7 +86,18 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         let result = observe_into([1; 16].as_ptr(), [account; 16].as_ptr(), 524950, &mut o);
         (result, o.generation)
     };
+    let provider = unsafe { libloading::Library::new("librptadv_echolink.so.1") }.unwrap();
+    let fault =
+        unsafe { provider.get::<unsafe extern "C" fn(usize)>(b"fixture_record_fault\0") }.unwrap();
     assert_eq!(begin(0, 1), 0);
+    unsafe { fault(82) };
+    let refused = stage(1, 42, 1, 2, 3);
+    unsafe { fault(0) };
+    assert_eq!(
+        refused, -1,
+        "a provider that cannot open leaves staging retryable"
+    );
+    assert_eq!(observe(2).0, -1);
     assert_eq!(stage(1, 9, 4, 4, 4), -1, "a replacement needs an incumbent");
     assert_eq!(stage(1, 42, 1, 2, 3), 0);
     assert_eq!(stage(1, 9, 1, 4, 4), -1, "one staged addition per station");
@@ -98,12 +116,20 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(phase(2, step), 0);
     }
     assert_eq!(observe(2), (0, 4));
+    check_published_incoming(&provider, incoming_calls);
 
     // Rejected observations never overwrite the caller's generation.
     let station = [1u8; 16];
     let account = [2u8; 16];
     let (station, account) = (station.as_ptr(), account.as_ptr());
-    assert_eq!(observe_into(station, account, 524950, ptr::null_mut()), -1);
+    let mut outputs: [Status; 2] = std::array::from_fn(|_| unsafe { std::mem::zeroed() });
+    outputs[0].generation = u64::MAX;
+    // The offset address has a full record of backing storage, but is unaligned.
+    let unaligned = outputs.as_mut_ptr().wrapping_byte_add(1);
+    for output in [ptr::null_mut(), unaligned] {
+        assert_eq!(observe_into(station, account, 524950, output), -1);
+    }
+    assert_eq!(outputs[0].generation, u64::MAX);
     for (station, account, label, size, version) in [
         (ptr::null(), account, 524950, status_size, 1),
         (station, ptr::null(), 524950, status_size, 1),
@@ -129,10 +155,11 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(stage(attempt, original_wire, role, account, credential), -1);
         assert_eq!(observe(2), (0, 4));
     }
-    assert_eq!(
-        unsafe { group.row.unwrap()(host.context, 3, ptr::null()) },
-        -1
-    );
+    let rows: [Row; 2] = std::array::from_fn(|_| unsafe { std::mem::zeroed() });
+    for input in [ptr::null(), rows.as_ptr().wrapping_byte_add(1)] {
+        // SAFETY: These inputs must be refused before reading a row header.
+        assert_eq!(unsafe { group.row.unwrap()(host.context, 3, input) }, -1);
+    }
     for edit in [
         Edit::Row(|row| row.abi_version = 0),
         Edit::Row(|row| row.struct_size = 8),
@@ -147,6 +174,7 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         }),
         Edit::Row(|row| row.directory_password.data = ptr::null()),
         Edit::Row(|row| row.settings = ptr::null()),
+        Edit::Row(|row| row.settings = row.settings.wrapping_byte_add(1)),
         Edit::Row(|row| row.minimum_ms = 60), // Exceeds the initial 40 ms.
         Edit::Config(|config| config.abi_version = 0),
         Edit::Config(|config| config.struct_size = 8),
@@ -203,9 +231,6 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
 
     // Reversing an applied same-wire exchange restores the old native owner
     // and leaves the last committed transaction as the basis.
-    let provider = unsafe { libloading::Library::new("librptadv_echolink.so.1") }.unwrap();
-    let fault =
-        unsafe { provider.get::<unsafe extern "C" fn(usize)>(b"fixture_record_fault\0") }.unwrap();
     unsafe { fault(39) };
     let refusal = observe(2);
     unsafe { fault(0) };
@@ -217,15 +242,55 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     let before = unsafe { updates() };
     assert_eq!(begin(3, 5), 0);
     assert_eq!(stage(5, original_wire, 2, 2, 3), 0);
-    assert_eq!(phase(5, 1), 0);
-    assert_eq!(unsafe { updates() }, before + 1);
-    assert_eq!(observe(2).0, -1);
-    assert_eq!(phase(5, 2), 0);
+    if exercise_recovery {
+        // An aggregate rollback can arrive while the Apply receipt is still pending.
+        assert_eq!(unsafe { group.step.unwrap()(host.context, 5, 1) }, 1);
+    } else {
+        assert_eq!(phase(5, 1), 0);
+        assert_eq!(unsafe { updates() }, before + 1);
+        assert_eq!(observe(2).0, -1);
+        assert_eq!(phase(5, 2), 0);
+    }
     assert_eq!(phase(5, 3), 0);
     assert_eq!(unsafe { updates() }, before + 2);
     assert_eq!(observe(2).0, -1);
     assert_eq!(phase(5, 4), 0);
     assert_eq!(observe(2), (0, 4));
+
+    unsafe extern "C" fn current(_: *mut c_void) -> u32 {
+        1
+    }
+    let local = c"01010101-0101-0101-0101-010101010101";
+    let dial = |current, context| {
+        let mut peer = ptr::null_mut();
+        let result = unsafe {
+            host.peer_dial.unwrap()(
+                host.context,
+                c"EchoLink/4294967295".as_ptr(),
+                19,
+                local.as_ptr(),
+                36,
+                960,
+                current,
+                context,
+                &mut peer,
+            )
+        };
+        (result, peer)
+    };
+    let dial_current = || {
+        let (result, peer) = dial(Some(current), ptr::null_mut());
+        assert_eq!(result, 0);
+        assert!(!peer.is_null());
+        peer
+    };
+    let peer_generation = |peer| {
+        let mut info: host_abi::rptadv_peer_info_v1 = unsafe { std::mem::zeroed() };
+        info.struct_size = size_of::<host_abi::rptadv_peer_info_v1>() as u32;
+        info.abi_version = 1;
+        let result = unsafe { host.peer_info.unwrap()(host.context, peer, &mut info) };
+        (result, info.account_generation)
+    };
 
     for (attempt, replacement_wire, rollback) in [(6, 9, true), (7, wire, false)] {
         assert_eq!(begin(3, attempt), 0);
@@ -249,6 +314,25 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(observe(2), (0, 4));
         assert_eq!(observe(4).0, -1);
 
+        if exercise_recovery {
+            let count = unsafe {
+                provider.get::<unsafe extern "C" fn() -> usize>(b"fixture_stop_rejections\0")
+            }
+            .unwrap();
+            let before = unsafe { count() };
+            // Replacement cannot start until the incumbent has actually stopped.
+            unsafe { fault(80) };
+            let result = phase(attempt, 1);
+            unsafe { fault(0) };
+            assert_eq!(result, -1);
+            assert_eq!(unsafe { count() }, before + 1);
+            assert_eq!(phase(attempt, 3), -1);
+            assert_eq!(phase(attempt, 4), -1);
+            assert_eq!(observe(2).0, -1);
+            assert_eq!(observe(4).0, -1);
+            return;
+        }
+
         let finish = || {
             for step in [1, 2] {
                 assert_eq!(phase(attempt, step), 0);
@@ -263,10 +347,20 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         if rollback {
             // Rollback republishes the same logical account and generation from the backup.
             // A copied observation from the retired native owner must still be rejected.
+            let old_peer = dial_current();
+            assert_eq!(peer_generation(old_peer), (0, 4));
             assert_eq!(
                 observe_across_replacement(&provider, || observe(2), finish),
                 (-1, 0),
             );
+            let retired = peer_generation(old_peer);
+            unsafe { host.peer_destroy.unwrap()(host.context, old_peer) };
+            assert_eq!(retired, (-1, 0));
+
+            let restored_peer = dial_current();
+            let restored = peer_generation(restored_peer);
+            unsafe { host.peer_destroy.unwrap()(host.context, restored_peer) };
+            assert_eq!(restored, (0, 4));
         } else {
             finish();
         }
@@ -276,10 +370,6 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     }
 
     // The selected station can really dial the native fixture after publication.
-    unsafe extern "C" fn current(_: *mut c_void) -> u32 {
-        1
-    }
-    let local = c"01010101-0101-0101-0101-010101010101";
     unsafe extern "C" fn credit(context: *mut c_void) -> u32 {
         let left = unsafe { &*context.cast::<std::sync::atomic::AtomicUsize>() };
         u32::from(
@@ -293,41 +383,11 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
     }
     for count in [0, 1] {
         let value = std::sync::atomic::AtomicUsize::new(count);
-        let mut peer = ptr::null_mut();
-        let result = unsafe {
-            host.peer_dial.unwrap()(
-                host.context,
-                c"EchoLink/4294967295".as_ptr(),
-                19,
-                local.as_ptr(),
-                36,
-                960,
-                Some(credit),
-                ptr::from_ref(&value).cast_mut().cast(),
-                &mut peer,
-            )
-        };
+        let (result, peer) = dial(Some(credit), ptr::from_ref(&value).cast_mut().cast());
         assert_eq!(result, -1);
         assert!(peer.is_null());
     }
-    let mut peer = ptr::null_mut();
-    assert_eq!(
-        unsafe {
-            host.peer_dial.unwrap()(
-                host.context,
-                c"EchoLink/4294967295".as_ptr(),
-                19,
-                local.as_ptr(),
-                36,
-                960,
-                Some(current),
-                ptr::null_mut(),
-                &mut peer,
-            )
-        },
-        0
-    );
-    assert!(!peer.is_null());
+    let peer = dial_current();
     unsafe { host.peer_destroy.unwrap()(host.context, peer) };
 
     if prepare_drain {
@@ -339,6 +399,40 @@ pub(crate) fn check(host: &host_abi::rptadv_host_services_v11, wire: u32, prepar
         assert_eq!(begin(7, 9), 0);
         assert_eq!(stage(9, wire, 2, 4, 4), 0);
         assert_eq!(observe(4), (0, 4));
+    }
+}
+
+/// Compare native validation, product delivery, and QSO reclamation after publication.
+fn check_published_incoming(provider: &libloading::Library, incoming_calls: impl Fn() -> usize) {
+    let offer = unsafe {
+        provider.get::<unsafe extern "C" fn(u32) -> u32>(b"fixture_offer_published_peer\0")
+    }
+    .unwrap();
+    let validations = unsafe {
+        provider.get::<unsafe extern "C" fn() -> usize>(b"fixture_pending_validations\0")
+    }
+    .unwrap();
+    let peers =
+        unsafe { provider.get::<unsafe extern "C" fn() -> usize>(b"fixture_peers\0") }.unwrap();
+    for (scenario, validation_count, delivery_count) in [
+        (1, 1, 0), // The provider has advanced beyond the published account generation.
+        (2, 2, 0), // The peer leaves after the initial claim but before final validation.
+        (0, 2, 1), // A subsequent current QSO still reaches the product.
+    ] {
+        assert_eq!(unsafe { peers() }, 0);
+        let before_validations = unsafe { validations() };
+        let before_deliveries = incoming_calls();
+        assert_eq!(unsafe { offer(scenario) }, 1, "scenario {scenario}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unsafe { peers() } != 0 {
+            assert!(std::time::Instant::now() < deadline, "scenario {scenario}");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            unsafe { validations() },
+            before_validations + validation_count
+        );
+        assert_eq!(incoming_calls(), before_deliveries + delivery_count);
     }
 }
 

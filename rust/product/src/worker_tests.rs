@@ -196,6 +196,114 @@ fn transmit_status_reports_ctcss_only_while_ptt_is_requested() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn native_transmit_feedback_preserves_independent_readback_and_deduplicates_edges() {
+    use crate::abi::{
+        URP_RADIO_FEEDBACK_ABI_VERSION, URP_RADIO_FEEDBACK_ACQUISITION_VALID,
+        URP_RADIO_FEEDBACK_READBACK_VALID, URP_RADIO_FEEDBACK_REQUEST_VALID,
+        URP_RADIO_FEEDBACK_SERVICE_VALID, UrpRadioFeedback,
+    };
+    use crate::management::status::edges::RadioSignal;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (mut runtime, owners) = audio_owners();
+    let mut worker = worker();
+    let mut wire = UrpRadioFeedback {
+        struct_size: std::mem::offset_of!(UrpRadioFeedback, programme_buffering) as u32,
+        abi_version: URP_RADIO_FEEDBACK_ABI_VERSION,
+        generation_id: 5,
+        request_id: 9,
+        service_generation: 5,
+        service_request_id: 9,
+        flags: URP_RADIO_FEEDBACK_REQUEST_VALID | URP_RADIO_FEEDBACK_SERVICE_VALID,
+        rendered_ptt: 1,
+        serviced_ptt: 1,
+        // SAFETY: all members of this flat SDK record are scalar values.
+        ..unsafe { std::mem::zeroed() }
+    };
+    let publish = |worker: &RadioWorker, at_ms, wire: &UrpRadioFeedback| {
+        let _ = worker.transmit.status.transmit_observation(at_ms);
+        // SAFETY: the fixture retains the transmit context and complete SDK record and
+        // calls the feedback endpoint serially, as a native provider would.
+        unsafe {
+            feedback_callback(
+                std::ptr::from_ref(&*worker.transmit).cast_mut().cast(),
+                wire,
+            )
+        };
+    };
+
+    publish(&worker, 10, &wire);
+    assert_eq!(worker.transmit.status.physical_transmit(10), None);
+    assert!(worker.transmit.status.edges.pop().is_none());
+    assert!(worker.attach(owners).is_ok());
+    let status = &worker.transmit.status;
+
+    publish(&worker, 20, &wire);
+    let keyed = PhysicalTransmit {
+        at_ms: 20,
+        rendered: Some(true),
+        serviced: Some(true),
+        observed: None,
+    };
+    let assert_edge = |expected: PhysicalTransmit| {
+        assert_eq!(status.physical_transmit(expected.at_ms), Some(expected));
+        let edge = status.edges.pop().unwrap();
+        assert_eq!(edge.at_ms, expected.at_ms);
+        assert_eq!(
+            edge.signal,
+            RadioSignal::PhysicalTransmit {
+                rendered: expected.rendered,
+                serviced: expected.serviced,
+                observed: expected.observed,
+            }
+        );
+    };
+    assert_edge(keyed);
+
+    publish(&worker, 30, &wire);
+    assert_eq!(
+        status.physical_transmit(30),
+        Some(PhysicalTransmit { at_ms: 30, ..keyed })
+    );
+    assert!(status.edges.pop().is_none());
+
+    wire.request_id = 10;
+    wire.service_request_id = 10;
+    wire.rendered_ptt = 0;
+    wire.serviced_ptt = 0;
+    wire.flags |= URP_RADIO_FEEDBACK_ACQUISITION_VALID | URP_RADIO_FEEDBACK_READBACK_VALID;
+    wire.readback_generation = wire.generation_id;
+    wire.readback_request_id = wire.request_id;
+    wire.sample_index = 960;
+    wire.acquired_sample_index = 912;
+    wire.acquisition_age_frames = 48;
+    wire.observed_ptt = 1;
+    publish(&worker, 40, &wire);
+    let released = PhysicalTransmit {
+        at_ms: 40,
+        rendered: Some(false),
+        serviced: Some(false),
+        observed: Some(true),
+    };
+    assert_edge(released);
+    assert!(status.edges.pop().is_none());
+    assert_eq!(
+        status.physical_transmit(40 + radio_feedback::FRESH_MS),
+        Some(released)
+    );
+    assert_eq!(
+        status.physical_transmit(41 + radio_feedback::FRESH_MS),
+        None
+    );
+
+    drop(worker.stop());
+    assert!(runtime.stop(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn transmit_policy_edges_and_snapshots_share_checked_callback_state() {
     use crate::management::status::edges::RadioSignal;
     use rpt_advanced_core::controller::TransmitPolicyStatus;
@@ -261,6 +369,82 @@ fn authoritative_unkey_requires_confirmed_fresh_inactive_input() {
             expected.then_some((at_ms, RadioSignal::ReceiveRelease(release)))
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_pending_receive_release_marks_the_old_observation_lost() {
+    use crate::management::status::edges::RadioSignal;
+    use rpt_advanced_core::controller::LocalReceiveRelease;
+
+    let status = RadioStatus::default();
+    let mut tracker = ReceiveReleaseTracker::default();
+    status.receive_sample_ms.store(101, Ordering::Release);
+    status.observe_qualified(Some(true), 100);
+    assert!(status.edges.pop().is_some());
+    let first = LocalReceiveRelease {
+        duration_samples: 48,
+        kerchunk: true,
+    };
+    let latest = LocalReceiveRelease {
+        duration_samples: 960,
+        kerchunk: false,
+    };
+
+    // The TX route can resume while the RX owner still reports the same physical burst.
+    tracker.observe(&status, 1, 100, ReceiveTrace::Admitted(1), None);
+    tracker.observe(&status, 1, 110, ReceiveTrace::Closed, Some(first));
+    assert!(!status.edges.lost());
+    tracker.observe(&status, 1, 111, ReceiveTrace::Admitted(1), None);
+    tracker.observe(&status, 1, 112, ReceiveTrace::Closed, Some(latest));
+    assert!(status.edges.lost());
+    assert!(status.edges.pop().is_none());
+
+    status.observe_qualified(Some(false), 113);
+    assert!(status.edges.pop().is_some());
+    tracker.observe(&status, 1, 113, ReceiveTrace::Other, None);
+    let published = status.edges.pop().unwrap();
+    assert_eq!(published.at_ms, 112);
+    assert_eq!(published.signal, RadioSignal::ReceiveRelease(latest));
+    assert!(status.edges.pop().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receive_burst_identifier_saturation_keeps_the_last_correlatable_release() {
+    use crate::management::status::edges::RadioSignal;
+
+    let status = RadioStatus::default();
+    let maximum = u64::MAX >> 1;
+    status.qualified_burst.store(maximum - 1, Ordering::Release);
+    status.observe_qualified(Some(true), 100);
+    assert_eq!(status.qualified_burst.load(Ordering::Acquire), maximum);
+    status.observe_qualified(Some(false), 110);
+    let last_release = status.qualified_end.load(Ordering::Acquire);
+    assert_eq!(last_release >> 1, maximum);
+    assert_eq!(last_release & 1, 1);
+    while status.edges.pop().is_some() {}
+
+    status.observe_qualified(Some(true), 120);
+    assert_eq!(status.qualified_burst.load(Ordering::Acquire), u64::MAX);
+    status.observe_qualified(Some(false), 130);
+    assert_eq!(status.qualified_end.load(Ordering::Acquire), last_release);
+    let signals = std::iter::from_fn(|| status.edges.pop())
+        .map(|edge| edge.signal)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        signals,
+        [
+            RadioSignal::Receive {
+                qualified: true,
+                duration_ms: None,
+            },
+            RadioSignal::Receive {
+                qualified: false,
+                duration_ms: Some(10),
+            },
+        ],
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -589,6 +773,7 @@ fn malformed_callback_pointers_fail_without_publishing_audio_or_keying() {
     let mut keyed = 99;
     let mut ctcss_enabled = 99;
     unsafe {
+        feedback_callback(std::ptr::null_mut(), std::ptr::null());
         assert_eq!(
             receive_callback(
                 receive,
@@ -657,6 +842,14 @@ fn malformed_callback_pointers_fail_without_publishing_audio_or_keying() {
         );
         assert_eq!(output, [0.0; 8]);
     }
+    assert_eq!(
+        worker
+            .transmit
+            .status
+            .physical_feedback
+            .load(Ordering::Acquire),
+        0
+    );
 }
 
 #[test]

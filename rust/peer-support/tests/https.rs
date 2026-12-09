@@ -4,7 +4,6 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +12,7 @@ use rptadv_peer_support::https::{
     CoordinatorInbox, Listener, OriginPolicy, ServerIdentity, ServiceId, ServiceTrust, StatusMeter,
     StatusResyncReason, StatusStream,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::{
@@ -21,34 +20,11 @@ use tokio_tungstenite::tungstenite::{
     protocol::{Role, frame::coding::CloseCode},
 };
 
-struct Pki(PathBuf);
+#[path = "support/https_pki.rs"]
+mod pki;
+use pki::Pki;
 
 impl Pki {
-    fn new() -> Self {
-        let dir = Command::new("mktemp").arg("-d").output().unwrap();
-        assert!(dir.status.success());
-        let pki = Self(PathBuf::from(String::from_utf8(dir.stdout).unwrap().trim()));
-        let output = Command::new("sh")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/https-pki.sh"))
-            .arg(&pki.0)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "test PKI creation failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        pki
-    }
-
-    fn cert(&self, name: &str) -> CertificateDer<'static> {
-        CertificateDer::from_pem_file(self.0.join(format!("{name}.pem"))).unwrap()
-    }
-
-    fn key(&self, name: &str) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::from_pem_file(self.0.join(format!("{name}.key"))).unwrap()
-    }
-
     fn trust(&self, ca: &str, names: &[(&str, &str)]) -> ServiceTrust {
         let pins = names
             .iter()
@@ -77,11 +53,20 @@ impl Pki {
     }
 
     fn client(&self, ca: &str, name: Option<&str>) -> Arc<ClientConfig> {
+        self.client_versions(ca, name, rustls::DEFAULT_VERSIONS)
+    }
+
+    fn client_versions(
+        &self,
+        ca: &str,
+        name: Option<&str>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();
         roots.add(self.cert(ca)).unwrap();
         let builder =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(versions)
                 .unwrap()
                 .with_root_certificates(roots);
         Arc::new(match name {
@@ -93,10 +78,34 @@ impl Pki {
     }
 }
 
-impl Drop for Pki {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
+#[test]
+fn pinned_tls12_accepts_a_signed_request_and_rejects_ambiguous_identity_sets() {
+    let pki = Pki::new();
+    let pin = ServiceTrust::leaf_pin(&pki.cert("cli"));
+    let identities = vec![
+        (pin, ServiceId::new("first").unwrap()),
+        (pin, ServiceId::new("second").unwrap()),
+    ];
+    assert!(matches!(
+        ServiceTrust::new(vec![pki.cert("client")], identities),
+        Err(rptadv_peer_support::https::TransportError::Policy)
+    ));
+
+    let trust = pki.trust("client", &[("cli", "fixture-cli")]);
+    assert_eq!(format!("{trust:?}"), "ServiceTrust");
+    let (listener, mut inbox) = pki.start(trust);
+    let mut client = connect(
+        listener.local_addr(),
+        pki.client_versions("backend", Some("cli"), &[&rustls::version::TLS12]),
+        "localhost",
+    );
+    send(&mut client, GET).unwrap();
+    claim(&mut inbox).respond(hyper::Response::new(Vec::new()));
+    assert_eq!(status(&mut client).unwrap(), 200);
+    assert_eq!(
+        client.get_ref().conn.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
 }
 
 type Client = BufReader<StreamOwned<ClientConnection, TcpStream>>;
@@ -890,6 +899,8 @@ fn enforces_origin_media_uri_and_streamed_body_bounds_before_claim() {
         (valid("/", "Authorization: Bearer rptadv_fixture\r\n"), 403),
         (valid("/", "X-HTTP-Method-Override: GET\r\n"), 400),
         (valid("/", "Content-Encoding: gzip\r\n"), 415),
+        ("OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n".into(), 400),
+        ("PATCH / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json-patch+json\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".into(), 415),
         (valid("https://elsewhere.local/a", ""), 400),
         (valid("//user@elsewhere.local/a", ""), 400),
         (valid(&format!("/{}", "x".repeat(3000)), ""), 414),
@@ -1010,8 +1021,13 @@ fn kept_session_expires_and_reconnect_performs_full_handshake() {
 #[test]
 fn queued_work_expires_or_is_withdrawn_and_claimed_work_survives_disconnect() {
     let pki = Pki::new();
-    let (mut listener, mut inbox) = pki.start(pki.trust("client", &[("cli", "cli")]));
-    let config = pki.client("backend", Some("cli"));
+    let proxy_trust = || {
+        pki.trust("client", &[("nginx", "ingress")])
+            .with_browser_principal_proxies([ServiceTrust::leaf_pin(&pki.cert("nginx"))])
+            .unwrap()
+    };
+    let (mut listener, mut inbox) = pki.start(proxy_trust());
+    let config = pki.client("backend", Some("nginx"));
     let address = listener.local_addr();
     let open = || connect(address, Arc::clone(&config), "localhost");
     let mut accepted_client = open();
@@ -1037,18 +1053,26 @@ fn queued_work_expires_or_is_withdrawn_and_claimed_work_survives_disconnect() {
         // queue filled, independent of which client was the ninth to reach dispatch.
         std::thread::scope(|scope| {
             let (ready, results) = std::sync::mpsc::channel();
+            let wire: &[u8] = if outcome == "renew" {
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Rpt-Advanced-Oidc-Issuer: https://fixture.local\r\nX-Rpt-Advanced-Oidc-Subject: operator\r\n\r\n"
+            } else {
+                GET
+            };
             for mut client in connected {
-                send(&mut client, GET).unwrap();
+                send(&mut client, wire).unwrap();
                 let ready = ready.clone();
                 scope.spawn(move || ready.send(status(&mut client).unwrap()).unwrap());
             }
             assert_eq!(results.recv_timeout(Duration::from_secs(1)).unwrap(), 503);
             if outcome == "renew" {
-                listener
-                    .replace_trust(pki.trust("client", &[("cli", "cli")]))
-                    .unwrap();
+                listener.replace_trust(proxy_trust()).unwrap();
                 for _ in 0..8 {
-                    claim(&mut inbox).respond(
+                    let request = claim(&mut inbox);
+                    assert_eq!(
+                        request.browser_principal().unwrap().issuer(),
+                        "https://fixture.local"
+                    );
+                    request.respond(
                         hyper::Response::builder()
                             .status(204)
                             .body(Vec::new())
@@ -1074,7 +1098,7 @@ fn queued_work_expires_or_is_withdrawn_and_claimed_work_survives_disconnect() {
     }
     drop(listener);
     assert!(inbox.try_recv().is_none());
-    assert_eq!(accepted.actor.as_str(), "cli");
+    assert_eq!(accepted.actor.as_str(), "ingress");
     accepted.respond(
         hyper::Response::builder()
             .status(204)
@@ -1324,6 +1348,7 @@ fn browser_principal_is_per_request_and_requires_an_exact_proxy_pin() {
         assertion(&"a".repeat(256)),
         assertion("subject-a\r\nX-Rpt-Advanced-Oidc-Subject: duplicate"),
         valid_assertion.replace(issuer, "http://fixture.local/realms/test"),
+        valid_assertion.replace(issuer, "https://user@fixture.local/realms/test"),
         valid_assertion.replace(issuer, "https://fixture.local/realms/test?source=example"),
         valid_assertion.replace(issuer, "https://fixture.local/realms/test#settings"),
         valid_assertion.replace(

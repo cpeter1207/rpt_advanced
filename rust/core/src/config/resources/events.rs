@@ -116,7 +116,8 @@ struct Inherited {
     display_name: Option<String>,
     groups: BTreeSet<PortKey>,
 }
-struct Layer<'a> {
+struct Layer<'a, Compile> {
+    compile: Compile,
     binding: ResourceBinding,
     zone: Option<&'a str>,
     warnings: &'a mut Vec<CandidateWarning>,
@@ -125,7 +126,10 @@ fn name(v: &Value) -> Option<&str> {
     v.as_str()
         .filter(|s| !s.is_empty() && s.chars().count() <= 63)
 }
-impl Layer<'_> {
+impl<Compile> Layer<'_, Compile>
+where
+    Compile: Fn(&str, Option<&str>) -> Result<Recurrence, CalendarError>,
+{
     fn warn(&mut self, warning: super::ResourceWarning) {
         self.warnings.push(CandidateWarning {
             resource: self.binding,
@@ -153,7 +157,7 @@ impl Layer<'_> {
             ) else {
                 return Ok(None);
             };
-            match Recurrence::compile(at, self.zone) {
+            match (self.compile)(at, self.zone) {
                 Ok(compiled) => result.push((Arc::new(compiled), key.to_owned())),
                 Err(CalendarError::Provider) => {
                     return Err(EventError::Calendar(CalendarError::Provider));
@@ -179,7 +183,7 @@ impl Layer<'_> {
                         let result = v
                             .as_str()
                             .ok_or(CalendarError::Text)
-                            .and_then(|s| Recurrence::compile(s, self.zone));
+                            .and_then(|s| (self.compile)(s, self.zone));
                         match result {
                             Ok(s) => out.at = Some(Trigger::Calendar(Arc::new(s))),
                             Err(CalendarError::Provider) => {
@@ -348,6 +352,15 @@ impl ModularCandidate<'_> {
         commands: &ScopedCommands,
         zone: Option<&str>,
     ) -> Result<ScopedEvents, EventError> {
+        self.event_profiles_with(commands, zone, Recurrence::compile)
+    }
+
+    fn event_profiles_with(
+        &self,
+        commands: &ScopedCommands,
+        zone: Option<&str>,
+        compile: impl Fn(&str, Option<&str>) -> Result<Recurrence, CalendarError>,
+    ) -> Result<ScopedEvents, EventError> {
         crate::schedule::recurrence::provider_ready().map_err(EventError::Calendar)?;
         let registry = self.registry();
         let site = ResourceScope::Site(registry.site_id());
@@ -394,6 +407,7 @@ impl ModularCandidate<'_> {
                     .or_insert_with(|| (binding, Inherited::default()));
                 *declaration = binding;
                 let mut layer = Layer {
+                    compile: &compile,
                     binding,
                     zone,
                     warnings: &mut result.warnings,
@@ -444,6 +458,16 @@ mod tests {
         format!("00000000-0000-4000-8000-{n:012}").parse().unwrap()
     }
     fn resolve(site_event: Value, port_event: Value) -> Result<ScopedEvents, EventError> {
+        resolve_with(site_event, port_event, |candidate, commands| {
+            candidate.event_profiles(commands, None)
+        })
+    }
+
+    fn resolve_with(
+        site_event: Value,
+        port_event: Value,
+        prepare: impl FnOnce(&ModularCandidate<'_>, &ScopedCommands) -> Result<ScopedEvents, EventError>,
+    ) -> Result<ScopedEvents, EventError> {
         let site = ResourceScope::Site(id(1));
         let port = ResourceScope::Port(id(2));
         let mut docs = vec![];
@@ -517,7 +541,46 @@ mod tests {
             .collect::<Vec<_>>();
         let candidate = ModularCandidate::assemble(&reg, &captured).unwrap();
         let commands = candidate.command_language(port).unwrap();
-        candidate.event_profiles(&commands, None)
+        prepare(&candidate, &commands)
+    }
+
+    #[test]
+    fn provider_refusal_aborts_port_boundary_and_warning_preparation() {
+        const AT: &str = "every day at 06:00";
+        let zone = Some("America/Chicago");
+        for port_event in [
+            json!({"start":{"at":AT}}),
+            json!({"start":{"warnings":[{"at":AT,"macro":"notice"}]}}),
+        ] {
+            let result = resolve_with(
+                json!({"start":{"at":"controller_start","macro":"notice"}}),
+                port_event,
+                |candidate, commands| {
+                    let incumbent = candidate.event_profiles(commands, zone).unwrap();
+                    let event = &incumbent.events[0];
+                    assert_eq!(event.binding.id, id(5));
+                    assert_eq!(event.start.command.binding.id, id(3));
+                    assert!(incumbent.warnings.is_empty());
+
+                    let result =
+                        candidate.event_profiles_with(commands, zone, |source, host_zone| {
+                            assert_eq!((source, host_zone), (AT, zone));
+                            Err(CalendarError::Provider)
+                        });
+                    let calendar = match &event.start.at {
+                        Trigger::ControllerStart => &event.start.warnings[0].at,
+                        Trigger::Calendar(calendar) => calendar,
+                    };
+                    assert_eq!(calendar.source(), AT);
+                    assert_eq!(calendar.effective_zone(), Ok("America/Chicago"));
+                    result
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(EventError::Calendar(CalendarError::Provider))
+            ));
+        }
     }
     #[test]
     fn resolves_flat_named_events_with_per_field_inherited_fallback() {

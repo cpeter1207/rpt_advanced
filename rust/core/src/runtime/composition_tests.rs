@@ -754,6 +754,36 @@ fn real_argument_fallback_resolves_the_installed_forms_own_normal_binding() {
     assert_eq!(formatted.text, format!("PORT {}", at_playback.node));
 }
 #[test]
+fn captured_link_count_remains_numeric_and_unitless_rig_settings_stay_silent() {
+    let mut values = snapshot();
+    values.capture_builtin(&Message::LinkStatus {
+        count: 2,
+        peer: "1000",
+        mode: crate::messages::LinkDisplayMode::Monitor,
+    });
+    assert_eq!(
+        values.builtin["link-status"]["count"],
+        crate::messages::MessageArgument::Number(2.0)
+    );
+    let catalog = MessageCatalog::from_sources(
+        "en-US",
+        include_str!("../../../../messages/en-US.ftl"),
+        None,
+    )
+    .unwrap();
+    for (units, expected) in [(0.0, ""), (4.0, "DB")] {
+        let arguments = BTreeMap::from([(
+            "units".into(),
+            crate::messages::MessageArgument::Number(units),
+        )]);
+        let forms = catalog
+            .format_named_scoped("remote-unit", &arguments, &Default::default())
+            .unwrap();
+        assert_eq!(forms.morse, expected);
+    }
+}
+
+#[test]
 fn sparse_builtin_presentation_retains_its_captured_arguments() {
     let (catalog, bindings) = MessageCatalog::from_sources(
         "en-US",

@@ -344,12 +344,17 @@ fn native_remote_hangup_is_distinct_from_an_ended_transport() {
     reset();
     let mut peer = PeerIo::dial(c"radio@host/200", c"100", 8, || true).unwrap();
     host(|state| state.failure = 31);
-    for (source, expected) in [
-        (c"", Error::Hangup),
-        (c"Local/controller", Error::Hangup),
-        (c"IAX2/test", Error::RemoteHangup),
+    for (source, name, expected) in [
+        (None, Some(c"IAX2/test"), Error::Hangup),
+        (Some(c"IAX2/test"), None, Error::Hangup),
+        (Some(c""), Some(c"IAX2/test"), Error::Hangup),
+        (Some(c"Local/controller"), Some(c"IAX2/test"), Error::Hangup),
+        (Some(c"IAX2/test"), Some(c"IAX2/test"), Error::RemoteHangup),
     ] {
-        host(|state| state.hangup_source = source);
+        host(|state| {
+            state.hangup_source = source;
+            state.channel_name = name;
+        });
         assert_eq!(peer.ready(), Err(expected));
         assert_eq!(peer.read(|_| panic!("ended transport")), Err(expected));
     }
@@ -362,14 +367,22 @@ fn native_remote_hangup_is_distinct_from_an_ended_transport() {
 unsafe extern "C" fn ast_channel_name(
     _: *const crate::bindings::ast_channel,
 ) -> *const std::ffi::c_char {
-    c"IAX2/test".as_ptr()
+    crate::fixture::host(|state| {
+        state
+            .channel_name
+            .map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
+    })
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ast_channel_hangupsource(
     _: *const crate::bindings::ast_channel,
 ) -> *const std::ffi::c_char {
-    crate::fixture::host(|state| state.hangup_source.as_ptr())
+    crate::fixture::host(|state| {
+        state
+            .hangup_source
+            .map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
+    })
 }
 
 #[unsafe(no_mangle)]

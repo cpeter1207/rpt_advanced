@@ -21,6 +21,8 @@ pub use prewarm::ActivityGuard;
 mod speech;
 #[path = "media/speech_disk.rs"]
 mod speech_disk;
+#[cfg(test)]
+pub(crate) const SPEECH_CACHE_READ_LIMIT: usize = speech_disk::MAX_RECORD_BYTES;
 #[path = "media/text.rs"]
 pub mod text;
 #[path = "media/upload.rs"]
@@ -280,7 +282,6 @@ unsafe impl Send for ProviderStream {}
 
 enum StreamStep {
     Pending,
-    Format,
     Samples(usize),
     Eof,
 }
@@ -322,7 +323,7 @@ impl ProviderStream {
             (PENDING, 0, 0) => Ok(StreamStep::Pending),
             (FORMAT, rate @ 8000..=192000, 0) if self.rate.is_none() => {
                 self.rate = Some(rate);
-                Ok(StreamStep::Format)
+                Ok(StreamStep::Pending)
             }
             (SAMPLES, 0, n)
                 if self.rate.is_some()
@@ -343,11 +344,11 @@ impl ProviderStream {
 
     fn await_format(&mut self, cancel: &ffi::rptadv_media_cancellation) -> Result<(), MediaError> {
         loop {
-            match self.step(&mut [0.0], cancel)? {
-                StreamStep::Format => return Ok(()),
-                StreamStep::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
-                _ => return Err(MediaError::InvalidOutput),
+            self.step(&mut [0.0], cancel)?;
+            if self.rate.is_some() {
+                return Ok(());
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -361,7 +362,6 @@ impl ProviderStream {
                 StreamStep::Samples(n) => return Ok(n),
                 StreamStep::Eof => return Ok(0),
                 StreamStep::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
-                StreamStep::Format => return Err(MediaError::InvalidOutput),
             }
         }
     }

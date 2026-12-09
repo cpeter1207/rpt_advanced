@@ -107,19 +107,50 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
             (result, lines)
         };
         assert_eq!(read_status(owner.descriptor(), LOCAL), (0, Vec::new()));
+        let table = owner.descriptor();
+        // SAFETY: the missing sink must be rejected before any callback access.
+        assert_eq!(
+            unsafe {
+                table.echo_account_status.unwrap()(
+                    table.context,
+                    LOCAL.as_ptr().cast(),
+                    LOCAL.len(),
+                    None,
+                    ptr::null_mut(),
+                )
+            },
+            -1
+        );
 
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static INCOMING_CALLS: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn incoming(
             _: *const abi::rptadv_incoming_peer_v1,
             _: *mut c_void,
         ) -> i32 {
+            INCOMING_CALLS.fetch_add(1, Ordering::Release);
             1
         }
         let control = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
         owner.context.managed_echo =
             Some(managed_echo::Frontend::new(control.cast(), incoming, None));
         owner.descriptor.managed_echo_provider = &managed_echo::OPERATIONS;
-        accounts::check(owner.descriptor(), 7, true);
+        let exercise_recovery = scenario == "replacement-stop";
+        accounts::check(owner.descriptor(), 7, true, exercise_recovery, || {
+            INCOMING_CALLS.load(Ordering::Acquire)
+        });
         let read = || read_status(owner.descriptor(), LOCAL);
+        if exercise_recovery {
+            assert_eq!(read(), (0, Vec::new()));
+            assert_eq!(
+                wait_echo_step(|| unsafe {
+                    managed_echo::OPERATIONS.shutdown.unwrap()(owner.descriptor.context)
+                }),
+                0
+            );
+            assert_eq!(read(), (0, Vec::new()));
+            return;
+        }
         let (result, lines) = read();
         assert_eq!(result, 0);
         let [line] = lines.as_slice() else {
@@ -190,7 +221,8 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
                 assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (2, 1));
             }
             "shutdown-during-apply" => {
-                // Leave attempt 9's apply worker for shutdown to join.
+                // Keep the provider exchange full until shutdown cancels the pending edit.
+                unsafe { set_fault(81) };
                 assert_eq!(
                     unsafe {
                         managed_echo::OPERATIONS.step.unwrap()(owner.descriptor.context, 9, 1)
@@ -206,6 +238,14 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
             }),
             0
         );
+        if scenario == "shutdown-during-apply" {
+            let pending = unsafe {
+                fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_pending_exchanges\0")
+            }
+            .unwrap();
+            unsafe { set_fault(0) };
+            assert!(unsafe { pending() } > 0);
+        }
         assert_eq!(unsafe { (native_accounts(), native_contexts()) }, (0, 0));
         assert_eq!(read(), (0, Vec::new()));
         assert_eq!(
@@ -225,7 +265,13 @@ fn echo_accounts_prepare_before_activation_and_dial_from_the_stable_context() {
     search.extend(std::env::split_paths(
         &std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default(),
     ));
-    for scenario in ["attach", "apply", "reverse", "shutdown-during-apply"] {
+    for scenario in [
+        "attach",
+        "apply",
+        "reverse",
+        "shutdown-during-apply",
+        "replacement-stop",
+    ] {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -270,10 +316,31 @@ fn managed_echo_without_accounts_confirms_configuration_and_stops_immediately() 
     }
 
     let mut owner = HostServicesOwner::new(None).unwrap();
-    let control = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
-    owner.context.managed_echo = Some(managed_echo::Frontend::new(control.cast(), incoming, None));
     let context = owner.descriptor().context;
     let operations = &managed_echo::OPERATIONS;
+    let row: abi::rptadv_managed_echo_row_v1 = unsafe { std::mem::zeroed() };
+    let id = [1u8; 16];
+    for absent in [ptr::null_mut(), context] {
+        let mut out: abi::rptadv_managed_echo_status_v1 = unsafe { std::mem::zeroed() };
+        out.struct_size = size_of_val(&out) as u32;
+        out.abi_version = 1;
+        out.generation = u64::MAX;
+        // SAFETY: Context is null or belongs to the live host. All records are fully allocated.
+        unsafe {
+            assert_eq!(operations.begin.unwrap()(absent, 0, 1), -1);
+            assert_eq!(operations.row.unwrap()(absent, 1, &row), -1);
+            assert_eq!(operations.step.unwrap()(absent, 1, 1), -1);
+            assert_eq!(operations.shutdown.unwrap()(absent), -1);
+            assert_eq!(
+                operations.observe.unwrap()(absent, id.as_ptr(), id.as_ptr(), 1, &mut out),
+                -1
+            );
+        }
+        assert_eq!(out.generation, u64::MAX);
+    }
+
+    let control = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
+    owner.context.managed_echo = Some(managed_echo::Frontend::new(control.cast(), incoming, None));
     // SAFETY: the host retains its frontend and control descriptor until after shutdown.
     unsafe {
         assert_eq!(operations.begin.unwrap()(context, 0, 1), 0);
@@ -384,6 +451,45 @@ fn check_attach_withdrawal(table: &host_abi::rptadv_host_services_v11, local: &s
 fn echo_media_and_registration_dispatch_preserves_the_provider_contract() {
     let host = HostServicesOwner::new(None).unwrap();
     unsafe { media::check(host.descriptor().context) };
+}
+
+#[test]
+fn rejected_incoming_echo_releases_the_unconsumed_wrapper() {
+    unsafe extern "C" fn refuse(_: *const abi::rptadv_incoming_peer_v1, _: *mut c_void) -> i32 {
+        1
+    }
+
+    let fixture = support::Fixture::new("network");
+    let peer = fixture.peer();
+    let owners = Arc::strong_count(&peer);
+    // SAFETY: the fixture's claimed QSO has an incoming source, and the callback retains no pointer.
+    unsafe { incoming_echo(refuse, Arc::clone(&peer)) };
+    assert_eq!(Arc::strong_count(&peer), owners);
+}
+
+#[test]
+fn echo_registration_requires_the_owning_host_context() {
+    unsafe extern "C" fn idle_step(_: *mut c_void) -> i32 {
+        0
+    }
+
+    with_fixture_echo_peer(|peer| {
+        let mut registration = ptr::dangling_mut();
+        // SAFETY: the fixture lends a valid peer. No callback may be registered without its host.
+        assert_eq!(
+            unsafe {
+                peer_step_attach(
+                    ptr::null_mut(),
+                    peer,
+                    Some(idle_step),
+                    ptr::null_mut(),
+                    &mut registration,
+                )
+            },
+            -1
+        );
+        assert!(registration.is_null());
+    });
 }
 
 #[test]

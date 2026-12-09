@@ -125,15 +125,22 @@ fn public_capability_uses_exact_port_mask_and_published_pin_name() {
         cached_pin_capability(&reference, ResourceKind::Output, cached),
         None
     );
-    reference.property = "/gpio/pins/02".into();
-    assert_eq!(
-        cached_pin_capability(&reference, ResourceKind::Input, cached),
-        None
-    );
+    let no_cache = |_, _| panic!("an invalid pin request must not consult the device");
+    for name in ["/gpio/pins/02", "/gpio/pins/RX"] {
+        reference.property = name.into();
+        assert_eq!(
+            cached_pin_capability(&reference, ResourceKind::Input, no_cache),
+            None
+        );
+    }
     reference.property = "/gpio/pins/3".into();
     assert_eq!(
         cached_pin_capability(&reference, ResourceKind::Output, cached),
         Some(InterfaceCapability::DigitalOutput)
+    );
+    assert_eq!(
+        cached_pin_capability(&reference, ResourceKind::Alarm, no_cache),
+        None
     );
 }
 
@@ -217,6 +224,30 @@ fn declared_site_pins_keep_radio_signaling_and_general_io_separate() {
         without_bank.settings.interface.parallel.base_address = 0;
         assert_eq!(declared(&without_bank, "/parallel/pins/2", output), None);
     }
+
+    let addressed = prepare(
+        &[(LOCAL, "local", json!({}))],
+        &[(
+            LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"fixture-radio"},
+                "parallel":{"device":"","base_address":888,
+                    "outputs":{"2":"out0"},"inputs":{"10":"in"}}}),
+        )],
+    );
+    let profile = addressed.runtime().radio.port(port).unwrap();
+    assert_eq!(profile.interface.parallel.device, "");
+    assert_eq!(profile.interface.parallel.base_address, 888);
+    assert_eq!(declared(profile, "/parallel/pins/2", output), writable);
+    assert_eq!(
+        declared(profile, "/parallel/pins/2", ResourceKind::Alarm),
+        None
+    );
+    assert_eq!(
+        declared(profile, "/parallel/pins/10", input),
+        Some(InterfaceCapability::Boolean)
+    );
 
     // SPHUSB dedicates pins 2, 3 and 4 to the decoder, carrier and PTT.
     // DSP encode leaves its ordinary output available to site equipment.

@@ -3,14 +3,14 @@ use crate::{
     link::{
         dispatcher::{MediaWorker, PreparedDispatch},
         ring::{InboundConsumer, InboundPolicy, InboundProducer, InboundRing},
-        session::{Command as PeerCommand, Event, PeerControl, PeerIoWorker, PeerSession},
+        session::{Command as PeerCommand, PeerControl, PeerIoWorker, PeerSession, ReceivedEvent},
         text::{TextDestination, TextPayload, TextRouter},
     },
     media::{
         NativeMediaPreparer,
         text::{TextExecutor, TextReader},
     },
-    phone::{PhoneCalls, PrivatePhoneReply},
+    phone::{PhoneCalls, PrivatePhoneReply, RetiredCall},
     services::{HostServices, PeerIo, ProcessedPeer},
     status_post::StatusPostService,
     worker::{Audio, AudioOwners, LocalRingUpdate, PrepareFailure, RadioWorker},
@@ -85,6 +85,15 @@ mod remote;
 #[cfg(target_os = "linux")]
 #[path = "host_selection.rs"]
 pub(crate) mod selection;
+
+fn protocol_label(protocol: ProtocolId) -> &'static str {
+    match protocol {
+        ProtocolId::AllStarLink => "allstarlink",
+        ProtocolId::EchoLink => "echolink",
+        ProtocolId::Phone => "phone",
+        ProtocolId::WebRtc => "webrtc",
+    }
+}
 
 /// Maximum supported hardware voice frame, prepared before worker entry.
 pub const MAXIMUM_FRAMES: usize = 4096;
@@ -312,6 +321,14 @@ struct PeerOwner {
     group: Option<GroupMemberSelection>,
     announced: bool,
     control: PeerControl,
+}
+
+#[cfg(target_os = "linux")]
+impl PeerOwner {
+    fn station_id(&self) -> rpt_advanced_core::config::resources::candidate::ResourceId {
+        // Admission matched this exact name to a runtime port created from its registry UUID.
+        self.local.parse().expect("admitted peer station UUID")
+    }
 }
 
 /// Own one dial's outcomes until its exact peer ingress is acknowledged or torn down.
@@ -570,10 +587,8 @@ fn prepared(
         use crate::link::private_radio::{Radio, Redirect};
         use rpt_advanced_core::config::resources::profiles::PhonePlayoutDestination;
         let reply = activity.reply_target();
-        let bound = u64::from(settings.timing.maximum_latency_ms)
-            .checked_mul(48)
-            .and_then(|samples| usize::try_from(samples).ok())
-            .ok_or(RuntimeError::Preparation)?;
+        let bound = usize::try_from(u64::from(settings.timing.maximum_latency_ms) * 48)
+            .map_err(|_| RuntimeError::Preparation)?;
         let PeerAudio {
             inbound,
             input,
@@ -734,19 +749,10 @@ impl Host {
         media: NativeMediaPreparer,
         services: HostServices,
         epoch: Instant,
-    ) -> Result<Self, RuntimeError> {
-        Self::with_capacity(media, services, epoch, 1)
-    }
-
-    fn with_capacity(
-        media: NativeMediaPreparer,
-        services: HostServices,
-        epoch: Instant,
-        ports: usize,
+        runtime: Runtime<Audio, GenerationControl>,
     ) -> Result<Self, RuntimeError> {
         let phone_calls = PhoneCalls::new(128, 16).map_err(|_| RuntimeError::Preparation)?;
-        let text =
-            TextExecutor::new(ports, media.clone()).map_err(|_| RuntimeError::Preparation)?;
+        let text = TextExecutor::new(1, media.clone()).map_err(|_| RuntimeError::Preparation)?;
         let peer_io = PeerIoWorker::start(epoch).map_err(|_| RuntimeError::Device)?;
         Ok(Self {
             reload_text: None,
@@ -759,7 +765,7 @@ impl Host {
             remote_pending: Vec::new(),
             text,
             text_notice_after_ms: 0,
-            runtime: Runtime::idle(),
+            runtime,
             media,
             #[cfg(target_os = "linux")]
             speech_prewarm: None,
@@ -1026,22 +1032,16 @@ impl Host {
         self.runtime
             .settings(local)
             .ok_or(RuntimeError::MissingNode)?;
-        let identity = PeerIdentity::from_operator(remote).map_err(|_| RuntimeError::Rejected)?;
-        if identity.protocol() == ProtocolId::EchoLink {
-            #[cfg(target_os = "linux")]
-            if !self.echo.accepts(local) {
-                return Err(RuntimeError::Rejected);
-            }
-            return if source.is_none() {
-                Ok(format!(
-                    "EchoLink/{}",
-                    identity.node().ok_or(RuntimeError::Rejected)?
-                ))
-            } else {
-                Err(RuntimeError::Rejected)
-            };
+        let node = rpt_advanced_core::link::EchoAlias::parse(remote)
+            .map_err(|_| RuntimeError::Rejected)?;
+        #[cfg(target_os = "linux")]
+        if !self.echo.accepts(local) {
+            return Err(RuntimeError::Rejected);
         }
-        Err(RuntimeError::Rejected)
+        if source.is_some() {
+            return Err(RuntimeError::Rejected);
+        }
+        Ok(format!("EchoLink/{node}"))
     }
     /// Admit an inspected peer through common policy. Echo's fresh provider QSO
     /// supplies authentication; only IAX uses an ASL directory/source lookup.
@@ -1067,7 +1067,8 @@ impl Host {
             return Err(RuntimeError::Rejected);
         }
         if io.identity().protocol() == ProtocolId::Phone {
-            if !io.source_media() || io.async_owner().is_none() {
+            // Provider admission already requires an async owner for source media.
+            if !io.source_media() {
                 return Err(RuntimeError::Rejected);
             }
             self.authorize_phone_owner(
@@ -1286,7 +1287,7 @@ impl Host {
         Ok(())
     }
 
-    /// Announce the exact endpoint once the prepared ingress is usable.
+    /// Announce a usable ingress and settle any dial belonging to that exact endpoint.
     fn announce_peer_attachment(&mut self, local: &str, remote: &str, connection: u64) {
         let Some(peer) = self
             .peers
@@ -1295,35 +1296,63 @@ impl Host {
         else {
             return;
         };
-        if std::mem::replace(&mut peer.announced, true) {
-            return;
-        }
         let protocol = if peer.control.text_origin().protocol == ProtocolId::EchoLink as u32 {
             ProtocolId::EchoLink
         } else {
             ProtocolId::AllStarLink
         };
-        let command_reply = self
-            .pending_link_dials
-            .get(&connection)
-            .is_some_and(|dial| dial.phone.is_some() || dial.receiver.is_some());
-        if command_reply {
-            self.runtime
-                .cancel_link_disconnect_notice(local, remote, protocol);
-        } else if protocol == ProtocolId::EchoLink {
-            let _ =
+        if !std::mem::replace(&mut peer.announced, true) {
+            let command_reply = self
+                .pending_link_dials
+                .get(&connection)
+                .is_some_and(|dial| dial.phone.is_some() || dial.receiver.is_some());
+            if command_reply {
                 self.runtime
-                    .queue_echo_link_event(local, remote, peer.control.callsign(), true);
-        } else {
-            let _ = self.runtime.queue_link_event(local, remote, true);
+                    .cancel_link_disconnect_notice(local, remote, protocol);
+            } else if protocol == ProtocolId::EchoLink {
+                let _ = self.runtime.queue_echo_link_event(
+                    local,
+                    remote,
+                    peer.control.callsign(),
+                    true,
+                );
+            } else {
+                let _ = self.runtime.queue_link_event(local, remote, true);
+            }
+        }
+
+        let Some(mut dial) = self.pending_link_dials.remove(&connection) else {
+            return;
+        };
+        // Preserve demand until the terminal reply has a queue slot of its own.
+        let _operator_wait = dial.operator_wait.take();
+        let phone = dial
+            .phone
+            .take()
+            .filter(|phone| phone.generation.is_current());
+        let receiver = dial
+            .receiver
+            .take()
+            .is_some_and(|generation| generation.is_current());
+        let echo = (protocol == ProtocolId::EchoLink).then(|| peer.control.callsign().to_owned());
+        self.settle_link_dial(dial, local, remote, true);
+        let reply = phone.as_ref().map(|phone| &phone.reply);
+        if (reply.is_some() || receiver)
+            && self.command_link_event(local, remote, true, echo.as_deref(), reply, receiver)
+                == Ok(false)
+        {
+            self.link_dial_outcome(local, reply, receiver, OperationResult::Completed);
         }
     }
 
     fn refresh(&mut self, local: &str, clock: RuntimeClock) -> Result<(), RuntimeError> {
         for _ in 0..100 {
-            self.pump(clock)?;
+            // A synchronous refresh already prepares routes for the live applications.
+            // Retiring one here can publish that graph before its new endpoint is
+            // returned to the transport that must acknowledge it.
+            self.pump_station(clock)?;
             if self.try_refresh(local, clock)? {
-                return self.pump(clock);
+                return self.pump_station(clock);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -1361,6 +1390,12 @@ impl Host {
         let published =
             replacement_completed(self.runtime.replace_adapter(local, candidate, clock.now_ms))?;
         if published {
+            #[cfg(target_os = "linux")]
+            {
+                let StationAudio::Modular(plan) = source;
+                // This graph already incorporates the current progress readers.
+                plan.progress.cleaned();
+            }
             self.activate_dispatchers(clock.now_ms);
         }
         Ok(published)
@@ -1408,7 +1443,7 @@ impl Host {
                     now_ms,
                 );
             }
-            self.finish_link_dial(peer.control.connection_generation(), local, remote, false);
+            self.fail_link_dial(peer.control.connection_generation(), local, remote);
             self.text.cancel(&peer.control.text_origin());
             let announced = peer.announced.then(|| {
                 (
@@ -1443,39 +1478,10 @@ impl Host {
         });
         (match_at.is_some(), specific)
     }
-    fn finish_link_dial(&mut self, connection: u64, local: &str, remote: &str, attached: bool) {
-        let Some(mut dial) = self.pending_link_dials.remove(&connection) else {
-            return;
-        };
-        let mut phone = None;
-        let mut receiver = false;
-        // Preserve demand until the terminal reply has a queue slot of its own.
-        let _operator_wait = dial.operator_wait.take();
-        if attached {
-            phone = dial
-                .phone
-                .take()
-                .filter(|phone| phone.generation.is_current());
-            receiver = dial
-                .receiver
-                .take()
-                .is_some_and(|generation| generation.is_current());
-        }
-        self.settle_link_dial(dial, local, remote, attached);
-        if (phone.is_some() || receiver)
-            && let Some(peer) = self
-                .peers
-                .iter()
-                .find(|peer| peer.control.connection_generation() == connection && !peer.superseded)
-        {
-            let echo = (peer.control.text_origin().protocol == ProtocolId::EchoLink as u32)
-                .then(|| peer.control.callsign().to_owned());
-            let reply = phone.as_ref().map(|phone| &phone.reply);
-            if self.command_link_event(local, remote, true, echo.as_deref(), reply, receiver)
-                == Ok(false)
-            {
-                self.link_dial_outcome(local, reply, receiver, OperationResult::Completed);
-            }
+    fn fail_link_dial(&mut self, connection: u64, local: &str, remote: &str) {
+        if let Some(mut dial) = self.pending_link_dials.remove(&connection) {
+            let _operator_wait = dial.operator_wait.take();
+            self.settle_link_dial(dial, local, remote, false);
         }
     }
 
@@ -1539,10 +1545,18 @@ impl Host {
         self.detach(local, remote, now_ms);
     }
     pub(crate) fn status_text(&mut self, local: &str) -> Result<String, RuntimeError> {
+        use rpt_advanced_core::config::resources::candidate::ResourceScope;
         use std::fmt::Write;
+
+        let id = local.parse().map_err(|_| RuntimeError::MissingNode)?;
+        let domain = self
+            .runtime
+            .modular_configuration()
+            .cloned()
+            .ok_or(RuntimeError::MissingNode)?;
         if self.runtime.shared_site_name() == Some(local) {
             let mut status = String::new();
-            self.write_site_status(local, &mut status)?;
+            self.write_site_status(&domain, ResourceScope::Site(id), &mut status)?;
             return Ok(status);
         }
         let node = self.runtime.node(local).ok_or(RuntimeError::MissingNode)?;
@@ -1572,12 +1586,7 @@ impl Host {
             radio_receive.muted, radio_receive.active
         );
         for (id, rx) in ingress {
-            let kind = match id.protocol() {
-                ProtocolId::AllStarLink => "allstarlink",
-                ProtocolId::EchoLink => "echolink",
-                ProtocolId::Phone => "phone",
-                ProtocolId::WebRtc => "webrtc",
-            };
+            let kind = protocol_label(id.protocol());
             let _ = writeln!(
                 result,
                 "  {} {} rx.muted={} active={}",
@@ -1758,7 +1767,7 @@ impl Host {
                 &topology
             }
         );
-        self.write_site_status(local, &mut result)?;
+        self.write_site_status(&domain, ResourceScope::Port(id), &mut result)?;
         Ok(result)
     }
     /// Apply a command against the station's current registered ASL authority.
@@ -1966,7 +1975,7 @@ impl Host {
                 if !permit.current(Some(clock.now_ms)) {
                     return Err(RuntimeError::Rejected);
                 }
-                self.private_action(local, reply, action, clock)
+                self.private_action(local, reply, action)
             }
             LinkEffect::VoiceMenu(exit, permit) => {
                 if !permit.current(Some(clock.now_ms)) {
@@ -1986,13 +1995,9 @@ impl Host {
                 }
                 Ok(())
             }
-            LinkEffect::SiteCommand(command, permit) => {
-                if !permit.current(Some(clock.now_ms)) {
-                    return Err(RuntimeError::Rejected);
-                }
-                self.authorized_site_command(local, command, clock, Some(&permit))
-                    .map_err(|_| RuntimeError::Rejected)
-            }
+            LinkEffect::SiteCommand(command, permit) => self
+                .authorized_site_command(local, command, clock, Some(&permit))
+                .map_err(|_| RuntimeError::Rejected),
             LinkEffect::Connect(_) | LinkEffect::PhoneDial(..) | LinkEffect::PhoneHangup(..) => {
                 Err(RuntimeError::Rejected)
             }
@@ -2021,20 +2026,7 @@ impl Host {
                 Ok(())
             }
             LinkEffect::Digit(outcome) => {
-                if let DigitOutcome::Mapped(input) = outcome {
-                    if let Ok(effect) = self.mapped_effect(local, input, clock)
-                        && !matches!(effect, LinkEffect::None)
-                    {
-                        self.defer_link(local, effect);
-                    }
-                    #[cfg(target_os = "linux")]
-                    self.collect_phone_status_edges(clock.now_ms);
-                } else if let DigitOutcome::RemoteCandidate(operation) = outcome {
-                    // Selection changes collection of the very next queued digit.
-                    let _ = self.command(local, operation, clock);
-                } else {
-                    self.operations.push((local.to_owned(), outcome));
-                }
+                self.dispatch_digit_outcome(local, outcome, clock);
                 Ok(())
             }
             LinkEffect::Telemetry(action, reply) => {
@@ -2070,6 +2062,21 @@ impl Host {
             | LinkEffect::None => Ok(()),
         }
     }
+
+    fn dispatch_digit_outcome(&mut self, local: &str, outcome: DigitOutcome, clock: RuntimeClock) {
+        if let DigitOutcome::Mapped(input) = outcome {
+            if let Ok(effect) = self.mapped_effect(local, input, clock)
+                && !matches!(effect, LinkEffect::None)
+            {
+                self.defer_link(local, effect);
+            }
+            #[cfg(target_os = "linux")]
+            self.collect_phone_status_edges(clock.now_ms);
+        } else {
+            self.operations.push((local.to_owned(), outcome));
+        }
+    }
+
     fn detach_command_links(
         &mut self,
         local: &str,
@@ -2092,12 +2099,9 @@ impl Host {
             #[cfg(target_os = "linux")]
             {
                 receipt.removed_count += usize::from(removed);
-                if receipt.peer_nodes.len() < crate::management::live::DISCONNECT_PEERS_LIMIT
-                    && let Some(node) = PeerIdentity::from_operator(&remote)
-                        .ok()
-                        .and_then(|id| id.operator_alias())
-                {
-                    receipt.peer_nodes.push(node);
+                if receipt.peer_nodes.len() < crate::management::live::DISCONNECT_PEERS_LIMIT {
+                    // Core emits canonical operator aliases for link detachments.
+                    receipt.peer_nodes.push(remote);
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -2155,6 +2159,8 @@ impl Host {
         }
     }
     fn human_text(&mut self, local: &str, message: HumanMessage) {
+        use rpt_advanced_core::config::resources::candidate::ResourceScope;
+
         if !self.peers.iter().any(|peer| {
             peer.local == local
                 && !peer.control.ended()
@@ -2162,30 +2168,32 @@ impl Host {
         }) {
             return;
         }
+        let configuration = self.runtime.modular_configuration();
         let mut locals = Vec::new();
         let mut addressed_here = matches!(message.audience, TextAudience::Broadcast);
         for station in self.runtime.node_names() {
             let first = locals.len();
             locals.push(station.to_owned());
-            if let Some(profile) = self.runtime.modular_configuration().and_then(|domain| {
+            let profile = configuration.and_then(|domain| {
                 station
                     .parse()
                     .ok()
                     .and_then(|port| domain.protocols.port(port))
-            }) {
-                if let Some(number) = profile
-                    .allstarlink
-                    .as_ref()
-                    .and_then(|p| p.settings.node_number)
-                {
-                    locals.push(number.to_string());
-                }
-                if let Some(account) = profile.echolink.as_ref().filter(|p| p.settings.enabled) {
-                    locals.push(rpt_advanced_core::link::EchoAlias::format(
-                        account.settings.node_number,
-                    ));
-                    locals.push(account.settings.callsign.clone());
-                }
+            });
+            if let Some(number) = profile
+                .and_then(|profile| profile.allstarlink.as_ref())
+                .and_then(|account| account.settings.node_number)
+            {
+                locals.push(number.to_string());
+            }
+            if let Some(account) = profile
+                .and_then(|profile| profile.echolink.as_ref())
+                .filter(|account| account.settings.enabled)
+            {
+                locals.push(rpt_advanced_core::link::EchoAlias::format(
+                    account.settings.node_number,
+                ));
+                locals.push(account.settings.callsign.clone());
             }
             if station == local
                 && let TextAudience::Node(target) = &message.audience
@@ -2234,20 +2242,16 @@ impl Host {
         );
         // Each node is an independent station, not an implicit local patch.
         // ASL consumes other configured local addresses without rendering here.
-        if disposition.locally_eligible && addressed_here {
-            let Some(settings) =
-                self.runtime
-                    .modular_configuration()
-                    .and_then(|domain| {
-                        local.parse().ok().and_then(|port| {
-                            domain.scopes.get(
-                    &rpt_advanced_core::config::resources::candidate::ResourceScope::Port(port))
-                        })
-                    })
-                    .map(|scope| scope.telemetry.speech.clone())
-            else {
-                return;
-            };
+        let speech = configuration
+            .filter(|_| disposition.locally_eligible && addressed_here)
+            .and_then(|domain| {
+                local
+                    .parse()
+                    .ok()
+                    .and_then(|port| domain.scopes.get(&ResourceScope::Port(port)))
+            })
+            .map(|scope| scope.telemetry.speech.clone());
+        if let Some(settings) = speech {
             let spoken = self
                 .runtime
                 .node(local)
@@ -2266,6 +2270,13 @@ impl Host {
     }
     /// Drain control snapshots and complete old-generation redirect handshakes.
     pub fn pump(&mut self, clock: RuntimeClock) -> Result<(), RuntimeError> {
+        self.pump_station(clock)?;
+        #[cfg(target_os = "linux")]
+        self.retire_applications(clock)?;
+        Ok(())
+    }
+
+    fn pump_station(&mut self, clock: RuntimeClock) -> Result<(), RuntimeError> {
         // An ended call may be the last peer. Join stopped registrations on
         // this control turn without waiting for an unrelated peer admission.
         self.expire_maintenance();
@@ -2274,8 +2285,8 @@ impl Host {
         #[cfg(target_os = "linux")]
         self.recheck_phone_dials();
         self.pump_private_input(clock);
-        for reply in self.phone_calls.expire_authentication(clock.now_ms) {
-            self.retire_phone_source(&reply);
+        for retired in self.phone_calls.expire_authentication(clock.now_ms) {
+            self.retire_phone_source(retired);
         }
         #[cfg(target_os = "linux")]
         self.collect_peer_status_edges();
@@ -2336,7 +2347,6 @@ impl Host {
                     peer.control.connection_generation(),
                     peer.superseded,
                     event,
-                    peer.control.reply_target(),
                 ));
             }
             if peer.control.ended() {
@@ -2352,7 +2362,7 @@ impl Host {
         for (local, remote, connection) in ended {
             self.detach_connection(&local, &remote, Some(connection), clock.now_ms);
         }
-        for (local, remote, connection, superseded, event, reply) in events {
+        for (local, remote, connection, superseded, event) in events {
             let (receiving, transitioned) = self
                 .leases
                 .iter()
@@ -2365,19 +2375,16 @@ impl Host {
                         .snapshot()
                 })
                 .unwrap_or((false, 0));
-            let (event, reply, received_at, regeneration) = match event {
-                Event::ReceivedDigit(d, r) => (Event::Digit(d), r.reply, r.at, r.regeneration),
-                Event::ReceivedText(t, r) => (Event::Text(t), r.reply, r.at, r.regeneration),
-                Event::ReceivedUnkey(r) => (Event::RemoteUnkey(r.at), r.reply, r.at, None),
-                // Only the session owner can attest a command symbol's time and source.
-                Event::Digit(_) | Event::Text(_) | Event::RemoteUnkey(_) => continue,
-                other => (other, reply, clock.now_ms, None),
-            };
-            if !superseded && matches!(event, Event::Digit(_) | Event::Text(_)) {
+            if !superseded
+                && let ReceivedEvent::Digit(_, receipt) | ReceivedEvent::Text(_, receipt) = &event
+            {
                 let ready = self
                     .runtime
                     .node(&local)
-                    .map(|n| n.links().expire_connection_digits(&reply, received_at))
+                    .map(|n| {
+                        n.links()
+                            .expire_connection_digits(&receipt.reply, receipt.at)
+                    })
                     .unwrap_or_default();
                 for outcome in ready {
                     self.immediate(&local, LinkEffect::Digit(outcome), clock)?;
@@ -2387,10 +2394,10 @@ impl Host {
                 continue;
             };
             match event {
-                Event::HumanText(message) => {
+                ReceivedEvent::HumanText(message) => {
                     self.human_text(&local, message);
                 }
-                Event::Redirected(observer) => {
+                ReceivedEvent::Redirected(observer) => {
                     let expected = node
                         .status(clock.now_ms)
                         .active
@@ -2399,10 +2406,10 @@ impl Host {
                     let target = observer.signals().reply_target();
                     if superseded {
                         target.retire();
-                        self.finish_link_dial(connection, &local, &remote, false);
+                        self.fail_link_dial(connection, &local, &remote);
                     } else if expected {
                         if target.ended() {
-                            self.finish_link_dial(connection, &local, &remote, false);
+                            self.fail_link_dial(connection, &local, &remote);
                             continue;
                         }
                         let id = PeerIdentity::from_operator(&remote)
@@ -2412,52 +2419,50 @@ impl Host {
                             #[cfg(target_os = "linux")]
                             self.peer_status_connected(&local, connection, clock.now_ms);
                             self.announce_peer_attachment(&local, &remote, connection);
+                        } else {
+                            self.fail_link_dial(connection, &local, &remote);
                         }
-                        self.finish_link_dial(connection, &local, &remote, attached.is_ok());
                         attached.map_err(RuntimeError::Link)?;
                     }
                 }
                 _ if superseded => continue,
-                Event::ReceivedDigit(..) | Event::ReceivedText(..) | Event::ReceivedUnkey(..) => {
-                    unreachable!()
-                }
-                Event::Text(text) => {
+                ReceivedEvent::Text(text, receipt) => {
                     if let Ok(effect) = node.links().peer_text_received(
                         &remote,
                         &text,
-                        (reply, regeneration.clone()),
+                        (receipt.reply, receipt.regeneration.clone()),
                         receiving,
                         transitioned,
-                        received_at,
-                    ) {
-                        self.immediate(&local, received_effect(effect, regeneration), clock)?;
-                    }
-                }
-                Event::Digit(digit) => {
-                    if let Some(operation) = node.links().peer_digit_received(
-                        &remote,
-                        digit,
-                        received_at,
-                        reply,
-                        regeneration.clone(),
+                        receipt.at,
                     ) {
                         self.immediate(
                             &local,
-                            received_effect(LinkEffect::Digit(operation), regeneration),
+                            received_effect(effect, receipt.regeneration),
                             clock,
                         )?;
                     }
                 }
-                Event::LegacyDigitBoundary => {
-                    if let Some(operation) =
-                        node.links()
-                            .legacy_peer_boundary(&remote, clock.now_ms, reply)
+                ReceivedEvent::Digit(digit, receipt) => {
+                    let regeneration = receipt.regeneration;
+                    if let Some(outcome) = node
+                        .links()
+                        .peer_digit_received(
+                            &remote,
+                            digit,
+                            receipt.at,
+                            receipt.reply,
+                            regeneration.clone(),
+                        )
+                        .and_then(|outcome| received_digit_outcome(outcome, regeneration))
                     {
-                        self.immediate(&local, LinkEffect::Digit(operation), clock)?;
+                        self.dispatch_digit_outcome(&local, outcome, clock);
                     }
                 }
-                Event::RemoteUnkey(now_ms) => {
-                    for outcome in node.links().peer_remote_unkey(now_ms, reply) {
+                ReceivedEvent::LegacyDigitBoundary => {
+                    // Registered ports use their own DTMF terminator and inactivity deadline.
+                }
+                ReceivedEvent::Unkey(receipt) => {
+                    for outcome in node.links().peer_remote_unkey(receipt.at, receipt.reply) {
                         self.immediate(&local, LinkEffect::Digit(outcome), clock)?;
                     }
                 }
@@ -2668,8 +2673,6 @@ impl Host {
         let _ = self.runtime.queue_priority_group_events();
         self.runtime.reclaim();
         self.prune_leases();
-        #[cfg(target_os = "linux")]
-        self.retire_applications(clock)?;
         Ok(())
     }
     /// Gate audio, stop media distribution, quiesce peers, then acknowledge exact generations.
@@ -2798,30 +2801,26 @@ impl Host {
     }
     /// Revoke the call and every hosted node's source collector/grant before reclamation.
     pub fn retire_phone(&mut self, source: &PhoneSource) -> bool {
-        let Some(reply) = self.phone_calls.retire(source) else {
+        let Some(retired) = self.phone_calls.retire(source) else {
             return false;
         };
-        self.retire_phone_source(&reply);
+        self.retire_phone_source(retired);
         true
     }
-    fn retire_phone_source(&mut self, reply: &PeerReply) {
+    fn retire_phone_source(&mut self, (source, reply): RetiredCall) {
         #[cfg(target_os = "linux")]
-        if let Some(source) = reply.phone_source() {
-            self.voice_forget_call(source);
-        }
-        for (local, _) in self.runtime.status(0) {
-            if let Some(node) = self.runtime.node(&local) {
-                node.links().retire_source(reply);
-            }
-        }
+        self.voice_forget_call(source);
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+        self.runtime.retire_link_source(&reply);
         #[cfg(target_os = "linux")]
         self.collect_phone_status_edges(
             self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
         );
     }
     fn retire_phones(&mut self) {
-        for reply in self.phone_calls.retire_all() {
-            self.retire_phone_source(&reply);
+        for retired in self.phone_calls.retire_all() {
+            self.retire_phone_source(retired);
         }
     }
 }
@@ -2866,11 +2865,21 @@ fn received_effect(
     origin: Option<rpt_advanced_core::link::RegenerationOrigin>,
 ) -> LinkEffect {
     match effect {
-        LinkEffect::Digit(DigitOutcome::ReceivedDigit(d, _)) => origin
-            .filter(|o| o.current())
-            .map_or(LinkEffect::None, |o| {
-                LinkEffect::Digit(DigitOutcome::ReceivedDigit(d, o))
-            }),
+        LinkEffect::Digit(outcome) => {
+            received_digit_outcome(outcome, origin).map_or(LinkEffect::None, LinkEffect::Digit)
+        }
         other => other,
+    }
+}
+
+fn received_digit_outcome(
+    outcome: DigitOutcome,
+    origin: Option<rpt_advanced_core::link::RegenerationOrigin>,
+) -> Option<DigitOutcome> {
+    match outcome {
+        DigitOutcome::ReceivedDigit(digit, _) => origin
+            .filter(|origin| origin.current())
+            .map(|origin| DigitOutcome::ReceivedDigit(digit, origin)),
+        other => Some(other),
     }
 }

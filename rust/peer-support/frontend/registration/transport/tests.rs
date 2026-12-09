@@ -159,6 +159,8 @@ fn tls_transport_checks_the_remaining_budget_for_read_write_and_flush() {
         inner: Box::new(MemoryIo(Arc::clone(&calls))),
         deadline: start + Duration::from_secs(5),
     };
+    assert_eq!(format!("{stream:?}"), "registrar TLS transport");
+    assert!(ureq::ReadWrite::socket(&stream).is_none());
     assert_eq!(stream.remaining_at(start).unwrap(), Duration::from_secs(5));
     let mut output = [0];
     assert_eq!(stream.read(&mut output).unwrap(), 1);
@@ -252,6 +254,7 @@ fn frontend_remains_pinned_until_the_last_system_resolver_exits() {
         }
     };
 
+    crate::registration::with_busy_resolver(|| assert!(!drain_resolver()));
     let first_worker = resolve(443);
     assert_eq!(resolve(8443), first_worker);
     drain();
@@ -282,4 +285,32 @@ fn frontend_remains_pinned_until_the_last_system_resolver_exits() {
 
     assert_ne!(resolve(443), first_worker);
     drain();
+}
+
+#[test]
+fn retiring_lookup_reports_broken_pipe_to_its_caller_and_the_next_submission() {
+    let guard = Duration::from_secs(3);
+    let (jobs, inbox) = mpsc::sync_channel::<Lookup>(1);
+    let dns = DnsWorker {
+        jobs,
+        _thread: thread::spawn(move || {
+            let pending = inbox.recv_timeout(guard).unwrap();
+            assert_eq!(pending.netloc, "registrar.invalid:443");
+            drop(inbox);
+            drop(pending);
+        }),
+    };
+    let deadline = Instant::now() + guard;
+    let result = dns.submit("registrar.invalid:443", deadline).unwrap();
+    assert_eq!(
+        receive_addresses(result, deadline).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        dns.submit("registrar.invalid:443", Instant::now() + guard)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    dns._thread.join().unwrap();
 }

@@ -441,6 +441,11 @@ fn empty_telemetry_keeps_the_playable_recurring_member_scheduled() {
             false,
             json!({"timing":{"interval_ms":1},"regardless_of_activity":true,"morse":{"text":"ID"}}),
         ),
+        (
+            ResourceKind::Announcement,
+            false,
+            json!({"timing":{"interval_ms":1},"morse":{"text":"NET"}}),
+        ),
         (ResourceKind::Tail, true, json!({"morse":{"text":"TAIL"}})),
     ] {
         let config = configuration(
@@ -463,6 +468,12 @@ fn empty_telemetry_keeps_the_playable_recurring_member_scheduled() {
                 (PORT, kind, "ready", playable),
             ],
         );
+        assert!(matches!(
+            config.prepare_station_controller(PORT.parse().unwrap(), 0, |_, _, _| panic!(
+                "a zero generation cannot register playback"
+            )),
+            Err(RuntimeError::Preparation)
+        ));
         let mut registered = Vec::new();
         let (mut station, mut control) = config
             .prepare_station_controller(PORT.parse().unwrap(), 7, |_, name, _| {
@@ -504,6 +515,7 @@ fn prepared_station_requests_the_courtesy_for_the_released_source() {
             ),
             courtesy("local", json!({"input":"receiver","morse":{"text":"R"}})),
             courtesy("browser", json!({"input":"webrtc","morse":{"text":"W"}})),
+            courtesy("telephone", json!({"input":"phone","morse":{"text":"T"}})),
             courtesy("generic", json!({"input":"link","morse":{"text":"L"}})),
             courtesy(
                 "named",
@@ -515,6 +527,7 @@ fn prepared_station_requests_the_courtesy_for_the_released_source() {
     for (source, expected) in [
         ("receiver", "local"),
         ("webrtc", "browser"),
+        ("phone", "telephone"),
         ("2000", "named"),
         ("3000", "generic"),
     ] {
@@ -533,6 +546,10 @@ fn prepared_station_requests_the_courtesy_for_the_released_source() {
                 let session = uuid::Uuid::from_u128(1);
                 station.update_webrtc_courtesy(session, false);
                 station.update_webrtc_courtesy(session, true);
+            }
+            "phone" => {
+                station.phone_voice_edge(7, true);
+                station.phone_voice_edge(7, false);
             }
             peer => {
                 station.link_keyed(peer);
@@ -885,6 +902,8 @@ fn speech_prewarm_skips_a_station_with_only_morse_telemetry() {
 fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
     use crate::station_fixture::SECOND;
 
+    let long_name = "é".repeat(63);
+
     let config = configuration(
         &[(PORT, "radio"), (SECOND, "dormant")],
         &[
@@ -911,6 +930,12 @@ fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
                 ResourceKind::PermanentGroup,
                 "Coffee",
                 json!({"remote_node":["51018"],"group_name":"Coffee Break"}),
+            ),
+            (
+                PORT,
+                ResourceKind::PermanentGroup,
+                long_name.as_str(),
+                json!({"remote_node":["51019"]}),
             ),
             (
                 PORT,
@@ -945,7 +970,7 @@ fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
                 PORT,
                 ResourceKind::ScanLists,
                 "",
-                json!({"RidgeScan":{"selector":21,"members":[1]}}),
+                json!({"RidgeScan":{"selector":21,"members":[1]}, (long_name.as_str()):{"selector":22,"members":[1]}}),
             ),
             (
                 SECOND,
@@ -979,9 +1004,35 @@ fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
         "Memory 1, 1.",
         "Scan list 21, RidgeScan.",
         "Selector 21, choice 1.",
+        "Selector 22, choice 1.",
     ] {
         for_voice("site.onnx", 75, expected);
     }
+    let id = PORT.parse().unwrap();
+    assert!(
+        config
+            .radio
+            .port(id)
+            .unwrap()
+            .scan_lists
+            .contains_key(&long_name)
+    );
+    assert!(
+        config.scopes[&crate::config::resources::candidate::ResourceScope::Port(id)]
+            .permanent
+            .effective
+            .contains_key(long_name.as_str())
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains(&long_name))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.text.contains("node,5,1,0,1,9"))
+    );
     assert!(
         requests
             .iter()
@@ -994,6 +1045,25 @@ fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
             .any(|request| request.text.contains("Dormant Summit")
                 || request.model == std::path::Path::new("dormant.onnx")
                 || request.text.contains(['\u{2067}', '\u{2068}']))
+    );
+    // The radio projection can come from a generation without the speaking port.
+    let mut mixed = Arc::into_inner(config).unwrap();
+    mixed.radio = Arc::into_inner(configuration(&[(SECOND, "dormant")], &[]))
+        .unwrap()
+        .radio;
+    assert!(mixed.radio.port(PORT.parse().unwrap()).is_none());
+    let requests = mixed.speech_prewarm();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.text == "From \u{2066}Hilltop\u{2069}."
+                && request.model == std::path::Path::new("site.onnx")
+                && request.speed_percent == 75)
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains("RidgeScan"))
     );
 }
 

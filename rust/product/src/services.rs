@@ -761,9 +761,7 @@ impl HostServices {
         };
         if identity.wire_identity() != remote
             || !local_valid
-            || (capabilities & !63 != 0
-                && (protocol != ProtocolId::Phone || private_digits(capabilities).is_none()))
-            || (protocol != ProtocolId::Phone && capabilities & 32 != 0)
+            || (protocol != ProtocolId::Phone && capabilities & !31 != 0)
             || (protocol == ProtocolId::Phone
                 && (capabilities & 32 == 0
                     || (capabilities & !51 != 0 && private_digits(capabilities).is_none())

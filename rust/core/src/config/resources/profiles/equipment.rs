@@ -5,6 +5,7 @@ use super::{
     ResourceScope,
     normalize::{self, Fields, Rule},
 };
+use crate::config::resources::merge;
 use crate::config::{
     AlarmCondition, AlarmSettings, Calibration, FanMode, FanSettings, InputSettings,
     OutputSettings, ResolvedSiteSettings, SensorSettings, SiteAction, SiteBackend, SiteEndpoint,
@@ -93,13 +94,18 @@ struct PortAccess {
     deny: BTreeSet<ResourceId>,
 }
 
+struct AcquisitionSource {
+    binding: ResourceBinding,
+    invert_input: bool,
+}
+
 /// Resolved hardware, site policy and sparse public declarations for an invoking scope.
 pub struct ScopedEquipment {
     /// Site or real invoking port whose logical views these are.
     pub scope: ResourceScope,
     command_outputs: BTreeSet<PortKey>,
     port_access: BTreeMap<ResourceKind, BTreeMap<PortKey, PortAccess>>,
-    acquisition_owners: BTreeMap<(ResourceKind, PortKey), ResourceBinding>,
+    acquisition_owners: BTreeMap<(ResourceKind, PortKey), AcquisitionSource>,
     /// Effective site policies consumed by the station service.
     pub settings: ResolvedSiteSettings,
     /// Compiled, text-only display labels for sensor observations.
@@ -115,27 +121,32 @@ pub struct ScopedEquipment {
     authors: BTreeMap<(ResourceKind, PortKey), Vec<ResourceBinding>>,
 }
 
-fn merge(base: &mut Object, overlay: &Object) {
-    for (k, v) in overlay {
-        if let Some(Value::Object(old)) = base.get_mut(k)
-            && let Value::Object(new) = v
-        {
-            merge(old, new);
-        } else {
-            base.insert(k.clone(), v.clone());
-        }
+// Keep the registry's kind order when resolving members and reporting diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EquipmentKind {
+    Sensor,
+    Input,
+    Output,
+    Alarm,
+    Fan,
+}
+
+impl EquipmentKind {
+    fn supports_port_access(self) -> bool {
+        matches!(self, Self::Input | Self::Output)
+    }
+
+    fn has_endpoint(self) -> bool {
+        matches!(self, Self::Sensor | Self::Input | Self::Output)
     }
 }
 
-fn source_fields(typ: &str, key: &str) -> bool {
-    key == "type"
-        || match typ {
-            "interface" => matches!(key, "node" | "property"),
-            "gpiod" => matches!(key, "device" | "pin" | "line"),
-            "radio_interface_gpio" | "parallel" | "serial" => matches!(key, "device" | "pin"),
-            "hwmon" | "iio" => matches!(key, "device" | "channel"),
-            _ => false,
-        }
+#[derive(Default)]
+struct EquipmentLayers {
+    fields: Object,
+    authors: Vec<ResourceBinding>,
+    unsafe_calibration: bool,
+    site_acquisition_enabled: bool,
 }
 
 struct Definition<'a> {
@@ -149,6 +160,9 @@ impl Definition<'_> {
             .get(k)
             .and_then(Value::as_str)
             .unwrap_or_default()
+    }
+    fn active_high(&self) -> bool {
+        self.text("active_level") != "low"
     }
     fn flag(&self, k: &str) -> bool {
         self.fields.get(k).and_then(Value::as_bool).unwrap_or(false)
@@ -202,7 +216,6 @@ impl Definition<'_> {
     fn endpoint(
         &self,
         candidate: &ModularCandidate<'_>,
-        scope: ResourceScope,
         source_scope: ResourceScope,
         capability: &impl Fn(ResourceKind, &BoundInterface) -> Option<InterfaceCapability>,
     ) -> Result<(Option<SiteEndpoint>, Option<BoundInterface>), EquipmentError> {
@@ -210,18 +223,14 @@ impl Definition<'_> {
             return Ok((None, None));
         };
         let leaf = |k| source.get(k).and_then(Value::as_str);
-        let Some(typ) = leaf("type") else {
-            return Ok((None, None));
-        };
-        if typ == "interface" {
+        let typ = leaf("type");
+        if typ == Some("interface") {
             let registry = candidate.registry();
             let (key, port) = if let Some(key) = leaf("node") {
                 let key = PortKey::new(key);
                 let port = registry.port_id(&key).ok_or(self.fail())?;
                 (key, port)
-            } else if let ResourceScope::Port(port) = source_scope
-                && scope == source_scope
-            {
+            } else if let ResourceScope::Port(port) = source_scope {
                 let key = registry
                     .port_keys()
                     .find_map(|(key, id)| (id == port).then_some(key))
@@ -254,15 +263,10 @@ impl Definition<'_> {
             }
             return Ok((None, Some(interface)));
         }
-        let (backend, channel) = match typ {
-            "gpiod" => (SiteBackend::Gpiod, leaf("pin").or_else(|| leaf("line"))),
-            "radio_interface_gpio" => (SiteBackend::Cm119, leaf("pin")),
-            "parallel" => (SiteBackend::Parallel, leaf("pin")),
-            "serial" => (SiteBackend::Serial, leaf("pin")),
-            "hwmon" => (SiteBackend::Hwmon, leaf("channel")),
-            "iio" => (SiteBackend::Iio, leaf("channel")),
-            _ => return Err(self.fail()),
+        let Some((backend, selectors)) = typ.and_then(fields::physical_source) else {
+            return Ok((None, None));
         };
+        let channel = selectors.iter().find_map(|key| leaf(key));
         let (Some(device), Some(channel)) = (leaf("device"), channel) else {
             return Ok((None, None));
         };
@@ -320,8 +324,14 @@ fn add_layer(
                     source.remove(pin_field);
                 }
             }
+            let channels = fields::physical_source(&typ).map(|(_, selectors)| selectors);
             source.retain(|k, _| {
-                let active = source_fields(&typ, k);
+                let active = match k.as_str() {
+                    "type" => true,
+                    "node" | "property" => typ == "interface",
+                    key => channels
+                        .is_some_and(|selectors| key == "device" || selectors.contains(&key)),
+                };
                 if !active {
                     warnings.push(CandidateWarning {
                         resource: binding,
@@ -372,9 +382,7 @@ impl ModularCandidate<'_> {
             warnings: Vec::new(),
             authors: BTreeMap::new(),
         };
-        let mut unsafe_calibration = BTreeSet::new();
-        let mut site_acquisitions = BTreeSet::new();
-        let mut authors = BTreeMap::<(ResourceKind, PortKey), Vec<ResourceBinding>>::new();
+        let mut members = BTreeMap::new();
         for owner in [Some(site), port].into_iter().flatten() {
             for (binding, key) in self
                 .registry()
@@ -382,12 +390,12 @@ impl ModularCandidate<'_> {
                 .iter()
                 .filter(|(b, _)| b.scope == owner)
             {
-                let schema = match binding.kind {
-                    ResourceKind::Sensor => SENSOR,
-                    ResourceKind::Input => INPUT,
-                    ResourceKind::Output => OUTPUT,
-                    ResourceKind::Alarm => ALARM,
-                    ResourceKind::Fan => FAN,
+                let (kind, schema) = match binding.kind {
+                    ResourceKind::Sensor => (EquipmentKind::Sensor, SENSOR),
+                    ResourceKind::Input => (EquipmentKind::Input, INPUT),
+                    ResourceKind::Output => (EquipmentKind::Output, OUTPUT),
+                    ResourceKind::Alarm => (EquipmentKind::Alarm, ALARM),
+                    ResourceKind::Fan => (EquipmentKind::Fan, FAN),
                     _ => continue,
                 };
                 if key.as_str().is_empty()
@@ -404,7 +412,7 @@ impl ModularCandidate<'_> {
                     .ok_or(EquipmentError::Relationship(*binding))?;
                 let mut sparse =
                     normalize::normalize(*binding, fields, schema, &mut result.warnings);
-                if matches!(binding.kind, ResourceKind::Input | ResourceKind::Output)
+                if kind.supports_port_access()
                     && ["allow_ports", "deny_ports"]
                         .iter()
                         .any(|key| fields.contains_key(*key) && !sparse.contains_key(*key))
@@ -412,14 +420,13 @@ impl ModularCandidate<'_> {
                     // Losing a malformed restriction could authorize additional ports.
                     return Err(EquipmentError::Relationship(*binding));
                 }
-                let target = (binding.kind, key.clone());
-                let (origin, base) = result
-                    .effective
-                    .entry(target.clone())
-                    .or_insert((*binding, Object::new()));
+                let (origin, layers) = members
+                    .entry((kind, key.clone()))
+                    .or_insert_with(|| (*binding, EquipmentLayers::default()));
+                let base = &mut layers.fields;
                 let inherited = base.clone();
                 add_layer(base, &mut sparse, *binding, &mut result.warnings);
-                if binding.kind == ResourceKind::Sensor {
+                if kind == EquipmentKind::Sensor {
                     let definition = Definition {
                         binding: *binding,
                         name: key.as_str(),
@@ -434,8 +441,8 @@ impl ModularCandidate<'_> {
                             }
                             None => {
                                 base.remove("calibration");
-                                if !authors.contains_key(&target) {
-                                    unsafe_calibration.insert(target.clone());
+                                if layers.authors.is_empty() {
+                                    layers.unsafe_calibration = true;
                                 }
                             }
                         }
@@ -447,7 +454,7 @@ impl ModularCandidate<'_> {
                         .and_then(|c| c.get("mode"))
                         .is_some()
                     {
-                        unsafe_calibration.remove(&target);
+                        layers.unsafe_calibration = false;
                     }
                     let definition = Definition {
                         binding: *binding,
@@ -483,10 +490,8 @@ impl ModularCandidate<'_> {
                         }
                     }
                 }
-                if matches!(
-                    binding.kind,
-                    ResourceKind::Sensor | ResourceKind::Input | ResourceKind::Output
-                ) && sparse.contains_key("source")
+                if kind.has_endpoint()
+                    && sparse.contains_key("source")
                     && inherited.contains_key("source")
                 {
                     let current = Definition {
@@ -506,8 +511,8 @@ impl ModularCandidate<'_> {
                     };
                     let complete =
                         |endpoint| matches!(endpoint, Ok((Some(_), _)) | Ok((_, Some(_))));
-                    if !complete(current.endpoint(self, scope, owner, &capability))
-                        && complete(previous.endpoint(self, scope, origin.scope, &capability))
+                    if !complete(current.endpoint(self, owner, &capability))
+                        && complete(previous.endpoint(self, origin.scope, &capability))
                     {
                         normalize::warn(&mut result.warnings, *binding, "source");
                         sparse.remove("source");
@@ -516,13 +521,13 @@ impl ModularCandidate<'_> {
                 }
                 if owner == site
                     && base.get("enabled").and_then(Value::as_bool) == Some(true)
-                    && !unsafe_calibration.contains(&target)
+                    && !layers.unsafe_calibration
                 {
-                    site_acquisitions.insert(binding.id);
+                    layers.site_acquisition_enabled = true;
                 }
                 // A fan override claims the sink only when it supplies a policy field.
                 // Its only object-valued group is timing; an empty group supplies no leaf.
-                if binding.kind != ResourceKind::Fan
+                if kind != EquipmentKind::Fan
                     || sparse
                         .values()
                         .any(|v| v.as_object().is_none_or(|group| !group.is_empty()))
@@ -530,20 +535,21 @@ impl ModularCandidate<'_> {
                     *origin = *binding;
                 }
                 result.local.insert(binding.id, sparse);
-                authors.entry(target).or_default().push(*binding);
+                layers.authors.push(*binding);
             }
         }
         let mut selectors = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut interfaces = BTreeSet::new();
         let mut external = BTreeSet::new();
-        for ((kind, key), (binding, fields)) in &result.effective {
+        for ((kind, key), (binding, layers)) in members {
+            let fields = &layers.fields;
             let def = Definition {
-                binding: *binding,
+                binding,
                 name: key.as_str(),
                 fields,
             };
-            if matches!(kind, ResourceKind::Input | ResourceKind::Output) {
+            if kind.supports_port_access() {
                 let resolve_ports = |field| -> Result<BTreeSet<_>, EquipmentError> {
                     fields
                         .get(field)
@@ -563,17 +569,13 @@ impl ModularCandidate<'_> {
                 };
                 result
                     .port_access
-                    .entry(*kind)
+                    .entry(binding.kind)
                     .or_default()
                     .insert(key.clone(), access);
             }
-            let history = &authors[&(*kind, key.clone())];
-            let mut enabled =
-                def.flag("enabled") && !unsafe_calibration.contains(&(*kind, key.clone()));
-            let is_io = matches!(
-                kind,
-                ResourceKind::Sensor | ResourceKind::Input | ResourceKind::Output
-            );
+            let history = &layers.authors;
+            let mut enabled = def.flag("enabled") && !layers.unsafe_calibration;
+            let is_io = kind.has_endpoint();
             let source_scope = history
                 .iter()
                 .rev()
@@ -585,48 +587,54 @@ impl ModularCandidate<'_> {
                 })
                 .map_or(binding.scope, |b| b.scope);
             let (endpoint, interface) = if is_io {
-                def.endpoint(self, scope, source_scope, &capability)?
+                def.endpoint(self, source_scope, &capability)?
             } else {
                 (None, None)
             };
             if is_io && enabled && endpoint.is_none() && interface.is_none() {
-                normalize::warn(&mut result.warnings, *binding, "source");
+                normalize::warn(&mut result.warnings, binding, "source");
                 enabled = false;
             }
-            if matches!(kind, ResourceKind::Sensor | ResourceKind::Input) && enabled {
-                let mut acquisition = *binding;
+            let acquires_observations =
+                matches!(kind, EquipmentKind::Sensor | EquipmentKind::Input);
+            if acquires_observations && enabled {
+                let mut acquisition = AcquisitionSource {
+                    binding,
+                    invert_input: false,
+                };
                 if let [parent, _] = history.as_slice() {
                     let previous = Definition {
                         binding: *parent,
                         name: key.as_str(),
                         fields: &result.local[&parent.id],
                     };
-                    if site_acquisitions.contains(&parent.id)
+                    if layers.site_acquisition_enabled
                         && previous
-                            .endpoint(self, scope, parent.scope, &capability)
+                            .endpoint(self, parent.scope, &capability)
                             .is_ok_and(|(e, i)| e == endpoint && i == interface)
                     {
-                        acquisition = *parent;
+                        acquisition.binding = *parent;
+                        acquisition.invert_input = previous.active_high() != def.active_high();
                     }
                 }
                 result
                     .acquisition_owners
-                    .insert((*kind, key.clone()), acquisition);
+                    .insert((binding.kind, key.clone()), acquisition);
             }
-            if matches!(kind, ResourceKind::Sensor | ResourceKind::Input)
+            if acquires_observations
                 && (!names.insert(key.clone())
                     || def.selector().is_some_and(|id| !selectors.insert(id)))
             {
                 return Err(def.fail());
             }
             match kind {
-                ResourceKind::Sensor => {
+                EquipmentKind::Sensor => {
                     let poll = def.timing("poll_interval_ms", 1000);
                     let stale = def.timing("stale_after_ms", 5000);
                     let stale_after_ms = if stale > poll {
                         stale
                     } else {
-                        normalize::warn(&mut result.warnings, *binding, "stale_after_ms");
+                        normalize::warn(&mut result.warnings, binding, "stale_after_ms");
                         history
                             .iter()
                             .rev()
@@ -663,18 +671,18 @@ impl ModularCandidate<'_> {
                         dtmf_id: def.selector(),
                     });
                 }
-                ResourceKind::Input => result.settings.inputs.push(InputSettings {
+                EquipmentKind::Input => result.settings.inputs.push(InputSettings {
                     name: def.name.into(),
                     enabled,
                     endpoint,
                     interface,
-                    active_high: def.text("active_level") != "low",
+                    active_high: def.active_high(),
                     debounce_ms: def.timing("debounce_ms", 50),
                     dtmf_id: def.selector(),
                     on_active: def.actions("on_active"),
                     on_inactive: def.actions("on_inactive"),
                 }),
-                ResourceKind::Output => {
+                EquipmentKind::Output => {
                     if enabled
                         && (interface
                             .as_ref()
@@ -696,7 +704,7 @@ impl ModularCandidate<'_> {
                         pulse_ms: def.timing("pulse_ms", 500),
                     });
                 }
-                ResourceKind::Alarm => {
+                EquipmentKind::Alarm => {
                     let condition = match def.text("condition") {
                         "above" => AlarmCondition::Above,
                         "below" => AlarmCondition::Below,
@@ -743,7 +751,7 @@ impl ModularCandidate<'_> {
                         repeat_message: repeat_message.into(),
                     });
                 }
-                ResourceKind::Fan => {
+                EquipmentKind::Fan => {
                     let ptt_nodes =
                         if let Some(list) = fields.get("ptt_nodes").and_then(Value::as_array) {
                             list.iter()
@@ -796,10 +804,12 @@ impl ModularCandidate<'_> {
                         minimum_rpm: def.number("minimum_rpm"),
                     });
                 }
-                _ => unreachable!("only equipment present"),
             }
+            result
+                .effective
+                .insert((binding.kind, key.clone()), (binding, layers.fields));
+            result.authors.insert((binding.kind, key), layers.authors);
         }
-        result.authors = authors;
         result.validate(commands)?;
         result.materialize();
         Ok(result)

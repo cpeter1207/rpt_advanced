@@ -52,8 +52,15 @@ fn regeneration_waits_500ms_then_streams_without_unkey() {
     digits.push('6'.into()).unwrap();
     producer.pump(now + Duration::from_secs(1)).unwrap();
     assert_eq!(reader.available(), 0);
-    producer.pump(now + Duration::from_millis(1500)).unwrap();
-    assert!(reader.available() > 0);
+    let next_due = now + Duration::from_millis(1500);
+    let mut output = [0.0; 960];
+    let mut heard = false;
+    for _ in 0..4 {
+        producer.pump(next_due).unwrap();
+        let real = reader.render(&mut output).unwrap();
+        heard |= real > 0 && output.iter().any(|sample| sample.abs() > 0.05);
+    }
+    assert!(heard, "bulk playout lost the next marked digit");
 }
 
 #[test]

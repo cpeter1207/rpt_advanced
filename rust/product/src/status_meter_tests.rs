@@ -1,5 +1,34 @@
 use super::*;
 
+#[test]
+fn local_audio_topology_resolves_each_pcm_tap_and_its_upstream_stages() {
+    let mut taps = [false; LOCAL_TAP_COUNT];
+    for chain in LOCAL_CHAINS {
+        let mut stages = std::collections::BTreeSet::new();
+        for reported in chain.stages {
+            assert!(reported.inputs.iter().all(|input| stages.contains(input)));
+            assert!(stages.insert(reported.id));
+            if let Some(tap) = reported.tap {
+                assert!(!std::mem::replace(&mut taps[tap], true));
+            }
+        }
+    }
+    assert!(taps.into_iter().all(|present| present));
+
+    let receive = &LOCAL_CHAINS[0];
+    let expected = stage(
+        "station_input",
+        "qualified_receive_mix_input",
+        &["local_ring_output"],
+        Some(6),
+    );
+    let actual = receive.stages.last().unwrap();
+    assert_eq!(actual.id, expected.id);
+    assert_eq!(actual.purpose, expected.purpose);
+    assert_eq!(actual.inputs, expected.inputs);
+    assert_eq!(actual.tap, expected.tap);
+}
+
 fn tone() -> [f32; BLOCK] {
     std::array::from_fn(|i| 0.1 * (std::f32::consts::TAU * (i % 48) as f32 / 48.0).sin())
 }

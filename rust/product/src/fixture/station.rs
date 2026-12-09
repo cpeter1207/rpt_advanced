@@ -3,7 +3,7 @@
 use crate::{
     abi,
     configuration_radio::RadioPreparationApi,
-    management::{PreparedConfiguration, ProfileInputs},
+    management::{Fault, PreparedConfiguration, ProfileInputs},
     services::{HostServices, Radio},
 };
 use rpt_advanced_core::config::resources::{
@@ -24,6 +24,13 @@ pub(crate) fn prepare(
     stations: &[(&str, &str, Value)],
     resources: &[(&str, ResourceKind, &str, Value)],
 ) -> PreparedConfiguration {
+    try_prepare(stations, resources).unwrap()
+}
+
+pub(crate) fn try_prepare(
+    stations: &[(&str, &str, Value)],
+    resources: &[(&str, ResourceKind, &str, Value)],
+) -> Result<PreparedConfiguration, Fault> {
     let site = SITE.parse().unwrap();
     let mut rows = vec![(
         ResourceBinding {
@@ -95,7 +102,7 @@ pub(crate) fn prepare(
         })
         .collect();
     let candidate = ModularCandidate::assemble(&registry, &captured).unwrap();
-    PreparedConfiguration::prepare(&candidate, Some("UTC"), &ProfileInputs::installed()).unwrap()
+    PreparedConfiguration::prepare(&candidate, Some("UTC"), &ProfileInputs::installed())
 }
 
 pub(crate) fn binding(services: HostServices) -> crate::services::StationBinding {

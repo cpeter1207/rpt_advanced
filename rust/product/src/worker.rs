@@ -1141,21 +1141,22 @@ unsafe extern "C" fn transmit_callback(
         invalidate_transmit_meters(callback_context, Quality::Fault);
         return -1;
     };
-    if keyed.is_none() || ctcss_enabled.is_none() {
-        samples.fill(0.0);
-        if let Some(keyed) = keyed {
-            *keyed = 0;
+    let (context, keyed, ctcss_enabled) = match (callback_context, keyed, ctcss_enabled) {
+        (Some(context), Some(keyed), Some(ctcss_enabled)) => (context, keyed, ctcss_enabled),
+        (_, keyed, ctcss_enabled) => {
+            samples.fill(0.0);
+            if let Some(keyed) = keyed {
+                *keyed = 0;
+            }
+            if let Some(ctcss_enabled) = ctcss_enabled {
+                *ctcss_enabled = 0;
+            }
+            publish_transmit_keyed(status, None, None);
+            invalidate_transmit_meters(callback_context, Quality::Fault);
+            publish_transmit_samples(callback_context, samples);
+            return -1;
         }
-        if let Some(ctcss_enabled) = ctcss_enabled {
-            *ctcss_enabled = 0;
-        }
-        publish_transmit_keyed(status, None, None);
-        invalidate_transmit_meters(callback_context, Quality::Fault);
-        publish_transmit_samples(callback_context, samples);
-        return -1;
-    }
-    let keyed = keyed.expect("validated PTT output");
-    let ctcss_enabled = ctcss_enabled.expect("validated CTCSS output");
+    };
     *keyed = 0;
     *ctcss_enabled = 0;
     let mut policy = None;
@@ -1176,10 +1177,8 @@ unsafe extern "C" fn transmit_callback(
         (result == 0).then_some(*ctcss_enabled != 0),
     );
     #[cfg(target_os = "linux")]
-    if result == 0
-        && let Some(status) = status
-    {
-        status.publish_transmit_policy(policy);
+    if result == 0 {
+        context.status.publish_transmit_policy(policy);
     }
     if result != 0 {
         invalidate_transmit_meters(callback_context, Quality::Fault);
@@ -1231,19 +1230,12 @@ fn publish_transmit_keyed(status: Option<&RadioStatus>, keyed: Option<bool>, _ct
     }
 }
 unsafe fn transmit(
-    context: *mut c_void,
+    context: &TransmitContext,
     samples: &mut [f32],
     keyed: &mut u32,
     ctcss_enabled: &mut u32,
     policy: &mut Option<rpt_advanced_core::controller::TransmitPolicyStatus>,
 ) -> i32 {
-    // SAFETY: the host retains this context until synchronous destroy returns.
-    let Some(context) = (unsafe { context.cast::<TransmitContext>().as_ref() }) else {
-        samples.fill(0.0);
-        *keyed = 0;
-        *ctcss_enabled = 0;
-        return -1;
-    };
     if samples.len() > context.maximum {
         samples.fill(0.0);
         *keyed = 0;

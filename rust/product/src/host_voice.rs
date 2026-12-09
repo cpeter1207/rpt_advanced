@@ -88,11 +88,16 @@ enum Stage {
     Waiting(Permission, mpsc::Receiver<Outcome>),
 }
 
+struct PhoneSession {
+    source: PhoneSource,
+    reply: PeerReply,
+}
+
 struct Session {
     local: String,
     port: ResourceId,
     exact: Arc<GenerationWork>,
-    phone: Option<PeerReply>,
+    phone: Option<PhoneSession>,
     mailbox: Option<MailboxId>,
     authority_revision: u64,
     failures: u8,
@@ -142,6 +147,10 @@ impl Session {
     fn rf(&self) -> bool {
         self.phone.is_none()
     }
+
+    fn reply(&self) -> Option<&PeerReply> {
+        self.phone.as_ref().map(|phone| &phone.reply)
+    }
 }
 
 #[derive(Default)]
@@ -174,7 +183,13 @@ impl Host {
         let receiver = Arc::new(Mutex::new(receiver));
         let processors = thread::available_parallelism().map_or(1, |count| count.get());
         let mut started = false;
+        #[cfg(test)]
+        let refuse_start = tests::REFUSE_STORAGE_WORKERS.replace(false);
         for _ in 0..processors {
+            #[cfg(test)]
+            if refuse_start {
+                continue;
+            }
             let receiver = receiver.clone();
             started |= thread::Builder::new()
                 .name("rpt-voice-storage".into())
@@ -294,8 +309,7 @@ impl Host {
         audio: Box<dyn PcmStreamReader>,
     ) -> Result<Receipt, RuntimeError> {
         let receipt = Receipt::default();
-        if let Some(reply) = &session.phone {
-            let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+        if let Some(PhoneSession { source, reply }) = &session.phone {
             self.phone_calls
                 .queue_voice_reply(source, reply, audio, receipt.clone())
                 .map_err(|_| RuntimeError::Busy)?;
@@ -311,17 +325,15 @@ impl Host {
 
     fn voice_close(&mut self, session: &mut Session) {
         session.cancel_media();
-        if let Some(reply) = &session.phone {
-            if let Some(source) = reply.phone_source() {
-                let _ = self.phone_calls.finish_voice_recording(source, reply);
-            }
+        if let Some(PhoneSession { source, reply }) = &session.phone {
+            let _ = self.phone_calls.finish_voice_recording(source, reply);
         } else {
             self.runtime.isolate_rf_voice(&session.local, false);
         }
     }
 
-    pub(super) fn voice_forget_call(&mut self, source: &PhoneSource) {
-        if let Some(mut session) = self.voice.sessions.remove(&Source::Phone(source.clone())) {
+    pub(super) fn voice_forget_call(&mut self, source: PhoneSource) {
+        if let Some(mut session) = self.voice.sessions.remove(&Source::Phone(source)) {
             self.voice_close(&mut session);
         }
     }
@@ -333,11 +345,17 @@ impl Host {
         exit: bool,
         now: u64,
     ) -> Result<(), RuntimeError> {
-        let source = if let Some(reply) = phone {
-            let source = self.current_phone_reply(local, reply)?;
-            Source::Phone(source.clone())
+        let (source, phone) = if let Some(reply) = phone {
+            let source = self.current_phone_reply(local, reply)?.clone();
+            (
+                Source::Phone(source.clone()),
+                Some(PhoneSession {
+                    source,
+                    reply: reply.clone(),
+                }),
+            )
         } else {
-            Source::Rf(local.into())
+            (Source::Rf(local.into()), None)
         };
         if let Some(mut previous) = self.voice.sessions.remove(&source) {
             self.voice_close(&mut previous);
@@ -354,8 +372,7 @@ impl Host {
             .node(local)
             .and_then(|node| node.command_work())
             .ok_or(RuntimeError::MissingNode)?;
-        let mailbox = if let Some(reply) = phone {
-            let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+        let mailbox = if let Some(PhoneSession { source, reply }) = &phone {
             let id = self
                 .phone_calls
                 .mailbox(source, reply)
@@ -369,11 +386,16 @@ impl Host {
             self.runtime.isolate_rf_voice(local, true);
             None
         };
+        let stage = if phone.is_some() {
+            Stage::Menu
+        } else {
+            Stage::Login
+        };
         let mut session = Session {
             local: local.into(),
             port,
             exact,
-            phone: phone.cloned(),
+            phone,
             mailbox,
             authority_revision: self
                 .voice
@@ -382,11 +404,7 @@ impl Host {
                 .map_or(0, |a| a.authority_revision()),
             failures: 0,
             digits: Digits::default(),
-            stage: if phone.is_some() {
-                Stage::Menu
-            } else {
-                Stage::Login
-            },
+            stage,
             prompt: None,
             followup: None,
             playing: None,
@@ -394,10 +412,10 @@ impl Host {
             inbox: Vec::new(),
             index: 0,
         };
-        let result = if phone.is_some() {
-            self.voice_menu_prompt(&mut session)
-        } else {
+        let result = if session.rf() {
             self.voice_prompt(&mut session, Prompt::Mailbox)
+        } else {
+            self.voice_menu_prompt(&mut session)
         };
         if result.is_ok() {
             self.voice.sessions.insert(source, session);
@@ -496,7 +514,7 @@ impl Host {
                     .voice_menu_command(
                         &session.local,
                         session.digits.symbols(),
-                        session.phone.as_ref(),
+                        session.reply(),
                         clock.now_ms,
                     )
                     .is_some());
@@ -538,7 +556,7 @@ impl Host {
         if command_boundary
             && let Some(exit) =
                 self.runtime
-                    .voice_menu_command(&session.local, data, session.phone.as_ref(), now)
+                    .voice_menu_command(&session.local, data, session.reply(), now)
         {
             if exit {
                 return false;
@@ -584,11 +602,7 @@ impl Host {
                 .is_ok();
         }
         // Selecting reverse patch has queued its media route and ends the menu.
-        !(data == "3"
-            && session
-                .phone
-                .as_ref()
-                .is_some_and(PeerReply::phone_media_allowed))
+        !(data == "3" && session.reply().is_some_and(PeerReply::phone_media_allowed))
     }
 
     fn voice_back(&mut self, session: &mut Session) -> Result<(), RuntimeError> {
@@ -612,8 +626,7 @@ impl Host {
             }
             Stage::Record { destination, .. } | Stage::Review(Draft { destination, .. }) => {
                 let destination = *destination;
-                if let Some(reply) = &session.phone {
-                    let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+                if let Some(PhoneSession { source, reply }) = &session.phone {
                     let _ = self.phone_calls.finish_voice_recording(source, reply);
                 } else {
                     self.runtime.stop_rf_voice(&session.local);
@@ -636,8 +649,8 @@ impl Host {
     }
 
     fn select_reverse_patch(&mut self, session: &Session) -> Result<(), RuntimeError> {
-        let reply = session.phone.as_ref().ok_or(RuntimeError::Rejected)?;
-        let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+        let PhoneSession { source, reply } =
+            session.phone.as_ref().ok_or(RuntimeError::Rejected)?;
         if !self.voice_phone_mailbox_current(session.port, source, reply) {
             return Err(RuntimeError::Rejected);
         }
@@ -781,8 +794,8 @@ impl Host {
                 ..
             } if data.is_empty() => {
                 let destination = *destination;
-                let reply = session.phone.as_ref().ok_or(RuntimeError::Rejected)?;
-                let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+                let PhoneSession { source, reply } =
+                    session.phone.as_ref().ok_or(RuntimeError::Rejected)?;
                 let (rate, frames) = self
                     .phone_calls
                     .finish_voice_recording(source, reply)
@@ -1011,7 +1024,7 @@ impl Host {
         let port = session.port;
         let (output, input) = mpsc::sync_channel(1);
         let exact = session.exact.clone();
-        let reply = session.phone.clone();
+        let reply = session.reply().cloned();
         worker
             .send(Box::new(move || {
                 let result = if exact.is_current()
@@ -1085,8 +1098,8 @@ impl Host {
                 })
                 .is_some_and(|mailbox| account_current(Some(access), mailbox))
         });
-        for reply in retired {
-            self.retire_phone_source(&reply);
+        for call in retired {
+            self.retire_phone_source(call);
         }
     }
 
@@ -1115,7 +1128,7 @@ impl Host {
         session: &mut Session,
         clock: RuntimeClock,
     ) -> Result<bool, RuntimeError> {
-        if !session.exact.is_current() || session.phone.as_ref().is_some_and(PeerReply::ended) {
+        if !session.exact.is_current() || session.reply().is_some_and(PeerReply::ended) {
             return Ok(false);
         }
         let settings = self
@@ -1240,8 +1253,7 @@ impl Host {
                 .ok_or(RuntimeError::Unavailable)?
                 .maximum_recording_frames();
             if !*started {
-                if let Some(reply) = &session.phone {
-                    let source = reply.phone_source().ok_or(RuntimeError::Rejected)?;
+                if let Some(PhoneSession { source, reply }) = &session.phone {
                     self.phone_calls
                         .start_voice_recording(source, reply, maximum)
                         .map_err(|_| RuntimeError::Rejected)?;

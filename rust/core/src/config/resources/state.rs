@@ -193,6 +193,11 @@ impl StatePointer {
     }
     /// Encode the complete state without runtime generations or object bytes.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_text().map(String::into_bytes)
+    }
+
+    /// Encode the validated state as compact JSON text.
+    pub fn encode_text(&self) -> Result<String> {
         self.validate()?;
         Ok(json!({"format_version":1,"store_uuid":self.store.to_string(),"desired":self.desired.value(),
             "last_known_good":self.last_known_good.as_ref().map(ManifestRef::value),
@@ -200,7 +205,7 @@ impl StatePointer {
             "activation":{"state":self.activation.name(),"target_revision":self.desired.revision.as_str()},
             "publication_journal":self.journal.as_ref().map(|r|json!({"id":r.id.to_string(),"sha256":r.sha256.hex()})),
             "clean_working_sha256":self.clean_working.map(|h|h.hex())
-        }).to_string().into_bytes())
+        }).to_string())
     }
     /// Decode exact field types; nullable selectors require an explicit JSON null.
     pub fn decode(bytes: &[u8]) -> Result<ResourceResolution<Self>> {

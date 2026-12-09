@@ -290,7 +290,8 @@ pub(crate) enum PrivateSend {
     Expired,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
     use crate::link::session::tests::{fixture_phone_provider, peer_table, private_phone_peer_on};
@@ -456,6 +457,64 @@ mod tests {
         }
         PROVIDER_CASE.set(0);
         assert!(matches!(phone.read_private(&mut dispatch), Ok(true)));
+    }
+
+    #[test]
+    fn private_media_refuses_other_or_untimed_peer_owners_without_consuming_audio() {
+        use crate::{
+            link::session::tests::{Input as FixtureInput, phone_peer, source_peer},
+            services::{PeerInput, SourceCompletion, SourceInput},
+        };
+
+        let pcm = [0.25; 160];
+        let (mut echo, echo_state) = source_peer();
+        let (mut phone, phone_state) = phone_peer();
+        assert!(echo.source_media());
+        assert!(!phone.source_media());
+        for state in [&echo_state, &phone_state] {
+            state
+                .lock()
+                .unwrap()
+                .input
+                .push_back(FixtureInput::Audio(pcm.to_vec()));
+        }
+
+        let mut dispatch = |_: Input<'_>| panic!("refused private read delivered audio");
+        for peer in [&mut echo, &mut phone] {
+            assert!(matches!(
+                peer.read_private(&mut dispatch),
+                Err(Error::Admission)
+            ));
+        }
+        assert!(matches!(
+            phone.send_private(&[0xff; 160], 160, 0, 40),
+            Err(Error::Admission)
+        ));
+
+        let mut echo_samples = 0;
+        echo.read_source(SourceCompletion::Pending, |input| {
+            let SourceInput::Audio { samples, .. } = input else {
+                panic!("expected ordinary EchoLink source audio");
+            };
+            assert_eq!(samples, pcm.as_slice());
+            echo_samples += samples.len();
+            samples.len()
+        })
+        .unwrap();
+        assert_eq!(echo_samples, pcm.len());
+        assert!(
+            phone
+                .read(|input| {
+                    let PeerInput::Audio(samples) = input else {
+                        panic!("expected ordinary phone audio");
+                    };
+                    assert_eq!(samples, pcm.as_slice());
+                })
+                .unwrap()
+        );
+        let phone_state = phone_state.lock().unwrap();
+        assert!(phone_state.input.is_empty());
+        assert!(phone_state.writes.is_empty());
     }
 
     unsafe extern "C" fn monotonic_ns() -> u64 {

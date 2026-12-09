@@ -100,6 +100,23 @@ pub(super) struct Frontend {
 // The enclosing ProductRuntime retains the immutable control table to final drain.
 unsafe impl Send for Frontend {}
 unsafe impl Sync for Frontend {}
+fn with_locked<T>(
+    mutex: &Mutex<T>,
+    operation: impl FnOnce(std::sync::MutexGuard<'_, T>) -> i32,
+) -> i32 {
+    mutex.lock().map_or(-1, operation)
+}
+
+fn retain_job<T>(job: std::io::Result<JoinHandle<T>>, retain: impl FnOnce(JoinHandle<T>)) -> i32 {
+    match job {
+        Ok(job) => {
+            retain(job);
+            1
+        }
+        Err(_) => -1,
+    }
+}
+
 impl Frontend {
     pub(super) fn new(
         control: *const rptadv_peer_support::control::Descriptor,
@@ -122,6 +139,10 @@ impl Frontend {
             incoming,
             notice,
         }
+    }
+    /// Serialize frontend updates and refuse operations after a failed state owner.
+    fn with_state(&self, operation: impl FnOnce(&mut State) -> i32) -> i32 {
+        with_locked(&self.state, |mut state| operation(&mut state))
     }
     fn owners(&self, state: &mut State) -> Result<Arc<Accounts>, EchoError> {
         if let Some(accounts) = &state.accounts {
@@ -172,36 +193,41 @@ impl Frontend {
             .map(|_| observation))
     }
 }
-fn frontend<'a>(raw: *mut c_void) -> Option<&'a Frontend> {
-    if raw.is_null() {
-        return None;
-    }
-    unsafe { (&*ptr::addr_of!((*raw.cast::<EchoHostContext>()).managed_echo)).as_ref() }
-}
-unsafe extern "C" fn begin(raw: *mut c_void, basis: u64, attempt: u64) -> i32 {
+/// Run a managed operation within the host boundary for a live frontend.
+fn with_frontend(raw: *mut c_void, operation: impl FnOnce(&Frontend) -> i32) -> i32 {
     boundary(-1, || {
-        let Some(f) = frontend(raw) else { return -1 };
-        let Ok(mut s) = f.state.lock() else { return -1 };
-        if f.closing.load(Ordering::Acquire)
-            || s.slot.is_some()
-            || s.basis != basis
-            || attempt <= s.last
-        {
+        if raw.is_null() {
             return -1;
         }
-        let journal = Journal::new(
-            std::mem::take(&mut s.selected),
-            f.public.clone(),
-            f.closing.clone(),
-            attempt,
-        );
-        s.slot = Some(Slot {
-            attempt,
-            journal: Arc::new(Mutex::new(journal)),
-            task: None,
-        });
-        s.last = attempt;
-        0
+        // SAFETY: A non-null context is borrowed from the matching host table.
+        let frontend = unsafe { &*ptr::addr_of!((*raw.cast::<EchoHostContext>()).managed_echo) };
+        frontend.as_ref().map_or(-1, operation)
+    })
+}
+unsafe extern "C" fn begin(raw: *mut c_void, basis: u64, attempt: u64) -> i32 {
+    with_frontend(raw, |f| {
+        f.with_state(|s| {
+            if f.closing.load(Ordering::Acquire)
+                || s.slot.is_some()
+                || s.basis != basis
+                || attempt <= s.last
+            {
+                return -1;
+            }
+            let journal = Journal::new(
+                std::mem::take(&mut s.selected),
+                f.public.clone(),
+                f.closing.clone(),
+                attempt,
+            );
+            s.slot = Some(Slot {
+                attempt,
+                journal: Arc::new(Mutex::new(journal)),
+                task: None,
+            });
+            s.last = attempt;
+            0
+        })
     })
 }
 unsafe extern "C" fn row(
@@ -209,8 +235,7 @@ unsafe extern "C" fn row(
     attempt: u64,
     input: *const abi::rptadv_managed_echo_row_v1,
 ) -> i32 {
-    boundary(-1, || {
-        let Some(f) = frontend(raw) else { return -1 };
+    with_frontend(raw, |f| {
         if input.is_null() || !input.is_aligned() {
             return -1;
         }
@@ -247,54 +272,55 @@ unsafe extern "C" fn row(
         {
             return -1;
         }
-        let Ok(mut s) = f.state.lock() else { return -1 };
-        let Some(slot) = s
-            .slot
-            .as_ref()
-            .filter(|slot| slot.attempt == attempt && slot.task.is_none())
-        else {
-            return -1;
-        };
-        let journal = slot.journal.clone();
-        let Ok(accounts) = f.owners(&mut s) else {
-            return -1;
-        };
-        let secret = echo::ByteSpan {
-            data: i.directory_password.data,
-            length: i.directory_password.length,
-        };
-        let timing = JitterTiming {
-            minimum_ms: i.minimum_ms,
-            initial_ms: i.initial_ms,
-            maximum_ms: i.maximum_ms,
-        };
-        let Ok(native) =
-            (unsafe { accounts.prepare_direct(config, secret, i.station_uuid, timing) })
-        else {
-            return -1;
-        };
-        let entry = Row {
-            native,
-            station: i.station_uuid,
-            account: i.account_uuid,
-            version: i.credential_version,
-            label: i.local_label,
-            wire: config.node_number,
-            generation: 0,
-        };
-        let Ok(mut journal) = journal.lock() else {
-            return -1;
-        };
-        if journal.insert(i.role, entry).is_err() {
-            return -1;
-        }
-        0
+        f.with_state(|s| {
+            let Some(slot) = s
+                .slot
+                .as_ref()
+                .filter(|slot| slot.attempt == attempt && slot.task.is_none())
+            else {
+                return -1;
+            };
+            let journal = slot.journal.clone();
+            let Ok(accounts) = f.owners(s) else {
+                return -1;
+            };
+            let secret = echo::ByteSpan {
+                data: i.directory_password.data,
+                length: i.directory_password.length,
+            };
+            let timing = JitterTiming {
+                minimum_ms: i.minimum_ms,
+                initial_ms: i.initial_ms,
+                maximum_ms: i.maximum_ms,
+            };
+            let Ok(native) =
+                (unsafe { accounts.prepare_direct(config, secret, i.station_uuid, timing) })
+            else {
+                return -1;
+            };
+            let entry = Row {
+                native,
+                station: i.station_uuid,
+                account: i.account_uuid,
+                version: i.credential_version,
+                label: i.local_label,
+                wire: config.node_number,
+                generation: 0,
+            };
+            with_locked(&journal, |mut journal| {
+                if journal.insert(i.role, entry).is_err() {
+                    return -1;
+                }
+                0
+            })
+        })
     })
 }
 unsafe extern "C" fn step(raw: *mut c_void, attempt: u64, phase: u32) -> i32 {
-    boundary(-1, || {
-        let Some(f) = frontend(raw) else { return -1 };
-        let Ok(mut s) = f.state.lock() else { return -1 };
+    with_frontend(raw, |f| step_frontend(f, attempt, phase))
+}
+fn step_frontend(f: &Frontend, attempt: u64, phase: u32) -> i32 {
+    f.with_state(|s| {
         let accounts = s.accounts.clone();
         let Some(slot) = s.slot.as_mut().filter(|x| x.attempt == attempt) else {
             return -1;
@@ -314,18 +340,20 @@ unsafe extern "C" fn step(raw: *mut c_void, attempt: u64, phase: u32) -> i32 {
                 }
                 if phase == 4 {
                     let journal = slot.journal.clone();
-                    let Ok(j) = journal.lock() else { return -1 };
-                    s.selected = j.selection();
-                    if j.published && !j.reversed {
-                        s.basis = attempt;
-                    }
-                    s.slot = None;
+                    return with_locked(&journal, |j| {
+                        s.selected = j.selection();
+                        if j.published && !j.reversed {
+                            s.basis = attempt;
+                        }
+                        s.slot = None;
+                        0
+                    });
                 }
                 return 0;
             }
         }
         let journal = slot.journal.clone();
-        let Ok(job) = std::thread::Builder::new()
+        let job = std::thread::Builder::new()
             .name("rpt-echo-adoption".into())
             .spawn(move || {
                 if phase == 4 {
@@ -334,18 +362,15 @@ unsafe extern "C" fn step(raw: *mut c_void, attempt: u64, phase: u32) -> i32 {
                     }
                 }
                 journal.lock().map_err(|_| EchoError::Control)?.phase(phase)
-            })
-        else {
-            return -1;
-        };
-        slot.task = Some((phase, job));
-        1
+            });
+        retain_job(job, |job| slot.task = Some((phase, job)))
     })
 }
 unsafe extern "C" fn shutdown(raw: *mut c_void) -> i32 {
-    boundary(-1, || {
-        let Some(f) = frontend(raw) else { return -1 };
-        let Ok(mut s) = f.state.lock() else { return -1 };
+    with_frontend(raw, shutdown_frontend)
+}
+fn shutdown_frontend(f: &Frontend) -> i32 {
+    f.with_state(|s| {
         f.closing.store(true, Ordering::Release);
         if s.drained {
             return 0;
@@ -373,38 +398,33 @@ unsafe extern "C" fn shutdown(raw: *mut c_void) -> i32 {
                 }
             }
         }
-        let Ok(mut public) = f.public.lock() else {
-            return -1;
-        };
-        public.clear();
-        drop(public);
-        let slot = s.slot.as_ref().map(|slot| slot.journal.clone());
-        let selected = s.selected.clone();
-        let accounts = s.accounts.clone();
-        if slot.is_none() && selected.is_empty() && accounts.is_none() {
-            s.drained = true;
-            return 0;
-        }
-        let Ok(job) = std::thread::Builder::new()
-            .name("rpt-echo-stop".into())
-            .spawn(move || {
-                let mut ok = true;
-                if let Some(j) = slot {
-                    ok &= j.lock().is_ok_and(|j| j.stop());
-                }
-                for row in selected.values() {
-                    ok &= row.native.stop().is_ok();
-                }
-                if let Some(accounts) = accounts {
-                    ok &= accounts.stop().is_ok();
-                }
-                ok
-            })
-        else {
-            return -1;
-        };
-        s.shutdown = Some(job);
-        1
+        with_locked(&f.public, |mut public| {
+            public.clear();
+            drop(public);
+            let slot = s.slot.as_ref().map(|slot| slot.journal.clone());
+            let selected = s.selected.clone();
+            let accounts = s.accounts.clone();
+            if slot.is_none() && selected.is_empty() && accounts.is_none() {
+                s.drained = true;
+                return 0;
+            }
+            let job = std::thread::Builder::new()
+                .name("rpt-echo-stop".into())
+                .spawn(move || {
+                    let mut ok = true;
+                    if let Some(j) = slot {
+                        ok &= j.lock().is_ok_and(|j| j.stop());
+                    }
+                    for row in selected.values() {
+                        ok &= row.native.stop().is_ok();
+                    }
+                    if let Some(accounts) = accounts {
+                        ok &= accounts.stop().is_ok();
+                    }
+                    ok
+                });
+            retain_job(job, |job| s.shutdown = Some(job))
+        })
     })
 }
 unsafe extern "C" fn observe(
@@ -414,8 +434,7 @@ unsafe extern "C" fn observe(
     label: u64,
     out: *mut abi::rptadv_managed_echo_status_v1,
 ) -> i32 {
-    boundary(-1, || {
-        let Some(f) = frontend(raw) else { return -1 };
+    with_frontend(raw, |f| {
         let (Some(port), Some(account)) = (unsafe { port.cast::<Station>().as_ref() }, unsafe {
             account.cast::<Station>().as_ref()
         }) else {
@@ -488,4 +507,102 @@ fn with_echo_resources<T>(
         ..Default::default()
     };
     consume(&resources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_start_failure_does_not_publish_an_inflight_job() {
+        let refused = Err::<JoinHandle<()>, _>(std::io::ErrorKind::WouldBlock.into());
+        assert_eq!(retain_job(refused, |_| panic!("no job to retain")), -1);
+
+        let mut handle = None;
+        let started = std::thread::Builder::new().spawn(|| 42);
+        assert_eq!(retain_job(started, |job| handle = Some(job)), 1);
+        assert_eq!(handle.unwrap().join().unwrap(), 42);
+    }
+
+    fn frontend_fixture() -> Frontend {
+        unsafe extern "C" fn incoming(
+            _: *const abi::rptadv_incoming_peer_v1,
+            _: *mut c_void,
+        ) -> i32 {
+            1
+        }
+
+        let control = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
+        Frontend::new(control.cast(), incoming, None)
+    }
+
+    #[test]
+    fn failed_adoption_worker_blocks_phase_acknowledgement_and_stop() {
+        let frontend = frontend_fixture();
+        let attempt = 1;
+        let journal = Arc::new(Mutex::new(Journal::new(
+            RowMap::new(),
+            frontend.public.clone(),
+            frontend.closing.clone(),
+            attempt,
+        )));
+        let operations: [fn(&Frontend) -> i32; 2] = [|f| step_frontend(f, 1, 4), shutdown_frontend];
+        for run in operations {
+            let job = std::thread::spawn(|| panic!("fixture adoption worker panicked"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !job.is_finished() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                frontend.with_state(|state| {
+                    state.slot = Some(Slot {
+                        attempt,
+                        journal: journal.clone(),
+                        task: Some((4, job)),
+                    });
+                    0
+                }),
+                0
+            );
+            assert_eq!(run(&frontend), -1);
+            assert_eq!(
+                frontend.with_state(|state| {
+                    assert_eq!(state.basis, 0);
+                    assert!(!state.drained);
+                    assert!(state.slot.as_ref().unwrap().task.is_none());
+                    0
+                }),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn poisoned_state_refuses_updates_without_running_the_operation() {
+        let frontend = frontend_fixture();
+        assert_eq!(
+            frontend.with_state(|state| {
+                state.last = 1;
+                0
+            }),
+            0
+        );
+
+        let result = boundary(-1, || {
+            frontend.with_state(|_| panic!("fixture state owner panicked"))
+        });
+        assert_eq!(result, -1);
+        assert!(frontend.state.is_poisoned());
+
+        let mut called = false;
+        let result = boundary(-1, || {
+            frontend.with_state(|_| {
+                called = true;
+                0
+            })
+        });
+        assert_eq!(result, -1);
+        assert!(!called);
+    }
 }

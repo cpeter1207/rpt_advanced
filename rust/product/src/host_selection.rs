@@ -1,10 +1,9 @@
 //! Keep the selecting collector on control while the captured ASL directory resolves off-thread.
-use super::{Host, HostServices, LinkEffect, RuntimeClock, RuntimeError, asl, received_effect};
-use crate::directory::{ManagedDirectory, VerifiedRoute};
-use rpt_advanced_core::{
-    config::resources::candidate::ResourceId,
-    runtime::dtmf::{DigitEvent, DigitOperation},
+use super::{
+    Host, HostServices, LinkEffect, RuntimeClock, RuntimeError, asl, received_digit_outcome,
 };
+use crate::directory::{ManagedDirectory, VerifiedRoute};
+use rpt_advanced_core::{config::resources::candidate::ResourceId, runtime::dtmf::DigitOperation};
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, SyncSender, TryRecvError},
@@ -123,6 +122,8 @@ impl Host {
                 }
                 Err(TryRecvError::Disconnected) => None,
             };
+            #[cfg(test)]
+            super::tests::commands::directory_finish_checkpoint(&self.peers, op.reply.as_ref());
             let Some(held) = node.links().finish_command_selection(op, &pending.ticket) else {
                 continue;
             };
@@ -136,10 +137,7 @@ impl Host {
                 receipt.settle(result.is_ok());
             }
             for input in held {
-                let at = match input.event {
-                    DigitEvent::Digit { now_ms, .. } | DigitEvent::Unkey { now_ms } => now_ms,
-                    DigitEvent::Lost => continue,
-                };
+                let at = input.received_at_ms();
                 if let Some(outcome) = self
                     .runtime
                     .node(&pending.local)
@@ -151,12 +149,9 @@ impl Host {
                     .runtime
                     .node(&pending.local)
                     .and_then(|n| n.links().replay_command_input(op, &input))
+                    .and_then(|outcome| received_digit_outcome(outcome, input.regeneration.clone()))
                 {
-                    self.immediate(
-                        &pending.local,
-                        received_effect(LinkEffect::Digit(outcome), input.regeneration.clone()),
-                        clock,
-                    )?;
+                    self.dispatch_digit_outcome(&pending.local, outcome, clock);
                 }
             }
         }

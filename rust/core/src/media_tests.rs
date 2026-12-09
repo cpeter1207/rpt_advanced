@@ -11,6 +11,7 @@ fn uploaded_sound_recognizes_supported_signatures_and_preserves_bytes() {
     ] {
         let upload = UploadedSound::from_base64(&STANDARD.encode(bytes)).unwrap();
         assert_eq!(upload.bytes(), bytes);
+        assert_eq!(format!("{upload:?}"), "UploadedSound { .. }");
     }
     for bytes in [b"RIFF\x04\0\0\0AVI ".as_slice(), b"\xff\x00"] {
         assert!(UploadedSound::from_base64(&STANDARD.encode(bytes)).is_none());

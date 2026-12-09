@@ -169,6 +169,7 @@ fn retained_private_policy_holds_network_isolation_until_confirmed() {
     let (source_writer, _source_out) = queue();
     let (dest_writer, mut dest_out) = queue();
     let (handset_writer, mut handset_out) = queue();
+    let (listener_writer, mut listener_out) = queue();
     let source = FiniteInput {
         signals: PeerSignals::new(),
         samples: vec![0.25; 48_000 * 260 / 1_000].into(),
@@ -188,12 +189,14 @@ fn retained_private_policy_holds_network_isolation_until_confirmed() {
         0,
     )
     .unwrap();
+    let redirected = PeerSignals::redirected(&grant);
+    redirected.set_radio_keyed(true);
     let caller = AudioPeer::for_phone(
         &private,
         &grant,
         Mode::phone(false),
         FiniteInput {
-            signals: PeerSignals::redirected(&grant),
+            signals: redirected,
             samples: Default::default(),
         },
         handset_writer,
@@ -201,7 +204,17 @@ fn retained_private_policy_holds_network_isolation_until_confirmed() {
     )
     .unwrap()
     .with_phone_policy(false, true, Arc::clone(&permit));
-    let (mut graph, mut dispatch) = LinkAudio::new(vec![direct, dest, caller], 4).unwrap();
+    let listener = FiniteInput {
+        signals: PeerSignals::new(),
+        samples: vec![0.5; 48_000 * 260 / 1_000].into(),
+    };
+    listener.signals.publish_pcm();
+    listener.signals.set_radio_keyed(true);
+    let listener = AudioPeer::new("300", Mode::LISTEN, listener, listener_writer, 4, 0)
+        .unwrap()
+        .with_phone_policy(true, true, Arc::clone(&permit));
+    let (mut graph, mut dispatch) =
+        LinkAudio::new(vec![direct, dest, caller, listener], 4).unwrap();
     let (mut node, _control) = NodeController::new(
         ControllerSettings::default(),
         vec![],
@@ -222,7 +235,64 @@ fn retained_private_policy_holds_network_isolation_until_confirmed() {
         let mut handset_pcm = [0.0; 4];
         assert_eq!(handset_out.read_span(&mut handset_pcm).is_some(), confirmed);
         assert_eq!(handset_pcm, samples);
+        let mut listener_pcm = [0.0; 4];
+        assert_eq!(
+            listener_out.read_span(&mut listener_pcm).is_some(),
+            confirmed
+        );
+        assert_eq!(listener_pcm, samples);
     }
+
+    assert!(
+        graph.peers[2].active,
+        "the confirmed caller has a valid key"
+    );
+    assert!(
+        graph.peers[3].active,
+        "the listen-only link supplied a native key"
+    );
+    graph.peers[2].input.signals().end();
+    graph
+        .process(&mut node, false, &mut [0.0; 4], SourcePosition::default())
+        .unwrap();
+    dispatch.dispatch(1);
+    assert!(
+        grant.phone_media_allowed(),
+        "the call retains separate control"
+    );
+    assert!(!graph.peers[2].active);
+    assert!(handset_out.read_span(&mut [0.0; 4]).is_none());
+    let mut samples = [0.0; 4];
+    assert!(dest_out.read_span(&mut samples).is_some());
+    assert_eq!(samples, [0.25; 4]);
+}
+
+#[test]
+fn ordinary_phone_control_keeps_reverse_patch_and_webrtc_state_independent() {
+    use crate::link::{PhoneAccountId, PhoneCallId, PhoneSource};
+    let call = PhoneSource::new(
+        PhoneAccountId::new("account").unwrap(),
+        1,
+        PhoneCallId::new([3; 16]).unwrap(),
+        1,
+        3,
+    )
+    .unwrap();
+    let caller = PeerSignals::for_phone(call);
+    let reply = caller.reply_target();
+    assert!(caller.authenticate_phone());
+    caller.set_reverse_phone_attachment(false);
+    reply.close_webrtc_session();
+    assert!(reply.webrtc_binding().is_none());
+    assert!(reply.phone_authenticated() && reply.phone_media_allowed());
+
+    let before = reply.regeneration_origin().expect("unmuted ordinary call");
+    reply.toggle_caller_rx_mute();
+    assert!(reply.rx_muted());
+    assert!(!before.current());
+    reply.toggle_caller_rx_mute();
+    assert!(!reply.rx_muted());
+    assert!(!before.current());
 }
 
 #[test]

@@ -7,6 +7,12 @@ use super::{
 use crate::{command::LinkAction, remote_base_command::parse_remote_command};
 use serde_json::{Map, Value};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RETIRE_SOURCE_AFTER_RECHECK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// A validated complete command binding. The key remains independent of this spelling.
 #[derive(Clone)]
 pub struct Mapping {
@@ -233,6 +239,12 @@ impl Completed<'_> {
         context.requires_grant |= self.mapping.protected;
         context.recheck(live_grant)?;
         let source = &context.source;
+        #[cfg(test)]
+        if RETIRE_SOURCE_AFTER_RECHECK.replace(false)
+            && let CommandSource::Connection { reply, .. } = source
+        {
+            reply.retire();
+        }
         let phone = matches!(source,CommandSource::Connection{reply:r,..} if r.phone_source().is_some() && r.phone_authenticated());
         let actual = matches!(
             source,

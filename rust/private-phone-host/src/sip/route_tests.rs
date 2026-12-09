@@ -9,12 +9,12 @@ use crate::{
 use std::{
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-fn invite(socket: &UdpSocket, target: SocketAddr, id: &str) {
+pub(super) fn invite(socket: &UdpSocket, target: SocketAddr, id: &str) {
     let port = socket.local_addr().unwrap().port();
     let body = "v=0\r\no=remote 1 1 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
     let packet = format!(
@@ -158,7 +158,10 @@ fn dial(worker: &Worker, route: &Route) -> Dial {
 fn expect_dial_refusal(mut dial: Dial) {
     wait_for("SIP dial refusal never reached the caller", || {
         match dial.try_complete() {
-            Err(Error::Call) => Some(()),
+            Err(error @ Error::Call) => {
+                assert_eq!(error.to_string(), "SIP call is unavailable");
+                Some(())
+            }
             Ok(None) => None,
             _ => panic!("an unavailable SIP route acquired a dial owner"),
         }
@@ -464,6 +467,16 @@ fn incoming_receipt_is_rechecked_during_registrar_reauthentication() {
     });
     assert!(Arc::ptr_eq(&account, &held.account));
 
+    let deferred = Arc::clone(&worker.client().handoff_deferred);
+    let mut backlogged_replies = [None; 10];
+    for index in 0..backlogged_replies.len() {
+        invite(&upstream, contact, &format!("backlog-{index}"));
+    }
+    wait_for(
+        "incoming receipt queue did not defer the remaining offers",
+        || deferred.load(Ordering::Acquire).then_some(()),
+    );
+
     let receive = |deadline: Instant| {
         upstream
             .set_read_timeout(Some(
@@ -517,6 +530,52 @@ fn incoming_receipt_is_rechecked_during_registrar_reauthentication() {
         held.prepare(Arc::clone(&jitter)),
         Err(Error::Call)
     ));
+
+    // The foreground abandons the queued receipts without answering any call.
+    for _ in 0..8 {
+        let receipt = worker.incoming().expect("queued receipt was lost");
+        assert!(Arc::ptr_eq(&account, &receipt.account));
+        drop(receipt);
+    }
+    assert!(worker.incoming().is_none());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while backlogged_replies.iter().any(Option::is_none) {
+        let packet = receive(deadline);
+        if !packet.starts_with("SIP/2.0 ") || packet.starts_with("SIP/2.0 1") {
+            continue;
+        }
+        let call_id = registrar::header(&packet, "Call-ID");
+        let Some(index) = call_id
+            .strip_prefix("phone-backlog-")
+            .and_then(|id| id.strip_suffix("@fixture.invalid"))
+            .and_then(|id| id.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        assert_eq!(registrar::header(&packet, "CSeq"), "1 INVITE");
+        let status = if packet.starts_with("SIP/2.0 403 ") {
+            403
+        } else {
+            assert!(packet.starts_with("SIP/2.0 480 "));
+            480
+        };
+        let prior = backlogged_replies[index].replace(status);
+        assert!(prior.is_none_or(|prior| prior == status));
+        let port = account.remote().port();
+        let to = registrar::header(&packet, "To");
+        let ack = format!(
+            "ACK sip:desk@{contact} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{port};branch=z9hG4bK-backlog-{index};rport\r\nMax-Forwards: 70\r\nFrom: <sip:caller@fixture.invalid>;tag=caller-backlog-{index}\r\nTo: {to}\r\nCall-ID: {call_id}\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+        );
+        upstream.send_to(ack.as_bytes(), contact).unwrap();
+    }
+    // The two undispatched offers were denied during reauthentication.
+    assert_eq!(
+        backlogged_replies
+            .iter()
+            .filter(|reply| **reply == Some(403))
+            .count(),
+        2
+    );
 
     invite(&upstream, contact, "during-refresh");
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -670,6 +729,18 @@ fn a_new_selection_retains_registration_waiting_for_old_withdrawal() {
     let added_contact = accept_registration(&added);
     assert_eq!(wait_for_state(&worker, &pending, 2).registrations, 1);
     assert_eq!(wait_for_state(&worker, &new, 2).registrations, 1);
+
+    invite(&added, added_contact, "second-current-account");
+    let receipt = wait_for(
+        "the second current account did not deliver its offer",
+        || worker.incoming(),
+    );
+    assert!(Arc::ptr_eq(&receipt.account, &new));
+    let call = receipt.prepare(jitter_provider()).unwrap();
+    assert_eq!(call.shared.generations().0, new.generation());
+    assert_eq!(call.shared.source, added.local_addr().unwrap());
+    drop(call);
+
     stop_registered(
         &mut worker,
         &[(&replacement, replacement_contact), (&added, added_contact)],

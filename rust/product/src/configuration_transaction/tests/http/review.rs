@@ -16,86 +16,110 @@ const DESIRED: &str = "/api/v1/status/desired/";
 const STORAGE: &str = "/api/v1/status/storage/";
 const CASE: &str = "RPTADV_HAL_REVIEW_CASE";
 
-#[test]
-fn authenticated_review_regressions() {
-    let mut failed = Vec::new();
-    for case in [
-        "restore",
-        "reload",
-        "echo",
-        "audio",
-        "equipment-devices",
-        "account-profile",
-        "mailbox-plaintext-pin",
-        "operation-contention",
-        "full-operation-ledger",
-        "uncertain-draft-submission",
-        "host-reload-lost-confirmation",
-        "shutdown-pending-save",
-        "single-port-mode",
-        "legacy-multiport-mode",
-        "schemas",
-        "speech-voices",
-        "event-timezones",
-        "command-message-dependencies",
-        "message-sound-upload",
-        "recorded-announcement-retention",
-        "live-status",
-        "snapshot-paging",
-        "maintenance-lease",
-        "poll",
-        "native-runtime",
-        "native-site-zero",
-        "native-site-views",
-        "native-site-fence",
-        "native-site-fault-reload",
-        "native-site-resume-uncertain",
-        "native-site-claim-release",
-        "native-site-output-override",
-        "native-site-alarm-zero",
-        "native-site-alarm-live",
-        "native-site-action-fault",
-        "native-site-ptt-silence",
-        "native-cold",
-        "native-reopen",
-        "native-preview-orphan",
-        "native-preview-committed",
-        "native-two-live",
-        "native-confirm",
-        "native-confirm-failure",
-        "native-remove",
-        "native-disable",
-        "native-stop",
-        "native-inspection-registered",
-        "inspection-r1",
-        "inspection-after-reconciliation",
-        "native-bookkeeping",
-        "native-repair",
-        "native-new-fault",
-        "native-local",
-        "managed-bootstrap",
-        "managed-maintenance",
-        "managed-offline-first",
-        "managed-backup-first",
-        "managed-migrate-radio-interface",
-        "public-pending-backup",
-        "station-keyboard",
-        "station-serial",
-        "station-invalid",
-        "station-sparse-keyboard",
-        "station-invalid-serial",
-        "station-source-fallback",
-    ] {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CASE, case)
-            .status()
-            .unwrap();
-        if !status.success() {
-            failed.push(case);
-        }
+mod cases {
+    use super::{CASE, TEST};
+    use std::process::Command;
+
+    // Separate disposable processes allow libtest to schedule review cases independently.
+    macro_rules! isolated {
+        ($($name:ident),+ $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    let case = stringify!($name).replace('_', "-");
+                    let status = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", TEST, "--nocapture"])
+                        .env(CASE, &case)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "HAL review case failed: {case}");
+                }
+            )+
+        };
     }
-    assert!(failed.is_empty(), "review cases failed {failed:?}");
+
+    isolated!(
+        restore,
+        restore_preserves_late_working_macro,
+        restore_preserves_late_activation_confirmation,
+        adoption_receipt_waits_for_public_hand_edit,
+        adoption_receipt_expires_during_public_hand_edit,
+        reload,
+        echo,
+        audio,
+        equipment_devices,
+        account_profile,
+        mailbox_plaintext_pin,
+        operation_contention,
+        operation_generation_changes,
+        full_operation_ledger,
+        public_operation_drafts_preserve_receipts_at_storage_limits,
+        macro_draft_preserves_its_public_receipt_across_boots,
+        uncertain_draft_submission,
+        host_reload_lost_confirmation,
+        shutdown_pending_save,
+        single_port_mode,
+        legacy_multiport_mode,
+        legacy_multiport_reload_single,
+        schemas,
+        sparse_protocol_defaults,
+        ignored_public_mailbox_does_not_hide_usable_configuration,
+        speech_voices,
+        event_timezones,
+        command_message_dependencies,
+        message_sound_upload,
+        recorded_announcement_retention,
+        live_status,
+        snapshot_paging,
+        snapshot_contention,
+        snapshot_shutdown,
+        store_writer_disconnected,
+        maintenance_lease,
+        poll,
+        native_runtime,
+        native_site_zero,
+        native_site_views,
+        native_site_fence,
+        native_site_fault_reload,
+        native_site_resume_uncertain,
+        native_site_claim_release,
+        native_site_output_override,
+        native_site_alarm_zero,
+        native_site_alarm_live,
+        native_site_action_fault,
+        native_site_ptt_silence,
+        native_cold,
+        native_reopen,
+        native_preview_orphan,
+        native_preview_committed,
+        native_two_live,
+        native_confirm,
+        native_confirm_failure,
+        native_remove,
+        native_disable,
+        native_stop,
+        native_inspection_registered,
+        inspection_r1,
+        inspection_after_reconciliation,
+        native_bookkeeping,
+        native_repair,
+        native_new_fault,
+        native_local,
+        managed_bootstrap,
+        managed_bootstrap_webrtc,
+        managed_maintenance,
+        managed_offline_first,
+        managed_backup_first,
+        managed_migrate_radio_interface,
+        public_pending_backup,
+        cold_start_requires_explicit_bookkeeping_repair,
+        station_keyboard,
+        station_serial,
+        station_invalid,
+        station_sparse_keyboard,
+        station_invalid_serial,
+        station_source_fallback,
+    );
 }
 
 #[test]
@@ -307,6 +331,36 @@ fn single_port_mode(client: &Client<'_>, runtime: &RuntimeFixture) {
         doc["id"].as_str().unwrap().to_owned()
     };
     let first_id = inspect(&first, 0);
+    let saved = client.get(&first);
+    let tag = &saved.headers["etag"];
+    let desired = client.etag(DESIRED);
+    let rename = |name: &str| json!([{"op":"replace","path":"/configuration/name","value":name}]);
+    let change_name = |name: &str| {
+        client.send(
+            "PATCH",
+            &first,
+            Some(("If-Match", tag)),
+            Some(&rename(name)),
+        )
+    };
+    let empty_name = change_name("");
+    assert_eq!(empty_name.code, 422);
+    assert_eq!(empty_name.body["error"], "invalid_resource");
+    assert_eq!(client.etag(DESIRED), desired);
+    let unchanged = client.get(&first);
+    assert_eq!(unchanged.body, saved.body);
+    assert_eq!(unchanged.headers["etag"], *tag);
+
+    assert_eq!(change_name("North radio").code, 202);
+    client.ready();
+    let renamed = client.get(&first).body;
+    assert_eq!(renamed["id"], first_id);
+    assert_eq!(renamed["configuration"]["name"], "North radio");
+    assert_eq!(
+        client.get(&effective(&first)).body["effective"]["name"],
+        "North radio"
+    );
+
     let resource = first_id.parse().unwrap();
     assert!(
         runtime
@@ -336,6 +390,36 @@ fn single_port_mode(client: &Client<'_>, runtime: &RuntimeFixture) {
         |members| json!([{"op":"replace","path":"/configuration/members","value":members}]);
     let saved_order = client.get(PORTS).body["configuration"]["members"].clone();
     assert_eq!(saved_order, json!([first_id, second_id]));
+
+    let status_query = operation(
+        client,
+        json!({
+            "action":{"action":"radio_maintenance","operation":"status"},
+            "targets":saved_order,
+            "expected_active_revision":runtime.observed().active_revision.unwrap()
+        }),
+    );
+    assert_eq!(status_query.code, 200, "{}", status_query.body);
+    let query_path = status_query.body["_links"]["self"]["href"]
+        .as_str()
+        .unwrap();
+    let before = client.get(query_path);
+    assert_eq!(before.body["receipt"]["state"], "draft");
+    let submit = json!([{"op":"add","path":"/configuration/submitted","value":true}]);
+    let rejected = client.edit("PATCH", query_path, Some(&submit));
+    assert_eq!(rejected.code, 422, "{}", rejected.body);
+    let after = client.get(query_path);
+    assert_eq!(after.body, before.body);
+    assert_eq!(after.headers["etag"], before.headers["etag"]);
+
+    let select_one = json!([{"op":"replace","path":"/configuration/targets","value":[first_id]}]);
+    let corrected = client.edit("PATCH", query_path, Some(&select_one));
+    assert_eq!(corrected.code, 200, "{}", corrected.body);
+    assert_eq!(corrected.body["receipt"]["state"], "draft");
+    assert_eq!(
+        corrected.body["configuration"]["targets"],
+        json!([first_id])
+    );
     let noncanonical = membership([second_id.clone(), first_id.replace('-', "")]);
     assert_eq!(client.edit("PATCH", PORTS, Some(&noncanonical)).code, 422);
     assert_eq!(
@@ -363,7 +447,7 @@ fn single_port_mode(client: &Client<'_>, runtime: &RuntimeFixture) {
     assert_eq!(client.edit("DELETE", &first, None).code, 409);
 }
 
-fn legacy_multiport_mode(scenario: &mut Scenario<'_>) {
+fn legacy_multiport_mode(scenario: &mut Scenario<'_>, reload_single: bool) {
     use crate::management::graph::{Graph, fresh};
     use rpt_advanced_core::config::resources::PortKey;
 
@@ -395,6 +479,20 @@ fn legacy_multiport_mode(scenario: &mut Scenario<'_>) {
                         .clone(),
                 )
                 .unwrap();
+            if reload_single && key == "radio two" {
+                let audio = graph
+                    .ensure_section(port.scope, ResourceKind::RxAudio)
+                    .unwrap();
+                graph
+                    .replace(
+                        audio,
+                        json!({"input_gain_db":4, "unrecognized_gain":3})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .unwrap();
+            }
             format!("{PORTS}{}/", port.id)
         });
         let revision = fresh().unwrap();
@@ -415,21 +513,68 @@ fn legacy_multiport_mode(scenario: &mut Scenario<'_>) {
         (ports[0].clone(), ports[1].clone())
     };
 
-    let working = scenario.fixture.0.join("working/site/metadata.json");
-    scenario.serve(inputs(), |client, _| {
+    let root = scenario.fixture.0.clone();
+    let working = root.join("working/site/metadata.json");
+    scenario.serve(inputs(), |client, runtime| {
         assert_eq!(
             client.get(SITE_PATH).body["configuration"]["multiport"],
             true
         );
-        assert_eq!(client.edit("DELETE", &second, None).code, 202);
+        if reload_single {
+            use rpt_advanced_core::config::resources::ResourceWarning;
+
+            let audio_path = format!("{second}rx/audio/");
+            let audio = client.get(&audio_path).body;
+            let id: ResourceId = audio["id"].as_str().unwrap().parse().unwrap();
+            assert_eq!(audio["configuration"]["input_gain_db"].as_f64(), Some(4.0));
+            assert!(audio["configuration"].get("unrecognized_gain").is_none());
+            runtime.resource_warnings.lock().unwrap().clear();
+            let apply = operation(
+                client,
+                json!({
+                    "submitted": true, "action": {"action": "apply_configuration"},
+                    "desired_etag": client.etag(DESIRED)
+                }),
+            );
+            assert_eq!(apply.code, 200, "{}", apply.body);
+            assert_eq!(apply.body["receipt"]["state"], "completed");
+            assert!(
+                runtime
+                    .resource_warnings
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| {
+                        warning.resource.id == id
+                            && warning.warning == ResourceWarning::UnknownField
+                    })
+            );
+
+            let port = client.get(&second).body["id"].as_str().unwrap().to_owned();
+            let mut site: Value = serde_json::from_slice(&fs::read(&working).unwrap()).unwrap();
+            site["configuration"]["multiport"] = json!(false);
+            fs::write(&working, serde_json::to_vec(&site).unwrap()).unwrap();
+            fs::rename(
+                root.join("working/ports").join(port),
+                root.join("retired-port"),
+            )
+            .unwrap();
+            let receipt = recover(client, "reload_configuration", "");
+            assert_eq!(receipt.code, 200, "{}", receipt.body);
+            assert_eq!(receipt.body["receipt"]["state"], "completed");
+            assert_eq!(client.get(&audio_path).code, 404);
+        } else {
+            assert_eq!(client.edit("DELETE", &second, None).code, 202);
+        }
         client.ready();
+        assert_eq!(client.get(&second).code, 404);
         assert_eq!(
             client.get(SITE_PATH).body["configuration"]["multiport"],
-            true
+            !reload_single
         );
         assert_eq!(client.get(&first).code, 200);
         let stored: Value = serde_json::from_slice(&fs::read(&working).unwrap()).unwrap();
-        assert_eq!(stored["configuration"]["multiport"], true);
+        assert_eq!(stored["configuration"]["multiport"], !reload_single);
         assert_eq!(stored["configuration"]["callsign"], "N0SITE");
         assert_eq!(stored["configuration"]["language"], "fr-CA");
     });
@@ -441,6 +586,7 @@ fn legacy_multiport_mode(scenario: &mut Scenario<'_>) {
         for reply in [&site, &authored, &inherited] {
             assert_eq!(reply.code, 200);
         }
+        assert_eq!(site.body["configuration"]["multiport"], !reload_single);
         for (field, value) in [("callsign", "N0SITE"), ("language", "fr-CA")] {
             assert_eq!(site.body["configuration"][field], value);
             assert!(authored.body["configuration"].get(field).is_none());
@@ -461,7 +607,39 @@ fn host_reload_lost_confirmation(fixture: &Fixture) {
         Arc::new(inputs()),
     )
     .unwrap();
+    let wait_for_result = |reload: &mut crate::management::HostReload| {
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            match reload.poll() {
+                Ok(false) => {
+                    assert!(Instant::now() < until, "host reload did not finish");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                result => break result,
+            }
+        }
+    };
     let mut reload = app.host_reload();
+    let working = fixture.0.join("working/site/metadata.json");
+    let original = fs::read(&working).unwrap();
+    let mut draft: Value = serde_json::from_slice(&original).unwrap();
+    assert!(
+        draft
+            .as_object_mut()
+            .unwrap()
+            .remove("configuration")
+            .is_some()
+    );
+    let incomplete = serde_json::to_vec(&draft).unwrap();
+    let selector = fs::read(fixture.0.join("state.json")).unwrap();
+    fs::write(&working, &incomplete).unwrap();
+    reload.begin().unwrap();
+    assert_eq!(wait_for_result(&mut reload), Err(Fault::Invalid));
+    assert_eq!(runtime.adoptions.load(Ordering::Acquire), 0);
+    assert_eq!(fs::read(&working).unwrap(), incomplete);
+    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+
+    fs::write(&working, original).unwrap();
     reload.begin().unwrap();
     assert_eq!(reload.begin(), Err(Fault::Conflict));
     assert_eq!(reload.poll(), Ok(false));
@@ -475,19 +653,7 @@ fn host_reload_lost_confirmation(fixture: &Fixture) {
         thread::sleep(Duration::from_millis(2));
     };
     drop(confirmation);
-    let until = Instant::now() + Duration::from_secs(8);
-    loop {
-        let result = reload.poll();
-        if result != Ok(false) {
-            assert_eq!(result, Err(Fault::DurabilityUnknown));
-            break;
-        }
-        assert!(
-            Instant::now() < until,
-            "reload never reported the lost confirmation"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
+    assert_eq!(wait_for_result(&mut reload), Err(Fault::DurabilityUnknown));
     assert_eq!(reload.poll(), Ok(true));
     assert!(
         runtime
@@ -518,13 +684,26 @@ fn shutdown_pending_save(scenario: &mut Scenario<'_>) {
             .unwrap()
             .to_owned();
         runtime.hold.store(true, Ordering::Release);
-        let edit = client.edit(
-            "PUT",
-            SITE_PATH,
-            Some(&json!({"configuration":{
-                "name":"Pending site","inherit_from":null
-            }})),
-        );
+        let (report, diagnostic) = mpsc::channel();
+        let (resume, preparation) = mpsc::channel();
+        *runtime.report_slow_save.lock().unwrap() = Some(report);
+        *runtime.resume_preparation.lock().unwrap() = Some(preparation);
+        let edit = thread::scope(|scope| {
+            let warning = scope.spawn(move || {
+                let phase = diagnostic.recv_timeout(Duration::from_secs(4));
+                resume.send(()).unwrap();
+                assert_eq!(phase.unwrap(), "prepare station and site owners");
+            });
+            let edit = client.edit(
+                "PUT",
+                SITE_PATH,
+                Some(&json!({"configuration":{
+                    "name":"Pending site","inherit_from":null
+                }})),
+            );
+            warning.join().unwrap();
+            edit
+        });
         assert_eq!(edit.code, 202, "{}", edit.body);
         let revision = edit.body["desired_revision"].as_str().unwrap().to_owned();
         assert_ne!(revision, last_good);
@@ -633,7 +812,226 @@ fn uncertain_draft_submission(scenario: &mut Scenario<'_>) {
             (428, Some("precondition_required"))
         );
         assert_eq!(read_bytes(), predecessor);
+
+        // A recovered ledger may instead contain a newer durable draft for this request.
+        // The old uncertain admission may replace only the exact predecessor it observed.
+        let mut recovered: Value = serde_json::from_slice(&predecessor).unwrap();
+        let restored = recovered["requests"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["request"] == id.to_string())
+            .unwrap();
+        restored["version"] = json!(
+            rptadv_peer_support::working_files::transaction::new_identity()
+                .unwrap()
+                .to_string()
+        );
+        restored["configuration"] = json!({"submitted":false});
+        let recovered = serde_json::to_vec(&recovered).unwrap();
+        files
+            .try_edit()
+            .unwrap()
+            .replace_operations(Some(&artifact_sha256(&predecessor)), &recovered, 1 << 20)
+            .unwrap();
+        let stale = client.send("PUT", &path, Some(("If-Match", etag)), Some(&whole));
+        assert_eq!(
+            (stale.code, stale.body["error"].as_str()),
+            (412, Some("precondition_failed"))
+        );
+        assert_eq!(read_bytes(), recovered);
+
+        // Reload a terminal receipt with the same submitted version as the cache.
+        // Its terminal phase must keep the old fence from masking the preceding receipt.
+        let request_row = |ledger: &Value| {
+            ledger["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|row| row["request"] == id.to_string())
+                .unwrap()
+        };
+        let mut terminal: Value = serde_json::from_slice(&renamed).unwrap();
+        let index = request_row(&terminal);
+        terminal["requests"][index]["phase"] = json!("rejected");
+        let publish = |before: &[u8], after: &Value| {
+            files
+                .try_edit()
+                .unwrap()
+                .replace_operations(
+                    Some(&artifact_sha256(before)),
+                    &serde_json::to_vec(after).unwrap(),
+                    1 << 20,
+                )
+                .unwrap();
+        };
+        publish(&recovered, &terminal);
+        assert_eq!(operation(client, json!({"submitted":false})).code, 200);
+        assert_eq!(client.get(&path).body["receipt"]["state"], "rejected");
+
+        let latest = read_bytes();
+        let mut replayed: Value = serde_json::from_slice(&latest).unwrap();
+        let old: Value = serde_json::from_slice(&predecessor).unwrap();
+        let index = request_row(&replayed);
+        replayed["requests"][index] = old["requests"][request_row(&old)].clone();
+        publish(&latest, &replayed);
+        assert_eq!(operation(client, json!({"submitted":false})).code, 200);
+        assert_eq!(client.get(&path).body, saved.body);
         assert_eq!(runtime.adoptions.load(Ordering::Acquire), attempts);
+    });
+}
+
+fn public_operation_drafts_preserve_receipts_at_storage_limits(
+    client: &Client<'_>,
+    runtime: &RuntimeFixture,
+) {
+    put(
+        client,
+        SITE_PATH,
+        json!({"name":"Draft storage","inherit_from":null}),
+    );
+    let index = "/api/v1/operations/";
+    let listing = client.get(index);
+    let boot = listing.body["boot_id"].as_str().unwrap();
+    let path = |n: u8| format!("{index}{boot}/fe770000-0000-4000-8000-{n:012x}/");
+    let create = |n, body| client.send("PUT", &path(n), Some(("If-None-Match", "*")), Some(body));
+    let small = json!({"configuration":{"submitted":false}});
+    let prior = create(0, &small);
+    assert_eq!(prior.code, 200);
+    let prior_tag = client.etag(&path(0));
+
+    // This isolated HAL case owns its process. A file-size refusal during staging
+    // exercises the real write error before publication; sockets and pipes remain usable.
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the rlimit pointers are live and both process settings are restored
+    // before inspecting the request result, including if the client unwinds.
+    let failed = unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut original), 0);
+        let old_handler = libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        assert_ne!(old_handler, libc::SIG_ERR);
+        let limited = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: original.rlim_max,
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limited), 0);
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create(1, &small)));
+        let restored = libc::setrlimit(libc::RLIMIT_FSIZE, &original);
+        assert_ne!(libc::signal(libc::SIGXFSZ, old_handler), libc::SIG_ERR);
+        assert_eq!(restored, 0);
+        reply
+    }
+    .unwrap();
+    assert_eq!(
+        (failed.code, failed.body["error"].as_str()),
+        (503, Some("storage_fault"))
+    );
+    assert_eq!(client.get(&path(1)).code, 404);
+    assert_eq!(client.etag(&path(0)), prior_tag);
+
+    // Each valid, unsent message contains 65,536 four-byte Unicode scalars. Fifteen
+    // drafts fit; sixteen exceed the 4 MiB receipt store while the ID count is well below 256.
+    let large = json!({"configuration":{"submitted":false,"action":{
+        "action":"message","destination":"local","message":"\u{1f4fb}".repeat(65_536)
+    }}});
+    for n in 1..=15 {
+        let saved = create(n, &large);
+        assert_eq!(
+            (saved.code, saved.body["receipt"]["state"].as_str()),
+            (200, Some("draft")),
+            "draft {n}"
+        );
+    }
+    let before = client.get(index);
+    let full = create(16, &large);
+    assert_eq!(
+        (full.code, full.body["error"].as_str()),
+        (413, Some("too_large"))
+    );
+    assert_eq!(client.get(&path(16)).code, 404);
+    assert_eq!(client.get(index).body, before.body);
+    assert_eq!(client.etag(&path(0)), prior_tag);
+
+    let shortened = client.edit("PUT", &path(1), Some(&small));
+    assert_eq!(shortened.code, 200);
+    let retry = create(16, &large);
+    assert_eq!(retry.code, 200);
+    assert_eq!(retry.body["configuration"], large["configuration"]);
+    assert_eq!(retry.body["receipt"]["state"], "draft");
+    assert_eq!(runtime.dispatch_attempts.load(Ordering::Acquire), 0);
+}
+
+fn macro_draft_preserves_its_public_receipt_across_boots(scenario: &mut Scenario<'_>) {
+    let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+    let read_ledger = || {
+        files
+            .try_edit()
+            .unwrap()
+            .read_operations(4 << 20)
+            .unwrap()
+            .unwrap()
+    };
+    let (path, public) = scenario.serve(inputs(), |client, runtime| {
+        let created = operation(
+            client,
+            json!({
+                "submitted": false,
+                "action": {"action":"call_macro", "macro":"evening", "parameter":""}
+            }),
+        );
+        assert_eq!(created.code, 200, "{}", created.body);
+        assert_eq!(created.body["receipt"]["state"], "draft");
+        assert_eq!(
+            created.body["configuration"]["action"],
+            json!({
+                "action":"call_macro", "macro":"evening"
+            })
+        );
+        let path = created.body["_links"]["self"]["href"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let before = read_ledger();
+        let tag = client.etag(&path);
+        let rejected = client.send(
+            "PATCH",
+            &path,
+            Some(("If-Match", &tag)),
+            Some(
+                &json!([{"op":"add", "path":"/configuration/action/parameter",
+                "value":"x".repeat(16_385)}]),
+            ),
+        );
+        assert_eq!(
+            (rejected.code, rejected.body["error"].as_str()),
+            (422, Some("invalid_resource"))
+        );
+        assert_eq!(client.get(&path).body, created.body);
+        assert_eq!(read_ledger(), before);
+        assert_eq!(runtime.dispatch_attempts.load(Ordering::Acquire), 0);
+        (path, created.body)
+    });
+
+    scenario.serve(inputs(), |client, runtime| {
+        let historical = client.get(&path);
+        assert_eq!(historical.code, 200, "{}", historical.body);
+        assert_eq!(historical.body, public);
+        let update =
+            json!([{"op":"replace", "path":"/configuration/action/macro", "value":"morning"}]);
+        let expired = client.send(
+            "PATCH",
+            &path,
+            Some(("If-Match", &historical.headers["etag"])),
+            Some(&update),
+        );
+        assert_eq!(
+            (expired.code, expired.body["error"].as_str()),
+            (410, Some("expired_boot"))
+        );
+        assert_eq!(client.get(&path).body, public);
+        assert_eq!(runtime.dispatch_attempts.load(Ordering::Acquire), 0);
     });
 }
 
@@ -726,12 +1124,130 @@ fn full_operation_ledger(scenario: &mut Scenario<'_>) {
     });
 }
 
+fn operation_generation_changes(client: &Client<'_>, runtime: &RuntimeFixture) {
+    first_edit(
+        client,
+        "PUT",
+        SITE_PATH,
+        json!({"configuration":{"name":"First site name","inherit_from":null}}),
+    );
+    let previous = runtime.observed().active_revision.unwrap();
+    put(
+        client,
+        SITE_PATH,
+        json!({"name":"Second site name","inherit_from":null}),
+    );
+    let alternate = port(client);
+    let alternate: ResourceId = alternate
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let current = runtime.observed().active_revision.unwrap();
+    assert_ne!(previous, current);
+    runtime.install_site_owner();
+    let submit = || {
+        operation(
+            client,
+            json!({
+                "submitted":true,"expected_active_revision":current,"targets":[SITE],
+                "action":{"action":"set_transmit_inhibit","enabled":true}
+            }),
+        )
+    };
+    // A stale owner selection that names a different registered scope must not
+    // record a submission or dispatch the requested operation.
+    let index = "/api/v1/operations/";
+    let before = client.get(index);
+    *runtime.reported_operation_owner.lock().unwrap() = Some(ResourceScope::Port(alternate));
+    let wrong_owner = submit();
+    assert_eq!(
+        (wrong_owner.code, wrong_owner.body["error"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert_eq!(client.get(index).body, before.body);
+    assert_eq!(runtime.dispatch_attempts.load(Ordering::Relaxed), 0);
+
+    for transition in [
+        OperationTransition::Adopt(previous),
+        OperationTransition::StopGeneration,
+    ] {
+        runtime.adopt(current.clone());
+        *runtime.operation_transition.lock().unwrap() = Some(transition);
+        let reply = submit();
+        assert_eq!(reply.code, 200, "{}", reply.body);
+        assert_eq!(
+            reply.body["receipt"],
+            json!({"state":"rejected","outcomes":[{"target":SITE,"outcome":"rejected"}]})
+        );
+        let path = reply.body["_links"]["self"]["href"].as_str().unwrap();
+        assert_eq!(client.get(path).body, reply.body);
+    }
+    assert_eq!(runtime.dispatch_attempts.load(Ordering::Relaxed), 0);
+    assert!(
+        !runtime
+            .domain
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .1
+            .transmit_inhibited()
+    );
+}
+
 fn operation_contention(scenario: &mut Scenario<'_>) {
+    let store = scenario.fixture.managed_store().unwrap();
+    let runtime = Arc::new(RuntimeFixture::default());
+    assert!(matches!(
+        Coordinator::with_profile_inputs(
+            Arc::clone(&store),
+            KeyId::new("example").unwrap(),
+            "/api//v1",
+            Arc::clone(&runtime),
+            Arc::new(inputs()),
+        ),
+        Err(Fault::Invalid)
+    ));
+    assert_eq!(runtime.adoptions.load(Ordering::Acquire), 0);
+
     let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
-    scenario.serve(inputs(), |client, runtime| {
+    let backup = files.try_edit().unwrap();
+    scenario.serve_with_store(store, inputs(), |client, runtime| {
+        assert_eq!(client.get("/api/v1/operations/").code, 409);
+        drop(backup);
+        assert_eq!(client.get(DESIRED).code, 200);
+        let snapshot = "/api/v1/status/snapshot/?site=true";
+        assert!(live_status::wait_for(client, snapshot, |body| {
+            body["boot_id"].is_string()
+        }));
+        let status = client.get(snapshot);
+        let boot = status.body["boot_id"].as_str().unwrap();
+
+        // A status reader can address its first draft before the operations index is available.
+        let first = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+        let draft_path = format!("/api/v1/operations/{boot}/{first}/");
+        let draft = client.send(
+            "PUT",
+            &draft_path,
+            Some(("If-None-Match", "*")),
+            Some(&json!({"configuration":{}})),
+        );
+        assert_eq!(draft.code, 200, "{}", draft.body);
+        assert_eq!(draft.body["configuration"]["submitted"], false);
+        assert_eq!(client.get(&draft_path).body, draft.body);
         let operations = client.get("/api/v1/operations/");
         assert_eq!(operations.code, 200);
-        let boot = operations.body["boot_id"].as_str().unwrap();
+        assert_eq!(operations.body["boot_id"], boot);
+        assert!(
+            operations.body["_links"]["item"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|link| link["href"] == draft_path)
+        );
         let request = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
         let path = format!("/api/v1/operations/{boot}/{request}/");
         let body = json!({"configuration":{
@@ -807,6 +1323,23 @@ fn operation_contention(scenario: &mut Scenario<'_>) {
             assert_eq!(unchanged.body, original.body);
             assert_eq!(&unchanged.headers["etag"], tag);
         }
+        // The staged runtime can refuse final preparation after the Apply request is frozen.
+        let desired = client.get(DESIRED);
+        assert_eq!(desired.code, 200);
+        runtime.reject_credentials.store(true, Ordering::Release);
+        let rejected = operation(
+            client,
+            json!({
+                "submitted":true, "action":apply, "desired_etag":desired.headers["etag"]
+            }),
+        );
+        assert_eq!(rejected.code, 200, "{}", rejected.body);
+        assert_eq!(rejected.body["receipt"]["state"], "rejected");
+        let rejected_path = rejected.body["_links"]["self"]["href"].as_str().unwrap();
+        assert_eq!(client.get(rejected_path).body, rejected.body);
+        assert_eq!(client.get(DESIRED).body, desired.body);
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions);
+
         let submit = json!([
             {"op":"replace","path":"/configuration/action","value":apply},
             {"op":"remove","path":"/configuration/expected_active_revision"},
@@ -819,6 +1352,7 @@ fn operation_contention(scenario: &mut Scenario<'_>) {
         assert_eq!(client.get(&path).body, receipt.body);
         assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions + 1);
         assert_eq!(runtime.dispatched.load(Ordering::Acquire), 0);
+        assert_eq!(client.get(rejected_path).body, rejected.body);
     });
 }
 
@@ -828,6 +1362,245 @@ fn recover(client: &Client<'_>, action: &str, target: &str) -> Reply {
         body["restore"] = json!(target);
     }
     operation(client, body)
+}
+
+fn adoption_receipt_during_public_hand_edit(scenario: &mut Scenario<'_>, expires: bool) {
+    use std::{
+        ffi::CString,
+        io::Read,
+        os::fd::{AsRawFd, FromRawFd},
+        os::unix::ffi::OsStrExt,
+    };
+
+    let root = scenario.fixture.0.clone();
+    let files = WorkingFiles::open(&root).unwrap();
+    scenario.serve(inputs(), |client, runtime| {
+        let last_good = client.get("/api/v1/health/").body["status"]["last_known_good"].clone();
+        let adoptions = runtime.adoptions.load(Ordering::Acquire);
+        runtime.hold.store(true, Ordering::Release);
+        let save = client.edit(
+            "PUT",
+            SITE_PATH,
+            Some(&json!({"configuration":{
+                "name":"Published site", "inherit_from":null
+            }})),
+        );
+        assert_eq!(save.code, 202, "{}", save.body);
+
+        let guard = files.try_edit().unwrap();
+        let metadata = root.join("working/site/metadata.json");
+        let mut document: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+        document["configuration"]["name"] = json!("Operator's next site name");
+        let draft = serde_json::to_vec(&document).unwrap();
+        fs::write(&metadata, &draft).unwrap();
+
+        // The idle listener reads its cached snapshot. Only the pending receipt writer opens
+        // edit.lock while our independent guard is held and no further requests are submitted.
+        // SAFETY: inotify_init1 returns a new owned descriptor on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: ownership of this newly allocated descriptor transfers to the file.
+        let mut watch = unsafe { fs::File::from_raw_fd(fd) };
+        let path = CString::new(root.join("edit.lock").as_os_str().as_bytes()).unwrap();
+        // SAFETY: the watch descriptor is open and the path is a live NUL-terminated string.
+        let wd = unsafe {
+            libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), libc::IN_CLOSE_NOWRITE)
+        };
+        assert!(wd >= 0, "{}", std::io::Error::last_os_error());
+
+        let revision = runtime.confirm_pending();
+        assert_eq!(save.body["desired_revision"], revision);
+        // Each failed nonblocking flock closes the read-only file. Observe a second attempt
+        // before releasing the guard, so this also distinguishes retry from immediate failure.
+        for _ in 0..2 {
+            let mut event = libc::pollfd {
+                fd: watch.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll is given one initialized, writable pollfd.
+            assert_eq!(
+                unsafe { libc::poll(&mut event, 1, 2000) },
+                1,
+                "receipt writer did not retry edit.lock"
+            );
+            let mut record = [0u8; std::mem::size_of::<libc::inotify_event>()];
+            watch.read_exact(&mut record).unwrap();
+            assert_eq!(i32::from_ne_bytes(record[..4].try_into().unwrap()), wd);
+            assert_eq!(
+                u32::from_ne_bytes(record[4..8].try_into().unwrap()),
+                libc::IN_CLOSE_NOWRITE
+            );
+        }
+        let (activation, storage, expected_good) = if expires {
+            let fault = (Some(revision.clone()), Fault::DurabilityUnknown);
+            let until = Instant::now() + Duration::from_secs(8);
+            while !runtime.inhibit_history.lock().unwrap().contains(&fault) {
+                assert!(
+                    Instant::now() < until,
+                    "receipt remained pending under the editor lock"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            ("pending", "storage_fault", last_good)
+        } else {
+            ("confirmed", "external_edit", json!(revision))
+        };
+        drop(guard);
+        assert!(live_status::wait_for(client, "/api/v1/health/", |body| {
+            let status = &body["status"];
+            status["active_revision"] == revision
+                && status["desired_revision"] == revision
+                && status["last_known_good"] == expected_good
+                && status["historical_activation"] == activation
+                && status["storage"] == storage
+        }));
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions + 1);
+        assert_eq!(fs::read(metadata).unwrap(), draft);
+    });
+}
+
+fn restore_preserves_late_working_macro(scenario: &mut Scenario<'_>) {
+    let macros = scenario.fixture.0.join("working/site/command/macros");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&macros)
+        .unwrap();
+    let late = macros.join("new-after-restore.json");
+    let (receipt, desired) = scenario.serve(inputs(), |client, runtime| {
+        put(
+            client,
+            SITE_PATH,
+            json!({"name":"Working macro site", "inherit_from":null}),
+        );
+        let previous = client.get(DESIRED).body["desired_revision"].clone();
+        let adoptions = runtime.adoptions.load(Ordering::Acquire);
+        *runtime.late_working_edit.lock().unwrap() =
+            Some((WorkingEditPoint::AfterPrepare, late.clone()));
+        let rejected = recover(client, "restore_configuration", "desired");
+        assert_eq!(rejected.code, 200, "{}", rejected.body);
+        assert_eq!(rejected.body["receipt"]["state"], "rejected");
+        let href = rejected.body["_links"]["self"]["href"].as_str().unwrap();
+        assert_eq!(client.get(href).body, rejected.body);
+        let status = &client.get("/api/v1/health/").body["status"];
+        assert_eq!(status["active_revision"], previous);
+        assert_eq!(status["desired_revision"], previous);
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions);
+        let preserved: Value = serde_json::from_slice(&fs::read(&late).unwrap()).unwrap();
+        assert_eq!(preserved["key"], "late working edit");
+        fs::remove_file(&late).unwrap();
+
+        *runtime.late_working_edit.lock().unwrap() =
+            Some((WorkingEditPoint::AfterDesiredRename, late.clone()));
+
+        let reply = recover(client, "restore_configuration", "desired");
+        assert_eq!(reply.code, 200, "{}", reply.body);
+        assert_eq!(reply.body["receipt"]["state"], "indeterminate");
+        // The receipt can reach the client before the writer releases the cached status view.
+        assert!(live_status::wait_for(client, "/api/v1/health/", |body| {
+            body["status"]["storage"] == "external_edit"
+        }));
+        let status = client.get("/api/v1/health/").body["status"].clone();
+        let desired = status["desired_revision"].as_str().unwrap().to_owned();
+        assert_ne!(status["desired_revision"], previous);
+        assert_eq!(status["storage"], "external_edit");
+        assert_eq!(status["historical_activation"], "pending");
+        assert_eq!(status["active_revision"], previous);
+        assert_eq!(status["last_known_good"], previous);
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions);
+        assert!(
+            runtime
+                .inhibit_history
+                .lock()
+                .unwrap()
+                .contains(&(Some(desired.clone()), Fault::DurabilityUnknown))
+        );
+        (reply.body, desired)
+    });
+
+    scenario.serve(inputs(), |client, _| {
+        let href = receipt["_links"]["self"]["href"].as_str().unwrap();
+        let saved = client.get(href);
+        assert_eq!(saved.code, 200);
+        assert_eq!(saved.body, receipt);
+        assert_eq!(client.get(DESIRED).body["desired_revision"], desired);
+        assert_eq!(client.get(STORAGE).body["storage"], "external_edit");
+        let macro_file: Value = serde_json::from_slice(&fs::read(&late).unwrap()).unwrap();
+        assert_eq!(
+            macro_file,
+            json!({
+                "kind":"macro", "key":"late working edit", "configuration":{"actions":[]}
+            })
+        );
+    });
+}
+
+fn restore_preserves_late_activation_confirmation(scenario: &mut Scenario<'_>) {
+    let root = scenario.fixture.0.clone();
+    let files = WorkingFiles::open(&root).unwrap();
+    let key = KeyId::new("example").unwrap();
+    let (pending, working) = {
+        let guard = files.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+        let selected = tx.inspect().unwrap();
+        let (manifest, bytes) = prepared("awaiting-owner");
+        tx.commit(
+            Admission::Save {
+                state: selected.digest,
+            },
+            &tx.inventory().unwrap(),
+            &manifest,
+            &[(SITE.parse().unwrap(), &bytes)],
+            "88010a36-0761-47ce-9205-e817111530fd".parse().unwrap(),
+        )
+        .unwrap();
+        tx.reconcile().unwrap();
+        (tx.inspect().unwrap(), tx.inventory().unwrap().fingerprint())
+    };
+    assert_eq!(pending.state.activation, Activation::Pending);
+    assert_ne!(
+        pending.state.last_known_good.as_ref(),
+        Some(&pending.state.desired)
+    );
+
+    scenario.serve(inputs(), |client, runtime| {
+        let desired = client.get(DESIRED).body["desired_revision"].clone();
+        let preparations = runtime.prepared_credentials.load(Ordering::Acquire);
+        let adoptions = runtime.adoptions.load(Ordering::Acquire);
+        *runtime.confirm_before_recovery.lock().unwrap() = Some(root.clone());
+
+        let rejected = recover(client, "restore_configuration", "desired");
+        assert_eq!(rejected.code, 200, "{}", rejected.body);
+        assert_eq!(rejected.body["receipt"]["state"], "rejected");
+        let href = rejected.body["_links"]["self"]["href"].as_str().unwrap();
+        assert_eq!(client.get(href).body, rejected.body);
+        assert_eq!(
+            runtime.prepared_credentials.load(Ordering::Acquire),
+            preparations
+        );
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions);
+        assert_eq!(client.get(DESIRED).body["desired_revision"], desired);
+        {
+            let guard = files.try_edit().unwrap();
+            let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+            let confirmed = tx.inspect().unwrap();
+            assert_ne!(confirmed.digest, pending.digest);
+            assert_eq!(confirmed.state.activation, Activation::Confirmed);
+            assert_eq!(confirmed.state.desired, pending.state.desired);
+            assert_eq!(
+                confirmed.state.last_known_good.as_ref(),
+                Some(&pending.state.desired)
+            );
+            assert_eq!(tx.inventory().unwrap().fingerprint(), working);
+        }
+
+        let fresh = recover(client, "restore_configuration", "desired");
+        assert_eq!(fresh.code, 200, "{}", fresh.body);
+        assert_eq!(fresh.body["receipt"]["state"], "completed");
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions + 1);
+        assert_ne!(client.get(DESIRED).body["desired_revision"], desired);
+    });
 }
 
 fn recovery(s: &mut Scenario<'_>, restore: bool) {
@@ -871,12 +1644,23 @@ fn recovery(s: &mut Scenario<'_>, restore: bool) {
         );
         assert!(rt.inhibits.load(Ordering::Acquire) > 0);
         assert_eq!(client.get(&effective(&sensor_path)).code, 503);
+        let sensor_status = sensor_path.replacen("/configuration/", "/status/", 1);
+        let observation = client.get(&sensor_status);
+        assert_eq!(observation.code, 200);
+        assert_eq!(observation.body["id"], sensor_id);
+        assert_eq!(observation.body["status"]["owner_generation"], Value::Null);
         let tag = client.etag(DESIRED);
         assert!(
             client.get(STORAGE).body["working_fingerprint"].is_string(),
             "verified working state"
         );
         let selector = fs::read(root.join("state.json")).unwrap();
+        if restore {
+            let rejected = recover(client, "restore_configuration", "active");
+            assert_eq!(rejected.code, 422, "{}", rejected.body);
+            assert_eq!(fs::read(root.join("state.json")).unwrap(), selector);
+            assert_eq!(client.etag(DESIRED), tag);
+        }
         let invalid = recover(
             client,
             if restore {
@@ -913,6 +1697,7 @@ fn recovery(s: &mut Scenario<'_>, restore: bool) {
         assert!(rt.final_inspections.load(Ordering::Acquire) > 0);
         assert_eq!(client.get(&port_path).code, 200);
         assert_eq!(client.get(&sensor_path).code, 404);
+        assert_eq!(client.get(&sensor_status).code, 404);
         assert!(
             rt.prepared_domain.lock().unwrap().upgrade().is_some(),
             "recovery views must retain the exact prepared runtime domain"
@@ -1007,6 +1792,25 @@ fn echo(client: &Client<'_>, rt: &RuntimeFixture) {
         client.get(&view).body["_links"]["rpt:messages"][0]["href"],
         local
     );
+    let credentials = format!("{account}credentials/");
+    let prior = client.get(&account).body["configuration"].clone();
+    let warning_count = rt.private_setting_warnings.load(Ordering::Acquire);
+    let ignored = client.edit(
+        "PATCH",
+        &credentials,
+        Some(&json!([{
+            "op":"add",
+            "path":"/configuration/credentials/password",
+            "value":false
+        }])),
+    );
+    assert_eq!(ignored.code, 202, "{}", ignored.body);
+    client.ready();
+    assert_eq!(
+        rt.private_setting_warnings.load(Ordering::Acquire),
+        warning_count + 1
+    );
+    assert_eq!(client.get(&account).body["configuration"], prior);
     let tag = client.etag(DESIRED);
     let count = rt.adoptions.load(Ordering::Acquire);
     for (method, path, body) in [
@@ -1035,15 +1839,30 @@ fn audio(client: &Client<'_>) {
     let port = port(client);
     let site = format!("{SITE_PATH}rx/audio/");
     let local = format!("{port}rx/audio/");
+    let desired = client.etag(DESIRED);
+    let missing = format!("{port}rx/unregistered/");
+    let rejected = client.send(
+        "PUT",
+        &missing,
+        Some(("If-Match", &client.etag(&local))),
+        Some(&json!({"configuration":{"output_gain_db":-6}})),
+    );
+    assert_eq!(rejected.code, 404, "{}", rejected.body);
+    assert_eq!(client.etag(DESIRED), desired);
     put(
         client,
         &site,
-        json!({"processing":{"compressor":{"defaults":{"ratio":3,"timing":{"attack_ms":25}}},"multiband_limiter":{"defaults":{"ratio":4}}}}),
+        json!({"processing":{
+            "compressor":{"defaults":{"ratio":3,"makeup_gain_db":2,"timing":{"attack_ms":25}}},
+            "multiband_limiter":{"defaults":{"ratio":4,"knee_db":7}}
+        }}),
     );
     put(
         client,
         &local,
-        json!({"processing":{"compressor":{"mid":{"ratio":3},"high":{"ratio":5,"timing":{"attack_ms":27}}}}}),
+        json!({"processing":{"compressor":{
+            "mid":{"ratio":3},"high":{"ratio":5,"knee_db":6,"timing":{"attack_ms":27}}
+        }}}),
     );
     let doc = client.get(&effective(&local)).body;
     for (path, value, href) in [
@@ -1052,7 +1871,10 @@ fn audio(client: &Client<'_>) {
         ("/processing/compressor/high/ratio", 5.0, &local),
         ("/processing/compressor/low/timing/attack_ms", 25.0, &site),
         ("/processing/compressor/high/timing/attack_ms", 27.0, &local),
+        ("/processing/compressor/low/makeup_gain_db", 2.0, &site),
+        ("/processing/compressor/high/knee_db", 6.0, &local),
         ("/processing/multiband_limiter/mid/ratio", 4.0, &site),
+        ("/processing/multiband_limiter/mid/knee_db", 7.0, &site),
     ] {
         assert_eq!(
             doc["effective"].pointer(path).and_then(Value::as_f64),
@@ -1060,6 +1882,9 @@ fn audio(client: &Client<'_>) {
         );
         assert_eq!(doc["meta"]["sources"][path]["href"], *href, "{path}");
         assert_eq!(client.get(href).code, 200);
+    }
+    for path in doc["meta"]["sources"].as_object().unwrap().keys() {
+        assert!(doc["effective"].pointer(path).is_some(), "{path}");
     }
 }
 
@@ -1228,6 +2053,8 @@ fn equipment_devices(client: &Client<'_>) {
     for device in [
         None,
         Some("/dev/ttyUSB-rptadv-missing"),
+        Some("/dev/serial/by-id/rptadv-fixture:1"),
+        Some(":4532"),
         Some("127.0.0.1:0"),
     ] {
         let fields = rig("RIG_MODEL_IC7300", device);
@@ -1249,6 +2076,31 @@ fn equipment_devices(client: &Client<'_>) {
     // SAFETY: master stays open while its slave path is selected.
     assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
     let slave = format!("/dev/pts/{number}");
+    let (devices, _) = Fixture::new();
+    let alias = devices.0.join("serial-alias");
+    std::os::unix::fs::symlink(&slave, &alias).unwrap();
+    let alias = alias.to_str().unwrap();
+    let collection = format!("{SITE_PATH}devices/");
+    let settings = |device: &str, baud| {
+        json!({
+            "key": format!("serial:{device}"),
+            "configuration": {"type":"serial", "device":device, "baud":baud}
+        })
+    };
+    let original = edit(client, "POST", &collection, settings(&slave, 9_600));
+    let original = &original.headers["location"];
+    let desired = client.etag(DESIRED);
+    let conflict = client.edit("POST", &collection, Some(&settings(alias, 19_200)));
+    assert_eq!(conflict.code, 409, "{}", conflict.body);
+    assert_eq!(client.etag(DESIRED), desired);
+    assert_eq!(
+        client.get(&effective(original)).body["effective"]["baud"],
+        9_600
+    );
+    let accepted = edit(client, "POST", &collection, settings(alias, 9_600));
+    let authored = client.get(&accepted.headers["location"]);
+    assert_eq!(authored.body["configuration"]["device"], alias);
+    assert_eq!(authored.body["configuration"]["baud"], 9_600);
     put(client, &control, rig("RIG_MODEL_IC7300", Some(&slave)));
     for (path, field) in [
         (&control, "configuration"),
@@ -1312,20 +2164,25 @@ fn equipment_devices(client: &Client<'_>) {
     );
 }
 
+const FIXTURE_MAILBOX_PIN: &str = "053247";
+
+fn provision_fixture_mailbox(client: &Client<'_>, number: &str, name: &str) -> Reply {
+    client.edit(
+        "POST",
+        &format!("{SITE_PATH}mailboxes/"),
+        Some(&json!({"key":number,"configuration":{
+            "first_name":name,"callsign":"N0TEST","pin":FIXTURE_MAILBOX_PIN
+        }})),
+    )
+}
+
 pub(super) fn mailbox_plaintext_pin(client: &Client<'_>, fixture: &Fixture) {
     use rpt_advanced_core::config::{
         resources::profiles::credentials::CredentialSlot, verify_mailbox_pin,
     };
-    const INITIAL: &str = "053247";
+    const INITIAL: &str = FIXTURE_MAILBOX_PIN;
     const CHANGED: &str = "067824";
-    let mailboxes = format!("{SITE_PATH}mailboxes/");
-    let create = client.edit(
-        "POST",
-        &mailboxes,
-        Some(&json!({"key":"749","configuration":{
-            "first_name":"Test","callsign":"N0TEST","pin":INITIAL
-        }})),
-    );
+    let create = provision_fixture_mailbox(client, "749", "Test");
     assert_eq!(create.code, 201);
     let mailbox = &create.headers["location"];
     let id = mailbox
@@ -1415,17 +2272,18 @@ pub(super) fn mailbox_plaintext_pin(client: &Client<'_>, fixture: &Fixture) {
 
 fn command_message_dependencies(client: &Client<'_>) {
     let port = port(client);
-    let message = |owner: &str, content: &str| {
+    let message = |owner: &str, key: &str, content: &str| {
         edit(
             client,
             "POST",
             &format!("{owner}telemetry/messages/"),
-            json!({"key":"station-notice","configuration":{"content":content}}),
+            json!({"key":key,"configuration":{"content":content}}),
         )
         .headers["location"]
             .clone()
     };
-    let site_message = message(SITE_PATH, "Site notice");
+    let site_message = message(SITE_PATH, "station-notice", "Site notice");
+    let closing = message(SITE_PATH, "closing-notice", "End of report");
     let commands = format!("{port}command/settings/");
     put(
         client,
@@ -1437,7 +2295,8 @@ fn command_message_dependencies(client: &Client<'_>) {
     );
     let say = json!({"action":"message","destination":"local","message":"{ station-notice }"});
     let pause = json!({"action":"pause","timing":{"duration_ms":200}});
-    let actions = json!([say, pause, say]);
+    let finish = json!({"action":"message","destination":"local","message":"{ closing-notice }"});
+    let actions = json!([say, pause, finish, say]);
     let macro_path = edit(
         client,
         "POST",
@@ -1466,12 +2325,12 @@ fn command_message_dependencies(client: &Client<'_>) {
             assert_eq!(reply.body[fields]["actions"], actions);
             assert_eq!(
                 reply.body["_links"]["rpt:messages"],
-                json!([{"href":source}])
+                json!([{"href":source},{"href":closing}])
             );
         }
     };
     check(&site_message);
-    let local_message = message(&port, "Port notice");
+    let local_message = message(&port, "station-notice", "Port notice");
     assert_ne!(site_message, local_message);
     check(&local_message);
 
@@ -1570,18 +2429,36 @@ impl Drop for RemoveVoiceRoot {
 fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
     let store = scenario.fixture.managed_store().unwrap();
     let root = store.voice_root();
+    let site_metadata = scenario.fixture.0.join("working/site/metadata.json");
     let _cleanup = RemoveVoiceRoot(root.clone());
     let _voice = crate::voice_storage::VoiceStore::open(root.clone(), Default::default()).unwrap();
     let managed = root.join("announcement-79519814-cc32-41c7-93f7-8326ba426edd.opus");
     let voicemail = root.join("a7804da2-2133-477a-be82-750eefcdf32d.opus");
     let custom = root.join("announcement-custom.opus");
     let symlink = root.join("announcement-c52883bd-66ed-47e3-ae53-e3c2f9ad06bf.opus");
-    let alias = root.join("shared-recording.opus");
+    let catalogue = root.join("catalogue");
+    fs::create_dir(&catalogue).unwrap();
+    let alias = catalogue.join("shared-recording.opus");
+    let external_alias = scenario.fixture.0.join("shared-recording.opus");
     fs::write(&managed, b"managed recording fixture").unwrap();
     fs::write(&voicemail, b"voicemail fixture").unwrap();
     fs::write(&custom, b"custom audio fixture").unwrap();
     std::os::unix::fs::symlink(&custom, &symlink).unwrap();
     std::os::unix::fs::symlink(&managed, &alias).unwrap();
+    std::os::unix::fs::symlink(&managed, &external_alias).unwrap();
+    let apply = |client: &Client<'_>| {
+        operation(
+            client,
+            json!({
+                "submitted":true, "action":{"action":"apply_configuration"},
+                "desired_etag":client.etag(DESIRED)
+            }),
+        )
+    };
+    let completed = |receipt: Reply| {
+        assert_eq!(receipt.code, 200, "{}", receipt.body);
+        assert_eq!(receipt.body["receipt"]["state"], "completed");
+    };
     scenario.serve_with_store(store, inputs(), |client, runtime| {
         let create = |key, file: &std::path::Path| {
             edit(
@@ -1593,10 +2470,23 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
             .headers["location"]
                 .clone()
         };
+        let external = create("external-alias-clip", &external_alias);
+        client.ready();
+        assert!(managed.is_file(), "the external alias keeps the recording");
         let announcement = create("alias-clip", &alias);
         client.ready();
+        assert_eq!(client.edit("DELETE", &external, None).code, 202);
+        client.ready();
+        assert!(managed.is_file(), "the catalogue alias keeps the recording");
         let shared = create("shared-clip", &managed);
         client.ready();
+        fs::remove_file(&alias).unwrap();
+        completed(apply(client));
+        assert!(
+            managed.is_file(),
+            "the direct reference keeps the recording"
+        );
+        std::os::unix::fs::symlink(&managed, &alias).unwrap();
         assert_eq!(client.edit("DELETE", &shared, None).code, 202);
         client.ready();
         assert_eq!(client.get(&shared).code, 404);
@@ -1621,7 +2511,25 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
             "completed"
         );
         client.ready();
+        runtime.hold.store(true, Ordering::Release);
         assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
+        let original = fs::read(&site_metadata).unwrap();
+        let mut draft: Value = serde_json::from_slice(&original).unwrap();
+        draft["configuration"]["name"] = json!("Unapplied operator edit");
+        let draft = serde_json::to_vec(&draft).unwrap();
+        fs::write(&site_metadata, &draft).unwrap();
+        let revision = runtime.confirm_pending();
+        assert!(live_status::wait_for(client, "/api/v1/health/", |body| {
+            let status = &body["status"];
+            status["active_revision"] == revision
+                && status["historical_activation"] == "confirmed"
+                && status["storage"] == "external_edit"
+        }));
+        assert_eq!(fs::read(&site_metadata).unwrap(), draft);
+        assert!(managed.is_file(), "cleanup waits for the external edit");
+
+        fs::write(&site_metadata, original).unwrap();
+        completed(apply(client));
         client.ready();
         let limit = Instant::now() + Duration::from_secs(1);
         while managed.exists() {
@@ -1653,20 +2561,9 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
         .value;
     state.retained_recovery.push(state.desired.clone());
     scenario.fixture.put("state.json", &state.encode().unwrap());
-    let apply = |client: &Client<'_>| {
-        let receipt = operation(
-            client,
-            json!({
-                "submitted":true, "action":{"action":"apply_configuration"},
-                "desired_etag":client.etag(DESIRED)
-            }),
-        );
-        assert_eq!(receipt.code, 200, "{}", receipt.body);
-        assert_eq!(receipt.body["receipt"]["state"], "completed");
-    };
     scenario.serve(inputs(), |client, _| {
         fs::write(&managed, b"unreferenced recording").unwrap();
-        apply(client);
+        completed(apply(client));
         assert!(pinned.is_file());
         assert!(!managed.exists());
         assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
@@ -1684,10 +2581,11 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
         .join("manifests")
         .join(format!("{}.json", state.desired.manifest.as_str()));
     let held = scenario.fixture.0.join("test-held-recording-manifest");
+    let parked = scenario.fixture.0.join("test-parked-voice-directory");
     scenario.serve(inputs(), |client, runtime| {
         fs::write(&managed, b"unreferenced recording").unwrap();
         fs::rename(&retained, &held).unwrap();
-        apply(client);
+        completed(apply(client));
         fs::rename(&held, &retained).unwrap();
         assert!(
             runtime
@@ -1696,10 +2594,28 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
         );
         assert!(pinned.is_file() && managed.is_file());
 
-        apply(client);
+        completed(apply(client));
         assert!(!runtime.recording_cleanup_warning.load(Ordering::Acquire));
         assert!(pinned.is_file());
         assert!(!managed.exists());
+
+        // A temporarily unavailable recording directory does not undo an applied revision.
+        fs::rename(&root, &parked).unwrap();
+        fs::write(&root, b"unavailable recording directory").unwrap();
+        let receipt = apply(client);
+        let contents = fs::read(&root);
+        fs::remove_file(&root).unwrap();
+        fs::rename(&parked, &root).unwrap();
+        completed(receipt);
+        assert!(
+            runtime
+                .recording_cleanup_warning
+                .swap(false, Ordering::AcqRel)
+        );
+        assert_eq!(contents.unwrap(), b"unavailable recording directory");
+        assert!(pinned.is_file());
+        completed(apply(client));
+        assert!(!runtime.recording_cleanup_warning.load(Ordering::Acquire));
     });
 }
 
@@ -1731,8 +2647,27 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
     let initial = client.get(catalogue);
     assert_eq!(initial.body["upload_supported"], true);
     let app = |name: &str| json!({"configuration":{"name":name,"bytes":6,"model_config":{"audio":{"sample_rate":16000}}}});
+    runtime
+        .speech_uploads_unavailable
+        .store(true, Ordering::Release);
+    let unavailable = client.get(catalogue);
+    assert_eq!(unavailable.body["upload_supported"], false);
+    let rejected = client.send("POST", catalogue, None, Some(&app("Example Sherpa voice")));
+    assert_eq!(rejected.code, 503);
+    assert_eq!(
+        client.get(catalogue).body["_embedded"]["item"],
+        unavailable.body["_embedded"]["item"]
+    );
+    runtime
+        .speech_uploads_unavailable
+        .store(false, Ordering::Release);
+
+    let mut empty_model = app("Empty model");
+    empty_model["configuration"]["bytes"] = json!(0);
     for (body, status) in [
         (app(""), 422),
+        (app("Voice\0name"), 422),
+        (empty_model, 422),
         (
             json!({"configuration":{"name":"Too large","bytes":268435457,"model_config":{"audio":{"sample_rate":16000}}}}),
             413,
@@ -1753,9 +2688,17 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
     let initial_tag = &start.headers["etag"];
     assert_eq!(start.body["ready"], false);
     let chunk = |offset, data: &str| json!([{"op":"test","path":"/offset","value":offset},{"op":"add","path":"/chunk","value":data}]);
-    let mut wrong_path = chunk(0, "YWJj");
-    wrong_path[1]["path"] = json!("/model");
-    for invalid in [json!([]), wrong_path, chunk(0, "not-base64")] {
+    for (index, field, value) in [
+        (0_usize, "op", "replace"),
+        (0, "path", "/chunk"),
+        (1, "op", "replace"),
+        (1, "path", "/model"),
+    ] {
+        let mut invalid = chunk(0, "YWJj");
+        invalid[index][field] = json!(value);
+        assert_eq!(client.edit("PATCH", member, Some(&invalid)).code, 422);
+    }
+    for invalid in [json!([]), chunk(0, "not-base64")] {
         assert_eq!(client.edit("PATCH", member, Some(&invalid)).code, 422);
     }
     // The last unpadded quartet at the encoded size limit decodes one byte
@@ -1774,7 +2717,10 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
         client.edit("PATCH", member, Some(&chunk(1, "YWJj"))).code,
         412
     );
-    assert_eq!(client.get(member).body["offset"], 0);
+    let unchanged = client.get(member);
+    assert_eq!(unchanged.headers["etag"].as_str(), initial_tag.as_str());
+    assert_eq!(unchanged.body["offset"], 0);
+    assert_eq!(unchanged.body["ready"], false);
     let first = client.send(
         "PATCH",
         member,
@@ -1795,11 +2741,53 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
             .code,
         412
     );
-    let last = client.edit(
-        "PUT",
-        member,
-        Some(&json!({"configuration":{"offset":3,"chunk":"ZGVm"}})),
-    );
+    let last = thread::scope(|scope| {
+        let (entered, verifying) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *runtime.speech_verification_pause.lock().unwrap() = Some((entered, resume));
+        let upload = scope.spawn(|| {
+            client.edit(
+                "PUT",
+                member,
+                Some(&json!({"configuration":{"offset":3,"chunk":"ZGVm"}})),
+            )
+        });
+        let wait = Duration::from_secs(10);
+        verifying.recv_timeout(wait).unwrap();
+        let pending = client.get(member);
+        assert_eq!(pending.code, 200);
+        assert_eq!(pending.body["offset"], 6);
+        assert_eq!(pending.body["ready"], false);
+
+        // Two new draft requests fit while the worker is verifying an earlier upload.
+        let (done, replies) = std::sync::mpsc::channel();
+        for name in ["Queued voice A", "Queued voice B", "Queued voice C"] {
+            let done = done.clone();
+            let draft = app(name);
+            scope.spawn(move || {
+                let reply = client.send("POST", catalogue, None, Some(&draft));
+                done.send((name, reply)).unwrap();
+            });
+        }
+        drop(done);
+        let (unpublished, refused) = replies.recv_timeout(wait).unwrap();
+        assert_eq!(refused.code, 409);
+        assert_eq!(refused.body["error"], "conflict");
+        drop(release);
+        let applied = upload.join().unwrap();
+        let queued: Vec<_> = replies.into_iter().collect();
+        assert_eq!(queued.len(), 2);
+        let collection = client.get(catalogue);
+        let rows = collection.body["_embedded"]["item"].as_array().unwrap();
+        assert!(!rows.iter().any(|row| row["name"] == unpublished));
+        for (name, reply) in queued {
+            assert_eq!(reply.code, 201);
+            assert_eq!(reply.body["name"], name);
+            assert_eq!(reply.body["ready"], false);
+            assert!(rows.iter().any(|row| row["id"] == reply.body["id"]));
+        }
+        applied
+    });
     assert_eq!(last.code, 200);
     assert_eq!(last.body["ready"], true);
     assert_eq!(last.body["provider"], "sherpa");
@@ -1830,7 +2818,6 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
     assert_eq!(draft["offset"], 6);
     assert_eq!(draft["ready"], false);
     assert!(!Path::new(draft["model"].as_str().unwrap()).exists());
-    assert_eq!(client.edit("DELETE", rejected_path, None).code, 204);
 
     let general = format!("{SITE_PATH}telemetry/settings/");
     put(
@@ -1907,6 +2894,8 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
     assert_eq!(client.edit("DELETE", member, None).code, 409);
     assert_eq!(client.get(member).body["ready"], true);
     assert_eq!(fs::read(model).unwrap(), b"abcdef");
+    assert_eq!(client.edit("DELETE", rejected_path, None).code, 409);
+    assert_eq!(client.get(rejected_path).body, draft);
 
     let applied = operation(
         client,
@@ -1915,6 +2904,49 @@ fn speech_voices(client: &Client<'_>, runtime: &RuntimeFixture, store_root: &Pat
     assert_eq!(applied.code, 200, "{}", applied.body);
     assert_eq!(applied.body["receipt"]["state"], "completed");
     client.ready();
+
+    // Reapply the confirmed revision while an editor holds its receipt writer out.
+    // The durable selection remains confirmed; unfinished bookkeeping alone must retain the voice.
+    let apply = || {
+        operation(
+            client,
+            json!({"submitted":true,"action":{"action":"apply_configuration"},"desired_etag":client.etag(DESIRED)}),
+        )
+    };
+    let files = WorkingFiles::open(store_root).unwrap();
+    runtime.hold.store(true, Ordering::Release);
+    thread::scope(|scope| {
+        let applying = scope.spawn(apply);
+        let until = Instant::now() + Duration::from_secs(5);
+        while runtime.terminal.lock().unwrap().is_none() {
+            assert!(
+                !applying.is_finished() && Instant::now() < until,
+                "Apply did not reach adoption"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let guard = files.try_edit().unwrap();
+        runtime.confirm_pending();
+        let uncertain = applying.join().unwrap();
+        drop(guard);
+        assert_eq!(uncertain.code, 503, "{}", uncertain.body);
+        assert_eq!(uncertain.body["error"], "durability_unknown");
+    });
+    assert!(live_status::wait_for(client, "/api/v1/health/", |health| {
+        health["status"]["historical_activation"] == "confirmed"
+            && health["status"]["storage"] == "storage_fault"
+    }));
+    let prior = client.get(rejected_path);
+    assert_eq!(client.edit("DELETE", rejected_path, None).code, 409);
+    let retained = client.get(rejected_path);
+    assert_eq!(retained.body, draft);
+    assert_eq!(retained.headers["etag"], prior.headers["etag"]);
+
+    let repaired = apply();
+    assert_eq!(repaired.code, 200, "{}", repaired.body);
+    assert_eq!(repaired.body["receipt"]["state"], "completed");
+    assert_eq!(client.edit("DELETE", rejected_path, None).code, 204);
+    assert_eq!(client.get(rejected_path).code, 404);
     assert_eq!(client.edit("DELETE", member, None).code, 204);
     assert_eq!(client.get(member).code, 404);
 }
@@ -2149,6 +3181,167 @@ fn audience_schemas(client: &Client<'_>, port: &str) {
         assert_eq!(current["effective"]["playback"]["destination"], expected);
     }
 }
+fn ignored_public_mailbox_does_not_hide_usable_configuration(scenario: &mut Scenario<'_>) {
+    use crate::management::graph::{Graph, fresh};
+
+    let mailboxes = [("701", "First"), ("702", "Duplicate")];
+    let [selected, ignored]: [ResourceId; 2] = scenario.serve(inputs(), |client, _| {
+        mailboxes.map(|(number, name)| {
+            let created = provision_fixture_mailbox(client, number, name);
+            assert_eq!(created.code, 201, "{}", created.body);
+            client.ready();
+            created.headers["location"]
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+    });
+    // Simulate hand-edited public ownership while preserving the admitted mailbox records.
+    {
+        let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+        let guard = files.try_edit().unwrap();
+        let key = KeyId::new("example").unwrap();
+        let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+        let previous = tx.inspect().unwrap();
+        let mut graph = Graph::selected(&previous.desired);
+        let registry = previous.desired.manifest().registry();
+        let owner = fresh().unwrap().to_string();
+        for (id, (_, name)) in [selected, ignored].into_iter().zip(mailboxes) {
+            let binding = registry.by_id(id).unwrap();
+            let fields = json!({"first_name":name,"callsign":"N0TEST","owner_account":owner});
+            graph
+                .replace(binding, fields.as_object().unwrap().clone())
+                .unwrap();
+        }
+        tx.commit(
+            Admission::Save {
+                state: previous.digest,
+            },
+            &tx.inventory().unwrap(),
+            &graph.manifest(fresh().unwrap()).unwrap(),
+            &graph.changed(),
+            fresh().unwrap(),
+        )
+        .unwrap();
+        tx.reconcile().unwrap();
+        tx.record_activation(&tx.inspect().unwrap(), Activation::Confirmed)
+            .unwrap();
+    }
+    scenario.serve(inputs(), |client, _| {
+        let absent = fresh().unwrap();
+        for view in ["configuration", "effective"] {
+            let mailbox = |id| client.get(&format!("/api/v1/{view}/site/mailboxes/{id}/"));
+            let retained = mailbox(selected);
+            assert_eq!(retained.code, 200, "{}", retained.body);
+            assert_eq!(retained.body[view]["first_name"], "First");
+            let duplicate = mailbox(ignored);
+            assert_eq!(
+                (duplicate.code, duplicate.body["error"].as_str()),
+                (503, Some("unavailable"))
+            );
+            assert_eq!(mailbox(absent).code, 404);
+        }
+    });
+}
+
+fn sparse_protocol_defaults(scenario: &mut Scenario<'_>) {
+    use crate::management::graph::{Graph, fresh};
+
+    // A site manifest may reserve protocol identities before defaults are authored.
+    let [asl, echo] = {
+        let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+        let guard = files.try_edit().unwrap();
+        let key = KeyId::new("example").unwrap();
+        let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+        let selected = tx.inspect().unwrap();
+        let mut graph = Graph::selected(&selected.desired);
+        let site = ResourceScope::Site(selected.desired.manifest().registry().site_id());
+        let ids = [ResourceKind::Allstarlink, ResourceKind::Echolink]
+            .map(|kind| graph.ensure_section(site, kind).unwrap().id.to_string());
+        tx.commit(
+            Admission::Save {
+                state: selected.digest,
+            },
+            &tx.inventory().unwrap(),
+            &graph.manifest(fresh().unwrap()).unwrap(),
+            &graph.changed(),
+            fresh().unwrap(),
+        )
+        .unwrap();
+        tx.reconcile().unwrap();
+        tx.record_activation(&tx.inspect().unwrap(), Activation::Confirmed)
+            .unwrap();
+        ids
+    };
+    scenario.serve(inputs(), |client, _| {
+        for (suffix, id) in [
+            ("allstarlink", Some(asl.as_str())),
+            ("echolink", Some(echo.as_str())),
+            ("echolink/proxy", None),
+            ("phone-patch", None),
+        ] {
+            for view in ["configuration", "effective"] {
+                let path = format!("/api/v1/{view}/site/protocol-defaults/{suffix}/");
+                let reply = client.get(&path);
+                assert_eq!(reply.code, 200, "{path}: {}", reply.body);
+                assert_eq!(reply.body.get("id").and_then(Value::as_str), id, "{path}");
+                assert_eq!(reply.body[view], json!({}), "{path}");
+                assert!(
+                    reply.body["meta"].get("resource_version").is_none(),
+                    "{path}"
+                );
+            }
+        }
+
+        let parent = format!("{SITE_PATH}protocol-defaults/echolink/");
+        first_edit(
+            client,
+            "PUT",
+            &parent,
+            json!({"configuration":{"enabled":false}}),
+        );
+        let proxy = format!("{parent}proxy/");
+        let read_proxy = || {
+            let reply = client.get(&effective(&proxy));
+            assert_eq!(reply.code, 200);
+            reply.body
+        };
+        let absent = read_proxy();
+        assert!(absent.get("id").is_none());
+        assert_eq!(absent["effective"], json!({}));
+
+        let configured = json!({"host":"relay.example.invalid","port":8200});
+        first_edit(client, "PUT", &proxy, json!({"configuration":configured}));
+        let populated = read_proxy();
+        assert!(populated["id"].is_string());
+        assert_eq!(populated["effective"], configured);
+
+        first_edit(client, "PUT", &proxy, json!({"configuration":{}}));
+        let cleared = read_proxy();
+        assert_eq!(cleared["id"], populated["id"]);
+        assert_eq!(cleared["effective"], json!({"host":"","port":8100}));
+
+        let authored = format!("{SITE_PATH}protocol-defaults/allstarlink/");
+        first_edit(
+            client,
+            "PUT",
+            &authored,
+            json!({"configuration":{"node_number":4242}}),
+        );
+        for view in ["configuration", "effective"] {
+            let path = format!("/api/v1/{view}/site/protocol-defaults/allstarlink/");
+            let reply = client.get(&path);
+            assert_eq!(reply.code, 200, "{path}: {}", reply.body);
+            assert_eq!(reply.body["id"], asl, "{path}");
+            assert_eq!(reply.body[view]["node_number"], 4242, "{path}");
+            assert!(reply.body["meta"]["resource_version"].is_string(), "{path}");
+        }
+    });
+}
+
 fn schemas(client: &Client<'_>) {
     let limits = format!("{SITE_PATH}limits/");
     let template = "/effective/site/limits/";
@@ -2244,6 +3437,12 @@ fn poll(client: &Client<'_>, fixture: &Fixture, rt: &RuntimeFixture) {
     ] {
         assert_eq!(client.get(path).code, 200);
     }
+    let snapshot = "/api/v1/status/snapshot/?site=true";
+    assert_eq!(client.get(snapshot).code, 200);
+    assert_eq!(
+        client.send("POST", snapshot, None, Some(&json!({}))).code,
+        405
+    );
     let site = "/api/v1/status/site/";
     let radio = "/api/v1/status/site/radio/";
     let initial = client.get(site);
@@ -2349,18 +3548,61 @@ fn first_cold_start_after_backup(fixture: &Fixture, migrate: bool) {
         interface.id
     });
     let before = tx.inspect().unwrap().state.desired;
-    let store = fixture.managed_store().unwrap();
+    let selector = fs::read(fixture.0.join("state.json")).unwrap();
     drop(guard);
     let runtime = Arc::new(RuntimeFixture::default());
-    let coordinator = Coordinator::for_service(
-        store,
-        KeyId::new("example").unwrap(),
-        Arc::clone(&runtime),
-        Arc::new(inputs()),
-    )
-    .unwrap();
-    // Join the sole scheduled worker. This runtime fixture confirms adoption synchronously.
-    drop(coordinator);
+    let start = || {
+        let backup = reader.try_edit().unwrap();
+        let store = fixture.managed_store().unwrap();
+        drop(backup);
+        let coordinator = Coordinator::for_service(
+            store,
+            KeyId::new("example").unwrap(),
+            Arc::clone(&runtime),
+            Arc::new(inputs()),
+        )
+        .unwrap();
+        // Join the sole scheduled worker. This runtime fixture confirms adoption synchronously.
+        drop(coordinator);
+    };
+
+    runtime.reject_credentials.store(true, Ordering::Release);
+    start();
+    assert_eq!(runtime.prepared_credentials.load(Ordering::Acquire), 1);
+    assert_eq!(runtime.adoptions.load(Ordering::Acquire), 0);
+    assert!(runtime.observed().active_revision.is_none());
+    assert!(
+        runtime
+            .inhibit_history
+            .lock()
+            .unwrap()
+            .contains(&(None, Fault::Conflict))
+    );
+    assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+
+    if !migrate {
+        let directory = fixture.0.join("working/site/command/macros");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let late = directory.join("cold-start-edit.json");
+        *runtime.late_working_edit.lock().unwrap() =
+            Some((WorkingEditPoint::BeforeFinalInspection, late.clone()));
+        start();
+        assert!(late.is_file());
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), 0);
+        assert_eq!(fs::read(fixture.0.join("state.json")).unwrap(), selector);
+        let guard = reader.try_edit().unwrap();
+        let inspection = Transaction::new(&guard, LIMITS).inspect().unwrap();
+        assert_eq!(inspection.status, StartupStatus::ExternalEdit);
+        assert_eq!(inspection.state.desired, before);
+        drop(guard);
+        fs::remove_file(late).unwrap();
+    }
+
+    start();
     assert_eq!(
         runtime.adoptions.load(Ordering::Acquire),
         1,
@@ -2394,6 +3636,83 @@ fn first_cold_start_after_backup(fixture: &Fixture, migrate: bool) {
         assert_eq!(after.state.desired, before);
     }
     assert!(!fixture.0.join("operations.json").exists());
+}
+
+fn cold_start_bookkeeping_repair(scenario: &mut Scenario<'_>) {
+    let store = scenario.fixture.managed_store().unwrap();
+    let reader = WorkingFiles::open(&scenario.fixture.0).unwrap();
+    let start = |runtime| {
+        Coordinator::for_service(
+            Arc::clone(&store),
+            KeyId::new("example").unwrap(),
+            runtime,
+            Arc::new(inputs()),
+        )
+        .unwrap()
+    };
+
+    let runtime = Arc::new(RuntimeFixture::default());
+    runtime.hold.store(true, Ordering::Release);
+    let app = start(Arc::clone(&runtime));
+    let until = Instant::now() + Duration::from_secs(8);
+    while runtime.adoptions.load(Ordering::Acquire) == 0 {
+        assert!(
+            Instant::now() < until,
+            "cold start never requested adoption"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // A cooperating reader holds its snapshot through shutdown and the final receipt.
+    let guard = reader.try_edit().unwrap();
+    let revision = runtime.confirm_pending();
+    drop(app);
+    assert!(
+        runtime
+            .inhibit_history
+            .lock()
+            .unwrap()
+            .contains(&(Some(revision.clone()), Fault::DurabilityUnknown))
+    );
+    let selected = Transaction::new(&guard, LIMITS).inspect().unwrap();
+    assert_eq!(selected.status, StartupStatus::Ready);
+    assert_eq!(selected.state.activation, Activation::Confirmed);
+    assert_eq!(selected.state.desired.revision.as_str(), revision);
+    drop(guard);
+
+    // The checkpoint on disk is still confirmed. The retained store owner remembers
+    // that the later confirmation could not be recorded and must wait for an explicit Apply.
+    let retry = Arc::new(RuntimeFixture::default());
+    drop(start(Arc::clone(&retry)));
+    assert_eq!(retry.adoptions.load(Ordering::Acquire), 0);
+    assert!(
+        retry
+            .inhibit_history
+            .lock()
+            .unwrap()
+            .contains(&(None, Fault::Unavailable))
+    );
+
+    scenario.serve_with_store(store, inputs(), |client, runtime| {
+        let status = client.get("/api/v1/health/").body["status"].clone();
+        assert_eq!(status["storage"], "storage_fault");
+        assert_eq!(status["historical_activation"], "confirmed");
+        assert_eq!(status["desired_revision"], revision);
+        let response = operation(
+            client,
+            json!({
+                "submitted":true, "action":{"action":"apply_configuration"},
+                "desired_etag":client.etag(DESIRED)
+            }),
+        );
+        assert_eq!(response.code, 200, "{}", response.body);
+        assert_eq!(response.body["receipt"]["state"], "completed");
+        let status = client.get("/api/v1/health/").body["status"].clone();
+        assert_eq!(status["storage"], "ready");
+        assert_eq!(status["active_revision"], revision);
+        assert_eq!(status["last_known_good"], revision);
+        assert_eq!(runtime.adoptions.load(Ordering::Acquire), 1);
+    });
 }
 
 /// The public constructor has no cold-start worker to release a provisional lease.
@@ -2490,19 +3809,45 @@ pub(super) fn run(
     };
     match case {
         "restore" | "reload" => recovery(&mut scenario, case == "restore"),
+        "restore-preserves-late-working-macro" => {
+            restore_preserves_late_working_macro(&mut scenario)
+        }
+        "restore-preserves-late-activation-confirmation" => {
+            restore_preserves_late_activation_confirmation(&mut scenario)
+        }
+        "adoption-receipt-waits-for-public-hand-edit" => {
+            adoption_receipt_during_public_hand_edit(&mut scenario, false)
+        }
+        "adoption-receipt-expires-during-public-hand-edit" => {
+            adoption_receipt_during_public_hand_edit(&mut scenario, true)
+        }
         "echo" => scenario.serve(inputs(), echo),
         "audio" => scenario.serve(inputs(), |c, _| audio(c)),
         "equipment-devices" => scenario.serve(inputs(), |c, _| equipment_devices(c)),
         "equipment-inventory" => scenario.serve(inputs(), |c, _| equipment_inventory::read(c)),
         "account-profile" => account_profile::run(&mut scenario),
         "operation-contention" => operation_contention(&mut scenario),
+        "operation-generation-changes" => scenario.serve(inputs(), operation_generation_changes),
+        "public-operation-drafts-preserve-receipts-at-storage-limits" => scenario.serve(
+            inputs(),
+            public_operation_drafts_preserve_receipts_at_storage_limits,
+        ),
+        "macro-draft-preserves-its-public-receipt-across-boots" => {
+            macro_draft_preserves_its_public_receipt_across_boots(&mut scenario)
+        }
         "full-operation-ledger" => full_operation_ledger(&mut scenario),
         "uncertain-draft-submission" => uncertain_draft_submission(&mut scenario),
         "host-reload-lost-confirmation" => host_reload_lost_confirmation(fixture),
         "shutdown-pending-save" => shutdown_pending_save(&mut scenario),
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),
-        "legacy-multiport-mode" => legacy_multiport_mode(&mut scenario),
+        "legacy-multiport-mode" | "legacy-multiport-reload-single" => {
+            legacy_multiport_mode(&mut scenario, case == "legacy-multiport-reload-single")
+        }
         "schemas" => scenario.serve(inputs(), |c, _| schemas(c)),
+        "sparse-protocol-defaults" => sparse_protocol_defaults(&mut scenario),
+        "ignored-public-mailbox-does-not-hide-usable-configuration" => {
+            ignored_public_mailbox_does_not_hide_usable_configuration(&mut scenario)
+        }
         "speech-voices" => {
             let root = scenario.fixture.0.clone();
             scenario.serve(inputs(), |client, runtime| {
@@ -2519,8 +3864,11 @@ pub(super) fn run(
             scenario.serve(inputs(), |c, _| mailbox_plaintext_pin(c, fixture))
         }
         "live-status" => scenario.serve(inputs(), live_status::read),
+        "snapshot-contention" => live_status::snapshot_contention(&mut scenario),
+        "snapshot-shutdown" => live_status::snapshot_shutdown(&mut scenario),
+        "store-writer-disconnected" => live_status::store_writer_disconnected(&mut scenario),
         "snapshot-paging" => scenario.serve(inputs(), live_status::paging),
-        "maintenance-lease" => scenario.serve(inputs(), |client, _| maintenance::read(client)),
+        "maintenance-lease" => scenario.serve(inputs(), maintenance::read),
         "native-maintenance-session" => native::run(&mut scenario, case),
         "standalone-operator-dtmf" => native::operator_dtmf::run(&scenario),
         "poll" => scenario.serve(inputs(), |c, rt| poll(c, fixture, rt)),
@@ -2544,6 +3892,9 @@ pub(super) fn run(
         | "native-private-retained-vad"
         | "native-private-managed-iax"
         | "native-private-inband"
+        | "native-private-wideband-l16"
+        | "native-private-unowned-mailbox"
+        | "native-private-mailbox-suspended"
         | "native-private-mailbox-access" => native::positive_phone(&scenario),
         "standalone-managed-phone-dial"
         | "standalone-managed-phone-pending"
@@ -2558,15 +3909,20 @@ pub(super) fn run(
         "managed-backup-first" | "managed-migrate-radio-interface" => {
             first_cold_start_after_backup(fixture, case == "managed-migrate-radio-interface")
         }
+        "cold-start-requires-explicit-bookkeeping-repair" => {
+            cold_start_bookkeeping_repair(&mut scenario)
+        }
         "public-pending-backup" => public_pending_after_backup(&mut scenario),
         "standalone-managed-phone-prompt-clock"
         | "standalone-managed-phone-login-timers"
         | "standalone-managed-phone-login-barge"
         | "standalone-managed-phone-mix-minus" => native::managed_phone_incoming::run(&scenario),
         "inspection-after-reconciliation" => native::inspection_after_reconciliation(&scenario),
-        "managed-bootstrap" | "managed-maintenance" | "managed-offline-first" | "inspection-r1" => {
-            native::bootstrap(&scenario)
-        }
+        "managed-bootstrap"
+        | "managed-bootstrap-webrtc"
+        | "managed-maintenance"
+        | "managed-offline-first"
+        | "inspection-r1" => native::bootstrap(&scenario),
         "native-runtime"
         | "native-site-resume-uncertain"
         | "native-site-zero"

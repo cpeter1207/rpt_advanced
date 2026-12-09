@@ -82,11 +82,10 @@ impl Request {
 
 enum Phase {
     Queued(Request),
-    Opening,
+    InFlight,
     Ready(Result<Opened, MediaError>),
     Active,
     Retire(Opened),
-    Closing,
 }
 
 struct Entry {
@@ -129,10 +128,22 @@ enum Work {
     Close(u64, Opened),
 }
 
+#[cfg(test)]
+thread_local! {
+    static REFUSE_OPEN_WORKER_START: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
 impl Lifecycle {
     #[cfg(test)]
     pub(in crate::media) fn new() -> Result<Self, MediaError> {
         Self::with_activity(Arc::default())
+    }
+
+    #[cfg(test)]
+    pub(in crate::media) fn refuse_next_open_worker_start() {
+        REFUSE_OPEN_WORKER_START.set(true);
     }
 
     pub(in crate::media) fn with_activity(
@@ -147,6 +158,10 @@ impl Lifecycle {
         let lanes = thread::available_parallelism().map_or(1, usize::from);
         for retire in [true, false] {
             for _ in 0..lanes {
+                #[cfg(test)]
+                if !retire && REFUSE_OPEN_WORKER_START.replace(false) {
+                    return Err(MediaError::Io);
+                }
                 let shared = Arc::clone(&this.shared);
                 let name = if retire {
                     "rpt-media-reap"
@@ -162,6 +177,14 @@ impl Lifecycle {
             }
         }
         Ok(this)
+    }
+
+    /// Size of the first registry allocation for the worker's fault fixture.
+    #[cfg(test)]
+    pub(super) fn first_submission_allocation_bytes() -> usize {
+        let mut jobs = VecDeque::<Entry>::new();
+        jobs.try_reserve(1).unwrap();
+        jobs.capacity() * std::mem::size_of::<Entry>()
     }
 
     pub(super) fn submit(&self, request: Request) -> Result<Ticket, MediaError> {
@@ -211,26 +234,18 @@ fn run(shared: &Registry, retire: bool) {
         let work = {
             let mut state = shared.state.lock().unwrap();
             loop {
-                let job = state.jobs.iter_mut().find(|e| {
-                    matches!(
-                        (&e.phase, retire),
-                        (Phase::Retire(_), true) | (Phase::Queued(_), false)
-                    )
+                let work = state.jobs.iter_mut().find_map(|entry| {
+                    match (std::mem::replace(&mut entry.phase, Phase::InFlight), retire) {
+                        (Phase::Retire(stream), true) => Some(Work::Close(entry.id, stream)),
+                        (Phase::Queued(request), false) => Some(Work::Open(entry.id, request)),
+                        (phase, _) => {
+                            entry.phase = phase;
+                            None
+                        }
+                    }
                 });
-                if let Some(entry) = job {
-                    let phase = std::mem::replace(
-                        &mut entry.phase,
-                        if retire {
-                            Phase::Closing
-                        } else {
-                            Phase::Opening
-                        },
-                    );
-                    break match phase {
-                        Phase::Retire(stream) => Work::Close(entry.id, stream),
-                        Phase::Queued(request) => Work::Open(entry.id, request),
-                        _ => unreachable!(),
-                    };
+                if let Some(work) = work {
+                    break work;
                 }
                 if state.stop && state.jobs.is_empty() {
                     return;
@@ -273,6 +288,22 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
+    #[cfg(test)]
+    pub(super) fn wait_for_unclaimed_stream(&self, timeout: std::time::Duration) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        let (state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                matches!(
+                    state.jobs[state.index(self.id)].phase,
+                    Phase::Queued(_) | Phase::InFlight
+                )
+            })
+            .unwrap();
+        matches!(state.jobs[state.index(self.id)].phase, Phase::Ready(Ok(_)))
+    }
+
     pub(super) fn take_ready(&mut self) -> Result<bool, MediaError> {
         let mut state = self.shared.state.lock().unwrap();
         let pos = state.index(self.id);
@@ -292,16 +323,15 @@ impl Drop for Ticket {
         let pos = state.index(self.id);
         let entry = &mut state.jobs[pos];
         entry.abandoned = true;
-        match std::mem::replace(&mut entry.phase, Phase::Opening) {
-            Phase::Ready(Ok(s)) => entry.phase = Phase::Retire(s),
+        match std::mem::replace(&mut entry.phase, Phase::InFlight) {
+            Phase::Ready(Ok(s)) | Phase::Retire(s) => entry.phase = Phase::Retire(s),
             Phase::Active if self.stream.is_some() => {
                 entry.phase = Phase::Retire(self.stream.take().unwrap())
             }
-            Phase::Opening => {}
+            Phase::InFlight => {}
             Phase::Queued(_) | Phase::Ready(Err(_)) | Phase::Active => {
                 state.jobs.remove(pos);
             }
-            _ => unreachable!(),
         }
         self.shared.changed.notify_all();
     }

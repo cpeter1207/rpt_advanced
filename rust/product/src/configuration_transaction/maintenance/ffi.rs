@@ -65,11 +65,10 @@ unsafe extern "C" fn run(
         Ok(value) => (0, value),
         Err(error) => (-1, json!({"status":"failed","error":error_name(error)})),
     };
-    if let Some(sink) = sink
-        && let Ok(bytes) = serde_json::to_vec(&value)
-    {
+    if let Some(sink) = sink {
+        let response = value.to_string();
         // The sink obeys the same borrowed synchronous/no-unwind contract.
-        unsafe { sink(context, bytes.as_ptr().cast::<c_char>(), bytes.len()) };
+        unsafe { sink(context, response.as_ptr().cast::<c_char>(), response.len()) };
     }
     status
 }
@@ -204,14 +203,8 @@ fn initial_publication(selected: &Selected) -> Result<&ManifestRef, MaintenanceE
     if journal.prior.is_some()
         || journal.source_working != fingerprint(&BTreeMap::new())
         || !journal.prune_directories.is_empty()
-        || journal
-            .changes
-            .iter()
-            .any(|change| change.source.is_some() || change.target.is_none())
-        || state.activation != Activation::Pending
-        || state.last_known_good.is_some()
+        || journal.changes.iter().any(|change| change.source.is_some())
         || !state.retained_recovery.is_empty()
-        || state.clean_working.is_some()
     {
         return Err(MaintenanceError::Conflict);
     }
@@ -320,8 +313,6 @@ fn initialize(
         || selected.state.journal.is_some()
         || selected.state.activation != Activation::Pending
         || selected.status != StartupStatus::Interrupted
-        || selected.state.clean_working.is_none()
-        || selected.state.clean_working != selected.observed_working
     {
         return Err(MaintenanceError::Conflict);
     }
@@ -476,6 +467,12 @@ pub(crate) fn execute(
             )
         }
         2 | 5 | 6 => {
+            enum Operation {
+                Gc,
+                Rotate { old_key: KeyId, new_key: KeyId },
+                Retain { key: KeyId, refs: Vec<ManifestRef> },
+            }
+
             let owner = WorkingFiles::open(root).map_err(|_| MaintenanceError::InvalidGraph)?;
             let lease = owner
                 .try_writer_lease()
@@ -491,14 +488,11 @@ pub(crate) fn execute(
             let before = expected(value)?.ok_or(MaintenanceError::Conflict)?;
             let key =
                 |name| KeyId::new(text(value, name)?).map_err(|_| MaintenanceError::InvalidGraph);
-            let request = match operation {
-                2 => Request::Gc {
-                    before: record::hex(before),
-                },
-                5 => Request::Rotate {
-                    before: record::hex(before),
-                    old_key: key("write_key_id")?.as_str().into(),
-                    new_key: key("new_key_id")?.as_str().into(),
+            let operation = match operation {
+                2 => Operation::Gc,
+                5 => Operation::Rotate {
+                    old_key: key("write_key_id")?,
+                    new_key: key("new_key_id")?,
                 },
                 _ => {
                     let rows = value
@@ -516,8 +510,22 @@ pub(crate) fn execute(
                             pin.reference()
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    Maintenance::pin_request(before, &refs, &key("write_key_id")?)
+                    Operation::Retain {
+                        key: key("write_key_id")?,
+                        refs,
+                    }
                 }
+            };
+            let request = match &operation {
+                Operation::Gc => Request::Gc {
+                    before: record::hex(before),
+                },
+                Operation::Rotate { old_key, new_key } => Request::Rotate {
+                    before: record::hex(before),
+                    old_key: old_key.as_str().into(),
+                    new_key: new_key.as_str().into(),
+                },
+                Operation::Retain { key, refs } => Maintenance::pin_request(before, refs, key),
             };
             if let Some(answer) = maintenance.resume(&lease, &request, &mut None)? {
                 return Ok(answer);
@@ -525,31 +533,22 @@ pub(crate) fn execute(
             if maintenance.capture()?.digest() != before {
                 return Err(MaintenanceError::Conflict);
             }
-            match &request {
-                Request::Gc { .. } => {
+            match operation {
+                Operation::Gc => {
                     let plan = maintenance.plan_gc(&lease)?;
                     let removed = plan.paths().count();
                     maintenance.collect(&lease, &plan)?;
                     Ok(json!({"status":"complete","removed":removed}))
                 }
-                Request::Rotate { .. } => {
-                    let plan = maintenance.prepare_rotation(
-                        &lease,
-                        &key("write_key_id")?,
-                        &key("new_key_id")?,
-                    )?;
+                Operation::Rotate { old_key, new_key } => {
+                    let plan = maintenance.prepare_rotation(&lease, &old_key, &new_key)?;
                     maintenance.rotate(&lease, &plan)?;
                     Ok(summary(&maintenance.capture()?))
                 }
-                Request::Retain { pins, .. } => {
-                    let refs = pins
-                        .iter()
-                        .map(Pin::reference)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    maintenance.retain_inner(&lease, before, &refs, &key("write_key_id")?)?;
+                Operation::Retain { key, refs } => {
+                    maintenance.retain_inner(&lease, before, &refs, &key)?;
                     Ok(summary(&maintenance.capture()?))
                 }
-                Request::Restore { .. } => Err(MaintenanceError::InvalidGraph),
             }
         }
         _ => Err(MaintenanceError::InvalidGraph),
@@ -572,18 +571,27 @@ mod factory_seed_tests {
         let oversized = vec![b' '; 64 * 1024 + 1];
         let unknown_operation =
             br#"{"store_root":"/unused","store_uuid":"00000000-0000-4000-8000-000000000001"}"#;
+        let missing = new_identity().unwrap().to_string();
+        let unprovisioned = std::env::temp_dir().join(format!("rptadv-store-{missing}"));
+        let no_key = serde_json::to_vec(&json!({
+            "store_root": unprovisioned,
+            "store_uuid": missing,
+            "write_key_id": missing,
+        }))
+        .unwrap();
         let run = DESCRIPTOR.run.unwrap();
-        for (request, error) in [
-            (&b""[..], "limits"),
-            (oversized.as_slice(), "limits"),
-            (&br#"{"store_rooot":"/unused"}"#[..], "invalid_graph"),
-            (unknown_operation.as_slice(), "invalid_graph"),
+        for (operation, request, error) in [
+            (0, &b""[..], "limits"),
+            (0, oversized.as_slice(), "limits"),
+            (0, &br#"{"store_rooot":"/unused"}"#[..], "invalid_graph"),
+            (0, unknown_operation.as_slice(), "invalid_graph"),
+            (7, no_key.as_slice(), "secrets_unavailable"),
         ] {
             let mut response = Vec::<u8>::new();
             // SAFETY: the request and response buffer outlive the synchronous ABI call.
             let status = unsafe {
                 run(
-                    0,
+                    operation,
                     request.as_ptr().cast(),
                     request.len(),
                     Some(collect),
@@ -596,6 +604,11 @@ mod factory_seed_tests {
                 json!({"status":"failed","error":error})
             );
         }
+        assert!(!unprovisioned.exists());
+        assert_eq!(
+            MaintenanceError::from(TransactionError::SecretsUnavailable),
+            MaintenanceError::SecretsUnavailable
+        );
         // SAFETY: Same readable request span, with no response callback.
         assert_eq!(
             unsafe {
@@ -609,6 +622,38 @@ mod factory_seed_tests {
             },
             -1
         );
+    }
+
+    #[test]
+    fn uncertain_public_activation_has_a_distinct_maintenance_abi_status() {
+        use crate::configuration_transaction::tests::with_public_transaction;
+
+        with_public_transaction(|guard, store, limits| {
+            let tx = Transaction::new(guard, limits);
+            let selected = tx.inspect().unwrap();
+            let checkpoint = |point| {
+                if point == Boundary::FinalSync {
+                    Err(TransactionError::DurabilityUnknown)
+                } else {
+                    Ok(())
+                }
+            };
+            let failed = Transaction::new(guard, limits)
+                .with_checkpoint(&checkpoint)
+                .record_activation(&selected, Activation::RecoveryRequired)
+                .unwrap_err();
+            assert_eq!(failed.error, TransactionError::DurabilityUnknown);
+            assert_eq!(error_name(failed.error.into()), "durability_unknown");
+
+            let visible = tx.inspect().unwrap();
+            assert_eq!(visible.state.activation, Activation::RecoveryRequired);
+            assert!(visible.bookkeeping_fault);
+            tx.record_activation(&visible, Activation::RecoveryRequired)
+                .unwrap();
+            let recovered = Maintenance::new(guard, store, limits).capture().unwrap();
+            assert_eq!(recovered.digest(), visible.digest);
+            assert!(!tx.inspect().unwrap().bookkeeping_fault);
+        });
     }
 
     #[test]

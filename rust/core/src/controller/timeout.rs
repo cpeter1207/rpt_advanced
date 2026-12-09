@@ -99,21 +99,17 @@ impl NodeController {
             if let Some(media) = &mut self.timeout_media {
                 let media = &mut media[index];
                 media.observe_queue(&mut self.telemetry.trace, self.now, "timeout");
-                let playback = &mut media.0;
-                let first_output = !playback.has_output();
+                let first_output = !media.0.has_output();
                 if !inhibited && input.is_some() {
-                    made = playback.render(false, &mut sample);
+                    made = media.0.render(false, &mut sample);
                 }
-                if first_output
-                    && made != 0
-                    && let Some(ticket) = &mut media.9
-                {
-                    self.telemetry.trace.started(ticket, self.now, None);
+                if first_output && made != 0 {
+                    media.observe_started(&mut self.telemetry.trace, self.now, None);
                 }
-                continuing = playback.has_output() && !playback.is_finished();
-                if playback.is_finished() {
+                continuing = media.0.has_output() && !media.0.is_finished();
+                if media.0.is_finished() {
                     // These notices render without a receive interrupt after an ordinary restart.
-                    let phase = if playback.outcome() == PlaybackOutcome::Succeeded {
+                    let phase = if media.0.outcome() == PlaybackOutcome::Succeeded {
                         TelemetryPhase::Finished
                     } else {
                         TelemetryPhase::Failed

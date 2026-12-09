@@ -2,9 +2,8 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rpt_advanced_core::config::resources::profiles::public_messages::telemetry::DEFAULT_SPEECH_VOICE;
-use rptadv_peer_support::working_files::{
-    immutable::InstallError,
-    transaction::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, VoiceUpload},
+use rptadv_peer_support::working_files::transaction::{
+    STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, VoiceUpload,
 };
 use serde::Deserialize;
 use std::{
@@ -74,6 +73,13 @@ impl Voice {
             body["bytes"] = json!(bytes);
         }
         body
+    }
+
+    fn upload_for_edit(&self) -> Result<(u64, u64, bool), Fault> {
+        let Some(upload) = self.upload else {
+            return Err(Fault::Forbidden);
+        };
+        Ok(upload)
     }
 
     fn from_upload(root: &Path, upload: VoiceUpload) -> Result<Self, Fault> {
@@ -151,13 +157,18 @@ fn installed_voice(provider: &'static str, name: &str, model: PathBuf) -> Option
     })
 }
 
-fn sherpa_models(root: &Path, voices: &mut Vec<Voice>, include_subdirectories: bool) {
+fn sherpa_models(
+    root: &Path,
+    voices: &mut Vec<Voice>,
+    default_model: &Path,
+    include_subdirectories: bool,
+) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
     for file in entries.flatten() {
         if include_subdirectories && file.file_type().is_ok_and(|kind| kind.is_dir()) {
-            sherpa_models(&file.path(), voices, false);
+            sherpa_models(&file.path(), voices, default_model, false);
             continue;
         }
         let name = file.file_name();
@@ -168,7 +179,7 @@ fn sherpa_models(root: &Path, voices: &mut Vec<Voice>, include_subdirectories: b
             continue;
         };
         let model = file.path();
-        let name = if model == Path::new(DEFAULT_SPEECH_VOICE) {
+        let name = if model == default_model {
             "Amy Low"
         } else {
             name
@@ -181,10 +192,10 @@ fn sherpa_models(root: &Path, voices: &mut Vec<Voice>, include_subdirectories: b
     }
 }
 
-fn installed_voices(helpers: &Path, roots: &[&Path]) -> Vec<Voice> {
+fn installed_voices(helpers: &Path, roots: &[&Path], default_model: &Path) -> Vec<Voice> {
     let mut voices = Vec::new();
     for root in roots {
-        sherpa_models(root, &mut voices, true);
+        sherpa_models(root, &mut voices, default_model, true);
     }
     for &(provider, selector, helper, name) in EXAMPLE_VOICES {
         if executable(&helpers.join(helper))
@@ -211,12 +222,16 @@ fn installed() -> Vec<Voice> {
             Path::new("/usr/lib/piper-tts/voices"),
             Path::new("/usr/share/piper-voices"),
         ],
+        Path::new(DEFAULT_SPEECH_VOICE),
     )
 }
 
-pub(super) fn installed_upload_support() -> bool {
-    let model = Path::new(DEFAULT_SPEECH_VOICE);
+fn upload_model_available(model: &Path) -> bool {
     model.is_file() && model.with_file_name("tokens.txt").is_file()
+}
+
+pub(super) fn installed_upload_support() -> bool {
+    upload_model_available(Path::new(DEFAULT_SPEECH_VOICE))
 }
 
 fn parsed(body: &[u8]) -> Result<Value, Fault> {
@@ -253,15 +268,6 @@ fn chunk(req: &AdmittedRequest) -> Result<(u64, Vec<u8>), Fault> {
         return Err(Fault::TooLarge);
     }
     Ok((offset, bytes))
-}
-
-fn installation_error(error: InstallError) -> Fault {
-    match error {
-        InstallError::Conflict => Fault::Conflict,
-        InstallError::Limits => Fault::TooLarge,
-        InstallError::DurabilityUnknown => Fault::DurabilityUnknown,
-        _ => Fault::Storage,
-    }
 }
 
 fn references_model(
@@ -467,16 +473,14 @@ impl<R: Runtime> Backend<R> {
             let id = fresh()?;
             guard
                 .create_voice(lease, id.uuid(), &metadata, &config)
-                .map_err(installation_error)?;
+                .map_err(Fault::from)?;
             return Ok(reply(self.voice(&guard, id)?, StatusCode::CREATED));
         }
         let id = params.request.ok_or(Fault::Missing)?;
         let voice = self.voice(&guard, id)?;
         let document = voice.document(&self.api);
         require(&req.headers, &validator(req.target.as_str(), "", &document))?;
-        let Some((offset, size, ready)) = voice.upload else {
-            return Err(Fault::Forbidden);
-        };
+        let (offset, size, ready) = voice.upload_for_edit()?;
         if req.method == Method::DELETE {
             let selected = Transaction::new(&guard, self.store.limits)
                 .with_write_key(&self.key)
@@ -484,18 +488,10 @@ impl<R: Runtime> Backend<R> {
             if selected.status != StartupStatus::Ready
                 || selected.bookkeeping_fault
                 || references_model(&selected.desired, &voice.model)?
-                || selected
-                    .last_known_good
-                    .as_ref()
-                    .map(|manifest| references_model(manifest, &voice.model))
-                    .transpose()?
-                    .unwrap_or(false)
             {
                 return Err(Fault::Conflict);
             }
-            guard
-                .remove_voice(lease, id.uuid())
-                .map_err(installation_error)?;
+            guard.remove_voice(lease, id.uuid()).map_err(Fault::from)?;
             return Ok(Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(Vec::new())
@@ -510,7 +506,7 @@ impl<R: Runtime> Backend<R> {
         }
         let complete = guard
             .append_voice(lease, id.uuid(), offset, size, &bytes)
-            .map_err(installation_error)?;
+            .map_err(Fault::from)?;
         if !complete {
             return Ok(reply(self.voice(&guard, id)?, StatusCode::OK));
         }
@@ -528,7 +524,7 @@ impl<R: Runtime> Backend<R> {
         let lease = &writer.as_ref().ok_or(Fault::Conflict)?.lease;
         guard
             .commit_voice(lease, id.uuid(), size)
-            .map_err(installation_error)?;
+            .map_err(Fault::from)?;
         Ok(reply(self.voice(&guard, id)?, StatusCode::OK))
     }
 }
@@ -536,6 +532,18 @@ impl<R: Runtime> Backend<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_installation_failures_keep_distinct_recovery_options() {
+        for (error, fault) in [
+            (InstallError::Conflict, Fault::Conflict),
+            (InstallError::Limits, Fault::TooLarge),
+            (InstallError::DurabilityUnknown, Fault::DurabilityUnknown),
+            (InstallError::Io, Fault::Storage),
+        ] {
+            assert_eq!(Fault::from(error), fault, "{error:?}");
+        }
+    }
 
     #[test]
     fn voice_upload_reports_only_consistent_committed_sizes() {
@@ -561,7 +569,7 @@ mod tests {
         for (offset, ready) in [(7, false), (8, false), (8, true)] {
             let voice = Voice::from_upload(root, upload(metadata, offset, ready)).unwrap();
             assert_eq!(voice.id.uuid(), id);
-            assert_eq!(voice.upload, Some((offset, 8, ready)));
+            assert_eq!(voice.upload_for_edit(), Ok((offset, 8, ready)));
             assert_eq!(
                 voice.model,
                 root.join(VOICE_DIRECTORY)
@@ -576,6 +584,20 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rpt-sherpa-voices-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let voices = root.join("voices");
+        let packaged = voices.join("amy-low");
+        fs::create_dir_all(&packaged).unwrap();
+        let amy = packaged.join("amy-low.sherpa.onnx");
+        assert!(!upload_model_available(&amy));
+        fs::write(&amy, b"model fixture").unwrap();
+        fs::write(
+            amy.with_extension("onnx.json"),
+            br#"{"audio":{"sample_rate":22050}}"#,
+        )
+        .unwrap();
+        assert!(!upload_model_available(&amy));
+        fs::write(packaged.join("tokens.txt"), b"a 0\n").unwrap();
+        assert!(upload_model_available(&amy));
+
         let nested = voices.join("native");
         fs::create_dir_all(&nested).unwrap();
         let native = nested.join("native.sherpa.onnx");
@@ -584,6 +606,13 @@ mod tests {
         fs::write(
             native.with_extension("onnx.json"),
             br#"{"audio":{"sample_rate":16000}}"#,
+        )
+        .unwrap();
+        let model_directory = nested.join("samples.onnx");
+        fs::create_dir(&model_directory).unwrap();
+        fs::write(
+            model_directory.with_extension("onnx.json"),
+            br#"{"audio":{"sample_rate":22050},"phoneme_id_map":{"a":[0]}}"#,
         )
         .unwrap();
         let legacy = voices.join("legacy.onnx");
@@ -630,6 +659,12 @@ mod tests {
             br#"{"audio":{"sample_rate":16000}}"#,
         )
         .unwrap();
+        fs::create_dir(root.join("pico-piper")).unwrap();
+        fs::write(
+            voices.join("picotts-en-US.json"),
+            br#"{"audio":{"sample_rate":16000}}"#,
+        )
+        .unwrap();
 
         let launcher = root.join("dectalk-piper");
         let engine = root.join("dectalk/bin/say");
@@ -641,7 +676,7 @@ mod tests {
         fs::set_permissions(&engine, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&metadata, br#"{"audio":{"sample_rate":11025}}"#).unwrap();
         let dectalk = || {
-            installed_voices(&root, &[&voices])
+            installed_voices(&root, &[&voices], &amy)
                 .into_iter()
                 .find(|voice| voice.provider == "dectalk")
         };
@@ -654,7 +689,7 @@ mod tests {
         assert_eq!(choice.sample_rate_hz, 11025);
 
         fs::remove_file(metadata).unwrap();
-        let choices = installed_voices(&root, &[&voices]);
+        let choices = installed_voices(&root, &[&voices], &amy);
         fs::remove_dir_all(root).unwrap();
         let rendered = choices
             .iter()
@@ -664,9 +699,16 @@ mod tests {
             rendered,
             [
                 ("flite", "SLT", 16000),
+                ("sherpa", "Amy Low", 22050),
                 ("sherpa", "legacy", 22050),
                 ("sherpa", "native", 16000),
             ]
         );
+        let voice = choices.iter().find(|voice| voice.model == native).unwrap();
+        let document = voice.document(&Api::new("/review/v1").unwrap());
+        assert_eq!(document["managed"], false);
+        assert_eq!(voice.upload_for_edit(), Err(Fault::Forbidden));
+        assert_eq!(document["ready"], true);
+        assert!(document.get("offset").is_none());
     }
 }

@@ -56,8 +56,11 @@ def inbound_commands(command, dropped=None):
     channel = None
     for line in sys.stdin:
         step = line.strip()
-        if step == "dial" and channel is None:
+        if step in ("offer", "dial") and channel is None:
             cli("channel originate IAX2/club-account/incoming-extension extension park@managed")
+            if step == "offer":
+                print(step, flush=True)
+                continue
 
             def connected():
                 for row in cli("core show channels concise").splitlines():
@@ -111,6 +114,8 @@ def inbound_commands(command, dropped=None):
             if dropped is not None and not dropped.is_set():
                 raise RuntimeError("playback did not send the expected G.711 mini-frame")
         print(step, channel, flush=True)
+        if step == "hangup":
+            channel = None
 
 
 def managed_call_with_loss(command, port):
@@ -190,7 +195,8 @@ def concurrent_outgoing_commands(command):
 def run():
     loss = sys.argv[1:] == ["--managed-call-with-loss"]
     managed = loss or sys.argv[1:] == ["--managed-call"]
-    concurrent = sys.argv[1:] == ["--concurrent-outgoing"]
+    short_registration = sys.argv[1:] == ["--concurrent-short-registration"]
+    concurrent = short_registration or sys.argv[1:] == ["--concurrent-outgoing"]
     if sys.argv[1:] and not (managed or concurrent):
         raise ValueError("unknown private PBX fixture mode")
     with tempfile.TemporaryDirectory(prefix="phone-account-") as temporary:
@@ -220,7 +226,8 @@ def run():
         )
         (root / "iax.conf").write_text(
             f"[general]\nbindport={port}\nbindaddr=127.0.0.1\ndisallow=all\nallow=ulaw\n"
-            "[club-account]\ntype=friend\nhost=dynamic\nusername=club-account\nrequirecalltoken=yes\n"
+            + ("minregexpire=12\nmaxregexpire=12\n" if short_registration else "")
+            + "[club-account]\ntype=friend\nhost=dynamic\nusername=club-account\nrequirecalltoken=yes\n"
             "auth=md5\nsecret=fixture-only\ncontext=phone-test\ndeny=0.0.0.0/0.0.0.0\n"
             "permit=127.0.0.1/255.255.255.255\n"
         )

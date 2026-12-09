@@ -145,6 +145,93 @@ fn phone_recording_prompt_plays_its_ready_tone_after_speech() {
 }
 
 #[test]
+fn private_phone_login_stream_leaves_station_idle_until_public_status_is_queued() {
+    use crate::{
+        audio::PcmRead,
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+        messages::PhoneAuthenticationPrompt::Login,
+    };
+    let spoken = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = command_runtime_media(PORT, json!({}), &[], &CapturingMedia(spoken.clone()));
+    let phone = PeerSignals::for_reverse_phone(
+        PhoneSource::new(
+            PhoneAccountId::new("telephone").unwrap(),
+            1,
+            PhoneCallId::new([5; 16]).unwrap(),
+            1,
+            1,
+        )
+        .unwrap(),
+    );
+    let caller = phone.reply_target();
+    assert!(matches!(
+        runtime.prepare_private_phone_prompt(PORT, Login, &PeerSignals::new().reply_target()),
+        Err(RuntimeError::Rejected)
+    ));
+    let mut login = runtime
+        .prepare_private_phone_prompt(PORT, Login, &caller)
+        .unwrap();
+    let mut output = [0.0; 32];
+    assert_eq!(login.render(&mut output), PcmRead::Samples(32));
+    assert_eq!(output, [0.25; 32]);
+    assert!(!runtime.node(PORT).unwrap().live_media_active());
+    phone.end();
+    assert!(matches!(
+        runtime.prepare_private_phone_prompt(PORT, Login, &caller),
+        Err(RuntimeError::Rejected)
+    ));
+    assert_eq!(
+        spoken.lock().unwrap().as_slice(),
+        ["Enter your mailbox number followed by pound"]
+    );
+    runtime
+        .queue_status(PORT, LinkAction::Status, None, clock(), None)
+        .unwrap();
+    assert!(runtime.node(PORT).unwrap().live_media_active());
+    drop(login);
+    assert!(runtime.stop(0));
+}
+
+#[test]
+fn station_media_priority_includes_playing_local_media_and_receiving_sources() {
+    use crate::{controller::ParrotOutput, link::LocalMedia};
+    let mut runtime = command_runtime_media_settings(PORT, true, None, json!({}), &[], &Media);
+    let node = runtime.node(PORT).unwrap();
+    assert!(!node.live_media_active());
+    let (_, mut tx) = node.register_audio().unwrap();
+    let mut owner = tx.acquire().unwrap();
+    let controller = &mut owner.state().controller;
+    let mut rf = [0.0; 4];
+    controller.process_audio_with_parrot(
+        false,
+        false,
+        false,
+        &[],
+        &mut rf,
+        ParrotOutput {
+            branches: None,
+            samples: &mut [0.0; 4],
+            active: &mut false,
+            replies: None,
+            regeneration: None,
+            local_media: LocalMedia {
+                samples: &[0.25; 4],
+                active: true,
+            },
+        },
+    );
+    assert!(!node.event_activity().active);
+    assert!(node.live_media_active());
+    for (receiving, linked) in [(true, false), (false, true)] {
+        controller.process_event(receiving, linked);
+        assert!(node.event_activity().active);
+        assert!(node.live_media_active());
+    }
+    drop(owner);
+    assert!(runtime.stop(0));
+}
+
+#[test]
 fn phone_diagnostics_prepare_only_for_the_current_authenticated_call() {
     use crate::audio::PcmRead;
     use crate::link::{PhoneAccountId, PhoneSource};
@@ -428,6 +515,116 @@ fn manual_identifier_and_tail_success_satisfy_their_automatic_opportunity() {
 }
 
 #[test]
+fn staged_event_owner_rejection_preserves_the_station_and_other_fan_claims() {
+    use crate::config::resources::candidate::ResourceScope;
+    use crate::site::{OutputRequest, SiteCommand, SiteError};
+
+    use ResourceKind::{Event, Fan, Macro, Output};
+    let gpio =
+        |line: &str| json!({"enabled":true,"source":{"type":"gpiod","device":"board","line":line}});
+    let configuration = |aux_output| {
+        station_fixture::configuration(
+            &[(PORT, "radio")],
+            &[
+                (PORT, Output, "blower", gpio("1")),
+                (
+                    PORT,
+                    Fan,
+                    "cooler",
+                    json!({"enabled":true,"output":"blower"}),
+                ),
+                (PORT, Output, aux_output, gpio("2")),
+                (
+                    PORT,
+                    Fan,
+                    "auxiliary",
+                    json!({"enabled":true,"output":aux_output}),
+                ),
+                (
+                    SITE,
+                    Macro,
+                    "notice",
+                    json!({"actions":[{"action":"announce_time"}]}),
+                ),
+                (
+                    SITE,
+                    Event,
+                    "notice",
+                    json!({"start":{"at":"every day at 00:02 in UTC","macro":"notice"}}),
+                ),
+            ],
+        )
+    };
+    let incumbent = configuration("old-relay");
+    let device = |_: &str, _: &ResolvedNodeSettings| {
+        Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>)
+    };
+    let mut runtime =
+        station_fixture::start(incumbent.clone(), &Media, adapter, device, clock()).unwrap();
+    let port = ResourceScope::Port(PORT.parse().unwrap());
+    let site = ResourceScope::Site(SITE.parse().unwrap());
+    let old_fan = incumbent.scopes[&port]
+        .equipment
+        .settings
+        .fans
+        .iter()
+        .find(|fan| fan.name == "auxiliary")
+        .unwrap();
+    let mut next = configuration("new-relay");
+    let scopes = &mut Arc::get_mut(&mut next).unwrap().scopes;
+    let site_events = scopes[&site].events.events.clone();
+    let target = scopes.get_mut(&port).unwrap();
+    assert_eq!(site_events[0].owner, site);
+    assert_eq!(target.events.events[0].owner, port);
+    let valid_events = std::mem::replace(&mut target.events.events, site_events);
+    target
+        .equipment
+        .settings
+        .fans
+        .iter_mut()
+        .find(|fan| fan.name == "auxiliary")
+        .unwrap()
+        .clone_from(old_fan);
+
+    assert_eq!(
+        station_fixture::reload(&mut runtime, next.clone(), &Media, adapter, device, clock()),
+        Err(RuntimeError::Preparation)
+    );
+    assert!(Arc::ptr_eq(
+        runtime.modular_configuration().unwrap(),
+        &incumbent
+    ));
+    assert!(!runtime.reload_pending());
+
+    Arc::get_mut(&mut next)
+        .unwrap()
+        .scopes
+        .get_mut(&port)
+        .unwrap()
+        .events
+        .events = valid_events;
+    station_fixture::reload(&mut runtime, next.clone(), &Media, adapter, device, clock()).unwrap();
+    assert!(Arc::ptr_eq(runtime.modular_configuration().unwrap(), &next));
+    let output = |name: &str| SiteCommand::Output {
+        name: name.into(),
+        request: OutputRequest::On,
+    };
+    assert_eq!(
+        runtime
+            .equipment_command(PORT, output("old-relay"), clock().now_ms)
+            .err(),
+        Some(SiteError::UnknownName)
+    );
+    assert_eq!(
+        runtime
+            .equipment_command(PORT, output("blower"), clock().now_ms)
+            .err(),
+        Some(SiteError::Unsafe)
+    );
+    assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
 fn site_manual_command_publishes_inhibit_without_waiting_for_poll() {
     use crate::site::{SiteCommand, SiteError};
 
@@ -610,6 +807,106 @@ fn site_runtime_reload_keeps_history_and_original_pulse_deadline() {
         .advance(1500, &observations, &Default::default());
     assert!(!runtime.node(PORT).unwrap().site().snapshot(1500).outputs["relay"].requested_on);
     assert!(runtime.stop(1600));
+}
+
+#[test]
+fn site_equipment_command_rechecks_account_revision_before_resetting_sensor_extrema() {
+    use crate::{
+        command_language::{
+            CommandAuthorization, CommandSource, InvocationContext, prepare_runtime_action,
+        },
+        config::resources::candidate::ResourceScope,
+        site::{Observation, ReadingQuality, SiteObservations},
+    };
+    use std::sync::atomic::AtomicU64;
+
+    let settings = station_fixture::configuration(
+        &[],
+        &[(
+            SITE,
+            ResourceKind::Sensor,
+            "outdoor",
+            json!({"enabled": true, "source": {"type": "hwmon", "device": "/sys/selected", "channel": "temp1_input"}}),
+        )],
+    );
+    let mut runtime = station_fixture::start(
+        settings,
+        &Media,
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        clock(),
+    )
+    .unwrap();
+    let now = clock();
+    runtime.advance_equipment(
+        SITE,
+        now.now_ms,
+        &SiteObservations {
+            sensors: [(
+                "outdoor".into(),
+                Observation {
+                    value: Some(12.5),
+                    observed_at_ms: Some(now.now_ms),
+                    quality: ReadingQuality::Valid,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        },
+        &Default::default(),
+    );
+    let generation = runtime.site_work(SITE).unwrap();
+    let revision = Arc::new(AtomicU64::new(1));
+    let action =
+        prepare_runtime_action(&json!({"action":"reset_extrema","name":"outdoor"})).unwrap();
+    let admit = |epoch| {
+        action
+            .admit(
+                &InvocationContext {
+                    owner: ResourceScope::Site(SITE.parse().unwrap()),
+                    source: CommandSource::Management("operator".into()),
+                    generation: generation.clone(),
+                    requires_grant: false,
+                    authorization: Some(Arc::new(CommandAuthorization::new(
+                        revision.clone(),
+                        epoch,
+                        |action| {
+                            matches!(
+                                action,
+                                crate::command_language::Action::Site(
+                                    crate::site::SiteCommand::ResetExtrema(_)
+                                )
+                            )
+                        },
+                    ))),
+                },
+                false,
+            )
+            .unwrap()
+    };
+    let old_request = admit(1);
+    revision.store(2, Ordering::Release);
+    assert!(generation.is_current());
+    assert!(matches!(
+        runtime.management_invocation(old_request, now),
+        Err(RuntimeError::Rejected)
+    ));
+    let before = runtime.site_controller(SITE).unwrap().snapshot(now.now_ms);
+    assert_eq!(before.sensors["outdoor"].maximum.unwrap().value, 12.5);
+    let (scope, links::LinkEffect::SiteCommand(command, permit)) =
+        runtime.management_invocation(admit(2), now).unwrap()
+    else {
+        panic!("expected a fresh site equipment command");
+    };
+    assert_eq!(scope, SITE);
+    assert!(permit.current(Some(now.now_ms)));
+    runtime
+        .equipment_command(&scope, command, now.now_ms)
+        .unwrap();
+    let after = runtime.site_controller(SITE).unwrap().snapshot(now.now_ms);
+    assert_eq!(after.sensors["outdoor"].maximum, None);
+    assert_eq!(after.sensors["outdoor"].minimum, None);
+    assert_eq!(after.sensors["outdoor"].current.value, Some(12.5));
 }
 
 #[test]
@@ -973,6 +1270,29 @@ fn site_alarm_uses_compiled_composition_and_registered_port_identity() {
     assert_eq!(
         *messages.lock().unwrap(),
         ["\u{2066}1,0,0,0\u{2069} \u{2066}Control room\u{2069} \u{2066}9,8,7,6,5\u{2069}"]
+    );
+    let trip = crate::site::AlarmEvent::Trip;
+    for _ in 0..3 {
+        assert_eq!(
+            runtime.queue_alarm_message(PORT, "door-open", trip),
+            Ok(true)
+        );
+    }
+    assert_eq!(
+        runtime.queue_alarm_message(PORT, "door-open", trip),
+        Ok(false)
+    );
+    assert_eq!(
+        runtime.queue_alarm_message(PORT, "unknown", trip),
+        Err(RuntimeError::Preparation)
+    );
+    generation
+        .transmit()
+        .controller
+        .process_audio(false, false, &[], &mut vec![0.0; 48_000]);
+    assert_eq!(
+        runtime.queue_alarm_message(PORT, "door-open", trip),
+        Ok(true)
     );
     drop(generation);
     assert!(runtime.stop(1000));
@@ -2925,6 +3245,10 @@ fn adapter_replacement_keeps_stream_producer_with_live_controller() {
     assert!(runtime.detached(PORT, 1));
     runtime.reclaim();
     assert_eq!(probe.drops.load(Ordering::Relaxed), 0);
+    // A clock reply still belongs to the active station after the old adapter is reclaimed.
+    runtime
+        .queue_status(PORT, LinkAction::Time, None, clock(), None)
+        .unwrap();
     assert!(runtime.stop(1002));
     assert_eq!(probe.drops.load(Ordering::Relaxed), 1);
 }
@@ -3154,6 +3478,46 @@ fn scheduled_runtime(
     runtime
 }
 #[test]
+fn replacing_the_command_map_cancels_queued_programs_and_withdraws_their_forecast() {
+    use crate::command_language::{MacroOutcome, prepare_runtime_action};
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = scheduled_runtime(
+        json!([{"action":"message","message":"Scheduled report.","destination":"local"}]),
+        0,
+        &CapturingMedia(played.clone()),
+    );
+    let due = event_clock(120);
+    let forecast = |r: &Runtime<()>| {
+        r.forecast_clock_speech(due)
+            .iter()
+            .any(|speech| speech.text == "Scheduled report.")
+    };
+    assert!(forecast(&runtime));
+    let action =
+        prepare_runtime_action(&json!({"action":"call_macro","macro":"dispatch"})).unwrap();
+    let (_, links::LinkEffect::CommandQueued(receipt)) = runtime
+        .management_action(PORT.parse().unwrap(), "operator", &action, clock())
+        .unwrap()
+    else {
+        panic!("queued current control action");
+    };
+    assert_eq!(receipt.outcome(), None);
+    // The public route-policy handoff installs the legacy digit map until a new
+    // command profile is installed. Old actions cannot execute under that map.
+    attach_windows(
+        &mut runtime,
+        "primary",
+        &[("weekday", "weekday", "12:00", "13:00", 0, 0, 0)],
+    );
+    assert!(!forecast(&runtime));
+    assert!(runtime.advance_commands(PORT, due).unwrap().is_none());
+    assert_eq!(receipt.outcome(), Some(MacroOutcome::Cancelled));
+    assert!(runtime.advance_commands(PORT, due).unwrap().is_none());
+    assert!(played.lock().unwrap().is_empty());
+    assert!(runtime.stop(due.now_ms));
+}
+
+#[test]
 fn scheduled_event_clock_bounds_do_not_consume_another_event() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let unavailable = RuntimeClock {
@@ -3195,6 +3559,119 @@ fn scheduled_event_clock_bounds_do_not_consume_another_event() {
     );
     assert_eq!(*log.lock().unwrap(), ["Ready"]);
     assert!(runtime.stop(event_clock(121).now_ms));
+}
+
+#[test]
+fn assembled_macro_map_reports_missing_event_and_child_without_blocking_the_next_event() {
+    use crate::command_language::MacroOutcome;
+    use crate::config::resources::candidate::ResourceScope;
+    use crate::runtime::links::LinkEffect;
+
+    let mut definitions = vec![
+        (
+            PORT,
+            ResourceKind::Macro,
+            "removed",
+            json!({"actions":[{"action":"message","message":"Marker missing.","destination":"local"}]}),
+        ),
+        (
+            PORT,
+            ResourceKind::Macro,
+            "parent",
+            json!({"actions":[
+                {"action":"message","message":"Marker before.","destination":"local"},
+                {"action":"call_macro","macro":"removed"},
+                {"action":"message","message":"Marker after.","destination":"local"}
+            ]}),
+        ),
+        (
+            PORT,
+            ResourceKind::Macro,
+            "next",
+            json!({"actions":[{"action":"link_status"}]}),
+        ),
+    ];
+    for (key, minute) in [("removed", 2), ("parent", 3), ("next", 4)] {
+        definitions.push((
+            PORT,
+            ResourceKind::Event,
+            key,
+            json!({"start":{"at":format!("every day at 0:{minute:02} in UTC"),"macro":key}}),
+        ));
+    }
+    let mut config = station_fixture::configuration(&[(PORT, "1000")], &definitions);
+    let scope = Arc::get_mut(&mut config)
+        .unwrap()
+        .scopes
+        .get_mut(&ResourceScope::Port(PORT.parse().unwrap()))
+        .unwrap();
+    // Library callers can supply a command language independently of their prepared events.
+    let macros = &mut Arc::get_mut(&mut scope.commands.language).unwrap().macros;
+    assert!(macros.remove("removed").is_some());
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = station_fixture::start(
+        config,
+        &CapturingMedia(played.clone()),
+        adapter,
+        |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+        clock(),
+    )
+    .unwrap();
+
+    let missing = event_clock(120);
+    assert!(runtime.advance_commands(PORT, missing).unwrap().is_none());
+    let node = runtime.node(PORT).unwrap();
+    assert!(node.take_command_completion().is_none());
+    assert!(node.observed_events().any(|(_, _, terminals)| {
+        serde_json::to_value(terminals).unwrap()["last_start"]
+            == json!({
+                "outcome":"rejected","nominal_wall_seconds":120,"observed_wall_seconds":120
+            })
+    }));
+
+    let parent = event_clock(180);
+    let forecast: Vec<_> = runtime
+        .forecast_clock_speech(parent)
+        .into_iter()
+        .map(|source| source.text)
+        .filter(|text| text.starts_with("Marker "))
+        .collect();
+    assert_eq!(forecast, ["Marker before.", "Marker after."]);
+    assert!(played.lock().unwrap().is_empty());
+    let Some((LinkEffect::None, receipt)) = runtime.advance_commands(PORT, parent).unwrap() else {
+        panic!("the surviving parent starts with its own notice");
+    };
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, parent).unwrap().is_none());
+    assert_eq!(
+        runtime
+            .node(PORT)
+            .unwrap()
+            .take_command_completion()
+            .unwrap()
+            .outcome,
+        MacroOutcome::Rejected
+    );
+    assert_eq!(*played.lock().unwrap(), ["Marker before."]);
+
+    let next = event_clock(240);
+    let Some((LinkEffect::Telemetry(LinkAction::Status, None), receipt)) =
+        runtime.advance_commands(PORT, next).unwrap()
+    else {
+        panic!("independent station status still runs");
+    };
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, next).unwrap().is_none());
+    assert_eq!(
+        runtime
+            .node(PORT)
+            .unwrap()
+            .take_command_completion()
+            .unwrap()
+            .outcome,
+        MacroOutcome::Completed
+    );
+    assert!(runtime.stop(next.now_ms));
 }
 
 #[test]
@@ -4034,6 +4511,59 @@ fn receive_at_runtime_origin_starts_the_link_quiet_interval() {
     runtime.peer_detached(PORT, "3000", 60_000);
     drop((receive, transmit));
     assert!(runtime.stop(60_000));
+}
+
+#[test]
+fn refused_window_warning_leaves_the_scheduled_route_available_without_replaying_the_warning() {
+    let warning = RuntimeClock {
+        civil: Some((
+            CivilTime::new(2026, 9, 15, Weekday::Tuesday, 11, 59).unwrap(),
+            0,
+        )),
+        ..clock()
+    };
+    for refused in [false, true] {
+        let reject = Arc::new(AtomicBool::new(false));
+        let mut runtime = link_notice_runtime(station_fixture::single_port(true), reject.clone());
+        attach_windows(
+            &mut runtime,
+            "primary",
+            &[("weekday", "weekday", "12:00", "13:00", 0, 60000, 0)],
+        );
+        reject.store(refused, Ordering::Release);
+        runtime.tick_links(warning);
+        reject.store(false, Ordering::Release);
+        runtime.tick_links(warning);
+        let (_, mut tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
+        let mut audio = [0.0; 12016];
+        tx.acquire()
+            .unwrap()
+            .state()
+            .controller
+            .process_audio(false, false, &[], &mut audio);
+        assert_eq!(
+            audio.iter().filter(|sample| **sample == 0.25).count(),
+            if refused { 0 } else { 4 },
+            "a missed advisory must not replay"
+        );
+        let boundary = RuntimeClock {
+            now_ms: warning.now_ms + 60000,
+            wall_seconds: warning.wall_seconds + 60,
+            civil: Some((
+                CivilTime::new(2026, 9, 15, Weekday::Tuesday, 12, 0).unwrap(),
+                0,
+            )),
+            ..warning
+        };
+        runtime.tick_links(boundary);
+        let (_, links::LinkEffect::Connect(dial)) = runtime.next_link().expect("scheduled route")
+        else {
+            panic!("the scheduled route must still originate");
+        };
+        assert_eq!(dial.remote(), "3000");
+        drop(dial);
+        assert!(runtime.stop(boundary.now_ms));
+    }
 }
 
 #[test]
@@ -6458,6 +6988,7 @@ fn private_menu_accepts_only_exact_exit_and_caller_attachment() {
         ("C", Some(&reply), Some(false)),
         ("C2000", Some(&reply), None),
         ("*99", None, None),
+        ("*99", Some(&reply), None),
         ("*70", Some(&reply), None),
         ("D123456", Some(&reply), None),
     ] {
@@ -6584,6 +7115,7 @@ fn management_equipment_invocations_recheck_the_site_generation() {
 
     for (source, action) in [
         (CommandSource::Host, acknowledge()),
+        (CommandSource::Management(String::new()), acknowledge()),
         (manager(), Action::PadTest),
     ] {
         assert!(matches!(
@@ -7213,6 +7745,8 @@ fn aggregate_receive_mute_gates_attached_phone_and_network_audio_and_keying() {
     assert!(incoming.authenticate_phone());
     let outgoing_id = make_call(2);
     let outgoing = Arc::new(PeerSignals::for_outgoing_phone(outgoing_id.clone()));
+    assert!(!outgoing.authenticate_phone());
+    assert!(outgoing.reply_target().phone_media_allowed());
     let detached = PeerSignals::for_phone(make_call(3));
     assert!(detached.authenticate_phone());
     let private_id = make_call(4);
@@ -7395,6 +7929,58 @@ fn registered_protected_macro_expiry_cancels_before_its_nested_dial() {
         MacroOutcome::Cancelled
     );
     assert!(runtime.stop(tick(27).now_ms));
+}
+
+#[test]
+fn prepared_station_binds_the_complete_administration_record_before_publication() {
+    use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+    let port = PORT.parse().unwrap();
+    let config = station_fixture::configuration(
+        &[(PORT, "North")],
+        &[
+            (PORT, ResourceKind::Command, "", json!({})),
+            (
+                PORT,
+                ResourceKind::Allstarlink,
+                "",
+                json!({"node_number":1000}),
+            ),
+        ],
+    );
+    let mut runtime = Runtime::idle();
+    let mut candidate = runtime
+        .prepare_configuration(
+            Arc::clone(&config),
+            &Media,
+            |id, settings| Ok((adapter(&id.to_string(), settings)?, true)),
+            |_, _| Ok(Box::new(Device(Default::default())) as Box<dyn DeviceHandoff>),
+            clock(),
+        )
+        .unwrap();
+    let digest = Argon2::default()
+        .hash_password(b"1234", &SaltString::from_b64("c29tZXNhbHQ").unwrap())
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        candidate.bind_admin(port, Some("incomplete"), Some(&digest)),
+        Err(RuntimeError::Preparation)
+    );
+    candidate
+        .bind_admin(port, Some(&digest), Some(&digest))
+        .unwrap();
+    runtime.adopt_configuration(candidate, clock()).unwrap();
+    assert!(!runtime.reload_pending());
+    runtime.confirm_station_replacements(&config).unwrap();
+    assert!(enter_mapping(&mut runtime, PORT, None, "*8001234#", 1000).is_ok());
+    let links::LinkEffect::SiteCommand(_, permit) =
+        enter_mapping(&mut runtime, PORT, None, "*910#", 1001).unwrap()
+    else {
+        panic!("expected a protected site command from the configured station");
+    };
+    assert!(permit.current(Some(1001)));
+    assert_eq!(permit.clone(), permit);
+    assert_eq!(format!("{permit:?}"), "ActionPermit");
+    assert!(runtime.stop(1002));
 }
 
 #[test]
@@ -7601,7 +8187,10 @@ fn registered_account_rejects_numeric_self_aliases_under_a_private_owner() {
     use serde_json::json;
     let local = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     let mut runtime = command_runtime_media(local, json!({}), &[], &Media);
+    assert_eq!(runtime.network_owner(""), None);
+    assert_eq!(runtime.network_owner("North"), None);
     for target in ["1000", "01000", "0001000"] {
+        assert_eq!(runtime.network_owner(target), Some(local));
         let request =
             prepare_runtime_action(&json!({"action":"connect","parameter":target})).unwrap();
         assert!(matches!(
@@ -8518,7 +9107,7 @@ fn registered_peer_macro_keeps_exact_private_radio_collector_through_pause() {
         let links = runtime.node(PORT).unwrap().links();
         assert!(links.expire_peer_digits(11).is_empty());
         if retire {
-            links.retire_source(&source);
+            runtime.retire_link_source(&source);
         }
         let effect = runtime.advance_commands(PORT, at(22)).unwrap();
         if retire {
@@ -8767,7 +9356,9 @@ fn registered_receiver_holds_symbols_until_its_verified_target_selection_complet
     );
     let held = links.finish_command_selection(&request, &ticket).unwrap();
     assert_eq!(
-        held.iter().map(|entry| entry.event).collect::<Vec<_>>(),
+        held.iter()
+            .map(super::dtmf::HeldDigit::event)
+            .collect::<Vec<_>>(),
         events
     );
     assert!(!links.command_selection_current(&request, &ticket, 1004));
@@ -8847,7 +9438,7 @@ fn expired_receiver_macro_lookup_cannot_reserve_the_collector_again() {
     assert!(!links.command_selection_current(&request, &ticket, deadline + 1));
     let held = links.finish_command_selection(&request, &ticket).unwrap();
     assert_eq!(held.len(), 1);
-    assert_eq!(held[0].event, symbol);
+    assert_eq!(held[0].event(), symbol);
     assert!(
         links
             .begin_command_selection(&request, deadline + 1)
@@ -8986,7 +9577,7 @@ fn registered_receiver_replay_expiration_keeps_status_local() {
         panic!("held command and unkey");
     };
     assert_eq!(status.len(), 3);
-    assert_eq!(unkey.event, DigitEvent::Unkey { now_ms: unkey_at });
+    assert_eq!(unkey.event(), DigitEvent::Unkey { now_ms: unkey_at });
     let now = RuntimeClock {
         now_ms: 1022,
         ..clock()
@@ -9021,10 +9612,7 @@ fn registered_peer_replay_expires_status_and_completes_radio_command_on_unkey() 
     use crate::{
         link::{AdmissionError, PeerIdentity, PeerSignals},
         remote_base_command::{RemoteCommand, RemoteCommandConfiguration, RemoteDtmfAccess},
-        runtime::{
-            dtmf::{DigitEvent, DigitOutcome},
-            links::LinkEffect,
-        },
+        runtime::{dtmf::DigitOutcome, links::LinkEffect},
     };
 
     let mut runtime = command_runtime_media_settings(
@@ -9075,10 +9663,7 @@ fn registered_peer_replay_expires_status_and_completes_radio_command_on_unkey() 
 
     let mut effects = Vec::new();
     for input in &held {
-        let now_ms = match input.event {
-            DigitEvent::Digit { now_ms, .. } | DigitEvent::Unkey { now_ms } => now_ms,
-            DigitEvent::Lost => panic!("only received symbols and unkeys can be replayed"),
-        };
+        let now_ms = input.received_at_ms();
         let links = runtime.node(PORT).unwrap().links();
         for outcome in [
             links.expire_command_input(&request, now_ms),
@@ -9226,24 +9811,35 @@ fn registered_numeric_alias_waits_for_requester_then_fans_out_only_to_configured
         let (rf, a, b, _) = render();
         assert_eq!((rf, a, b), (false, false, false));
         caller.set_radio_keyed(false);
-        let mut heard = (false, false, false, false);
-        for _ in 0..128 {
-            let (rf, a, b, key) = render();
-            heard.0 |= rf;
-            heard.1 |= a;
-            heard.2 |= b;
-            heard.3 |= key && (rf || a || b);
+        for local_operator in [false, true] {
+            if local_operator {
+                rt.queue_message_response(PORT, "7", None, true).unwrap();
+            }
+            let mut heard = (false, false, false, false);
+            for _ in 0..128 {
+                let (rf, a, b, key) = render();
+                if local_operator {
+                    rt.prepare_messages(clock());
+                    if route == "peers" {
+                        assert!(!key, "a peers-only message cannot key the operator's RF");
+                    }
+                }
+                heard.0 |= rf;
+                heard.1 |= a;
+                heard.2 |= b;
+                heard.3 |= key && (rf || a || b);
+            }
+            assert_eq!(
+                heard,
+                (
+                    route != "peers",
+                    route != "local",
+                    route != "local",
+                    route != "peers"
+                ),
+                "{route}, local operator: {local_operator}"
+            );
         }
-        assert_eq!(
-            heard,
-            (
-                route != "peers",
-                route != "local",
-                route != "local",
-                route != "peers"
-            ),
-            "{route}"
-        );
         drop(owner);
         rt.node(PORT).unwrap().links().ended("2000");
         rt.node(PORT).unwrap().links().ended("3000");
@@ -9951,6 +10547,8 @@ fn permanent_group_config_is_expanded_into_ordered_routes() {
         clock(),
     )
     .unwrap();
+    let events = crate::runtime::scheduler::EventScheduler::new(1, vec![], None).unwrap();
+    assert!(!runtime.node(PORT).unwrap().apply_event_groups(&events));
     let routes = runtime
         .node(PORT)
         .unwrap()
@@ -10131,6 +10729,49 @@ fn management_dtmf_status_feedback_reports_rejection_and_expiry() {
 }
 
 #[test]
+fn linked_peers_inject_status_digits_and_receive_their_own_reply() {
+    use crate::{
+        command_language::MacroOutcome,
+        link::{PeerIdentity, PeerSignals},
+        runtime::links::LinkEffect,
+    };
+
+    let mut runtime = command_runtime(
+        json!({"mappings":{
+            "status-digits":{"command":"A","action":"execute_dtmf","digits":"*70#","protected":false}
+        }}),
+        &[],
+    );
+    runtime.incoming(PORT, "2000", true).unwrap();
+    let peer = PeerSignals::new();
+    let reply = peer.reply_target();
+    runtime
+        .node(PORT)
+        .unwrap()
+        .links()
+        .attach_ingress(PeerIdentity::from_operator("2000").unwrap(), reply.clone())
+        .unwrap();
+    let LinkEffect::CommandQueued(request) =
+        enter_mapping(&mut runtime, PORT, Some(&reply), "A#", clock().now_ms).unwrap()
+    else {
+        panic!("linked peer's mapped digit sequence should be admitted");
+    };
+    let (effect, receipt) = runtime.advance_commands(PORT, clock()).unwrap().unwrap();
+    let (effect, local_operator) = effect.into_response();
+    assert!(!local_operator);
+    let LinkEffect::Telemetry(LinkAction::Status, Some(target)) = effect else {
+        panic!("expected an addressed status reply");
+    };
+    assert_eq!(target, reply);
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+    assert_eq!(request.outcome(), Some(MacroOutcome::Completed));
+    runtime.node(PORT).unwrap().links().ended("2000");
+    runtime.peer_detached(PORT, "2000", clock().now_ms);
+    assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
 fn management_dtmf_receipt_keeps_the_controller_link_status_text() {
     use crate::{command_language::prepare_runtime_action, runtime::links::LinkEffect};
     let mut runtime = command_runtime(serde_json::json!({}), &[]);
@@ -10177,6 +10818,74 @@ fn management_dtmf_receipt_keeps_the_controller_link_status_text() {
     assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
     assert!(runtime.command_feedback(PORT, &other_response).is_none());
     assert!(runtime.command_feedback(PORT, &response).is_some());
+}
+
+#[test]
+fn mapped_status_with_an_overlong_display_keeps_the_completed_command_receipt() {
+    use crate::{
+        command_language::{MacroOutcome, prepare_runtime_action},
+        messages::{CatalogError, LinkDisplayMode, Message, MessageCatalog},
+        runtime::links::LinkEffect,
+    };
+    // This complete English source fits the catalog's sample node "2000". A real six-digit
+    // node makes the configured display 128 bytes; the other two forms are the stock ones.
+    let (head, status) = include_str!("../../../../messages/en-US.ftl")
+        .split_once("link-status =\n")
+        .unwrap();
+    let (_, tail) = status.split_once("    .tts =").unwrap();
+    let english = format!(
+        "{head}link-status =\n    .text = The remote node is connected to this station. Please use the following node number when reporting the status of the link: {{ $peer }}\n    .tts ={tail}"
+    );
+    let catalog = MessageCatalog::from_sources("en-US", &english, None).unwrap();
+    assert_eq!(
+        catalog.format(&Message::LinkStatus {
+            count: 1,
+            peer: "524951",
+            mode: LinkDisplayMode::Transceive
+        }),
+        Err(CatalogError::OutputTooLong)
+    );
+    let config = station_fixture::configuration_with_catalog(
+        &[(PORT, "North")],
+        &[(
+            PORT,
+            ResourceKind::Allstarlink,
+            "",
+            json!({"node_number":1000}),
+        )],
+        &english,
+    );
+    let mut runtime = station_fixture::start(
+        config,
+        &Media,
+        adapter,
+        |_, _| Ok(Box::new(Device(Arc::new(Mutex::new(Vec::new())))) as Box<dyn DeviceHandoff>),
+        clock(),
+    )
+    .unwrap();
+    runtime.incoming(PORT, "524951", true).unwrap();
+    let action = prepare_runtime_action(&json!({"action":"execute_dtmf","digits":"*70#"})).unwrap();
+    let (_, LinkEffect::CommandQueued(response)) = runtime
+        .management_action(PORT.parse().unwrap(), "operator", &action, clock())
+        .unwrap()
+    else {
+        panic!("expected the mapped status command")
+    };
+    let (effect, receipt) = runtime.advance_commands(PORT, clock()).unwrap().unwrap();
+    assert!(matches!(
+        effect.into_response(),
+        (LinkEffect::Telemetry(LinkAction::Status, None), true)
+    ));
+    receipt.settle(true);
+    assert!(runtime.advance_commands(PORT, clock()).unwrap().is_none());
+    assert_eq!(response.outcome(), Some(MacroOutcome::Completed));
+    assert_eq!(
+        runtime.command_feedback(PORT, &response).as_deref(),
+        Some("Command completed")
+    );
+    runtime.node(PORT).unwrap().links().ended("524951");
+    runtime.peer_detached(PORT, "524951", clock().now_ms);
+    assert!(runtime.stop(clock().now_ms));
 }
 
 #[test]
@@ -11065,6 +11774,77 @@ fn warning_at_its_start_boundary_is_silent_in_forecast_and_playback() {
 }
 
 #[test]
+fn scheduled_operator_queries_stop_their_macro_and_preserve_the_next_station_status_event() {
+    use crate::{command::LinkAction, command_language::MacroOutcome, runtime::links::LinkEffect};
+
+    for operation in ["link_status", "status"] {
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = command_runtime_media(
+            PORT,
+            json!({}),
+            &[
+                (
+                    "macro",
+                    "query",
+                    json!({"actions":[
+                        {"action":"controller_query","operation":operation},
+                        {"action":"message","message":"After operator query.","destination":"local"}
+                    ]}),
+                ),
+                (
+                    "event",
+                    "query",
+                    json!({"start":{"at":"every day at 0:02 in UTC","macro":"query"}}),
+                ),
+                (
+                    "macro",
+                    "station-status",
+                    json!({"actions":[{"action":"link_status"}]}),
+                ),
+                (
+                    "event",
+                    "station-status",
+                    json!({"start":{"at":"every day at 0:03 in UTC","macro":"station-status"}}),
+                ),
+            ],
+            &CapturingMedia(played.clone()),
+        );
+        let query = event_clock(120);
+        assert!(runtime.advance_commands(PORT, query).unwrap().is_none());
+        assert_eq!(
+            runtime
+                .node(PORT)
+                .unwrap()
+                .take_command_completion()
+                .unwrap()
+                .outcome,
+            MacroOutcome::Rejected,
+            "{operation}"
+        );
+        assert!(played.lock().unwrap().is_empty());
+
+        let next = event_clock(180);
+        let Some((LinkEffect::Telemetry(LinkAction::Status, None), receipt)) =
+            runtime.advance_commands(PORT, next).unwrap()
+        else {
+            panic!("the next station status event must still dispatch after {operation}");
+        };
+        receipt.settle(true);
+        assert!(runtime.advance_commands(PORT, next).unwrap().is_none());
+        assert_eq!(
+            runtime
+                .node(PORT)
+                .unwrap()
+                .take_command_completion()
+                .unwrap()
+                .outcome,
+            MacroOutcome::Completed
+        );
+        assert!(runtime.stop(next.now_ms));
+    }
+}
+
+#[test]
 fn dispatch_forecasts_nested_warning_speech_without_consuming_the_event() {
     use crate::runtime::links::LinkEffect;
 
@@ -11146,5 +11926,51 @@ fn scheduled_warning_uses_the_playback_clock_before_its_first_sample() {
         }
         drop(generation);
         assert!(runtime.stop(event_clock(playback_second).now_ms));
+    }
+}
+
+#[test]
+fn clock_forecast_preserves_morse_when_announcer_uses_an_empty_spoken_form() {
+    let at = event_clock(120);
+    let scope = crate::config::resources::candidate::ResourceScope::Port(PORT.parse().unwrap());
+    for (pattern, spoken) in [(r#"{ "" }"#, ""), ("Station clock.", "Station clock.")] {
+        let media = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = command_runtime_media(
+            PORT,
+            json!({}),
+            &[(
+                "message",
+                "time-announcement",
+                json!({"locales":{"en-US":{
+                    "text":"Station time", "morse":"TIME", "tts":pattern
+                }}}),
+            )],
+            &CapturingMedia(media.clone()),
+        );
+        let catalog = &runtime.modular_configuration().unwrap().scopes[&scope]
+            .messages
+            .catalog;
+        let rendered = crate::time::TimeAnnouncement::format_with_fragments(
+            9,
+            7,
+            crate::time::TimeFormat::TwelveHour,
+            catalog,
+        )
+        .unwrap();
+        assert_eq!(
+            (rendered.text(), rendered.morse(), rendered.speech()),
+            ("Station time", "TIME", spoken)
+        );
+        let forecast = runtime.forecast_clock_speech(at);
+        assert!(forecast.iter().all(|source| !source.text.is_empty()));
+        assert_eq!(
+            forecast
+                .iter()
+                .filter(|source| source.text == "Station clock.")
+                .count(),
+            usize::from(!spoken.is_empty())
+        );
+        assert!(media.lock().unwrap().is_empty());
+        assert!(runtime.stop(at.now_ms));
     }
 }

@@ -568,6 +568,39 @@ fn jitter_retains_ordered_source_choices_and_revalidates_each_port() {
 }
 
 #[test]
+fn blank_local_phone_username_keeps_the_inherited_public_identity() {
+    let defaults = section(
+        1,
+        site(),
+        ResourceKind::PhonePatch,
+        json!({"provider":{"server":"pbx.example.net","username":"desk"}}),
+    );
+    let local = section(
+        2,
+        port(FIRST),
+        ResourceKind::PhonePatch,
+        json!({"provider":{"username":"","port":5080}}),
+    );
+    let binding = local.0;
+    let profiles = resolve(&[defaults, local]).unwrap();
+    let provider = &profiles
+        .port(id(FIRST))
+        .unwrap()
+        .phone_patch
+        .as_ref()
+        .unwrap()
+        .settings
+        .provider;
+    assert_eq!(provider.username.as_deref(), Some("desk"));
+    assert_eq!(
+        profiles.local(binding.id).unwrap().configuration["provider"],
+        json!({"port":5080})
+    );
+    assert!(profiles.warnings().iter().any(|w| w.resource == binding
+        && w.warning == super::super::ResourceWarning::InvalidValue("username")));
+}
+
+#[test]
 fn phone_patch_uses_context_vad_and_independent_playout_timing() {
     let site_phone = section(
         1,

@@ -28,6 +28,18 @@ pub(crate) fn configuration(
     stations: &[(&str, &str)],
     resources: &[(&str, ResourceKind, &str, Value)],
 ) -> Arc<RuntimeConfiguration> {
+    configuration_with_catalog(
+        stations,
+        resources,
+        include_str!("../../../../messages/en-US.ftl"),
+    )
+}
+
+pub(crate) fn configuration_with_catalog(
+    stations: &[(&str, &str)],
+    resources: &[(&str, ResourceKind, &str, Value)],
+    english: &str,
+) -> Arc<RuntimeConfiguration> {
     let fixture = crate::capture::Fixture::new(stations, resources);
     let registry = &fixture.registry;
     let candidate = fixture.candidate();
@@ -45,12 +57,7 @@ pub(crate) fn configuration(
                 .effective(candidate.site_metadata()),
         };
         let commands = candidate.command_language(scope).unwrap();
-        let catalog = MessageCatalog::from_sources(
-            &metadata.language,
-            include_str!("../../../../messages/en-US.ftl"),
-            None,
-        )
-        .unwrap();
+        let catalog = MessageCatalog::from_sources(&metadata.language, english, None).unwrap();
         let (telemetry, messages, media) = candidate
             .prepare_telemetry(scope, catalog, &metadata.language.parse().unwrap())
             .unwrap();

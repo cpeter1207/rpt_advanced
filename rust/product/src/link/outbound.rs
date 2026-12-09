@@ -90,6 +90,7 @@ struct Anchor {
     call_ms: u32,
 }
 struct EncoderClock {
+    graph_generation: u64,
     stream: u64,
     origin_ns: u128,
     born_ns: u64,
@@ -312,17 +313,14 @@ impl Outbound {
             self.isolation_epoch = epoch;
             self.discard()?;
         }
-        if !io.prepared_media() {
-            if self.private_reply.is_some() {
-                return Err(Error::Admission);
-            }
+        let now = if self.private_reply.is_some() {
+            // The private clock is available only on a qualified prepared peer.
+            io.private_now()?
+        } else if io.prepared_media() {
+            now_ms.saturating_mul(1_000_000)
+        } else {
             self.pcm_step(io, now_ms)?;
             return Ok(Some(self.next_audio_ms.saturating_mul(1_000_000)));
-        }
-        let now = if self.private_reply.is_some() {
-            io.private_now()?
-        } else {
-            now_ms.saturating_mul(1_000_000)
         };
         self.step_prepared(io, now)
     }
@@ -562,6 +560,7 @@ impl Outbound {
         self.unkey_ns = Some(now.saturating_add(BLOCK_NS));
         if self.encoder.is_none() {
             self.encoder = Some(EncoderClock {
+                graph_generation: span.generation,
                 stream: span.stream,
                 origin_ns: origin,
                 born_ns: born,
@@ -613,12 +612,11 @@ impl Outbound {
                 .meters
                 .as_mut()
                 .and_then(|meters| meters.codec.as_mut())
-            && let Some(conversion) = &self.conversion
         {
             codec.observe(
                 Span {
-                    graph_generation: conversion.span.generation,
-                    source_generation: conversion.span.stream,
+                    graph_generation: encoder.graph_generation,
+                    source_generation: encoder.stream,
                     first_sample: encoder.input_frames,
                     end_ms: self.meter_time_ms,
                 },
@@ -811,7 +809,7 @@ mod tests {
         .unwrap();
         let reply = PeerSignals::for_phone(source.clone()).reply_target();
         let (mut input, queue) = LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
-        let mut outbound = Outbound::private(io.rate(), queue, reply).unwrap();
+        let mut outbound = Outbound::private(io.rate(), queue, reply.clone()).unwrap();
         // The provider supplies the expiry receipt, independent of test scheduling.
         outbound.age_budget_ns = 10_000_000_000;
         let mut enqueue = |io: &mut PeerIo, source_start, sample| {
@@ -829,10 +827,12 @@ mod tests {
         enqueue(&mut io, 0, 0.25);
         let expiry = outbound.step(&mut io, 0).unwrap().unwrap();
         assert_eq!(outbound.step(&mut io, 0).unwrap(), Some(expiry));
+        assert!(!outbound.ready_for_private_input());
         assert_eq!(outbound.statistics.snapshot().blocked, 2);
         assert_eq!(outbound.statistics.snapshot().accepted, 0);
         provider.lock().unwrap().prepared_result = 0;
         outbound.step(&mut io, 0).unwrap();
+        assert!(outbound.ready_for_private_input());
         assert_eq!(outbound.statistics.snapshot().accepted, 1);
         {
             let state = provider.lock().unwrap();
@@ -857,6 +857,94 @@ mod tests {
         let state = provider.lock().unwrap();
         assert_eq!(state.prepared.len(), 5);
         assert_ne!(state.prepared[3].0, state.prepared[4].0);
+        drop(state);
+
+        // The retry can start before its deadline and lose the remaining time before
+        // the final provider write.
+        outbound.age_budget_ns = 250_000_000;
+        provider.lock().unwrap().prepared_result = 1;
+        enqueue(&mut io, 3 * BLOCK as u64, 0.125);
+        let expiry = outbound.step(&mut io, 0).unwrap().unwrap();
+        let selected_at = io.private_now().unwrap();
+        assert!(selected_at < expiry);
+        assert!(outbound.current(outbound.pending.as_ref().unwrap().stream));
+        std::thread::sleep(std::time::Duration::from_nanos(expiry - selected_at));
+        assert!(io.private_now().unwrap() >= expiry);
+        provider.lock().unwrap().prepared_result = 0;
+        outbound.send(&mut io, selected_at).unwrap();
+        assert!(outbound.ready_for_private_input());
+        assert_eq!(outbound.private_losses(), 2);
+        assert_eq!(outbound.statistics.snapshot().accepted, 2);
+        assert_eq!(provider.lock().unwrap().prepared.len(), 6);
+
+        outbound.age_budget_ns = 10_000_000_000;
+        provider.lock().unwrap().prepared_result = 1;
+        enqueue(&mut io, 4 * BLOCK as u64, 0.125);
+        let _ = outbound.step(&mut io, 0).unwrap();
+        let pending = outbound
+            .pending
+            .as_ref()
+            .expect("the provider blocked this packet");
+        assert!(pending.bytes > 0 && outbound.current(pending.stream));
+        let acquired = io.private_now().unwrap();
+        assert!(acquired < pending.expires);
+        {
+            let mut state = provider.lock().unwrap();
+            assert_eq!(state.prepared.len(), 7);
+            state.source_closed = true;
+            state.prepared_result = 0;
+        }
+        // Place the normal provider hangup between selecting this packet and its final write.
+        assert!(
+            io.read_private(&mut |_| panic!("unexpected input during hangup"))
+                .unwrap()
+        );
+        reply.retire();
+        outbound.send(&mut io, acquired).unwrap();
+        assert!(outbound.ready_for_private_input());
+        assert_eq!(outbound.private_losses(), 3);
+        assert_eq!(outbound.statistics.snapshot().accepted, 2);
+        assert_eq!(provider.lock().unwrap().prepared.len(), 7);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_egress_drops_a_frame_that_has_no_provider_deadline() {
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+        let (mut io, provider) = private_phone_peer_on("1000");
+        let (account_generation, call_generation) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account_generation,
+            io.identity().call_id().unwrap(),
+            call_generation,
+            1,
+        )
+        .unwrap();
+        let reply = PeerSignals::for_phone(source.clone()).reply_target();
+        let (mut input, queue) = LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
+        let mut outbound = Outbound::private(io.rate(), queue, reply).unwrap();
+        // Leave less than one provider clock tick between the host decision
+        // and expiry. Neither early execution nor scheduling delay can extend it.
+        outbound.age_budget_ns = 999_999;
+        let born = io.private_now().unwrap();
+        let span = AudioSpan {
+            generation: source.call_generation(),
+            stream: source.ingress(),
+            born_ns: Some(born),
+            ..AudioSpan::default()
+        };
+        assert_eq!(input.write(span, &[0.25; BLOCK]), 0);
+        let idle = born + BLOCK_NS;
+        assert_eq!(outbound.step_prepared(&mut io, born).unwrap(), Some(idle));
+        assert!(outbound.ready_for_private_input());
+        let losses = outbound.private_losses();
+        assert!(losses > 0);
+        assert_eq!(outbound.step_prepared(&mut io, idle).unwrap(), None);
+        assert_eq!(outbound.private_losses(), losses);
+        assert!(provider.lock().unwrap().prepared.is_empty());
     }
 
     #[test]
@@ -890,6 +978,12 @@ mod tests {
         let reply = PeerSignals::for_phone(call.clone()).reply_target();
         let (mut input, queue) = LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
         let mut outbound = Outbound::private(8000, queue, reply).unwrap();
+        let (_, public_queue) = LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
+        let mut public_outbound = Outbound::new(8000, public_queue).unwrap();
+        assert!(matches!(
+            public_outbound.cancel_private_prompt(&mut io),
+            Err(Error::Admission)
+        ));
         let stream = call.ingress();
         let span = AudioSpan {
             stream,
@@ -983,8 +1077,14 @@ mod tests {
         assert_eq!(outbound.statistics.snapshot().blocked, 1);
 
         mix(1, 1021, 0.5);
+        let stream = outbound.pending.as_ref().unwrap().stream;
+        assert!(outbound.current(stream));
         let private_call = isolation.hold().unwrap();
         provider.lock().unwrap().prepared_result = 0;
+        // A call can acquire isolation after the sender selected a writable packet.
+        outbound.send(&mut io, 1_020_000_000).unwrap();
+        assert!(outbound.pending.is_none());
+        assert_eq!(provider.lock().unwrap().prepared.len(), 1);
         assert_eq!(outbound.step(&mut io, 1020).unwrap(), Some(1_021_000_000));
         assert!(outbound.pending.is_none());
         assert_eq!(mixed.latest().unwrap().quality, Quality::Unavailable);
@@ -1097,6 +1197,10 @@ mod tests {
         // A finite station burst whose final packet has been sent parks only
         // through the extra interval, then closes without a further wake.
         outbound.bind_clock(clock);
+        assert!(matches!(
+            outbound.cancel_private_prompt(&mut io),
+            Err(Error::Admission)
+        ));
         let at_idle = outbound.step_prepared(&mut io, 1_020_000_000).unwrap();
         assert_eq!(at_idle, Some(1_040_000_000));
         assert!(outbound.continues_at(
@@ -1118,6 +1222,138 @@ mod tests {
         outbound.converter.reset().unwrap();
         outbound.unkey_ns = Some(1_190_000_000);
         assert_eq!(outbound.idle_deadline(true), Some(1_190_000_000));
+
+        outbound.unkey_ns = Some(1_020_000_000);
+        outbound.clock.as_ref().unwrap().restart();
+        assert_eq!(outbound.idle_deadline(true), Some(1_020_000_000));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restarted_station_clock_drops_both_deferred_private_egress_spans() {
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+        let (mut io, provider) = private_phone_peer_on("1000");
+        let (account, call) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account,
+            io.identity().call_id().unwrap(),
+            call,
+            1,
+        )
+        .unwrap();
+        let activity = PeerSignals::for_phone(source);
+        assert!(activity.authenticate_phone());
+        let clock = Arc::new(SourceClock::new(std::time::Instant::now()));
+        clock.restart();
+        let (mut input, queue) = LinkAudioQueue::new(3 * BLOCK, 3).unwrap().into_endpoints();
+        let mut outbound = Outbound::private(io.rate(), queue, activity.reply_target()).unwrap();
+        outbound.bind_clock(Arc::clone(&clock));
+        // Test stream retirement independently of the real provider clock's expiry.
+        outbound.age_budget_ns = 10_000_000_000;
+        let now = io.private_now().unwrap().saturating_sub(5 * BLOCK_NS);
+        let original = AudioSpan {
+            generation: 1,
+            burst: 1,
+            stream: clock.stream(),
+            born_ns: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(input.write(original, &[0.25; BLOCK]), 0);
+        outbound.step_prepared(&mut io, now).unwrap();
+        assert!(outbound.ready_for_private_input());
+        assert_eq!(outbound.statistics.snapshot().accepted, 1);
+        let idle = outbound.unkey_ns.unwrap();
+        let sent_end = outbound.last_private_end.unwrap();
+
+        // Successive station spans select the same clock without retiring the live tail.
+        outbound.private_stream(Some(&clock)).unwrap();
+        assert_eq!(outbound.unkey_ns, Some(idle));
+        assert_eq!(outbound.last_private_end, Some(sent_end));
+        assert_eq!(outbound.anchor.as_ref().unwrap().stream, original.stream);
+        assert!(!outbound.private_idle());
+
+        for block in [1, 2] {
+            let old = AudioSpan {
+                source_start: (block * BLOCK) as u64,
+                born_ns: Some(idle + block as u64 * BLOCK_NS),
+                ..original
+            };
+            assert_eq!(input.write(old, &[0.5; BLOCK]), 0);
+        }
+        clock.restart();
+        assert_eq!(
+            outbound.step_prepared(&mut io, idle).unwrap(),
+            Some(idle + 2 * BLOCK_NS)
+        );
+        assert_eq!(outbound.unkey_ns, None);
+        assert_eq!(
+            outbound.statistics.snapshot().expired_native_samples,
+            BLOCK as u64
+        );
+        let losses = outbound.private_losses();
+        assert!(losses > 0);
+
+        assert_eq!(outbound.step_prepared(&mut io, idle).unwrap(), None);
+        assert_eq!(
+            outbound.statistics.snapshot().expired_native_samples,
+            (2 * BLOCK) as u64
+        );
+        assert_eq!(outbound.private_losses(), losses + 1);
+        assert_eq!(provider.lock().unwrap().prepared.len(), 1);
+
+        let fresh = AudioSpan {
+            source_start: (3 * BLOCK) as u64,
+            stream: clock.stream(),
+            born_ns: Some(idle + 3 * BLOCK_NS),
+            ..original
+        };
+        assert_eq!(input.write(fresh, &[0.75; BLOCK]), 0);
+        let resumed_at = idle + 3 * BLOCK_NS;
+        let call_ms = ((resumed_at - now) / 1_000_000) as u32;
+        assert!(call_ms > sent_end);
+        provider.lock().unwrap().call_elapsed = call_ms;
+        outbound.step_prepared(&mut io, resumed_at).unwrap();
+        assert_eq!(outbound.statistics.snapshot().accepted, 2);
+        let provider = provider.lock().unwrap();
+        assert_eq!(provider.prepared.len(), 2);
+        assert_eq!(provider.prepared[1].1, call_ms);
+        assert!(provider.prepared[1].0.iter().any(|&sample| sample > 64));
+    }
+
+    #[test]
+    fn pcm_playout_discards_a_queued_station_block_when_a_call_takes_the_route_and_unkeys_once() {
+        use rpt_advanced_core::link::MediaIsolation;
+        let (mut io, provider) = peer_with_egress(48_000, false, false);
+        let (mut input, queue) = LinkAudioQueue::new(BLOCK * 2, 2).unwrap().into_endpoints();
+        let isolation = Arc::new(MediaIsolation::default());
+        let mut outbound = Outbound::new(48_000, queue).unwrap();
+        outbound.bind_media_isolation(Arc::clone(&isolation));
+
+        assert_eq!(input.write(AudioSpan::default(), &[0.25; BLOCK]), 0);
+        outbound.step(&mut io, 0).unwrap();
+        assert_eq!(provider.lock().unwrap().audio, [0.25; BLOCK]);
+
+        let next = AudioSpan {
+            source_start: BLOCK as u64,
+            ..AudioSpan::default()
+        };
+        assert_eq!(input.write(next, &[0.75; BLOCK]), 0);
+        // The PCM turn has selected the old epoch, but the call takes the route
+        // before that block can be written to the peer.
+        let call = isolation.hold().unwrap();
+        outbound.pcm_step(&mut io, 20).unwrap();
+        assert_eq!(provider.lock().unwrap().writes, [BLOCK]);
+        assert!(outbound.queue.peek_span().is_none());
+
+        outbound.step(&mut io, 20).unwrap();
+        drop(call);
+        outbound.step(&mut io, 40).unwrap();
+        let provider = provider.lock().unwrap();
+        assert_eq!(provider.writes, [BLOCK, 0]);
+        assert_eq!(provider.audio, [0.25; BLOCK]);
     }
 
     #[test]

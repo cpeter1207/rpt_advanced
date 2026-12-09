@@ -42,3 +42,13 @@ default-features = false
 
 [dependencies.turn-client-proto]
 version = "0.8.0"
+
+[dev-dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["ring"]
+
+[dev-dependencies.tracing]
+version = "0.1"
+default-features = false
+features = ["std"]

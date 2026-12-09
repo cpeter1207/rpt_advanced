@@ -37,6 +37,34 @@ fn receipt(boot: &str, request: &str, phase: Phase, time: u64) -> Value {
 }
 
 #[test]
+fn host_operations_distinguish_lock_contention_from_storage_failure() {
+    let (root, files) = Store::new();
+    let headers = HeaderMap::new();
+    let target = format!("/review/v1/operations/{BOOT}/{REQUEST}/");
+    let request = OperationInput {
+        actor: HOST_RELOAD,
+        connection: None,
+        method: Method::PUT,
+        headers: &headers,
+        target: &target,
+        body: br#"{"configuration":{"submitted":true,"action":{"action":"reload_configuration"}}}"#,
+    };
+
+    let competing_edit = files.try_edit().unwrap();
+    assert!(matches!(request.try_edit(&files), Err(Fault::Conflict)));
+    drop(competing_edit);
+    assert!(request.try_edit(&files).is_ok());
+
+    let lock = root.0.join("edit.lock");
+    let unavailable = root.0.join("held-edit-lock");
+    fs::rename(&lock, &unavailable).unwrap();
+    let fault = request.try_edit(&files).err();
+    fs::rename(&unavailable, &lock).unwrap();
+    assert_eq!(fault, Some(Fault::Storage));
+    assert!(request.try_edit(&files).is_ok());
+}
+
+#[test]
 fn historic_submissions_never_replay_and_history_bounds_preserve_current_requests() {
     let (_root, store) = Store::new();
     let guard = store.try_edit().unwrap();
@@ -73,6 +101,31 @@ fn historic_submissions_never_replay_and_history_bounds_preserve_current_request
     let reopened = Ledger::read(&guard, boot).unwrap();
     assert_eq!(reopened.rows.len(), ledger.rows.len());
     assert!(reopened.rows[&(past, target)].phase == Phase::Indeterminate);
+}
+
+#[test]
+fn a_late_receipt_publication_wins_over_a_cold_snapshot_read() {
+    let (_root, files) = Store::new();
+    let boot = BOOT.parse().unwrap();
+    let snapshot = RwLock::new(None);
+    // The reader misses the cache before a writer publishes a receipt.
+    assert!(snapshot.read().unwrap().is_none());
+    let published = {
+        let guard = files.try_edit().unwrap();
+        let row = receipt(BOOT, REQUEST, Phase::Draft, now().unwrap());
+        let bytes = serde_json::to_vec(&json!({"format_version":2,"requests":[row]})).unwrap();
+        guard.replace_operations(None, &bytes, MAX_BYTES).unwrap();
+        let ledger = Arc::new(Ledger::read(&guard, boot).unwrap());
+        *snapshot.write().unwrap() = Some(Arc::clone(&ledger));
+        ledger
+    };
+    let recovered = Ledger::recover_snapshot(&files, boot, &snapshot).unwrap();
+    assert!(Arc::ptr_eq(&recovered, &published));
+    assert!(
+        recovered
+            .rows
+            .contains_key(&(boot, REQUEST.parse().unwrap()))
+    );
 }
 
 #[test]
@@ -122,6 +175,110 @@ fn ledger_rejects_inconsistent_stored_receipts_and_query_results() {
     }
     replace(vec![row.clone(), row]);
     assert!(Ledger::read(&guard, boot).err() == Some(Fault::Storage));
+}
+
+#[test]
+fn current_boot_summary_without_its_volatile_operands_cannot_be_used_for_an_edit() {
+    use crate::configuration_transaction::tests::{
+        RuntimeFixture, with_confirmed_management_store,
+    };
+
+    with_confirmed_management_store(|store| {
+        let app = Coordinator::new(
+            store,
+            KeyId::new("example").unwrap(),
+            "/review/v1",
+            Arc::new(RuntimeFixture::default()),
+        )
+        .unwrap();
+        let boot = app.boot.to_string();
+        let guard = app.backend.store.files.try_edit().unwrap();
+        let mut row = receipt(&boot, REQUEST, Phase::Draft, now().unwrap());
+        row["protected"] = json!(2);
+        row["configuration"]["action"] = json!({"action":"execute_dtmf"});
+        let bytes = serde_json::to_vec(&json!({"format_version":2,"requests":[row]})).unwrap();
+        guard.replace_operations(None, &bytes, MAX_BYTES).unwrap();
+
+        let readback = Ledger::read(&guard, app.boot).unwrap();
+        let saved = &readback.rows[&(app.boot, REQUEST.parse().unwrap())];
+        assert_eq!(saved.protected, 2);
+        assert_eq!(saved.operands.mask(), 0);
+        assert!(matches!(
+            app.backend.read_ledger(&guard),
+            Err(Fault::Storage)
+        ));
+        assert_eq!(guard.read_operations(MAX_BYTES).unwrap().unwrap(), bytes);
+    });
+}
+
+#[test]
+fn blocked_finalization_keeps_unknown_receipts_absent_and_marks_frozen_receipts() {
+    use crate::configuration_transaction::tests::{
+        RuntimeFixture, with_confirmed_management_store,
+    };
+
+    with_confirmed_management_store(|store| {
+        let app = Coordinator::new(
+            store,
+            KeyId::new("example").unwrap(),
+            "/review/v1",
+            Arc::new(RuntimeFixture::default()),
+        )
+        .unwrap();
+        let files = &app.backend.store.files;
+        let guard = files.try_edit().unwrap();
+        let boot = app.boot.to_string();
+        let time = now().unwrap();
+        let bytes = serde_json::to_vec(&json!({"format_version":2,"requests":[
+            receipt(&boot, REQUEST, Phase::Frozen, time),
+            receipt(&boot, TARGET, Phase::Draft, time)
+        ]}))
+        .unwrap();
+        guard.replace_operations(None, &bytes, MAX_BYTES).unwrap();
+        let readback = Arc::new(Ledger::read(&guard, app.boot).unwrap());
+        *app.backend.ledger.write().unwrap() = Some(Arc::clone(&readback));
+
+        assert!(matches!(files.try_edit(), Err(CaptureError::Busy)));
+        let request = REQUEST.parse().unwrap();
+        let unrelated = TARGET.parse().unwrap();
+        let missing = PAST.parse().unwrap();
+        let reject = |id| {
+            assert_eq!(
+                app.backend.finish_operation(
+                    (app.boot, id),
+                    Phase::Completed,
+                    BTreeMap::from([(unrelated, "admitted")]),
+                    BTreeMap::new(),
+                ),
+                Err(Fault::DurabilityUnknown)
+            );
+            assert_eq!(guard.read_operations(MAX_BYTES).unwrap().unwrap(), bytes);
+            app.backend.operation_snapshot().unwrap()
+        };
+        let unchanged = reject(missing);
+        assert_eq!(
+            unchanged.index(&app.api, app.boot),
+            readback.index(&app.api, app.boot)
+        );
+        assert_eq!(
+            unchanged.document(&app.api, app.boot, missing),
+            Err(Fault::Missing)
+        );
+
+        let uncertain = reject(request);
+        let original = readback.document(&app.api, app.boot, request).unwrap();
+        assert_eq!(original["receipt"]["state"], "submitted");
+        let mut expected = original;
+        expected["receipt"]["state"] = json!("indeterminate");
+        assert_eq!(
+            uncertain.document(&app.api, app.boot, request).unwrap(),
+            expected
+        );
+        assert_eq!(
+            uncertain.document(&app.api, app.boot, unrelated),
+            readback.document(&app.api, app.boot, unrelated)
+        );
+    });
 }
 
 #[test]

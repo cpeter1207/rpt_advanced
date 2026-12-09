@@ -165,6 +165,96 @@ fn material(bytes: &[u8]) -> SecretBytes {
     SecretBytes::new(bytes.to_vec())
 }
 
+fn book_candidate(
+    book: &mut Book,
+    access: Access<'_>,
+    key: WorkKey,
+    sequence: usize,
+    contents: Option<SecretBytes>,
+) -> Result<Option<CandidateWork>, Fault> {
+    let mut submitted = None;
+    book.candidate(access, key, sequence, contents, |work| {
+        submitted = Some(work);
+        Ok(true)
+    })?;
+    Ok(submitted)
+}
+
+fn check_browser_candidate_capacity(
+    book: &mut Book,
+    access: Access<'_>,
+    key: WorkKey,
+    approval: Approval,
+) {
+    let candidate = |sequence: usize| {
+        let port = 50_000 + sequence;
+        material(format!("candidate:1 1 UDP 2130706431 127.0.0.1 {port} typ host").as_bytes())
+    };
+    for sequence in 0..MAX_CANDIDATES {
+        let work = book_candidate(book, access, key, sequence, Some(candidate(sequence)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(work.key.sequence, sequence);
+        book.acknowledge_candidate(work.key, access.active, access.now)
+            .unwrap();
+    }
+
+    // The terminal marker needs a new slot. Replaying the last accepted entry does not.
+    assert!(matches!(
+        book_candidate(book, access, key, MAX_CANDIDATES, None),
+        Err(Fault::TooLarge)
+    ));
+    let last = MAX_CANDIDATES - 1;
+    assert!(
+        book_candidate(book, access, key, last, Some(candidate(last)))
+            .unwrap()
+            .is_none()
+    );
+
+    // The station still publishes its own host candidate and terminal marker.
+    let local = b"candidate:1 1 UDP 2130706431 127.0.0.1 51000 typ host";
+    book.local_candidate(key, access.active, access.now, 0, Some(material(local)))
+        .unwrap();
+    book.local_candidate(key, access.active, access.now, 1, None)
+        .unwrap();
+    assert!(
+        matches!(book.local_candidates(access, key).unwrap(), [Some(value), None] if value.expose_bytes() == local)
+    );
+
+    let next = book
+        .restart(access, key, approval, material(b"new offer"))
+        .unwrap()
+        .key;
+    assert_eq!(next.session, key.session);
+    assert_eq!(next.ice_generation, key.ice_generation + 1);
+    assert!(book.local_candidates(access, next).unwrap().is_empty());
+    for sequence in 0..MAX_CANDIDATES {
+        book.local_candidate(
+            next,
+            access.active,
+            access.now,
+            sequence,
+            Some(candidate(sequence)),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        book.local_candidate(next, access.active, access.now, MAX_CANDIDATES, None),
+        Err(Fault::TooLarge)
+    );
+    book.local_candidate(next, access.active, access.now, last, Some(candidate(last)))
+        .unwrap();
+    assert_eq!(
+        book.local_candidates(access, next).unwrap().len(),
+        MAX_CANDIDATES
+    );
+    let end = book_candidate(book, access, next, 0, None)
+        .unwrap()
+        .unwrap();
+    book.acknowledge_candidate(end.key, access.active, access.now)
+        .unwrap();
+}
+
 #[test]
 fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
     let [principal, other] = principals();
@@ -202,6 +292,19 @@ fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
         .err(),
         Some(Fault::Forbidden)
     );
+    assert!(matches!(
+        book.offer(
+            first,
+            port,
+            Direction::ReceiveOnly,
+            Approval {
+                until: now,
+                ..receive
+            },
+            material(b"offer")
+        ),
+        Err(Fault::Forbidden)
+    ));
     let offer_receive = |book: &mut Book| {
         book.offer(
             first,
@@ -212,8 +315,69 @@ fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
         )
         .unwrap()
     };
+    let mut gathering = Book::default();
+    let gathered = offer_receive(&mut gathering).key;
+    check_browser_candidate_capacity(&mut gathering, first, gathered, receive);
+
+    // A reload can close the station gate while retaining the same port, revision and owner.
+    let interrupted = offer_receive(&mut book).key;
+    let collision = crate::management::graph::with_next_test_id(interrupted.session, || {
+        book.offer(
+            second,
+            port,
+            Direction::ReceiveOnly,
+            receive,
+            material(b"offer"),
+        )
+    });
+    assert!(matches!(collision, Err(Fault::Unavailable)));
+    assert!(matches!(
+        book.state(first, interrupted),
+        Ok(State::Pending(None))
+    ));
+    let paused = Observed {
+        status_ready: false,
+        ..active.clone()
+    };
+    assert!(matches!(
+        book.offer(
+            Access {
+                active: &paused,
+                ..first
+            },
+            port,
+            Direction::ReceiveOnly,
+            receive,
+            material(b"offer")
+        ),
+        Err(Fault::Unavailable)
+    ));
+    let mut withdrawals = Vec::new();
+    book.sweep(&paused, now, |key| withdrawals.push(key));
+    // Answers and local trickle receipts may already be in flight when control resumes.
+    assert_eq!(
+        book.answer_ready(interrupted, &active, now, material(b"v=0\r\n")),
+        Err(Fault::Gone)
+    );
+    assert_eq!(
+        book.local_candidate(interrupted, &active, now, 0, None),
+        Err(Fault::Gone)
+    );
+    book.sweep(&active, now, |key| withdrawals.push(key));
+    assert_eq!(withdrawals, [interrupted]);
+    let state = book.state(first, interrupted).unwrap();
+    let api = crate::management::Api::with_webrtc("/api/v1", true).unwrap();
+    let closed = serde_json::to_value(
+        hal::session_document(&api, fresh().unwrap(), interrupted, state).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(closed["phase"], "closed");
+    assert!(closed.get("answer").is_none());
+    assert!(closed["_links"].get("rpt:webrtc-candidates").is_none());
+
     let offer = offer_receive(&mut book);
     let key = offer.key;
+    assert_ne!(key.session, interrupted.session);
     assert_eq!(offer.direction, Direction::ReceiveOnly);
     assert_eq!(offer.sdp.expose_bytes(), b"offer");
     assert!(matches!(book.state(first, key), Ok(State::Pending(None))));
@@ -230,7 +394,8 @@ fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
     ));
 
     assert_eq!(
-        book.candidate(
+        book_candidate(
+            &mut book,
             first,
             key,
             0,
@@ -239,8 +404,16 @@ fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
         .err(),
         Some(Fault::TooLarge)
     );
-    let candidate = book
-        .candidate(first, key, 0, Some(material(b"candidate-a")))
+    let wrong_port = WorkKey {
+        port: fresh().unwrap(),
+        ..key
+    };
+    assert_eq!(
+        book.answer_ready(wrong_port, &active, now, material(b"answer")),
+        Err(Fault::Forbidden)
+    );
+    assert!(matches!(book.state(first, key), Ok(State::Pending(None))));
+    let candidate = book_candidate(&mut book, first, key, 0, Some(material(b"candidate-a")))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -248,23 +421,24 @@ fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
         b"candidate-a"
     );
     assert!(
-        book.candidate(first, key, 0, Some(material(b"candidate-a")))
+        book_candidate(&mut book, first, key, 0, Some(material(b"candidate-a")))
             .unwrap()
             .is_none()
     );
     assert_eq!(
-        book.candidate(first, key, 0, Some(material(b"different")))
-            .err(),
+        book_candidate(&mut book, first, key, 0, Some(material(b"different"))).err(),
         Some(Fault::Conflict)
     );
     assert_eq!(
-        book.candidate(first, key, 2, None).err(),
+        book_candidate(&mut book, first, key, 2, None).err(),
         Some(Fault::Conflict)
     );
-    let end = book.candidate(first, key, 1, None).unwrap().unwrap();
+    let end = book_candidate(&mut book, first, key, 1, None)
+        .unwrap()
+        .unwrap();
     assert!(end.contents.is_none());
     assert_eq!(
-        book.candidate(first, key, 2, None).err(),
+        book_candidate(&mut book, first, key, 2, None).err(),
         Some(Fault::Conflict)
     );
     assert_eq!(
@@ -278,12 +452,54 @@ fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
     book.acknowledge_candidate(end.key, &active, now).unwrap();
 
     assert_eq!(book.activate(key, &active, now), Err(Fault::Conflict));
-    book.answer_ready(key, &active, now, material(b"answer"))
-        .unwrap();
+    assert_eq!(
+        book.acknowledge_candidate(
+            CandidateKey {
+                offer: key,
+                sequence: 2
+            },
+            &active,
+            now
+        ),
+        Err(Fault::Conflict)
+    );
+    assert_eq!(
+        book.local_candidate(key, &active, now, 1, None),
+        Err(Fault::Conflict)
+    );
+    assert!(book.local_candidates(first, key).unwrap().is_empty());
+    // Replaying the station's complete trickle list publishes each entry once.
+    let local = b"candidate:1 1 UDP 2130706431 127.0.0.1 50000 typ host";
+    for _ in 0..2 {
+        book.local_candidate(key, &active, now, 0, Some(material(local)))
+            .unwrap();
+        book.local_candidate(key, &active, now, 1, None).unwrap();
+        book.answer_ready(key, &active, now, material(b"answer"))
+            .unwrap();
+    }
+    assert_eq!(
+        book.local_candidate(key, &active, now, 2, Some(material(local))),
+        Err(Fault::Conflict)
+    );
+    assert_eq!(
+        book.answer_ready(key, &active, now, material(b"different answer")),
+        Err(Fault::Conflict)
+    );
+    assert!(matches!(
+        book.local_candidates(first, key).unwrap(),
+        [Some(candidate), None] if candidate.expose_bytes() == local
+    ));
     assert!(matches!(
         book.state(first, key),
         Ok(State::Pending(Some(sdp))) if sdp.expose_bytes() == b"answer"
     ));
+    book.activate(key, &active, now).unwrap();
+    book.answer_ready(key, &active, now, material(b"answer"))
+        .unwrap();
+    assert_eq!(
+        book.answer_ready(key, &active, now, material(b"different answer")),
+        Err(Fault::Conflict)
+    );
     book.activate(key, &active, now).unwrap();
     assert!(
         matches!(book.state(first, key), Ok(State::Active(sdp)) if sdp.expose_bytes() == b"answer")
@@ -303,6 +519,11 @@ fn webrtc_session_work_binds_browser_port_runtime_and_ice_generation() {
         .unwrap();
     assert_eq!(renewed.key.session, key.session);
     assert!(renewed.key.ice_generation > key.ice_generation);
+    assert!(
+        book.local_candidates(first, renewed.key)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         book.current_key(first, port, key.session)
             .unwrap()
@@ -492,6 +713,7 @@ fn webrtc_hal_keeps_wire_state_typed_and_unregistered() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dispatch {
+    StationCheck,
     Offer,
     Candidate,
     Restart,
@@ -502,6 +724,7 @@ enum Dispatch {
 struct AsyncFixture {
     receipts: std::collections::VecDeque<Receipt>,
     submissions: usize,
+    candidate_full: bool,
     offers: Vec<WorkKey>,
     offered_directions: Vec<Direction>,
     renewed: Vec<WorkKey>,
@@ -531,6 +754,7 @@ impl Transport for FixtureTransport {
         now: Instant,
     ) -> Result<Approval, Fault> {
         assert_eq!((revision, station_generation), ("active", 41));
+        self.0.lock().unwrap().dispatch(Dispatch::StationCheck)?;
         Ok(Approval {
             direction,
             until: now + Duration::from_secs(20),
@@ -579,15 +803,18 @@ impl Transport for FixtureTransport {
         self.offer(work, "active", 41, until)
     }
 
-    fn candidate(&mut self, work: CandidateWork) -> Result<(), Fault> {
+    fn candidate(&mut self, work: CandidateWork) -> Result<bool, Fault> {
         assert_eq!(work.contents.unwrap().expose_bytes(), b"candidate:remote");
         let mut fixture = self.0.lock().unwrap();
         fixture.submissions += 1;
         fixture.dispatch(Dispatch::Candidate)?;
+        if std::mem::take(&mut fixture.candidate_full) {
+            return Ok(false);
+        }
         fixture
             .receipts
             .push_back(Receipt::CandidateAccepted(work.key));
-        Ok(())
+        Ok(true)
     }
 
     fn renew(&mut self, key: WorkKey, _: Instant) -> Result<(), Fault> {
@@ -659,7 +886,22 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
     let alice = Some(("first-browser", "first-browser"));
     let bob = Some(("second-browser", "second-browser"));
     call(None, "GET", &collection, None, StatusCode::FORBIDDEN);
+    call(
+        alice,
+        "GET",
+        &format!("{collection}?ice_generation=1"),
+        None,
+        StatusCode::BAD_REQUEST,
+    );
     call(alice, "GET", &collection, None, StatusCode::OK);
+    call(
+        alice,
+        "DELETE",
+        &collection,
+        None,
+        StatusCode::METHOD_NOT_ALLOWED,
+    );
+    assert!(fixture.lock().unwrap().offers.is_empty());
     let offered = call(
         alice,
         "POST",
@@ -677,23 +919,61 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
     let ready = call(alice, "GET", session, None, StatusCode::OK);
     assert_eq!(ready["answer"], "v=0\r\n");
     assert_eq!(ready["phase"], "pending");
+    call(
+        alice,
+        "POST",
+        session,
+        Some("{}"),
+        StatusCode::METHOD_NOT_ALLOWED,
+    );
+    assert_eq!(call(alice, "GET", session, None, StatusCode::OK), ready);
     let page = call(alice, "GET", candidates, None, StatusCode::OK);
     assert_eq!(page["candidates"][0]["candidate"], "candidate:local");
     assert!(page["candidates"][1]["candidate"].is_null());
     let ice = Some(r#"{"ice_generation":"1","sequence":0,"candidate":"candidate:remote"}"#);
+    fixture.lock().unwrap().candidate_full = true;
+    call(
+        alice,
+        "POST",
+        candidates,
+        ice,
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    assert_eq!(
+        call(alice, "GET", session, None, StatusCode::OK)["phase"],
+        "pending"
+    );
+    assert!(fixture.lock().unwrap().closed.is_empty());
     for _ in 0..2 {
         call(alice, "POST", candidates, ice, StatusCode::OK);
     }
     {
         let mut provider = fixture.lock().unwrap();
-        assert_eq!(provider.submissions, 1);
+        assert_eq!(provider.submissions, 2);
         let current = provider.offers[0];
         provider.receipts.push_back(Receipt::Attached(current));
     }
-    assert_eq!(
-        call(alice, "GET", session, None, StatusCode::OK)["phase"],
-        "active"
-    );
+    let active = call(alice, "GET", session, None, StatusCode::OK);
+    assert_eq!(active["phase"], "active");
+    for body in [
+        r#"[{"action":"renew","ice_generation":"1"}]"#,
+        r#"{"action":"restart","ice_generation":"1","answer":"v=0"}"#,
+    ] {
+        call(
+            alice,
+            "PUT",
+            session,
+            Some(body),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+        assert_eq!(call(alice, "GET", session, None, StatusCode::OK), active);
+    }
+    {
+        let provider = fixture.lock().unwrap();
+        assert!(provider.renewed.is_empty());
+        assert!(provider.restarted.is_empty());
+        assert!(provider.closed.is_empty());
+    }
     call(
         alice,
         "PUT",
@@ -749,7 +1029,12 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
         );
     }
 
-    for rejected in [Dispatch::Candidate, Dispatch::Restart, Dispatch::Renew] {
+    for rejected in [
+        Dispatch::Candidate,
+        Dispatch::Restart,
+        Dispatch::StationCheck,
+        Dispatch::Renew,
+    ] {
         let opened = call(alice, "POST", &collection, offer, StatusCode::CREATED);
         let session = opened["_links"]["self"]["href"].as_str().unwrap();
         let (key, closed_before) = {
@@ -770,7 +1055,7 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
                 session,
                 Some(r#"{"action":"restart","ice_generation":"1","offer":"v=0"}"#),
             ),
-            Dispatch::Renew => (
+            Dispatch::StationCheck | Dispatch::Renew => (
                 "PUT",
                 session,
                 Some(r#"{"action":"renew","ice_generation":"1"}"#),
@@ -778,6 +1063,13 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
             Dispatch::Offer => unreachable!("initial offer refusal handled separately"),
         };
         call(alice, method, path, body, StatusCode::SERVICE_UNAVAILABLE);
+        if rejected == Dispatch::StationCheck {
+            // The native owner can withdraw after the HAL cut. Its last attachment
+            // observation must not reopen the session or forward the renewal.
+            let mut provider = fixture.lock().unwrap();
+            assert!(!provider.renewed.contains(&key));
+            provider.receipts.push_back(Receipt::Attached(key));
+        }
         assert_eq!(
             call(alice, "GET", session, None, StatusCode::OK)["phase"],
             "closed",
@@ -794,10 +1086,66 @@ fn webrtc_hal_routes_isolate_browsers_and_drive_exact_async_work() {
             assert_eq!(closed, [key], "{rejected:?}");
         }
     }
+
+    // A browser keeps its session link while the station coordinator restarts.
+    drop(signaling);
+    let next_boot = fresh().unwrap();
+    let next_provider = std::sync::Arc::new(std::sync::Mutex::new(AsyncFixture::default()));
+    let mut restarted =
+        Signaling::new(next_boot, Box::new(FixtureTransport(next_provider.clone())));
+    let starting = Observed::default();
+    let port_url = collection.as_str();
+    for (path, body, station, present, status) in [
+        (session, None, &starting, false, StatusCode::GONE),
+        (port_url, None, &starting, false, StatusCode::NOT_FOUND),
+        (
+            port_url,
+            offer,
+            &starting,
+            true,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (port_url, offer, &live, true, StatusCode::CREATED),
+    ] {
+        let method = if body.is_some() { "POST" } else { "GET" };
+        browser.request(alice, method, path, body, |request| {
+            let (route, params) = api.lookup(request.target.path()).unwrap();
+            let reply = restarted
+                .request(&request, route, params, &api, station, present)
+                .unwrap_or_else(|fault| {
+                    Response::builder()
+                        .status(fault.wire().0)
+                        .body(Vec::new())
+                        .unwrap()
+                });
+            assert_eq!(reply.status(), status);
+            if status == StatusCode::CREATED {
+                let key = next_provider.lock().unwrap().offers[0];
+                assert_eq!(
+                    reply.headers()["location"].to_str().unwrap(),
+                    hal::session_location(&api, next_boot, key)
+                );
+            }
+            request.respond(reply);
+        });
+    }
+    assert_eq!(
+        next_provider.lock().unwrap().offered_directions,
+        [Direction::ReceiveOnly]
+    );
 }
 
 #[test]
 fn webrtc_requires_the_port_grant_for_each_media_direction() {
+    check_webrtc_port_grants(false);
+}
+
+#[test]
+fn webrtc_keeps_a_session_when_revalidating_an_unchanged_port_grant() {
+    check_webrtc_port_grants(true);
+}
+
+fn check_webrtc_port_grants(retain_listener: bool) {
     use crate::management::{
         Api, StatusCode,
         access::{Access as AccountAccess, AccessProvisioning},
@@ -825,7 +1173,7 @@ fn webrtc_requires_the_port_grant_for_each_media_direction() {
     .unwrap();
     let replies = [
         ("listener", listener, Some(port), false),
-        ("listener", listener, None, false),
+        ("listener", listener, retain_listener.then_some(port), false),
         ("listener", listener, Some(port), false),
         ("operator", fresh().unwrap(), Some(port), true),
         ("other", fresh().unwrap(), Some(other_port), false),
@@ -901,12 +1249,13 @@ fn webrtc_requires_the_port_grant_for_each_media_direction() {
     let collection = format!("/api/v1/webrtc/ports/{port}/sessions/");
     let listen = Some(r#"{"direction":"receive_only","offer":"v=0"}"#);
     let transmit = Some(r#"{"direction":"transceive","offer":"v=0"}"#);
-    // Initial offer approval succeeded, then the first revalidation observed the removed grant.
+    // The first sweep revalidates the granted offer before the next request.
     let admitted = request("listener", "POST", &collection, listen, StatusCode::CREATED);
     let url = admitted["_links"]["self"]["href"].as_str().unwrap();
+    let phase = if retain_listener { "pending" } else { "closed" };
     assert_eq!(
         request("listener", "GET", url, None, StatusCode::OK)["phase"],
-        "closed"
+        phase
     );
     request(
         "listener",
@@ -930,5 +1279,9 @@ fn webrtc_requires_the_port_grant_for_each_media_direction() {
         provider.offered_directions,
         [Direction::ReceiveOnly, Direction::Transceive]
     );
-    assert_eq!(provider.closed, provider.offers[..1]);
+    if retain_listener {
+        assert!(provider.closed.is_empty());
+    } else {
+        assert_eq!(provider.closed, provider.offers[..1]);
+    }
 }

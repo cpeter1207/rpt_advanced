@@ -227,6 +227,154 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_caller_tone_uses_only_the_negotiated_digit_source_across_a_media_gap() {
+        let tone = crate::link::session::tests::five_tone(640);
+        for mode in [PhoneDigits::InBand, PhoneDigits::Events] {
+            let (queue, mut pending) = rtrb::RingBuffer::new(1);
+            let released = Arc::new(AtomicU64::new(0));
+            let mut receive = Receive::new(8000, mode, queue, Arc::clone(&released)).unwrap();
+            for (i, pcm) in tone.chunks_exact(64).enumerate() {
+                let received = i as u64 * 8;
+                let audio = Input::Audio {
+                    start: i as u64 * 64,
+                    pcm,
+                    born_ns: None,
+                    concealed: false,
+                };
+                assert_eq!(
+                    receive.input(audio, None, received * 1_000_000, 0, received),
+                    Ok(64)
+                );
+            }
+            assert!(receive.ingress.muted());
+            receive.settle(None);
+            assert!(receive.ingress.muted(), "the pending tone must stay muted");
+            let gap = |start| Input::Gap { start, count: 160 };
+            assert_eq!(receive.input(gap(640), None, 80_000_000, 0, 80), Ok(160));
+            assert_eq!(
+                receive.input(Input::Digit('5'), None, 81_000_000, 0, 81),
+                Ok(1)
+            );
+
+            // A full digit queue stalls only the route that can emit a digit on a gap.
+            let in_band = mode == PhoneDigits::InBand;
+            assert_eq!(
+                receive.input(gap(800), None, 100_000_000, 0, 100),
+                Ok(if in_band { 0 } else { 160 })
+            );
+            let event = pending.pop().unwrap();
+            assert_eq!(event.symbol, '5');
+            assert_eq!(event.received, if in_band { 80 } else { 81 });
+            assert_eq!(receive.revision(), Some(event.revision));
+            if in_band {
+                assert_eq!(receive.input(gap(800), None, 101_000_000, 0, 101), Ok(160));
+            }
+            assert!(pending.pop().is_err());
+            released.store(event.revision, Ordering::Release);
+            receive.settle(None);
+            assert!(!receive.ingress.muted());
+        }
+    }
+
+    #[test]
+    fn an_exhausted_caller_digit_revision_cannot_publish_a_wrapped_command() {
+        for mode in [PhoneDigits::Events, PhoneDigits::InBand] {
+            let (queue, mut pending) = rtrb::RingBuffer::new(16);
+            let released = Arc::new(AtomicU64::new(u64::MAX));
+            let mut receive = Receive::new(8_000, mode, queue, released).unwrap();
+            receive.revision.set(Some(u64::MAX));
+            let tone = crate::link::session::tests::five_tone(640);
+            let input = if mode == PhoneDigits::InBand {
+                Input::Audio {
+                    start: 0,
+                    pcm: &tone,
+                    born_ns: None,
+                    concealed: false,
+                }
+            } else {
+                Input::Digit('5')
+            };
+            assert_eq!(receive.input(input, None, 0, 0, 0), Err(Error::Allocation));
+            assert_eq!(receive.revision(), None);
+            assert!(pending.pop().is_err());
+            receive.settle(None);
+            assert!(receive.ingress.muted());
+        }
+    }
+
+    fn check_tone_handoff(rate: u32) {
+        // Four complete detector intervals for each tone keep the transition
+        // independent of the caller's 8 ms PCM partitions.
+        let frames = rate * 51 / 1_000;
+        let tone = |row: f32| {
+            (0..frames)
+                .map(|sample| {
+                    let phase = sample as f32 * std::f32::consts::TAU / rate as f32;
+                    0.25 * ((phase * row).sin() + (phase * 1336.0).sin())
+                })
+                .collect::<Vec<_>>()
+        };
+        let (queue, mut pending) = rtrb::RingBuffer::new(16);
+        let released = Arc::new(AtomicU64::new(0));
+        let mut receive =
+            Receive::new(rate, PhoneDigits::InBand, queue, Arc::clone(&released)).unwrap();
+        for (start, row, received, revision) in [(0, 770.0, 0, 1), (frames, 697.0, 51, 3)] {
+            let pcm = tone(row);
+            let input = Input::Audio {
+                start: u64::from(start),
+                pcm: &pcm,
+                born_ns: None,
+                concealed: false,
+            };
+            assert_eq!(
+                receive.input(input, None, received * 1_000_000, 0, received),
+                Ok(pcm.len())
+            );
+            assert_eq!(receive.revision(), Some(revision));
+            assert!(receive.ingress.muted());
+        }
+
+        // Qualifying the second tone completes the first, but the release of
+        // that delivered digit must not unmute the replacement tone's tail.
+        let first = pending.pop().unwrap();
+        assert_eq!((first.symbol, first.revision, first.received), ('5', 2, 51));
+        assert!(pending.pop().is_err());
+        released.store(first.revision, Ordering::Release);
+        receive.settle(None);
+        assert!(receive.ingress.muted());
+
+        let gap = Input::Gap {
+            start: u64::from(2 * frames),
+            count: rate / 50,
+        };
+        assert_eq!(
+            receive.input(gap, None, 102_000_000, 0, 102),
+            Ok((rate / 50) as usize)
+        );
+        let second = pending.pop().unwrap();
+        assert_eq!(
+            (second.symbol, second.revision, second.received),
+            ('2', 4, 102)
+        );
+        assert!(pending.pop().is_err());
+        released.store(second.revision, Ordering::Release);
+        receive.settle(None);
+        assert!(!receive.ingress.muted());
+    }
+
+    #[test]
+    fn contiguous_phone_tone_handoff_keeps_the_replacement_muted_until_completion() {
+        for rate in [8000, 48000] {
+            check_tone_handoff(rate);
+        }
+    }
+
+    #[test]
+    fn negotiated_wideband_pcm_keeps_the_same_phone_tone_handoff() {
+        check_tone_handoff(16_000);
+    }
+
+    #[test]
     fn telephone_events_wait_for_control_credit_and_settle_the_exact_revision() {
         let (queue, mut pending) = rtrb::RingBuffer::new(1);
         let released = Arc::new(AtomicU64::new(0));
@@ -356,6 +504,17 @@ mod tests {
             turn(&mut receive, &mut radio, loss(160), now + 2_000_000),
             80
         );
+        assert!(!keyed(&radio));
+
+        // A native jitter cut compresses the wire timeline. The next original
+        // starts at the same emitted cursor, without a synthetic gap or key.
+        let queued = reader.observe().unwrap().available_samples;
+        let cut = Input::Adaptation {
+            start: 2640,
+            count: 160,
+        };
+        assert_eq!(turn(&mut receive, &mut radio, cut, now + 3_000_000), 1);
+        assert_eq!(reader.observe().unwrap().available_samples, queued);
         assert!(!keyed(&radio));
 
         let next = now + 30_000_000;

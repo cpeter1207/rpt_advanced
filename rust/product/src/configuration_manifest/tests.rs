@@ -273,33 +273,62 @@ fn rejects_wrong_manifest_digest_id_or_revision_before_reading_children() {
     install(&guard, &ImmutableTarget::manifest(OTHER).unwrap(), &wire);
     fs::remove_file(fixture.object(ECHO)).unwrap();
 
+    let mut future: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    future["format_version"] = json!(2);
+    let future_digest = install(
+        &guard,
+        &ImmutableTarget::manifest("future").unwrap(),
+        &serde_json::to_vec(&future).unwrap(),
+    );
     let bad_hash = ContentHash::from_bytes([0; 32]);
-    assert_eq!(
-        load(&guard, &bad_hash, LIMITS).unwrap_err(),
-        PublicLoadError::Read(ReadError::DigestMismatch)
-    );
-    assert_eq!(
-        load_public_manifest(
-            &guard,
-            &OTHER.parse().unwrap(),
-            &REVISION.parse().unwrap(),
+    for (id, revision, hash, expected, message) in [
+        (
+            SELECTED,
+            REVISION,
+            &bad_hash,
+            PublicLoadError::Read(ReadError::DigestMismatch),
+            "immutable artifact digest mismatch",
+        ),
+        (
+            OTHER,
+            REVISION,
             &digest,
-            LIMITS
-        )
-        .unwrap_err(),
-        PublicLoadError::ManifestIdMismatch,
-    );
-    assert_eq!(
-        load_public_manifest(
-            &guard,
-            &SELECTED.parse().unwrap(),
-            &"different".parse().unwrap(),
+            PublicLoadError::ManifestIdMismatch,
+            "selected public manifest ID mismatch",
+        ),
+        (
+            SELECTED,
+            "different",
             &digest,
-            LIMITS
+            PublicLoadError::RevisionMismatch,
+            "selected public manifest revision mismatch",
+        ),
+        (
+            "future",
+            REVISION,
+            &future_digest,
+            PublicLoadError::Manifest(ManifestError::UnsupportedFormat),
+            "unsupported public manifest format",
+        ),
+        (
+            SELECTED,
+            REVISION,
+            &digest,
+            PublicLoadError::Read(ReadError::Store(CaptureError::Missing)),
+            "required working-file entry is missing",
+        ),
+    ] {
+        let error = load_public_manifest(
+            &guard,
+            &id.parse().unwrap(),
+            &revision.parse().unwrap(),
+            hash,
+            LIMITS,
         )
-        .unwrap_err(),
-        PublicLoadError::RevisionMismatch,
-    );
+        .unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(error.to_string(), message);
+    }
 }
 
 #[test]
@@ -337,13 +366,20 @@ fn matching_object_hash_does_not_override_envelope_identity() {
     let guard = store.try_edit().unwrap();
     let alternate = ECHO_BODY.replace(ECHO, PORT);
     let (_, digest) = install_fixture(&guard, &alternate);
-    assert_eq!(
-        load(&guard, &digest, LIMITS).unwrap_err(),
-        PublicLoadError::InvalidEnvelope
-    );
+    let error = load(&guard, &digest, LIMITS).unwrap_err();
+    assert_eq!(error, PublicLoadError::InvalidEnvelope);
+    assert_eq!(error.to_string(), "invalid public object envelope");
     assert_eq!(
         fs::read(fixture.object(ECHO)).unwrap(),
         alternate.as_bytes()
+    );
+}
+
+#[test]
+fn invalid_derived_target_diagnostic_does_not_contain_a_path() {
+    assert_eq!(
+        PublicLoadError::InvalidTarget.to_string(),
+        "invalid derived public artifact target"
     );
 }
 

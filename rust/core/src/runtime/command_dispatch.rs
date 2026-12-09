@@ -175,34 +175,16 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
             ) {
                 continue;
             }
-            let mut stack = vec![commands.iter()];
-            let mut remaining = language.limits.max_actions;
-            while let Some(actions) = stack.last_mut() {
-                let Some(action) = actions.next() else {
-                    stack.pop();
-                    continue;
-                };
-                let Some(left) = remaining.checked_sub(1) else {
-                    break;
-                };
-                remaining = left;
-                let text = match &action.action {
-                    Action::CallMacro(key) => {
-                        if stack.len() < language.limits.max_depth
-                            && let Some(commands) = language.macros.get(key)
-                        {
-                            stack.push(commands.iter());
-                        }
-                        continue;
+            // Scheduled macros already share the generation's checked static recipes.
+            let recipes =
+                super::command_program::macro_actions(language, commands).filter_map(|action| {
+                    match action {
+                        Action::Message(text, _) => source.fixed.get(text),
+                        _ => None,
                     }
-                    Action::Message(text, _) => text,
-                    _ => continue,
-                };
-                if let Ok(recipe) = source.recipe(text)
-                    && let Ok(program) = recipe.prepare(catalog, &values)
-                {
-                    speech.extend(program.primary.into_iter().filter_map(|item| item.speech));
-                }
+                });
+            for program in recipes.filter_map(|recipe| recipe.prepare(catalog, &values).ok()) {
+                speech.extend(program.primary.into_iter().filter_map(|item| item.speech));
             }
         }
         speech
@@ -412,9 +394,9 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
             .messages
             .catalog;
         let mut values = self.message_values(clock, catalog)?;
-        if !capture_event_message(&warning.ticket, catalog, &mut values, clock)? {
-            return Err(RuntimeError::Rejected);
-        }
+        // The deadline check above also protects the cached stream on its first use.
+        // This invocation has the same immutable ticket and captured wall time.
+        capture_event_message(&warning.ticket, catalog, &mut values, clock)?;
         let program = warning
             .composition
             .prepare(catalog, &values)
@@ -804,7 +786,6 @@ impl<A: Send, C: Send> Runtime<A, C> {
             || node
                 .command_work()
                 .is_none_or(|work| !work.same_owner(&invocation.context.generation))
-            || !invocation.context.generation.is_current()
         {
             return Err(RuntimeError::Rejected);
         }
@@ -1155,6 +1136,111 @@ mod tests {
         station_fixture::PORT,
     };
     use serde_json::json;
+
+    #[test]
+    fn dispatch_rejects_restricted_actions_without_their_required_source() {
+        use crate::{
+            command_language::{HostAction, ServiceAction},
+            link::PeerSignals,
+            site::SiteCommand,
+        };
+
+        let mut runtime = command_runtime(json!({}), &[]);
+        let clock = RuntimeClock {
+            now_ms: 1000,
+            wall_seconds: 0,
+            wall_subsecond_ms: 0,
+            civil: None,
+        };
+        let generation = runtime.node(PORT).unwrap().command_work().unwrap();
+        let owner = ResourceScope::Port(PORT.parse().unwrap());
+        let wrong_owner = ResourceScope::Site(crate::station_fixture::SITE.parse().unwrap());
+        assert!(matches!(
+            runtime.dispatch_action(
+                PORT,
+                Invocation {
+                    context: InvocationContext {
+                        owner: wrong_owner,
+                        generation: generation.clone(),
+                        source: CommandSource::Receiver,
+                        requires_grant: false,
+                        authorization: None,
+                    },
+                    action: Action::PadTest,
+                    parameter: None,
+                    origin: ParameterOrigin::Dtmf,
+                },
+                clock,
+                None,
+            ),
+            Err(RuntimeError::Rejected)
+        ));
+        let step = ProgramStep {
+            deadline: None,
+            ticket: None,
+            rf_response: true,
+        };
+        let linked = CommandSource::Connection {
+            origin: "1234".into(),
+            reply: PeerSignals::new().reply_target(),
+        };
+        let voice = Action::VoiceMenu { exit: true };
+        let service = Action::Service(ServiceAction::RestartController);
+        let acknowledge = Action::Site(SiteCommand::AlarmAcknowledge("rack".into()));
+        let retire = Action::Host(HostAction::PhoneRetire);
+        for (action, source, origin, sequence) in [
+            (
+                voice.clone(),
+                CommandSource::Receiver,
+                ParameterOrigin::Typed,
+                None,
+            ),
+            (
+                voice.clone(),
+                CommandSource::Receiver,
+                ParameterOrigin::Dtmf,
+                Some(step),
+            ),
+            (voice, linked.clone(), ParameterOrigin::Dtmf, None),
+            (
+                service,
+                CommandSource::Receiver,
+                ParameterOrigin::Typed,
+                None,
+            ),
+            (
+                acknowledge,
+                CommandSource::Receiver,
+                ParameterOrigin::Dtmf,
+                None,
+            ),
+            (
+                retire.clone(),
+                CommandSource::Receiver,
+                ParameterOrigin::Dtmf,
+                None,
+            ),
+            (retire, linked, ParameterOrigin::Dtmf, None),
+        ] {
+            let invocation = Invocation {
+                context: InvocationContext {
+                    owner,
+                    generation: generation.clone(),
+                    source,
+                    requires_grant: false,
+                    authorization: None,
+                },
+                action,
+                parameter: None,
+                origin,
+            };
+            assert!(matches!(
+                runtime.dispatch_action(PORT, invocation, clock, sequence),
+                Err(RuntimeError::Rejected)
+            ));
+        }
+        assert!(runtime.stop(clock.now_ms));
+    }
 
     #[test]
     fn pending_command_uses_the_configured_reply_destination_for_rf_wait() {

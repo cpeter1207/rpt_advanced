@@ -117,6 +117,13 @@ impl Resolver {
             .is_none_or(|handle| handle.join().is_ok())
     }
 }
+/// Hold the actual resolver lock while exercising a nonblocking shutdown attempt.
+#[cfg(test)]
+pub(crate) fn with_busy_resolver(check: impl FnOnce()) {
+    let _busy = RESOLVER.lock().unwrap();
+    check();
+}
+
 pub(super) fn drain_resolver() -> bool {
     RESOLVER
         .try_lock()

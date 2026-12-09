@@ -52,20 +52,8 @@ impl RadioPreparationApi {
                 )
             };
             let handle = owned(status, raw, field)?;
-            // SAFETY: the unique handle and its validated descriptor come from this same retained DSO.
-            let resolved =
-                unsafe { ResolvedRadio::from_prepared(handle, self.product.product.as_ptr()) }
-                    .map_err(|_| {
-                        // SAFETY: adoption failed; the still-unique handle must be returned to the same provider.
-                        unsafe {
-                            (self
-                                .product
-                                .ordinary()
-                                .native_configuration_destroy
-                                .expect("validated"))(handle.as_ptr())
-                        };
-                        PreparationError::Incompatible
-                    })?;
+            // SAFETY: the unique handle and retained callbacks belong to the same provider.
+            let resolved = unsafe { ResolvedRadio::from_prepared(handle, self.product.resolved) };
             Ok(PreparedStation {
                 resolved,
                 product: self.product.clone(),
@@ -131,10 +119,7 @@ impl PreparedStation {
     /// Visit the complete native request synchronously. All nested provider pointers expire at callback return.
     pub fn visit(&self, mut visitor: impl FnMut(&abi::UrpNativeStationConfig)) -> Result<()> {
         self.resolved
-            .visit(|raw| {
-                // SAFETY: the product SDK lends a complete station request for this synchronous visitor.
-                let value =
-                    unsafe { raw.as_ref() }.ok_or("provider returned an empty configuration")?;
+            .visit(|value| {
                 visitor(value);
                 Ok(())
             })
@@ -181,5 +166,73 @@ impl PreparedStation {
                 )
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::station::{self, LOCAL};
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+    use serde_json::json;
+
+    unsafe extern "C" fn visit<const WITH_RADIO: bool>(
+        _: *const c_void,
+        sink: abi::UrpNativeConfigurationSink,
+        context: *mut c_void,
+    ) -> i32 {
+        // SAFETY: these native request records have only scalar and nullable pointer fields.
+        let mut request: abi::UrpNativeStationConfig = unsafe { std::mem::zeroed() };
+        let mut radio: abi::rptadv_radio_session_config = unsafe { std::mem::zeroed() };
+        radio.qualification.radio_duplex = 1;
+        radio.qualification.rx_on_delay_blocks = 2;
+        radio.transmit.tx_settle_time_ms = 73;
+        if WITH_RADIO {
+            request.radio = &radio;
+        }
+        request.device_identifier_length = 4;
+        request.usb_serial = b"serial-fixture".as_ptr();
+        request.usb_serial_length = b"serial-fixture".len() as u32;
+        // SAFETY: the initialized request and all nonnull nested data live for the visit.
+        unsafe { sink.unwrap()(context, &request) }
+    }
+
+    #[test]
+    fn station_inspection_requires_radio_but_can_omit_a_device_identifier() {
+        let config = station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[(
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            )],
+        );
+        let profile = config.runtime().radio.port(LOCAL.parse().unwrap()).unwrap();
+        for (with_radio, inspect) in [(false, visit::<false> as _), (true, visit::<true> as _)] {
+            // SAFETY: the fixture overrides only the synchronous, read-only visit.
+            let api = unsafe {
+                RadioPreparationApi::fixture_descriptors(|table, _| {
+                    table.native_configuration_visit = Some(inspect);
+                })
+            }
+            .unwrap();
+            let prepared = api.prepare_station(profile, "6").unwrap();
+            let result = prepared.inspect();
+            if with_radio {
+                assert_eq!(
+                    result,
+                    Ok(StationInspection {
+                        device_identifier: None,
+                        usb_serial: Some("serial-fixture".into()),
+                        receive_on_delay_blocks: 2,
+                        settle_ms: 73,
+                        full_duplex: true,
+                    })
+                );
+            } else {
+                assert_eq!(result, Err(PreparationError::Incompatible));
+            }
+        }
     }
 }

@@ -36,5 +36,8 @@ rptadv-file-adapter = { path = "../file-adapter" }
 rptadv-speech-adapter = { path = "../speech-adapter" }
 rptadv-control-standalone-adapter = { path = "../control-standalone-adapter" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+str0m = { version = "=0.24.1", default-features = false, features = ["openssl"] }
+
 [build-dependencies]
 bindgen = "0.72.1"

@@ -210,6 +210,60 @@ fn exercise(directory: &Path, name: &str, address: &str, transport: RelayTranspo
             pending.poll(Instant::now()).unwrap(),
             RelayOutput::Closed
         ));
+
+        // The authenticated Allocate response can reach the owner just as its session retires.
+        // Stop after the real server success enters the client, before the next poll could publish it.
+        let socket = Socket::connect(server, true);
+        let relay = Relay::new(
+            socket.local(),
+            server,
+            RelayTransport::Udp,
+            username,
+            password,
+            Instant::now(),
+        )
+        .unwrap();
+        let mut closing = Leg {
+            socket,
+            relay,
+            address: None,
+            inbound: None,
+            closed: false,
+        };
+        let until = Instant::now() + WAIT;
+        let mut buffer = [0; 8192];
+        loop {
+            assert!(
+                Instant::now() < until,
+                "TURN server never completed allocation"
+            );
+            match closing.relay.poll(Instant::now()).unwrap() {
+                RelayOutput::Network(request) => closing.socket.write(&request),
+                RelayOutput::WaitUntil(_) => {
+                    if let Some(n) = closing.socket.read(&mut buffer) {
+                        // STUN success class, TURN Allocate method.
+                        let allocated = buffer[..n].starts_with(&[0x01, 0x03]);
+                        assert!(
+                            closing
+                                .relay
+                                .receive(&buffer[..n], Instant::now())
+                                .unwrap()
+                                .is_none()
+                        );
+                        if allocated {
+                            break;
+                        }
+                    }
+                }
+                _ => panic!("allocation published before the authenticated response"),
+            }
+        }
+        closing.relay.close(Instant::now());
+        closing.until("withdrawal before candidate publication", |leg| {
+            leg.closed.then_some(())
+        });
+        assert!(closing.address.is_none());
+        assert!(closing.inbound.is_none());
     }
 
     let socket = Socket::connect(server, matches!(&transport, RelayTransport::Udp));
@@ -268,6 +322,15 @@ fn exercise(directory: &Path, name: &str, address: &str, transport: RelayTranspo
     ));
     assert!(leg.relay.receive(&[], Instant::now()).unwrap().is_none());
     outgoing.proto = Protocol::Udp;
+    // This TURN allocation is IPv4-only. An IPv6 peer cannot acquire permission
+    // through it; an ordinary IPv4 peer must still be able to use the allocation.
+    assert!(relay.is_ipv4());
+    outgoing.destination = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), peer_addr.port());
+    assert!(matches!(
+        leg.relay.send(&outgoing, Instant::now()),
+        Err(RelayError::Protocol)
+    ));
+    outgoing.destination = peer_addr;
     assert!(matches!(
         leg.relay.send(&outgoing, Instant::now()).unwrap(),
         RelaySend::AwaitingPermission
@@ -297,17 +360,99 @@ fn exercise(directory: &Path, name: &str, address: &str, transport: RelayTranspo
     assert_eq!(datagram.source, peer_addr);
     assert_eq!(datagram.bytes, b"return");
 
-    leg.relay.close(Instant::now());
+    if matches!(&leg.socket, Socket::Udp(_)) {
+        // Keep the native UDP allocation in place while crossing its delivery boundary.
+        // Capture the server's actual datagram so scheduling cannot make the final check vacuous.
+        let capture = |leg: &mut Leg, message: &[u8]| {
+            assert_eq!(peer.send_to(message, relay).unwrap(), message.len());
+            let deadline = Instant::now() + WAIT;
+            let mut buffer = [0; 8192];
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "coturn did not forward the fixture marker"
+                );
+                if let Some(size) = leg.socket.read(&mut buffer) {
+                    if buffer[..size]
+                        .windows(message.len())
+                        .any(|bytes| bytes == message)
+                    {
+                        break buffer[..size].to_vec();
+                    }
+                    assert!(
+                        leg.relay
+                            .receive(&buffer[..size], Instant::now())
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+        };
+        let maximum = vec![0x55; 4096];
+        assert_eq!(peer.send_to(&maximum, relay).unwrap(), maximum.len());
+        let accepted = leg.until("maximum peer datagram", |leg| leg.inbound.take());
+        assert_eq!(accepted.source, peer_addr);
+        assert_eq!(accepted.destination, relay);
+        assert_eq!(accepted.bytes, maximum);
+
+        let oversized = vec![0x56; 4097];
+        let wire = capture(&mut leg, &oversized);
+        assert!(leg.relay.receive(&wire, Instant::now()).unwrap().is_none());
+        assert_eq!(peer.send_to(b"still-active", relay).unwrap(), 12);
+        let next = leg.until("traffic after oversized peer datagram", |leg| {
+            leg.inbound.take()
+        });
+        assert_eq!(next.bytes, b"still-active");
+
+        let wire = capture(&mut leg, b"queued-before-withdrawal");
+        leg.relay.close(Instant::now());
+        assert!(leg.relay.receive(&wire, Instant::now()).unwrap().is_none());
+    } else {
+        leg.relay.close(Instant::now());
+    }
     assert!(matches!(
         leg.relay.send(&outgoing, Instant::now()),
         Err(RelayError::Route)
     ));
     leg.relay.close(Instant::now());
     leg.until("withdrawal", |leg| leg.closed.then_some(()));
+    assert!(
+        leg.inbound.is_none(),
+        "withdrawal cannot publish a queued peer datagram"
+    );
     assert!(matches!(
         leg.relay.poll(Instant::now()).unwrap(),
         RelayOutput::Closed
     ));
+    if name == "tcp" {
+        // A second real allocation loses its refresh interval while the transport owner is idle.
+        // Dropping the TCP control socket also releases the server side of this fixture.
+        let socket = Socket::connect(server, false);
+        let relay = Relay::new(
+            socket.local(),
+            server,
+            RelayTransport::Tcp,
+            username,
+            password,
+            Instant::now(),
+        )
+        .unwrap();
+        let mut idle = Leg {
+            socket,
+            relay,
+            address: None,
+            inbound: None,
+            closed: false,
+        };
+        idle.until("allocation before owner idle", |leg| leg.address);
+        // The pinned client requests 1,800 seconds from this coturn instance.
+        let elapsed = Duration::from_secs(24 * 60 * 60);
+        assert!(matches!(
+            idle.relay.poll(Instant::now() + elapsed),
+            Ok(RelayOutput::Closed)
+        ));
+    }
+
     println!("{name}: candidate, permission, bidirectional delivery, and withdrawal verified");
 }
 
@@ -518,6 +663,14 @@ mod rustls_lifecycle {
         let mut buffer = [0; 32];
         let (length, source) = peer.recv_from(&mut buffer).unwrap();
         assert_eq!((source, &buffer[..length]), (relay, &b"bound channel"[..]));
+        let datagram = Transmit::new(&buffer[..length], UDP, source, destination);
+        let TurnRecvRet::Ignored(datagram) =
+            client.recv(datagram, TurnTime::ZERO + start.elapsed())
+        else {
+            panic!("the TLS control client must leave UDP for its owner");
+        };
+        assert_eq!((datagram.from, datagram.to), (relay, destination));
+        assert_eq!(datagram.data, b"bound channel");
         peer.send_to(b"return on channel", relay).unwrap();
         let returned = drive_until(&mut client, &mut socket, start, |_, data| data);
         assert_eq!(returned.peer, destination);
@@ -531,6 +684,8 @@ mod rustls_lifecycle {
         let directory = fixture_directory();
         let local = "127.0.0.1:5348".parse().unwrap();
         let remote = "127.0.0.1:5349".parse().unwrap();
+        let other_local = "127.0.0.1:5347".parse().unwrap();
+        let mut other = client(&directory, other_local, remote);
         let mut client = client(&directory, local, remote);
         let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_safe_default_protocol_versions()
@@ -564,7 +719,17 @@ mod rustls_lifecycle {
         server.send_close_notify();
         let mut records = Vec::new();
         server.write_tls(&mut records).unwrap();
-        assert!(receive(&mut client, records, now).is_none());
+        let notify = Transmit::new(records, TCP, remote, local);
+        let TurnRecvRet::Ignored(notify) = other.recv(notify, now) else {
+            panic!("another TURN socket must leave this close-notify for its owner");
+        };
+        assert_eq!((notify.from, notify.to), (remote, local));
+        assert!(matches!(client.recv(notify, now), TurnRecvRet::Handled));
+        assert_eq!(
+            other.poll_transmit(now).unwrap().from,
+            other_local,
+            "the other socket can still start its own TLS handshake"
+        );
         assert!(matches!(client.poll(now), TurnPollRet::WaitUntil(at) if at == now));
         let reply = client
             .poll_transmit(now)
@@ -1031,55 +1196,103 @@ fn turn_tls_read_shutdown_retires_the_authenticated_relay_only_driver() {
         .build()
         .unwrap()
         .block_on(async {
-            let now = Instant::now();
-            let mut caller = webrtc::transport(now);
-            let mut change = caller.sdp_api();
-            change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
-            let (offer, pending) = change.apply().unwrap();
-            let (remote, answer) = webrtc::accept_offer(now, offer).unwrap();
-            caller.sdp_api().accept_answer(pending, answer).unwrap();
-            let stream = tokio::net::TcpStream::connect("127.0.0.1:5349")
+            for half in [std::net::Shutdown::Read, std::net::Shutdown::Write] {
+                let now = Instant::now();
+                let mut caller = webrtc::transport(now);
+                let mut change = caller.sdp_api();
+                let media =
+                    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+                let (offer, pending) = change.apply().unwrap();
+                let (remote, answer) = webrtc::accept_offer(now, offer).unwrap();
+                caller.sdp_api().accept_answer(pending, answer).unwrap();
+                let opus = caller.codec_config().params()[0].pt();
+                let server = tokio::net::TcpStream::connect("127.0.0.1:5349")
+                    .await
+                    .unwrap();
+                let (stream, proxy) = if half == std::net::Shutdown::Write {
+                    // Forward unmodified TLS records but keep the upstream write half alive after
+                    // local FIN. Thus coturn cannot send EOF in response to this local shutdown.
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                        .await
+                        .unwrap();
+                    let (client, accepted) = tokio::join!(
+                        tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+                        listener.accept()
+                    );
+                    let mut downstream = accepted.unwrap().0;
+                    let proxy = tokio::spawn(async move {
+                        let mut upstream = server;
+                        let (mut from_app, mut to_app) = downstream.split();
+                        let (mut from_turn, mut to_turn) = upstream.split();
+                        tokio::try_join!(
+                            tokio::io::copy(&mut from_app, &mut to_turn),
+                            tokio::io::copy(&mut from_turn, &mut to_app),
+                        )
+                    });
+                    (client.unwrap(), Some(proxy))
+                } else {
+                    (server, None)
+                };
+                let stream = stream.into_std().unwrap();
+                let shutdown = stream.try_clone().unwrap();
+                let mut caller = UdpDriver::new_relay(
+                    caller,
+                    RelaySocket::Tcp(tokio::net::TcpStream::from_std(stream).unwrap()),
+                    RelayTransport::tls("localhost".into(), issuer.clone()).unwrap(),
+                    username,
+                    password,
+                    Instant::now() + WAIT,
+                )
                 .await
-                .unwrap()
-                .into_std()
                 .unwrap();
-            let shutdown = stream.try_clone().unwrap();
-            let mut caller = UdpDriver::new_relay(
-                caller,
-                RelaySocket::Tcp(tokio::net::TcpStream::from_std(stream).unwrap()),
-                RelayTransport::tls("localhost".into(), issuer).unwrap(),
-                username,
-                password,
-                Instant::now() + WAIT,
-            )
-            .await
-            .unwrap();
-            let mut remote = relay_driver(remote, &directory, "tls", None).await;
-            caller.add_remote_candidate(remote.candidate()).unwrap();
-            remote.add_remote_candidate(caller.candidate()).unwrap();
-            wait_for_secure_pair(&mut caller, &mut remote).await;
-            assert!(caller.relay_candidate().is_some());
+                let mut remote = relay_driver(remote, &directory, "tls", None).await;
+                caller.add_remote_candidate(remote.candidate()).unwrap();
+                remote.add_remote_candidate(caller.candidate()).unwrap();
+                wait_for_secure_pair(&mut caller, &mut remote).await;
+                assert!(caller.relay_candidate().is_some());
 
-            shutdown.shutdown(std::net::Shutdown::Read).unwrap();
-            drop(shutdown);
-            let error = tokio::time::timeout(WAIT, async {
-                loop {
-                    if let Err(error) = caller.next_event().await {
-                        break error;
-                    }
+                if half == std::net::Shutdown::Write {
+                    verify_peer_rtp(&mut caller, &mut remote, media, opus, 9, 9600).await;
+                    let next = RtpWrite::new(
+                        opus,
+                        SeqNo::from(10u64),
+                        10560,
+                        Instant::now(),
+                        &[0xf8, 0xff, 0xfe][..],
+                    );
+                    caller.write_rtp(media, next).unwrap();
                 }
-            })
-            .await
-            .expect("read shutdown reaches the relay owner");
-            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-            assert!(caller.relay_candidate().is_none());
-            assert_eq!(
-                caller.connection_state().ice,
-                webrtc::IceConnectionState::Disconnected
-            );
-            assert!(!caller.connection_state().dtls_authenticated);
-            assert!(remote.relay_candidate().is_some());
-            remote.close_relay(Instant::now() + WAIT).await.unwrap();
+                shutdown.shutdown(half).unwrap();
+                drop(shutdown);
+                let error = tokio::time::timeout(WAIT, async {
+                    loop {
+                        if let Err(error) = caller.next_event().await {
+                            break error;
+                        }
+                    }
+                })
+                .await
+                .expect("half-close reaches the relay owner");
+                if let Some(proxy) = proxy {
+                    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                    assert!(
+                        !proxy.is_finished(),
+                        "upstream connection must still be open"
+                    );
+                    proxy.abort();
+                    assert!(proxy.await.unwrap_err().is_cancelled());
+                } else {
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                }
+                assert!(caller.relay_candidate().is_none());
+                assert_eq!(
+                    caller.connection_state().ice,
+                    webrtc::IceConnectionState::Disconnected
+                );
+                assert!(!caller.connection_state().dtls_authenticated);
+                assert!(remote.relay_candidate().is_some());
+                remote.close_relay(Instant::now() + WAIT).await.unwrap();
+            }
         });
 }
 
@@ -1262,12 +1475,22 @@ fn driver_exchanges_ice_dtls_and_rtp_using_only_relays() {
                 );
             }
 
+            // Signaling can deliver a legitimate re-offer after both media legs have retired.
+            let (late_restart, _pending) = caller.restart_offer().unwrap();
             let closing = Instant::now() + WAIT;
             let (left, right) =
                 tokio::join!(caller.close_relay(closing), remote.close_relay(closing));
             left.unwrap();
             right.unwrap();
             assert!(caller.relay_candidate().is_none());
+            assert!(remote.relay_candidate().is_none());
+            assert_eq!(
+                remote
+                    .accept_restart_offer(&mut restart_basis, late_restart)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
             assert!(remote.relay_candidate().is_none());
             println!("{leg}: both relay-only RTC endpoints connected and exchanged protected RTP");
         }

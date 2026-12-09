@@ -524,6 +524,37 @@ fn event_profiles_require_the_command_scope_to_belong_to_the_current_candidate()
 }
 
 #[test]
+fn command_projection_warns_on_a_contact_selector_with_a_leading_zero() {
+    use crate::command_language::LanguageWarning;
+
+    let input = binding(SECTION, first(), ResourceKind::Input);
+    let registry = ResourceRegistry::with_members(
+        id(SITE),
+        &[(id(FIRST), PortKey::new(FIRST_KEY))],
+        &[],
+        &[(input, PortKey::new("contact"))],
+    )
+    .unwrap();
+    for (selector, warns) in [("21", false), ("021", true)] {
+        let body = serde_json::to_vec(&json!({"id":SECTION,"kind":input.kind.as_str(),
+            "key":"contact","configuration":{"enabled":true,"dtmf_id":selector,
+            "source":{"type":"gpiod","device":"gpiochip0","line":"1"}}}))
+        .unwrap();
+        let mut captures = metadata(SITE_JSON)[..2].to_vec();
+        captures.push(capture(input, &body));
+        let candidate = ModularCandidate::assemble(&registry, &captures).unwrap();
+        let commands = candidate.command_language(first()).unwrap();
+        assert_eq!(
+            commands
+                .language
+                .warnings
+                .contains(&LanguageWarning::Invalid("dtmf_id")),
+            warns
+        );
+    }
+}
+
+#[test]
 fn inherited_startup_event_uses_the_published_port_macro_owner() {
     use crate::config::resources::events::EventError;
 

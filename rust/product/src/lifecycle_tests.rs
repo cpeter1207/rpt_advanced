@@ -16,7 +16,17 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) fn fixture_fail_next_ticker_start() {
+    FAIL_TICKER_THREAD.store(true, Ordering::Release);
+}
+
 impl Engine {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fixture_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     /// Observe a retained host's command selection while ordinary admission is closed.
     pub(crate) fn fixture_pending_target_selection(&self) -> Option<bool> {
         self.host
@@ -276,7 +286,17 @@ fn admission(remote: &str, source: &str) -> Result<*mut c_void, RuntimeError> {
     }
 }
 
-pub(super) fn reload(
+/// Dispatch a retained fixture effect through the production control executor.
+pub(crate) fn dispatch_effect(
+    engine: &Arc<Engine>,
+    local: &str,
+    effect: LinkEffect,
+    revision: u64,
+) -> Result<(), RuntimeError> {
+    engine.effect(local.to_owned(), effect, revision)
+}
+
+pub(crate) fn reload(
     engine: &Arc<Engine>,
     configuration: PreparedConfiguration,
 ) -> Result<AdoptionOutcome, RuntimeError> {
@@ -292,6 +312,180 @@ pub(super) fn reload(
         )
         .map_err(|_| RuntimeError::Preparation)?;
     engine.apply_modular(prepared)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queued_phone_failure_loses_playout_admission_before_station_adoption() {
+    use crate::media::text::tests::{SpeechFixture, preparer};
+    use rpt_advanced_core::{command_language::prepare_runtime_action, controller::TelemetryPhase};
+    use std::{cell::RefCell, sync::mpsc};
+
+    type AdoptionTurn = (Arc<Engine>, mpsc::Sender<()>, mpsc::Receiver<()>);
+    thread_local! {
+        static BEFORE_ADOPTION: RefCell<Option<AdoptionTurn>> = const { RefCell::new(None) };
+    }
+    unsafe extern "C" fn submit(context: *mut c_void, task: abi::rptadv_control_task_v1) -> i32 {
+        let adopting = BEFORE_ADOPTION.with_borrow(|wait| {
+            wait.as_ref()
+                .is_some_and(|(engine, _, _)| engine.reloading.load(Ordering::Acquire))
+        });
+        if adopting {
+            let (_, reached, resume) = BEFORE_ADOPTION.take().unwrap();
+            let _ = reached.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(6));
+        }
+        // SAFETY: the ordinary fixture consumes the caller's task after the rendezvous.
+        unsafe { (*crate::fixture::control_descriptor()).submit.unwrap()(context, task) }
+    }
+
+    const PORT: &str = "bb000000-0000-4000-8000-000000000041";
+    const FAILURE: &str = "The call could not be completed.";
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    crate::fixture::REVIEW_CARRIER.store(false, Ordering::Release);
+    let output = crate::fixture::watch_output(PORT);
+    output
+        .measure_without_carrier
+        .store(true, Ordering::Release);
+    output.pause_tx.store(true, Ordering::Release);
+    struct Stop(Arc<crate::fixture::ReviewOutput>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.pause_tx.store(false, Ordering::Release);
+            let _ = fixture_stop();
+        }
+    }
+    let _stop = Stop(Arc::clone(&output));
+    let configuration = |name| {
+        station::prepare(
+            &[(PORT, "1000", json!({"name":name}))],
+            &[
+                (
+                    PORT,
+                    Kind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (
+                    PORT,
+                    Kind::TelemetrySettings,
+                    "",
+                    json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+                ),
+            ],
+        )
+    };
+    let mut host = unsafe { crate::fixture::host_descriptor().read() };
+    host.context = ptr::without_provenance_mut(1);
+    let mut control = unsafe { crate::fixture::control_descriptor().read() };
+    control.submit = Some(submit);
+    let speech = Arc::new(SpeechFixture::with_fragment_samples(|text| {
+        if text == FAILURE { 0.75 } else { 0.0 }
+    }));
+    // SAFETY: both fixture descriptors stay live through shutdown.
+    let engine = unsafe {
+        fixture_engine_with_media(
+            configuration("Incumbent"),
+            Box::leak(Box::new(host)),
+            Box::leak(Box::new(control)),
+            None,
+            None,
+            Some(preparer(speech)),
+        )
+    }
+    .unwrap();
+
+    let owner = Arc::clone(&engine);
+    let revision = engine.fixture_revision();
+    let (permit, gate) =
+        engine
+            .run(move |host| {
+                let clock = owner.clock();
+                let command =
+                    prepare_runtime_action(&json!({"action":"phone_dial","parameter":"01852"}))
+                        .unwrap();
+                let (local, LinkEffect::PhoneDial(number, permit)) = host
+                    .runtime
+                    .management_action(PORT.parse().unwrap(), "operator", &command, clock)?
+                else {
+                    panic!("expected an admitted dial command");
+                };
+                assert_eq!(
+                    host.begin_phone_dial(
+                        local,
+                        &number,
+                        Arc::downgrade(&owner),
+                        permit.clone(),
+                        revision,
+                        false
+                    ),
+                    Err(RuntimeError::Rejected),
+                    "the port has no registered phone account"
+                );
+                host.poll_phone_dials(clock);
+                Ok((permit, host.runtime.configuration_gate()))
+            })
+            .unwrap();
+
+    std::thread::scope(|scope| {
+        let (reached, receipt) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let owner = Arc::clone(&engine);
+        let adopting = scope.spawn(move || {
+            BEFORE_ADOPTION.replace(Some((Arc::clone(&owner), reached, resume)));
+            reload(&owner, configuration("Successor"))
+        });
+        receipt.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(engine.reloading.load(Ordering::Acquire));
+        assert_ne!(engine.fixture_revision(), revision);
+        assert!(permit.current(Some(engine.elapsed_ms())));
+        assert!(!gate.load(Ordering::Acquire));
+
+        // The incumbent radio remains active; only this reply's admission has expired.
+        let audible = output.audible.load(Ordering::Acquire);
+        output.pause_tx.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut observed = Vec::new();
+        loop {
+            let events = engine
+                .run_inner(true, |host| {
+                    let (events, lost, _) = host
+                        .runtime
+                        .node(PORT)
+                        .unwrap()
+                        .drain_telemetry_observations();
+                    assert!(!lost);
+                    Ok(events)
+                })
+                .unwrap();
+            observed.extend(events.into_iter().filter(|edge| edge.category == "message"));
+            if observed
+                .iter()
+                .any(|edge| edge.phase == TelemetryPhase::Finished)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the incumbent did not retire the queued notice: {observed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let [queued, finished] = observed.as_slice() else {
+            panic!("expected only queue and retirement receipts: {observed:?}");
+        };
+        assert_eq!(queued.phase, TelemetryPhase::Queued);
+        assert_eq!(finished.phase, TelemetryPhase::Finished);
+        assert_eq!(queued.id, finished.id);
+        assert_eq!(output.audible.load(Ordering::Acquire), audible);
+        drop(release);
+        assert_eq!(adopting.join().unwrap(), Ok(AdoptionOutcome::Confirmed));
+    });
+    assert_eq!(fixture_stop(), 0);
 }
 
 #[test]
@@ -401,6 +595,14 @@ fn activation_reload_poll_stays_admitted_until_commit_or_safe_rollback() {
             })
             .unwrap();
         assert_eq!(retained, if terminal == 0 { device } else { "old" });
+        if terminal < 0 {
+            let observed = engine.modular_observed();
+            assert_eq!(
+                observed.active_revision.as_deref(),
+                Some(incumbent.as_str())
+            );
+            assert!(observed.status_ready);
+        }
         if loses_storage {
             let observed = engine.modular_observed();
             assert_eq!(
@@ -591,6 +793,126 @@ fn queued_management_macro_and_dtmf_run_on_the_station_tick() {
 }
 
 #[test]
+fn shutdown_after_a_queued_dtmf_action_preserves_its_admission() {
+    use crate::management::Effect;
+    use rpt_advanced_core::command_language::{
+        CommandSource, InvocationContext, prepare_runtime_action,
+    };
+    use std::{cell::RefCell, sync::mpsc};
+
+    // A control task may run and release before its submitter returns. Hold only that
+    // caller's return so the station and orderly stop have no race against the feedback timer.
+    type Checkpoint = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    thread_local! { static AFTER_SUBMIT: RefCell<Option<Checkpoint>> = const { RefCell::new(None) }; }
+    unsafe extern "C" fn submit(context: *mut c_void, task: abi::rptadv_control_task_v1) -> i32 {
+        let result =
+            unsafe { (*crate::fixture::control_descriptor()).submit.unwrap()(context, task) };
+        if let Some((ran, resume)) = AFTER_SUBMIT.take() {
+            let _ = ran.send(());
+            let _ = resume.recv();
+        }
+        result
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = active_configuration(&[
+        (
+            LOCAL,
+            Kind::Macro,
+            "mute",
+            json!({"actions":[{"action":"rx_mute_toggle","target":"port"}]}),
+        ),
+        (
+            LOCAL,
+            Kind::Command,
+            "",
+            json!({"mappings":{"mute":{"command":"*95","protected":false,"action":"call_macro","macro":"mute"}}}),
+        ),
+    ]);
+    let mut host = unsafe { crate::fixture::host_descriptor().read() };
+    host.asl_provider = &crate::fixture::asl::PROVIDER;
+    let mut control = unsafe { crate::fixture::control_descriptor().read() };
+    control.submit = Some(submit);
+    let engine = unsafe {
+        fixture_engine(
+            configuration,
+            Box::leak(Box::new(host)),
+            Box::leak(Box::new(control)),
+        )
+    }
+    .unwrap();
+    let (_, call) = selected().unwrap();
+    let revision = engine.modular_observed().active_revision.unwrap();
+    let action = prepare_runtime_action(&json!({"action":"execute_dtmf","digits":"*95#"})).unwrap();
+    let owner = engine
+        .command_owner(LOCAL.parse().unwrap(), &revision, &action)
+        .unwrap();
+    let intent = action
+        .admit(
+            &InvocationContext {
+                owner: owner.scope,
+                generation: owner.generation,
+                requires_grant: owner.requires_grant,
+                source: CommandSource::Management("operator".into()),
+                authorization: None,
+            },
+            false,
+        )
+        .unwrap();
+    let muted = || {
+        engine
+            .run(|host| {
+                Ok(host
+                    .runtime
+                    .node(LOCAL)
+                    .unwrap()
+                    .radio_receive_status()
+                    .muted)
+            })
+            .unwrap()
+    };
+    std::thread::scope(|scope| {
+        let (ran, admitted) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let session = &engine;
+        let dispatch = scope.spawn(move || {
+            AFTER_SUBMIT.replace(Some((ran, resumed)));
+            session.dispatch_registered(&revision, intent)
+        });
+        admitted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!muted());
+        for _ in 0..4 {
+            engine.pump(engine.clock(), false).unwrap();
+        }
+        assert!(
+            muted(),
+            "the receiver must actually execute the queued command"
+        );
+        // The real selected call retains the executor while shutdown closes new work.
+        let stop = scope.spawn(fixture_stop);
+        let until = Instant::now() + Duration::from_secs(5);
+        while engine.accepting.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        let closed = !engine.accepting.load(Ordering::Acquire);
+        drop(resume);
+        let outcome = dispatch.join();
+        drop(call);
+        let stopped = stop.join();
+        assert!(
+            closed,
+            "shutdown must close admission before the feedback read"
+        );
+        assert!(matches!(outcome.unwrap(), Effect::Admitted));
+        assert_eq!(stopped.unwrap(), 0);
+    });
+}
+
+#[test]
 fn busy_rx_audio_handoff_keeps_the_confirmed_incumbent() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -655,6 +977,65 @@ fn rejected_rx_audio_commit_reports_station_phase_and_keeps_tx_inhibited() {
         notices
             .iter()
             .any(|line| line == "configuration adoption failed during station handoff: restore")
+    );
+}
+
+#[test]
+fn stopping_during_pending_station_handoff_rejects_the_edit_and_drains_the_radio() {
+    static HANDOFF: Mutex<Option<(Arc<Engine>, mpsc::Sender<()>)>> = Mutex::new(None);
+
+    unsafe extern "C" fn stage(_: *mut c_void, _: *mut c_void, _: *const c_void) -> i32 {
+        let handoff = HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((engine, entered)) = handoff.as_ref() else {
+            return 1; // Ordinary fixture radio replacement.
+        };
+        let _ = entered.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.accepting.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return -1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        2 // The provider still owns an uncommitted edit when stop closes admission.
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    let mut table = unsafe { crate::fixture::host_descriptor().read() };
+    let mut binding = unsafe { table.station_binding.read() };
+    binding.stage_update = Some(stage);
+    table.station_binding = Box::leak(Box::new(binding));
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    assert_eq!(unsafe { start_table(active_configuration(&[]), &table) }, 0);
+    let (engine, call) = selected().unwrap();
+    let before = engine.modular_observed().active_revision;
+    clear_scheduler_notices();
+
+    let (entered, entering) = mpsc::channel();
+    *HANDOFF.lock().unwrap() = Some((Arc::clone(&engine), entered));
+    let stopper = std::thread::spawn(move || {
+        let staged = entering.recv_timeout(Duration::from_secs(5)).is_ok();
+        (staged, fixture_stop())
+    });
+    let configuration =
+        active_configuration(&[(LOCAL, Kind::RxAudio, "", json!({"output_gain_db": -6}))]);
+    let outcome = reload(&engine, configuration);
+    let observed = engine.modular_observed();
+    HANDOFF.lock().unwrap().take();
+    drop(call);
+    assert_eq!(stopper.join().unwrap(), (true, 0));
+
+    assert_eq!(outcome, Err(RuntimeError::Rejected));
+    assert!(before.is_some());
+    assert_eq!(observed.active_revision, before);
+    assert!(!observed.status_ready);
+    assert!(
+        scheduler_notices().iter().any(|line| {
+            line == "configuration adoption failed during station handoff: rejected"
+        })
     );
 }
 
@@ -945,6 +1326,45 @@ fn site_alarm_link_action_is_dispatched_without_a_schedule_tick() {
     crate::fixture::RADIO_READY.store(0, Ordering::Release);
 }
 
+/// Complete a receiver-silent node dial from the native fixture's already attached caller.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_private_node_dial(
+    engine: &Arc<Engine>,
+    local: String,
+    reply: &rpt_advanced_core::link::PeerReply,
+) {
+    use rpt_advanced_core::runtime::dtmf::DigitOutcome;
+    let station = local.clone();
+    let caller = reply.clone();
+    let clock = engine.clock();
+    let effect = engine
+        .run(move |host| {
+            assert!(host.asl_account(station.parse().unwrap()).is_err());
+            let source = caller.phone_source().unwrap();
+            assert!(caller.phone_authenticated() && caller.phone_media_allowed());
+            let node = host.runtime.node(&station).unwrap();
+            let outcome = "*329999#".chars().find_map(|digit| {
+                node.links()
+                    .phone_digit(source, digit, clock.now_ms, caller.clone())
+            });
+            let Some(DigitOutcome::Mapped(input)) = outcome else {
+                panic!("attached phone must resolve the station's node dial mapping");
+            };
+            host.mapped_effect(&station, input, clock)
+        })
+        .unwrap();
+    let LinkEffect::Connect(attempt) = &effect else {
+        panic!("addressed transceive must reserve a node dial");
+    };
+    assert_eq!(attempt.remote(), "29999");
+    assert_eq!(attempt.phone_reply(), Some(reply));
+    assert!(!attempt.local_receiver());
+    assert_eq!(
+        engine.effect(local, effect, engine.fixture_revision()),
+        Err(RuntimeError::Rejected)
+    );
+}
+
 fn operation(action: LinkAction, node: &str) -> DigitOperation {
     DigitOperation::new(
         Command {
@@ -1108,6 +1528,134 @@ fn active_host_owns_radio_and_incoming_peer_until_quiescent_stop() {
 }
 
 #[test]
+fn asl_completion_releases_mismatched_peers_before_binding_media() {
+    use std::sync::atomic::AtomicUsize;
+
+    static BINDS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn refuse_bind(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
+        BINDS.fetch_add(1, Ordering::Relaxed);
+        -1
+    }
+
+    unsafe extern "C" fn refuse_attach(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: abi::rptadv_peer_step_v1,
+        _: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: Product supplies the live registration output.
+        unsafe { out.write(ptr::null_mut()) };
+        -1
+    }
+
+    unsafe extern "C" fn stopped(_: *mut c_void, _: *mut c_void) {}
+
+    unsafe extern "C" fn inspect(
+        context: *mut c_void,
+        peer: *const c_void,
+        out: *mut abi::rptadv_peer_info_v1,
+    ) -> i32 {
+        fn span(bytes: &'static [u8]) -> abi::rptadv_peer_bytes_v1 {
+            abi::rptadv_peer_bytes_v1 {
+                data: bytes.as_ptr(),
+                length: bytes.len(),
+            }
+        }
+
+        // SAFETY: the lifecycle fixture allocates a Box<u8> for every peer.
+        let case = unsafe { peer.cast::<u8>().read() };
+        if case == 4 {
+            return -1;
+        }
+        // SAFETY: the fixture receives an owned peer and a complete writable record.
+        unsafe { crate::fixture::peer_info(context, peer, out) };
+        let out = unsafe { &mut *out };
+        match case {
+            0 => {
+                out.protocol = 3;
+                out.capabilities = 32;
+                out.account_generation = 1;
+                out.qso_generation = 1;
+                out.provider_account = span(b"fixture-phone");
+                out.remote = span(b"aabbccddeeff00112233445566778899");
+            }
+            1 => out.local = span(b"1001"),
+            2 => out.remote = span(b"2001"),
+            3 => out.capabilities |= 1,
+            5 => {}
+            _ => return -1,
+        }
+        0
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let mut table = unsafe { crate::fixture::host_descriptor().read() };
+    let radio_ready_before = crate::fixture::RADIO_READY.swap(1, Ordering::AcqRel);
+    table.peer_bind_radio = Some(refuse_bind);
+    table.peer_step_attach = Some(refuse_attach);
+    table.peer_step_stop = Some(stopped);
+    table.peer_step_detach = Some(stopped);
+    // SAFETY: the helper retains the complete fixture table through shutdown.
+    assert_eq!(
+        unsafe { start_table_with_peer_info(active_configuration(&[]), &table, inspect) },
+        0
+    );
+    let (engine, guard) = selected().unwrap();
+    drop(guard);
+    assert_eq!(engine.services.asl_provider().unwrap().media_kind, 2);
+    BINDS.store(0, Ordering::Relaxed);
+
+    for (case, label, expected) in [
+        (0, "different protocol", -1),
+        (1, "different local wire identity", -1),
+        (2, "different remote wire identity", -1),
+        (3, "async peer for a PBX media group", -1),
+        (4, "provider inspection refusal", 1),
+        (5, "matching peer reaches fixture binding refusal", -1),
+    ] {
+        let proof = admission("2000", "127.0.0.1").unwrap();
+        let before = crate::fixture::PEER_DROPS.load(Ordering::Acquire);
+        let peer = crate::fixture::peer();
+        // SAFETY: the fixture still owns this fresh Box<u8>.
+        unsafe { peer.cast::<u8>().write(case) };
+        let readable = unsafe { engine.services.inspect_peer(peer) }.is_ok();
+        let status = unsafe { super::asl::ADMISSION.complete.unwrap()(proof, peer) };
+        if status > 0 {
+            // A positive return keeps ownership with the provider.
+            assert_eq!(crate::fixture::PEER_DROPS.load(Ordering::Acquire), before);
+            unsafe { crate::fixture::release_peer(peer) };
+        }
+        assert_eq!(readable, expected < 0, "{label}");
+        assert_eq!(status, expected, "{label}");
+        assert_eq!(
+            crate::fixture::PEER_DROPS.load(Ordering::Acquire),
+            before + 1
+        );
+        assert_eq!(*engine.calls.lock().unwrap(), 0);
+        assert_eq!(
+            BINDS.load(Ordering::Relaxed),
+            usize::from(case == 5),
+            "{label}"
+        );
+    }
+    assert!(
+        engine
+            .run(|host| Ok(["2000", "2001"]
+                .into_iter()
+                .all(|remote| host.fixture_peer_reply(LOCAL, remote).is_none())))
+            .unwrap()
+    );
+    assert_eq!(fixture_stop(), 0);
+    crate::fixture::RADIO_READY.store(radio_ready_before, Ordering::Release);
+}
+
+#[test]
 fn incoming_peer_is_rejected_and_released_when_refresh_cannot_prepare_audio() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -1201,6 +1749,51 @@ fn local_rf_loop_rejection_is_a_completed_command_with_queued_telemetry() {
         assert_eq!(completed, u32::from(index == 6));
     }
     assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
+}
+
+#[test]
+fn immediate_and_deferred_status_digits_preserve_the_requesting_audience() {
+    use rpt_advanced_core::runtime::dtmf::DigitOutcome;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    crate::fixture::RADIO_READY.store(1, Ordering::Release);
+    assert_eq!(unsafe { start(active_configuration(&[])) }, 0);
+    let (engine, call) = selected().unwrap();
+    engine
+        .execute(LOCAL.into(), operation(LinkAction::Transceive, "2000"))
+        .unwrap();
+    wait_for_ingress(&engine, "2000");
+    let peer = engine
+        .run(|host| Ok(host.fixture_peer_reply(LOCAL, "2000").unwrap()))
+        .unwrap();
+
+    for source in [None, Some(peer)] {
+        let status = || {
+            let mut op = operation(LinkAction::Status, "");
+            if let Some(peer) = &source {
+                op.origin = Some("2000".into());
+                op.reply = Some(peer.clone());
+            }
+            DigitOutcome::Operation(op)
+        };
+        let (effect, rf_operator) = engine
+            .digit_effect(LOCAL, status())
+            .unwrap()
+            .into_response();
+        assert_eq!(rf_operator, source.is_none());
+        let LinkEffect::Telemetry(LinkAction::Status, recipient) = effect else {
+            panic!("expected the requested link status");
+        };
+        assert_eq!(recipient, source);
+        engine.execute_digit(LOCAL.into(), status()).unwrap();
+    }
+
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
 }
 
 #[test]
@@ -1554,14 +2147,21 @@ fn dtmf_macro_pending_dial_checks_source_retirement_before_dial_and_after_answer
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for phase in ["before_dial", "during_dial", "during_reload", "ordinary"] {
+    for phase in [
+        "before_dial",
+        "during_dial",
+        "during_reload",
+        "rf_after_deadline",
+        "rf_after_reload",
+        "ordinary",
+    ] {
         assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
         DIALS.store(0, Ordering::Release);
         STILL_CURRENT.store(false, Ordering::Release);
         CANCEL_DURING.store(false, Ordering::Release);
         RELOAD_DURING.store(false, Ordering::Release);
         SKIP_TICKER_THREAD.store(true, Ordering::Release);
-        let source = macro_configuration();
+        let source = macro_configuration_with_limit((phase == "rf_after_deadline").then_some(50));
         let mut table = unsafe { crate::fixture::host_descriptor().read() };
         // The fake physical provider must actually run RX/TX adoption callbacks.
         table.context = ptr::without_provenance_mut(1);
@@ -1611,7 +2211,11 @@ fn dtmf_macro_pending_dial_checks_source_retirement_before_dial_and_after_answer
             Ordering::Release,
         );
         RELOAD_DURING.store(phase == "during_reload", Ordering::Release);
-        let effect = if phase == "ordinary" {
+        let revision = engine.revision.load(Ordering::Acquire);
+        let received_at = engine.elapsed_ms();
+        let effect = if matches!(phase, "rf_after_deadline" | "rf_after_reload") {
+            dtmf_macro_connect(&engine)
+        } else if phase == "ordinary" {
             engine
                 .operation(LOCAL, operation(LinkAction::Transceive, "3000"))
                 .unwrap()
@@ -1621,6 +2225,26 @@ fn dtmf_macro_pending_dial_checks_source_retirement_before_dial_and_after_answer
         let LinkEffect::Connect(attempt) = effect else {
             panic!("pending connect")
         };
+        if matches!(phase, "rf_after_deadline" | "rf_after_reload") {
+            assert!(attempt.local_receiver() && attempt.current_at(received_at));
+            if phase == "rf_after_deadline" {
+                let until = Instant::now() + Duration::from_secs(2);
+                while attempt.current_at(engine.elapsed_ms()) {
+                    assert!(
+                        Instant::now() < until,
+                        "configured macro deadline must expire"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(engine.current(revision));
+            } else {
+                assert_eq!(
+                    reload(&engine, macro_configuration()),
+                    Ok(AdoptionOutcome::Confirmed)
+                );
+                assert!(!engine.current(revision));
+            }
+        }
         if phase == "before_dial" {
             let clock = engine.clock();
             engine
@@ -1632,11 +2256,7 @@ fn dtmf_macro_pending_dial_checks_source_retirement_before_dial_and_after_answer
                 .unwrap();
         }
         let before = TARGET_DROPS.load(Ordering::Acquire);
-        let result = engine.dial(
-            LOCAL.into(),
-            Dial::Connect(attempt),
-            engine.revision.load(Ordering::Acquire),
-        );
+        let result = engine.dial(LOCAL.into(), Dial::Connect(attempt), revision);
         let attached = engine
             .run(|host| {
                 Ok(host
@@ -1667,7 +2287,14 @@ fn dtmf_macro_pending_dial_checks_source_retirement_before_dial_and_after_answer
         );
         assert_eq!(attached, phase == "ordinary", "{phase}");
         assert_eq!(result.is_ok(), phase == "ordinary", "{phase}");
-        assert_eq!(dials, usize::from(phase != "before_dial"));
+        assert_eq!(
+            dials,
+            usize::from(matches!(
+                phase,
+                "during_dial" | "during_reload" | "ordinary"
+            )),
+            "{phase}"
+        );
         if matches!(phase, "during_dial" | "during_reload") {
             assert!(!still_current);
             assert_eq!(drops, before + 1);
@@ -1679,13 +2306,16 @@ fn dtmf_macro_pending_dial_checks_source_retirement_before_dial_and_after_answer
 }
 
 fn macro_configuration() -> PreparedConfiguration {
+    macro_configuration_with_limit(None)
+}
+
+fn macro_configuration_with_limit(limit_ms: Option<u64>) -> PreparedConfiguration {
+    let mut command = json!({"mappings":{"macro-connect":{"command":"*95","action":"call_macro","macro":"connect","protected":false}}});
+    if let Some(limit_ms) = limit_ms {
+        command["macro_limits"] = json!({"timing":{"max_duration_ms":limit_ms}});
+    }
     active_configuration(&[
-        (
-            LOCAL,
-            Kind::Command,
-            "",
-            json!({"mappings":{"macro-connect":{"command":"*95","action":"call_macro","macro":"connect","protected":false}}}),
-        ),
+        (LOCAL, Kind::Command, "", command),
         (
             LOCAL,
             Kind::Macro,
@@ -2317,9 +2947,32 @@ fn dial_retry_background_and_remote_command_paths_are_serialized() {
             engine.revision.load(Ordering::Acquire),
         )
         .unwrap();
+    // The collector selected this peer while it was still connected. Hold one
+    // addressed digit in the normal Host queue until after the operator disconnects.
+    let clock = engine.clock();
+    engine
+        .run(move |host| {
+            use rpt_advanced_core::runtime::dtmf::{DigitEvent, DigitOutcome};
+            let event = DigitEvent::Digit {
+                digit: '6',
+                now_ms: clock.now_ms,
+            };
+            let Some(outcome @ DigitOutcome::Operation(_)) = host.runtime.digit(LOCAL, event)
+            else {
+                panic!("the selected peer must receive an addressed digit");
+            };
+            host.immediate(LOCAL, LinkEffect::Digit(outcome), clock)
+        })
+        .unwrap();
     engine
         .execute(LOCAL.into(), operation(LinkAction::Disconnect, "2000"))
         .unwrap();
+
+    assert!(!engine.lost_digits.load(Ordering::Acquire));
+    engine.pump(engine.clock(), false).unwrap();
+    assert!(engine.lost_digits.load(Ordering::Acquire));
+    engine.pump(engine.clock(), false).unwrap();
+    assert!(!engine.lost_digits.load(Ordering::Acquire));
 
     let revision = engine.revision.load(Ordering::Acquire);
     assert_eq!(
@@ -2612,6 +3265,36 @@ fn public_commands_cover_link_modes_status_digits_and_admission_failures() {
     assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_retries_cancelling_a_pending_receiver_selection_after_control_refusal() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    assert_eq!(unsafe { start(active_configuration(&[])) }, 0);
+    let (engine, call) = selected().unwrap();
+    let clock = engine.clock();
+    engine
+        .run(move |host| {
+            assert!(matches!(
+                host.command(LOCAL, operation(LinkAction::Command, "4000"), clock)?,
+                LinkEffect::None
+            ));
+            assert!(host.has_target_selections());
+            Ok(())
+        })
+        .unwrap();
+    drop(call);
+
+    crate::fixture::CONTROL_SUBMIT_MODE.store(1, Ordering::Release);
+    assert_eq!(unsafe { descriptor().stop.unwrap()() }, -1);
+    assert_eq!(engine.fixture_pending_target_selection(), Some(true));
+    assert!(engine.enter().is_err());
+    assert_eq!(fixture_stop(), 0);
+    assert_eq!(engine.fixture_pending_target_selection(), None);
+}
+
 #[test]
 fn lifecycle_thread_and_drain_failures_remain_recoverable() {
     let _serial = crate::fixture::LIFECYCLE
@@ -2650,6 +3333,14 @@ fn lifecycle_thread_and_drain_failures_remain_recoverable() {
     SKIP_TICKER_THREAD.store(true, Ordering::Release);
     assert_eq!(unsafe { start(configuration()) }, 0);
     let (engine, call) = selected().unwrap();
+    let runtime = NativeRuntime::new(Arc::clone(&engine));
+    let mut candidate = runtime.prepare(&configuration(), "next").unwrap();
+    runtime
+        .prepare_credentials(
+            &mut candidate,
+            &crate::configuration_private::Credentials::default(),
+        )
+        .unwrap();
     let (release_job, finish_job) = mpsc::sync_channel::<()>(1);
     engine
         .jobs
@@ -2664,11 +3355,18 @@ fn lifecycle_thread_and_drain_failures_remain_recoverable() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(unsafe { descriptor().stop.unwrap()() }, -1);
     assert_eq!(unsafe { descriptor().stop.unwrap()() }, -1);
+    // Stop is draining the incumbent. A candidate prepared before stop cannot start an adoption.
+    let pending_jobs = engine.jobs.lock().unwrap().len();
+    drop(runtime.adopt(candidate));
+    assert_eq!(engine.jobs.lock().unwrap().len(), pending_jobs);
     release_job.send(()).unwrap();
     assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
     assert_eq!(
         scheduler_notices(),
-        ["controller stop pending: asynchronous jobs have not finished"]
+        [
+            "controller stop pending: asynchronous jobs have not finished",
+            "configuration adoption failed during control admission: rejected",
+        ]
     );
 
     SKIP_TICKER_THREAD.store(true, Ordering::Release);
@@ -2756,6 +3454,286 @@ fn stale_removed_node_and_failed_reload_preserve_lifecycle_ownership() {
         "the provider must receive the attempted open"
     );
     assert_ne!(result, Ok(AdoptionOutcome::Confirmed));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unavailable_directory_worker_replays_the_waiting_receiver_command() {
+    use rpt_advanced_core::runtime::dtmf::DigitEvent;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = active_configuration(&[(
+        LOCAL,
+        Kind::Command,
+        "",
+        json!({
+            "mappings":{"mute_rf":{"command":"A","protected":false,"action":"rx_mute_toggle","target":"port"}}
+        }),
+    )]);
+    assert_eq!(unsafe { start(configuration) }, 0);
+    let (engine, call) = selected().unwrap();
+    let clock = engine.clock();
+    engine
+        .run(move |host| {
+            assert!(matches!(
+                host.command(LOCAL, operation(LinkAction::Command, "4000"), clock)?,
+                LinkEffect::None
+            ));
+            assert!(host.has_target_selections());
+            for digit in ['A', '#'] {
+                assert!(
+                    host.runtime
+                        .digit(
+                            LOCAL,
+                            DigitEvent::Digit {
+                                digit,
+                                now_ms: clock.now_ms
+                            }
+                        )
+                        .is_none()
+                );
+            }
+            assert!(
+                !host
+                    .runtime
+                    .node(LOCAL)
+                    .unwrap()
+                    .radio_receive_status()
+                    .muted
+            );
+            Ok(())
+        })
+        .unwrap();
+    FAIL_DIAL_THREAD.store(true, Ordering::Release);
+    engine.pump(engine.clock(), false).unwrap();
+    assert!(!FAIL_DIAL_THREAD.load(Ordering::Acquire));
+    engine.pump(engine.clock(), false).unwrap();
+    engine
+        .run(|host| {
+            assert!(!host.has_target_selections());
+            assert!(
+                host.runtime
+                    .node(LOCAL)
+                    .unwrap()
+                    .radio_receive_status()
+                    .muted
+            );
+            Ok(())
+        })
+        .unwrap();
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn completed_reload_discards_a_receiver_verification_taken_by_the_previous_pump() {
+    use rpt_advanced_core::{
+        command_language::MacroOutcome,
+        runtime::dtmf::{DigitEvent, DigitOutcome},
+    };
+    use std::{cell::RefCell, sync::mpsc};
+
+    type Pause = (u8, mpsc::Sender<()>, mpsc::Receiver<()>);
+    thread_local! { static AFTER_TURN: RefCell<Option<Pause>> = const { RefCell::new(None) }; }
+    unsafe extern "C" fn submit(context: *mut c_void, task: abi::rptadv_control_task_v1) -> i32 {
+        let status =
+            unsafe { (*crate::fixture::control_descriptor()).submit.unwrap()(context, task) };
+        if let Some((skip, reached, resume)) = AFTER_TURN.take() {
+            if skip == 0 {
+                let _ = reached.send(());
+                let _ = resume.recv();
+            } else {
+                AFTER_TURN.replace(Some((skip - 1, reached, resume)));
+            }
+        }
+        status
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = || {
+        active_configuration(&[
+            (
+                LOCAL,
+                Kind::Command,
+                "",
+                json!({"mappings":{"select":{"command":"A","protected":false,"action":"call_macro","macro":"select-peer"}}}),
+            ),
+            (
+                LOCAL,
+                Kind::Macro,
+                "select-peer",
+                json!({"actions":[{"action":"select_command_target","parameter":"4000"}]}),
+            ),
+        ])
+    };
+    let mut table = unsafe { crate::fixture::host_descriptor().read() };
+    table.asl_provider = &crate::fixture::asl::PROVIDER;
+    let mut control = unsafe { crate::fixture::control_descriptor().read() };
+    control.submit = Some(submit);
+    let engine = unsafe {
+        fixture_engine(
+            configuration(),
+            Box::leak(Box::new(table)),
+            Box::leak(Box::new(control)),
+        )
+    }
+    .unwrap();
+    let queue = || {
+        let at = engine.clock();
+        engine
+            .run(move |host| {
+                let mapped = ['A', '#'].into_iter().find_map(|digit| {
+                    host.runtime.digit(
+                        LOCAL,
+                        DigitEvent::Digit {
+                            digit,
+                            now_ms: at.now_ms,
+                        },
+                    )
+                });
+                let Some(DigitOutcome::Mapped(input)) = mapped else {
+                    panic!("receiver mapping");
+                };
+                let LinkEffect::CommandQueued(response) =
+                    host.runtime.dispatch_mapping(LOCAL, input, at)?
+                else {
+                    panic!("queued receiver macro");
+                };
+                Ok(response)
+            })
+            .unwrap()
+    };
+    let old = queue();
+    let prior = engine.fixture_revision();
+    std::thread::scope(|scope| {
+        let (reached, receipt) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let owner = &engine;
+        let pump = scope.spawn(move || {
+            // One port, no scheduled work: host tick, port list, then advance_commands.
+            // The third submitted task has released the Host with the external receipt in flight.
+            AFTER_TURN.replace(Some((2, reached, resume)));
+            owner.pump(owner.clock(), false)
+        });
+        receipt.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(old.outcome(), None);
+        assert_eq!(engine.fixture_pending_target_selection(), Some(false));
+        assert_eq!(
+            reload(&engine, configuration()),
+            Ok(AdoptionOutcome::Confirmed)
+        );
+        assert_ne!(engine.fixture_revision(), prior);
+        drop(release);
+        pump.join().unwrap().unwrap();
+    });
+    assert_eq!(engine.fixture_pending_target_selection(), Some(false));
+    engine.pump(engine.clock(), false).unwrap();
+    assert!(matches!(
+        old.outcome(),
+        Some(MacroOutcome::Cancelled | MacroOutcome::Rejected)
+    ));
+    let fresh = queue();
+    engine.pump(engine.clock(), false).unwrap();
+    assert_eq!(fresh.outcome(), None);
+    assert_eq!(engine.fixture_pending_target_selection(), Some(true));
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn expired_directory_selection_releases_the_receiver_without_replaying_buffered_input() {
+    use rpt_advanced_core::runtime::dtmf::DigitEvent;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = active_configuration(&[
+        (
+            LOCAL,
+            Kind::Command,
+            "",
+            json!({"macro_limits":{"timing":{"max_duration_ms":50}},"mappings":{
+                "select":{"command":"A","protected":false,"action":"call_macro","macro":"select-peer"},
+                "mute_rf":{"command":"B","protected":false,"action":"rx_mute_toggle","target":"port"}
+            }}),
+        ),
+        (
+            LOCAL,
+            Kind::Macro,
+            "select-peer",
+            json!({"actions":[{"action":"select_command_target","parameter":"4000"}]}),
+        ),
+    ]);
+    assert_eq!(unsafe { start(configuration) }, 0);
+    let (engine, call) = selected().unwrap();
+    let start = engine.clock();
+    engine
+        .run(move |host| {
+            let enter = |host: &mut Host,
+                         digits: [char; 2],
+                         clock: RuntimeClock|
+             -> Result<(), RuntimeError> {
+                for digit in digits {
+                    if let Some(outcome) = host.runtime.digit(
+                        LOCAL,
+                        DigitEvent::Digit {
+                            digit,
+                            now_ms: clock.now_ms,
+                        },
+                    ) {
+                        host.immediate(LOCAL, LinkEffect::Digit(outcome), clock)?;
+                    }
+                }
+                Ok(())
+            };
+            enter(host, ['A', '#'], start)?;
+            let (effect, receipt) = host.runtime.advance_commands(LOCAL, start)?.unwrap();
+            let LinkEffect::VerifyCommandTarget(operation) = effect.into_response().0 else {
+                panic!("receiver macro must request directory verification");
+            };
+            assert!(matches!(
+                host.command_with_receipt(LOCAL, operation, start, Some(receipt))?,
+                LinkEffect::None
+            ));
+            assert!(host.has_target_selections());
+            let held = host.take_target_lookups();
+            assert_eq!(held.len(), 1);
+
+            enter(host, ['B', '#'], start)?;
+            let muted = |host: &mut Host| {
+                host.runtime
+                    .node(LOCAL)
+                    .unwrap()
+                    .radio_receive_status()
+                    .muted
+            };
+            assert!(!muted(host));
+            let expired = RuntimeClock {
+                now_ms: start.now_ms + 51,
+                ..start
+            };
+            host.pump(expired)?;
+            assert!(!host.has_target_selections());
+            assert!(!muted(host));
+
+            // A new receiver command is accepted even while the old directory job still exists.
+            enter(host, ['B', '#'], expired)?;
+            assert!(muted(host));
+            drop(held);
+            Ok(())
+        })
+        .unwrap();
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
 }
 
 #[test]
@@ -2903,6 +3881,70 @@ fn registered_uuid_engine_uses_account_at_native_dial_and_preauthorization_bound
         drop(call);
         assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scheduled_asl_dial_checks_current_policy_before_calling_the_provider() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = active_configuration(&[
+        (
+            LOCAL,
+            Kind::Allstarlink,
+            "",
+            json!({
+                "node_number":1000, "deny_nodes":["2000"], "iax":{"registration_url":""},
+                "static_nodes":{
+                    "2000":{"host":"127.0.0.1","port":4569},
+                    "3000":{"host":"127.0.0.1","port":4569}
+                }
+            }),
+        ),
+        (
+            LOCAL,
+            Kind::PermanentGroup,
+            "restricted",
+            json!({"remote_node":["2000"]}),
+        ),
+    ]);
+    assert_eq!(unsafe { start(configuration) }, 0);
+    let (engine, call) = selected().unwrap();
+    let (local, effect) = engine
+        .run(|host| Ok(host.runtime.next_link()))
+        .unwrap()
+        .expect("permanent group produces an outbound reservation");
+    let LinkEffect::Connect(attempt) = effect else {
+        panic!("expected a scheduled dial");
+    };
+    assert_eq!(attempt.remote(), "2000");
+    // The native fixture consumes this one-shot marker only if it receives a dial.
+    crate::fixture::PEER_DIAL_RESULT.store(1, Ordering::Release);
+    let result = engine.dial(
+        local,
+        Dial::Connect(attempt),
+        engine.revision.load(Ordering::Acquire),
+    );
+    assert_eq!(
+        crate::fixture::PEER_DIAL_RESULT.swap(0, Ordering::AcqRel),
+        1
+    );
+    assert_eq!(
+        result,
+        Err(RuntimeError::Link(
+            rpt_advanced_core::link::AdmissionError::Denied
+        ))
+    );
+
+    engine
+        .execute(LOCAL.into(), operation(LinkAction::Transceive, "3000"))
+        .unwrap();
+    wait_for_ingress(&engine, "3000");
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -3099,8 +4141,60 @@ fn modular_radio_preparation_survives_serial_executor_migration_and_expires_with
         .unwrap();
     drop(retired);
     assert_eq!(crate::fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
-    assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
+    assert!(engine.run(|host| Ok(host.resume_sites())).unwrap());
     drop(replacement);
+
+    let chosen = station::prepare(&[(LOCAL, "1000", json!({}))], &[radio("usb")]);
+    let runtime = NativeRuntime::new(Arc::clone(&engine));
+    let revision = "confirmed-after-reservation";
+    let mut prepared = runtime.prepare(&chosen, revision).unwrap();
+    let consumed = prepared.radio.clone();
+    let duplicate = consumed.clone();
+    let proposed = Arc::clone(chosen.runtime());
+    let clock = engine.clock();
+    engine
+        .run(move |host| {
+            assert_eq!(
+                host.prepare_core(&duplicate, proposed, clock),
+                Err(RuntimeError::Rejected)
+            );
+            Ok(())
+        })
+        .unwrap();
+    runtime
+        .prepare_credentials(
+            &mut prepared,
+            &crate::configuration_private::Credentials::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        engine.apply_modular(prepared),
+        Ok(AdoptionOutcome::Confirmed)
+    );
+    assert_eq!(
+        runtime.observed().active_revision.as_deref(),
+        Some(revision)
+    );
+
+    let port = LOCAL.parse().unwrap();
+    let next = engine
+        .prepare_radio_plans(Arc::clone(chosen.runtime()))
+        .unwrap();
+    engine
+        .run(move |host| {
+            assert!(matches!(
+                host.modular_site_basis(&consumed),
+                Err(RuntimeError::Rejected)
+            ));
+            assert!(matches!(
+                host.staged_radio(&consumed, port),
+                Err(RuntimeError::Rejected)
+            ));
+            assert_eq!(host.staged_radio(&next, port)?.station.port_id(), port);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -3172,6 +4266,58 @@ fn admitted_dtmf_dial_survives_a_tick_sampled_before_its_submission() {
         outcomes[1], outcomes[0],
         "an earlier ticker sample must not discard an admitted dial"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn locking_the_receiver_ends_authorized_local_dial_progress_without_a_reload() {
+    use rpt_advanced_core::runtime::dtmf::{DigitEvent, DigitOutcome};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    assert_eq!(unsafe { start(active_configuration(&[])) }, 0);
+    let (engine, call) = selected().unwrap();
+    let revision = engine.revision.load(Ordering::Acquire);
+    engine.run(|host| {
+        let hash = "$argon2id$v=19$m=1024,t=2,p=1$Zml4dHVyZTE$B1VnpG+RsPUNLprBqRc964o5W2vBdnP8VyhbqpcwHyE";
+        host.runtime.node(LOCAL).unwrap().links().configure_admin(hash, hash, 60_000);
+        Ok(())
+    }).unwrap();
+    let enter = |digits: &'static str| {
+        let at = engine.clock();
+        engine
+            .run(move |host| {
+                let mut outcome = None;
+                for digit in digits.chars() {
+                    outcome = host.runtime.digit(
+                        LOCAL,
+                        DigitEvent::Digit {
+                            digit,
+                            now_ms: at.now_ms,
+                        },
+                    );
+                }
+                let Some(DigitOutcome::Mapped(input)) = outcome else {
+                    panic!("expected a registered receiver command");
+                };
+                host.runtime.dispatch_mapping(LOCAL, input, at)
+            })
+            .unwrap()
+    };
+    enter("*8001234#");
+    let LinkEffect::PhoneDial(_, permit) = enter("*68001852#") else {
+        panic!("expected receiver-authorized phone dial");
+    };
+    let observed = crate::host::fixture_cut_progress(&engine, revision, permit, || {
+        enter("*801#");
+        assert!(engine.current(revision));
+    });
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
+    assert_eq!(observed.unwrap(), (true, false, false, false));
 }
 
 #[cfg(target_os = "linux")]

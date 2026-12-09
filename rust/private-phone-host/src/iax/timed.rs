@@ -9,19 +9,26 @@ pub(crate) struct Event {
     pub kind: Kind,
     pub media_epoch: u64,
     pub source_start: u64,
-    pub born_ns: Option<u64>,
     pub discontinuity: bool,
 }
 /// Private source events never reinterpret ASL text or radio key state as commands.
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     None,
-    Audio(usize),
+    Audio { count: usize, born_ns: u64 },
     Gap(u32),
     Digit(u8),
     Hangup,
     Ignored,
 }
+
+fn completed_egress_epoch(status: i32, epoch: u64) -> Result<u64, IaxError> {
+    match status {
+        0 if epoch != 0 => Ok(epoch),
+        _ => Err(IaxError::Operation),
+    }
+}
+
 impl IaxPeer {
     /// Retire private encoder history and old TX eligibility on its sole owner.
     /// A fresh private call never sends legacy full-frame PCM; pending retirement
@@ -30,10 +37,8 @@ impl IaxPeer {
         // IaxClient validates and retains the required timed callbacks before adoption.
         let retire = self.api.retire_egress.unwrap();
         let mut epoch = 0;
-        match unsafe { retire(self.handle.as_ptr(), &mut epoch) } {
-            0 if epoch != 0 => Ok(epoch),
-            _ => Err(IaxError::Operation),
-        }
+        let status = unsafe { retire(self.handle.as_ptr(), &mut epoch) };
+        completed_egress_epoch(status, epoch)
     }
 
     /// Forward one immutable packet/deadline/token without re-encoding or restamping.
@@ -209,7 +214,17 @@ fn decode_source_record(
     let length = record.event_length;
     let kind = match record.event_kind {
         0 if length == 0 => Kind::None,
-        1 if length > 0 && length <= pcm_capacity => Kind::Audio(length),
+        1 if length > 0 && length <= pcm_capacity => {
+            if record.flags & 1 != 0 {
+                Kind::Audio {
+                    count: length,
+                    born_ns: record.born_ns,
+                }
+            } else {
+                // Without an original receipt, neither decoded PCM nor PLC qualifies as audio.
+                Kind::Gap(length as u32)
+            }
+        }
         2 if length <= text.len() => Kind::Ignored,
         3 if length == 0 => Kind::Hangup,
         4 if length == 1 && matches!(text[0], b'0'..=b'9' | b'A'..=b'D' | b'*' | b'#') => {
@@ -224,19 +239,27 @@ fn decode_source_record(
             return Err(IaxError::Operation);
         }
     };
-    if matches!(kind, Kind::Audio(_) | Kind::Gap(_))
+    if matches!(kind, Kind::Audio { .. } | Kind::Gap(_))
         && record.source_start.checked_add(length as u64).is_none()
     {
         #[cfg(test)]
         eprintln!("IAX source diagnostic source-range-overflow");
         return Err(IaxError::Operation);
     }
+    let discontinuity = record.flags & 2 != 0;
+    let acknowledged = requested.acknowledged_media_epoch;
+    if (discontinuity && record.media_epoch <= acknowledged)
+        || (!discontinuity && record.media_epoch != acknowledged)
+    {
+        #[cfg(test)]
+        eprintln!("IAX source diagnostic epoch-handoff");
+        return Err(IaxError::Operation);
+    }
     Ok(Event {
         kind,
         media_epoch: record.media_epoch,
         source_start: record.source_start,
-        born_ns: (record.flags & 1 != 0).then_some(record.born_ns),
-        discontinuity: record.flags & 2 != 0,
+        discontinuity,
     })
 }
 

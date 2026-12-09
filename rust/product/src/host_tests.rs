@@ -217,6 +217,274 @@ pub(super) fn host() -> Host {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_phone_policy_edit_keeps_isolation_until_confirmation_and_reuses_the_confirmed_choice() {
+    fn policy(host: &Host) -> &native::PhonePolicy {
+        host.radio_preparation
+            .active_plan(LOCAL)
+            .unwrap()
+            .phone
+            .as_ref()
+            .unwrap()
+    }
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let configured = |isolated| {
+        configuration(
+            "usb",
+            &[(Kind::PhonePatch, "", json!({"isolate_peers":isolated}))],
+        )
+    };
+    let mut host = Host::fixture_start(
+        configured(true),
+        media(),
+        services(),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let incumbent = policy(&host);
+    assert!(incumbent.settings.isolate_peers && incumbent.hold_isolation);
+    let original = Arc::clone(&incumbent.confirmed);
+    assert!(original.load(Ordering::Acquire));
+
+    let mut change = host
+        .fixture_begin_reload(configured(false), clock())
+        .unwrap();
+    pump_until(&mut host, |host| !policy(host).settings.isolate_peers);
+    let candidate = policy(&host);
+    assert!(candidate.hold_isolation);
+    let confirmation = Arc::clone(&candidate.confirmed);
+    assert!(!Arc::ptr_eq(&original, &confirmation));
+    assert!(!confirmation.load(Ordering::Acquire));
+    pump_until(&mut host, |host| change.poll(host, clock()).unwrap());
+    assert!(confirmation.load(Ordering::Acquire));
+
+    let unchanged = configured(false);
+    let ticket = host.stage_radio_plans(unchanged.runtime()).unwrap();
+    let next = host
+        .staged_radio(&ticket, LOCAL.parse().unwrap())
+        .unwrap()
+        .phone
+        .as_ref()
+        .unwrap();
+    assert!(!next.settings.isolate_peers && !next.hold_isolation);
+    assert!(Arc::ptr_eq(&confirmation, &next.confirmed));
+    drop(ticket);
+    assert!(host.fixture_stop(20));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_reuses_the_isolation_fence_after_a_lost_radio_confirmation() {
+    use crate::{
+        fixture,
+        lifecycle::{SKIP_TICKER_THREAD, tests as lifecycle},
+        management::{AdoptionOutcome, Runtime as _, native::NativeRuntime},
+    };
+    use std::sync::atomic::AtomicBool;
+
+    static WAIT_FOR_RADIO: AtomicBool = AtomicBool::new(false);
+    static REFUSE_POLL: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn ready(_: *mut c_void, _: *mut c_void) -> i32 {
+        if !WAIT_FOR_RADIO.load(Ordering::Acquire) {
+            return 0;
+        }
+        if REFUSE_POLL.swap(false, Ordering::AcqRel) {
+            fixture::CONTROL_SUBMIT_MODE.store(1, Ordering::Release);
+        }
+        1
+    }
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(lifecycle::fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configured = |device, isolated| {
+        station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    Kind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":device}}),
+                ),
+                (
+                    LOCAL,
+                    Kind::PhonePatch,
+                    "",
+                    json!({"isolate_peers":isolated}),
+                ),
+            ],
+        )
+    };
+    let mut table = unsafe { fixture::host_descriptor().read() };
+    // The native fixture uses its opaque context to enable real RX/TX callbacks.
+    table.context = ptr::without_provenance_mut(1);
+    table.radio_ready = Some(ready);
+    let engine = unsafe {
+        lifecycle::fixture_engine(
+            configured("usb", true),
+            Box::leak(Box::new(table)),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+
+    WAIT_FOR_RADIO.store(true, Ordering::Release);
+    REFUSE_POLL.store(true, Ordering::Release);
+    let outcome = lifecycle::reload(&engine, configured("replacement-usb", false));
+    WAIT_FOR_RADIO.store(false, Ordering::Release);
+    assert_eq!(outcome, Err(RuntimeError::Restore));
+    assert!(!REFUSE_POLL.load(Ordering::Acquire));
+    assert!(
+        engine
+            .run(|host| Ok(host.runtime.reload_pending()))
+            .unwrap()
+    );
+    assert!(!engine.modular_observed().status_ready);
+
+    // The regular control pump still owns the pending physical handoff.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let clock = engine.clock();
+        let (pending, status) = engine
+            .run(move |host| {
+                host.pump(clock)?;
+                Ok((
+                    host.runtime.reload_pending(),
+                    host.runtime.status(clock.now_ms),
+                ))
+            })
+            .unwrap();
+        if !pending && status.iter().all(|(_, status)| status.retiring.is_none()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native handoff did not settle: pending={pending}, status={status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let confirmation = engine
+        .run(|host| {
+            let prior = host
+                .radio_preparation
+                .active_plan(LOCAL)?
+                .phone
+                .as_ref()
+                .unwrap();
+            assert!(!prior.settings.isolate_peers && prior.hold_isolation);
+            assert!(!prior.confirmed.load(Ordering::Acquire));
+            Ok(Arc::clone(&prior.confirmed))
+        })
+        .unwrap();
+    let runtime = NativeRuntime::new(Arc::clone(&engine));
+    let mut recovered = runtime
+        .prepare(&configured("replacement-usb", false), "reapply-isolation")
+        .unwrap();
+    let ticket = recovered.radio.clone();
+    let expected = Arc::clone(&confirmation);
+    engine
+        .run(move |host| {
+            let next = host.staged_radio(&ticket, LOCAL.parse().unwrap())?;
+            let policy = next.phone.as_ref().unwrap();
+            assert!(!policy.settings.isolate_peers && policy.hold_isolation);
+            assert!(Arc::ptr_eq(&expected, &policy.confirmed));
+            Ok(())
+        })
+        .unwrap();
+
+    runtime
+        .prepare_credentials(&mut recovered, &Default::default())
+        .unwrap();
+    assert_eq!(
+        runtime.adopt(recovered).fixture_outcome(),
+        AdoptionOutcome::Confirmed
+    );
+    assert!(confirmation.load(Ordering::Acquire));
+    assert!(engine.modular_observed().status_ready);
+    assert_eq!(lifecycle::fixture_stop(), 0);
+}
+
+#[test]
+fn unavailable_link_providers_leave_the_radio_running_and_allow_the_next_edit() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let station = |kind, fields| {
+        station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    Kind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (LOCAL, kind, "", fields),
+            ],
+        )
+    };
+    let mut table = service_table();
+    table.managed_echo_provider = ptr::null();
+    table.asl_provider = ptr::null();
+    // SAFETY: the host retains the rest of the complete fixture service table.
+    let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
+    let mut host = Host::fixture_start(
+        station(Kind::RxAudio, json!({"output_gain_db":0})),
+        media(),
+        services,
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let incumbent = host.runtime.modular_configuration().unwrap().clone();
+    let generation = host.runtime.status(10)[0].1.active.unwrap();
+    let port = LOCAL.parse().unwrap();
+    for candidate in [
+        station(Kind::Echolink, echo_profile()),
+        station(
+            Kind::Allstarlink,
+            json!({"enabled":true,"node_number":1000}),
+        ),
+    ] {
+        let ticket = host.stage_radio_plans(candidate.runtime()).unwrap();
+        assert_eq!(
+            host.prepare_core(&ticket, Arc::clone(candidate.runtime()), clock()),
+            Err(RuntimeError::Preparation)
+        );
+        assert!(Arc::ptr_eq(
+            host.runtime.modular_configuration().unwrap(),
+            &incumbent
+        ));
+        assert_eq!(host.runtime.status(10)[0].1.active, Some(generation));
+    }
+    host.fixture_reload(
+        station(Kind::RxAudio, json!({"output_gain_db":-6})),
+        clock(),
+    )
+    .unwrap();
+    assert_eq!(
+        host.runtime
+            .modular_configuration()
+            .unwrap()
+            .radio
+            .port(port)
+            .unwrap()
+            .rx_audio
+            .output_gain_db,
+        -6.0
+    );
+    assert!(host.fixture_stop(20));
+}
+
 #[test]
 fn mapped_dtmf_macro_advances_without_civil_scheduling_and_reload_cancels_due_work() {
     use rpt_advanced_core::command_language::MacroOutcome;
@@ -333,7 +601,7 @@ fn echo_alias_routing_precedes_allstar_directory_lookup() {
             "a directory address is not Echo QSO admission proof"
         );
     }
-    for alias in ["3000000", "34294967296", "300012x"] {
+    for alias in ["2000", "3000000", "34294967296", "300012x"] {
         assert_eq!(host.lookup(LOCAL, alias, None), Err(RuntimeError::Rejected));
     }
     assert_eq!(
@@ -426,9 +694,54 @@ fn incoming_echo_uses_its_validated_qso_and_protocol_qualified_link_key() {
             body: Arc::from("literal crossover text"),
         },
     );
-    pump_until(&mut host, |_| {
+    pump_until(&mut host, |host| {
         state.lock().unwrap().texts == [b"2000>literal crossover text".to_vec()]
+            && host.peers.iter().all(|peer| peer.control.status_connected)
     });
+
+    let port = LOCAL.parse().unwrap();
+    let owners = [(port, host.handoff_owner(LOCAL).unwrap())].into();
+    let connection = |host: &Host, remote| {
+        host.peers
+            .iter()
+            .find(|peer| peer.remote == remote)
+            .unwrap()
+            .control
+            .connection_generation()
+    };
+    let echo_connection = connection(&host, "3002000");
+    let asl_connection = connection(&host, "2000");
+    assert_ne!(echo_connection, asl_connection);
+
+    let live = host.live_domain(&owners, clock()).unwrap();
+    let peers = &live.ports[&port];
+    assert_eq!(peers.peers.len(), 2);
+    assert_eq!(peers.link_meters.len(), 2);
+    for (kind, generation) in [
+        ("allstarlink", asl_connection),
+        ("echolink", echo_connection),
+    ] {
+        let peer = peers.peers.iter().find(|peer| peer.kind == kind).unwrap();
+        assert_eq!(peer.node.as_deref(), Some("2000"));
+        assert_eq!(peer.connection, Some(generation));
+        assert!(
+            peers
+                .link_meters
+                .contains_key(&(format!("{kind}:2000"), generation))
+        );
+    }
+
+    host.detach(LOCAL, "3002000", clock().now_ms);
+    let retired = host.live_domain(&owners, clock()).unwrap();
+    let peers = &retired.ports[&port];
+    assert_eq!(peers.peers.len(), 1);
+    assert_eq!(peers.peers[0].connection, Some(asl_connection));
+    assert_eq!(peers.link_meters.len(), 1);
+    assert!(
+        peers
+            .link_meters
+            .contains_key(&("allstarlink:2000".to_owned(), asl_connection))
+    );
     assert!(host.fixture_stop(20));
     assert_eq!(state.lock().unwrap().drops, 1);
     assert_eq!(
@@ -462,12 +775,18 @@ fn echo_disconnect_announces_and_releases_the_verified_peer() {
         .runtime
         .command(
             LOCAL,
-            operation(LinkAction::Disconnect, "3002000"),
+            operation(LinkAction::Disconnect, "30002000"),
             clock(),
             false,
         )
         .unwrap();
     host.immediate(LOCAL, effect, clock()).unwrap();
+    let port = LOCAL.parse().unwrap();
+    let active = [(port, host.handoff_owner(LOCAL).unwrap())].into();
+    let domain = host.live_domain(&active, clock()).unwrap();
+    let receipt = domain.ports[&port].last_disconnect.as_ref().unwrap();
+    assert_eq!(receipt.peer_nodes, ["3002000"]);
+    assert_eq!(receipt.removed_count, 1);
     assert!(render_queued_telemetry(&mut host, &mut owners));
     pump_until(&mut host, |_| state.lock().unwrap().drops == 1);
     assert!(host.peers.is_empty());
@@ -726,6 +1045,67 @@ fn direct_echo_binding_changes_retire_only_echo_and_fence_lookup_until_publicati
 }
 
 #[test]
+fn direct_echo_account_waits_for_an_admitted_wake_before_replacing_its_binding() {
+    use crate::management::native::AccountCredentials;
+    use rpt_advanced_core::config::resources::profiles::credentials::CredentialSlot;
+    use std::{num::NonZeroU64, sync::mpsc::sync_channel};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut host = echo_host();
+    let initial = host.echo.observations().next().unwrap();
+    let (echo, peer) = crate::link::session::tests::source_peer_with_paused_wake(LOCAL);
+    peer.lock().unwrap().continuous_async = true;
+    host.incoming_peer(echo, "192.0.2.2", clock()).unwrap();
+    pump_until(&mut host, |host| named_peer_ready(host, "3002000"));
+
+    let incumbent = host.radio_preparation.credentials.clone().unwrap();
+    let slot = CredentialSlot::Directory;
+    let version = incumbent.version(initial.1, slot).unwrap();
+    let credentials = AccountCredentials::fixture(&[(initial.1, slot, version, b"fixture")]);
+    let mut next = echo_profile();
+    next["callsign"] = json!("N0TEST-R");
+    let candidate = configuration("usb", &[(Kind::Echolink, "", next)]);
+    let attempt = NonZeroU64::new(2).unwrap();
+    let services = host.services;
+    host.asl
+        .prepare(services, attempt, candidate.runtime(), &credentials)
+        .unwrap();
+    host.echo
+        .prepare(
+            services,
+            attempt,
+            candidate.runtime(),
+            &credentials,
+            Some(&incumbent),
+        )
+        .unwrap();
+
+    let (entered, waiting) = sync_channel(1);
+    let (release, paused) = sync_channel(1);
+    peer.lock().unwrap().next_wake_pause = Some((entered, paused));
+    let wake = host.peers[0].control.wake();
+    let notifier = std::thread::spawn(move || wake.notify());
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    let progress = host.step_network_accounts(attempt, 1);
+    let detached_early = peer.lock().unwrap().async_detaches;
+    release.send(()).unwrap();
+    notifier.join().unwrap();
+
+    assert_eq!(progress, Ok(false));
+    assert_eq!(detached_early, 0);
+    for phase in [1, 3, 4] {
+        assert_eq!(host.step_network_accounts(attempt, phase), Ok(true));
+    }
+    host.finish_asl_selection(attempt).unwrap();
+    assert_eq!(peer.lock().unwrap().async_detaches, 1);
+    assert_eq!(peer.lock().unwrap().drops, 1);
+    assert_eq!(host.echo.observations().next(), Some(initial));
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn echo_ring_policy_survives_prepared_generation() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -978,6 +1358,25 @@ fn replacing_a_peer_quiesces_only_the_retired_connection() {
     );
     attach(&mut host, "4000", LinkAction::Transceive, Mode::TRANSCEIVE);
     let old = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
+    pump_until(&mut host, |host| {
+        host.peers
+            .iter()
+            .any(|peer| peer.remote == "2000" && peer.announced)
+    });
+    // The current provider reads the complete mute command. Leave its receipts
+    // queued on the host until the reconnect below has installed a new owner.
+    old.lock()
+        .unwrap()
+        .input
+        .extend([Input::Digit(b'6'), Input::Digit(b'#')]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !old.lock().unwrap().input.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "old provider did not read the command"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let retired = host
         .peers
         .iter()
@@ -985,6 +1384,60 @@ fn replacing_a_peer_quiesces_only_the_retired_connection() {
         .unwrap()
         .control
         .connection_generation();
+    let dtmf_muting = host.runtime.settings(LOCAL).unwrap().dtmf_muting;
+    let old_control = &mut host
+        .peers
+        .iter_mut()
+        .find(|peer| peer.control.connection_generation() == retired)
+        .unwrap()
+        .control;
+    let PeerAudio {
+        inbound, outbound, ..
+    } = PeerAudio::prepare(
+        old_control.snapshot().unwrap().input_rate,
+        old_control.inbound_policy(),
+        &old_control.reply_target(),
+        None,
+        false,
+        48_000 / 5,
+    )
+    .unwrap();
+    let delayed = inbound.observer().signals().reply_target();
+    let ingress_graph_generation = old_control.text_origin().station_generation;
+    old_control
+        .send(PeerCommand::Redirect {
+            inbound,
+            outbound,
+            ingress_graph_generation,
+            dtmf_muting,
+        })
+        .ok()
+        .unwrap();
+    // A following wire-text receipt proves the serial owner already queued the redirect
+    // acknowledgment. Leave that event with Host until the reconnect marks it superseded.
+    let marker = c"D 2000 1000 511 6";
+    old_control
+        .send(PeerCommand::Text {
+            text: marker.into(),
+            advisory: false,
+        })
+        .ok()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !old
+        .lock()
+        .unwrap()
+        .texts
+        .iter()
+        .any(|s| s == marker.to_bytes())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "old peer did not process its redirect"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!delayed.ended());
     // Logical removal and physical detach run as separate executor operations.
     // An incoming replacement may be admitted between those operations.
     let effect = host
@@ -1009,6 +1462,18 @@ fn replacing_a_peer_quiesces_only_the_retired_connection() {
         .control
         .connection_generation();
     assert_ne!(retired, current);
+    #[cfg(target_os = "linux")]
+    let live_connections = |host: &mut Host| {
+        let port = LOCAL.parse().unwrap();
+        let owners = std::collections::BTreeMap::from([(port, host.handoff_owner(LOCAL).unwrap())]);
+        host.live_domain(&owners, clock()).unwrap().ports[&port]
+            .peers
+            .iter()
+            .filter_map(|peer| peer.connection)
+            .collect::<Vec<_>>()
+    };
+    #[cfg(target_os = "linux")]
+    assert!(!live_connections(&mut host).contains(&retired));
     let origin = host
         .peers
         .iter()
@@ -1050,6 +1515,20 @@ fn replacing_a_peer_quiesces_only_the_retired_connection() {
     };
     assert_eq!(count(&old), 0);
     assert_eq!(count(&replacement), 1);
+    #[cfg(target_os = "linux")]
+    {
+        let unaffected = host
+            .peers
+            .iter()
+            .find(|peer| peer.remote == "4000")
+            .unwrap()
+            .control
+            .connection_generation();
+        let published = live_connections(&mut host);
+        assert!(published.contains(&current));
+        assert!(published.contains(&unaffected));
+        assert!(!published.contains(&retired));
+    }
     let surviving = host
         .peers
         .iter()
@@ -1058,7 +1537,17 @@ fn replacing_a_peer_quiesces_only_the_retired_connection() {
         .control
         .reply_target();
     host.detach_connection(LOCAL, "2000", Some(retired), clock().now_ms);
+    assert!(delayed.ended());
     assert!(!surviving.ended());
+    assert!(
+        !host
+            .runtime
+            .node(LOCAL)
+            .unwrap()
+            .radio_receive_status()
+            .muted,
+        "a command queued by the retired connection must not change the port"
+    );
     let links = host.runtime.node(LOCAL).unwrap().links();
     assert!(
         links
@@ -1078,6 +1567,19 @@ fn replacing_a_peer_quiesces_only_the_retired_connection() {
             .radio_receive_status()
             .muted
     );
+    replacement
+        .lock()
+        .unwrap()
+        .input
+        .extend([Input::Digit(b'6'), Input::Digit(b'#')]);
+    pump_until(&mut host, |host| {
+        !host
+            .runtime
+            .node(LOCAL)
+            .unwrap()
+            .radio_receive_status()
+            .muted
+    });
     assert!(host.fixture_stop(20));
 }
 
@@ -1182,7 +1684,7 @@ fn text_forwarding_backpressure_does_not_block_local_speech() {
     assert!(host.fixture_stop(20));
 }
 
-fn receive_rf_digits(owners: &mut AudioOwners, digits: &str, received_ms: u64) {
+pub(super) fn receive_rf_digits(owners: &mut AudioOwners, digits: &str, received_ms: u64) {
     for digit in digits.chars() {
         let (row, column) = match digit {
             '*' => (941.0, 1209.0),
@@ -1237,6 +1739,44 @@ fn local_radio_digits_reach_the_same_control_dispatch_as_peer_digits() {
     );
     lease.lock().unwrap().owners = Some(owners);
     assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn rf_keypad_test_reports_captured_digits_only_after_unkey() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mapped_host(json!({
+        "keypad_test": {"command":"*AB","protected":false,"action":"start_pad_test"}
+    }));
+    let lease = Arc::clone(&host.leases[0].1);
+    assert!(lease.lock().unwrap().quiesce());
+    let mut owners = lease.lock().unwrap().owners.take().unwrap();
+    let at = |now_ms| RuntimeClock { now_ms, ..clock() };
+
+    receive_rf_digits(&mut owners, "*AB#", 1000);
+    host.pump(at(1000)).unwrap();
+    receive_rf_digits(&mut owners, "BA#", 1050);
+    host.pump(at(1050)).unwrap();
+    assert!(host.take_operations().is_empty());
+
+    owners
+        .0
+        .acquire()
+        .unwrap()
+        .state()
+        .process(false, &mut [0.0; 96], 1100);
+    host.pump(at(1100)).unwrap();
+    let operations = host.take_operations();
+    let [(local, DigitOutcome::PadTest(report))] = operations.as_slice() else {
+        panic!("expected a single keypad report after RF unkey: {operations:?}");
+    };
+    assert_eq!(local, LOCAL);
+    assert_eq!(report.digits, "BA#");
+    assert!(!report.overflowed);
+
+    lease.lock().unwrap().owners = Some(owners);
+    assert!(host.fixture_stop(1200));
 }
 
 #[test]
@@ -1309,6 +1849,62 @@ fn rf_command_deadline_preserves_the_next_prefix_and_input_loss_discards_a_parti
     assert!(muted(&mut host), "a fresh complete mapping is accepted");
     lease.lock().unwrap().owners = Some(owners);
     assert!(host.fixture_stop(4001));
+}
+
+#[test]
+fn an_echolink_only_port_uses_its_callsign_for_locally_addressed_text() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let config = station::prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (
+                LOCAL,
+                Kind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
+            (LOCAL, Kind::Echolink, "", echo_profile()),
+            (
+                LOCAL,
+                Kind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+            ),
+        ],
+    );
+    let speech = Arc::<crate::media::text::tests::SpeechFixture>::default();
+    let mut host = echo_station(
+        config,
+        LOCAL,
+        crate::media::text::tests::preparer(Arc::clone(&speech)),
+    );
+    let (echo, state) = crate::link::session::tests::source_peer_on(LOCAL);
+    state.lock().unwrap().continuous_async = true;
+    host.incoming_peer(echo, "127.0.0.1", clock()).unwrap();
+    pump_until(&mut host, |host| named_peer_ready(host, "3002000"));
+    let origin = host.peers[0].control.text_origin();
+
+    for (destination, body) in [
+        ("1000", "not addressed to EchoLink"),
+        ("N0CALL-R", "locally addressed EchoLink message"),
+    ] {
+        host.human_text(
+            LOCAL,
+            HumanMessage {
+                origin: origin.clone(),
+                source: "3002000".into(),
+                represented_source: None,
+                audience: TextAudience::Node(destination.into()),
+                body: Arc::from(body),
+            },
+        );
+    }
+    pump_until(&mut host, |_| !speech.opened.lock().unwrap().is_empty());
+    assert_eq!(host.text.observation().admitted, 1);
+    assert!(speech.opened.lock().unwrap()[0].contains("locally addressed EchoLink message"));
+    assert!(host.fixture_stop(20));
 }
 
 #[test]
@@ -1546,7 +2142,11 @@ fn remote_selection_precedes_the_next_digit_in_one_host_batch() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for asynchronous in [false, true] {
-        for suffix in ["5", "#5#"] {
+        for (digits, forwarded, muted) in [
+            ("*43#5", Some('5'), false),
+            ("*43##5#", None, true),
+            ("*430", None, false),
+        ] {
             let mut host = mapped_host(
                 json!({"mute":{"command":"5","protected":false,"action":"rx_mute_toggle","target":"port"}}),
             );
@@ -1559,34 +2159,36 @@ fn remote_selection_precedes_the_next_digit_in_one_host_batch() {
                 named_peer_ready(host, "2000") && host.runtime.status(10)[0].1.retiring.is_none()
             });
             let _other = attach(&mut host, "3000", LinkAction::Transceive, Mode::TRANSCEIVE);
-            // The selected account resolves the requested node before the following symbol.
+            // The registered prefix can select a route only when the command terminates.
             state
                 .lock()
                 .unwrap()
                 .input
-                .extend(format!("*43#{suffix}").bytes().map(Input::Digit));
+                .extend(digits.bytes().map(Input::Digit));
             let mut outcomes = Vec::new();
             for _ in 0..100 {
                 host.pump(clock()).unwrap();
                 outcomes.extend(host.take_operations());
                 std::thread::sleep(Duration::from_millis(1));
             }
-            if suffix == "5" {
+            if let Some(digit) = forwarded {
                 assert!(
                     matches!(outcomes.as_slice(), [(_, DigitOutcome::Operation(operation))]
-                    if operation.command.node == "3" && operation.digit == Some('5')),
+                    if operation.command.node == "3" && operation.digit == Some(digit)),
                     "{outcomes:?}"
                 );
             } else {
-                assert!(
-                    host.runtime
-                        .node(LOCAL)
-                        .unwrap()
-                        .radio_receive_status()
-                        .muted
-                );
-                assert!(outcomes.is_empty());
+                assert!(outcomes.is_empty(), "{outcomes:?}");
             }
+            assert_eq!(
+                host.runtime
+                    .node(LOCAL)
+                    .unwrap()
+                    .radio_receive_status()
+                    .muted,
+                muted,
+                "{digits}"
+            );
             assert!(host.fixture_stop(20));
         }
     }
@@ -1805,7 +2407,7 @@ fn parrot_live_state_effect_needs_no_external_host_action() {
     );
 }
 
-fn pump_until(host: &mut Host, mut condition: impl FnMut(&mut Host) -> bool) {
+pub(super) fn pump_until(host: &mut Host, mut condition: impl FnMut(&mut Host) -> bool) {
     for _ in 0..200 {
         host.pump(clock()).unwrap();
         if condition(host) {
@@ -1942,17 +2544,25 @@ fn scheduled_and_manual_messages_share_streaming_and_cancel_in_both_hosts() {
         let lease = Arc::clone(&host.leases[0].1);
         assert!(lease.lock().unwrap().quiesce());
         let mut owners = lease.lock().unwrap().owners.take().unwrap();
-        for manual in [false, true] {
-            if manual {
-                play_message(&mut host, "report");
-            } else {
-                let Some((effect, receipt)) =
-                    host.runtime.advance_commands(LOCAL, clock()).unwrap()
-                else {
-                    panic!("due scheduled message")
-                };
-                host.immediate(LOCAL, effect, clock()).unwrap();
-                receipt.settle(true);
+        for origin in ["scheduler", "management", "DTMF selector"] {
+            match origin {
+                "scheduler" => {
+                    let Some((effect, receipt)) =
+                        host.runtime.advance_commands(LOCAL, clock()).unwrap()
+                    else {
+                        panic!("due scheduled message")
+                    };
+                    host.immediate(LOCAL, effect, clock()).unwrap();
+                    receipt.settle(true);
+                }
+                "management" => play_message(&mut host, "report"),
+                _ => {
+                    let effect = host
+                        .command(LOCAL, operation(LinkAction::Message, "9"), clock())
+                        .unwrap();
+                    assert!(matches!(effect, LinkEffect::Message { .. }));
+                    host.immediate(LOCAL, effect, clock()).unwrap();
+                }
             }
             let mut heard = false;
             for _ in 0..1000 {
@@ -1973,7 +2583,7 @@ fn scheduled_and_manual_messages_share_streaming_and_cancel_in_both_hosts() {
             }
             assert!(
                 heard,
-                "real shared producer must render {device}, manual={manual}"
+                "real shared producer must render {device} from {origin}"
             );
             let effect = host
                 .runtime
@@ -2300,6 +2910,12 @@ fn peers_survive_reload_route_events_and_detach_before_generation_reclamation() 
     )
     .unwrap();
     host.immediate(LOCAL, LinkEffect::None, clock()).unwrap();
+    let response = LinkEffect::OperatorResponse(Box::new(LinkEffect::None));
+    let nested = LinkEffect::OperatorResponse(Box::new(response));
+    assert_eq!(
+        host.immediate(LOCAL, nested, clock()),
+        Err(RuntimeError::Rejected)
+    );
     host.immediate(LOCAL, LinkEffect::SelectedRemote, clock())
         .unwrap();
     state.lock().unwrap().input.extend([
@@ -2701,6 +3317,79 @@ fn egress_retirement_waits_for_dispatch_and_redirect() {
 }
 
 #[test]
+fn remote_hangup_before_redirect_ack_does_not_restore_retired_ingress() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let state = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
+
+    // Publish the new adapter, then drive its pending redirect without draining
+    // the peer's control events. The first Host poll must see the hangup as well.
+    assert!(host.leases[0].1.lock().unwrap().quiesce());
+    assert!(host.try_refresh(LOCAL, clock()).unwrap());
+    let active = host.runtime.status(clock().now_ms)[0].1.active.unwrap();
+    let generation = host.runtime.adapter_control_mut(LOCAL, active).unwrap();
+    let (connection, command) = generation.redirects.pop().unwrap();
+    let [(expected, observer)] = generation.awaiting.as_slice() else {
+        panic!("one live peer must have one expected redirect");
+    };
+    assert_eq!(connection, *expected);
+    let redirected = observer.signals().reply_target();
+
+    let peer = &mut host.peers[0].control;
+    assert_eq!(peer.connection_generation(), connection);
+    peer.send(command).ok().unwrap();
+    let marker = c"D 2000 1000 512 6";
+    peer.send(PeerCommand::Text {
+        text: marker.into(),
+        advisory: false,
+    })
+    .ok()
+    .unwrap();
+    // Commands execute in order: seeing the following text means the redirect
+    // acknowledgment has already reached Host's queue.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !state
+        .lock()
+        .unwrap()
+        .texts
+        .iter()
+        .any(|text| text == marker.to_bytes())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "redirect acknowledgment not queued"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!redirected.ended());
+    state
+        .lock()
+        .unwrap()
+        .input
+        .push_back(Input::Text(b"!!DISCONNECT!!"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !peer.remote_hung_up() || !redirected.ended() {
+        assert!(Instant::now() < deadline, "peer hangup not observed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // A stale attempt to attach this ended receipt would make pump return Stale.
+    host.pump(clock()).unwrap();
+    assert!(host.peers.is_empty());
+    assert!(
+        host.runtime
+            .adapter_control_mut(LOCAL, active)
+            .unwrap()
+            .awaiting
+            .is_empty()
+    );
+    assert!(host.status_text(LOCAL).unwrap().contains("no active links"));
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn withdrawn_peer_clears_a_queued_redirect_and_acknowledgment() {
     struct Resume(Arc<Barrier>);
     impl Drop for Resume {
@@ -2891,10 +3580,6 @@ fn device_handoff_retains_unique_owners_and_refuses_failed_or_duplicate_open() {
     let mut first = host();
     let mut second = host();
     let first_lease = first.leases[0].1.clone();
-    {
-        let mut lease = first_lease.lock().unwrap();
-        lease.binding.next = lease.binding.active.clone();
-    }
     let second_lease = second.leases[0].1.clone();
     let settings = GenerationSettings {
         node: LOCAL.into(),
@@ -2915,6 +3600,43 @@ fn device_handoff_retains_unique_owners_and_refuses_failed_or_duplicate_open() {
     let owners = first_lease.lock().unwrap().owners.take().unwrap();
     assert!(!first_lease.lock().unwrap().attach(owners));
     device.close();
+    #[cfg(target_os = "linux")]
+    {
+        let port = LOCAL.parse().unwrap();
+        let revision = first.radio_preparation.revision.clone().unwrap();
+        assert!(first.modular_revision_matches(&revision));
+        let generation = first.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        assert!(generation.is_current());
+        {
+            let owner = first_lease.lock().unwrap();
+            assert!(!owner.quiesced && !owner.quiescing);
+            assert!(owner.worker.is_none());
+            assert!(owner.binding.active.is_some());
+        }
+        // The configured generation can still answer logical status while
+        // the closed physical worker supplies no current radio observations.
+        let owners = [(port, generation.id())].into();
+        let status = first.live_domain(&owners, clock()).unwrap();
+        let station = &status.ports[&port];
+        assert!(station.receiver.is_some());
+        assert!(station.physical_status.is_none());
+        assert!(station.physical_transmit.is_none());
+        assert!(station.receive_sample_ms.is_none());
+        assert!(station.status_meters.iter().all(Option::is_none));
+        assert!(matches!(
+            first.begin_radio_preview(port, revision, generation.id(), None),
+            Err(RuntimeError::Busy)
+        ));
+        assert!(!first_lease.lock().unwrap().binding.preview.occupied());
+    }
+    // Publication consumed the candidate. Closing the radio does not stage another binding.
+    assert_eq!(device.poll_finish_update(false), Err(RuntimeError::Restore));
+    assert!(!device.open(&settings));
+    {
+        let mut lease = first_lease.lock().unwrap();
+        assert!(lease.worker.is_none());
+        lease.binding.next = lease.binding.active.clone();
+    }
     assert!(device.open(&settings));
     {
         let mut lease = second_lease.lock().unwrap();
@@ -3000,6 +3722,227 @@ fn pending_radio_retirement_is_pumped_without_reopening_or_discarding_owners() {
     assert!(host.fixture_stop(20));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn retired_station_preview_cannot_restore_over_the_reopened_port() {
+    use crate::host::preview::Progress;
+    use std::sync::atomic::Ordering;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let first = Mutex::new(native_maintenance::Calls::default());
+    let second = Mutex::new(native_maintenance::Calls::default());
+    let open = |calls| {
+        Host::fixture_start(
+            configuration("usb", &[]),
+            media(),
+            native_maintenance::tracked_services(calls),
+            Instant::now(),
+            clock(),
+        )
+        .unwrap()
+    };
+    let port = LOCAL.parse().unwrap();
+    let apply = |host: &mut Host, gain| {
+        let revision = host.radio_preparation.revision.clone().unwrap();
+        let generation = host.handoff_owner(LOCAL).unwrap();
+        let config = configuration(
+            "usb",
+            &[(Kind::RxAudio, "", json!({"output_gain_db": gain}))],
+        );
+        let staged = host.stage_radio_plans(config.runtime()).unwrap();
+        assert!(host.modular_revision_matches(&revision));
+        assert!(matches!(
+            host.begin_radio_preview(port, revision.clone(), generation, Some(config.runtime())),
+            Err(RuntimeError::Busy)
+        ));
+        drop(staged);
+        let ticket = host
+            .begin_radio_preview(port, revision, generation, Some(config.runtime()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            host.poll_radio_preview(&ticket, false),
+            Ok(Progress::Complete)
+        );
+        ticket
+    };
+    let mut retiring = open(&first);
+    let old_ticket = apply(&mut retiring, -6);
+    assert!(retiring.fixture_stop(20));
+    assert!(matches!(
+        retiring.next_preview_recovery(),
+        Err(RuntimeError::Restore)
+    ));
+
+    let mut reopened = open(&second);
+    assert!(reopened.next_preview_recovery().unwrap().is_none());
+    let _current_ticket = apply(&mut reopened, -3);
+    let opens = crate::fixture::RADIO_OPENS.load(Ordering::Acquire);
+    assert_eq!(
+        reopened.poll_radio_preview(&old_ticket, true),
+        Err(RuntimeError::Restore)
+    );
+    let (restore, reverse) = reopened.next_preview_recovery().unwrap().unwrap();
+    assert!(
+        !reverse,
+        "the new owner's applied preview requires a fresh restore"
+    );
+    assert_eq!(
+        reopened.poll_radio_preview(&restore, reverse),
+        Ok(Progress::Complete)
+    );
+    assert!(reopened.next_preview_recovery().unwrap().is_none());
+    assert_eq!(crate::fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    assert!(reopened.fixture_stop(21));
+}
+
+#[test]
+fn retained_port_status_survives_shared_site_retirement_until_radio_quiesces() {
+    thread_local! { static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    unsafe extern "C" fn quiesce(_: *mut c_void, _: *mut c_void) -> i32 {
+        i32::from(PENDING.get())
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut table = service_table();
+    table.radio_quiesce = Some(quiesce);
+    // SAFETY: the isolated fixture callbacks and retained descriptor outlive the host.
+    let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
+    let config = |device: &str, add_port| {
+        let mut ports = vec![(LOCAL, "1000", device, json!({}))];
+        if add_port {
+            ports.push((SECOND_LOCAL, "1001", "usb2", json!({})));
+        }
+        stations(
+            &ports,
+            &[
+                (LOCAL, Kind::Allstarlink, "", json!({"enabled":false})),
+                (
+                    station::SITE,
+                    Kind::Output,
+                    "shared-relay",
+                    json!({"enabled":false}),
+                ),
+                (LOCAL, Kind::Output, "port-relay", json!({"enabled":false})),
+            ],
+        )
+    };
+    let mut host = Host::fixture_start(
+        config("usb", false),
+        media(),
+        services,
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    assert!(
+        host.status_text(station::SITE)
+            .unwrap()
+            .contains("site transmit-inhibited=")
+    );
+    assert!(
+        host.status_text(LOCAL)
+            .unwrap()
+            .contains("site transmit-inhibited=")
+    );
+
+    #[cfg(target_os = "linux")]
+    let check_resources = |host: &mut Host, site_present: bool| {
+        use rpt_advanced_core::config::resources::{PortKey, candidate::ResourceScope};
+        let site = ResourceScope::Site(station::SITE.parse().unwrap());
+        let port = ResourceScope::Port(LOCAL.parse().unwrap());
+        let config = host.runtime.modular_configuration().unwrap();
+        let binding = |scope, key| {
+            config
+                .registry
+                .named_binding(scope, Kind::Output, &PortKey::new(key))
+                .unwrap()
+                .id
+        };
+        let shared = binding(site, "shared-relay");
+        let local = binding(port, "port-relay");
+        let mut view = crate::management::live::Domain::default();
+        host.live_site_status(&mut view, clock());
+        assert_eq!(view.resources[&(port, local)]["key"], "port-relay");
+        for scope in [site, port] {
+            assert_eq!(view.resources.contains_key(&(scope, shared)), site_present);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    check_resources(&mut host, true);
+
+    #[cfg(target_os = "linux")]
+    let incumbent = (
+        LOCAL.parse().unwrap(),
+        host.radio_preparation.revision.clone().unwrap(),
+        host.handoff_owner(LOCAL).unwrap(),
+    );
+
+    struct ReleaseRadio;
+    impl Drop for ReleaseRadio {
+        fn drop(&mut self) {
+            PENDING.set(false);
+        }
+    }
+    let release_radio = ReleaseRadio;
+    PENDING.set(true);
+    let _attempt = host
+        .fixture_begin_reload(config("replacement-usb", true), clock())
+        .unwrap();
+    assert!(host.runtime.reload_pending());
+    #[cfg(target_os = "linux")]
+    {
+        assert!(!host.modular_revision_matches(&incumbent.1));
+        assert!(matches!(
+            host.begin_radio_preview(incumbent.0, incumbent.1, incumbent.2, None),
+            Err(RuntimeError::Busy)
+        ));
+        let (_, lease) = host
+            .leases
+            .iter()
+            .find(|(name, _)| name == SECOND_LOCAL)
+            .expect("prepared new port reservation");
+        {
+            let reserved = lease.lock().unwrap();
+            assert!(reserved.binding.next.is_some());
+            assert!(reserved.binding.active.is_none());
+        }
+        assert_eq!(
+            super::site::with_live_station(&host.leases, SECOND_LOCAL, |_, _| true),
+            None,
+            "unpublished port cannot supply site or status samples"
+        );
+    }
+    // Match finish_reload_sites(false) when shutdown interrupts station handoff.
+    drop(host.abort_sites());
+    assert!(!host.stop(20));
+    assert!(host.runtime.reload_pending());
+    assert!(host.runtime.shared_site_name().is_none());
+    assert_eq!(
+        host.status_text(station::SITE),
+        Err(RuntimeError::MissingNode)
+    );
+    let port_status = host.status_text(LOCAL).unwrap();
+    assert!(
+        port_status.contains("site transmit-inhibited="),
+        "{port_status}"
+    );
+    assert!(
+        port_status.contains(&format!("{LOCAL} has no active links")),
+        "{port_status}"
+    );
+
+    #[cfg(target_os = "linux")]
+    check_resources(&mut host, false);
+    drop(release_radio);
+    assert!(host.fixture_stop(21));
+    assert_eq!(host.status_text(LOCAL), Err(RuntimeError::MissingNode));
+}
+
 #[test]
 fn peer_radio_unkey_completes_remote_commands_with_the_original_reply_target() {
     use rpt_advanced_core::remote_base_command::RemoteCommand;
@@ -3040,7 +3983,7 @@ fn peer_radio_unkey_completes_remote_commands_with_the_original_reply_target() {
             "timed out waiting for peer unkey"
         );
         match host.peers[0].control.received_event() {
-            Some(Event::ReceivedDigit(symbol, receipt)) => {
+            Some(ReceivedEvent::Digit(symbol, receipt)) => {
                 assert_eq!(receipt.reply, reply);
                 assert!(
                     host.runtime
@@ -3051,7 +3994,7 @@ fn peer_radio_unkey_completes_remote_commands_with_the_original_reply_target() {
                         .is_none()
                 );
             }
-            Some(Event::ReceivedUnkey(receipt)) => {
+            Some(ReceivedEvent::Unkey(receipt)) => {
                 assert_eq!(receipt.reply, reply);
                 let mut outcomes = host
                     .runtime
@@ -3243,6 +4186,42 @@ fn failed_audio_preparation_and_attachment_preserve_start_and_reload_state() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn speech_worker_start_failure_cannot_confirm_a_partial_radio_adoption() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let incumbent = host.radio_preparation.revision.clone().unwrap();
+    let incumbent_runtime = host.runtime.revision();
+    assert!(host.modular_revision_matches(&incumbent));
+
+    // The physical station can accept a candidate while the secondary text
+    // worker fails to start. Neither revision has a confirmed complete owner.
+    TextExecutor::refuse_next_worker_start();
+    let result = host.fixture_reload(
+        configuration(
+            "usb",
+            &[(
+                Kind::TxSignaling,
+                "",
+                json!({"ptt":{"timing":{"hang_ms":20}}}),
+            )],
+        ),
+        clock(),
+    );
+    assert_eq!(result, Err(RuntimeError::Restore));
+    assert_ne!(host.runtime.revision(), incumbent_runtime);
+    assert_eq!(
+        host.radio_preparation.revision.as_deref(),
+        Some(incumbent.as_str())
+    );
+    assert!(!host.modular_revision_matches(&incumbent));
+    assert_eq!(host.poll_reload(clock()), Err(RuntimeError::Preparation));
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
 fn peer_processing_preparation_and_retirement_follow_the_audio_generation() {
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -3392,10 +4371,59 @@ fn peer_processing_preparation_and_retirement_follow_the_audio_generation() {
             )],
         )
     };
-    let mut host = Host::management_only(media(), services(), Instant::now()).unwrap();
+    let mut host = Host::management_only(
+        media(),
+        services(),
+        Instant::now(),
+        rpt_advanced_core::runtime::Runtime::idle(),
+    )
+    .unwrap();
     host.radio_preparation.fixture_set_api(api);
     host.fixture_reload(config(-10), clock()).unwrap();
     assert!(state.prepared.lock().unwrap().is_empty());
+    #[cfg(target_os = "linux")]
+    {
+        use crate::{
+            host::webrtc::PortAdmission, link::session::status::ReceiveStatus,
+            management::live::WebRtcObservation,
+        };
+
+        let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        let incumbent = host.runtime.status(10)[0].1.active;
+        let observation = Arc::new(Mutex::new(WebRtcObservation {
+            binding: "00000000-0000-4000-8000-000000000029".parse().unwrap(),
+            connection_generation: 1,
+            transceive: true,
+            graph_generation: 0,
+            anchor: None,
+            codec_input: None,
+            decoded: None,
+            ingress: None,
+            sender_rate: None,
+            receiver_quality: Vec::new(),
+        }));
+        // With an empty station, the transceive application's ingress is the
+        // only candidate that requests a link processing instance.
+        state.reject.store(true, Ordering::Release);
+        let refused = host.attach_webrtc(
+            PortAdmission {
+                port: LOCAL.parse().unwrap(),
+                session: "00000000-0000-4000-8001-000000000029".parse().unwrap(),
+                transceive: true,
+                keys: Some(Arc::new(ReceiveStatus::unkeyed())),
+                closed: Arc::default(),
+                observation: Arc::clone(&observation),
+            },
+            owner,
+            clock(),
+        );
+        state.reject.store(false, Ordering::Release);
+        assert!(matches!(refused, Err(RuntimeError::Preparation)));
+        assert_eq!(host.runtime.status(10)[0].1.active, incumbent);
+        assert_eq!(observation.lock().unwrap().graph_generation, 0);
+        pump_until(&mut host, |host| host.applications.is_empty());
+        assert!(state.prepared.lock().unwrap().is_empty());
+    }
     let codec_rate = 8_000;
     let _peer = attach_at_rate(
         &mut host,
@@ -3416,6 +4444,23 @@ fn peer_processing_preparation_and_retirement_follow_the_audio_generation() {
     pump_until(&mut host, |_| {
         state.processed.load(Ordering::Acquire) == original
     });
+    let incumbent_connection = host.peers[0].control.connection_generation();
+    host.runtime.incoming(LOCAL, "2001", true).unwrap();
+    let (candidate_io, candidate_peer) = peer(codec_rate);
+    state.reject.store(true, Ordering::Release);
+    let rejected = host.attach_peer(LOCAL, "2001", Mode::TRANSCEIVE, candidate_io, clock());
+    state.reject.store(false, Ordering::Release);
+    assert_eq!(rejected, Err(RuntimeError::Preparation));
+    pump_until(&mut host, |host| {
+        named_peer_ready(host, "2000") && candidate_peer.lock().unwrap().drops == 1
+    });
+    assert_eq!(host.peers.len(), 1);
+    assert_eq!(
+        host.peers[0].control.connection_generation(),
+        incumbent_connection
+    );
+    assert_eq!(only_live(state, -10.0), original);
+
     let prior_document = Arc::clone(host.runtime.modular_configuration().unwrap());
     let prior_revision = host.runtime.revision();
     let prior_generation = host.runtime.status(10)[0].1.active;
@@ -3586,6 +4631,8 @@ fn failed_device_restoration_leaves_inactive_generations_safe_to_pump_and_stop()
         ),
         Err(RuntimeError::Busy)
     );
+    assert!(host.modular_rollback_confirmed("work-held"));
+    assert!(lease.lock().unwrap().binding.next.is_none());
     assert_eq!(host.runtime.status(10)[0].1.active, active);
     assert!(Arc::ptr_eq(
         host.runtime.modular_configuration().unwrap(),
@@ -3595,12 +4642,37 @@ fn failed_device_restoration_leaves_inactive_generations_safe_to_pump_and_stop()
     assert!(!host.runtime.reload_pending());
     assert_eq!(resources(), before);
     assert!(work.is_current());
+
+    // Core can acknowledge its rollback without matching the last Host confirmation.
+    let ticket = host.stage_radio_plans(first.runtime()).unwrap();
+    host.prepare_core(&ticket, first.runtime().clone(), clock())
+        .unwrap();
+    let confirmed_revision = host.activated_revision;
+    host.activated_revision = revision.checked_add(1).unwrap();
+    let result = host.begin_core_adoption(
+        ticket,
+        "wrong-confirmed-revision".into(),
+        Default::default(),
+        first.inputs().clone(),
+        clock(),
+    );
+    host.activated_revision = confirmed_revision;
+    assert_eq!(result, Err(RuntimeError::Busy));
+    assert!(host.runtime.reload_rollback_confirmed());
+    assert!(!host.modular_rollback_confirmed("wrong-confirmed-revision"));
+    assert_eq!(resources(), before);
+    assert!(work.is_current());
     drop(work);
 
     let mut adoption = host
         .fixture_begin_reload(configuration("unavailable", &[]), clock())
         .unwrap();
     assert!(host.runtime.reload_pending());
+    assert!(host.radio_preparation.adopting.is_some());
+    assert!(matches!(
+        host.stage_radio_plans(first.runtime()),
+        Err(RuntimeError::Busy)
+    ));
     assert_eq!(adoption.poll(&mut host, clock()), Ok(false));
     assert_eq!(host.runtime.status(10)[0].1.active, active);
     assert_eq!(host.runtime.status(10)[0].1.protected_owners, 1);
@@ -3631,6 +4703,8 @@ fn failed_device_restoration_leaves_inactive_generations_safe_to_pump_and_stop()
     ));
     assert_eq!(host.runtime.revision(), revision);
     assert!(!host.runtime.reload_pending());
+    assert!(host.radio_preparation.rollback.is_none());
+    assert!(lease.lock().unwrap().binding.next.is_none());
     assert_eq!(resources(), (before.0 + 2, before.1 + 1));
     assert!(host.runtime.status(10)[0].1.active.is_none());
     assert!(!host.status_text(LOCAL).unwrap().contains("local-rx:"));
@@ -3717,6 +4791,41 @@ fn replacement_retry_classification_preserves_non_busy_failures() {
     ] {
         assert_eq!(replacement_completed(Err(error.clone())), Err(error));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unconfigured_host_rejects_native_echo_peers_without_starting_media() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut host = Host::management_only(
+        media(),
+        services(),
+        Instant::now(),
+        rpt_advanced_core::runtime::Runtime::idle(),
+    )
+    .unwrap();
+    assert!(host.runtime.modular_configuration().is_none());
+    for incoming in [true, false] {
+        let (io, provider) = crate::link::session::tests::source_peer_on(LOCAL);
+        let result = if incoming {
+            host.incoming_peer(io, "192.0.2.2", clock())
+        } else {
+            host.attach_peer(LOCAL, "3002000", Mode::TRANSCEIVE, io, clock())
+        };
+        assert_eq!(result, Err(RuntimeError::MissingNode));
+        let state = provider.lock().unwrap();
+        assert_eq!(state.drops, 1);
+        assert!(state.bound_radio.is_none());
+        assert!(state.texts.is_empty());
+    }
+    assert!(matches!(
+        host.command(LOCAL, operation(LinkAction::Command, "invalid"), clock()),
+        Err(RuntimeError::MissingNode)
+    ));
+    assert!(host.peers.is_empty());
+    assert!(host.fixture_stop(20));
 }
 
 #[test]
@@ -4134,6 +5243,113 @@ fn radio_status_overflow_reaches_stream_without_misattributing_edges() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn host_reloads_static_speech_and_retires_its_inflight_provider_on_shutdown() {
+    use crate::media::{
+        prewarm::Prewarm,
+        text::tests::{SpeechFixture, preparer},
+    };
+    use std::time::Duration;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let profile = |text| {
+        configuration(
+            "usb",
+            &[
+                (
+                    Kind::TelemetrySettings,
+                    "",
+                    json!({"speech":{"voice":"voice.onnx","level_db":0}}),
+                ),
+                (
+                    Kind::Identifier,
+                    "warm",
+                    json!({
+                        "first_key_only": true,
+                        "speech":{"text":text,"model":"voice.onnx"},
+                        "morse":{"text":"ID"}
+                    }),
+                ),
+            ],
+        )
+    };
+    let first = "Await first station cue.";
+    let second = "Await replacement station cue.";
+    let provider = Arc::new(SpeechFixture::default());
+    let mut host = Host::fixture_start(
+        profile(first),
+        preparer(Arc::clone(&provider)),
+        services(),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let baseline_owners = Arc::strong_count(&provider);
+    let await_open = |text: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !provider
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == text)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "static clip {text:?} did not begin synthesis"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let publish = |host: &mut Host, expected: &str| {
+        let accepted = Arc::clone(host.runtime.modular_configuration().unwrap());
+        assert!(
+            accepted
+                .speech_prewarm()
+                .iter()
+                .any(|clip| clip.text == expected)
+        );
+        host.prewarm_speech(accepted);
+    };
+
+    let revision = host.radio_preparation.revision.clone().unwrap();
+    Prewarm::fail_next_start_for_test();
+    publish(&mut host, first);
+    assert!(host.speech_prewarm.is_none());
+    assert!(host.modular_revision_matches(&revision));
+    assert_eq!(Arc::strong_count(&provider), baseline_owners);
+
+    publish(&mut host, first);
+    await_open(first);
+    assert_eq!(Arc::strong_count(&provider), baseline_owners + 1);
+
+    // Keep speculative work paused until the new configuration is accepted.
+    let foreground = host.media.activity.begin();
+    host.fixture_reload(profile(second), clock()).unwrap();
+    publish(&mut host, second);
+    drop(foreground);
+
+    await_open(second);
+    assert_eq!(Arc::strong_count(&provider), baseline_owners + 1);
+    assert_eq!(
+        provider
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.as_str() == first)
+            .count(),
+        1
+    );
+
+    assert!(host.fixture_stop(20));
+    assert!(host.speech_prewarm.is_none());
+    assert_eq!(Arc::strong_count(&provider), baseline_owners);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn clock_speech_forecast_uses_distinct_notice_windows_when_local_time_is_available() {
     unsafe extern "C" fn local_time(
         _: *mut c_void,
@@ -4331,6 +5547,162 @@ fn status_keeps_a_calendar_issue_separate_from_an_independent_startup_event() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn replacing_an_unacknowledged_peer_publishes_only_the_successor_lifecycle() {
+    assert_successor_lifecycle(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_station_redirect_after_logical_departure_cannot_publish_the_old_peer() {
+    assert_successor_lifecycle(true);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_successor_lifecycle(pump_before_physical_detach: bool) {
+    use crate::management::status::edges::Payload;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let blocker = attach(&mut host, "4000", LinkAction::Transceive, Mode::TRANSCEIVE);
+    let reserve_receiver_dial = |host: &mut Host| {
+        let effect = host
+            .runtime
+            .command(
+                LOCAL,
+                operation(LinkAction::Transceive, "2000"),
+                clock(),
+                false,
+            )
+            .unwrap();
+        let LinkEffect::Connect(attempt) = effect else {
+            panic!("expected a receiver dial reservation");
+        };
+        assert_eq!(
+            host.runtime.finish_connect(LOCAL, attempt, true, clock()),
+            Ok(true)
+        );
+        PendingLinkDial {
+            outgoing: true,
+            receiver: host.runtime.node(LOCAL).unwrap().command_work(),
+            operator_wait: host.runtime.begin_operator_work(LOCAL),
+            ..PendingLinkDial::default()
+        }
+    };
+
+    let mut first_dial = reserve_receiver_dial(&mut host);
+    assert!(first_dial.receiver.is_some());
+    let pause = Arc::new(Barrier::new(2));
+    blocker.lock().unwrap().pause = Some(Arc::clone(&pause));
+
+    // Both polling peers share one native I/O owner. Hold its existing readiness
+    // callback until the first 2000 endpoint is queued but cannot acknowledge ingress.
+    pause.wait();
+    let first = host.attach_peer_observed(
+        LOCAL,
+        "2000",
+        Mode::TRANSCEIVE,
+        peer(48000).0,
+        clock(),
+        &mut first_dial,
+    );
+    pause.wait();
+    first.unwrap();
+    let predecessor = host
+        .peers
+        .iter()
+        .find(|peer| peer.remote == "2000")
+        .unwrap();
+    assert!(!predecessor.control.status_connected);
+    let previous = predecessor.control.connection_generation();
+    assert!(host.pending_link_dials.contains_key(&previous));
+
+    // Logical departure and its physical detach are separate executor operations.
+    let effect = host
+        .runtime
+        .command(
+            LOCAL,
+            operation(LinkAction::Disconnect, "2000"),
+            clock(),
+            false,
+        )
+        .unwrap();
+    assert!(matches!(effect, LinkEffect::Detach(_)));
+    if pump_before_physical_detach {
+        // Engine::operation and Engine::effect are separate control submissions.
+        // Service the native redirect from the ticker between those submissions.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match host.pump(clock()) {
+                Ok(()) => {
+                    assert!(Instant::now() < deadline, "missing predecessor redirect");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => {
+                    assert_eq!(
+                        error,
+                        RuntimeError::Link(rpt_advanced_core::link::AdmissionError::Denied)
+                    );
+                    break;
+                }
+            }
+        }
+        host.immediate(LOCAL, effect, clock()).unwrap();
+        assert!(host.peers.iter().all(|peer| peer.remote != "2000"));
+    }
+    let mut successor_dial = reserve_receiver_dial(&mut host);
+    assert!(successor_dial.receiver.is_some());
+    host.attach_peer_observed(
+        LOCAL,
+        "2000",
+        Mode::TRANSCEIVE,
+        peer(48000).0,
+        clock(),
+        &mut successor_dial,
+    )
+    .unwrap();
+    pump_until(&mut host, |host| {
+        host.peers
+            .iter()
+            .any(|peer| peer.remote == "2000" && !peer.superseded && peer.control.status_connected)
+    });
+    let successor = host
+        .peers
+        .iter()
+        .find(|peer| peer.remote == "2000" && !peer.superseded)
+        .unwrap()
+        .control
+        .connection_generation();
+    assert_ne!(previous, successor);
+    assert!(host.pending_link_dials.is_empty());
+    host.detach(LOCAL, "2000", clock().now_ms);
+    let (lost, events) = host.status_edges.drain();
+    assert!(!lost);
+    let events: Vec<_> = events
+        .into_iter()
+        .filter_map(|edge| match edge.payload {
+            Payload::Peer {
+                id,
+                connection,
+                kind,
+                ..
+            } if id == "allstarlink:2000" => Some((connection, kind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (successor, "link.connected"),
+            (successor, "link.disconnected")
+        ]
+    );
+    assert!(host.fixture_stop(20));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn status_keeps_network_connect_and_disconnect_between_captures() {
     use crate::management::status::edges::Payload;
 
@@ -4350,7 +5722,10 @@ fn status_keeps_network_connect_and_disconnect_between_captures() {
     let connection = host.peers[0].control.connection_generation();
     host.peer_status_connected(LOCAL, connection, clock().now_ms);
     host.detach(LOCAL, "2000", clock().now_ms);
+    assert!(host.peers.is_empty());
+    // The same late ingress receipt carries both the status and announcement.
     host.peer_status_connected(LOCAL, connection, clock().now_ms);
+    host.announce_peer_attachment(LOCAL, "2000", connection);
     let (lost, edges) = host.status_edges.drain();
     assert!(!lost);
     let observed: Vec<_> = edges
@@ -4376,8 +5751,99 @@ fn status_keeps_network_connect_and_disconnect_between_captures() {
     assert_eq!(*disconnected, "link.disconnected");
     assert_eq!(status["state"], "connected");
     assert_eq!(status["direction"], "incoming");
+    assert_eq!(status["muted"], false);
     assert_eq!(status["connection_generation"], connection.to_string());
     assert!(host.fixture_stop(20));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connect_status_acknowledgement_cannot_publish_after_the_port_stops() {
+    use crate::management::status::edges::Payload;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    host.runtime.incoming(LOCAL, "2000", true).unwrap();
+    let (io, provider) = peer(8000);
+    host.attach_peer(LOCAL, "2000", Mode::TRANSCEIVE, io, clock())
+        .unwrap();
+    let control = &host.peers[0].control;
+    assert!(!control.status_connected);
+    let connection = control.connection_generation();
+    let _ = host.status_edges.drain();
+
+    // Stop the runtime before the host handles a delayed provider ingress receipt.
+    assert_eq!(host.site_shutdown(20), Ok(true));
+    let _ = host.runtime.stop(20);
+    assert!(host.runtime.node(LOCAL).is_none());
+    host.peer_status_connected(LOCAL, connection, 21);
+    assert!(host.peers[0].control.status_connected);
+    let (lost, edges) = host.status_edges.drain();
+    assert!(!lost);
+    assert!(
+        edges
+            .iter()
+            .all(|edge| !matches!(edge.payload, Payload::Peer { .. }))
+    );
+    assert!(host.fixture_stop(22));
+    assert_eq!(provider.lock().unwrap().drops, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn polled_link_status_uses_the_successor_while_the_previous_owner_retires() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let provider = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
+    pump_until(&mut host, |host| host.peers[0].control.status_connected);
+    let mut predecessor = host.peers.remove(0);
+    let previous = predecessor.control.connection_generation();
+
+    let effect = host
+        .runtime
+        .command(
+            LOCAL,
+            operation(LinkAction::Disconnect, "2000"),
+            clock(),
+            false,
+        )
+        .unwrap();
+    assert!(matches!(effect, LinkEffect::Detach(_)));
+    host.runtime
+        .node(LOCAL)
+        .unwrap()
+        .links()
+        .retire_source(&predecessor.control.reply_target());
+    predecessor.superseded = true;
+    predecessor.control.stop();
+
+    host.runtime.incoming(LOCAL, "2000", true).unwrap();
+    host.attach_peer(LOCAL, "2000", Mode::TRANSCEIVE, peer(8000).0, clock())
+        .unwrap();
+    pump_until(&mut host, |host| host.peers[0].control.status_connected);
+    let current = host.peers[0].control.connection_generation();
+    assert_ne!(current, previous);
+
+    // Hold the old owner record at the observation boundary after logical
+    // replacement. Normally the next control turn removes this record.
+    host.peers.insert(0, predecessor);
+    let port = LOCAL.parse().unwrap();
+    let owners = [(port, host.handoff_owner(LOCAL).unwrap())].into();
+    let domain = host.live_domain(&owners, clock()).unwrap();
+    let [link] = domain.ports[&port].peers.as_slice() else {
+        panic!("expected one live link for the replacement");
+    };
+    assert_eq!(link.node.as_deref(), Some("2000"));
+    assert_eq!(link.connection, Some(current));
+    assert_eq!(link.state, "connected");
+
+    drop(host.peers.remove(0));
+    assert!(host.fixture_stop(20));
+    assert_eq!(provider.lock().unwrap().drops, 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -4483,10 +5949,312 @@ fn status_recovers_latest_peer_key_after_a_bounded_edge_backlog() {
         .extend([Input::RadioUnkey, Input::RadioUnkey]);
     await_provider();
     assert_eq!(drain_peer_status(&mut host), (false, vec![false]));
+
+    // Let the provider queue one more key before publishing the port removal.
+    provider
+        .lock()
+        .unwrap()
+        .input
+        .extend([Input::RadioKey, Input::RadioKey]);
+    await_provider();
+    assert_eq!(host.peers[0].control.receive_status_key(), Some(true));
+
+    let disabled = stations(&[(LOCAL, "1000", "usb", json!({"enabled":false}))], &[]);
+    host.fixture_reload(disabled, clock()).unwrap();
+    assert!(host.peers.is_empty());
+    assert!(matches!(
+        host.live_domain(&owners, clock()),
+        Err(RuntimeError::MissingNode)
+    ));
+    let (lost, edges) = host.status_edges.drain();
+    assert!(!lost);
+    assert!(
+        edges
+            .iter()
+            .all(|edge| !matches!(edge.payload, Payload::Peer { .. })),
+        "peer status was published for a retired port"
+    );
     assert!(host.fixture_stop(20));
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn status_samples_each_webrtc_station_independently_while_one_route_is_publishing() {
+    use crate::{
+        host::webrtc::PortAdmission, link::session::status::ReceiveStatus,
+        management::live::WebRtcObservation,
+    };
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = Host::fixture_start(
+        stations(
+            &[
+                (LOCAL, "1000", "usb", json!({})),
+                (SECOND_LOCAL, "1001", "usb2", json!({})),
+            ],
+            &[],
+        ),
+        media(),
+        services(),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let mut owners = std::collections::BTreeMap::new();
+    let mut endpoints = Vec::new();
+    let mut views = Vec::new();
+    let prepare = |port, connection: u64, transceive: bool, closed| {
+        let binding = format!("00000000-0000-4000-8000-{connection:012}")
+            .parse()
+            .unwrap();
+        let session = format!("00000000-0000-4000-8001-{connection:012}")
+            .parse()
+            .unwrap();
+        let view = Arc::new(Mutex::new(WebRtcObservation {
+            binding,
+            connection_generation: connection,
+            transceive,
+            graph_generation: 0,
+            anchor: None,
+            codec_input: None,
+            decoded: None,
+            ingress: None,
+            sender_rate: None,
+            receiver_quality: Vec::new(),
+        }));
+        PortAdmission {
+            port,
+            session,
+            transceive,
+            keys: transceive.then(|| Arc::new(ReceiveStatus::unkeyed())),
+            closed,
+            observation: view,
+        }
+    };
+    let port = LOCAL.parse().unwrap();
+    let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+    let settled = |host: &mut Host| {
+        host.applications.is_empty()
+            && host
+                .runtime
+                .status(clock().now_ms)
+                .iter()
+                .all(|(_, status)| status.retiring.is_none())
+    };
+
+    // Browser cancellation before the media task takes the queued endpoint.
+    let request = prepare(port, 5, false, Arc::default());
+    let cancelled = request.observation.clone();
+    let routes = host.attach_webrtc(request, owner.clone(), clock()).unwrap();
+    assert_eq!(cancelled.lock().unwrap().graph_generation, 0);
+    drop(routes);
+    pump_until(&mut host, settled);
+    assert_eq!(cancelled.lock().unwrap().graph_generation, 0);
+
+    // The same binding may already have an admitted source. A losing receipt
+    // must not publish its graph or retire the current source.
+    let request = prepare(port, 6, false, Arc::default());
+    let rejected = request.observation.clone();
+    let binding = rejected.lock().unwrap().binding;
+    let incumbent = rpt_advanced_core::link::PeerSignals::for_webrtc(binding.uuid()).reply_target();
+    host.runtime
+        .node(LOCAL)
+        .unwrap()
+        .links()
+        .attach_ingress(PeerIdentity::webrtc(binding.uuid()), incumbent.clone())
+        .unwrap();
+    let mut routes = host.attach_webrtc(request, owner, clock()).unwrap();
+    let mut endpoint = None;
+    pump_until(&mut host, |_| {
+        endpoint = routes.take();
+        endpoint.is_some()
+    });
+    let endpoint = endpoint.unwrap();
+    assert!(!endpoint.admitted());
+    assert_eq!(
+        host.pump(clock()),
+        Err(RuntimeError::Link(
+            rpt_advanced_core::link::AdmissionError::Stale
+        ))
+    );
+    assert!(!routes.live());
+    assert!(!endpoint.admitted());
+    assert!(!incumbent.ended());
+    assert_eq!(rejected.lock().unwrap().graph_generation, 0);
+    host.runtime
+        .node(LOCAL)
+        .unwrap()
+        .links()
+        .retire_source(&incumbent);
+    drop(endpoint);
+    drop(routes);
+    pump_until(&mut host, settled);
+
+    for (local, connection, transceive) in [(LOCAL, 7_u64, true), (SECOND_LOCAL, 8, false)] {
+        let port = local.parse().unwrap();
+        let admission = |closed| prepare(port, connection, transceive, closed);
+        let request = admission(Arc::default());
+        let view = request.observation.clone();
+        let binding = view.lock().unwrap().binding;
+        let owner = host.runtime.node(local).unwrap().command_work().unwrap();
+        owners.insert(port, owner.id());
+        let other = if local == LOCAL { SECOND_LOCAL } else { LOCAL };
+        let other_owner = host.runtime.node(other).unwrap().command_work().unwrap();
+        assert!(other_owner.is_current());
+        assert!(matches!(
+            host.attach_webrtc(admission(Arc::default()), other_owner, clock()),
+            Err(RuntimeError::Rejected)
+        ));
+        let already_closed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(matches!(
+            host.attach_webrtc(admission(already_closed), owner.clone(), clock()),
+            Err(RuntimeError::Rejected)
+        ));
+        let mut routes = host.attach_webrtc(request, owner.clone(), clock()).unwrap();
+        let application = host.applications.last().unwrap();
+        assert!(application.status_observation().is_none());
+        if transceive {
+            // A published transport stamp cannot supply an ingress observer before attachment.
+            view.lock().unwrap().graph_generation = 1;
+            let observation = application.status_observation().unwrap();
+            assert!(observation.ingress.is_none());
+            assert_eq!(observation.connection_generation, connection);
+            view.lock().unwrap().graph_generation = 0;
+        }
+        assert!(matches!(
+            host.attach_webrtc(admission(Arc::default()), owner, clock()),
+            Err(RuntimeError::Rejected)
+        ));
+        let mut endpoint = None;
+        pump_until(&mut host, |_| {
+            if endpoint.is_none() {
+                endpoint = routes.take();
+            }
+            endpoint.as_ref().is_some_and(|e| e.admitted())
+        });
+        endpoints.push((routes, endpoint.unwrap()));
+        views.push((port, binding, connection, transceive, view));
+    }
+    for busy in [false, true, false] {
+        let _publishing = busy.then(|| views[0].4.lock().unwrap());
+        let sample = host.live_domain(&owners, clock()).unwrap();
+        for (i, (port, binding, connection, transceive, _)) in views.iter().enumerate() {
+            let status = &sample.ports[port];
+            if busy && i == 0 {
+                assert!(status.peers.is_empty());
+                assert!(status.webrtc.is_empty());
+                continue;
+            }
+            assert_eq!(
+                status.webrtc.keys().copied().collect::<Vec<_>>(),
+                [*binding]
+            );
+            assert_eq!(status.webrtc[binding].connection_generation, *connection);
+            let [peer] = status.peers.as_slice() else {
+                panic!("expected only this station's admitted route")
+            };
+            assert_eq!(peer.media_binding, Some(binding.to_string()));
+            assert_eq!(peer.connection, Some(*connection));
+            assert_eq!(
+                peer.mode,
+                Some(if *transceive { "transceive" } else { "listen" })
+            );
+            assert_eq!(peer.transmit_keyed, transceive.then_some(false));
+        }
+    }
+    let (routes, endpoint) = endpoints.remove(0);
+    drop(endpoint);
+    let closing = host
+        .applications
+        .iter()
+        .find(|app| app.binding == views[0].1)
+        .unwrap();
+    assert!(closing.status_observation().unwrap().ingress.is_none());
+    drop(routes);
+    assert!(closing.status_observation().is_none());
+    pump_until(&mut host, |host| host.applications.len() == 1);
+    assert_eq!(host.applications[0].binding, views[1].1);
+    let sample = host.live_domain(&owners, clock()).unwrap();
+    let retired = &sample.ports[&views[0].0];
+    assert!(retired.peers.is_empty());
+    assert!(retired.webrtc.is_empty());
+    let remaining = &sample.ports[&views[1].0];
+    assert_eq!(remaining.peers.len(), 1);
+    assert_eq!(
+        remaining.webrtc[&views[1].1].connection_generation,
+        views[1].2
+    );
+    // Another browser has selected the same station but has not yet attached.
+    let port = views[1].0;
+    let previous = host
+        .runtime
+        .node(SECOND_LOCAL)
+        .unwrap()
+        .command_work()
+        .unwrap();
+    let waiting = prepare(port, 9, false, Arc::default());
+    pump_until(&mut host, |host| {
+        host.runtime
+            .status(10)
+            .iter()
+            .all(|(_, status)| status.retiring.is_none())
+    });
+    host.fixture_reload(stations(&[(LOCAL, "1000", "usb", json!({}))], &[]), clock())
+        .unwrap();
+    assert!(!previous.is_current());
+    assert!(host.runtime.node(SECOND_LOCAL).is_none());
+    assert!(matches!(
+        host.attach_webrtc(
+            prepare(port, 10, false, Arc::default()),
+            previous.clone(),
+            clock(),
+        ),
+        Err(RuntimeError::MissingNode)
+    ));
+    pump_until(&mut host, |host| {
+        host.applications.is_empty()
+            && host
+                .runtime
+                .status(10)
+                .iter()
+                .all(|(_, status)| status.retiring.is_none())
+    });
+    assert!(!endpoints[0].0.live());
+    assert!(!endpoints[0].1.admitted());
+
+    host.fixture_reload(
+        stations(
+            &[
+                (LOCAL, "1000", "usb", json!({})),
+                (SECOND_LOCAL, "1001", "usb2", json!({})),
+            ],
+            &[],
+        ),
+        clock(),
+    )
+    .unwrap();
+    let current = host
+        .runtime
+        .node(SECOND_LOCAL)
+        .unwrap()
+        .command_work()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&previous, &current));
+    assert!(matches!(
+        host.attach_webrtc(waiting, previous, clock()),
+        Err(RuntimeError::Rejected)
+    ));
+    let sample = host
+        .live_domain(&[(port, current.id())].into(), clock())
+        .unwrap();
+    assert!(sample.ports[&port].peers.is_empty());
+    assert!(sample.ports[&port].webrtc.is_empty());
+
+    drop(endpoints);
+    assert!(host.fixture_stop(170));
+}
+
 #[test]
 fn webrtc_status_retains_busy_observations_and_reports_overflow_on_the_live_route() {
     use crate::{
@@ -4530,6 +6298,15 @@ fn webrtc_status_retains_busy_observations_and_reports_overflow_on_the_live_rout
             clock(),
         )
         .unwrap();
+    // A receive edge can be pending while the station is still waiting for
+    // the media endpoint to acknowledge installation.
+    let _ = host.status_edges.drain();
+    keys.observe(90, true);
+    keys.observe(91, false);
+    host.collect_peer_status_edges();
+    assert!(host.status_edges.drain().1.is_empty());
+    assert!(keys.pending());
+
     let mut endpoint = None;
     pump_until(&mut host, |_| {
         if endpoint.is_none() {
@@ -4537,7 +6314,22 @@ fn webrtc_status_retains_busy_observations_and_reports_overflow_on_the_live_rout
         }
         endpoint.as_ref().is_some_and(|route| route.admitted())
     });
-    let _ = host.status_edges.drain();
+    host.collect_peer_status_edges();
+    assert!(!keys.pending());
+    let (lost, edges) = host.status_edges.drain();
+    assert!(!lost);
+    let observed = edges
+        .iter()
+        .filter_map(|edge| match &edge.payload {
+            Payload::Peer { kind, .. } if matches!(*kind, "link.keyed" | "link.unkeyed") => {
+                Some((edge.at_ms, *kind))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed, [(90, "link.keyed"), (91, "link.unkeyed")]);
+    let text = host.status_text(LOCAL).unwrap();
+    assert!(text.lines().any(|line| line.starts_with("  webrtc ")));
 
     // A delayed control poll misses one toggle while the media owner is publishing its snapshot.
     let publishing = observation.lock().unwrap();

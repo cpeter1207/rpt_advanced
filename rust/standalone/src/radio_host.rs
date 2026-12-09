@@ -293,7 +293,7 @@ pub unsafe extern "C" fn radio_site_snapshot(
 /// Bind optional TX metadata before activation, without acquiring hardware.
 ///
 /// # Safety
-/// `radio` is this host's unique retained reservation on serialized control.
+/// A non-null `radio` must be this host's unique reservation on serialized control.
 pub unsafe extern "C" fn radio_metadata_bind(
     _: *mut c_void,
     radio: *mut c_void,
@@ -313,8 +313,8 @@ pub unsafe extern "C" fn radio_metadata_bind(
 /// Product host callback that starts one radio's GPIO and audio path.
 ///
 /// # Safety
-/// `context` must remain live until all radios have been destroyed, and `radio` must be the
-/// unique prepared station handle. The provider set must remain loaded through destroy.
+/// A non-null `context` must remain live through destruction of every radio. A non-null
+/// `radio` must be the unique prepared station handle with its provider set retained.
 pub unsafe extern "C" fn radio_activate(
     context: *mut c_void,
     radio: *mut c_void,
@@ -376,7 +376,7 @@ fn finish_activation(
 /// Advance only the already-owned native control mailbox.
 ///
 /// # Safety
-/// `radio` is a live reservation serialized by the product control executor.
+/// A non-null `radio` must be a live reservation serialized by the product control executor.
 pub unsafe extern "C" fn radio_service(_: *mut c_void, radio: *mut c_void) -> i32 {
     // SAFETY: the caller retains the unique radio reservation through this call.
     let Some(handle) = (unsafe { radio.cast::<RadioHandle>().as_mut() }) else {
@@ -388,7 +388,7 @@ pub unsafe extern "C" fn radio_service(_: *mut c_void, radio: *mut c_void) -> i3
 /// Observe initial remote admission; no hardware I/O runs on this caller.
 ///
 /// # Safety
-/// `radio` is a live reservation serialized by the product control executor.
+/// A non-null `radio` must be a live reservation serialized by the product control executor.
 pub unsafe extern "C" fn radio_ready(_: *mut c_void, radio: *mut c_void) -> i32 {
     // SAFETY: the product retains this unique reservation until checked retirement.
     let Some(handle) = (unsafe { radio.cast::<RadioHandle>().as_mut() }) else {
@@ -400,7 +400,7 @@ pub unsafe extern "C" fn radio_ready(_: *mut c_void, radio: *mut c_void) -> i32 
 /// Poll retirement while preserving callbacks and the partially started owner.
 ///
 /// # Safety
-/// The caller retains `radio` and all callback contexts until this returns zero.
+/// For a non-null `radio`, the caller retains the live radio and all callbacks until this returns zero.
 pub unsafe extern "C" fn radio_quiesce(_: *mut c_void, radio: *mut c_void) -> i32 {
     // SAFETY: same serialized reservation; this does not transfer its ownership.
     let Some(handle) = (unsafe { radio.cast::<RadioHandle>().as_mut() }) else {
@@ -412,7 +412,8 @@ pub unsafe extern "C" fn radio_quiesce(_: *mut c_void, radio: *mut c_void) -> i3
 /// Submit copied control intent and transfer an independent SDK ticket.
 ///
 /// # Safety
-/// `radio` is live; operation/output are complete borrowed records with unique output.
+/// Non-null inputs must refer to a live radio and a complete operation record. A non-null
+/// output must be exclusively writable for one complete ticket.
 pub unsafe extern "C" fn radio_remote_submit(
     _: *mut c_void,
     radio: *mut c_void,
@@ -457,8 +458,7 @@ pub unsafe extern "C" fn radio_destroy(_: *mut c_void, radio: *mut c_void) {
 /// callback; unlike the Asterisk adapter, standalone has no external channel-driver hook to set.
 ///
 /// # Safety
-/// `peer` and `radio` must refer to live handles from this host, and neither may be destroyed
-/// during this call.
+/// Non-null `peer` and `radio` must refer to live handles from this host throughout the call.
 pub unsafe extern "C" fn peer_bind_radio(
     _: *mut c_void,
     peer: *mut c_void,
@@ -473,4 +473,50 @@ pub unsafe extern "C" fn peer_bind_radio(
         return -1;
     };
     if radio.active.is_some() { 0 } else { -1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn absent_radio_inputs_return_errors_without_publishing_a_ticket() {
+        let missing = ptr::null_mut();
+        let controls: [unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32; 3] =
+            [radio_service, radio_ready, radio_quiesce];
+        let mut old_context = 0_u8;
+        let mut ticket = crate::abi::rptadv_remote_ticket_v1 {
+            struct_size: u32::MAX,
+            abi_version: u32::MAX,
+            context: ptr::from_mut(&mut old_context).cast(),
+            source: None,
+            take: None,
+            destroy: None,
+        };
+
+        // SAFETY: All absent pointers are null sentinels. The sole non-null output
+        // is complete, initialized, and exclusively borrowed.
+        unsafe {
+            for control in controls {
+                assert_eq!(control(missing, missing), -1);
+            }
+            assert_eq!(radio_metadata_bind(missing, missing, None), -1);
+            assert_eq!(
+                radio_activate(missing, missing, None, missing, None, missing),
+                -1
+            );
+            assert_eq!(
+                radio_remote_submit(missing, missing, ptr::null(), 0, ptr::null_mut()),
+                -1
+            );
+            assert_eq!(
+                radio_remote_submit(missing, missing, ptr::null(), 0, &mut ticket),
+                -1
+            );
+            assert_eq!(peer_bind_radio(missing, missing, missing), -1);
+        }
+        assert_eq!((ticket.struct_size, ticket.abi_version), (0, 0));
+        assert!(ticket.context.is_null());
+    }
 }

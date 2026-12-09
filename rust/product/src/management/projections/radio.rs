@@ -288,12 +288,10 @@ pub(super) fn scope(
         ),
     ] {
         for (path, author) in profiles.processing_band_sources(scope, kind) {
-            if value.pointer(path).is_some() {
-                out.sources
-                    .entry((scope, kind, None))
-                    .or_default()
-                    .insert(path.into(), super::Origin::Resource(author));
-            }
+            out.sources
+                .entry((scope, kind, None))
+                .or_default()
+                .insert(path.into(), super::Origin::Resource(author));
         }
         out.fixed_effective.insert((scope, kind), value);
     }

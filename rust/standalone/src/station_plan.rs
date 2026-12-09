@@ -124,16 +124,16 @@ unsafe fn checked_station_tables(
     Ok((ownership, physical))
 }
 
-/// Accept only a complete provider table, after reading its size prefix.
-unsafe fn complete<T: Copy>(pointer: *const T) -> Result<T, i32> {
+/// Copy a complete, aligned ABI record after checking its size prefix.
+pub(super) unsafe fn complete<T: Copy>(pointer: *const T) -> Result<T, i32> {
     if pointer.is_null() || !pointer.is_aligned() {
         return Err(-2);
     }
-    // SAFETY: the getter provides at least its readable size word.
+    // SAFETY: a non-null ABI record supplies at least its readable size word.
     if (unsafe { pointer.cast::<u32>().read() } as usize) < size_of::<T>() {
         return Err(-2);
     }
-    // SAFETY: the retained DSO owns this complete immutable table.
+    // SAFETY: the caller lends the complete immutable record for this read.
     Ok(unsafe { pointer.read() })
 }
 unsafe extern "C" fn inspect(

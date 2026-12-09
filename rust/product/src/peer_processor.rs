@@ -11,16 +11,16 @@ pub(super) struct Processor {
 
 impl Processor {
     pub(super) fn process(&mut self, pcm: &mut [f32]) -> bool {
-        let Some(block) = self.samples.get_mut(..pcm.len()) else {
-            return false;
-        };
-        if let Some(result) = self.graph.process_f32(pcm) {
+        if let Some(result) = self.graph.process_f32(pcm, self.samples.len()) {
             if result.is_err() {
                 return false;
             }
             self.float_output.apply(pcm);
             return true;
         }
+        let Some(block) = self.samples.get_mut(..pcm.len()) else {
+            return false;
+        };
         self.signed_input.apply(pcm);
         for (target, source) in block.iter_mut().zip(pcm.iter()) {
             *target = signed_pcm16(*source);

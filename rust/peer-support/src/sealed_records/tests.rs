@@ -422,6 +422,31 @@ fn secret_and_envelope_debug_and_errors_expose_no_values() {
         debug == expected,
         "Debug rendered data from an opaque value"
     );
+    for (error, expected) in [
+        (
+            SealedError::InvalidIdentity,
+            "invalid sealed record identity",
+        ),
+        (SealedError::SizeLimit, "sealed record exceeds byte limit"),
+        (
+            SealedError::InvalidEnvelope,
+            "invalid sealed record envelope",
+        ),
+        (
+            SealedError::UnsupportedFormat,
+            "unsupported sealed record format",
+        ),
+        (
+            SealedError::EntropyUnavailable,
+            "sealed record entropy unavailable",
+        ),
+        (
+            SealedError::EncryptionFailed,
+            "sealed record encryption failed",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
     for text in [
         format!("{resolved:?}"),
         format!("{invalid:?} {invalid}"),

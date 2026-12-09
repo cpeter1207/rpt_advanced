@@ -261,17 +261,8 @@ impl Host {
                 port.last_dial = receipt.dial.clone();
             }
             for (event, issue, terminal) in node.observed_events() {
-                use rpt_advanced_core::schedule::recurrence::Error;
-                let label = issue.map(|e| match e {
-                    Error::Provider => "provider",
-                    Error::Text => "text",
-                    Error::Zone => "zone",
-                    Error::Parse => "parse",
-                    Error::Range => "range",
-                    Error::Limit => "limit",
-                });
                 let mut fields = serde_json::json!(terminal);
-                fields["issue"] = serde_json::json!(label);
+                fields["issue"] = serde_json::json!(issue);
                 domain.resources.insert(
                     (
                         rpt_advanced_core::config::resources::candidate::ResourceScope::Port(*id),
@@ -293,7 +284,9 @@ impl Host {
                             app.port == *id && app.binding.uuid() == binding && app.live()
                         })?;
                         let status = application.status_observation()?;
-                        let keyed = application.keys.as_ref().and_then(|keys| keys.key());
+                        let keyed = application
+                            .receive_status()
+                            .and_then(|(keys, _)| keys.key());
                         let peer = webrtc_peer(&status, rx.into(), keyed);
                         port.webrtc.insert(status.binding, status);
                         return Some(peer);
@@ -307,7 +300,17 @@ impl Host {
                     let status = logical
                         .iter()
                         .find(|status| alias.as_ref().is_some_and(|alias| alias == &status.name));
-                    Some(peer_value(identity, rx.into(), status, owner))
+                    let row = peer_value(identity, rx.into(), status, owner);
+                    if let Some(owner) = owner {
+                        port.link_meters.insert(
+                            (
+                                numeric_peer_id(identity),
+                                owner.control.connection_generation(),
+                            ),
+                            owner.control.status_meters(),
+                        );
+                    }
+                    Some(row)
                 })
                 .collect();
             // Retry intent has no active ingress transport and does not masquerade as one.
@@ -327,24 +330,6 @@ impl Host {
                     ))
                 })
                 .collect();
-            for peer in self
-                .peers
-                .iter()
-                .filter(|peer| peer.local == local && !peer.superseded)
-            {
-                let connection = peer.control.connection_generation();
-                if let Some(status) = port
-                    .peers
-                    .iter()
-                    .find(|status| status.connection == Some(connection))
-                    && let Some(node) = &status.node
-                {
-                    port.link_meters.insert(
-                        (format!("{}:{node}", status.kind), connection),
-                        peer.control.status_meters(),
-                    );
-                }
-            }
             port.peers.sort_unstable_by(|a, b| {
                 (a.kind, &a.node, &a.call_id, &a.media_binding).cmp(&(
                     b.kind,
@@ -353,7 +338,7 @@ impl Host {
                     &b.media_binding,
                 ))
             });
-            let _ = site::with_live_station(&self.leases, &local, true, |worker, status| {
+            let _ = site::with_live_station(&self.leases, &local, |worker, status| {
                 port.meters = worker.meters();
                 port.status_meters = worker.status_meters();
                 port.physical_status = worker.physical_status(now_ms);
@@ -377,10 +362,12 @@ impl Host {
         }
         for attempt in &self.phone_dials {
             let (port, station, id, value) = attempt.status_observation();
-            if owners.get(&port).copied() == station
-                && let Some(port) = domain.ports.get_mut(&port)
+            if let Some(projected) = domain
+                .ports
+                .get_mut(&port)
+                .filter(|_| owners.get(&port).copied() == station)
             {
-                port.phone_progress.insert(id.to_string(), (id, value));
+                projected.phone_progress.insert(id.to_string(), (id, value));
             }
         }
         for port in domain.ports.values_mut() {
@@ -394,15 +381,6 @@ impl Host {
 
 /// Latest public call state on the exact station generation, used to publish real transitions.
 pub(super) type PhoneObservations = BTreeMap<(Id, String), (u64, Call)>;
-
-fn protocol_label(protocol: ProtocolId) -> &'static str {
-    match protocol {
-        ProtocolId::AllStarLink => "allstarlink",
-        ProtocolId::EchoLink => "echolink",
-        ProtocolId::Phone => "phone",
-        ProtocolId::WebRtc => "webrtc",
-    }
-}
 
 fn mode_label(mode: Mode) -> &'static str {
     if mode.transmits() {
@@ -499,7 +477,7 @@ fn peer_value(
 
 fn webrtc_peer(status: &WebRtcObservation, receive: Receive, keyed: Option<bool>) -> Peer {
     Peer {
-        kind: "webrtc",
+        kind: protocol_label(ProtocolId::WebRtc),
         node: None,
         call_id: None,
         media_binding: Some(status.binding.to_string()),
@@ -571,12 +549,12 @@ impl Host {
             .into_iter()
             .find(|s| s.name == peer.remote);
         let reply = peer.control.reply_target();
-        let muted = reply.rx_muted();
+        // The serialized owner publishes the new ingress before any mute command can select it.
         let status = peer_value(
             &identity,
             Receive {
-                muted,
-                active: !muted && reply.active(),
+                muted: false,
+                active: reply.active(),
             },
             logical.as_ref(),
             Some(peer),
@@ -658,24 +636,20 @@ impl Host {
 
     fn collect_webrtc_status_edges(&mut self) {
         for app in self.applications.iter().filter(|app| app.live()) {
-            let Some(keys) = &app.keys else { continue };
+            let Some((keys, generation)) = app.receive_status() else {
+                continue;
+            };
             if keys.lost() {
                 self.status_edges.mark_lost();
             }
             if !keys.pending() {
                 continue;
             }
-            let Some(node) = self.runtime.node(&app.port.to_string()) else {
-                continue;
-            };
-            let Some(work) = node.command_work() else {
-                continue;
-            };
-            let Some((_, receive)) = node
-                .links()
-                .ingress_receive_status()
-                .find(|(id, _)| id.webrtc_binding() == Some(app.binding.uuid()))
-            else {
+            let Some((_, receive)) = self.runtime.node(&app.port.to_string()).and_then(|node| {
+                node.links()
+                    .ingress_receive_status()
+                    .find(|(id, _)| id.webrtc_binding() == Some(app.binding.uuid()))
+            }) else {
                 continue;
             };
             let Some(observation) = app.status_observation() else {
@@ -686,7 +660,7 @@ impl Host {
                 let status = webrtc_peer(&observation, receive.into(), Some(keyed));
                 self.status_edges.push(Edge {
                     port: app.port,
-                    generation: work.id(),
+                    generation,
                     at_ms,
                     payload: Payload::Peer {
                         id: id.clone(),
@@ -846,7 +820,7 @@ impl Host {
 mod tests {
     use super::*;
     use crate::fixture::station::LOCAL;
-    use crate::host::tests::{clock, host};
+    use crate::host::tests::{clock, host, pump_until};
     use rpt_advanced_core::{
         command::{Command, LinkAction},
         runtime::dtmf::DigitOperation,
@@ -940,6 +914,476 @@ mod tests {
         assert_eq!(retry.permanent, Some(true));
         assert!(!retry.receive.active && !retry.receive.muted);
         assert!(retry.connection_generation.is_none() && retry.media.is_none());
+        assert!(host.fixture_stop(20));
+    }
+
+    #[test]
+    fn peer_status_keeps_provider_key_and_muted_station_activity_separate() {
+        use crate::link::session::tests::{Input, peer};
+        use std::time::{Duration, Instant};
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut host = host();
+        let clock = clock();
+        let port = LOCAL.parse::<Id>().unwrap();
+        let (io, provider) = peer(8000);
+        host.runtime.incoming(LOCAL, "2000", true).unwrap();
+        host.attach_peer(LOCAL, "2000", Mode::TRANSCEIVE, io, clock)
+            .unwrap();
+        let until = |host: &mut Host, ready: &mut dyn FnMut(&Host) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready(host) {
+                assert!(
+                    Instant::now() < deadline,
+                    "status observation did not arrive"
+                );
+                host.pump(clock).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until(&mut host, &mut |host| {
+            host.peers[0].control.status_connected
+        });
+        let owner = host.handoff_owner(LOCAL).unwrap();
+        let connection = host.peers[0].control.connection_generation();
+        let owners = BTreeMap::from([(port, owner)]);
+        let initial = host.live_domain(&owners, clock).unwrap();
+        let [row] = initial.ports[&port].peers.as_slice() else {
+            panic!("expected the acknowledged peer before its first key observation");
+        };
+        assert_eq!(row.transmit_keyed, None);
+        assert!(!row.receive.muted && !row.receive.active);
+        let _ = host.status_edges.drain();
+
+        provider
+            .lock()
+            .unwrap()
+            .input
+            .push_back(Input::Text(b"!NEWKEY!"));
+        let mute = rpt_advanced_core::command_language::prepare_runtime_action(&json!({
+            "action": "rx_mute_toggle", "target": "peers", "link_type": "allstarlink"
+        }))
+        .unwrap();
+        for (keyed, muted) in [(false, false), (true, false), (false, true), (true, true)] {
+            let reply = host.fixture_peer_reply(LOCAL, "2000").unwrap();
+            if reply.rx_muted() != muted {
+                let (local, effect) = host
+                    .runtime
+                    .management_action(port, "operator", &mute, clock)
+                    .unwrap();
+                host.immediate(&local, effect, clock).unwrap();
+                assert_eq!(reply.rx_muted(), muted);
+            }
+            provider.lock().unwrap().input.push_back(if keyed {
+                Input::RadioKey
+            } else {
+                Input::RadioUnkey
+            });
+            let mut edge = None;
+            until(&mut host, &mut |host| {
+                let (lost, edges) = host.status_edges.drain();
+                assert!(!lost);
+                edge = edges.into_iter().find(|edge| {
+                    matches!(
+                        &edge.payload,
+                        Payload::Peer {
+                            kind: "link.keyed" | "link.unkeyed",
+                            ..
+                        }
+                    )
+                });
+                edge.is_some()
+            });
+            let edge = edge.unwrap();
+            assert_eq!((edge.port, edge.generation), (port, owner));
+            let Payload::Peer {
+                id,
+                connection: observed,
+                kind,
+                value: Some(value),
+            } = edge.payload
+            else {
+                panic!("expected a published key transition");
+            };
+            assert_eq!(id, "allstarlink:2000");
+            assert_eq!(observed, connection);
+            assert_eq!(kind, if keyed { "link.keyed" } else { "link.unkeyed" });
+            assert_eq!(value["transmit_keyed"], keyed);
+            assert_eq!(value["muted"], muted);
+            assert_eq!(value["active"], keyed && !muted);
+            let snapshot = host.live_domain(&owners, clock).unwrap();
+            let row = &snapshot.ports[&port].peers[0];
+            assert_eq!(row.connection, Some(connection));
+            assert_eq!(row.transmit_keyed, Some(keyed));
+            assert_eq!(row.receive.muted, muted);
+            assert_eq!(row.receive.active, keyed && !muted);
+        }
+
+        // Hold status collection while the provider reports more transitions than
+        // its bounded observation queue can deliver in one control turn.
+        {
+            let mut provider = provider.lock().unwrap();
+            provider
+                .input
+                .extend((0..32).flat_map(|_| [Input::RadioUnkey, Input::RadioKey]));
+            provider.input.push_back(Input::RadioUnkey);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !provider.lock().unwrap().input.is_empty()
+            || host.peers[0].control.receive_status_key() != Some(false)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "provider did not report last unkey"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        host.collect_peer_status_edges();
+        let (lost, queued) = host.status_edges.drain();
+        assert!(lost);
+        assert_eq!(queued.len(), 64);
+        for pair in queued.chunks_exact(2) {
+            assert!(matches!(
+                &pair[0].payload,
+                Payload::Peer {
+                    kind: "link.unkeyed",
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &pair[1].payload,
+                Payload::Peer {
+                    kind: "link.keyed",
+                    ..
+                }
+            ));
+        }
+        let snapshot = host.live_domain(&owners, clock).unwrap();
+        let row = &snapshot.ports[&port].peers[0];
+        assert_eq!(row.transmit_keyed, Some(false));
+        assert!(!row.receive.active);
+        host.collect_peer_status_edges();
+        let (lost, queued) = host.status_edges.drain();
+        assert!(!lost && queued.is_empty());
+
+        host.detach(LOCAL, "2000", clock.now_ms);
+        let retired = host.live_domain(&owners, clock).unwrap();
+        assert!(retired.ports[&port].peers.is_empty());
+        assert!(retired.ports[&port].link_meters.is_empty());
+        assert!(host.fixture_stop(20));
+    }
+
+    #[test]
+    fn status_keeps_each_link_key_mute_and_meter_owner_separate() {
+        use crate::{
+            fixture::station::{self, SECOND_LOCAL},
+            link::session::tests::{Input, peer},
+            media::text::tests::preparer,
+        };
+        use rpt_advanced_core::config::resources::candidate::ResourceKind as Kind;
+        use std::time::{Duration, Instant};
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let stations = [(SECOND_LOCAL, "1001", "usb2"), (LOCAL, "1000", "usb")];
+        let ports = stations.map(|(local, node, _)| (local, node, json!({})));
+        let resources: Vec<_> = stations
+            .into_iter()
+            .flat_map(|(local, node, device)| {
+                [
+                    (
+                        local,
+                        Kind::Interface,
+                        "",
+                        json!({"audio":{"device_identifier": device}}),
+                    ),
+                    (
+                        local,
+                        Kind::Allstarlink,
+                        "",
+                        json!({"enabled": true, "node_number": node.parse::<u64>().unwrap()}),
+                    ),
+                ]
+            })
+            .collect();
+        let clock = clock();
+        let mut host = Host::fixture_start(
+            station::prepare(&ports, &resources),
+            preparer(Arc::default()),
+            crate::host::tests::services(),
+            Instant::now(),
+            clock,
+        )
+        .unwrap();
+
+        // Admit the same node to a physically different port first. A lookup
+        // keyed only by the remote number would choose that port's meters.
+        let remote = "3000";
+        let providers = stations.map(|(local, _, _)| {
+            let (io, provider) = peer(8000);
+            host.runtime.incoming(local, remote, true).unwrap();
+            host.attach_peer(local, remote, Mode::TRANSCEIVE, io, clock)
+                .unwrap();
+            provider
+        });
+        let until = |host: &mut Host, ready: &dyn Fn(&Host) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready(host) {
+                assert!(Instant::now() < deadline, "peer status did not arrive");
+                host.pump(clock).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until(&mut host, &|host| {
+            host.peers
+                .iter()
+                .all(|owner| owner.control.status_connected)
+        });
+
+        let mute = rpt_advanced_core::command_language::prepare_runtime_action(&json!({
+            "action": "rx_mute_toggle", "target": "peer", "parameter": remote
+        }))
+        .unwrap();
+        let (local, effect) = host
+            .runtime
+            .management_action(LOCAL.parse().unwrap(), "operator", &mute, clock)
+            .unwrap();
+        host.immediate(&local, effect, clock).unwrap();
+
+        for provider in providers {
+            provider
+                .lock()
+                .unwrap()
+                .input
+                .extend([Input::Text(b"!NEWKEY!"), Input::RadioKey]);
+        }
+        until(&mut host, &|host| {
+            host.peers
+                .iter()
+                .all(|owner| owner.control.receive_status_key() == Some(true))
+        });
+
+        let owners = stations
+            .into_iter()
+            .map(|(local, _, _)| (local.parse().unwrap(), host.handoff_owner(local).unwrap()))
+            .collect();
+        let snapshot = host.live_domain(&owners, clock).unwrap();
+        for (local, muted) in [(SECOND_LOCAL, false), (LOCAL, true)] {
+            let port = &snapshot.ports[&local.parse::<Id>().unwrap()];
+            let [row] = port.peers.as_slice() else {
+                panic!("expected one live peer belonging to {local}");
+            };
+            let owner = host.peers.iter().find(|peer| peer.local == local).unwrap();
+            let connection = owner.control.connection_generation();
+            assert_eq!(row.node.as_deref(), Some(remote));
+            assert_eq!(row.connection, Some(connection));
+            assert_eq!(row.transmit_keyed, Some(true));
+            assert_eq!(row.receive.muted, muted);
+            assert_eq!(row.receive.active, !muted);
+            assert_eq!(port.link_meters.len(), 1);
+            assert!(
+                port.link_meters
+                    .contains_key(&(format!("allstarlink:{remote}"), connection))
+            );
+        }
+        assert!(host.fixture_stop(20));
+    }
+
+    #[test]
+    fn private_call_status_requires_a_selected_station_owner() {
+        use crate::{
+            fixture::station::SECOND_LOCAL,
+            link::session::tests::{private_phone_peer_on, private_phone_peer_with_call},
+        };
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut host = host();
+        let clock = clock();
+        let port = LOCAL.parse::<Id>().unwrap();
+        let owners = BTreeMap::from([(port, host.handoff_owner(LOCAL).unwrap())]);
+        let (io, _) = private_phone_peer_on(LOCAL);
+        let source = host.phone_calls.admit(io, clock.now_ms).unwrap();
+        let waiting = [
+            (SECOND_LOCAL, b"112233445566778899aabbccddeeff00", 10),
+            ("1000", b"112233445566778899aabbccddeeff01", 11),
+        ]
+        .map(|(local, id, generation)| {
+            // A legacy provider can supply the registered station key, but only
+            // the canonical UUID can own a public call record or an edge.
+            assert!(host.handoff_owner(local).is_none());
+            let (io, peer) = private_phone_peer_with_call(local, id, generation);
+            (host.phone_calls.admit(io, clock.now_ms).unwrap(), peer)
+        });
+
+        host.collect_phone_status_edges(clock.now_ms);
+        let (lost, edges) = host.status_edges.drain();
+        assert!(!lost);
+        let [edge] = edges.as_slice() else {
+            panic!("only the call on a published port can emit a status edge");
+        };
+        assert_eq!((edge.port, edge.generation), (port, owners[&port]));
+        assert!(
+            matches!(&edge.payload, Payload::Phone { id, kind: "phone_patch.call_private", .. }
+            if *id == source.call_id().to_string())
+        );
+
+        let active = host.live_domain(&owners, clock).unwrap();
+        let [call] = active.ports[&port].calls.as_slice() else {
+            panic!("expected one admitted private call");
+        };
+        assert_eq!(call.call_id, source.call_id().to_string());
+        assert_eq!(call.generation, source.call_generation());
+        assert_eq!(call.phase, "private");
+        assert!(active.ports[&port].call_meters.is_empty());
+
+        let unselected = host.live_domain(&BTreeMap::new(), clock).unwrap();
+        assert!(unselected.ports.is_empty());
+        for (unowned, peer) in waiting {
+            assert_eq!(peer.lock().unwrap().drops, 0);
+            assert!(host.retire_phone(&unowned));
+            assert_eq!(peer.lock().unwrap().drops, 1);
+        }
+        assert!(host.status_edges.drain().1.is_empty());
+        assert!(host.retire_phone(&source));
+        let retired = host.live_domain(&owners, clock).unwrap();
+        assert!(retired.ports[&port].calls.is_empty());
+        assert!(retired.ports[&port].call_meters.is_empty());
+        assert!(host.fixture_stop(20));
+    }
+
+    #[test]
+    fn webrtc_status_keeps_key_edges_when_observation_is_busy_and_reports_overflow() {
+        use crate::{host::webrtc::PortAdmission, link::session::status::ReceiveStatus};
+        use std::{
+            sync::{Arc, Mutex, atomic::AtomicBool},
+            time::{Duration, Instant},
+        };
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut host = host();
+        let clock = clock();
+        let port = LOCAL.parse::<Id>().unwrap();
+        let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        let generation = owner.id();
+        let binding: Id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+        let keys = Arc::new(ReceiveStatus::unkeyed());
+        let observation = Arc::new(Mutex::new(WebRtcObservation {
+            binding,
+            connection_generation: 2,
+            transceive: true,
+            graph_generation: 0,
+            anchor: None,
+            codec_input: None,
+            decoded: None,
+            ingress: None,
+            sender_rate: None,
+            receiver_quality: Vec::new(),
+        }));
+        let mut routes = host
+            .attach_webrtc(
+                PortAdmission {
+                    port,
+                    session: "00000000-0000-4000-8000-000000000004".parse().unwrap(),
+                    transceive: true,
+                    keys: Some(Arc::clone(&keys)),
+                    closed: Arc::new(AtomicBool::new(false)),
+                    observation: Arc::clone(&observation),
+                },
+                owner,
+                clock,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let endpoint = loop {
+            if let Some(endpoint) = routes.take() {
+                break endpoint;
+            }
+            assert!(Instant::now() < deadline, "WebRTC graph was not offered");
+            host.pump(clock).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        host.pump(clock).unwrap();
+        assert!(endpoint.admitted());
+        assert_ne!(observation.lock().unwrap().graph_generation, 0);
+        let _ = host.status_edges.drain();
+
+        // The transport observation latch keeps the newest key independently of
+        // its bounded edge queue, even while a media observation is being updated.
+        for index in 0..65u64 {
+            keys.observe(11 + index, index % 2 == 0);
+        }
+        {
+            let _media_writer = observation.lock().unwrap();
+            host.collect_peer_status_edges();
+            let (lost, queued) = host.status_edges.drain();
+            assert!(lost);
+            assert!(queued.is_empty());
+            assert!(keys.pending());
+        }
+
+        host.collect_peer_status_edges();
+        let (lost, queued) = host.status_edges.drain();
+        assert!(!lost);
+        assert_eq!(queued.len(), 64);
+        for (index, edge) in queued.into_iter().enumerate() {
+            assert_eq!((edge.port, edge.generation), (port, generation));
+            assert_eq!(edge.at_ms, 11 + index as u64);
+            let Payload::Peer {
+                id,
+                connection,
+                kind,
+                value: Some(value),
+            } = edge.payload
+            else {
+                panic!("expected the admitted WebRTC key observation");
+            };
+            let keyed = index % 2 == 0;
+            assert_eq!(id, format!("webrtc:{binding}"));
+            assert_eq!(connection, 2);
+            assert_eq!(kind, if keyed { "link.keyed" } else { "link.unkeyed" });
+            assert_eq!(value["transmit_keyed"], keyed);
+        }
+        assert!(!keys.pending());
+        host.collect_peer_status_edges();
+        assert!(host.status_edges.drain().1.is_empty());
+
+        let snapshot = host
+            .live_domain(&[(port, generation)].into(), clock)
+            .unwrap();
+        let peer = snapshot.ports[&port]
+            .peers
+            .iter()
+            .find(|peer| peer.kind == "webrtc")
+            .unwrap();
+        assert_eq!(peer.transmit_keyed, Some(true));
+        assert!(!peer.receive.active);
+
+        drop(endpoint);
+        drop(routes);
+        pump_until(&mut host, |host| {
+            host.applications.is_empty()
+                && host
+                    .runtime
+                    .status(clock.now_ms)
+                    .iter()
+                    .all(|(_, status)| status.retiring.is_none())
+        });
+        host.fixture_reload(crate::fixture::station::prepare(&[], &[]), clock)
+            .unwrap();
+        assert!(host.runtime.node(LOCAL).is_none());
+        let _ = host.status_edges.drain();
+        keys.observe(200, false);
+        assert!(keys.pending());
+        host.collect_peer_status_edges();
+        assert!(host.status_edges.drain().1.is_empty());
+
         assert!(host.fixture_stop(20));
     }
 

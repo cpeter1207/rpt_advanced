@@ -20,18 +20,13 @@ fn capture(
     now_ms: u64,
     restore: bool,
 ) -> (ManualLinks, BTreeSet<ResourceId>) {
-    let names: Vec<_> = host
-        .runtime
-        .node_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let selected = host.runtime.modular_configuration().cloned();
+    let ports = selected
+        .iter()
+        .flat_map(|domain| domain.registry.port_keys());
     let mut active = BTreeSet::new();
-    for local in names {
-        let Ok(port) = local.parse::<ResourceId>() else {
-            continue;
-        };
-        let Some(node) = host.runtime.node(&local) else {
+    for (_, port) in ports {
+        let Some(node) = host.runtime.node(&port.to_string()) else {
             continue;
         };
         if node.status(now_ms).active.is_none() {
@@ -124,8 +119,61 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        fixture,
+        lifecycle::tests::{fixture_engine, fixture_stop},
+    };
+    use rpt_advanced_core::{config::resources::candidate::ResourceKind, link::Mode};
     use rptadv_peer_support::working_files::{CaptureLimits, WorkingFiles};
+    use serde_json::json;
     use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
+
+    #[test]
+    fn capture_restores_an_active_port_and_retains_intent_for_an_unavailable_port() {
+        let _serial = fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let local = fixture::station::LOCAL;
+        let port = local.parse().unwrap();
+        let unavailable = "22000000-0000-4000-8000-000000000001".parse().unwrap();
+        let configuration = fixture::station::prepare(
+            &[(local, "1000", json!({}))],
+            &[(
+                local,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            )],
+        );
+        // SAFETY: the linked test descriptors remain live through fixture_stop.
+        let engine = unsafe {
+            fixture_engine(
+                configuration,
+                fixture::host_descriptor(),
+                fixture::control_descriptor(),
+            )
+        }
+        .unwrap();
+        let saved = ManualLinks::from([
+            (port, [("2000".into(), Mode::MONITOR)].into()),
+            (unavailable, [("3000".into(), Mode::TRANSCEIVE)].into()),
+        ]);
+        let initial = saved.clone();
+        let result = engine.run(move |host| {
+            let none = BTreeSet::new();
+            let (without_restore, active) = capture(host, initial.clone(), &none, 0, false);
+            let (restored, _) = capture(host, initial, &none, 0, true);
+            let (repeated, _) = capture(host, restored.clone(), &active, 1, true);
+            Ok((without_restore, restored, repeated, active))
+        });
+        assert_eq!(fixture_stop(), 0);
+        let (without_restore, restored, repeated, active) = result.unwrap();
+        assert_eq!(active, BTreeSet::from([port]));
+        assert_eq!(without_restore.len(), 1);
+        assert_eq!(without_restore[&unavailable], saved[&unavailable]);
+        assert_eq!(restored, saved);
+        assert_eq!(repeated, saved);
+    }
 
     #[test]
     fn inactive_boot_does_not_contend_for_the_edit_guard() {
@@ -170,13 +218,64 @@ mod tests {
             )
         }
         .unwrap();
+        let local = fixture::station::LOCAL;
+        let saved = ManualLinks::from([(
+            local.parse().unwrap(),
+            [("2000".into(), Mode::MONITOR)].into(),
+        )]);
+        let verify_unavailable = |engine: &Arc<Engine>, now| {
+            let expected = saved.clone();
+            let (captured, active) = engine
+                .run(move |host| Ok(capture(host, expected, &BTreeSet::new(), now, true)))
+                .unwrap();
+            assert_eq!(captured, saved);
+            assert!(active.is_empty());
+        };
+        verify_unavailable(&engine, 0);
         engine.sync_manual_links(0, false);
         let deferred = {
             let state = engine.manual_links.lock().unwrap();
             state.saved.is_none() && !state.warned
         };
+        // A removed port with outstanding work still has a status row while it drains.
+        let clock = engine.clock();
+        let held = engine
+            .run(move |host| {
+                let live = fixture::station::prepare(
+                    &[(local, "1000", json!({}))],
+                    &[(
+                        local,
+                        ResourceKind::Interface,
+                        "",
+                        json!({"audio":{"device_identifier":"usb"}}),
+                    )],
+                );
+                host.fixture_reload(live, clock)?;
+                let held = host.runtime.node(local).unwrap().work().unwrap();
+                host.fixture_reload(fixture::station::prepare(&[], &[]), clock)?;
+                let rows = host.runtime.status(clock.now_ms);
+                let [(name, status)] = rows.as_slice() else {
+                    panic!("the retiring port must remain visible");
+                };
+                assert_eq!(name, local);
+                assert_eq!(status.active, None);
+                assert_eq!(status.retiring, Some(held.id()));
+                Ok(held)
+            })
+            .unwrap();
+        verify_unavailable(&engine, clock.now_ms);
+        engine.sync_manual_links(clock.now_ms, false);
+        let retiring_deferred = {
+            let state = engine.manual_links.lock().unwrap();
+            state.saved.is_none() && !state.warned
+        };
+        drop(held);
         drop(guard);
         assert!(engine.stop());
+        assert!(
+            retiring_deferred,
+            "a retiring port must not start link restoration"
+        );
         assert!(
             deferred,
             "management-only startup must defer the guarded read"

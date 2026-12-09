@@ -103,10 +103,8 @@ impl UdpDriver {
         }
 
         self.connection.ice = IceConnectionState::Checking;
-        let answer = self.rtc.sdp_api().accept_offer(offer).map_err(|_| {
-            self.failed_restart();
-            invalid_transport()
-        })?;
+        let response = super::super::accept_radio_offer(&mut self.rtc, offer);
+        let answer = self.native_restart_result(response)?;
         self.refresh_local_candidates()?;
 
         self.initial_tick = true;
@@ -155,13 +153,8 @@ impl UdpDriver {
         previous.ufrag.zeroize();
         previous.pass.zeroize();
         self.connection.ice = IceConnectionState::Checking;
-        self.rtc
-            .sdp_api()
-            .accept_answer(pending, answer)
-            .map_err(|_| {
-                self.failed_restart();
-                invalid_transport()
-            })?;
+        let response = self.rtc.sdp_api().accept_answer(pending, answer);
+        self.native_restart_result(response)?;
         if self.refresh_local_candidates()? == previous_ufrag {
             self.failed_restart();
             return Err(invalid_transport());
@@ -169,6 +162,13 @@ impl UdpDriver {
         self.initial_tick = true;
         self.restart_remote_ufrag = Some(remote_ufrag);
         Ok(())
+    }
+
+    fn native_restart_result<T>(&mut self, result: Result<T, str0m::RtcError>) -> io::Result<T> {
+        result.map_err(|_| {
+            self.failed_restart();
+            invalid_transport()
+        })
     }
 
     fn failed_restart(&mut self) {

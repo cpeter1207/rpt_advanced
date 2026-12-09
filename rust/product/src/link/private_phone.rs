@@ -154,13 +154,14 @@ impl Control {
             self.wake.notify();
         }
     }
-    pub(crate) fn pending_digits(&self) -> usize {
-        self.digits.slots()
-    }
-    pub(crate) fn digit(&mut self) -> Option<Digit> {
-        let digit = self.digits.pop().ok()?;
-        self.last_processed = digit.revision;
-        Some(digit)
+    /// Bound each control turn to the digits already queued for this caller.
+    pub(crate) fn drain_digits(&mut self) -> impl Iterator<Item = Digit> + '_ {
+        let pending = self.digits.slots();
+        (0..pending).map_while(move |_| {
+            let digit = self.digits.pop().ok()?;
+            self.last_processed = digit.revision;
+            Some(digit)
+        })
     }
 }
 impl Drop for Control {
@@ -270,6 +271,17 @@ impl Session {
             control,
         ))
     }
+    fn queue_audio(&mut self, span: AudioSpan, count: usize) -> Result<(), Error> {
+        if self.output.write(span, &self.samples[..count]) != 0 {
+            #[cfg(test)]
+            if crate::fixture::WATCH_PHONE_PCM.load(Ordering::Relaxed) {
+                eprintln!("private PHONE write rejected: call output queue");
+            }
+            return Err(Error::Write);
+        }
+        Ok(())
+    }
+
     fn queue_generated(&mut self, now: u64, count: usize) -> Result<(), Error> {
         let start = if self.next_ns == 0 { now } else { self.next_ns };
         // Advance on the same native timeline, including intervals without
@@ -292,13 +304,7 @@ impl Session {
                 stream: source.ingress(),
                 born_ns: Some(slot),
             };
-            if self.output.write(span, &self.samples[..count]) != 0 {
-                #[cfg(test)]
-                if crate::fixture::WATCH_PHONE_PCM.load(Ordering::Relaxed) {
-                    eprintln!("private PHONE write rejected: generated audio queue");
-                }
-                return Err(Error::Write);
-            }
+            self.queue_audio(span, count)?;
         }
         Ok(())
     }
@@ -373,28 +379,33 @@ impl Session {
             let meter_credit = radio.as_mut().and_then(Radio::take_meter_credit);
             match accepted {
                 Ok(credit) => {
-                    if !self.reply.phone_media_allowed()
-                        && self.reply.phone_authenticated()
-                        && let Some((_, pcm)) = offered
-                        && let Some(pcm) = pcm.get(..credit)
-                        && let Ok(mut slot) = self.recording.try_lock()
-                        && let Some(recording) = slot.as_mut().filter(|recording| !recording.failed)
-                    {
-                        if pcm.len() > recording.maximum.saturating_sub(recording.frames.len())
-                            || recording.frames.try_reserve(pcm.len()).is_err()
+                    if let Some((start, pcm)) = offered {
+                        // Both ingress paths return a bounded prefix of this offer.
+                        let accepted = &pcm[..credit];
+                        if !self.reply.phone_media_allowed()
+                            && self.reply.phone_authenticated()
+                            && let Ok(mut slot) = self.recording.try_lock()
+                            && let Some(recording) =
+                                slot.as_mut().filter(|recording| !recording.failed)
                         {
-                            recording.failed = true;
-                        } else {
-                            recording.frames.extend_from_slice(pcm);
+                            if accepted.len()
+                                > recording.maximum.saturating_sub(recording.frames.len())
+                                || recording.frames.try_reserve(accepted.len()).is_err()
+                            {
+                                recording.failed = true;
+                            } else {
+                                recording.frames.extend_from_slice(accepted);
+                            }
                         }
-                    }
-                    if let Some(((start, pcm), (metered_start, graph, source))) =
-                        offered.zip(meter_credit)
-                        && start == metered_start
-                        && let Some(consumed) = pcm.get(..credit)
-                    {
-                        self.decoded_meter
-                            .accept(graph, source, Some(start), now_ms, consumed);
+                        if let Some((generation, epoch)) = meter_credit {
+                            self.decoded_meter.accept(
+                                generation,
+                                epoch,
+                                Some(start),
+                                now_ms,
+                                accepted,
+                            );
+                        }
                     }
                     credit
                 }
@@ -468,15 +479,7 @@ impl Session {
                     {
                         if self.reply.phone_media_allowed() && item.span.born_ns.is_some() {
                             self.outbound.private_stream(Some(clock))?;
-                            if self.output.write(item.span, &self.samples[..item.frames]) != 0 {
-                                #[cfg(test)]
-                                if crate::fixture::WATCH_PHONE_PCM.load(Ordering::Relaxed) {
-                                    eprintln!(
-                                        "private PHONE write rejected: attached programme queue"
-                                    );
-                                }
-                                return Err(Error::Write);
-                            }
+                            self.queue_audio(item.span, item.frames)?;
                             station_queued = true;
                         }
                     }
@@ -578,6 +581,10 @@ impl FixtureReplies {
 }
 
 #[cfg(test)]
+#[path = "phone_receive_epoch_tests.rs"]
+mod receive_epoch_tests;
+
+#[cfg(test)]
 mod cadence_tests {
     use super::*;
     use crate::link::{
@@ -589,7 +596,14 @@ mod cadence_tests {
         link::PeerSignals,
     };
 
-    fn redirected_route(activity: &Arc<PeerSignals>) -> (Radio, InboundConsumer) {
+    pub(super) fn redirected_route(activity: &Arc<PeerSignals>) -> (Radio, InboundConsumer) {
+        redirected_route_with_vad(activity, false)
+    }
+
+    fn redirected_route_with_vad(
+        activity: &Arc<PeerSignals>,
+        enabled: bool,
+    ) -> (Radio, InboundConsumer) {
         let (writer, reader) =
             InboundRing::redirected(8000, InboundPolicy::Phone, &activity.reply_target()).unwrap();
         let (_, egress) = LinkAudioQueue::new(960, 2).unwrap().into_endpoints();
@@ -598,7 +612,7 @@ mod cadence_tests {
             egress,
             Arc::clone(activity),
             PhoneVadSettings {
-                enabled: false,
+                enabled,
                 mode: VadMode::Continuous,
                 hang_ms: 100,
             },
@@ -610,6 +624,172 @@ mod cadence_tests {
         )
         .unwrap();
         (route, reader)
+    }
+
+    #[test]
+    fn private_phone_construction_requires_a_source_reply_and_output_capacity() {
+        // A provider turn without a live session has no audio owner.
+        assert_eq!(unsafe { step(std::ptr::null_mut()) }, -1);
+        use crate::link::session::tests::{peer, peer_with_async, private_phone_peer_on};
+        use rpt_advanced_core::link::{PhoneAccountId, PhoneCallId, PhoneSource};
+
+        let source = PhoneSource::new(
+            PhoneAccountId::new("fixture-account").unwrap(),
+            1,
+            PhoneCallId::new([1; 16]).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let phone = PeerSignals::for_phone(source);
+        let ordinary = PeerSignals::new();
+        let now = Instant::now();
+        for ((io, provider), reply, capacity) in [
+            (peer(8_000), phone.reply_target(), 1),
+            (peer_with_async(8_000, true), phone.reply_target(), 1),
+            (private_phone_peer_on("1000"), ordinary.reply_target(), 1),
+            (private_phone_peer_on("1000"), phone.reply_target(), 0),
+        ] {
+            assert!(matches!(
+                Session::new(io, reply, now, capacity),
+                Err(Error::Admission)
+            ));
+            assert_eq!(provider.lock().unwrap().drops, 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_caller_digit_batch_does_not_consume_newer_native_events() {
+        use crate::{link::session::tests::private_phone_peer_on, services::phone_media::Input};
+        use rpt_advanced_core::link::PhoneSource;
+
+        let (io, _) = private_phone_peer_on("1000");
+        let (account, call) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account,
+            io.identity().call_id().unwrap(),
+            call,
+            1,
+        )
+        .unwrap();
+        let activity = PeerSignals::for_reverse_phone(source);
+        let (mut session, mut control) =
+            Session::new(io, activity.reply_target(), Instant::now(), 2).unwrap();
+        let event = |session: &mut Session, symbol, received| {
+            assert_eq!(
+                session
+                    .receive
+                    .input(Input::Digit(symbol), None, 0, 0, received),
+                Ok(1)
+            );
+        };
+        let coordinates = |digit: Digit| (digit.symbol, digit.received, digit.revision);
+        assert!(control.drain_digits().next().is_none());
+        event(&mut session, '1', 20);
+        event(&mut session, '2', 40);
+        let mut batch = control.drain_digits();
+        assert_eq!(batch.next().map(coordinates), Some(('1', 20, 1)));
+        event(&mut session, '3', 60);
+        assert_eq!(batch.next().map(coordinates), Some(('2', 40, 2)));
+        assert!(batch.next().is_none());
+        drop(batch);
+
+        control.collection_ended();
+        assert_eq!(control.settled.load(Ordering::Acquire), 2);
+        assert_eq!(
+            control.drain_digits().map(coordinates).collect::<Vec<_>>(),
+            [('3', 60, 3)]
+        );
+        control.collection_ended();
+        assert_eq!(control.settled.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn private_discontinuity_waits_for_mute_credit_before_restarting_the_same_call() {
+        use crate::link::ring::MuteSpan;
+        use crate::services::phone_media::Input;
+        use rpt_advanced_core::link::{PhoneAccountId, PhoneCallId, PhoneSource};
+
+        let source = PhoneSource::new(
+            PhoneAccountId::new("native-account").unwrap(),
+            3,
+            PhoneCallId::new([7; 16]).unwrap(),
+            5,
+            9,
+        )
+        .unwrap();
+        let generation = source.call_generation();
+        let activity = Arc::new(PeerSignals::for_phone(source));
+        assert!(activity.authenticate_phone());
+        let (mut radio, mut reader) = redirected_route(&activity);
+        radio.activate();
+        let now = 1_000_000_000;
+        let epoch = radio.begin(now);
+        let audio = |route: &mut Radio, start, pcm: &[f32]| {
+            route.input(
+                Input::Audio {
+                    start,
+                    pcm,
+                    born_ns: Some(now),
+                    concealed: false,
+                },
+                now,
+                epoch,
+            )
+        };
+        for start in (0..640).step_by(160) {
+            assert_eq!(audio(&mut radio, start, &[0.25; 160]), Ok(160));
+        }
+        assert!(radio.incoming.signals().output_radio_keyed(epoch));
+        // The native queue retains disjoint source-time mute intervals until the reader runs.
+        assert!((0..512).step_by(2).any(|start| {
+            radio
+                .incoming
+                .mute(
+                    generation,
+                    &[MuteSpan {
+                        start,
+                        end: start + 1,
+                    }],
+                )
+                .unwrap()
+                == 0
+        }));
+        assert_eq!(radio.input(Input::Discontinuity, now, epoch), Ok(0));
+        assert!(!radio.incoming.signals().output_radio_keyed(epoch));
+        assert!(radio.deadline(now).is_none());
+        reader.render_timed_sample().unwrap();
+        assert_eq!(radio.input(Input::Discontinuity, now, epoch), Ok(1));
+        for start in (0..960).step_by(160) {
+            assert_eq!(audio(&mut radio, start, &[-0.5; 160]), Ok(160));
+            assert_eq!(radio.take_meter_credit(), Some((generation, epoch)));
+        }
+        assert!(radio.incoming.signals().output_radio_keyed(epoch));
+        let mut saw_retired = false;
+        let mut heard_successor = false;
+        for _ in 0..10_000 {
+            let output = reader.render_timed_sample().unwrap();
+            let timing = output.provenance.unwrap();
+            let Some(pos) = timing
+                .position
+                .filter(|p| !p.negative && p.generation == generation)
+            else {
+                continue;
+            };
+            if (540..620).contains(&pos.frame) {
+                assert!(timing.muted);
+                assert_eq!(output.sample, 0.0);
+                saw_retired = true;
+            }
+            if (800..960).contains(&pos.frame) {
+                assert!(timing.real && !timing.muted && output.sample < -0.1);
+                heard_successor = true;
+                break;
+            }
+        }
+        assert!(saw_retired && heard_successor);
     }
 
     #[test]
@@ -735,6 +915,34 @@ mod cadence_tests {
         assert!(control.finish_recording().is_none());
 
         control.start_recording(1_920);
+        provider
+            .lock()
+            .unwrap()
+            .input
+            .push_back(Input::Audio(vec![0.125; 160]));
+        crate::fixture::fail_allocation(160 * std::mem::size_of::<f32>(), || session.step())
+            .unwrap();
+        {
+            let capture = control.recording.lock().unwrap();
+            let draft = capture.as_ref().unwrap();
+            assert!(draft.frames.is_empty());
+            assert!(draft.failed);
+        }
+        assert!(control.finish_recording().is_none());
+
+        control.start_recording(1_920);
+        provider
+            .lock()
+            .unwrap()
+            .input
+            .push_back(Input::Audio(vec![0.125; 160]));
+        {
+            let capture = control.recording.lock().unwrap();
+            session.step().unwrap();
+            let draft = capture.as_ref().unwrap();
+            assert!(draft.frames.is_empty());
+            assert!(!draft.failed);
+        }
         provider.lock().unwrap().input.extend([
             Input::Audio(vec![0.25; 160]),
             Input::Gap(160),
@@ -858,6 +1066,429 @@ mod cadence_tests {
         reply.retire();
         assert!(!session.stop.load(Ordering::Acquire));
         assert_eq!(session.step(), Err(Error::Hangup));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_station_ingress_retires_the_call_without_consuming_pending_pcm() {
+        for classifier_refusal in [false, true] {
+            check_refused_station_ingress(classifier_refusal);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_refused_station_ingress(classifier_refusal: bool) {
+        use crate::{
+            link::{
+                ring::tests::refused_tagged_phone_ingress,
+                session::tests::{Input, private_phone_peer_on},
+            },
+            services::ProcessedPeer,
+        };
+        use rpt_advanced_core::{
+            controller::{ControllerSettings, CourtesySettings, NodeController},
+            link::{AudioPeer, LinkAudio, Mode, PhoneSource, SourcePosition},
+        };
+
+        let (io, provider) = private_phone_peer_on("1000");
+        let (account, call) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account,
+            io.identity().call_id().unwrap(),
+            call,
+            1,
+        )
+        .unwrap();
+        let activity = Arc::new(PeerSignals::for_reverse_phone(source.clone()));
+        assert!(activity.authenticate_phone());
+        activity.set_reverse_phone_attachment(true);
+        let reply = activity.reply_target();
+        let (mut session, control) = Session::new(io, reply.clone(), Instant::now(), 2).unwrap();
+        let turn = |session: &mut Session| {
+            // SAFETY: the fixture uniquely owns this initialized session for the entire call.
+            unsafe { super::step(std::ptr::from_mut(session).cast()) }
+        };
+
+        let (incumbent, reader) = redirected_route(&activity);
+        control.redirect.lock().unwrap().pending = Some(incumbent);
+        provider
+            .lock()
+            .unwrap()
+            .input
+            .push_back(Input::Audio(vec![0.125; 160]));
+        assert_eq!(turn(&mut session), 0);
+        assert!(provider.lock().unwrap().input.is_empty());
+        assert!(reader.observe().unwrap().available_samples > 0);
+        assert!(reply.phone_media_allowed());
+
+        let (mut replacement, mut reader) =
+            redirected_route_with_vad(&activity, classifier_refusal);
+        if classifier_refusal {
+            replacement.refuse_speech_processing();
+        } else {
+            let (incoming, refused_reader) = refused_tagged_phone_ingress(&reply);
+            replacement.incoming = incoming;
+            reader = refused_reader;
+        }
+        let observation = replacement.incoming.observer();
+        let (output, _) = LinkAudioQueue::new(960, 2).unwrap().into_endpoints();
+        let slot = AudioPeer::for_phone(
+            &source,
+            &reply,
+            Mode::phone(false),
+            ProcessedPeer::new(reader),
+            output,
+            960,
+        )
+        .unwrap();
+        let (mut graph, _) = LinkAudio::new(vec![slot], 960).unwrap();
+        let (mut controller, _) = NodeController::new(
+            ControllerSettings {
+                hang_ms: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            Vec::new(),
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        control.redirect.lock().unwrap().pending = Some(replacement);
+        {
+            let mut provider = provider.lock().unwrap();
+            provider.retry_blocked_timed_audio = true;
+            provider
+                .input
+                .extend([Input::Audio(vec![0.25; 160]), Input::Audio(vec![0.5; 160])]);
+        }
+
+        assert_eq!(turn(&mut session), -1);
+        assert!(reply.ended());
+        assert!(session.stop.load(Ordering::Acquire));
+        assert_eq!(turn(&mut session), -1);
+        {
+            let owner = provider.lock().unwrap();
+            // Both offers of the refused span retain its exact source position.
+            assert_eq!(owner.source_credits, [(0, 160), (160, 0), (160, 0)]);
+            assert_eq!(owner.input.len(), 2);
+            for (input, marker) in owner.input.iter().zip([0.25, 0.5]) {
+                assert!(matches!(input, Input::Audio(pcm) if pcm.len() == 160
+                        && pcm.iter().all(|&sample| sample == marker)));
+            }
+            assert!(owner.prepared.is_empty());
+        }
+
+        // The classifier refused after the ring accepted PCM. A ring refusal
+        // never accepted the same frame. Neither error can deliver it to RF.
+        assert_eq!(
+            observation.observe().unwrap().available_samples,
+            if classifier_refusal { 160 } else { 0 }
+        );
+        let mut audio = [1.0; 960];
+        assert!(
+            !graph
+                .process(
+                    &mut controller,
+                    false,
+                    &mut audio,
+                    SourcePosition::default()
+                )
+                .unwrap()
+        );
+        assert_eq!(audio, [0.0; 960]);
+        assert_eq!(graph.active_count(), 0);
+        drop(session);
+        assert_eq!(provider.lock().unwrap().drops, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_and_expired_login_output_cannot_start_the_field_timer() {
+        use crate::{link::session::tests::private_phone_peer_on, phone::PhoneCalls};
+        use rpt_advanced_core::{
+            audio::{PcmRead, PcmStreamReader},
+            messages::PhoneAuthenticationPrompt::Login,
+        };
+        use std::{thread, time::Duration};
+
+        struct Clip {
+            sample: Option<f32>,
+            fails_after_audio: bool,
+        }
+        impl PcmStreamReader for Clip {
+            fn render(&mut self, output: &mut [f32]) -> PcmRead {
+                let Some(sample) = self.sample.take() else {
+                    return PcmRead::Failed;
+                };
+                output.fill(sample);
+                if self.fails_after_audio {
+                    PcmRead::Samples(output.len())
+                } else {
+                    PcmRead::FinalSamples(output.len())
+                }
+            }
+        }
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (io, provider) = private_phone_peer_on("1000");
+        let mut calls = PhoneCalls::new(1, 2).unwrap();
+        let source = calls.admit(io, 0).unwrap();
+        let reply = calls.reply(&source).unwrap();
+        let mut transport = calls.fixture_reply_queue(&source, &reply).unwrap();
+        let queue = |calls: &mut PhoneCalls, sample, fails_after_audio| {
+            calls
+                .queue_login_prompt(
+                    &source,
+                    &reply,
+                    Box::new(Clip {
+                        sample: Some(sample),
+                        fails_after_audio,
+                    }),
+                    Login,
+                )
+                .unwrap();
+        };
+        let drain = |transport: &mut FixtureReplies| {
+            let limit = Instant::now() + Duration::from_secs(2);
+            loop {
+                transport.0.step().unwrap();
+                if transport.0.current.is_none() {
+                    break;
+                }
+                assert!(Instant::now() < limit, "private prompt did not finish");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Even when some PCM was sent, a failed source never starts the timer.
+        queue(&mut calls, 0.25, true);
+        drain(&mut transport);
+        assert_eq!(transport.0.outbound.private_losses(), 0);
+        let first_packets = provider.lock().unwrap().prepared.len();
+        assert!(first_packets > 0);
+        assert!(calls.expired_login_fields(50_000, |_| Some(10)).is_empty());
+
+        // The provider retains no accepted packet while returning WouldBlock.
+        provider.lock().unwrap().prepared_result = 1;
+        queue(&mut calls, 0.5, false);
+        transport.0.step().unwrap();
+        let packet = {
+            let provider = provider.lock().unwrap();
+            assert_eq!(provider.prepared.len(), first_packets + 1);
+            provider.prepared[first_packets].clone()
+        };
+        assert!(!packet.0.is_empty());
+        let due = transport.0.next_ns;
+        let limit = Instant::now() + Duration::from_millis(100);
+        while transport.0.io.private_now().unwrap() < due {
+            assert!(
+                Instant::now() < limit,
+                "pending prompt missed its next cadence"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        transport.0.step().unwrap();
+        provider.lock().unwrap().prepared_result = 2; // Native packet expired.
+        drain(&mut transport);
+        assert_eq!(transport.0.outbound.private_losses(), 1);
+        assert_eq!(
+            provider.lock().unwrap().prepared[first_packets..],
+            [packet.clone(), packet.clone(), packet]
+        );
+        assert!(calls.expired_login_fields(50_000, |_| Some(10)).is_empty());
+        assert!(!reply.ended());
+
+        provider.lock().unwrap().prepared_result = 0;
+        queue(&mut calls, 0.75, false);
+        drain(&mut transport);
+        let expired = calls.expired_login_fields(50_000, |_| Some(10));
+        assert_eq!(expired, [(source, reply)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn outgoing_station_audio_starts_after_the_silence_already_sent_on_the_call() {
+        station_audio_after_silence(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_provider_write_retires_the_outgoing_call_without_replaying_station_audio() {
+        station_audio_after_silence(-1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_outgoing_call_leaves_new_station_audio_queued_during_native_backpressure() {
+        station_audio_after_silence(1);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn station_audio_after_silence(send_result: i32) {
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::PhoneSource;
+
+        let (io, provider) = private_phone_peer_on("1000");
+        let rate = io.rate();
+        let (account, call) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account,
+            io.identity().call_id().unwrap(),
+            call,
+            1,
+        )
+        .unwrap();
+        let activity = Arc::new(PeerSignals::for_outgoing_phone(source));
+        let epoch = Instant::now();
+        let (mut session, control) = Session::new(io, activity.reply_target(), epoch, 2).unwrap();
+        let (mut route, _reader) = redirected_route(&activity);
+        let clock = Arc::new(SourceClock::new(epoch));
+        clock.restart();
+        clock.advance(0);
+        clock.observe();
+        let stamp = clock.advance(GENERATED_FRAMES);
+        assert!(stamp.born_ns.is_some());
+        route.bind(clock);
+        let (mut station, queue) = LinkAudioQueue::new(GENERATED_FRAMES, 1)
+            .unwrap()
+            .into_endpoints();
+        route.outgoing = queue;
+        let span = AudioSpan {
+            stream: stamp.stream,
+            source_start: stamp.sample,
+            born_ns: stamp.born_ns,
+            ..AudioSpan::default()
+        };
+        assert_eq!(station.write(span, &[0.25; GENERATED_FRAMES]), 0);
+
+        // The first turn has no installed station route and sends a silent packet.
+        session.step().unwrap();
+        let expected_start = {
+            let state = provider.lock().unwrap();
+            assert_eq!(state.prepared.len(), 1);
+            let (silence, timestamp) = &state.prepared[0];
+            assert!(!silence.is_empty() && silence.iter().all(|&sample| sample == 0));
+            let duration_ms = state.prepared_frames[0] * 1000 / rate;
+            assert!(duration_ms > 0);
+            timestamp.wrapping_add(duration_ms)
+        };
+
+        // The newly installed route already has audio born during the silent interval.
+        control.redirect.lock().unwrap().pending = Some(route);
+        provider.lock().unwrap().prepared_result = send_result;
+        let turn = |owner: &mut Session| {
+            // SAFETY: this synchronous fixture exclusively owns the live callback context.
+            unsafe { super::step(std::ptr::from_mut(owner).cast()) }
+        };
+        let terminal = send_result < 0;
+        assert_eq!(turn(&mut session), if terminal { -1 } else { 0 });
+        let state = provider.lock().unwrap();
+        assert_eq!(state.prepared.len(), 2);
+        let (audio, timestamp) = &state.prepared[1];
+        assert!(audio.iter().any(|&sample| sample >= 8));
+        assert_eq!(*timestamp, expected_start);
+        let blocked = (send_result == 1).then(|| state.prepared[1].clone());
+        drop(state);
+        assert_eq!(activity.ended(), terminal);
+        assert_eq!(session.stop.load(Ordering::Acquire), terminal);
+
+        if let Some(blocked) = blocked {
+            let following = AudioSpan {
+                source_start: span.source_start + GENERATED_FRAMES as u64,
+                born_ns: span.born_ns.map(|born| born + GENERATED_NS),
+                ..span
+            };
+            assert_eq!(station.write(following, &[-0.25; GENERATED_FRAMES]), 0);
+            let waiting_span = |session: &mut Session| {
+                let next = session
+                    .radio
+                    .as_mut()
+                    .unwrap()
+                    .outgoing
+                    .peek_span()
+                    .unwrap();
+                assert_eq!(next.span, following);
+                assert_eq!(next.frames, GENERATED_FRAMES);
+            };
+
+            assert_eq!(turn(&mut session), 0);
+            {
+                let mut state = provider.lock().unwrap();
+                assert_eq!(state.prepared.len(), 3);
+                assert_eq!(state.prepared[2], blocked);
+                state.prepared_result = 0;
+            }
+            waiting_span(&mut session);
+
+            assert_eq!(turn(&mut session), 0);
+            let state = provider.lock().unwrap();
+            assert_eq!(state.prepared.len(), 4);
+            assert_eq!(state.prepared[3], blocked);
+            drop(state);
+            waiting_span(&mut session);
+            assert!(session.outbound.ready_for_private_input());
+            assert!(!activity.ended());
+        }
+
+        if terminal {
+            provider.lock().unwrap().prepared_result = 0;
+            assert_eq!(turn(&mut session), -1);
+            assert_eq!(provider.lock().unwrap().prepared.len(), 2);
+            drop(session);
+            assert_eq!(provider.lock().unwrap().drops, 1);
+        }
+    }
+
+    #[test]
+    fn a_poisoned_redirect_is_a_terminal_handoff_error() {
+        let slot = Mutex::new(RedirectSlot::default());
+        let abandoned = std::panic::catch_unwind(|| {
+            let _held = slot.lock().unwrap();
+            panic!("handoff owner stopped before releasing the slot");
+        });
+        assert!(abandoned.is_err());
+        assert!(matches!(
+            RedirectSlot::take_next(&slot),
+            Err(Error::Operation)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_generated_audio_queue_preserves_the_first_buffer() {
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::PhoneSource;
+
+        let (io, provider) = private_phone_peer_on("1000");
+        let (account, call) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account,
+            io.identity().call_id().unwrap(),
+            call,
+            1,
+        )
+        .unwrap();
+        let activity = PeerSignals::for_reverse_phone(source);
+        let (mut session, _control) =
+            Session::new(io, activity.reply_target(), Instant::now(), 2).unwrap();
+        let now = session.io.private_now().unwrap();
+        session.samples.fill(0.25);
+        session.queue_generated(now, GENERATED_FRAMES).unwrap();
+        session.samples.fill(-0.25);
+        assert_eq!(
+            session.queue_generated(now + GENERATED_NS, GENERATED_FRAMES),
+            Err(Error::Write)
+        );
+        assert_eq!(session.output.dropped_samples(), GENERATED_FRAMES as u64);
+
+        session.step().unwrap();
+        let provider = provider.lock().unwrap();
+        assert_eq!(provider.prepared.len(), 1);
+        assert!(provider.prepared[0].0.iter().any(|&sample| sample >= 8));
     }
 
     #[test]

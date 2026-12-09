@@ -82,6 +82,20 @@ impl Registry {
         Ok(state)
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_poison_attempts(&self) {
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slots = self.attempts.lock().unwrap();
+            panic!("fixture interrupted progress registry update");
+        }));
+        assert!(interrupted.is_err() && self.attempts.is_poisoned());
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_clear_attempts_poison(&self) {
+        self.attempts.clear_poison();
+    }
+
     pub(super) fn needs_cleanup(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }
@@ -191,11 +205,8 @@ impl TimedInput {
         // generation. Once the oldest real sample is fresh, later originals cannot be older.
         for i in 0..output.len() {
             output[i] = 0.0;
-            let Ok(sample) = self.pcm.render_timed_sample() else {
+            let Ok((sample, provenance)) = self.pcm.render_timed_sample_with_provenance() else {
                 return false;
-            };
-            let Some(provenance) = sample.provenance else {
-                continue;
             };
             let Some(pos) = provenance.position else {
                 continue;
@@ -221,7 +232,7 @@ impl TimedInput {
             if at.elapsed() > PRESENTATION_LIMIT {
                 continue;
             }
-            output[i] = sample.sample;
+            output[i] = sample;
             if i + 1 < output.len() && self.pcm.render(&mut output[i + 1..]).is_err() {
                 return false;
             }
@@ -264,9 +275,8 @@ struct Input {
 
 impl Input {
     fn remove_front(&mut self) {
-        if let Some(block) = self.waiting.pop_front() {
-            self.held -= block.pcm.len() - block.used;
-        }
+        let block = self.waiting.pop_front().expect("queued progress audio");
+        self.held -= block.pcm.len() - block.used;
     }
 
     fn append(&mut self, pcm: &[f32], rate: u32, polled_at: Instant) {
@@ -305,7 +315,7 @@ impl Input {
             let Ok(count) = writer.write(frames, block.at) else {
                 break;
             };
-            if count == 0 || count > frames.len() {
+            if count == 0 {
                 break;
             }
             block.used += count;
@@ -420,9 +430,8 @@ impl Reader {
         let block = &mut self.scratch[..pcm.len()];
         let active = match mode {
             RING => {
-                let Some(start) = self.state.start.get() else {
-                    return false;
-                };
+                // The control owner publishes the start before releasing RING.
+                let start = self.state.start.get().expect("published ring start");
                 let position = *self
                     .ring_frame
                     .get_or_insert_with(|| (start.elapsed().as_micros() * 48 / 1000) as usize);
@@ -453,12 +462,103 @@ impl Reader {
 }
 
 #[cfg(test)]
+fn fixture_progress_endings(
+    engine: &Engine,
+    revision: u64,
+    permit: &ActionPermit,
+) -> Result<(), RuntimeError> {
+    for early_audio in [false, true] {
+        let registry = Registry::new(true)?;
+        let state = registry.begin(
+            permit.clone(),
+            engine,
+            revision,
+            Arc::new(AtomicBool::new(true)),
+        )?;
+        let publish = || -> Result<Reader, RuntimeError> {
+            let (mut readers, mut redirects) = registry.prepare()?;
+            assert_eq!(readers.len(), 1);
+            assert_eq!(redirects.len(), 1);
+            redirects.pop().unwrap().activate();
+            Ok(readers.pop().unwrap())
+        };
+        state.update(false, &[], 0, Instant::now());
+        assert!(registry.prepare()?.0.is_empty());
+        state.update(true, &[], 0, Instant::now());
+        let mut reader = publish()?;
+        reader.ring_frame = Some(0);
+        assert!(reader.render(&mut [0.0; 480]));
+        let mut quiet = [0.25; 480];
+
+        if early_audio {
+            // A delayed poll ends ringback even when its original PCM is too old to play.
+            let expired = Instant::now() - PRESENTATION_LIMIT - Duration::from_millis(1);
+            state.update(false, &[-0.5; 960], 48_000, expired);
+            assert!(state.needs_reader());
+            assert!(!reader.render(&mut quiet));
+            reader = publish()?;
+            assert!(!reader.render(&mut quiet));
+
+            // Fresh early media retires the expired converter. A quiet poll still
+            // advertising ringing must leave the fresh original audio in place.
+            state.update(false, &[0.5; 960], 48_000, Instant::now());
+            assert!(registry.needs_cleanup());
+            assert!(state.needs_reader());
+            assert!(!reader.render(&mut quiet));
+            reader = publish()?;
+            registry.cleaned();
+            state.update(true, &[], 0, Instant::now());
+            let mut audio = [0.0; 480];
+            assert!(reader.render(&mut audio));
+            assert!(audio.iter().filter(|&&sample| sample > 0.25).count() > 240);
+
+            // Answer while the next audible generation is being copied to the mixer.
+            // The native ring still produces original audio on this final callback.
+            use crate::link::ring::tests::{after_next_receive_block, receive_render_endpoints};
+            state.update(false, &[0.5; 960], 8000, Instant::now());
+            let (mut readers, mut redirects) = registry.prepare()?;
+            reader = readers.pop().unwrap();
+            let mut redirect = redirects.pop().unwrap();
+            let (pcm, native, _) = receive_render_endpoints();
+            let (writer, input) = tests::progress_endpoints((pcm, native));
+            redirect.writer = Some(writer);
+            reader.input = Some(input);
+            redirect.activate();
+            for _ in 0..3 {
+                state.update(false, &[0.5; 640], 8000, Instant::now());
+            }
+            assert!((0..64).any(|_| {
+                audio.fill(0.0);
+                reader.render(&mut audio) && audio.iter().any(|&v| v > 0.25)
+            }));
+            let answered = Arc::clone(&state);
+            after_next_receive_block(move || answered.end());
+            assert!(!reader.render(&mut quiet));
+            assert!(reader.scratch[..quiet.len()].iter().any(|&v| v > 0.25));
+            assert_eq!(state.mode.load(Ordering::Acquire), ENDED);
+        }
+        assert!(!state.needs_reader());
+        assert_eq!(quiet, [0.25; 480]);
+
+        state.end();
+        assert!(registry.needs_cleanup());
+        assert!(registry.prepare()?.0.is_empty());
+        state.update(false, &[0.5; 960], 48_000, Instant::now());
+        assert!(!state.needs_reader());
+        assert!(!reader.render(&mut quiet));
+        assert_eq!(quiet, [0.25; 480]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_cut_progress(
     engine: &Engine,
     revision: u64,
     permit: ActionPermit,
     revoke: impl FnOnce(),
 ) -> Result<(bool, bool, bool, bool), RuntimeError> {
+    fixture_progress_endings(engine, revision, &permit)?;
     let registry = Registry::new(true)?;
     let confirmed = Arc::new(AtomicBool::new(false));
     let state = registry.begin(permit.clone(), engine, revision, Arc::clone(&confirmed))?;
@@ -510,7 +610,12 @@ mod tests {
     use super::*;
 
     fn progress_ring(rate: u32) -> (Writer, TimedInput) {
-        let (pcm, reader) = InboundRing::open_receiver(rate, InboundPolicy::Media).unwrap();
+        progress_endpoints(InboundRing::open_receiver(rate, InboundPolicy::Media).unwrap())
+    }
+
+    pub(super) fn progress_endpoints(
+        (pcm, reader): (InboundProducer, InboundConsumer),
+    ) -> (Writer, TimedInput) {
         let (stamps, incoming) = rtrb::RingBuffer::new(32);
         (
             Writer {
@@ -525,6 +630,121 @@ mod tests {
                 stamp: None,
             },
         )
+    }
+
+    #[test]
+    fn early_phone_audio_survives_a_refused_write_and_declines_a_failed_playout_block() {
+        use crate::link::ring::tests::{
+            receive_render_endpoints, refuse_next_receive_timed_sample,
+            refused_tagged_ingress_endpoints,
+        };
+
+        let (refused, _) = progress_endpoints(refused_tagged_ingress_endpoints());
+        let mut input = Input {
+            writer: Some(refused),
+            ..Input::default()
+        };
+        let at = Instant::now();
+        input.append(&[0.5; 960], 8000, at);
+        input.pump();
+        let first = input.waiting.front().unwrap();
+        assert_eq!((first.at, first.used, input.held), (at, 0, 960));
+        assert_eq!(input.writer.as_ref().unwrap().frame, 0);
+
+        let (pcm, reader, fail_bulk) = receive_render_endpoints();
+        let (replacement, mut playout) = progress_endpoints((pcm, reader));
+        input.writer = Some(replacement);
+        input.pump();
+        assert!(input.waiting.is_empty());
+        assert_eq!(input.held, 0);
+        assert_eq!(input.writer.as_ref().unwrap().frame, 960);
+        // Later blocks supply the native 8 kHz ring's preroll, with a different waveform.
+        for _ in 0..3 {
+            input.append(&[-0.25; 640], 8000, Instant::now());
+            input.pump();
+        }
+        let mut block = [0.0; 128];
+        assert!((0..64).any(|_| playout.render(&mut block) && block.iter().any(|&s| s > 0.25)));
+        assert_eq!(playout.stamp, Some(at));
+        // Losing the first timed read of a block must neither expose old scratch PCM
+        // nor consume the first sample needed on the next callback.
+        refuse_next_receive_timed_sample();
+        let mut sample = [-0.75];
+        assert!(!playout.render(&mut sample));
+        assert_eq!(sample, [0.0]);
+        assert_eq!(playout.stamp, Some(at));
+        assert!(playout.render(&mut sample));
+        assert!(sample[0] > 0.25);
+        fail_bulk();
+        assert!(!playout.render(&mut block));
+        // The same native reader still returns independently timed samples.
+        let mut sample = [0.0];
+        assert!(playout.render(&mut sample));
+        assert!(sample[0] > 0.25);
+    }
+
+    #[test]
+    fn progress_audio_is_silent_without_an_observed_time_and_can_fill_one_frame() {
+        let (_writer, mut empty) = progress_ring(48_000);
+        let mut audio = [0.25; 480];
+        assert!(!empty.render(&mut audio));
+        assert_eq!(audio, [0.0; 480]);
+
+        let (mut writer, mut unlocated) = progress_ring(48_000);
+        assert_eq!(
+            writer.pcm.write_tagged(&[0.5; 960], 1, 0, &[]).unwrap(),
+            960
+        );
+        assert!(!unlocated.render(&mut audio));
+        assert_eq!(audio, [0.0; 480]);
+
+        let (mut writer, mut fresh) = progress_ring(48_000);
+        assert_eq!(writer.write(&[0.5; 960], Instant::now()).unwrap(), 960);
+        let mut heard = false;
+        for _ in 0..480 {
+            let mut sample = [0.0];
+            if fresh.render(&mut sample) {
+                assert!(sample[0].is_finite());
+                heard |= sample[0] > 0.25;
+            }
+            if heard {
+                break;
+            }
+        }
+        assert!(heard);
+    }
+
+    #[test]
+    fn timed_progress_rejects_nonoriginal_or_foreign_samples_before_fresh_audio() {
+        use crate::{abi::*, link::ring::tests::progress_timing_endpoints};
+
+        let position = RPCR3_TIMED_POSITION_VALID;
+        let located = position | RPCR3_TIMED_REAL;
+        for (flags, generation) in [
+            (RPCR3_TIMED_REAL, 1),
+            (position, 1),
+            (located | RPCR3_TIMED_PLC, 1),
+            (located | RPCR3_TIMED_MUTED, 1),
+            (located | RPCR3_TIMED_ZERO_EXTENSION, 1),
+            (located | RPCR3_TIMED_GAP, 1),
+            (located | RPCR3_TIMED_NEGATIVE, 1),
+            (located, 2),
+        ] {
+            let (mut writer, mut reader) =
+                progress_endpoints(progress_timing_endpoints(flags, generation));
+            let at = Instant::now();
+            assert_eq!(writer.write(&[0.25; 960], at), Ok(960));
+            let mut pcm = [1.0];
+            assert!(
+                !reader.render(&mut pcm),
+                "flags {flags}, generation {generation}"
+            );
+            assert_eq!(pcm, [0.0]);
+            assert_eq!(reader.stamp, None);
+            assert!(reader.render(&mut pcm), "fresh original sample");
+            assert!((pcm[0] - 0.25).abs() < 0.01);
+            assert_eq!(reader.stamp, Some(at));
+        }
     }
 
     #[test]
@@ -585,6 +805,9 @@ mod tests {
         let (writer, mut reader) = progress_ring(RATE);
         let mut input = Input::default();
         let first = Instant::now();
+        input.append(&[-0.5; 9_601], RATE, first);
+        assert_eq!(input.held, 0);
+        assert!(input.waiting.is_empty());
         input.append(&[-0.5; 960], RATE, first);
         for _ in 0..10 {
             input.append(&[-0.25; 960], RATE, Instant::now());

@@ -314,7 +314,7 @@ pub(super) fn project(
 mod tests {
     use super::*;
     use crate::{
-        configuration_radio::ProviderOutput,
+        configuration_radio::{ProviderOutput, ProviderOutputMeasurement},
         link::status_audio::{NativeIngressMeasurements, StageReading},
     };
 
@@ -422,5 +422,40 @@ mod tests {
             "native_ring_output"
         );
         assert_eq!(ingress["stages"][2]["state"], "bypassed");
+
+        measurements.native_ingress = None;
+        for (valid_samples, integrated_lufs, true_peak_dbtp, expected) in [
+            (0, None, None, "warming"),
+            (960, None, None, "unavailable"),
+            (19_200, None, Some(-12.25), "valid"),
+            (19_200, Some(-23.0), None, "valid"),
+        ] {
+            measurements.provider_output = Some(ProviderOutput {
+                rate: 48_000,
+                state: ProviderOutputState::Observed(ProviderOutputMeasurement {
+                    loudness_epoch: 4,
+                    valid_samples,
+                    processed_blocks: 0,
+                    bypassed_blocks: 0,
+                    failed_blocks: 0,
+                    integrated_lufs,
+                    true_peak_dbtp,
+                }),
+            });
+            let docs = project_graph(&measurements);
+            assert!(
+                !docs
+                    .iter()
+                    .any(|doc| { doc["chain_id"] == "link:allstarlink:1234:native_ingress" })
+            );
+            let aggregate = docs
+                .iter()
+                .find(|doc| doc["stage_id"] == "provider_dsp_output")
+                .unwrap();
+            assert_eq!(aggregate["quality"], expected);
+            assert_eq!(aggregate["integrated_lufs"], json!(integrated_lufs));
+            assert_eq!(aggregate["true_peak_dbtp"], json!(true_peak_dbtp));
+            assert_eq!(aggregate["reason"], "provider_aggregate_only");
+        }
     }
 }

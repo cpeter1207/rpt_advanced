@@ -4,6 +4,7 @@ use super::{
     binding::{Decoder, has_source_fields},
     prepare_macro_action, shape,
 };
+use crate::config::resources::merge;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -116,17 +117,6 @@ fn selected(m: &Obj) -> Option<&'static [&'static str]> {
         v => v.and_then(Value::as_str),
     };
     shape::fields(action, operation, m.get("target").and_then(Value::as_str))
-}
-fn merge(base: &mut Obj, overlay: &Obj) {
-    for (k, v) in overlay {
-        if let Some(Value::Object(old)) = base.get_mut(k)
-            && let Value::Object(new) = v
-        {
-            merge(old, new);
-        } else {
-            base.insert(k.clone(), v.clone());
-        }
-    }
 }
 fn normalize_nested(
     sparse: &mut Obj,
@@ -373,21 +363,27 @@ fn mapping_layer(
             candidate = inherited.clone();
             merge(&mut candidate, &sparse);
             match Mapping::prepare(key, &Value::Object(candidate.clone())) {
-                Err(ActionError::Field(field))
-                    if sparse.contains_key(field)
-                        && field != "action"
-                        && Some(field) != selector =>
-                {
+                // Selection already validated the discriminators. An invalid
+                // operand can still use its inherited or default value.
+                Err(ActionError::Field(field)) if sparse.contains_key(field) => {
                     sparse.remove(field);
                     w.push(LanguageWarning::Invalid(field));
                 }
-                Err(ActionError::SourceOnly) => return Err(LanguageError::SourcePolicy),
+                Err(error @ ActionError::SourceOnly) => return Err(persisted_action_error(error)),
                 _ => break,
             }
         }
     }
     Ok((candidate, sparse))
 }
+
+fn persisted_action_error(error: ActionError) -> LanguageError {
+    match error {
+        ActionError::SourceOnly => LanguageError::SourcePolicy,
+        _ => LanguageError::Incomplete,
+    }
+}
+
 fn macro_actions(
     v: &Value,
     w: &mut Vec<LanguageWarning>,
@@ -432,8 +428,7 @@ fn macro_actions(
                     body.as_object_mut().expect("action object").remove(field);
                     w.push(LanguageWarning::Invalid(field));
                 }
-                Err(ActionError::SourceOnly) => return Err(LanguageError::SourcePolicy),
-                Err(_) => return Err(LanguageError::Incomplete),
+                Err(error) => return Err(persisted_action_error(error)),
             }
         }
         accepted.push(body);
@@ -574,13 +569,7 @@ impl CommandLanguage {
         }
         let mut codes = BTreeSet::new();
         for (key, mut obj) in mappings {
-            let m = Mapping::prepare(&key, &obj).map_err(|e| {
-                if e == ActionError::SourceOnly {
-                    LanguageError::SourcePolicy
-                } else {
-                    LanguageError::Incomplete
-                }
-            })?;
+            let m = Mapping::prepare(&key, &obj).map_err(persisted_action_error)?;
             if m.active()
                 && (m.command.contains(result.terminator) || !codes.insert(m.command.clone()))
             {

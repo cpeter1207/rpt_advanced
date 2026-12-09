@@ -2,6 +2,57 @@
 use super::*;
 
 #[test]
+fn a_completed_provider_packet_with_inconsistent_credit_is_not_reported() {
+    let catalog = load_catalog().unwrap();
+    let pcm = [0.25; 160];
+    let mut packet = [0; 160];
+    for input in [&pcm[..], &pcm[..80]] {
+        let mut codec = AudioCodec::from_catalog(&catalog, AudioProfile::Mulaw).unwrap();
+        let mut completed = 0;
+        let result =
+            codec.encode_native_packet(input, &mut packet, true, |encoder, pcm, out, flush| {
+                let mut result = encoder.encode(pcm, out, flush)?;
+                if result.status == Status::Complete && result.encoded_bytes != 0 {
+                    // Keep the actual encoded packet and change only the copied credit receipt.
+                    completed += 1;
+                    result.source_frames -= 1;
+                }
+                Ok(result)
+            });
+        assert_eq!(completed, 1);
+        assert_eq!(result.unwrap_err().status, Status::Failed);
+    }
+}
+
+#[test]
+fn provider_coding_units_must_match_the_negotiated_sip_packet() {
+    use rptadv_codec_client::ProfileId;
+    let catalog = load_catalog().unwrap();
+    // The same released SpanDSP library used for G.722 also publishes LPC10.
+    // Its analysis delay makes it unsuitable for these zero-lookahead packets.
+    let spandsp = CodecCatalog::load(&[ProviderSelection {
+        path: "librptadv_codec_spandsp.so.1".into(),
+        profiles: vec![ProfileId::Lpc10],
+    }])
+    .unwrap();
+    let expected = AudioProfile::Mulaw.parameters();
+    for (owner, id, mode_id, accepted) in [
+        (&catalog, ProfileId::G711Mu, 0, Ok(())),
+        (&spandsp, ProfileId::Lpc10, 0, Err(MediaError::Codec)),
+        (&catalog, ProfileId::Ilbc, 30, Err(MediaError::Codec)),
+        (&catalog, ProfileId::GsmFr, 0, Err(MediaError::Codec)),
+    ] {
+        let native = owner.profile(id).unwrap();
+        let mode = native.modes.iter().find(|mode| mode.id == mode_id).unwrap();
+        assert_eq!(
+            validate_packetization(expected, native.lookahead_frames, mode),
+            accepted,
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
 fn a_finite_sip_packet_keeps_real_pcm_credit_separate_from_padding() {
     let catalog = load_catalog().unwrap();
     for profile in AudioProfile::ALL {
@@ -130,19 +181,144 @@ fn completed_provider_turn_must_match_the_negotiated_packet() {
     let catalog = load_catalog().unwrap();
     let mut codec = AudioCodec::from_catalog(&catalog, AudioProfile::Mulaw).unwrap();
     let mut packet = [0; 160];
-    let inconsistent: [fn(&mut EncodeResult); 4] = [
+    let inconsistent: [fn(&mut EncodeResult); 5] = [
         |result| result.status = Status::NeedInput,
         |result| result.encoded_bytes -= 1,
         |result| result.packet_frames += 1,
         |result| result.source_frames -= 1,
+        |result| result.consumed_frames -= 1,
     ];
     for change in inconsistent {
         let mut result = codec
             .encode_packet(&[0.25; 160], &mut packet, false)
             .unwrap();
-        assert!(matches_completed_packet(&result, 160, 160));
+        require_completed_packet(&result, 160, 160, 160).unwrap();
         change(&mut result);
-        assert!(!matches_completed_packet(&result, 160, 160));
+        assert_eq!(
+            require_completed_packet(&result, 160, 160, 160)
+                .unwrap_err()
+                .status,
+            Status::Failed
+        );
+    }
+}
+
+#[test]
+fn split_native_turns_must_reconcile_retained_pcm_before_releasing_a_packet() {
+    let catalog = load_catalog().unwrap();
+    let mut codec = AudioCodec::from_catalog(&catalog, AudioProfile::Mulaw).unwrap();
+    let mut packet = [0; 160];
+    let mut partial = codec
+        .encoder
+        .encode(&[0.25; 80], &mut packet, false)
+        .unwrap();
+    assert_eq!(partial.status, Status::NeedInput);
+    assert_eq!(partial.encoded_bytes, 0);
+    // A short finite turn fails while retaining the PCM actually accepted by the provider.
+    assert_eq!(
+        codec
+            .record_buffered_input(&partial, 81, true)
+            .unwrap_err()
+            .status,
+        Status::Failed
+    );
+    assert_eq!(codec.retained, 80);
+    // A no-output receipt cannot complete the accumulated source packet.
+    assert_eq!(
+        codec
+            .record_buffered_input(&partial, 80, false)
+            .unwrap_err()
+            .status,
+        Status::Failed
+    );
+    partial.packet_frames = 160;
+    assert_eq!(
+        codec
+            .record_buffered_input(&partial, 80, false)
+            .unwrap_err()
+            .status,
+        Status::Failed
+    );
+
+    let completed = codec
+        .encoder
+        .encode(&[0.0; 80], &mut packet, false)
+        .unwrap();
+    require_completed_packet(&completed, 160, 160, 80).unwrap();
+    // Half of this packet was consumed on the previous turn. Reading 160
+    // from the current input, or consuming less than 80 frames of padding,
+    // would move the caller's source cursor incorrectly.
+    for expected_input in [160, 81] {
+        assert_eq!(
+            require_completed_packet(&completed, 160, 160, expected_input)
+                .unwrap_err()
+                .status,
+            Status::Failed
+        );
+    }
+}
+
+#[test]
+fn only_the_inspected_amount_of_native_pcm_publishes_decoded_spans() {
+    let catalog = load_catalog().unwrap();
+    let mut codec = AudioCodec::from_catalog(&catalog, AudioProfile::Mulaw).unwrap();
+    let packet = [0x99; 160];
+    let expected = codec.inspect(&packet).unwrap() as usize;
+    let mut pcm = [0.0; 160];
+    for count in [80, 160] {
+        let decoded = codec
+            .decoder
+            .decode_with_provenance(&packet[..count], &mut pcm, &mut codec.decode_spans)
+            .unwrap();
+        assert_eq!(decoded.frames, count);
+        let published = codec.publish_decoded_spans(decoded, expected);
+        if count == expected {
+            assert_eq!(published, Ok(DecodeProvenance::Original));
+            assert_eq!(codec.decoded_spans()[0].frame_count, 160);
+        } else {
+            assert_eq!(published, Err(MediaError::Codec));
+            assert!(codec.decoded_spans().is_empty());
+        }
+    }
+}
+
+#[test]
+fn received_packet_inspection_preserves_native_errors_and_negotiated_extent() {
+    let catalog = load_catalog().unwrap();
+    let expected = AudioProfile::Mulaw.parameters();
+    for (profile, outcome) in [
+        (AudioProfile::Mulaw, Ok(160)),
+        // G.722 uses the same byte count and mode, but returns twice as many PCM frames.
+        (AudioProfile::G722, Err(MediaError::Codec)),
+        // iLBC has its own provider-local mode.
+        (AudioProfile::Ilbc30, Err(MediaError::Codec)),
+    ] {
+        let mut codec = AudioCodec::from_catalog(&catalog, profile).unwrap();
+        let params = profile.parameters();
+        let mut packet = vec![0; params.packet_bytes];
+        codec
+            .encode_packet(
+                &vec![0.25; params.packet_frames as usize],
+                &mut packet,
+                false,
+            )
+            .unwrap();
+        let info = codec.decoder.inspect(&packet).unwrap();
+        assert_eq!(
+            inspected_frames(Ok(info), expected, packet.len()),
+            outcome,
+            "{profile:?}"
+        );
+    }
+    for (status, error) in [
+        (Status::Malformed, MediaError::InvalidPacket),
+        (Status::Failed, MediaError::Codec),
+        (Status::Unsupported, MediaError::Codec),
+    ] {
+        assert_eq!(
+            inspected_frames(Err(codec_error(status)), expected, 160),
+            Err(error)
+        );
     }
 }
 
@@ -181,4 +357,41 @@ fn ilbc_distinguishes_native_recovery_from_fallback_and_bad_framing() {
         codec.conceal(240, &mut decoded[..239]),
         Err(MediaError::Codec)
     );
+}
+
+#[test]
+fn negotiated_receive_limit_accepts_complete_units_across_transmit_packets() {
+    let catalog = load_catalog().unwrap();
+    for profile in AudioProfile::ALL {
+        let mut codec = AudioCodec::from_catalog(&catalog, profile).unwrap();
+        let parameters = profile.parameters();
+        let pcm = vec![0.25; parameters.packet_frames as usize];
+        let mut wire = vec![0; parameters.packet_bytes * 2];
+        for packet in wire.chunks_exact_mut(parameters.packet_bytes) {
+            let receipt = codec.encode_packet(&pcm, packet, false).unwrap();
+            assert_eq!(receipt.encoded_bytes, packet.len(), "{profile:?}");
+        }
+
+        // GSM can fit one 20 ms unit. The other formats fit 30 ms, including
+        // G.722 with its 16 kHz PCM clock and 8 kHz RTP clock.
+        let frames = match profile {
+            AudioProfile::Gsm => 160,
+            AudioProfile::G722 | AudioProfile::L16Wideband => 480,
+            _ => 240,
+        };
+        let bytes = frames as usize * parameters.packet_bytes / parameters.packet_frames as usize;
+        assert_eq!(
+            codec.inspect(&wire),
+            Err(MediaError::InvalidPacket),
+            "{profile:?}"
+        );
+        assert_eq!(codec.inspect(&wire[..bytes]), Ok(frames), "{profile:?}");
+        let mut decoded = vec![0.0; frames as usize];
+        assert_eq!(
+            codec.decode(&wire[..bytes], &mut decoded),
+            Ok(DecodeProvenance::Original),
+            "{profile:?}"
+        );
+        assert_eq!(codec.decoded_spans()[0].frame_count, frames, "{profile:?}");
+    }
 }

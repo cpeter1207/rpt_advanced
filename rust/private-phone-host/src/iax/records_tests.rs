@@ -1,5 +1,6 @@
 //! Native listener receipts preserve complete endpoint and call identity.
 use super::*;
+use std::path::Path;
 
 type NativeCall = abi::rptadv_iax2_provider_call_receipt_v1;
 
@@ -30,6 +31,67 @@ fn call() -> NativeCall {
     native.local = loopback_v4();
     native.remote = native.local;
     native
+}
+
+#[test]
+fn registration_results_distinguish_native_failure_modes() {
+    assert_eq!(status(0), Ok(()));
+    for (result, reason) in [
+        (-1, IaxError::InvalidParameters),
+        (-2, IaxError::Network),
+        (-3, IaxError::Timeout),
+        (-4, IaxError::Rejected),
+        (-5, IaxError::Codec),
+        (-6, IaxError::Protocol),
+        (-7, IaxError::Operation),
+    ] {
+        assert_eq!(status(result), Err(reason));
+    }
+}
+
+#[test]
+fn a_completed_dial_without_a_transferred_peer_cannot_publish_its_receipt() {
+    let client = IaxClient::open(
+        Path::new("librptadviax2.so.2"),
+        Path::new("librptadv_codec_g711.so.1"),
+    )
+    .unwrap();
+    assert!(matches!(
+        unsafe { ProviderCall::from_dial(&client, ptr::null_mut(), call(), 7) },
+        Err(IaxError::Operation)
+    ));
+}
+
+#[test]
+fn registration_receipt_requires_a_supported_shape_and_local_binding() {
+    type NativeRegistration = abi::rptadv_iax2_registration_result_v1;
+    // The native record consists of integer fields and fixed integer arrays.
+    let mut registration: NativeRegistration = unsafe { std::mem::zeroed() };
+    registration.struct_size = size_of::<NativeRegistration>() as u32;
+    registration.abi_version = 1;
+    registration.refresh = 60;
+    registration.local = loopback_v4();
+    registration.apparent = EMPTY;
+    let receipt = registration_receipt(registration).unwrap();
+    assert_eq!(receipt.refresh_seconds, 60);
+    assert_eq!(receipt.local, SocketAddr::from((Ipv4Addr::LOCALHOST, 4569)));
+    assert_eq!(receipt.apparent, None);
+
+    let invalid: [fn(&mut NativeRegistration); 5] = [
+        |receipt| receipt.struct_size -= 1,
+        |receipt| receipt.abi_version = 0,
+        |receipt| receipt.refresh = 0,
+        |receipt| receipt.reserved = 1,
+        |receipt| receipt.local = EMPTY,
+    ];
+    for mutate in invalid {
+        let mut invalid = registration;
+        mutate(&mut invalid);
+        assert!(matches!(
+            registration_receipt(invalid),
+            Err(IaxError::Operation)
+        ));
+    }
 }
 
 #[test]

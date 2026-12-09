@@ -7,7 +7,9 @@ mod query;
 mod webrtc;
 
 use super::{Api, Fault, Id, Observed, Snapshot, fresh, response};
-use model::{Capture, Owner, RecordKey, Stamp};
+#[cfg(test)]
+use model::Owner;
+use model::{Capture, RecordKey, Stamp};
 use pages::{Pages, scoped};
 pub(super) fn scoped_view(path: &str, query: &str) -> String {
     scoped(path, query)
@@ -15,8 +17,8 @@ pub(super) fn scoped_view(path: &str, query: &str) -> String {
 use query::{Query, Selection};
 use rpt_advanced_core::management::routes::{Route, Target};
 use rptadv_peer_support::https::{
-    AdmittedRequest, BrowserPrincipal, Method, Response, STATUS_MAX_HZ, STATUS_METER_RATES,
-    ServiceId, StatusCode, StatusMeter, StatusPublisher, StatusResyncReason, StatusStream,
+    AdmittedRequest, BrowserPrincipal, Response, STATUS_MAX_HZ, STATUS_METER_RATES, ServiceId,
+    StatusCode, StatusMeter, StatusPublisher, StatusResyncReason, StatusStream,
     same_status_observation,
 };
 use serde_json::{Value, json};
@@ -75,6 +77,7 @@ struct Continuation {
 }
 
 struct FastRecord {
+    port: Id,
     station_generation: u64,
     value: Option<Arc<Value>>,
 }
@@ -137,8 +140,7 @@ impl Published {
             for (key, record) in &mut next.records {
                 if key.polled_fields().contains(&"media")
                     && let Some(media) = previous.records.get(key).and_then(|row| row.get("media"))
-                    && media.is_object()
-                    && let Some(current) = record.get("media").filter(|value| value.is_object())
+                    && let Some(current) = record.get("media")
                     && current != media
                 {
                     Arc::make_mut(record)["media"] = media.clone();
@@ -146,9 +148,7 @@ impl Published {
             }
         }
         self.fast.retain(|key, record| {
-            let Owner::Port(port) = key.owner else {
-                return false;
-            };
+            let port = record.port;
             if owners.get(&port) != Some(&record.station_generation) {
                 return false;
             }
@@ -271,8 +271,9 @@ impl Published {
         }
         let current = Arc::make_mut(current);
         for edge in edges {
+            let port = edge.port;
             let station_generation = edge.generation;
-            if owners.get(&edge.port) != Some(&station_generation) {
+            if owners.get(&port) != Some(&station_generation) {
                 continue;
             }
             let sample = edge.at_ms;
@@ -330,6 +331,7 @@ impl Published {
                 self.fast.insert(
                     key.clone(),
                     FastRecord {
+                        port,
                         station_generation,
                         value: value.clone(),
                     },
@@ -508,13 +510,8 @@ impl StatusApi {
         api: &Api,
         boot: Id,
     ) -> Result<Output, Fault> {
-        if request.method != Method::GET {
-            return Err(Fault::Method);
-        }
         let stream = route.target == Target::StatusStream;
-        if request.is_status_upgrade() && !stream {
-            return Err(Fault::Malformed);
-        }
+        // The HTTPS listener admits a WebSocket handshake only on the stream path.
         let query = Query::parse(request.target.query(), stream)?;
         // The normalized selector plus any emitted cursor must fit the listener target bound.
         if api.mount.len() + SNAPSHOT.len() + query.selection.query().len() + 64 > 2048 {
@@ -648,6 +645,17 @@ fn stamp_at(clock: Option<rpt_advanced_core::runtime::RuntimeClock>, monotonic_m
         });
     Stamp { utc, monotonic_ms }
 }
+#[cfg(test)]
+impl<R: super::Runtime> super::Coordinator<R> {
+    pub(crate) fn fixture_hold_status_publication(
+        &self,
+        check: impl FnOnce(&dyn Fn(AdmittedRequest)),
+    ) {
+        let _publication = self.status.published.lock().unwrap();
+        check(&|request| self.serve(request));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,6 +1023,47 @@ mod tests {
         assert_eq!(value["transmit_keyed"], true);
         assert_eq!(value["media"]["lost"], "4");
         assert_eq!(latest.cursor, 2);
+
+        let mut unchanged = hub.latest.as_deref().unwrap().clone();
+        unchanged.stamp.monotonic_ms = 1_050;
+        hub.publish(unchanged, &owners);
+        let latest = hub.capture(&scope(port)).unwrap();
+        let value = latest.records.values().next().unwrap();
+        assert_eq!(value["transmit_keyed"], true);
+        assert_eq!(value["media"]["lost"], "4");
+        assert_eq!(latest.cursor, 2);
+
+        // A second peer is observed by polling alone. A missing media sample does
+        // not revive stale diagnostics during the interval between actual samples.
+        let other = "allstarlink:9183";
+        let key = RecordKey::new(
+            Owner::Port(port),
+            Some(query::Topic::Links),
+            &["links", other],
+            "link",
+            other.to_owned(),
+            Some(4),
+        );
+        let mut polled = capture(port);
+        polled.stamp.monotonic_ms = 1_100;
+        polled.records.insert(
+            key.clone(),
+            Arc::new(json!({"state":"connected","media":{"lost":"3"}})),
+        );
+        hub.publish(polled.clone(), &owners);
+        assert_eq!(
+            hub.capture(&scope(port)).unwrap().records[&key]["media"]["lost"],
+            "3"
+        );
+
+        polled.stamp.monotonic_ms = 1_200;
+        polled
+            .records
+            .insert(key.clone(), Arc::new(json!({"state":"connected"})));
+        hub.publish(polled, &owners);
+        let latest = hub.capture(&scope(port)).unwrap();
+        assert_eq!(latest.records[&key]["state"], "connected");
+        assert!(latest.records[&key].get("media").is_none());
     }
 
     #[test]

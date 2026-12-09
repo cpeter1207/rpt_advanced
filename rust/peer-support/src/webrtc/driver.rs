@@ -15,6 +15,7 @@ use str0m::{
     net::{Protocol, Receive, Transmit},
     rtp::{RtpWrite, Ssrc},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use super::relay::{Relay, RelayDatagram, RelayError, RelayOutput, RelaySend, RelayTransport};
@@ -50,36 +51,23 @@ impl RelaySocket {
         }
     }
 
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+    async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Udp(socket) => socket.recv(buffer).await,
-            Self::Tcp(socket) => loop {
-                socket.readable().await?;
-                match socket.try_read(buffer) {
-                    Ok(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "TURN stream closed",
-                        ));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                    result => return result,
-                }
+            Self::Tcp(socket) => match socket.read(buffer).await? {
+                0 => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "TURN stream closed",
+                )),
+                count => Ok(count),
             },
         }
     }
 
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+    async fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            // Linux sends a complete UDP datagram or returns an error.
             Self::Udp(socket) => socket.send(bytes).await,
-            Self::Tcp(socket) => loop {
-                socket.writable().await?;
-                match socket.try_write(bytes) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                    result => return result,
-                }
-            },
+            Self::Tcp(socket) => socket.write(bytes).await,
         }
     }
 }
@@ -111,6 +99,20 @@ async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at.into()).await,
         None => pending::<()>().await,
+    }
+}
+
+fn leg_for_source<T>(
+    leg: Option<&mut T>,
+    source: SocketAddr,
+    local: impl FnOnce(&T) -> SocketAddr,
+) -> Option<&mut T> {
+    if let Some(leg) = leg
+        && source == local(leg)
+    {
+        Some(leg)
+    } else {
+        None
     }
 }
 
@@ -153,6 +155,30 @@ fn relay_closed() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "TURN allocation closed")
 }
 
+enum ActiveRelayOutput {
+    Consumed,
+    Peer(RelayDatagram),
+    WaitUntil(Option<Instant>),
+}
+
+impl ActiveRelayOutput {
+    fn from_poll(
+        result: Result<RelayOutput, RelayError>,
+        pending: &mut Option<PendingWrite>,
+    ) -> io::Result<Self> {
+        match result.map_err(relay_error)? {
+            RelayOutput::Network(bytes) => {
+                queue(pending, bytes);
+                Ok(Self::Consumed)
+            }
+            RelayOutput::Peer(packet) => Ok(Self::Peer(packet)),
+            RelayOutput::WaitUntil(deadline) => Ok(Self::WaitUntil(deadline)),
+            RelayOutput::Closed => Err(relay_closed()),
+            RelayOutput::Candidate(_) => Err(invalid_transport()),
+        }
+    }
+}
+
 fn queue(pending: &mut Option<PendingWrite>, bytes: Vec<u8>) {
     debug_assert!(pending.is_none());
     *pending = Some(PendingWrite {
@@ -162,20 +188,27 @@ fn queue(pending: &mut Option<PendingWrite>, bytes: Vec<u8>) {
     });
 }
 
-async fn flush(socket: &RelaySocket, pending: &mut Option<PendingWrite>) -> io::Result<()> {
+impl PendingWrite {
+    fn advance(&mut self, count: usize) -> io::Result<()> {
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "TURN stream stopped writing",
+            ));
+        }
+        self.offset += count;
+        Ok(())
+    }
+}
+
+async fn flush(socket: &mut RelaySocket, pending: &mut Option<PendingWrite>) -> io::Result<()> {
     if let Some(write) = pending {
         tokio::time::timeout_at(write.expires.into(), async {
             while write.offset < write.bytes.len() {
                 let count = socket.write(&write.bytes[write.offset..]).await?;
-                if count == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "TURN stream stopped writing",
-                    ));
-                }
-                write.offset += count;
+                write.advance(count)?;
             }
-            Ok(())
+            Ok::<(), io::Error>(())
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TURN write timed out"))??;
@@ -186,7 +219,7 @@ async fn flush(socket: &RelaySocket, pending: &mut Option<PendingWrite>) -> io::
 
 impl RelayLeg {
     async fn allocate(
-        socket: RelaySocket,
+        mut socket: RelaySocket,
         transport: RelayTransport,
         username: &str,
         password: &str,
@@ -196,26 +229,10 @@ impl RelayLeg {
             .map_err(relay_error)?;
         let mut receiver = vec![0; super::relay::SERVER_CHUNK].into_boxed_slice();
         let mut write = None;
-        let candidate = loop {
-            match relay.poll(Instant::now()).map_err(relay_error)? {
-                RelayOutput::Network(bytes) => {
-                    queue(&mut write, bytes);
-                    flush(&socket, &mut write).await?;
-                }
-                RelayOutput::Candidate(candidate) => break candidate,
-                RelayOutput::Peer(_) => continue,
-                RelayOutput::Closed => return Err(relay_closed()),
-                RelayOutput::WaitUntil(deadline) => {
-                    tokio::select! {
-                        _ = wait_until(deadline) => {}
-                        received = socket.read(&mut receiver) => {
-                            let size = received?;
-                            relay.receive(&receiver[..size], Instant::now()).map_err(relay_error)?;
-                        }
-                    }
-                }
-            }
-        };
+        let candidate = socket
+            .drive_control(ControlPhase::Gather, &mut relay, &mut write, &mut receiver)
+            .await?
+            .ok_or_else(relay_closed)?;
         let candidate_text = candidate.to_sdp_string();
         Ok(Self {
             socket,
@@ -226,33 +243,83 @@ impl RelayLeg {
             pending: None,
         })
     }
+}
 
-    async fn receive(&mut self) -> io::Result<Option<RelayDatagram>> {
-        let size = self.socket.read(&mut self.receiver).await?;
-        self.relay
-            .receive(&self.receiver[..size], Instant::now())
+#[derive(Clone, Copy)]
+enum ControlPhase {
+    Gather,
+    Withdraw,
+}
+
+enum ControlStep {
+    PollAgain,
+    WaitUntil(Option<Instant>),
+    Complete(Option<Candidate>),
+}
+
+impl ControlPhase {
+    fn accept(self, output: RelayOutput, pending: &mut Option<PendingWrite>) -> ControlStep {
+        match output {
+            RelayOutput::Network(bytes) => queue(pending, bytes),
+            RelayOutput::WaitUntil(deadline) => return ControlStep::WaitUntil(deadline),
+            RelayOutput::Closed => return ControlStep::Complete(None),
+            RelayOutput::Candidate(candidate) if matches!(self, Self::Gather) => {
+                return ControlStep::Complete(Some(candidate));
+            }
+            RelayOutput::Candidate(_) | RelayOutput::Peer(_) => {}
+        }
+        ControlStep::PollAgain
+    }
+}
+
+impl RelaySocket {
+    async fn receive_relay(
+        &mut self,
+        relay: &mut Relay,
+        receiver: &mut [u8],
+    ) -> io::Result<Option<RelayDatagram>> {
+        let size = self.read(receiver).await?;
+        relay
+            .receive(&receiver[..size], Instant::now())
             .map_err(relay_error)
     }
 
-    async fn withdraw(&mut self) -> io::Result<()> {
+    async fn withdraw(
+        &mut self,
+        relay: &mut Relay,
+        pending: &mut Option<PendingWrite>,
+        receiver: &mut [u8],
+    ) -> io::Result<()> {
         // The caller has retired media. Drop the socket if it still owns
         // unsent bytes, including a partially written TLS record.
-        if self.pending.is_some() {
+        if pending.is_some() {
             return Ok(());
         }
-        self.relay.close(Instant::now());
+        relay.close(Instant::now());
+        self.drive_control(ControlPhase::Withdraw, relay, pending, receiver)
+            .await
+            .map(|_| ())
+    }
+
+    async fn drive_control(
+        &mut self,
+        phase: ControlPhase,
+        relay: &mut Relay,
+        pending: &mut Option<PendingWrite>,
+        receiver: &mut [u8],
+    ) -> io::Result<Option<Candidate>> {
         loop {
-            flush(&self.socket, &mut self.pending).await?;
-            match self.relay.poll(Instant::now()).map_err(relay_error)? {
-                RelayOutput::Network(bytes) => queue(&mut self.pending, bytes),
-                RelayOutput::Closed => return Ok(()),
-                RelayOutput::WaitUntil(deadline) => {
+            flush(self, pending).await?;
+            let output = relay.poll(Instant::now()).map_err(relay_error)?;
+            match phase.accept(output, pending) {
+                ControlStep::PollAgain => {}
+                ControlStep::Complete(candidate) => return Ok(candidate),
+                ControlStep::WaitUntil(deadline) => {
                     tokio::select! {
                         _ = wait_until(deadline) => {}
-                        received = self.receive() => { received?; }
+                        received = self.receive_relay(relay, receiver) => { received?; }
                     }
                 }
-                RelayOutput::Candidate(_) | RelayOutput::Peer(_) => {}
             }
         }
     }
@@ -558,9 +625,14 @@ impl UdpDriver {
         let Some(mut relay) = self.detach_relay() else {
             return Ok(());
         };
-        tokio::time::timeout_at(deadline.into(), relay.withdraw())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TURN withdrawal timed out"))?
+        tokio::time::timeout_at(
+            deadline.into(),
+            relay
+                .socket
+                .withdraw(&mut relay.relay, &mut relay.pending, &mut relay.receiver),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TURN withdrawal timed out"))?
     }
 
     fn receive(&mut self, packet: RelayDatagram) -> io::Result<()> {
@@ -577,22 +649,42 @@ impl UdpDriver {
         Ok(())
     }
 
+    fn apply_relay_output(
+        &mut self,
+        receipt: io::Result<ActiveRelayOutput>,
+    ) -> io::Result<std::ops::ControlFlow<Option<Instant>>> {
+        match receipt {
+            Ok(ActiveRelayOutput::WaitUntil(deadline)) => {
+                return Ok(std::ops::ControlFlow::Break(deadline));
+            }
+            Ok(ActiveRelayOutput::Peer(packet)) => self.receive(packet)?,
+            Ok(ActiveRelayOutput::Consumed) => {}
+            Err(error) => self.relay_failed(error)?,
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    }
+
     fn route(&mut self, packet: Transmit) -> io::Result<()> {
         if packet.proto != Protocol::Udp {
             return Err(invalid_transport());
         }
-        if let Some(leg) = &mut self.direct
-            && packet.source == leg.local
-        {
+        if let Some(leg) = leg_for_source(self.direct.as_mut(), packet.source, |leg| leg.local) {
             leg.pending = Some(packet);
-        } else if let Some(leg) = &mut self.relay
-            && packet.source == leg.candidate.addr()
-        {
-            match leg.relay.send(&packet, Instant::now()) {
-                Ok(RelaySend::Network(bytes)) => queue(&mut leg.pending, bytes),
-                Ok(RelaySend::Queued | RelaySend::AwaitingPermission) => {}
-                Err(error) => self.relay_failed(relay_error(error))?,
-            }
+        } else if let Some(leg) = leg_for_source(self.relay.as_mut(), packet.source, |leg| {
+            leg.candidate.addr()
+        }) {
+            let receipt = leg
+                .relay
+                .send(&packet, Instant::now())
+                .map(|result| {
+                    match result {
+                        RelaySend::Network(bytes) => queue(&mut leg.pending, bytes),
+                        RelaySend::Queued | RelaySend::AwaitingPermission => {}
+                    }
+                    ActiveRelayOutput::Consumed
+                })
+                .map_err(relay_error);
+            let _ = self.apply_relay_output(receipt)?;
         } else if self.retired_relay.as_ref().map(|(address, _)| *address) != Some(packet.source) {
             return Err(invalid_transport());
         }
@@ -634,7 +726,7 @@ impl UdpDriver {
                 leg.pending = None;
             }
             if let Some(leg) = &mut self.relay
-                && let Err(error) = flush(&leg.socket, &mut leg.pending).await
+                && let Err(error) = flush(&mut leg.socket, &mut leg.pending).await
             {
                 self.relay_failed(error)?;
             }
@@ -647,28 +739,11 @@ impl UdpDriver {
                 Output::Timeout(deadline) => deadline,
             };
             let relay_deadline = if let Some(leg) = &mut self.relay {
-                match leg.relay.poll(Instant::now()) {
-                    Ok(RelayOutput::WaitUntil(deadline)) => deadline,
-                    Ok(RelayOutput::Network(bytes)) => {
-                        queue(&mut leg.pending, bytes);
-                        continue;
-                    }
-                    Ok(RelayOutput::Peer(packet)) => {
-                        self.receive(packet)?;
-                        continue;
-                    }
-                    Ok(RelayOutput::Closed) => {
-                        self.relay_failed(relay_closed())?;
-                        continue;
-                    }
-                    Ok(RelayOutput::Candidate(_)) => {
-                        self.relay_failed(invalid_transport())?;
-                        continue;
-                    }
-                    Err(error) => {
-                        self.relay_failed(relay_error(error))?;
-                        continue;
-                    }
+                let receipt =
+                    ActiveRelayOutput::from_poll(leg.relay.poll(Instant::now()), &mut leg.pending);
+                match self.apply_relay_output(receipt)? {
+                    std::ops::ControlFlow::Break(deadline) => deadline,
+                    std::ops::ControlFlow::Continue(()) => continue,
                 }
             } else {
                 None
@@ -690,7 +765,11 @@ impl UdpDriver {
         };
         let relay = async {
             match &mut self.relay {
-                Some(leg) => leg.receive().await,
+                Some(leg) => {
+                    leg.socket
+                        .receive_relay(&mut leg.relay, &mut leg.receiver)
+                        .await
+                }
                 None => pending().await,
             }
         };
@@ -708,11 +787,194 @@ impl UdpDriver {
                 }
                 Ok(())
             }
-            received = relay => match received {
-                Ok(Some(packet)) => self.receive(packet),
-                Ok(None) => Ok(()),
-                Err(error) => self.relay_failed(error),
-            }
+            received = relay => self.apply_relay_output(received.map(|packet|
+                packet.map_or(ActiveRelayOutput::Consumed, ActiveRelayOutput::Peer)
+            )).map(|_| ())
         }
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn relay_control_discards_unpublished_peer_and_late_candidate_receipts() {
+        let local = "127.0.0.1:51000".parse().unwrap();
+        let allocated = "127.0.0.1:49160".parse().unwrap();
+        let mut pending = None;
+        for phase in [ControlPhase::Gather, ControlPhase::Withdraw] {
+            let peer = RelayDatagram {
+                source: local,
+                destination: allocated,
+                bytes: b"fixture audio".to_vec(),
+            };
+            assert!(matches!(
+                phase.accept(RelayOutput::Peer(peer), &mut pending),
+                ControlStep::PollAgain
+            ));
+            assert!(pending.is_none());
+        }
+        let candidate = Candidate::relayed(allocated, local, Protocol::Udp).unwrap();
+        assert!(matches!(
+            ControlPhase::Withdraw.accept(RelayOutput::Candidate(candidate.clone()), &mut pending),
+            ControlStep::PollAgain
+        ));
+        assert!(pending.is_none());
+        let ControlStep::Complete(Some(published)) =
+            ControlPhase::Gather.accept(RelayOutput::Candidate(candidate), &mut pending)
+        else {
+            panic!("gather must publish its first candidate")
+        };
+        assert_eq!(published.addr(), allocated);
+    }
+
+    #[test]
+    fn active_relay_preserves_distinct_terminal_causes() {
+        let local = "127.0.0.1:51000".parse().unwrap();
+        let allocated = "127.0.0.1:49160".parse().unwrap();
+        let candidate = Candidate::relayed(allocated, local, Protocol::Udp).unwrap();
+        for (receipt, kind, detail) in [
+            (
+                Ok(RelayOutput::Closed),
+                io::ErrorKind::ConnectionAborted,
+                "TURN allocation closed",
+            ),
+            (
+                Err(RelayError::Protocol),
+                io::ErrorKind::InvalidData,
+                "TURN relay Protocol",
+            ),
+            (
+                Ok(RelayOutput::Candidate(candidate)),
+                io::ErrorKind::InvalidData,
+                "invalid WebRTC transport state",
+            ),
+        ] {
+            let Err(error) = ActiveRelayOutput::from_poll(receipt, &mut None) else {
+                panic!("active relay must retire")
+            };
+            assert_eq!((error.kind(), error.to_string().as_str()), (kind, detail));
+        }
+    }
+
+    #[test]
+    fn pending_write_keeps_partial_progress_when_transport_writes_zero() {
+        let mut pending = None;
+        queue(&mut pending, b"payload".to_vec());
+        let mut write = pending.unwrap();
+        let deadline = write.expires;
+        write.advance(2).unwrap();
+        assert_eq!(&write.bytes[write.offset..], b"yload");
+        assert_eq!(
+            write.advance(0).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(write.offset, 2);
+        assert_eq!(write.expires, deadline);
+        write.advance(write.bytes.len() - write.offset).unwrap();
+        assert_eq!(write.offset, write.bytes.len());
+    }
+
+    #[test]
+    fn withdrawal_discards_an_owned_turn_write_before_flushing_or_requesting_more_data() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+                let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+                let remote = server.local_addr().unwrap();
+                socket.connect(remote).await.unwrap();
+                let now = Instant::now();
+                let mut relay = Relay::new(
+                    socket.local_addr().unwrap(),
+                    remote,
+                    RelayTransport::Udp,
+                    "fixture",
+                    "fixture",
+                    now,
+                )
+                .unwrap();
+                let Ok(RelayOutput::Network(request)) = relay.poll(now) else {
+                    panic!("native Allocate request")
+                };
+                let mut pending = None;
+                queue(&mut pending, request.clone());
+                let mut socket = RelaySocket::Udp(socket);
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    socket.withdraw(&mut relay, &mut pending, &mut [0; 256]),
+                )
+                .await
+                .expect("owned unsent data must end withdrawal immediately")
+                .unwrap();
+                let retained = pending.unwrap();
+                assert_eq!((retained.bytes, retained.offset), (request, 0));
+                assert_eq!(
+                    server
+                        .into_std()
+                        .unwrap()
+                        .recv(&mut [0; 256])
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            });
+    }
+
+    #[test]
+    fn a_local_tcp_write_shutdown_preserves_failed_pending_bytes() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let (stream, held_peer) = tokio::join!(
+                    TcpStream::connect(listener.local_addr().unwrap()),
+                    listener.accept()
+                );
+                let mut peer = held_peer.unwrap().0;
+                let stream = stream.unwrap().into_std().unwrap();
+                let shutdown = stream.try_clone().unwrap();
+                let mut socket = RelaySocket::Tcp(TcpStream::from_std(stream).unwrap());
+                let mut pending = None;
+                queue(&mut pending, b"first".to_vec());
+                flush(&mut socket, &mut pending).await.unwrap();
+                let mut first = [0; 5];
+                tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut first))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&first, b"first");
+                assert!(pending.is_none());
+
+                queue(&mut pending, b"second".to_vec());
+                let expires = pending.as_ref().unwrap().expires;
+                shutdown.shutdown(std::net::Shutdown::Write).unwrap();
+                assert_eq!(
+                    flush(&mut socket, &mut pending).await.unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+                let retained = pending.unwrap();
+                assert_eq!(retained.bytes, b"second");
+                assert_eq!(retained.offset, 0);
+                assert_eq!(retained.expires, expires);
+                // The peer did not disconnect; the other direction remains usable.
+                peer.write_all(b"r").await.unwrap();
+                let mut response = [0; 1];
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(1), socket.read(&mut response))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(&response, b"r");
+            });
     }
 }

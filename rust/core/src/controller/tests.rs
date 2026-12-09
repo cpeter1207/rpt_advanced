@@ -12,9 +12,12 @@ thread_local! {
 
 struct AllocationCounter;
 
-// SAFETY: This test allocator delegates all allocation/layout contracts to System.
+// SAFETY: Refused allocations return null. All successful allocations are owned by System.
 unsafe impl std::alloc::GlobalAlloc for AllocationCounter {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if crate::runtime::dtmf::refuse_test_selection_allocation(layout) {
+            return std::ptr::null_mut();
+        }
         let _ = AUDIO_ALLOCATIONS.try_with(|count| {
             if let Some(n) = count.get() {
                 count.set(Some(n + 1));
@@ -2691,6 +2694,42 @@ fn courtesy_latest_unkey_validates_identity_and_cancels_only_its_source() {
 }
 
 #[test]
+fn phone_courtesy_waits_for_release_and_the_configured_delay() {
+    let (mut node, _) = NodeController::new(
+        ControllerSettings {
+            courtesy_delay_ms: 1,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    node.set_phone_courtesy(media(0.25, 4));
+    node.phone_voice_edge(7, true);
+    assert!(!node.courtesy.pending());
+    node.phone_voice_edge(7, false);
+    let mut output = [0.0; 96];
+    node.process_audio(false, false, &[], &mut output);
+    let mut expected = [0.0; 96];
+    expected[48..52].fill(0.25);
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn an_idle_controller_has_no_status_media_to_render() {
+    let (mut node, _) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    assert!(node.media_with_trace(None).is_none());
+    assert!(node.media_with_trace(Some(Source::Status)).is_none());
+}
+
+#[test]
 fn empty_audio_calls_process_edges_without_advancing_time() {
     let (mut node, _control) = NodeController::new(
         ControllerSettings {
@@ -4383,6 +4422,19 @@ fn operator_activity_cue_requires_a_silent_gap_and_a_renderable_frequency() {
     let burst_ms = ActivityIndicatorSettings::TONE_MS;
     let interval_ms = burst_ms + 1;
     let max_hz = ActivityIndicatorSettings::MAX_FREQUENCY_HZ;
+    let unrenderable = prepare_working_tone(
+        ActivityIndicatorSettings {
+            frequency_hz: max_hz,
+            interval_ms,
+            ..Default::default()
+        },
+        |sequence, level| {
+            assert_eq!(sequence, format!("{max_hz}/{burst_ms}"));
+            assert_eq!(level, -24);
+            Err(crate::audio::ToneError)
+        },
+    );
+    assert!(unrenderable.is_empty());
     let controller = |interval_ms, frequency_hz| {
         NodeController::new(
             ControllerSettings {

@@ -5,6 +5,7 @@ use std::{cell::Cell, ffi::c_void, mem::size_of, ptr};
 
 thread_local! {
     static START_RESULT: Cell<i32> = const { Cell::new(0) };
+    static START_CALLS: Cell<usize> = const { Cell::new(0) };
     static STOP_RESULT: Cell<i32> = const { Cell::new(0) };
     static INCOMING_RESULT: Cell<i32> = const { Cell::new(0) };
     static REENTRANT_UNLOAD: Cell<Option<i32>> = const { Cell::new(None) };
@@ -69,6 +70,7 @@ unsafe extern "C" fn start(
     _: *const std::ffi::c_char,
     _: usize,
 ) -> i32 {
+    START_CALLS.set(START_CALLS.get() + 1);
     START_RESULT.get()
 }
 
@@ -93,7 +95,10 @@ unsafe extern "C" fn authorize_incoming(
     -i32::from(local == b"missing")
 }
 
+static INCOMING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 unsafe extern "C" fn incoming(_: *const ffi::rptadv_incoming_peer_v1, peer: *mut c_void) -> i32 {
+    INCOMING_CALLS.fetch_add(1, std::sync::atomic::Ordering::Release);
     if peer.is_null() || INCOMING_RESULT.get() == 1 {
         1
     } else {
@@ -428,6 +433,26 @@ fn lifecycle_retains_live_product_on_failed_stop_and_rolls_back_registration() {
     std::fs::write(root.join("rpt_advanced.service.json"), "{}").unwrap();
     START_RESULT.set(0);
     crate::module::tests::fail_registration(0);
+    let starts = START_CALLS.get();
+    // SAFETY: these are the same complete tables and module used by the successful retry.
+    let refused = unsafe {
+        load_with_asl(
+            ptr::dangling_mut(),
+            &DESCRIPTOR,
+            &MANAGEMENT,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            |_| Err(std::io::ErrorKind::WouldBlock.into()),
+        )
+    };
+    assert_eq!(refused, 1);
+    assert_eq!(START_CALLS.get(), starts);
+    assert!(STATE.lock().unwrap().is_none());
+    assert_eq!(load_selected(&DESCRIPTOR), 0);
+    assert_eq!(START_CALLS.get(), starts + 1);
+    assert_eq!(unload(), 0);
+
     let wrong_version = ffi::rptadv_product_management_v1 {
         abi_version: 2,
         ..MANAGEMENT
@@ -467,6 +492,34 @@ fn lifecycle_retains_live_product_on_failed_stop_and_rolls_back_registration() {
     assert_eq!(load_selected(&DESCRIPTOR), 1);
     START_RESULT.set(0);
     crate::module::tests::fail_registration(1);
+    check_pending_owner_rollback();
+    crate::registration::with_busy_resolver(|| {
+        assert_eq!(load_selected(&DESCRIPTOR), 0);
+        assert!(
+            STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .registration
+                .is_none()
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            assert_eq!(unload(), -1);
+            let reason = UNLOAD_WARNING.with(|warning| warning.take()).unwrap();
+            if reason == "registration resolver is still draining" {
+                break;
+            }
+            assert_eq!(reason, "AllStarLink ingress is still draining");
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(STATE.lock().unwrap().is_some());
+    });
+    assert_eq!(unload(), 0);
+    assert!(STATE.lock().unwrap().is_none());
     assert_eq!(load_selected(&DESCRIPTOR), 1);
     STOP_RESULT.set(-1);
     assert_eq!(load_selected(&DESCRIPTOR), 0);
@@ -506,6 +559,79 @@ fn lifecycle_retains_live_product_on_failed_stop_and_rolls_back_registration() {
     std::fs::remove_dir(root).unwrap();
 }
 
+/// Registration failure must retain the host until a startup edit can be released.
+fn check_pending_owner_rollback() {
+    thread_local! {
+        static PHONE_TICKET: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+    }
+
+    unsafe extern "C" fn start_edit<const PHONE: bool>(
+        host: *const ffi::rptadv_host_services_v11,
+        _: *const ffi::rptadv_control_descriptor_v1,
+        _: *const ffi::rptadv_file_descriptor,
+        _: *const ffi::rptadv_speech_descriptor,
+        _: *const std::ffi::c_char,
+        _: usize,
+    ) -> i32 {
+        // SAFETY: module load lends both published account tables throughout startup.
+        let host = unsafe { &*host };
+        if PHONE {
+            let group = unsafe { &*host.phone_provider };
+            let mut ticket = ptr::null_mut();
+            let status =
+                unsafe { group.prepare.unwrap()(host.context, ptr::null(), 0, &mut ticket) };
+            PHONE_TICKET.set(ticket);
+            status
+        } else {
+            let group = unsafe { &*host.managed_echo_provider };
+            unsafe { group.begin.unwrap()(host.context, 0, 1) }
+        }
+    }
+
+    STOP_RESULT.set(0);
+    for phone in [true, false] {
+        let management = ffi::rptadv_product_management_v1 {
+            start: Some(if phone {
+                start_edit::<true>
+            } else {
+                start_edit::<false>
+            }),
+            ..MANAGEMENT
+        };
+        // SAFETY: the serialized lifecycle fixture retains the complete tables and config directory.
+        let status = unsafe {
+            load(
+                ptr::dangling_mut(),
+                &DESCRIPTOR,
+                &management,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        assert_eq!(status, 0);
+        {
+            let state = STATE.lock().unwrap();
+            let state = state.as_ref().expect("pending owner pins the module");
+            assert!(state.registration.is_none());
+            if phone {
+                let host = state.services.descriptor();
+                let ticket = PHONE_TICKET.replace(ptr::null_mut());
+                assert!(!ticket.is_null());
+                // SAFETY: startup prepared exactly this dormant ticket on the retained host.
+                let group = unsafe { &*host.phone_provider };
+                assert_eq!(unsafe { group.release.unwrap()(host.context, ticket) }, 0);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while unload() != 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(STATE.lock().unwrap().is_none());
+    }
+}
+
 #[test]
 fn real_echo_account_failures_preserve_the_running_lifecycle_owner() {
     use std::os::unix::fs::symlink;
@@ -541,6 +667,8 @@ fn real_echo_account_failures_preserve_the_running_lifecycle_owner() {
             &host,
             if mode == "rollback-stop" { 99 } else { 7 },
             false,
+            mode == "replacement-stop",
+            || INCOMING_CALLS.load(std::sync::atomic::Ordering::Acquire),
         );
         let library =
             unsafe { libloading::Library::new(directory.join("librptadv_echolink.so.1")) }.unwrap();
@@ -565,11 +693,14 @@ fn real_echo_account_failures_preserve_the_running_lifecycle_owner() {
             defer_unload();
             return;
         }
-        crate::services::echo_tests::check_account_retirement(
-            &host,
-            |value| unsafe { fault(value) },
-            defer_unload,
-        );
+        if mode != "replacement-stop" {
+            crate::services::echo_tests::check_account_retirement(
+                &host,
+                |value| unsafe { fault(value) },
+                defer_unload,
+                mode == "attach-retire",
+            );
+        }
         unsafe { fault(0) };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while unload() != 0 {
@@ -580,7 +711,12 @@ fn real_echo_account_failures_preserve_the_running_lifecycle_owner() {
         unsafe { ast_config_AST_CONFIG_DIR = ptr::null() };
         return;
     }
-    for mode in ["retirement", "rollback-stop"] {
+    for mode in [
+        "retirement",
+        "rollback-stop",
+        "attach-retire",
+        "replacement-stop",
+    ] {
         let fixture = EchoFixture::new("managed");
         let directory = fixture.0.parent().unwrap();
         symlink(&fixture.0, directory.join("librptadv_echolink.so.1")).unwrap();
@@ -747,6 +883,41 @@ fn frontend_phone_group_authenticates_and_withdraws_the_actual_sip_socket() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn asterisk_unload_retains_the_private_owner_until_sip_withdrawal() {
+    with_running(|| {
+        STOP_RESULT.set(0);
+        let (context, provider) = {
+            let mut state = STATE.lock().unwrap();
+            let services = &mut state.as_mut().unwrap().services;
+            services.install_private(&DESCRIPTOR);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while !services.close_asl_ingress() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let host = services.descriptor();
+            (host.context, host.phone_provider)
+        };
+        // SAFETY: The lifecycle fixture owns the group throughout this exercise.
+        // The checkpoint asserts that unload retains it before another table call.
+        unsafe {
+            test_phone_group::while_registered(context, provider.cast(), |_, _| {
+                assert_eq!(super::unload(), -1);
+                assert_eq!(
+                    UNLOAD_WARNING.with(|warning| warning.take()).as_deref(),
+                    Some("phone owner did not confirm shutdown")
+                );
+                let state = STATE.lock().unwrap();
+                let host = state.as_ref().unwrap().services.descriptor();
+                assert_eq!((host.context, host.phone_provider), (context, provider));
+            });
+        }
+        assert_eq!(super::unload(), 0);
+        assert!(STATE.lock().unwrap().is_none());
+    });
 }
 
 #[test]
@@ -987,6 +1158,19 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
                 let mut samples = [0.25; 160];
                 samples[80..].fill(-0.25);
                 let full = encode(&samples);
+                let send = (*table.phone_provider).send_prepared_timed.unwrap();
+                assert_eq!(
+                    send(
+                        table.context,
+                        peer,
+                        encoded.as_ptr(),
+                        full.1.encoded_bytes,
+                        full.1.packet_frames,
+                        0,
+                        0
+                    ),
+                    2
+                );
                 prepared_audio = Some((start, half, discard, full, encoded));
 
                 let elapsed = table.peer_elapsed_ms.unwrap();
@@ -1021,7 +1205,18 @@ fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog
                     packet,
                 ));
 
-                let mut registration = ptr::null_mut();
+                let mut registration = ptr::dangling_mut();
+                assert_eq!(
+                    attach(
+                        table.context,
+                        peer,
+                        None,
+                        ptr::null_mut(),
+                        &mut registration
+                    ),
+                    -1
+                );
+                assert!(registration.is_null());
                 let attached = attach(
                     table.context,
                     peer,

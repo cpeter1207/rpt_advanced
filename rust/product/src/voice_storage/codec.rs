@@ -449,6 +449,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_failures_do_not_publish_or_play_incomplete_audio() {
+        use std::{env, fs, process::Command};
+
+        const SELECTOR: &str = "voice_storage::codec::tests::provider_failures_do_not_publish_or_play_incomplete_audio";
+        const FAULT: &str = "RPTADV_TEST_STORAGE_OPUS_FAULT";
+        if let Ok(fault) = env::var(FAULT) {
+            let encoded = encode_clip(CLOCK as u32, &[0.1; 600]);
+            match fault.as_str() {
+                "packet" => assert_eq!(encoded, Err(Error::Invalid)),
+                "pcm" => assert!(matches!(
+                    decode_clip(&encoded.unwrap(), CLOCK),
+                    Err(Error::Invalid)
+                )),
+                _ => assert_eq!(encoded, Err(Error::Unavailable)),
+            }
+            return;
+        }
+
+        // Replace the codec only in fresh test processes, leaving the real
+        // library loaded by other recording and playback tests unchanged.
+        let directory = env::temp_dir().join(format!(
+            "rpt-opus-fault-{}",
+            super::super::next_id().unwrap()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("codec.c");
+        let provider = directory.join("libopus.so.0");
+        fs::write(
+            &source,
+            r#"
+#include <math.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fixture_encoder, fixture_decoder;
+
+void *opus_encoder_create(int rate, int channels, int app, int *error) {
+    return &fixture_encoder;
+}
+void *opus_decoder_create(int rate, int channels, int *error) {
+    return &fixture_decoder;
+}
+void opus_encoder_destroy(void *encoder) {}
+void opus_decoder_destroy(void *decoder) {}
+
+int opus_encoder_ctl(void *encoder, int request, ...) {
+    if (request == atoi(getenv("RPTADV_TEST_STORAGE_OPUS_FAULT"))) return -1;
+    if (request == 4027) {
+        va_list args;
+        va_start(args, request);
+        *va_arg(args, int *) = 312;
+        va_end(args);
+    }
+    return 0;
+}
+int opus_encode_float(void *encoder, const float *pcm, int frames,
+                      unsigned char *packet, int max_bytes) {
+    if (strcmp(getenv("RPTADV_TEST_STORAGE_OPUS_FAULT"), "packet") == 0) return 0;
+    packet[0] = 0xf8;
+    return 1;
+}
+int opus_decode_float(void *decoder, const unsigned char *packet, int bytes,
+                      float *pcm, int frames, int fec) {
+    memset(pcm, 0, (size_t)frames * sizeof(float));
+    pcm[0] = NAN;
+    return frames;
+}
+"#,
+        )
+        .unwrap();
+        let compile = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&provider)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let prior = env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let paths = env::join_paths(
+            std::iter::once(directory.clone())
+                .chain(env::split_paths(&prior).filter(|path| !path.as_os_str().is_empty())),
+        )
+        .unwrap();
+        let executable = env::current_exe().unwrap();
+        let receipts = ["4002", "4006", "4020", "4027", "packet", "pcm"].map(|fault| {
+            let result = Command::new(&executable)
+                .args(["--exact", SELECTOR])
+                .env("LD_LIBRARY_PATH", &paths)
+                .env(FAULT, fault)
+                .output()
+                .unwrap();
+            (fault, result)
+        });
+        fs::remove_dir_all(directory).unwrap();
+        for (fault, result) in receipts {
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && output.contains("1 passed; 0 failed"),
+                "{fault}: {output}\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn rejects_damaged_recording_pages_before_playback() {
         let original = encode_clip(CLOCK as u32, &vec![0.1; 840]).unwrap();
         let mut offset = 0;
@@ -475,6 +586,8 @@ mod tests {
             );
         };
         for (name, page, field, value) in [
+            ("capture pattern", &head, 0, b'X'),
+            ("unsupported continued packet", &head, 27, 255),
             ("head sequence", &head, 18, 1),
             ("head flags", &head, 5, 0),
             ("head granule", &head, 6, 1),
@@ -508,6 +621,33 @@ mod tests {
         }
         assert!(matches!(
             decode_clip(&original[..audio.start], CLOCK),
+            Err(Error::Invalid)
+        ));
+
+        // Ogg Opus may trim only the final page. A storage recording must reject
+        // an interior page that claims fewer decoded samples than its packets carry.
+        let samples = vec![0.1; FRAMES_PER_PAGE * CLOCK_FRAME + 840];
+        let mut recording = encode_clip(CLOCK as u32, &samples).unwrap();
+        let mut offset = 0;
+        for _ in 0..2 {
+            Page::read(&recording, &mut offset).unwrap();
+        }
+        let start = offset;
+        let first = Page::read(&recording, &mut offset).unwrap();
+        assert_eq!(first.flags, 0);
+        assert_eq!(
+            decode_clip(&recording, samples.len())
+                .unwrap()
+                .samples
+                .len(),
+            samples.len()
+        );
+        let granule = (first.granule - 1) as u64;
+        recording[start + 6..start + 14].copy_from_slice(&granule.to_le_bytes());
+        let checksum = crc(&recording[start..offset]);
+        recording[start + 22..start + 26].copy_from_slice(&checksum.to_le_bytes());
+        assert!(matches!(
+            decode_clip(&recording, samples.len()),
             Err(Error::Invalid)
         ));
     }
@@ -583,6 +723,67 @@ mod tests {
     }
 
     #[test]
+    fn recording_playback_skips_complete_pre_roll_frames() {
+        let source: [f32; 2 * CLOCK_FRAME] = std::array::from_fn(|index| {
+            0.125 * (std::f32::consts::TAU * index as f32 / 96.0).sin()
+        });
+        let recording = encode_clip(CLOCK as u32, &source).unwrap();
+        let mut offset = 0;
+        let head = Page::read(&recording, &mut offset).unwrap();
+        let lookahead = u16::from_le_bytes(head.body[10..12].try_into().unwrap());
+        let trim = |additional: usize| {
+            let mut header = head.body.to_vec();
+            let skip = lookahead + u16::try_from(additional).unwrap();
+            header[10..12].copy_from_slice(&skip.to_le_bytes());
+            let mut trimmed = Vec::new();
+            append_page(&mut trimmed, head.serial, 0, 2, 0, &[header]);
+            trimmed.extend_from_slice(&recording[offset..]);
+            trimmed
+        };
+
+        let playable = decode_clip(&trim(CLOCK_FRAME), CLOCK).unwrap();
+        assert_eq!(playable.samples.len(), CLOCK_FRAME);
+        assert!(playable.samples.iter().any(|sample| sample.abs() > 0.05));
+        assert!(matches!(
+            decode_clip(&trim(source.len()), CLOCK),
+            Err(Error::Invalid)
+        ));
+    }
+
+    #[test]
+    fn stored_audio_requires_complete_twenty_millisecond_packets() {
+        let samples = [0.125f32; CLOCK_FRAME / 2];
+        let api = Api::load().unwrap();
+        // SAFETY: the native rate and mono channel count are supported.
+        let pointer =
+            unsafe { (api.create_encoder)(CLOCK as i32, 1, APPLICATION_AUDIO, null_mut()) };
+        let encoder = Instance {
+            handle: NonNull::new(pointer).unwrap(),
+            destroy: api.destroy_encoder,
+        };
+        let mut packet = vec![0u8; MAX_PACKET];
+        let size = unsafe {
+            (api.encode)(
+                encoder.handle.as_ptr(),
+                samples.as_ptr(),
+                samples.len() as i32,
+                packet.as_mut_ptr(),
+                MAX_PACKET as i32,
+            )
+        };
+        assert!((1..=MAX_PACKET as i32).contains(&size));
+        packet.truncate(size as usize);
+
+        let clip = encode_clip(CLOCK as u32, &samples).unwrap();
+        let mut offset = 0;
+        let head = Page::read(&clip, &mut offset).unwrap();
+        Page::read(&clip, &mut offset).unwrap();
+        let mut short = clip[..offset].to_vec();
+        append_page(&mut short, head.serial, 2, 4, samples.len(), &[packet]);
+        assert!(matches!(decode_clip(&short, CLOCK), Err(Error::Invalid)));
+    }
+
+    #[test]
     fn speech_cache_rejects_positions_between_native_samples() {
         let key = [19; 32];
         let samples = [0.1; 160];
@@ -619,6 +820,46 @@ mod tests {
                 Err(Error::Invalid)
             ));
         }
+    }
+
+    #[test]
+    fn maximum_duration_cache_audio_fits_the_disk_read_limit() {
+        // Every accepted rate represents at most MAX_SECONDS at the Ogg clock;
+        // conversion to 48 kHz rounds up only to the next whole sample.
+        let rate = 8_000;
+        let samples: Vec<f32> = (0..rate * MAX_SECONDS)
+            .map(|i| if i % 20 < 10 { 0.25 } else { -0.25 })
+            .collect();
+        let record = encode_cache(rate as u32, &samples, &[7; 32]).unwrap();
+        let mut offset = 0;
+        let head = Page::read(&record, &mut offset).unwrap();
+        let tags = Page::read(&record, &mut offset).unwrap();
+        assert!(head.body.starts_with(b"OpusHead"));
+        assert!(tags.body.starts_with(b"OpusTags"));
+        let headers = offset;
+
+        // The pre-skip field is u16. Each capped packet uses one lacing byte;
+        // the encoder packs FRAMES_PER_PAGE packets into each 27-byte Ogg header.
+        let frames = (MAX_SECONDS * CLOCK + usize::from(u16::MAX)).div_ceil(CLOCK_FRAME);
+        let bound = headers + frames * (MAX_PACKET + 1) + frames.div_ceil(FRAMES_PER_PAGE) * 27;
+        assert!(record.len() <= bound);
+        assert!(bound <= crate::media::SPEECH_CACHE_READ_LIMIT);
+        let mut packets = 0;
+        while offset < record.len() {
+            let page = Page::read(&record, &mut offset).unwrap();
+            assert!(
+                page.sizes
+                    .iter()
+                    .all(|&size| (1..=MAX_PACKET).contains(&usize::from(size)))
+            );
+            if offset < record.len() {
+                assert_eq!(page.sizes.len(), FRAMES_PER_PAGE);
+            } else {
+                assert!((1..=FRAMES_PER_PAGE).contains(&page.sizes.len()));
+            }
+            packets += page.sizes.len();
+        }
+        assert!((MAX_SECONDS * 50..=frames).contains(&packets));
     }
 
     #[test]

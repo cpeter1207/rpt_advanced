@@ -159,9 +159,7 @@ pub struct FanSettings {
 /// Accept a finite monotonic temperature/duty response with at least two distinct points.
 pub(crate) fn curve_valid(points: &[(f64, f64)]) -> bool {
     points.len() >= 2
-        && points
-            .iter()
-            .all(|(t, d)| t.is_finite() && (0.0..=1.0).contains(d))
+        && points.iter().all(|(_, duty)| (0.0..=1.0).contains(duty))
         && points
             .windows(2)
             .all(|p| p[0].0 < p[1].0 && p[0].1 <= p[1].1 && (p[1].0 - p[0].0).is_finite())

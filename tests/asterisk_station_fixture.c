@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file Test-only typed station binding for the real Asterisk channel fixture. */
+#include <rptadvradio/rptadvradio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <usbradioplus_product.h>
@@ -68,6 +69,65 @@ static int finish(void *channel, uint32_t commit) {
     (void)channel;
     (void)commit;
     return -1;
+}
+
+/** Prepare an owned SDK candidate without opening or reserving any channel. */
+int rptadv_asterisk_station_fixture_prepare(const uint8_t *device, uint32_t device_length,
+                                            const UrpAstDescriptor **product, void **output) {
+    if (!product || !output) {
+        return -1;
+    }
+    *product = usbradioplus_product_descriptor_v1();
+    *output = NULL;
+    const struct rptadv_radio_session_config radio = {
+        .struct_size = sizeof(radio),
+        .abi_version = RPTADV_RADIO_ABI_VERSION,
+        .generation_id = 1,
+        .native_sample_rate_hz = 48000,
+        .interleaved_channels = 2,
+        .maximum_receive_frame_count = 960,
+        .maximum_transmit_frame_count = 960,
+        .publication_interval_ms = 50,
+        .receive_input_gain = 1.0f,
+        .receive =
+            {
+                .ctcss_decoder_gain = 1.0f,
+                .vox_threshold = 1000,
+                .vox_hang_ms = 500,
+                .vad_external_delay = 1,
+            },
+        .qualification = {.advanced_transport = 1, .radio_duplex = 1, .carrier_source = 4},
+        .transmit =
+            {
+                .output_a_route = 1,
+                .output_a_tone_gain = 1.0f,
+                .output_b_tone_gain = 1.0f,
+            },
+    };
+    const UrpNativeStationConfig station = {
+        .struct_size = sizeof(station),
+        .abi_version = URP_NATIVE_CONFIG_ABI_VERSION,
+        .radio = &radio,
+        .device_identifier = device,
+        .device_identifier_length = device_length,
+        .input_device_channels = 2,
+        .output_device_channels = 2,
+        .receive_output_gain_db = -6,
+        .transmit_preemphasis_corner_hz = 300.0,
+        .receive_deemphasis_corner_hz = 300.0,
+    };
+    static const uint8_t settings[] =
+        "{\"physical\":{\"ordinary\":{\"audio_source\":\"cm119\",\"ptt_source\":\"usb\"},"
+        "\"parallel_carrier_inverted\":false,\"parallel_ctcss_inverted\":false}}";
+    const UrpTypedPreparation args = {
+        .struct_size = sizeof(args),
+        .abi_version = 1,
+        .station = &station,
+        .settings = settings,
+        .settings_length = sizeof(settings) - 1,
+    };
+    const UrpPreparationDescriptor *physical = usbradioplus_physical_preparation_descriptor();
+    return physical->prepare(&args, NULL, NULL, output);
 }
 
 const UrpAstStationBindingDescriptor *usbradioplus_asterisk_station_binding_descriptor(void) {

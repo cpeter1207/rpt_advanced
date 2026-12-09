@@ -1,7 +1,5 @@
 //! Borrow one complete resolved provider record without retaining parser state in a host.
-use rpt_advanced_core::config::{
-    EchoLinkAnnouncement, EchoLinkSettings, EchoLinkTelemetry, EchoLinkTransport,
-};
+use rpt_advanced_core::config::{EchoLinkAnnouncement, EchoLinkSettings, EchoLinkTelemetry};
 use rptadv_peer_support::echolink::abi as echo;
 
 fn bytes(value: &str) -> echo::ByteSpan {
@@ -17,7 +15,8 @@ fn list(value: &[echo::ByteSpan]) -> echo::StringList {
     }
 }
 
-pub(crate) fn visit<T>(
+/// Project an admitted Direct account into the provider's borrowed ABI.
+pub(crate) fn visit_direct<T>(
     local: &str,
     settings: &EchoLinkSettings,
     consume: impl FnOnce(&echo::AccountConfig) -> T,
@@ -51,10 +50,7 @@ pub(crate) fn visit<T>(
             antenna_direction_deg: settings.antenna_direction_deg,
         },
         transport: echo::TransportConfig {
-            kind: match settings.transport {
-                EchoLinkTransport::Direct => 0,
-                EchoLinkTransport::Proxy => 1,
-            },
+            kind: 0,
             bind_address: bytes(&bind),
             audio_port: settings.audio_port,
             proxy_port: settings.proxy_port,

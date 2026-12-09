@@ -182,6 +182,10 @@ descriptor and lifecycle, retaining the current SONAME/package contracts. The
 inbound ring continues to own source-clock recovery. Source-age/RF qualification
 still depends on the original-time, DSP, retirement and physical-feedback contracts.
 
+PhonePatch detects in-band DTMF at the negotiated PCM rate of 8, 16, or 48 kHz.
+G.722 uses 16 kHz PCM even though its RTP clock runs at 8 kHz.
+Native 16 kHz detection requires the released DTMF alpha.4 library or later.
+
 The released current-node RF/IAX macro foundation has source-owned cancellation,
 asynchronous attachment fencing and explicit command boundaries. IAX
 `v0.1.0-alpha10` adds outgoing provider account fields and verified call lifecycle;

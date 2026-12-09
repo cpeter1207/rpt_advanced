@@ -135,9 +135,10 @@ pub(super) fn stage(
         PatchErrorKind::TestFailed => Fault::Conflict,
         _ => Fault::Invalid,
     })?;
-    let Value::Object(mut body) = staged.authoring else {
-        return Err(Fault::Invalid);
-    };
+    let mut authoring = staged.authoring;
+    let body = authoring
+        .as_object_mut()
+        .expect("validated authoring envelope");
     let key = body
         .remove("key")
         .map(|v| match v {
@@ -146,7 +147,7 @@ pub(super) fn stage(
         })
         .transpose()?;
     let mut fields = if kind == Kind::Event && !collection {
-        body
+        std::mem::take(body)
     } else {
         match body.remove("configuration") {
             Some(Value::Object(fields)) => fields,
@@ -219,6 +220,170 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_authoring_keeps_an_object_when_replacing_the_whole_resource() {
+        let kind = Kind::RxAudio;
+        let prior = json!({"configuration":{"output_gain_db":-6}});
+        let replacement = json!({"configuration":{"output_gain_db":-3}});
+        let submit = |method, value| {
+            stage(
+                &method,
+                Target::Section(kind),
+                kind,
+                prior.clone(),
+                &serde_json::to_vec(&value).unwrap(),
+            )
+        };
+        for root in [json!(null), json!([]), json!(3)] {
+            assert!(matches!(
+                submit(Method::PUT, root.clone()),
+                Err(Fault::Invalid)
+            ));
+            assert!(matches!(
+                submit(
+                    Method::PATCH,
+                    json!([{"op":"replace","path":"","value":root}])
+                ),
+                Err(Fault::Invalid)
+            ));
+        }
+        for op in [
+            json!({"op":"remove","path":""}),
+            json!({"op":"move","from":"/configuration","path":""}),
+            json!({"op":"copy","from":"/configuration","path":""}),
+        ] {
+            assert!(matches!(
+                submit(Method::PATCH, json!([op])),
+                Err(Fault::Invalid)
+            ));
+        }
+        for (method, body) in [
+            (Method::PUT, replacement.clone()),
+            (
+                Method::PATCH,
+                json!([{"op":"replace","path":"","value":replacement}]),
+            ),
+        ] {
+            let staged = submit(method, body).unwrap();
+            assert_eq!(
+                staged.fields,
+                replacement["configuration"].as_object().unwrap().clone()
+            );
+            assert!(staged.private.is_empty());
+        }
+    }
+
+    #[test]
+    fn event_collection_stages_membership_edits_within_authoring_limits() {
+        let kind = Kind::Event;
+        let target = Target::Collection(kind);
+        let submit = |method: &Method, prior, body| {
+            let input = serde_json::to_vec(&body).unwrap();
+            stage(method, target, kind, prior, &input)
+        };
+
+        let event = json!({
+            "key": "night",
+            "name": "Night",
+            "start": {"at": "every day at 19:00 in America/Chicago", "macro": "notice"}
+        });
+        let staged = submit(&Method::POST, json!({}), event.clone()).unwrap();
+        assert_eq!(staged.key.as_ref().map(PortKey::as_str), Some("night"));
+        assert_eq!(staged.fields["start"], event["start"]);
+        let mut numeric_key = event;
+        numeric_key["key"] = json!(7);
+        assert!(matches!(
+            submit(&Method::POST, json!({}), numeric_key),
+            Err(Fault::Invalid)
+        ));
+
+        let member = "361c602c-7664-4600-990d-6bd6cae4b32c";
+        let membership = json!({"configuration": {"members": [member]}});
+        let staged = submit(&Method::PUT, json!({}), membership.clone()).unwrap();
+        assert_eq!(staged.fields["members"], json!([member]));
+        assert!(matches!(
+            submit(&Method::PUT, membership.clone(), json!({})),
+            Err(Fault::Invalid)
+        ));
+
+        let check = json!({"op": "test", "path": "/configuration/members/0", "value": member});
+        let mut operations = vec![check; LIMITS.operations + 1];
+        assert!(matches!(
+            submit(&Method::PATCH, membership.clone(), json!(operations)),
+            Err(Fault::TooLarge)
+        ));
+        operations.truncate(LIMITS.operations);
+        let staged = submit(&Method::PATCH, membership, json!(operations)).unwrap();
+        assert_eq!(staged.fields["members"], json!([member]));
+    }
+
+    #[test]
+    fn command_authoring_allows_only_its_known_malformed_subsection() {
+        let kind = Kind::Command;
+        let prior = json!({"configuration":{"terminator":"#"}});
+        let malformed = json!([{"unlock_timeout_ms":5000}]);
+        for (method, refused, permitted) in [
+            (
+                Method::PUT,
+                json!({"configuration":malformed}),
+                json!({"configuration":{"terminator":"#","admin":malformed}}),
+            ),
+            (
+                Method::PATCH,
+                json!([{"op":"replace","path":"/configuration","value":malformed}]),
+                json!([{"op":"add","path":"/configuration/admin","value":malformed}]),
+            ),
+        ] {
+            let submit = |body| {
+                stage(
+                    &method,
+                    Target::Section(kind),
+                    kind,
+                    prior.clone(),
+                    &serde_json::to_vec(&body).unwrap(),
+                )
+            };
+            assert!(matches!(submit(refused), Err(Fault::Invalid)));
+            let normalized_input = submit(permitted).unwrap();
+            assert_eq!(normalized_input.fields["terminator"], "#");
+            assert_eq!(normalized_input.fields["admin"], malformed);
+            assert!(normalized_input.private.is_empty());
+        }
+    }
+
+    #[test]
+    fn mailbox_pin_removal_remains_an_explicit_private_edit() {
+        let kind = Kind::Mailbox;
+        let prior = json!({"configuration":{"callsign":"N0CALL"}});
+        let stage_patch = |body| {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            stage(
+                &Method::PATCH,
+                Target::Member(kind),
+                kind,
+                prior.clone(),
+                &bytes,
+            )
+        };
+
+        for path in ["/configuration/pin", "/configuration/pin_hash"] {
+            let removed = stage_patch(json!([{"op":"remove","path":path}])).unwrap();
+            assert!(matches!(
+                removed.private.as_slice(),
+                [(Slot::Pin, PrivateChange::Remove)]
+            ));
+            assert_eq!(removed.fields["callsign"], "N0CALL");
+            assert!(!removed.fields.contains_key("pin"));
+            assert!(!removed.fields.contains_key("pin_hash"));
+        }
+        let unchanged = stage_patch(json!([
+            {"op":"replace","path":"/configuration/callsign","value":"N0TEST"}
+        ]))
+        .unwrap();
+        assert_eq!(unchanged.fields["callsign"], "N0TEST");
+        assert!(unchanged.private.is_empty());
+    }
+
+    #[test]
     fn allstarlink_directory_upload_bounds_decoded_utf8_without_rewriting() {
         let kind = Kind::Allstarlink;
         let submit = |text: &str| {
@@ -234,5 +399,25 @@ mod tests {
             exact
         );
         assert!(matches!(submit(&(exact + "x")), Err(Fault::TooLarge)));
+
+        let envelope = |settings| {
+            stage(
+                &Method::PUT,
+                Target::Section(kind),
+                kind,
+                json!({}),
+                &serde_json::to_vec(&json!({"configuration":settings})).unwrap(),
+            )
+        };
+        let plain =
+            envelope(json!({"directory_file_contents":"[extnodes]\n","credentials":{}})).unwrap();
+        assert!(!plain.fields.contains_key("credentials"));
+        assert!(plain.private.is_empty());
+        assert!(matches!(
+            envelope(
+                json!({"directory_file_contents":"[extnodes]\n","credentials":{"note":"public"}})
+            ),
+            Err(Fault::Invalid)
+        ));
     }
 }

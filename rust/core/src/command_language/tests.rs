@@ -891,7 +891,14 @@ fn real_generation_source_and_protection_survive_parameter_conversion_and_nested
         Err(ActionError::SourceOnly)
     ));
     drop(connect);
-    phone.end();
+    assert!(ctx.recheck(false).is_ok());
+    super::binding::RETIRE_SOURCE_AFTER_RECHECK.set(true);
+    assert_eq!(
+        mute.admit(&ctx, false, true, false).err(),
+        Some(ActionError::SourceOnly)
+    );
+    assert!(phone.ended());
+    assert_eq!(ctx.recheck(false), Err(ActionError::SourceOnly));
     assert!(mute.admit(&ctx, false, true, false).is_err());
     host.control().stop(15).unwrap();
     assert!(admitted.context.recheck(true).is_err());
@@ -967,6 +974,13 @@ fn registry_macro_override_uses_the_actual_invoking_port_and_rejects_absent_equi
             json!({"dtmf_id":""}),
         ),
         (
+            12,
+            port,
+            ResourceKind::Sensor,
+            Some("counter"),
+            json!({"dtmf_id":"01"}),
+        ),
+        (
             10,
             other,
             ResourceKind::Input,
@@ -1025,10 +1039,13 @@ fn registry_macro_override_uses_the_actual_invoking_port_and_rejects_absent_equi
     {
         let c = ModularCandidate::assemble(&registry, &captures).unwrap();
         let p = c.command_language(port).unwrap();
-        assert!(
+        assert_eq!(
             p.language
                 .warnings
-                .contains(&LanguageWarning::Invalid("dtmf_id"))
+                .iter()
+                .filter(|warning| **warning == LanguageWarning::Invalid("dtmf_id"))
+                .count(),
+            2
         );
         let q = c.command_language(other).unwrap();
         assert_eq!(p.named_macro("a/b").unwrap().0.id, id(5));
@@ -1043,6 +1060,10 @@ fn registry_macro_override_uses_the_actual_invoking_port_and_rejects_absent_equi
         ));
         assert!(p.named_macro("bogus").is_none());
         assert!(p.local(id(7)).unwrap().get("macros").is_none());
+        let authored = p.authored().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(authored[&id(5)], p.local(id(5)).unwrap());
+        assert!(!authored.contains_key(&id(4)));
+        assert!(p.local(id(4)).is_some());
     }
     captures.retain(|c| c.binding.kind != ResourceKind::Output);
     let c = ModularCandidate::assemble(&registry, &captures).unwrap();

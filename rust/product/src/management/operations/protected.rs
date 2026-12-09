@@ -123,3 +123,55 @@ impl Drop for Transient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpt_advanced_core::management::patch::PrivateValue;
+
+    #[test]
+    fn persisted_operation_summaries_allow_only_registered_mask_bits_and_public_fields() {
+        let valid = json!({"action":{"action":"link_status"}});
+        assert_eq!(validate_summary(&valid, 0, "fixture", false), Ok(()));
+        assert_eq!(
+            validate_summary(&valid, 1 << FIELDS.len(), "fixture", false),
+            Err(Fault::Storage),
+        );
+        for field in FIELDS {
+            let mut invalid = valid.clone();
+            invalid["action"][field] = Value::Null;
+            assert_eq!(
+                validate_summary(&invalid, 0, "fixture", false),
+                Err(Fault::Storage),
+            );
+        }
+    }
+
+    #[test]
+    fn protected_operands_require_an_action_object_before_they_can_be_consumed() {
+        let mut operands = Operands::default();
+        operands
+            .apply(vec![PrivateEdit {
+                slot: 1,
+                change: PrivateChange::Set(PrivateValue::from_string("1").unwrap()),
+            }])
+            .unwrap();
+        let mut called = false;
+        assert_eq!(
+            operands.with_full(&json!({"action":[]}), |_| {
+                called = true;
+                Ok(())
+            }),
+            Err(Fault::Invalid),
+        );
+        assert!(!called);
+        let body = json!({"action":{"action":"execute_dtmf"}});
+        operands
+            .with_full(&body, |full| {
+                assert_eq!(full["action"]["digits"], "1");
+                Ok(())
+            })
+            .unwrap();
+        assert!(body["action"].get("digits").is_none());
+    }
+}

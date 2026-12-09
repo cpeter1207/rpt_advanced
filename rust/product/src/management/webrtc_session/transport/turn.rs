@@ -36,7 +36,7 @@ impl TurnAccess {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ())?;
-        let left = Duration::from_secs(expires).checked_sub(now).ok_or(())?;
+        let left = Duration::from_secs(expires).saturating_sub(now);
         if left.is_zero()
             || server.port() == 0
             || server.ip().is_unspecified()
@@ -68,6 +68,18 @@ impl TurnAccess {
             password,
             expires: Instant::now().checked_add(left).ok_or(())?,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_local_tcp(server: SocketAddr) -> Self {
+        assert!(server.ip().is_loopback());
+        Self {
+            server,
+            transport: RelayTransport::Tcp,
+            username: SecretBytes::new(b"fixture".to_vec()),
+            password: SecretBytes::new(b"fixture".to_vec()),
+            expires: Instant::now() + Duration::from_secs(2),
+        }
     }
 
     pub(super) fn expires(&self) -> Instant {

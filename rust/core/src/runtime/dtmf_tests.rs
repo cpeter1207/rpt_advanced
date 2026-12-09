@@ -1,5 +1,44 @@
 use super::*;
 
+thread_local! {
+    static REFUSED_SELECTION_LAYOUT: std::cell::Cell<Option<std::alloc::Layout>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn refuse_test_selection_allocation(layout: std::alloc::Layout) -> bool {
+    REFUSED_SELECTION_LAYOUT
+        .try_with(|refused| refused.get() == Some(layout) && refused.take().is_some())
+        .unwrap_or(false)
+}
+
+#[test]
+fn refused_selection_buffer_allocation_discards_only_the_current_selection() {
+    let mut commands = DtmfCommands::new(DtmfCommandMap::standard());
+    let ticket = commands.begin_selection().unwrap();
+    let digit = DigitEvent::Digit {
+        digit: '5',
+        now_ms: 10,
+    };
+    let layout = std::alloc::Layout::array::<HeldDigit>(256).unwrap();
+    REFUSED_SELECTION_LAYOUT.with(|refused| refused.set(Some(layout)));
+    let was_held = commands.hold_selection_input(digit, None);
+    assert!(
+        REFUSED_SELECTION_LAYOUT
+            .with(std::cell::Cell::take)
+            .is_none()
+    );
+    assert!(was_held);
+    assert!(commands.finish_selection(&ticket).is_none());
+    assert!(commands.feed(DigitEvent::Unkey { now_ms: 11 }).is_none());
+
+    let retry = commands.begin_selection().unwrap();
+    assert!(commands.hold_selection_input(digit, None));
+    let buffered = commands.finish_selection(&retry).unwrap();
+    assert_eq!(buffered.len(), 1);
+    assert_eq!(buffered[0].event(), digit);
+    assert!(buffered[0].regeneration.is_none());
+}
+
 fn macro_commands(stream: &str, protected: bool) -> DtmfCommands {
     let settings = crate::config::ResolvedDtmfMacroSettings {
         name: "test".into(),

@@ -283,12 +283,18 @@ impl InboundRing {
         policy: InboundPolicy,
         reply: &rpt_advanced_core::link::PeerReply,
     ) -> Result<(InboundProducer, InboundConsumer), RingError> {
-        // SAFETY: same process-lifetime provider descriptor as open().
+        // SAFETY: the provider exposes an immutable process-lifetime descriptor.
+        let descriptor = unsafe { ffi::rpcr3_descriptor() };
+        #[cfg(test)]
+        let fixture = tests::refused_phone_redirect(descriptor, policy, reply)?;
+        #[cfg(test)]
+        let descriptor = fixture.as_ref().map_or(descriptor, ptr::from_ref);
+        // SAFETY: the descriptor stays live through preparation, which copies its table.
         unsafe {
             Self::receiver_from_descriptor(
                 input_rate,
                 policy,
-                ffi::rpcr3_descriptor(),
+                descriptor,
                 PeerSignals::redirected(reply),
             )
         }
@@ -517,7 +523,7 @@ impl InboundProducer {
                 &mut accepted,
             )
         };
-        if code == 0 {
+        if code == 0 && accepted <= offered {
             if accepted != 0 {
                 self.0.finite.store(0, Ordering::Release);
                 self.0.signals.publish_pcm();
@@ -627,7 +633,7 @@ impl InboundProducer {
                 &mut accepted,
             )
         };
-        if code != 0 {
+        if code != 0 || accepted > offered {
             #[cfg(test)]
             if crate::fixture::WATCH_PHONE_PCM.load(Ordering::Relaxed) {
                 let class = if spans.is_empty() {
@@ -668,17 +674,14 @@ impl InboundProducer {
     }
     /// Publish at most one bounded block of counted missing source samples.
     pub fn gap(&mut self, samples: u64) -> Result<u64, RingError> {
+        let offered = self.0.producer_prefix(samples);
         let mut accepted = 0;
         // SAFETY: this noncloneable endpoint is the only producer; the checked
         // descriptor retains this tail callback for the ring's whole lifetime.
         let code = unsafe {
-            (self.0.api.ring_producer_gap.unwrap())(
-                self.0.handle.as_ptr(),
-                self.0.producer_prefix(samples),
-                &mut accepted,
-            )
+            (self.0.api.ring_producer_gap.unwrap())(self.0.handle.as_ptr(), offered, &mut accepted)
         };
-        if code == 0 {
+        if code == 0 && accepted <= offered {
             if accepted != 0 {
                 self.0.writer_frame.fetch_add(accepted, Ordering::Relaxed);
                 self.0.finite.store(0, Ordering::Release);
@@ -818,14 +821,23 @@ impl InboundConsumer {
     /// Render one actual source-timed sample. Missing capability is an explicit
     /// error without consumption; no source age or wall-clock value is invented.
     pub fn render_timed_sample(&mut self) -> Result<TimedPeerSample, RingError> {
-        let mut timed = self.read_timed()?;
-        timed.sample = self.finish_scalar(timed.sample);
-        Ok(timed)
+        let (sample, provenance) = self.render_timed_sample_with_provenance()?;
+        Ok(TimedPeerSample {
+            sample,
+            provenance: Some(provenance),
+        })
+    }
+
+    pub(crate) fn render_timed_sample_with_provenance(
+        &mut self,
+    ) -> Result<(f32, SampleProvenance), RingError> {
+        let (sample, provenance) = self.read_timed()?;
+        Ok((self.finish_scalar(sample), provenance))
     }
 
     // Preserve coordinates and mute boundaries while collecting a block for
     // a single gain decision. Scalar callers retain the same causal gain.
-    fn read_timed(&mut self) -> Result<TimedPeerSample, RingError> {
+    fn read_timed(&mut self) -> Result<(f32, SampleProvenance), RingError> {
         let render = self
             .0
             .api
@@ -881,7 +893,11 @@ impl InboundConsumer {
             if fresh_position && provenance.real && !provenance.gap && !provenance.zero_extension {
                 self.0.played_epoch.store(epoch, Ordering::Relaxed);
             }
-            if !self.fresh() || (!fresh_position && !provenance.plc) || self.epoch() != epoch {
+            if !self.fresh() || (!fresh_position && !provenance.plc) || {
+                #[cfg(test)]
+                tests::before_timed_receive_epoch_recheck();
+                self.epoch() != epoch
+            } {
                 sample = 0.;
                 provenance.real = false;
                 provenance.muted = true;
@@ -902,10 +918,7 @@ impl InboundConsumer {
             provenance.real = false;
             provenance.muted = true;
         }
-        Ok(TimedPeerSample {
-            sample,
-            provenance: Some(provenance),
-        })
+        Ok((sample, provenance))
     }
 
     /// Render with the prepared immutable policy; the library classifies real PCM.
@@ -917,10 +930,10 @@ impl InboundConsumer {
             let mut real = 0;
             let mut native = 0;
             for output in samples.iter_mut() {
-                let timed = self.read_timed()?;
-                *output = timed.sample;
+                let (sample, provenance) = self.read_timed()?;
+                *output = sample;
                 native += self.0.native_real.load(Ordering::Relaxed);
-                real += usize::from(timed.provenance.is_some_and(|p| p.real));
+                real += usize::from(provenance.real);
             }
             self.0.native_real.store(native, Ordering::Relaxed);
             if self.epoch() != epoch {
@@ -964,11 +977,8 @@ impl InboundConsumer {
         // Only the transition into a new unmuted source interval needs
         // individual coordinates. Stable blocks use the single native bulk call.
         if self.1.is_some() || (epoch & 1 == 0 && !self.fresh() && self.timing_available()) {
-            let timed = self.render_timed_sample()?;
-            return Ok(timed
-                .provenance
-                .is_some_and(|p| p.real)
-                .then_some(timed.sample));
+            let (sample, provenance) = self.render_timed_sample_with_provenance()?;
+            return Ok(provenance.real.then_some(sample));
         }
         let mut real = false;
         // SAFETY: this endpoint is the unique consumer and both outputs are writable.

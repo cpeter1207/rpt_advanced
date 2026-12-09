@@ -73,18 +73,9 @@ impl Encoder {
             return message;
         };
         let input = text.as_bytes();
-        let mut output = Vec::with_capacity(input.len());
-        self.0.reset();
-        if self
-            .0
-            .compress_vec(input, &mut output, FlushCompress::Sync)
-            .is_err()
-            || self.0.total_in() != input.len() as u64
-            || !output.ends_with(&TAIL)
-        {
+        let Some(output) = self.compress(input, input.len()) else {
             return message;
-        }
-        output.truncate(output.len() - TAIL.len());
+        };
         Message::Frame(Frame::from_payload(
             FrameHeader {
                 is_final: true,
@@ -94,5 +85,31 @@ impl Encoder {
             },
             output.into(),
         ))
+    }
+
+    fn compress(&mut self, input: &[u8], capacity: usize) -> Option<Vec<u8>> {
+        let mut output = Vec::with_capacity(capacity);
+        self.0.reset();
+        self.0
+            .compress_vec(input, &mut output, FlushCompress::Sync)
+            .ok()?;
+        if self.0.total_in() != input.len() as u64 || !output.ends_with(&TAIL) {
+            return None;
+        }
+        output.truncate(output.len() - TAIL.len());
+        Some(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insufficient_output_space_never_emits_a_partial_frame() {
+        let input = "status update ".repeat(1024);
+        let mut encoder = Encoder::new();
+        assert!(encoder.compress(input.as_bytes(), 0).is_none());
+        assert!(encoder.compress(input.as_bytes(), input.len()).is_some());
     }
 }

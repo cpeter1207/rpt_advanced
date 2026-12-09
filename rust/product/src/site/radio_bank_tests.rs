@@ -1,6 +1,6 @@
 //! Cached radio owner snapshots distinguish acceptance, service and electrical readback.
 use super::*;
-use crate::site::equipment_fixture::{endpoint, input, output};
+use crate::site::equipment_fixture::{endpoint, input, output, sensor};
 use rpt_advanced_core::config::{ResolvedSiteSettings, SiteBackend};
 use std::collections::BTreeMap;
 
@@ -165,6 +165,10 @@ fn site_radio_bank_ignores_external_bindings_and_reports_rejected_writes() {
     output.name = "external-output".into();
     output.endpoint.as_mut().unwrap().backend = rpt_advanced_core::config::SiteBackend::Gpiod;
     node.outputs.push(output);
+    node.sensors.push(sensor(
+        "external-voltage",
+        endpoint(SiteBackend::Hwmon, "/sys/class/hwmon/hwmon0", "in1_input"),
+    ));
     let mut site = RadioSite::prepare(&definitions).unwrap();
     let observations = site.poll(0, |owner, _, operation| {
         assert_eq!(owner, "1000");
@@ -176,6 +180,11 @@ fn site_radio_bank_ignores_external_bindings_and_reports_rejected_writes() {
     });
     assert!(!observations["2000"].inputs.contains_key("external-input"));
     assert!(!observations["2000"].outputs.contains_key("external-output"));
+    assert!(
+        !observations["2000"]
+            .sensors
+            .contains_key("external-voltage")
+    );
     assert!(!observations["2000"].outputs["relay"].available);
     let output = site.output_status("2000", "relay").unwrap();
     assert_eq!(output.quality, ReadingQuality::Fault);
@@ -225,6 +234,47 @@ fn site_radio_bank_cached_submission_does_not_keep_stopped_service_available() {
 }
 
 #[test]
+fn disabled_radio_sensor_does_not_borrow_its_declared_bank() {
+    use crate::fixture::station::LOCAL;
+    use rpt_advanced_core::config::resources::{PortKey, profiles::equipment::BoundInterface};
+
+    let mut contact = sensor("contact", endpoint(SiteBackend::Cm119, "1000", "8"));
+    contact.endpoint = None;
+    contact.interface = Some(BoundInterface {
+        port: LOCAL.parse().unwrap(),
+        key: PortKey::new("1000"),
+        property: "/gpio/pins/8".into(),
+    });
+    for enabled in [false, true] {
+        contact.enabled = enabled;
+        let settings = BTreeMap::from([(
+            "site".to_owned(),
+            ResolvedSiteSettings {
+                sensors: vec![contact.clone()],
+                ..Default::default()
+            },
+        )]);
+        let mut site = RadioSite::prepare_modular(&settings).unwrap();
+        let mut physical = snapshot();
+        physical.input_mask = 0x80;
+        physical.input_high_mask = 0x80;
+        let readings = site.poll(1000, |owner, bank, operation| {
+            assert!(enabled, "a disabled sensor must not borrow a radio");
+            assert_eq!((owner, bank), (LOCAL, 0));
+            assert!(matches!(operation, Operation::Snapshot));
+            Ok(Some(physical))
+        });
+        if enabled {
+            let reading = &readings["site"].sensors["contact"];
+            assert_eq!(reading.value, Some(1.0));
+            assert_eq!(reading.quality, ReadingQuality::Valid);
+        } else {
+            assert!(readings.is_empty());
+        }
+    }
+}
+
+#[test]
 fn station_device_name_is_not_interpreted_as_a_radio_lease() {
     use rpt_advanced_core::config::{ResolvedSiteSettings, SiteBackend};
     use std::collections::BTreeMap;
@@ -247,4 +297,90 @@ fn station_device_name_is_not_interpreted_as_a_radio_lease() {
         !borrowed,
         "a direct device is acquired only by its device worker"
     );
+}
+
+#[test]
+fn parallel_status_pin_stays_readable_when_a_relay_candidate_selects_it() {
+    use crate::fixture::station::LOCAL;
+    use rpt_advanced_core::config::resources::{PortKey, profiles::equipment::BoundInterface};
+
+    let binding = BoundInterface {
+        port: LOCAL.parse().unwrap(),
+        key: PortKey::new("1000"),
+        property: "/parallel/pins/10".into(),
+    };
+    let mut definitions = settings();
+    let node = definitions.get_mut("2000").unwrap();
+    let mut relay = node.outputs.pop().unwrap();
+    let door = &mut node.inputs[0];
+    door.endpoint = None;
+    door.interface = Some(binding.clone());
+    let mut incumbent = RadioSite::prepare_modular(&definitions).unwrap();
+
+    relay.endpoint = None;
+    relay.interface = Some(binding);
+    definitions.get_mut("2000").unwrap().outputs.push(relay);
+    assert!(matches!(
+        RadioSite::prepare_modular(&definitions),
+        Err(ReadingQuality::Unavailable)
+    ));
+
+    for (now, high) in [(1000, true), (1010, false)] {
+        let mut physical = snapshot();
+        physical.input_mask = 0x4000;
+        physical.input_high_mask = if high { 0x4000 } else { 0 };
+        physical.snapshot_at_ms = now;
+        physical.observed_at_ms = now;
+        let observed = incumbent.poll(now, |owner, bank, operation| {
+            assert_eq!((owner, bank), (LOCAL, 1));
+            assert!(matches!(operation, Operation::Snapshot));
+            Ok(Some(physical))
+        });
+        let reading = &observed["2000"].inputs["door"];
+        assert_eq!(reading.value, Some(!high));
+        assert_eq!(reading.quality, ReadingQuality::Valid);
+        assert_eq!(reading.observed_at_ms, Some(now));
+    }
+}
+
+#[test]
+fn radio_owned_gpio_and_parallel_contacts_do_not_start_device_workers() {
+    use crate::site::{acquisition::Acquisition, backends::SiteBackends};
+    use std::{sync::Arc, time::Instant};
+
+    let definitions = BTreeMap::from([(
+        "1000".to_owned(),
+        ResolvedSiteSettings {
+            inputs: vec![
+                input("door", endpoint(SiteBackend::Cm119, "1000", "2")),
+                input("ready", endpoint(SiteBackend::Parallel, "1000", "10")),
+            ],
+            ..Default::default()
+        },
+    )]);
+    let providers = SiteBackends::load_scopes(definitions.values()).unwrap();
+    let acquisition =
+        Acquisition::prepare(&definitions, Arc::new(providers), Instant::now()).unwrap();
+    assert!(acquisition.keys().is_empty());
+
+    let mut station = RadioSite::prepare(&definitions).unwrap();
+    let observed = station.poll(1000, |owner, bank, operation| {
+        assert_eq!(owner, "1000");
+        assert!(matches!(operation, Operation::Snapshot));
+        let mut physical = snapshot();
+        if bank == 1 {
+            physical.input_mask = 0x4000;
+            physical.input_high_mask = 0;
+        } else {
+            assert_eq!(bank, 0);
+        }
+        Ok(Some(physical))
+    });
+    let inputs = &observed["1000"].inputs;
+    assert_eq!(inputs.len(), 2);
+    for (name, active) in [("door", true), ("ready", false)] {
+        assert_eq!(inputs[name].value, Some(active));
+        assert_eq!(inputs[name].quality, ReadingQuality::Valid);
+        assert_eq!(inputs[name].observed_at_ms, Some(950));
+    }
 }

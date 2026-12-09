@@ -115,6 +115,23 @@ pub struct ProviderCall {
     pub receipt: CallReceipt,
 }
 
+impl ProviderCall {
+    /// # Safety
+    /// A non-null handle must be the unique peer transferred by the successful native dial.
+    unsafe fn from_dial(
+        client: &IaxClient,
+        handle: *mut c_void,
+        receipt: abi::rptadv_iax2_provider_call_receipt_v1,
+        generation: u64,
+    ) -> Result<Self, IaxError> {
+        let handle = NonNull::new(handle).ok_or(IaxError::Operation)?;
+        // Own the peer before validating metadata so every rejected receipt drops its peer.
+        let peer = unsafe { client.clone().adopt_peer(handle) };
+        let receipt = call_receipt(receipt, generation)?;
+        Ok(Self { peer, receipt })
+    }
+}
+
 /// One pending provider-owned setup, retained on its serialized account worker.
 pub(super) struct PendingProviderDial {
     owner: IaxClient,
@@ -136,17 +153,7 @@ impl PendingProviderDial {
         // Both terminal statuses consume this token. These outputs are always valid.
         self.token = None;
         status(result)?;
-        self.call(handle, receipt).map(Some)
-    }
-
-    fn call(
-        &self,
-        handle: *mut c_void,
-        receipt: abi::rptadv_iax2_provider_call_receipt_v1,
-    ) -> Result<ProviderCall, IaxError> {
-        let peer = unsafe { self.owner.clone().adopt_inbound(handle) }?;
-        let receipt = call_receipt(receipt, self.generation)?;
-        Ok(ProviderCall { peer, receipt })
+        unsafe { ProviderCall::from_dial(&self.owner, handle, receipt, self.generation) }.map(Some)
     }
 
     /// Request cancellation without taking this poll owner out of service.
@@ -251,18 +258,7 @@ impl IaxServer {
         let mut receipt: abi::rptadv_iax2_registration_result_v1 = unsafe { std::mem::zeroed() };
         receipt.struct_size = size_of::<abi::rptadv_iax2_registration_result_v1>() as u32;
         status(unsafe { register(self.handle.as_ptr(), &options, &mut receipt) })?;
-        if receipt.struct_size as usize != size_of::<abi::rptadv_iax2_registration_result_v1>()
-            || receipt.abi_version != 1
-            || receipt.refresh == 0
-            || receipt.reserved != 0
-        {
-            return Err(IaxError::Operation);
-        }
-        Ok(RegistrationReceipt {
-            refresh_seconds: receipt.refresh,
-            local: endpoint(receipt.local)?.ok_or(IaxError::Operation)?,
-            apparent: endpoint(receipt.apparent)?,
-        })
+        registration_receipt(receipt)
     }
 
     /// Dial with the configured account rather than a numeric ASL identity.
@@ -277,10 +273,7 @@ impl IaxServer {
         let mut receipt = empty_call_receipt();
         let mut handle = ptr::null_mut();
         status(unsafe { dial(self.handle.as_ptr(), &options, &mut handle, &mut receipt) })?;
-        // Adopt before checking metadata so a malformed success still destroys its unique peer.
-        let peer = unsafe { self._owner.clone().adopt_inbound(handle) }?;
-        let receipt = call_receipt(receipt, request.generation)?;
-        Ok(ProviderCall { peer, receipt })
+        unsafe { ProviderCall::from_dial(&self._owner, handle, receipt, request.generation) }
     }
 
     /// True when the retained DSO can advance independent configured-account attempts.
@@ -398,6 +391,24 @@ pub(super) fn status(result: i32) -> Result<(), IaxError> {
         -6 => Err(IaxError::Protocol),
         _ => Err(IaxError::Operation),
     }
+}
+
+/// Validate the registration receipt before publishing its lease and socket.
+fn registration_receipt(
+    receipt: abi::rptadv_iax2_registration_result_v1,
+) -> Result<RegistrationReceipt, IaxError> {
+    if receipt.struct_size as usize != size_of::<abi::rptadv_iax2_registration_result_v1>()
+        || receipt.abi_version != 1
+        || receipt.refresh == 0
+        || receipt.reserved != 0
+    {
+        return Err(IaxError::Operation);
+    }
+    Ok(RegistrationReceipt {
+        refresh_seconds: receipt.refresh,
+        local: endpoint(receipt.local)?.ok_or(IaxError::Operation)?,
+        apparent: endpoint(receipt.apparent)?,
+    })
 }
 
 /// Validate a copied fixed address; an absent endpoint must be fully zero.

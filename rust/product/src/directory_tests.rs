@@ -130,6 +130,108 @@ fn managed_directory_proof_rechecks_source_account_and_retired_selection() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_outbound_directory_resolves_numeric_and_named_endpoints() {
+    let source: IpAddr = "192.0.2.1".parse().unwrap();
+    let selection = |authority: &str, method| {
+        Arc::new(ManagedDirectory {
+            station: [1; 16],
+            account: [2; 16],
+            generation: NonZeroU64::MIN,
+            method,
+            external: String::new(),
+            external_contents: Some(Arc::from(format!(
+                "[extnodes]\n123 = radio@{authority}/123,{source}\n"
+            ))),
+            registered: Arc::new(BTreeMap::new()),
+        })
+    };
+    let backend = || Directory {
+        record: None,
+        srv: Ok(None),
+        addresses: Ok(vec![source]),
+    };
+    for (authority, expected) in [
+        ("[2001:db8::2]", "[2001:db8::2]:4569"),
+        ("[2001:db8::2]:4571", "[2001:db8::2]:4571"),
+        ("2001:db8::2", "[2001:db8::2]:4569"),
+        ("192.0.2.1", "192.0.2.1:4569"),
+        ("[192.0.2.1]", "192.0.2.1:4569"),
+        ("192.0.2.1.", "192.0.2.1:4569"),
+        ("srv.example:4571", "192.0.2.1:4571"),
+    ] {
+        let route = selection(authority, 2)
+            .resolve(backend(), "123", None)
+            .unwrap();
+        assert_eq!(
+            route.outbound_endpoint(&backend()),
+            Ok(expected.parse().unwrap())
+        );
+    }
+    for authority in [
+        "srv.example:0",
+        "192.0.2.1:0",
+        "[2001:db8::2]:0",
+        "srv.example/",
+    ] {
+        let route = selection(authority, 2)
+            .resolve(backend(), "123", None)
+            .unwrap();
+        assert_eq!(
+            route.outbound_endpoint(&backend()),
+            Err(DirectoryError::InvalidRecord)
+        );
+    }
+    let destination = selection("srv.example:4571", 2)
+        .resolve(backend(), "123", None)
+        .unwrap();
+    let ipv6: IpAddr = "2001:db8::3".parse().unwrap();
+    let answers = Directory {
+        addresses: Ok(vec![ipv6, source]),
+        ..backend()
+    };
+    assert_eq!(
+        destination.outbound_endpoint(&answers),
+        Ok(SocketAddr::new(ipv6, 4571))
+    );
+    let unavailable = Directory {
+        addresses: Ok(vec![]),
+        ..backend()
+    };
+    assert_eq!(
+        destination.outbound_endpoint(&unavailable),
+        Err(DirectoryError::NotFound)
+    );
+
+    let current = selection("192.0.2.1", 2);
+    let mismatched_destination = Arc::new(ManagedDirectory {
+        external_contents: Some(Arc::from(
+            "[extnodes]\n123 = radio@192.0.2.1/124,192.0.2.1\n",
+        )),
+        ..(*current).clone()
+    });
+    assert!(matches!(
+        mismatched_destination.resolve(backend(), "123", None),
+        Err(DirectoryError::InvalidRecord)
+    ));
+    let inbound = current.resolve(backend(), "123", Some(source)).unwrap();
+    assert_eq!(
+        inbound.outbound_endpoint(&backend()),
+        Err(DirectoryError::InvalidRecord)
+    );
+    for remote in ["", &"1".repeat(64), "abc"] {
+        assert!(matches!(
+            current.resolve(backend(), remote, None),
+            Err(DirectoryError::InvalidRecord)
+        ));
+    }
+    assert!(matches!(
+        selection("192.0.2.1", 3).resolve(backend(), "123", None),
+        Err(DirectoryError::InvalidRecord)
+    ));
+}
+
 #[test]
 fn managed_directory_uses_json_rows_before_the_external_feed() {
     use rpt_advanced_core::config::resources::{

@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -70,6 +70,13 @@ impl DialHandoff {
     }
 }
 
+fn listener_address(remote: SocketAddr) -> SocketAddr {
+    match remote {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    }
+}
+
 struct Account {
     route: Arc<Route>,
     observed: Arc<AtomicU32>,
@@ -93,13 +100,7 @@ impl Account {
             .name("private-iax-account".into())
             .spawn(move || {
                 let result = (|| {
-                    let bind: SocketAddr = if selected.remote.is_ipv4() {
-                        "0.0.0.0:0"
-                    } else {
-                        "[::]:0"
-                    }
-                    .parse()
-                    .map_err(|_| Error::Input)?;
+                    let bind = listener_address(selected.remote);
                     let mut listener = Listener::bind(client, Arc::clone(&selected), bind)
                         .map_err(|_| Error::Provider)?;
                     let mut refresh = true;
@@ -154,9 +155,7 @@ impl Account {
                                     delays = next;
                                 } else {
                                     for call in touched.into_iter().rev() {
-                                        if let Err(error) = call.change_delays(delays) {
-                                            result = Err(error);
-                                        }
+                                        result = call.change_delays(delays).and(result);
                                     }
                                 }
                                 let _ = reply.send(result);
@@ -301,14 +300,12 @@ impl Bank {
             if let Err(error) = old.retain(route) {
                 let mut result = Err(error);
                 for (id, prior) in touched.into_iter().rev() {
-                    if let Err(error) = self
+                    result = self
                         .accounts
                         .get_mut(&id)
                         .expect("same native selection")
                         .retain(&prior)
-                    {
-                        result = Err(error);
-                    }
+                        .and(result);
                 }
                 return result;
             }
@@ -338,6 +335,21 @@ impl Bank {
         jitter: &Arc<JitterProvider>,
         incoming: &Incoming,
     ) -> Result<(), Error> {
+        self.service_with_start(client, jitter, incoming, Account::open)
+    }
+
+    fn service_with_start(
+        &mut self,
+        client: Option<&IaxClient>,
+        jitter: &Arc<JitterProvider>,
+        incoming: &Incoming,
+        mut start: impl FnMut(
+            IaxClient,
+            Arc<Route>,
+            Arc<JitterProvider>,
+            Incoming,
+        ) -> Result<Account, Error>,
+    ) -> Result<(), Error> {
         let completed: Vec<_> = self
             .accounts
             .iter()
@@ -358,7 +370,7 @@ impl Bank {
         }
         for (id, route) in &self.desired {
             if !self.accounts.contains_key(id) {
-                let account = Account::open(
+                let account = start(
                     client.ok_or(Error::Provider)?.clone(),
                     Arc::clone(route),
                     Arc::clone(jitter),
@@ -419,25 +431,337 @@ mod dial_tests {
     use super::*;
     use crate::phone::{AccountRow, PreparedAccount, Protocol};
 
+    impl Bank {
+        // The rendezvous leaves the account ready while the fixture queues its next commands.
+        pub(crate) fn hold_policy_ack_for_test(
+            &self,
+            id: &str,
+        ) -> mpsc::Receiver<Result<(), Error>> {
+            let account = &self.accounts[id];
+            let (ack, receipt) = mpsc::sync_channel(0);
+            let current = account.route.account.jitter_ms();
+            assert!(
+                account
+                    .commands
+                    .try_send(Request::Policy(current, ack))
+                    .is_ok()
+            );
+            receipt
+        }
+    }
+
+    fn route(id: u8, jitter_ms: [u32; 3]) -> Arc<Route> {
+        route_at(id, jitter_ms, "127.0.0.1:4569".parse().unwrap())
+    }
+
+    fn route_at(id: u8, jitter_ms: [u32; 3], remote: SocketAddr) -> Arc<Route> {
+        let account = PreparedAccount::copy(AccountRow {
+            port_id: [1; 16],
+            account_id: [id; 16],
+            generation: 7,
+            protocol: Protocol::Iax2,
+            server: &remote.ip().to_string(),
+            port: remote.port(),
+            username: "fixture",
+            credential: b"fixture-only",
+            jitter_ms,
+        })
+        .unwrap();
+        Arc::new(Route::new(Arc::new(account), remote).unwrap())
+    }
+
+    #[test]
+    fn the_listener_binds_an_ephemeral_wildcard_in_the_registrar_address_family() {
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 4569));
+        let v6 = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 4569, 31, 3);
+        assert_eq!(
+            listener_address(v4),
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            listener_address(v6.into()),
+            "[::]:0".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn an_account_worker_start_failure_leaves_the_route_pending() {
+        let client = IaxClient::open(
+            std::path::Path::new("librptadviax2.so.2"),
+            std::path::Path::new("librptadv_codec_g711.so.1"),
+        )
+        .unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        let jitter = unsafe { JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let incoming: Incoming = Arc::new(|_| panic!("the worker failed to start"));
+        let route = route(2, [20, 40, 100]);
+        let id = route.account.account_id().to_string();
+        let mut bank = Bank::default();
+        bank.select(BTreeMap::from([(id.clone(), Arc::clone(&route))]))
+            .unwrap();
+        let mut starts = 0;
+        let result = bank.service_with_start(Some(&client), &jitter, &incoming, |_, next, _, _| {
+            starts += 1;
+            assert!(Arc::ptr_eq(&next, &route));
+            Err(Error::Provider)
+        });
+        assert_eq!(starts, 1);
+        assert_eq!(result, Err(Error::Provider));
+        assert_eq!(bank.states(), (false, Vec::new()));
+        assert!(bank.accounts.is_empty());
+        assert!(Arc::ptr_eq(&bank.desired[&id], &route));
+    }
+
+    #[test]
+    fn losing_the_account_command_owner_joins_the_unconfirmed_native_registration() {
+        use std::{net::UdpSocket, path::Path, time::Instant};
+
+        let remote = match UdpSocket::bind("[::1]:0") {
+            Ok(socket) => socket,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrNotAvailable
+                    || e.raw_os_error() == Some(libc::EAFNOSUPPORT) =>
+            {
+                UdpSocket::bind("127.0.0.1:0").unwrap()
+            }
+            Err(e) => panic!("cannot bind the test registrar: {e}"),
+        };
+        remote
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let endpoint = remote.local_addr().unwrap();
+        let client = IaxClient::open(
+            Path::new("librptadviax2.so.2"),
+            Path::new("librptadv_codec_g711.so.1"),
+        )
+        .unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: the fixture uses the same released SDK jitter provider as its neighbors.
+        let jitter = unsafe { JitterProvider::load(Path::new(&path)) }.unwrap();
+        let mut account = Account::open(
+            client,
+            route_at(2, [20, 40, 100], endpoint),
+            jitter,
+            Arc::new(|_| panic!("unregistered account admitted a call")),
+        )
+        .unwrap();
+
+        // Observe the native registration on the wire without granting it a remote lease.
+        let (bytes, local) = remote.recv_from(&mut [0u8; 1024]).unwrap();
+        assert!(bytes > 0);
+        assert_eq!(local.ip(), endpoint.ip());
+        let observed = Arc::clone(&account.observed);
+        let worker = account.thread.take().unwrap();
+        drop(account);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !worker.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "unconfirmed registration outlived its command owner"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.join().unwrap(), Err(Error::Retired));
+        assert_eq!(observed.load(Ordering::Acquire), 4);
+        assert_eq!(UdpSocket::bind(local).unwrap().local_addr().unwrap(), local);
+    }
+
+    #[test]
+    fn a_refused_dial_keeps_registration_until_an_admission_poll_fails() {
+        use crate::{
+            abi,
+            calls::{echo_account_generation, incoming_offer_pbx},
+            iax::{
+                ServerAccept, ServerAuthorize,
+                records::{ProviderAccept, ProviderAuthorize},
+            },
+        };
+        use std::{ffi::c_void, path::Path, sync::Mutex, time::Instant};
+
+        type NativePoll = unsafe extern "C" fn(
+            *mut c_void,
+            u32,
+            ServerAuthorize,
+            ServerAccept,
+            ProviderAuthorize,
+            ProviderAccept,
+            *mut c_void,
+        ) -> i32;
+        static NATIVE_POLL: Mutex<Option<NativePoll>> = Mutex::new(None);
+        static FAIL_NEXT_POLL: AtomicBool = AtomicBool::new(false);
+        static EGRESS_REFUSED: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn refuse_egress(_: *mut c_void, epoch: *mut u64) -> i32 {
+            // SAFETY: the native call constructor supplied this writable epoch output.
+            unsafe { epoch.write(0) };
+            EGRESS_REFUSED.store(true, Ordering::Release);
+            -1
+        }
+
+        unsafe extern "C" fn busy_dial(
+            _: *mut c_void,
+            _: *const abi::rptadv_iax2_provider_dial_options_v1,
+            token: *mut *mut c_void,
+        ) -> i32 {
+            // SAFETY: begin receives the caller's writable token output.
+            unsafe { token.write(std::ptr::null_mut()) };
+            -6 // The released provider reports a busy dial before transferring a token.
+        }
+        unsafe extern "C" fn poll(
+            server: *mut c_void,
+            now: u32,
+            authorize: ServerAuthorize,
+            accept: ServerAccept,
+            provider_authorize: ProviderAuthorize,
+            provider_accept: ProviderAccept,
+            context: *mut c_void,
+        ) -> i32 {
+            if FAIL_NEXT_POLL.swap(false, Ordering::AcqRel) {
+                return -1;
+            }
+            let native = NATIVE_POLL.lock().unwrap().unwrap();
+            // SAFETY: forward the arguments unchanged to this live listener's released callback.
+            unsafe {
+                native(
+                    server,
+                    now,
+                    authorize,
+                    accept,
+                    provider_authorize,
+                    provider_accept,
+                    context,
+                )
+            }
+        }
+
+        let (mut offer, port) = incoming_offer_pbx();
+        let row = Arc::new(echo_account_generation(port, 17, [20, 40, 100]));
+        let route = Arc::new(Route::new(row, SocketAddr::from(([127, 0, 0, 1], port))).unwrap());
+        let mut client = IaxClient::open(
+            Path::new("librptadviax2.so.2"),
+            Path::new("librptadv_codec_g711.so.1"),
+        )
+        .unwrap();
+        let owner = Arc::get_mut(&mut client.0).unwrap();
+        owner.provider_dial.as_mut().unwrap().begin = Some(busy_dial);
+        *NATIVE_POLL.lock().unwrap() = owner.server.poll_accounts.replace(poll);
+        owner.api.retire_egress = Some(refuse_egress);
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: the same released jitter provider is retained for the worker's lifetime.
+        let jitter = unsafe { JitterProvider::load(Path::new(&path)) }.unwrap();
+        let mut account = Account::open(
+            client,
+            route,
+            jitter,
+            Arc::new(|_| panic!("a peer with failed egress setup reached the host")),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while account.observed.load(Ordering::Acquire) != 2 {
+            assert!(Instant::now() < deadline, "account did not register");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        offer();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !EGRESS_REFUSED.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "the admitted peer did not reach egress setup"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The same account must still service this dial after discarding the inbound peer.
+        let (reply, receipt) = mpsc::sync_channel(1);
+        let request = Request::Dial("999".into(), Arc::new(AtomicBool::new(false)), reply);
+        assert!(account.commands.try_send(request).is_ok());
+        assert!(matches!(
+            receipt.recv_timeout(Duration::from_secs(2)),
+            Ok(DialReply::Final(Err(Error::Provider)))
+        ));
+        assert_eq!(account.observed.load(Ordering::Acquire), 2);
+
+        FAIL_NEXT_POLL.store(true, Ordering::Release);
+        let worker = account.thread.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !worker.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "failed poll did not stop the account worker"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.join().unwrap(), Err(Error::Provider));
+        *NATIVE_POLL.lock().unwrap() = None;
+        assert_eq!(account.observed.load(Ordering::Acquire), 4);
+        assert!(!FAIL_NEXT_POLL.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn failed_worker_retirement_keeps_its_account_owner_and_refuses_reopening() {
+        let prior = route(2, [20, 60, 120]);
+        let id = prior.account.account_id().to_string();
+        let saved = BTreeMap::from([(id.clone(), Arc::clone(&prior))]);
+        let mut bank = Bank::default();
+        bank.select(saved.clone()).unwrap();
+        assert!(!bank.empty(), "a desired account awaits its native owner");
+
+        let observed = Arc::new(AtomicU32::new(2));
+        let worker_state = Arc::clone(&observed);
+        let (commands, owner) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            assert!(matches!(
+                owner.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Request::Withdraw
+            ));
+            worker_state.store(4, Ordering::Release);
+            Err(Error::Provider)
+        });
+        bank.accounts.insert(
+            id.clone(),
+            Account {
+                route: prior,
+                observed: Arc::clone(&observed),
+                commands,
+                retiring: false,
+                policy_uncertain: false,
+                thread: Some(worker),
+            },
+        );
+        assert!(bank.states().0);
+
+        bank.select(BTreeMap::new()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !bank.accounts[&id].thread.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline, "owner did not end");
+            thread::yield_now();
+        }
+
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: the test uses the same released provider as the other native tests.
+        let jitter = unsafe { JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let incoming: Incoming = Arc::new(|_| panic!("no incoming call is expected"));
+        assert_eq!(bank.service(None, &jitter, &incoming), Err(Error::Provider));
+        assert_eq!(bank.states(), (false, vec![(id.clone(), 7, 4)]));
+        assert!(!bank.empty());
+        assert!(bank.accounts[&id].retiring);
+        assert!(bank.accounts[&id].thread.is_none());
+
+        assert_eq!(bank.select(saved), Err(Error::Provider));
+        // Retry cannot replace a row whose previous provider retirement is unresolved.
+        bank.service(None, &jitter, &incoming).unwrap();
+        assert!(Arc::ptr_eq(&bank.accounts[&id].observed, &observed));
+        assert_eq!(bank.states(), (false, vec![(id, 7, 4)]));
+    }
+
     #[test]
     fn group_policy_failure_requires_repair_before_reporting_ready() {
         let saved_delays = [20, 60, 120];
         let requested_delays = [30, 80, 160];
-        let route = |id, jitter_ms| {
-            let account = PreparedAccount::copy(AccountRow {
-                port_id: [1; 16],
-                account_id: [id; 16],
-                generation: 7,
-                protocol: Protocol::Iax2,
-                server: "127.0.0.1",
-                port: 4569,
-                username: "fixture",
-                credential: b"fixture-only",
-                jitter_ms,
-            })
-            .unwrap();
-            Arc::new(Route::new(Arc::new(account), "127.0.0.1:4569".parse().unwrap()).unwrap())
-        };
         let mut bank = Bank::default();
         let mut saved = BTreeMap::new();
         let mut requested = BTreeMap::new();
@@ -500,6 +824,72 @@ mod dial_tests {
                     .all(|account| !account.policy_uncertain)
             );
         });
+    }
+
+    #[test]
+    fn a_frontend_dial_waits_for_its_selected_iax_account_or_retires() {
+        for withdraw in [false, true] {
+            let (commands, owner) = mpsc::sync_channel(1);
+            let observed = Arc::new(AtomicU32::new(2));
+            assert!(commands.try_send(Request::Refresh).is_ok());
+            let row = Arc::clone(&route(2, [20, 40, 100]).account);
+            let (host, mut attempt) =
+                crate::selection::dial_tests::forward_iax_dial(row, |number, cancel, result| {
+                    DialHandoff {
+                        commands,
+                        observed: Arc::clone(&observed),
+                        pending: Some(Request::Dial(number, cancel, result)),
+                    }
+                });
+            assert!(attempt.poll(&host).unwrap().is_none());
+            assert!(matches!(owner.try_recv(), Ok(Request::Refresh)));
+            if withdraw {
+                observed.store(3, Ordering::Release);
+                assert!(matches!(attempt.poll(&host), Err(Error::Retired)));
+            } else {
+                assert!(attempt.poll(&host).unwrap().is_none());
+                let Request::Dial(number, cancelled, answer) = owner.try_recv().unwrap() else {
+                    panic!("expected the retained account dial");
+                };
+                assert_eq!(number, "1842");
+                assert!(!cancelled.load(Ordering::Acquire));
+                assert!(
+                    answer
+                        .try_send(DialReply::Final(Err(Error::Provider)))
+                        .is_ok()
+                );
+                assert!(matches!(attempt.poll(&host), Err(Error::Provider)));
+            }
+            assert!(matches!(
+                owner.try_recv(),
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_backpressured_dial_retires_when_the_command_receiver_closes() {
+        let (commands, owner) = mpsc::sync_channel(1);
+        let (reply, receipt) = mpsc::sync_channel(1);
+        assert!(commands.try_send(Request::Refresh).is_ok());
+        let mut dial = DialHandoff {
+            commands,
+            observed: Arc::new(AtomicU32::new(2)),
+            pending: Some(Request::Dial(
+                "1842".into(),
+                Arc::new(AtomicBool::new(false)),
+                reply,
+            )),
+        };
+
+        assert_eq!(dial.submit(), Ok(false));
+        assert!(matches!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(owner);
+        assert_eq!(dial.submit(), Err(Error::Retired));
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

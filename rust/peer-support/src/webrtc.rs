@@ -50,8 +50,48 @@ pub fn transport(now: Instant) -> Rtc {
 /// establishment, media permission and attachment are separate decisions.
 pub fn accept_offer(now: Instant, offer: SdpOffer) -> Result<(Rtc, SdpAnswer), RtcError> {
     let mut connection = transport(now);
-    let answer = connection.sdp_api().accept_offer(offer)?;
+    let answer = accept_radio_offer(&mut connection, offer)?;
     Ok((connection, answer))
+}
+
+fn accept_radio_offer(connection: &mut Rtc, offer: SdpOffer) -> Result<SdpAnswer, RtcError> {
+    // Keep the first offered format and its RTP map without retaining ICE or DTLS attributes.
+    let offered_formats: Vec<_> = offer
+        .media_lines
+        .iter()
+        .map(|line| {
+            let payload = *line.pts.first()?;
+            let prefix = format!("a=rtpmap:{payload} ");
+            let mapping = line
+                .attrs
+                .iter()
+                .find(|attr| zeroize::Zeroizing::new(attr.to_string()).starts_with(&prefix))
+                .cloned();
+            Some((line.mid(), payload, mapping))
+        })
+        .collect();
+    let answer = connection.sdp_api().accept_offer(offer)?;
+    if !answer
+        .media_lines
+        .iter()
+        .any(|line| line.disabled && line.typ.is_media() && line.pts.is_empty())
+    {
+        return Ok(answer);
+    }
+
+    // str0m 0.24 can omit every payload type from a rejected RTP section.
+    // RFC 3264 §6 still requires a format on the port-zero line.
+    let mut answer = (*answer).clone();
+    for (line, offered) in answer.media_lines.iter_mut().zip(offered_formats) {
+        if line.disabled && line.typ.is_media() && line.pts.is_empty() {
+            let (_, payload, mapping) = offered
+                .filter(|(mid, _, _)| *mid == line.mid())
+                .ok_or_else(|| RtcError::RemoteSdp("Missing format for rejected media".into()))?;
+            line.pts.push(payload);
+            line.attrs.extend(mapping);
+        }
+    }
+    Ok(SdpAnswer::from(answer))
 }
 
 /// Classify an in-band channel only when its reliability and version match the

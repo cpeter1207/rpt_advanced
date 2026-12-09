@@ -140,6 +140,13 @@ pub struct VoiceStore {
     _lease: File,
 }
 
+fn check_storage_directory(metadata: &fs::Metadata, owner: u32) -> Result<(), Error> {
+    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 || metadata.uid() != owner {
+        return Err(Error::Storage);
+    }
+    Ok(())
+}
+
 impl VoiceStore {
     /// Open the one writer for a service-owned private directory; reclaim interrupted writes.
     pub fn open(root: PathBuf, limits: Limits) -> Result<Self, Error> {
@@ -149,12 +156,8 @@ impl VoiceStore {
             .create(&root)?;
         let metadata = fs::symlink_metadata(&root)?;
         // SAFETY: geteuid has no pointer arguments or preconditions.
-        if !metadata.is_dir()
-            || metadata.mode() & 0o077 != 0
-            || metadata.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(Error::Storage);
-        }
+        let owner = unsafe { libc::geteuid() };
+        check_storage_directory(&metadata, owner)?;
         let lease = OpenOptions::new()
             .read(true)
             .write(true)
@@ -199,9 +202,9 @@ impl VoiceStore {
                 fs::remove_file(entry.path())?;
             }
         }
-        File::open(&root)?.sync_all()?;
-        if let Some(parent) = root.parent() {
-            File::open(parent)?.sync_all()?;
+        // Persist reclaimed entries and the store's entry in its parent directory.
+        for directory in root.ancestors().take(2) {
+            File::open(directory)?.sync_all()?;
         }
         Ok(Self {
             root,
@@ -406,7 +409,7 @@ impl VoiceStore {
         // Adopt the published index even if directory sync reports an error.
         *records = replacement;
         self.refresh_unread(records);
-        File::open(&self.root)?.sync_all().map_err(Error::from)
+        sync_directory(&self.root).map_err(Error::from)
     }
 
     fn refresh_unread(&self, records: &Records) {
@@ -474,7 +477,7 @@ fn duration(rate: u32, samples: &[f32], max_seconds: u32) -> Result<u64, Error> 
 }
 
 fn read_regular(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -485,10 +488,16 @@ fn read_regular(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
             "invalid protected recording file",
         ));
     }
+    read_at_file_size(&mut file, metadata.len())
+}
+
+/// Read the previously checked file length and reject a length change during the read.
+pub(crate) fn read_at_file_size(source: &mut dyn Read, length: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
-    file.take(max_bytes.saturating_add(1))
+    source
+        .take(length.saturating_add(1))
         .read_to_end(&mut data)?;
-    if data.len() as u64 != metadata.len() {
+    if data.len() as u64 != length {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "incomplete recording file",
@@ -510,7 +519,7 @@ pub fn publish_recording(root: &Path, target: &Path, data: &[u8]) -> Result<(), 
         fs::hard_link(&pending, target)?;
         linked = true;
         fs::remove_file(&pending)?;
-        File::open(root)?.sync_all()
+        sync_directory(root)
     })();
     if result.is_err() {
         let _ = fs::remove_file(pending);
@@ -519,6 +528,12 @@ pub fn publish_recording(root: &Path, target: &Path, data: &[u8]) -> Result<(), 
         }
     }
     result.map_err(Error::from)
+}
+
+fn sync_directory(root: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::check_directory_sync(root)?;
+    File::open(root)?.sync_all()
 }
 
 fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {

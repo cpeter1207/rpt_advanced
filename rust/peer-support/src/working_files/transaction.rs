@@ -1,6 +1,7 @@
 //! Writer-only provisioning and compare-and-publish operations under the stable edit lock.
 use super::immutable::{
-    ArtifactLimits, ImmutableTarget, InstallError, ReadError, Scratch, artifact_sha256,
+    ArtifactLimits, ImmutableArtifact, ImmutableTarget, InstallBoundary, InstallError, ReadError,
+    Scratch, artifact_sha256,
 };
 use super::*;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -53,6 +54,15 @@ fn ensure_dir(parent: &File, name: &Path, uid: u32) -> Result<File, CaptureError
 }
 
 const NAMESPACES: [&str; 5] = ["objects", "manifests", "journals", "private", WORKING];
+
+/// Distinguish a known directory conflict from another filesystem failure.
+fn directory_mutation_error(error: Errno, conflict: Errno) -> InstallError {
+    if error == conflict {
+        InstallError::Conflict
+    } else {
+        open_error(error).into()
+    }
+}
 
 fn marker(id: Uuid) -> String {
     format!(".bootstrap-{id}")
@@ -177,10 +187,7 @@ impl EditGuard<'_> {
         match protected_directory(&self.store.root, path, self.store.uid) {
             Ok(dir) => {
                 self.check_lock()?;
-                check_inode(
-                    &dir,
-                    &protected_directory(&self.store.root, path, self.store.uid)?,
-                )?;
+                recheck_protected_directory(&dir, &self.store.root, path, self.store.uid)?;
                 fs::unlinkat(&self.store.root, path, AtFlags::REMOVEDIR).map_err(open_error)?;
                 sync_directory(&self.store.root)
             }
@@ -257,12 +264,10 @@ impl EditGuard<'_> {
 
     pub(super) fn prepare_shard(&self, name: &str, id: Uuid) -> Result<(), CaptureError> {
         self.check_lock()?;
-        let namespace = protected_directory(&self.store.root, Path::new(name), self.store.uid)?;
+        let path = Path::new(name);
+        let namespace = protected_directory(&self.store.root, path, self.store.uid)?;
         ensure_dir(&namespace, Path::new(&id.to_string()), self.store.uid)?;
-        check_inode(
-            &namespace,
-            &protected_directory(&self.store.root, Path::new(name), self.store.uid)?,
-        )?;
+        recheck_protected_directory(&namespace, &self.store.root, path, self.store.uid)?;
         self.check_lock()
     }
 
@@ -495,7 +500,7 @@ impl EditGuard<'_> {
         if current.as_deref().map(artifact_sha256).as_ref() != expected {
             return Err(InstallError::Conflict);
         }
-        publish(&mut stage, &root, &root, name, expected.is_none())?;
+        publish(&mut stage, &root, name, expected.is_none())?;
         after_rename().map_err(|_| InstallError::DurabilityUnknown)?;
         root.sync_all()
             .map_err(|_| InstallError::DurabilityUnknown)?;
@@ -547,18 +552,10 @@ impl EditGuard<'_> {
         match protected_directory(&parent, name, self.store.uid) {
             Ok(opened) => {
                 check_inode(&parent, &self.working_parent(current, false)?)?;
-                check_inode(
-                    &opened,
-                    &protected_directory(&parent, name, self.store.uid)?,
-                )?;
+                recheck_protected_directory(&opened, &parent, name, self.store.uid)?;
                 self.check_lock()?;
-                fs::unlinkat(&parent, name, AtFlags::REMOVEDIR).map_err(|e| {
-                    if e == Errno::NOTEMPTY {
-                        InstallError::Conflict
-                    } else {
-                        open_error(e).into()
-                    }
-                })?;
+                fs::unlinkat(&parent, name, AtFlags::REMOVEDIR)
+                    .map_err(|error| directory_mutation_error(error, Errno::NOTEMPTY))?;
             }
             Err(CaptureError::Missing) => {}
             Err(e) => return Err(e.into()),
@@ -572,8 +569,19 @@ impl EditGuard<'_> {
         &self,
         path: &CapturePath,
         source: Option<&[u8; 32]>,
-        target: Option<&super::immutable::ImmutableArtifact>,
+        target: Option<&ImmutableArtifact>,
         limit: u64,
+    ) -> Result<(), InstallError> {
+        self.reconcile_file_with(path, source, target, limit, |_| {})
+    }
+
+    fn reconcile_file_with(
+        &self,
+        path: &CapturePath,
+        source: Option<&[u8; 32]>,
+        target: Option<&ImmutableArtifact>,
+        limit: u64,
+        mut boundary: impl FnMut(InstallBoundary),
     ) -> Result<(), InstallError> {
         self.check_lock()?;
         if target.is_some_and(|t| !t.public_object) {
@@ -605,12 +613,13 @@ impl EditGuard<'_> {
             let mut scratch = target
                 .map(|artifact| stage(&root, artifact.bytes()))
                 .transpose()?;
+            boundary(InstallBoundary::BeforePublish);
             if current_hash()?.as_ref() != source {
                 return Err(InstallError::Conflict);
             }
             if let Some(scratch) = &mut scratch {
                 scratch.check_name()?;
-                publish(scratch, &root, &parent, leaf, source.is_none())?;
+                publish(scratch, &parent, leaf, source.is_none())?;
             } else {
                 fs::unlinkat(&parent, leaf, AtFlags::empty()).map_err(|_| InstallError::Io)?;
             }
@@ -622,6 +631,7 @@ impl EditGuard<'_> {
                 .map_err(|_| InstallError::DurabilityUnknown)?;
             check_version(&handle, &version).map_err(|_| InstallError::DurabilityUnknown)?;
         }
+        boundary(InstallBoundary::BeforeParentSync);
         sync_directory(&parent).map_err(|_| InstallError::DurabilityUnknown)?;
         if current_hash()
             .map_err(|_| InstallError::DurabilityUnknown)?
@@ -646,7 +656,6 @@ fn stage<'a>(parent: &'a File, bytes: &[u8]) -> Result<Scratch<'a>, InstallError
 
 fn publish(
     scratch: &mut Scratch<'_>,
-    from: &File,
     parent: &File,
     leaf: &Path,
     missing: bool,
@@ -656,14 +665,9 @@ fn publish(
     } else {
         RenameFlags::empty()
     };
-    fs::renameat_with(from, scratch.name.as_str(), parent, leaf, flags).map_err(|err| {
-        if err == Errno::EXIST {
-            InstallError::Conflict
-        } else {
-            InstallError::Io
-        }
-    })?;
-    scratch.published = true;
+    if !scratch.try_publish(parent, leaf, flags)? {
+        return Err(InstallError::Conflict);
+    }
     Ok(())
 }
 
@@ -824,6 +828,35 @@ mod tests {
             );
             assert_eq!(std::fs::read(&file).unwrap(), external);
 
+            for (when, before_edit, expected) in [
+                (
+                    InstallBoundary::BeforePublish,
+                    previous.as_slice(),
+                    InstallError::Conflict,
+                ),
+                (
+                    InstallBoundary::BeforeParentSync,
+                    selected.as_slice(),
+                    InstallError::DurabilityUnknown,
+                ),
+            ] {
+                write(&file, previous);
+                let result = guard.reconcile_file_with(
+                    &path,
+                    Some(&source),
+                    Some(&artifact),
+                    limit,
+                    |boundary| {
+                        if boundary == when {
+                            assert_eq!(std::fs::read(&file).unwrap(), before_edit);
+                            write(&file, external);
+                        }
+                    },
+                );
+                assert_eq!(result, Err(expected));
+                assert_eq!(std::fs::read(&file).unwrap(), external);
+            }
+
             write(&file, previous);
             guard
                 .reconcile_file(&path, Some(&source), Some(&artifact), limit)
@@ -870,7 +903,7 @@ mod tests {
         let name = fixture.root.join(scratch.name.as_str());
         write(&fixture.root.join(leaf), b"independently published record");
         assert_eq!(
-            publish(&mut scratch, &root, &root, leaf, true),
+            publish(&mut scratch, &root, leaf, true),
             Err(InstallError::Conflict)
         );
         drop(scratch);
@@ -888,7 +921,7 @@ mod tests {
         directory(&occupied);
         write(&occupied.join("note"), b"operator notes");
         assert_eq!(
-            publish(&mut scratch, &root, &root, leaf, false),
+            publish(&mut scratch, &root, leaf, false),
             Err(InstallError::Io)
         );
         drop(scratch);
@@ -990,6 +1023,51 @@ mod tests {
     }
 
     #[test]
+    fn provisioning_does_not_write_into_retired_directories_and_retries_cleanly() {
+        let fixture = Fixture::new();
+        let path = fixture.root.join("initial");
+        directory(&path);
+        let retired = WorkingFiles::open(&path).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            ensure_dir(&retired.root, Path::new("working"), retired.uid).unwrap_err(),
+            CaptureError::Missing
+        );
+        for (result, conflict) in [
+            (
+                fs::mkdirat(&retired.root, "working", DIRECTORY),
+                Errno::EXIST,
+            ),
+            (
+                fs::unlinkat(&retired.root, "working", AtFlags::REMOVEDIR),
+                Errno::NOTEMPTY,
+            ),
+        ] {
+            assert_eq!(
+                directory_mutation_error(result.unwrap_err(), conflict),
+                InstallError::Store(CaptureError::Missing)
+            );
+        }
+
+        directory(&path);
+        let id = Uuid::nil();
+        let interrupted = WorkingFiles::provision_with(&path, id, || {
+            std::fs::remove_dir(path.join(marker(id))).unwrap();
+            std::fs::remove_dir(&path).unwrap();
+            Ok(())
+        });
+        assert_eq!(interrupted.unwrap_err(), CaptureError::Missing);
+        assert!(!path.exists());
+
+        directory(&path);
+        let retried = WorkingFiles::provision(&path, id).unwrap();
+        assert_eq!(
+            retried.try_edit().unwrap().bootstrap_identity(),
+            Ok(Some(id))
+        );
+    }
+
+    #[test]
     fn provisioning_retains_the_anchored_directory_lease_through_first_selector() {
         let fixture = Fixture::new();
         let path = fixture.root.join("leased");
@@ -1051,6 +1129,20 @@ mod tests {
         assert_eq!(guard.read_state(64).unwrap().unwrap(), b"selected");
 
         let expected = artifact_sha256(b"selected");
+        let marker_path = path.join(marker(id));
+        super::super::tests::mode(&marker_path, 0o750);
+        assert_eq!(
+            guard.has_bootstrap_marker(id),
+            Err(CaptureError::UnsafeFile)
+        );
+        assert_eq!(
+            guard.confirm_state(&expected, id, 64, || Ok(())),
+            Err(InstallError::DurabilityUnknown)
+        );
+        assert_eq!(guard.read_state(64).unwrap().unwrap(), b"selected");
+        assert!(marker_path.is_dir());
+
+        super::super::tests::mode(&marker_path, 0o700);
         guard.confirm_state(&expected, id, 64, || Ok(())).unwrap();
         assert!(!guard.has_bootstrap_marker(id).unwrap());
         guard

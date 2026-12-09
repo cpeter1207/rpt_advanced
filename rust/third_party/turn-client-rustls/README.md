@@ -9,7 +9,8 @@ The Vec supplies an infallible I/O sink for Rustls's vectored write.
 The client also consumes authenticated TLS records when the TURN state machine
 returns an ignored result. A late record during allocation withdrawal can take
 this path. The controller's ordinary isolated UDP, TCP, and TLS relay tests
-exercise this composition.
+exercise this composition. The workspace also tests the wrapper directly,
+including authenticated receive backpressure and socket retirement.
 
 Use an upstream release once it contains the fix. The upstream MIT and Apache
 license texts are included.

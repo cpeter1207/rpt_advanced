@@ -390,3 +390,204 @@ fn fault(error: RuntimeError) -> Fault {
         _ => Fault::Unavailable,
     }
 }
+
+#[test]
+fn native_management_distinguishes_invalid_configuration_from_unavailable_hardware() {
+    use rpt_advanced_core::config::ConfigError;
+
+    assert_eq!(fault(RuntimeError::Busy), Fault::Conflict);
+    assert_eq!(
+        fault(RuntimeError::Config(ConfigError::Structure {
+            section: "radio".into(),
+            message: "invalid radio settings".into(),
+        })),
+        Fault::Invalid,
+    );
+    assert_eq!(fault(RuntimeError::Preparation), Fault::Unavailable);
+}
+
+#[test]
+fn stopping_the_radio_aborts_an_admitted_preview_before_its_first_native_update() {
+    use crate::{
+        fixture::{
+            self,
+            station::{self, LOCAL},
+        },
+        lifecycle::{self, tests::fixture_stop},
+    };
+    use serde_json::json;
+    use std::{
+        ffi::c_void,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    static REFUSE_PLAN: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn prepare(
+        context: *mut c_void,
+        request: *const crate::abi::rptadv_station_request_v1,
+        plan: *mut *mut c_void,
+    ) -> i32 {
+        if REFUSE_PLAN.swap(false, Ordering::AcqRel) {
+            return -1;
+        }
+        // SAFETY: forward the synchronous station binding request to the unchanged fixture.
+        unsafe { (station::BINDING.0.prepare.unwrap())(context, request, plan) }
+    }
+
+    let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    lifecycle::SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let configuration = |gain: i32| {
+        station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::RxAudio,
+                    "",
+                    json!({"output_gain_db":gain}),
+                ),
+            ],
+        )
+    };
+    let mut binding = station::BINDING.0;
+    binding.prepare = Some(prepare);
+    // SAFETY: the fixture exports a complete, static, immutable descriptor.
+    let mut table = unsafe { *fixture::host_descriptor() };
+    table.station_binding = Box::leak(Box::new(binding));
+    // SAFETY: both complete fixture tables and their callbacks have process lifetime.
+    let engine = unsafe {
+        lifecycle::tests::fixture_engine(
+            configuration(0),
+            Box::leak(Box::new(table)),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let runtime = NativeRuntime::new(Arc::clone(&engine));
+    let port = LOCAL.parse().unwrap();
+    let observed = runtime.observed();
+    let revision = observed.active_revision.unwrap();
+    let generation = observed.owners[&port];
+    assert!(runtime.permits_save(&revision));
+    let candidate = configuration(-6);
+    // A provider can decline to prepare a changed, otherwise valid station plan.
+    let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
+    REFUSE_PLAN.store(true, Ordering::Release);
+    assert_eq!(
+        runtime.apply_radio_preview(port, &revision, generation, Some(&candidate)),
+        Err(Fault::Unavailable)
+    );
+    assert!(!REFUSE_PLAN.load(Ordering::Acquire));
+    assert_eq!(runtime.observed().owners[&port], generation);
+    assert!(runtime.permits_save(&revision));
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    // No partial preview needs reversal. The same edit can now acquire a ticket.
+    runtime.recover_radio_previews().unwrap();
+    let domain = Arc::clone(candidate.runtime());
+    let basis = revision.clone();
+    let (ticket, work) = engine
+        .run(move |host| {
+            let ticket = host
+                .begin_radio_preview(port, basis, generation, Some(&domain))?
+                .unwrap();
+            Ok((ticket, host.runtime.node(LOCAL).unwrap().work().unwrap()))
+        })
+        .unwrap();
+    // A retained preview cannot act on a replacement selected revision.
+    let selected = engine
+        .run(|host| Ok(host.fixture_preview_revision(None)))
+        .unwrap();
+    assert_eq!(selected.as_deref(), Some(revision.as_str()));
+    assert_eq!(runtime.recover_radio_previews(), Err(Fault::Unavailable));
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    engine
+        .run(move |host| {
+            assert!(host.fixture_preview_revision(selected).is_none());
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(lifecycle::rptadv_product_stop(), -1);
+    assert!(!runtime.permits_save(&revision));
+    assert_eq!(
+        runtime.poll_preview(&ticket, false, Some(&revision)),
+        Err(RuntimeError::Busy)
+    );
+    assert_eq!(
+        runtime.apply_radio_preview(port, &revision, generation, Some(&candidate)),
+        Err(Fault::Conflict)
+    );
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    drop((ticket, work));
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[cfg(test)]
+mod account_binding_tests {
+    use super::*;
+    use crate::fixture::station::{self, LOCAL, SITE};
+    use serde_json::json;
+
+    #[test]
+    fn credential_selection_changes_when_the_owner_changes() {
+        let port = LOCAL.parse().unwrap();
+        let site = SITE.parse().unwrap();
+        let version = "746c9b42-0ea6-4b68-bfd4-061d52804d92".parse().unwrap();
+        let slot = CredentialSlot::Unlock;
+        let selected = AccountCredentials::fixture(&[(port, slot, version, b"fixture")]);
+        let reopened = AccountCredentials::fixture(&[(port, slot, version, b"fixture")]);
+        let inherited = AccountCredentials::fixture(&[(site, slot, version, b"fixture")]);
+
+        assert!(selected.matches_selection(&reopened));
+        assert!(!selected.matches_selection(&inherited));
+        assert!(!inherited.unchanged(&selected, port, slot));
+    }
+
+    #[test]
+    fn optional_echo_proxy_and_required_mailbox_pin_have_distinct_binding_rules() {
+        let port = LOCAL.parse().unwrap();
+        let echo = station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[(
+                LOCAL,
+                ResourceKind::Echolink,
+                "",
+                json!({
+                    "enabled":true, "node_number":123456, "callsign":"N0TEST"
+                }),
+            )],
+        );
+        let profiles = echo.runtime().protocols.port(port).unwrap();
+        assert!(profiles.echolink.as_ref().unwrap().settings.enabled);
+        assert!(profiles.echolink_proxy.is_none());
+        assert!(
+            AccountCredentials::bind(echo.runtime(), &Credentials::default())
+                .unwrap()
+                .0
+                .is_empty()
+        );
+
+        let mailbox = station::prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[(
+                SITE,
+                ResourceKind::Mailbox,
+                "2742",
+                json!({
+                    "first_name":"Fixture", "callsign":"N0TEST"
+                }),
+            )],
+        );
+        assert!(matches!(
+            AccountCredentials::bind(mailbox.runtime(), &Credentials::default()),
+            Err(Fault::Unavailable)
+        ));
+    }
+}

@@ -3,6 +3,12 @@ use super::*;
 
 pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
     status_schema_scopes(client);
+    assert_eq!(
+        client
+            .send("POST", "/api/v1/status/snapshot/", None, Some(&json!({})))
+            .code,
+        405
+    );
     let port = port(client);
     let station: ResourceId = port
         .trim_end_matches('/')
@@ -122,6 +128,10 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
     for href in [&port_status, &snapshot] {
         let rejected = client.send("GET", href, Some(("Accept", "text/html")), None);
         assert_eq!(rejected.code, 406, "{href}: {}", rejected.body);
+        let ordinary = client.send("GET", href, Some(("Upgrade", "websocket")), None);
+        assert_eq!(ordinary.code, 200, "{href}: {}", ordinary.body);
+        assert_eq!(ordinary.headers["content-type"], "application/hal+json");
+        assert!(ordinary.body["status"].is_object());
         assert_eq!(rejected.body["error"], "not_acceptable");
     }
     let read_only = client.send("DELETE", &snapshot, None, None);
@@ -143,6 +153,24 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
     }
 
     let captured = client.get(&snapshot);
+    let snapshot_with_upgrade_headers =
+        client.send_raw_with_identity("GET", &snapshot, None, None, false, |curl| {
+            curl.args([
+                "--header",
+                "Connection: Upgrade",
+                "--header",
+                "Upgrade: websocket",
+                "--header",
+                "Sec-WebSocket-Version: 13",
+                "--header",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+                "--header",
+                "Sec-WebSocket-Protocol: rptadv.status.v1",
+            ]);
+        });
+    assert_eq!(snapshot_with_upgrade_headers.code, 200);
+    let snapshot_body: Value = serde_json::from_slice(&snapshot_with_upgrade_headers.body).unwrap();
+    assert_eq!(snapshot_body["boot_id"], captured.body["boot_id"]);
     assert_eq!(captured.code, 200, "{}", captured.body);
     let stream = client.get(
         captured.body["_links"]["rpt:status-stream"]["href"]
@@ -176,6 +204,8 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
     );
     physical_transmit_readback(client, runtime, station);
     physical_audio_levels(client, runtime, station);
+    optional_station_meter_follows_its_audio_generation(client, runtime, station);
+    webrtc_status_uses_only_the_current_graph(client, runtime, station);
     read_sections(false);
     runtime.observed.lock().unwrap().owners.remove(&station);
     let withdrawn = client.get(account_status);
@@ -183,6 +213,175 @@ pub(super) fn read(client: &Client<'_>, runtime: &RuntimeFixture) {
     assert!(withdrawn.body["status"]["owner_generation"].is_null());
     assert_ne!(withdrawn.headers["etag"], selected.headers["etag"]);
     assert_eq!(client.get(&account).headers["etag"], public.headers["etag"]);
+}
+
+fn optional_station_meter_follows_its_audio_generation(
+    client: &Client<'_>,
+    runtime: &RuntimeFixture,
+    station: ResourceId,
+) {
+    use crate::{
+        management::live::{Domain, Port},
+        status_meter::{Measurement, Quality, Span, Tap},
+    };
+    use rpt_advanced_core::runtime::RuntimeClock;
+
+    let path = format!("/api/v1/status/snapshot/?port={station}&topics=meters");
+    let root = format!("/status/ports/{station}");
+    let check = |generation: u64, reading: Measurement, state: &str, quality: Option<&str>| {
+        let mut port = Port {
+            audio_generation: Some(generation),
+            ..Port::default()
+        };
+        port.status_meters[9] = Some(reading);
+        {
+            let mut observed = runtime.observed.lock().unwrap();
+            let now_ms = reading.monotonic_ms;
+            observed.clock = Some(RuntimeClock {
+                now_ms,
+                wall_seconds: 1_795_586_400 + (now_ms / 1000) as i64,
+                wall_subsecond_ms: (now_ms % 1000) as u16,
+                civil: None,
+            });
+            observed.domain = Arc::new(Domain {
+                ports: BTreeMap::from([(station, port)]),
+                ..Domain::default()
+            });
+        }
+        let graph_id = generation.to_string();
+        assert!(
+            wait_for(client, &path, |body| {
+                let Some(row) = body.pointer(&root) else {
+                    return false;
+                };
+                let graph = &row["graphs"]["local_tx"];
+                let stage = graph["stages"]
+                    .as_array()
+                    .and_then(|stages| stages.iter().find(|stage| stage["id"] == "regeneration"));
+                let meter = row["meters"].get("local_tx:regeneration:mono");
+                graph["graph_generation"] == graph_id
+                    && stage.is_some_and(|stage| {
+                        stage["state"] == state
+                            && stage["signals"]
+                                == if state == "active" {
+                                    json!(["mono"])
+                                } else {
+                                    json!([])
+                                }
+                    })
+                    && match (quality, meter) {
+                        (None, None) => true,
+                        (Some(expected), Some(meter)) => {
+                            meter["graph_generation"] == graph_id
+                                && meter["quality"] == expected
+                                && (expected != "valid" || meter["signal_state"] == "silence")
+                        }
+                        _ => false,
+                    }
+            }),
+            "local TX graph {generation}, regeneration {state}, meter {quality:?}"
+        );
+    };
+    let (mut tap, mut reader) = Tap::new();
+    for graph in [30, 31] {
+        for block in 0..8 {
+            tap.observe_silence(
+                Span {
+                    graph_generation: graph,
+                    source_generation: graph,
+                    first_sample: block * 2400,
+                    end_ms: graph * 1000 + (block + 1) * 50,
+                },
+                2400,
+            );
+            let _ = reader.latest();
+        }
+        let quiet = reader.current().unwrap();
+        check(graph, quiet, "active", Some("valid"));
+        if graph == 30 {
+            // The station already publishes the next graph; its callback has not submitted a window.
+            check(31, quiet, "unavailable", None);
+        }
+    }
+    tap.invalidate(Quality::Unavailable);
+    check(
+        31,
+        reader.latest().unwrap(),
+        "unavailable",
+        Some("unavailable"),
+    );
+}
+
+fn webrtc_status_uses_only_the_current_graph(
+    client: &Client<'_>,
+    runtime: &RuntimeFixture,
+    station: ResourceId,
+) {
+    use crate::management::live::{Domain, Peer, Port, Receive, WebRtcObservation};
+
+    let binding: ResourceId = "f7000000-0000-4000-8000-000000000004".parse().unwrap();
+    let key = format!("webrtc:{binding}");
+    let graph = format!("link:{key}:egress");
+    let target = format!("/api/v1/status/snapshot/?port={station}&topics=links,meters");
+    let port = format!("/status/ports/{station}");
+    for (generation, current) in [(20, true), (21, false)] {
+        let peer = |media_binding| Peer {
+            kind: "webrtc",
+            node: None,
+            call_id: None,
+            media_binding,
+            direction: None,
+            mode: Some("listen"),
+            permanent: None,
+            group_selected: None,
+            connection: Some(9),
+            connection_generation: Some("9".into()),
+            state: "connected",
+            quality: "valid",
+            transmit_keyed: None,
+            media: None,
+            receive: Receive {
+                muted: false,
+                active: false,
+            },
+        };
+        let observation = WebRtcObservation {
+            binding,
+            connection_generation: 9,
+            transceive: false,
+            graph_generation: 20,
+            anchor: None,
+            codec_input: None,
+            decoded: None,
+            ingress: None,
+            sender_rate: None,
+            receiver_quality: Vec::new(),
+        };
+        runtime.observed.lock().unwrap().domain = Arc::new(Domain {
+            ports: BTreeMap::from([(
+                station,
+                Port {
+                    audio_generation: Some(generation),
+                    peers: vec![peer(None), peer(Some(binding.to_string()))],
+                    webrtc: BTreeMap::from([(binding, observation)]),
+                    ..Port::default()
+                },
+            )]),
+            ..Domain::default()
+        });
+        let generation = generation.to_string();
+        assert!(wait_for(client, &target, |body| {
+            body.pointer(&port)
+                .is_some_and(|row| row["graphs"]["local_rx"]["graph_generation"] == generation)
+        }));
+        let snapshot = client.get(&target);
+        assert_eq!(snapshot.code, 200);
+        let row = snapshot.body.pointer(&port).unwrap();
+        let peers = row["links"].as_object().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[&key]["media_binding"], binding.to_string());
+        assert_eq!(row["graphs"].get(&graph).is_some(), current);
+    }
 }
 
 fn physical_transmit_readback(client: &Client<'_>, runtime: &RuntimeFixture, station: ResourceId) {
@@ -413,7 +612,179 @@ fn physical_audio_levels(client: &Client<'_>, runtime: &RuntimeFixture, station:
     );
 }
 
+pub(super) fn snapshot_contention(scenario: &mut Scenario<'_>) {
+    const SNAPSHOT: &str = "/api/v1/status/snapshot/";
+    let store = scenario.fixture.managed_store().unwrap();
+    let app = Coordinator::with_profile_inputs(
+        store,
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        Arc::new(RuntimeFixture::default()),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    // Seed a real site snapshot before a second publication holds its lock.
+    app.poll_listener(scenario.listener, scenario.inbox);
+    let client = scenario.client;
+    let wait = Duration::from_secs(10);
+    thread::scope(|scope| {
+        let (done, replies) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let done = done.clone();
+            scope.spawn(move || done.send(client.get(SNAPSHOT)).unwrap());
+        }
+        drop(done);
+        app.fixture_hold_status_publication(|serve| {
+            let until = Instant::now() + wait;
+            for _ in 0..4 {
+                loop {
+                    if let Some(request) = scenario.inbox.try_recv() {
+                        serve(request);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "four snapshots must reach admission"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let refused = replies.recv_timeout(wait).unwrap();
+            assert_eq!(refused.code, 503);
+            assert_eq!(refused.body["error"], "unavailable");
+        });
+        let mut accepted = 0;
+        for reply in replies {
+            match reply.code {
+                200 => {
+                    assert_eq!(reply.body["complete"], true);
+                    accepted += 1;
+                }
+                503 => assert_eq!(reply.body["error"], "unavailable"),
+                code => panic!("unexpected status response {code}"),
+            }
+        }
+        // Two waiting readers fit, and the worker may already have claimed a third.
+        assert!((2..=3).contains(&accepted));
+        let fresh = scope.spawn(move || client.get(SNAPSHOT));
+        let until = Instant::now() + wait;
+        while !fresh.is_finished() {
+            app.poll_listener(scenario.listener, scenario.inbox);
+            assert!(Instant::now() < until, "snapshot service did not recover");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let reply = fresh.join().unwrap();
+        assert_eq!(reply.code, 200);
+        assert_eq!(reply.body["complete"], true);
+    });
+}
+
+pub(super) fn snapshot_shutdown(scenario: &mut Scenario<'_>) {
+    const SNAPSHOT: &str = "/api/v1/status/snapshot/";
+    let store = scenario.fixture.managed_store().unwrap();
+    let runtime = Arc::new(RuntimeFixture::default());
+    let app = Coordinator::with_profile_inputs(
+        store,
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        runtime.clone(),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    app.poll_listener(scenario.listener, scenario.inbox);
+    let (arrival, waiting) = std::sync::mpsc::channel();
+    *runtime.status_projection_arrival.lock().unwrap() = Some(arrival);
+    let client = scenario.client;
+    thread::scope(|scope| {
+        let reader =
+            scope.spawn(|| client.send_raw_as_account("GET", SNAPSHOT, None, None, None, None));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_listener(scenario.listener, scenario.inbox);
+            if waiting.try_recv().is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "status reader was not admitted");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(app);
+        let response = reader.join().unwrap();
+        assert_eq!(response.code, 503);
+        assert!(response.body.is_empty());
+    });
+}
+
+pub(super) fn store_writer_disconnected(scenario: &mut Scenario<'_>) {
+    let store = scenario.fixture.managed_store().unwrap();
+    let mut app = Coordinator::with_profile_inputs(
+        store,
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        Arc::new(RuntimeFixture::default()),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    let client = scenario.client;
+    for disconnected in [true, false] {
+        app.fixture_reject_store_writes(disconnected, |app, busy| {
+            thread::scope(|scope| {
+                let request = scope.spawn(|| {
+                    let before = client.get(DESIRED);
+                    let site = client.get(SITE_PATH);
+                    assert_eq!(before.code, 200);
+                    assert_eq!(site.code, 200);
+                    let operations = client.get("/api/v1/operations/");
+                    let boot = operations.body["boot_id"].as_str().unwrap();
+                    let id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+                    let draft = format!("/api/v1/operations/{boot}/{id}/");
+                    for (path, condition, body, expected) in [
+                        (
+                            draft.as_str(),
+                            ("If-None-Match", "*"),
+                            json!({"configuration":{"submitted":false}}),
+                            (503, "unavailable"),
+                        ),
+                        (
+                            SITE_PATH,
+                            ("If-Match", site.headers["etag"].as_str()),
+                            json!({"configuration":{"name":"Unpublished site","inherit_from":null}}),
+                            (409, "conflict"),
+                        ),
+                    ] {
+                        let reply = client.send("PUT", path, Some(condition), Some(&body));
+                        assert_eq!(reply.code, expected.0, "{}", reply.body);
+                        assert_eq!(reply.body["error"], expected.1);
+                        assert!(!busy.load(Ordering::Acquire));
+                    }
+                    assert_eq!(client.get(&draft).code, 404);
+                    assert_eq!(client.get(DESIRED).body, before.body);
+                    assert_eq!(client.get(SITE_PATH).body, site.body);
+                    let snapshot = client.get("/api/v1/status/snapshot/?site=true");
+                    assert_eq!(snapshot.code, 200);
+                    assert_eq!(snapshot.body["complete"], true);
+                });
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !request.is_finished() {
+                    app.poll_listener(scenario.listener, scenario.inbox);
+                    assert!(Instant::now() < deadline, "public requests did not finish");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                request.join().unwrap();
+            });
+        });
+    }
+}
+
 pub(super) fn paging(client: &Client<'_>, runtime: &RuntimeFixture) {
+    // The request fits the listener, but a continuation link requires room for its cursor.
+    let selection = (1..=48)
+        .map(|port| format!("port=00000000-0000-4000-8000-{port:012}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let snapshot = format!("/api/v1/status/snapshot/?{selection}");
+    assert!(snapshot.len() <= 2048);
+    assert_eq!(client.get(&snapshot).code, 413);
+
     use crate::management::live::{Domain, Peer, Port, Receive};
 
     let port = port(client);

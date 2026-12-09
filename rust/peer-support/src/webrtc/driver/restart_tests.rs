@@ -58,6 +58,36 @@ fn ice_restart_keeps_authenticated_channels_and_rtp_on_the_same_driver() {
             .await
             .expect("original ICE and both DCEP channels");
             let channel_ids = [caller.channels, answerer.channels];
+            assert_eq!(
+                answerer
+                    .write_channel(ChannelKind::Control, false, b"", 1024, 1024)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+            );
+            assert_eq!(answerer.channels, channel_ids[1]);
+
+            // A refresh from a different valid RTC association must not replace this peer,
+            // even when that association's own original basis accompanies its fresh offer.
+            let mut other = webrtc::transport(Instant::now());
+            let mut change = other.sdp_api();
+            change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+            let (original, pending) = change.apply().unwrap();
+            let mut other_basis = IceRestartBasis::from_offer(&original).unwrap();
+            let (_other_receiver, answer) = webrtc::accept_offer(Instant::now(), original).unwrap();
+            other.sdp_api().accept_answer(pending, answer).unwrap();
+            let mut change = other.sdp_api();
+            change.ice_restart(true);
+            let (refresh, _pending) = change.apply().unwrap();
+            assert_eq!(
+                answerer
+                    .accept_restart_offer(&mut other_basis, refresh)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(answerer.connection_state().secure_connected());
+            assert_eq!(answerer.channels, channel_ids[1]);
 
             for omit_fingerprint in [false, true] {
                 let (offer, pending) = caller.restart_offer().unwrap();
@@ -436,5 +466,192 @@ fn mdns_candidate_preserves_candidate_syntax_and_restart_fences() {
                     .kind(),
                 io::ErrorKind::InvalidData
             );
+        });
+}
+
+#[test]
+fn timing_channels_require_in_band_negotiation_and_a_positive_local_lease_bound() {
+    for (lifetime, negotiated, expected) in [
+        (0, None, None),
+        (1, None, Some(ChannelKind::Timing)),
+        (100, None, Some(ChannelKind::Timing)),
+        (101, None, None),
+        (100, Some(1), None),
+    ] {
+        let config = ChannelConfig {
+            label: "timing".into(),
+            protocol: CHANNEL_PROTOCOL.into(),
+            ordered: false,
+            reliability: Reliability::MaxPacketLifetime { lifetime },
+            negotiated,
+        };
+        assert_eq!(webrtc::channel_kind(&config, 100), expected);
+    }
+}
+
+#[test]
+fn unavailable_turn_transport_and_empty_udp_keepalive_preserve_the_direct_leg() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let direct = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+            let address = direct.local_addr().unwrap();
+            let mut driver = UdpDriver::new(webrtc::transport(Instant::now()), direct).unwrap();
+            let candidate = driver.candidate().to_owned();
+            let peer = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+            let relay_address = peer.local_addr().unwrap();
+            let incomplete = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+            incomplete.connect(relay_address).await.unwrap();
+            let missing = driver
+                .add_relay(
+                    RelaySocket::Udp(incomplete),
+                    RelayTransport::Udp,
+                    "fixture",
+                    "",
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(missing.kind(), io::ErrorKind::InvalidData);
+            assert!(driver.relay_candidate().is_none());
+
+            // No TURN allocation was installed. A retired or unrelated socket's transmission
+            // must not overwrite the direct leg's existing output.
+            let outbound = |proto, source| Transmit {
+                proto,
+                source,
+                destination: relay_address,
+                contents: b"current leg".to_vec().into(),
+            };
+            driver.route(outbound(Protocol::Udp, address)).unwrap();
+            for (protocol, source) in [(Protocol::Tcp, address), (Protocol::Udp, relay_address)] {
+                assert_eq!(
+                    driver.route(outbound(protocol, source)).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            let retained = driver.direct.as_mut().unwrap().pending.take().unwrap();
+            assert_eq!(retained.source, address);
+            assert_eq!(&retained.contents[..], b"current leg");
+
+            // A datagram polled before an allocation retired may still carry its old source.
+            let retired = Candidate::relayed(relay_address, address, Protocol::Udp).unwrap();
+            driver.retired_relay = Some((relay_address, retired.to_sdp_string()));
+            driver
+                .route(outbound(Protocol::Udp, relay_address))
+                .unwrap();
+            assert!(driver.direct.as_ref().unwrap().pending.is_none());
+
+            driver
+                .receive(RelayDatagram {
+                    source: relay_address,
+                    destination: address,
+                    bytes: Vec::new(),
+                })
+                .unwrap();
+
+            let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+            socket.connect(peer.local_addr().unwrap()).await.unwrap();
+            let error = driver
+                .add_relay(
+                    RelaySocket::Udp(socket),
+                    RelayTransport::Tcp,
+                    "fixture",
+                    "fixture",
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(driver.candidate(), candidate);
+            assert_eq!(peer.send_to(&[], address).await.unwrap(), 0);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                driver.wait_for_input(deadline, None),
+            )
+            .await
+            .expect("queued UDP keepalive")
+            .unwrap();
+            assert_eq!(driver.candidate(), candidate);
+            assert!(!driver.connection_state().secure_connected());
+        });
+}
+
+#[test]
+fn early_ice_restart_preserves_media_admission_and_ordinary_renegotiation_is_not_a_restart() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let now = Instant::now();
+            let mut rtc = webrtc::transport(now);
+            let mut change = rtc.sdp_api();
+            change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+            let (offer, pending) = change.apply().unwrap();
+            let mut basis = IceRestartBasis::from_offer(&offer).unwrap();
+            let (remote, answer) = webrtc::accept_offer(now, offer).unwrap();
+            rtc.sdp_api().accept_answer(pending, answer).unwrap();
+            let socket = || UdpSocket::bind(("127.0.0.1", 0));
+            let mut caller = UdpDriver::new(rtc, socket().await.unwrap()).unwrap();
+            let mut receiver = UdpDriver::new(remote, socket().await.unwrap()).unwrap();
+
+            // A remote can restart ICE while the initial DTLS connection is still pending.
+            let mut change = caller.rtc.sdp_api();
+            change.ice_restart(true);
+            let (offer, pending) = change.apply().unwrap();
+            let answer = receiver.accept_restart_offer(&mut basis, offer).unwrap();
+            assert_eq!(
+                receiver.connection_state().ice,
+                IceConnectionState::Checking
+            );
+            assert!(!receiver.connection_state().dtls_authenticated);
+            assert!(caller.rtc.direct_api().remote_dtls_fingerprint().is_none());
+            // The remote initiated this offer before DTLS, so complete its native SDP exchange.
+            // The controller's initiated-restart API requires an already verified certificate.
+            caller.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+            let credentials = caller.rtc.direct_api().local_ice_credentials();
+            let mut current = Candidate::from_sdp_string(caller.candidate()).unwrap();
+            current.set_ufrag(&credentials.ufrag);
+            caller.add_remote_candidate(receiver.candidate()).unwrap();
+            receiver
+                .add_remote_candidate(&current.to_sdp_string())
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !caller.connection_state().secure_connected()
+                    || !receiver.connection_state().secure_connected()
+                {
+                    tokio::select! {
+                        event = caller.next_event() => { event.unwrap(); }
+                        event = receiver.next_event() => { event.unwrap(); }
+                    }
+                }
+            })
+            .await
+            .expect("verified DTLS on the restarted ICE pair");
+
+            // An ordinary SDP negotiation yields a valid pending transaction and peer answer,
+            // but cannot promote the existing ICE credentials to a new transport generation.
+            let mut change = caller.rtc.sdp_api();
+            change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let (offer, pending) = change.apply().unwrap();
+            let answer = receiver.rtc.sdp_api().accept_offer(offer).unwrap();
+            let previous = caller.rtc.direct_api().local_ice_credentials();
+            assert_eq!(
+                caller
+                    .accept_restart_answer(pending, answer)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(caller.rtc.direct_api().local_ice_credentials().ufrag == previous.ufrag);
+            assert_eq!(
+                caller.connection_state().ice,
+                IceConnectionState::Disconnected
+            );
+            assert!(!caller.connection_state().secure_connected());
         });
 }

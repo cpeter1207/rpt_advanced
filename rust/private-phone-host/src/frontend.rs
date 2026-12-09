@@ -38,6 +38,19 @@ fn boundary(work: impl FnOnce() -> Result<i32, Error>) -> i32 {
         .and_then(Result::ok)
         .unwrap_or(-1)
 }
+
+fn validate_extent<T>(start: usize, count: usize) -> Result<(), Error> {
+    std::alloc::Layout::array::<T>(count)
+        .ok()
+        .and_then(|layout| start.checked_add(layout.size()))
+        .map(|_| ())
+        .ok_or(Error::Input)
+}
+
+fn can_write_handle(output: *mut *mut c_void) -> bool {
+    !output.is_null() && output.is_aligned()
+}
+
 unsafe fn bytes<'a>(input: abi::rptadv_peer_bytes_v1, max: usize) -> Result<&'a [u8], Error> {
     if input.length == 0 || input.length > max || input.data.is_null() {
         return Err(Error::Input);
@@ -89,11 +102,10 @@ unsafe extern "C" fn prepare<F: Frontend>(
         let host = unsafe { F::host(ctx) }.ok_or(Error::Input)?;
         let mut owned = Vec::new();
         if count > 0 {
-            if rows.is_null()
-                || count > isize::MAX as usize / size_of::<abi::rptadv_phone_account_v1>()
-            {
+            if rows.is_null() {
                 return Err(Error::Input);
             }
+            validate_extent::<abi::rptadv_phone_account_v1>(rows.addr(), count)?;
             owned.try_reserve_exact(count).map_err(|_| Error::Input)?;
             for input in unsafe { slice::from_raw_parts(rows, count) } {
                 owned.push(unsafe { row(input) }?);
@@ -163,7 +175,7 @@ unsafe extern "C" fn begin<F: Frontend>(
     out: *mut *mut c_void,
 ) -> i32 {
     boundary(|| {
-        if out.is_null() || !out.is_aligned() {
+        if !can_write_handle(out) {
             return Err(Error::Input);
         }
         unsafe { out.write(ptr::null_mut()) };
@@ -188,7 +200,7 @@ unsafe extern "C" fn poll<F: Frontend>(
     out: *mut *mut c_void,
 ) -> i32 {
     boundary(|| {
-        if out.is_null() || !out.is_aligned() {
+        if !can_write_handle(out) {
             return Err(Error::Input);
         }
         unsafe { out.write(ptr::null_mut()) };
@@ -208,15 +220,11 @@ unsafe extern "C" fn poll<F: Frontend>(
                 let pcm = ptr::addr_of!((*progress).pcm).read();
                 if ptr::addr_of!((*progress).abi_version).read() != 1
                     || ptr::addr_of!((*progress).reserved).read() != 0
-                    || capacity > isize::MAX as usize / size_of::<f32>()
-                    || (capacity != 0
-                        && (pcm.is_null()
-                            || !pcm.is_aligned()
-                            || pcm
-                                .addr()
-                                .checked_add(capacity * size_of::<f32>())
-                                .is_none()))
                 {
+                    return Err(Error::Input);
+                }
+                validate_extent::<f32>(pcm.addr(), capacity)?;
+                if capacity != 0 && (pcm.is_null() || !pcm.is_aligned()) {
                     return Err(Error::Input);
                 }
                 ptr::addr_of_mut!((*progress).ringing).write(0);
@@ -289,11 +297,21 @@ pub(crate) fn monotonic_ns() -> u64 {
     unsafe { now_ns() }
 }
 unsafe extern "C" fn now_ns() -> u64 {
-    let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, value.as_mut_ptr()) } != 0 {
+    read_clock(|value| unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, value) })
+}
+
+fn read_clock(sample: impl FnOnce(&mut libc::timespec) -> i32) -> u64 {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if sample(&mut value) != 0 {
         return 0;
     }
-    let value = unsafe { value.assume_init() };
+    time_value_ns(value)
+}
+
+fn time_value_ns(value: libc::timespec) -> u64 {
     if !(0..1_000_000_000).contains(&value.tv_nsec) {
         return 0;
     }
@@ -303,25 +321,32 @@ unsafe extern "C" fn now_ns() -> u64 {
         .and_then(|s| s.checked_add(value.tv_nsec as u64))
         .unwrap_or(0)
 }
+
+fn media_clock_reader(
+    read_ns: unsafe extern "C" fn() -> u64,
+) -> Result<abi::rptadv_media_clock_reader_v1, Error> {
+    if unsafe { read_ns() } == 0 {
+        return Err(Error::Input);
+    }
+    Ok(abi::rptadv_media_clock_reader_v1 {
+        struct_size: size_of::<abi::rptadv_media_clock_reader_v1>() as u32,
+        abi_version: 1,
+        clock_kind: 1,
+        reserved: 0,
+        read_ns: Some(read_ns),
+    })
+}
+
 unsafe extern "C" fn clock(_: *mut c_void, out: *mut abi::rptadv_media_clock_reader_v1) -> i32 {
     boundary(|| {
         if out.is_null()
             || unsafe { ptr::addr_of!((*out).struct_size).read_unaligned() }
                 < (size_of::<abi::rptadv_media_clock_reader_v1>() as u32)
             || unsafe { ptr::addr_of!((*out).abi_version).read_unaligned() } != 1
-            || unsafe { now_ns() } == 0
         {
             return Err(Error::Input);
         }
-        unsafe {
-            out.write(abi::rptadv_media_clock_reader_v1 {
-                struct_size: size_of::<abi::rptadv_media_clock_reader_v1>() as u32,
-                abi_version: 1,
-                clock_kind: 1,
-                reserved: 0,
-                read_ns: Some(now_ns),
-            })
-        };
+        unsafe { out.write(media_clock_reader(now_ns)?) };
         Ok(0)
     })
 }
@@ -440,13 +465,13 @@ pub unsafe fn prepare_audio(
         if result.is_null()
             || unsafe { ptr::addr_of!((*result).struct_size).read_unaligned() }
                 < (size_of::<abi::rptadv_codec_encode_result_v1>() as u32)
-            || count > isize::MAX as usize / size_of::<f32>()
-            || capacity > isize::MAX as usize
             || (count != 0 && pcm.is_null())
             || (capacity != 0 && bytes.is_null())
         {
             return Err(Error::Input);
         }
+        validate_extent::<f32>(pcm.addr(), count)?;
+        validate_extent::<u8>(bytes.addr(), capacity)?;
         let pcm = if count == 0 {
             &[]
         } else {

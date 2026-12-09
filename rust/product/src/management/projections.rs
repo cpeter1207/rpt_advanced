@@ -36,7 +36,7 @@ pub(super) struct Projections {
     pub local: BTreeMap<Id, Fields>,
     pub event_links: BTreeMap<(Scope, Id), EventLinks>,
     pub fixed_effective: BTreeMap<(Scope, Kind), Value>,
-    pub effective: BTreeMap<(Scope, Id), Value>,
+    effective: BTreeMap<(Scope, Id), (Binding, Value)>,
 }
 
 fn parent(p: ScopeParent) -> Value {
@@ -92,8 +92,7 @@ impl PreparedConfiguration {
         }
         let devices = candidate.equipment_devices().map_err(|_| Fault::Conflict)?;
         for (binding, fields) in devices.declarations {
-            out.effective
-                .insert((binding.scope, binding.id), Value::Object(fields.clone()));
+            out.set_effective(binding.scope, binding, Value::Object(fields.clone()));
             out.local.insert(binding.id, fields);
         }
         out.warnings
@@ -154,7 +153,12 @@ impl PreparedConfiguration {
             }
             out.local
                 .insert(id, fields.as_object().expect("metadata object").clone());
-            out.effective.insert((scope, id), effective);
+            let binding = Binding {
+                id,
+                scope,
+                kind: Kind::Metadata,
+            };
+            out.set_effective(scope, binding, effective);
             radio::scope(&mut out, scope, &radio)?;
             let (asl, echo, phone, proxy) = match scope {
                 Scope::Site(_) => {
@@ -201,7 +205,7 @@ impl PreparedConfiguration {
                 if let Some(name) = &g.group_name {
                     fields["group_name"] = json!(name);
                 }
-                out.effective.insert((scope, b.id), fields);
+                out.set_effective(scope, *b, fields);
             }
             if let Some(p) = asl {
                 let s = &p.settings;
@@ -242,7 +246,7 @@ impl PreparedConfiguration {
             }
             if let Some(p) = echo {
                 out.protocol(scope, p, echo_public(&p.settings));
-                if proxy.is_some() || !p.settings.proxy_host.is_empty() {
+                if proxy.is_some() {
                     out.fixed_effective.insert(
                         (scope, Kind::EcholinkProxy),
                         json!({"host":p.settings.proxy_host,"port":p.settings.proxy_port}),
@@ -262,8 +266,7 @@ impl PreparedConfiguration {
                 if mailbox.binding.scope == scope {
                     out.local.insert(mailbox.binding.id, public.clone());
                 }
-                out.effective
-                    .insert((scope, mailbox.binding.id), Value::Object(public));
+                out.set_effective(scope, mailbox.binding, Value::Object(public));
             }
             let mut mappings = Map::new();
             let commands = candidate
@@ -292,21 +295,14 @@ impl PreparedConfiguration {
                     .rev()
                     .find_map(|v| v.get("macros")?.get(key)?.get("actions"))
                     .ok_or(Fault::Invalid)?;
-                out.effective
-                    .insert((scope, binding.id), json!({"actions":actions}));
+                out.set_effective(scope, binding, json!({"actions":actions}));
             }
-            for b in registry
-                .bindings()
-                .filter(|b| b.scope == scope && matches!(b.kind, Kind::Command | Kind::Macro))
-            {
-                if let Some(body) = commands.local(b.id) {
-                    out.local.insert(b.id, body.clone());
+            for (id, body) in commands.authored() {
+                let mut fields = body.clone();
+                if let Some(policy_fields) = policy.local(id) {
+                    fields.extend(policy_fields.clone());
                 }
-                if b.kind == Kind::Command
-                    && let Some(body) = policy.local(b.id)
-                {
-                    out.local.entry(b.id).or_default().extend(body.clone());
-                }
+                out.local.insert(id, fields);
             }
             out.warnings.extend(
                 commands
@@ -368,19 +364,17 @@ impl PreparedConfiguration {
             } else {
                 None
             };
+            // command_messages compiled every fixed mapping and macro Message action in this scope.
             for key in commands.language.mapping_messages() {
-                if let Some(recipe) = command_recipes.get(key) {
-                    add_recipe(Kind::Command, None, recipe);
-                }
+                add_recipe(Kind::Command, None, &command_recipes[key]);
             }
             for name in commands.language.macros.keys() {
                 let (b, actions) = commands.named_macro(name).ok_or(Fault::Invalid)?;
                 for a in actions {
                     if let rpt_advanced_core::command_language::Action::Message(content, _) =
                         &a.action
-                        && let Some(recipe) = command_recipes.get(content)
                     {
-                        add_recipe(Kind::Macro, Some(b.id), recipe);
+                        add_recipe(Kind::Macro, Some(b.id), &command_recipes[content]);
                     }
                 }
             }
@@ -388,14 +382,7 @@ impl PreparedConfiguration {
                 add_recipe(Kind::Message, Some(messages.effective[name].0.id), recipe);
             }
             for ((kind, name), (b, _)) in &media.members {
-                let family = match kind {
-                    Kind::Identifier => "identifiers",
-                    Kind::Announcement => "announcements",
-                    Kind::Tail => "tails",
-                    Kind::Courtesy => "courtesies",
-                    _ => continue,
-                };
-                if let Some(recipe) = media.recipes.get(&(family, name.clone())) {
+                if let Some(recipe) = media.recipe(*kind, name) {
                     add_recipe(*kind, Some(b.id), recipe);
                 }
             }
@@ -458,8 +445,7 @@ impl PreparedConfiguration {
                 .chain(messages.effective.values())
                 .chain(station.effective.values())
             {
-                out.effective
-                    .insert((scope, binding.id), Value::Object(fields.clone()));
+                out.set_effective(scope, *binding, Value::Object(fields.clone()));
             }
             out.local.extend(telemetry.local.clone());
             out.local.extend(messages.local.clone());
@@ -506,7 +492,7 @@ impl PreparedConfiguration {
                             .collect::<Vec<_>>()
                     );
                 }
-                out.effective.insert((scope, event.binding.id), body);
+                out.set_effective(scope, event.binding, body);
             }
             scopes.insert(
                 scope,
@@ -600,7 +586,7 @@ impl PreparedConfiguration {
                 super::devices::same_device,
             )
             .map_err(|_| Fault::Conflict)?;
-        out.add_sources(registry);
+        out.add_sources(registry, &radio);
         let runtime = Arc::new(RuntimeConfiguration {
             registry: registry.clone(),
             radio,
@@ -618,6 +604,14 @@ impl PreparedConfiguration {
 }
 
 impl Projections {
+    fn set_effective(&mut self, scope: Scope, binding: Binding, value: Value) {
+        self.effective.insert((scope, binding.id), (binding, value));
+    }
+
+    pub(super) fn effective(&self, scope: Scope, id: Id) -> Option<&Value> {
+        self.effective.get(&(scope, id)).map(|(_, value)| value)
+    }
+
     fn protocol<T>(&mut self, scope: Scope, p: &ProtocolProfile<T>, mut fields: Value) {
         let public = fields.as_object_mut().expect("public protocol fields");
         public.retain(|_, v| !v.is_null());
@@ -644,7 +638,7 @@ impl Projections {
                     p.jitter.selected_source(field).resource.into(),
                 );
         }
-        self.effective.insert((scope, p.binding.id), fields);
+        self.set_effective(scope, p.binding, fields);
     }
 
     pub fn normalized(&self, b: Binding) -> Result<Fields, Fault> {
@@ -699,4 +693,50 @@ fn echo_public(s: &EchoLinkSettings) -> Value {
         "telemetry":match s.telemetry{EchoLinkTelemetry::Off=>"off",EchoLinkTelemetry::On=>"on",EchoLinkTelemetry::Follow=>"follow",EchoLinkTelemetry::Demand=>"demand"},
         "telemetry_dynamic":s.telemetry_dynamic,"transport":match s.transport{EchoLinkTransport::Direct=>"direct",EchoLinkTransport::Proxy=>"proxy"},
         "bind_address":s.bind_address.to_string(),"audio_port":s.audio_port,"allow":s.allow,"deny":s.deny})
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_command_settings_and_named_macro_keep_their_own_fields() {
+    use crate::fixture::station::{SITE, prepare};
+
+    let settings = json!({"maximum_digits": 24, "muting": false});
+    let actions = json!({"actions": [{"action": "pause", "timing": {"duration_ms": 200}}]});
+    let prepared = prepare(
+        &[],
+        &[
+            (SITE, Kind::Command, "", settings.clone()),
+            (SITE, Kind::Macro, "pause_once", actions.clone()),
+        ],
+    );
+    for (kind, expected) in [(Kind::Command, settings), (Kind::Macro, actions)] {
+        let binding = prepared
+            .runtime()
+            .registry
+            .bindings()
+            .find(|b| b.kind == kind)
+            .unwrap();
+        assert_eq!(
+            Value::Object(prepared.public.normalized(binding).unwrap()),
+            expected
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn device_aliases_must_agree_before_configuration_is_prepared() {
+    use crate::fixture::station::{SITE, try_prepare};
+
+    // Preparation reads character-device identities without opening either path.
+    let device = |name: &str, baud| json!({"type":"serial", "device":name, "baud":baud});
+    let mut settings = [
+        (SITE, Kind::Device, "primary", device("/dev/null", 9_600)),
+        (SITE, Kind::Device, "alias", device("/dev/./null", 19_200)),
+    ];
+    assert!(matches!(try_prepare(&[], &settings), Err(Fault::Conflict)));
+
+    settings[1].3 = device("/dev/./null", 9_600);
+    let accepted = try_prepare(&[], &settings).unwrap();
+    assert_eq!(accepted.runtime().devices.len(), 2);
 }

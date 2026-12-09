@@ -113,9 +113,7 @@ impl HostServicesOwner {
         Ok(())
     }
     pub(crate) fn install_asl(&mut self) -> Result<(), crate::runtime::RuntimeError> {
-        let access = self
-            .network_access()
-            .map_err(crate::runtime::RuntimeError::Provider)?;
+        let access = self.network_access();
         self.context.asl = Some(
             managed_asl::Frontend::start(access)
                 .map_err(|_| crate::runtime::RuntimeError::Start)?,
@@ -146,30 +144,22 @@ impl HostServicesOwner {
     /// Load only the ordinary IAX, resolver and jitter providers when the first explicit
     /// managed authority applies. A management-only process has no such dependency.
     pub fn managed_iax_client(&self) -> Result<IaxClient, crate::providers::ProviderError> {
-        Ok(self.network_access()?.open()?.client.clone())
+        Ok(self.network_access().open()?.client.clone())
     }
 
-    fn network_access(&self) -> Result<NetworkAccess, crate::providers::ProviderError> {
-        if self.context.ingress.is_some() != self.context.resolver.is_some() {
-            return Err(crate::providers::ProviderError::IncompleteDescriptor(
-                "librptadv_resolver_adapter.so.1",
-            ));
-        }
-        Ok(NetworkAccess {
+    fn network_access(&self) -> NetworkAccess {
+        // HostServicesOwner::new publishes a resolver and incumbent ingress together.
+        NetworkAccess {
             incumbent: self.context.ingress.clone(),
             selected: self.context.managed_network.clone(),
-        })
+        }
     }
 }
 
 impl NetworkAccess {
     fn open(&self) -> Result<&PeerIngress, crate::providers::ProviderError> {
         if let Some(ingress) = self.incumbent.as_deref() {
-            if ingress.executor.ordinary.is_none() {
-                return Err(crate::providers::ProviderError::IncompleteDescriptor(
-                    "librptadviax2.so.2",
-                ));
-            }
+            ingress.require_ordinary_playout()?;
             return Ok(ingress);
         }
         if let Some(network) = self.selected.get() {
@@ -194,11 +184,7 @@ impl NetworkAccess {
             jitter: retained.jitter_descriptor()?,
             client: retained.iax_client()?,
         };
-        if ingress.executor.ordinary.is_none() {
-            return Err(crate::providers::ProviderError::IncompleteDescriptor(
-                "librptadviax2.so.2",
-            ));
-        }
+        ingress.require_ordinary_playout()?;
         let resolver = directory::Resolver::new(retained.resolver_descriptor()?)?;
         let _ = self.selected.set(ManagedNetwork {
             resolver,
@@ -227,6 +213,15 @@ impl HostServicesOwner {
 }
 
 impl PeerIngress {
+    fn require_ordinary_playout(&self) -> Result<(), crate::providers::ProviderError> {
+        if self.executor.ordinary.is_none() {
+            return Err(crate::providers::ProviderError::IncompleteDescriptor(
+                "librptadviax2.so.2",
+            ));
+        }
+        Ok(())
+    }
+
     fn prepare_playout(
         &self,
         peer: &mut IaxPeer,
@@ -641,19 +636,21 @@ unsafe extern "C" fn peer_step_attach(
             };
             (peer.peer.raw_handle(), peer.peer.playout.is_none(), member)
         };
-        if needs_jitter && context.managed_network.get().is_some() && context.ingress.is_none() {
-            // The managed handoff must have applied the selected ordinary tuple first.
-            return -1;
-        }
-        if needs_jitter
-            && unsafe {
+        if needs_jitter {
+            // An ingress selected lazily has no incumbent. The managed handoff
+            // must have already applied that ordinary tuple before attaching.
+            if context.ingress.is_none() {
+                return -1;
+            }
+            if unsafe {
                 ingress
                     .executor
                     .configure_jitter(raw_peer, ptr::from_ref(ingress.jitter).cast())
             }
             .is_err()
-        {
-            return -1;
+            {
+                return -1;
+            }
         }
         match unsafe { ingress.executor.attach(raw_peer, step, step_context) } {
             Ok(token) => {
@@ -1127,20 +1124,7 @@ unsafe extern "C" fn peer_prepare_audio(
     flush: u32,
     result: *mut abi::rptadv_codec_encode_result_v1,
 ) -> i32 {
-    if let Some(HostPeer::Phone(call)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
-        return unsafe {
-            rptadv_private_phone_host::frontend::prepare_audio(
-                call,
-                pcm,
-                count,
-                output,
-                capacity,
-                flush,
-                result.cast(),
-            )
-        };
-    }
-    boundary(-1, || {
+    let buffers = || -> Option<(&[f32], &mut [u8])> {
         if result.is_null()
             || unsafe { ptr::addr_of!((*result).struct_size).read() }
                 < size_of::<abi::rptadv_codec_encode_result_v1>() as u32
@@ -1149,7 +1133,7 @@ unsafe extern "C" fn peer_prepare_audio(
             || (count != 0 && pcm.is_null())
             || (capacity != 0 && output.is_null())
         {
-            return -1;
+            return None;
         }
         let pcm = if count == 0 {
             &[]
@@ -1161,19 +1145,30 @@ unsafe extern "C" fn peer_prepare_audio(
         } else {
             unsafe { std::slice::from_raw_parts_mut(output, capacity) }
         };
-        match unsafe { peer.cast::<PeerHandle>().as_ref() } {
-            Some(HostPeer::Echo(peer)) => {
-                unsafe { peer.prepare_audio(pcm, output, flush, result.cast()) }
-                    .map_or(-1, |()| unsafe { (*result).status as i32 })
-            }
-            Some(HostPeer::Phone(_)) => -1,
-            Some(HostPeer::Iax(_)) => {
-                let peer = unsafe { iax_peer_mut(peer) }.unwrap();
-                peer.peer
-                    .prepare_audio(pcm, output, flush, unsafe { &mut *result })
-            }
-            None => -1,
-        }
+        Some((pcm, output))
+    };
+    boundary(-1, || match unsafe { peer.cast::<PeerHandle>().as_ref() } {
+        Some(HostPeer::Phone(call)) => unsafe {
+            rptadv_private_phone_host::frontend::prepare_audio(
+                call,
+                pcm,
+                count,
+                output,
+                capacity,
+                flush,
+                result.cast(),
+            )
+        },
+        Some(HostPeer::Echo(peer)) => buffers().map_or(-1, |(pcm, output)| {
+            unsafe { peer.prepare_audio(pcm, output, flush, result.cast()) }
+                .map_or(-1, |()| unsafe { (*result).status as i32 })
+        }),
+        Some(HostPeer::Iax(_)) => buffers().map_or(-1, |(pcm, output)| {
+            let peer = unsafe { iax_peer_mut(peer) }.unwrap();
+            peer.peer
+                .prepare_audio(pcm, output, flush, unsafe { &mut *result })
+        }),
+        None => -1,
     })
 }
 unsafe extern "C" fn peer_reset_encoder(_: *mut c_void, peer: *mut c_void) -> i32 {
@@ -1195,27 +1190,26 @@ unsafe extern "C" fn peer_send_prepared(
     frames: u32,
     timestamp: u32,
 ) -> i32 {
-    if let Some(HostPeer::Phone(_)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
-        return -1;
-    }
     boundary(-1, || {
         if count > isize::MAX as usize || (bytes.is_null() && count != 0) {
             return -1;
         }
-        let bytes = if count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(bytes, count) }
+        let payload = || -> &[u8] {
+            if count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(bytes, count) }
+            }
         };
         let result = match unsafe { peer.cast::<PeerHandle>().as_ref() } {
             Some(HostPeer::Echo(peer)) => {
-                unsafe { peer.send_prepared(bytes, frames, timestamp) }.map_err(|_| ())
+                unsafe { peer.send_prepared(payload(), frames, timestamp) }.map_err(|_| ())
             }
             Some(HostPeer::Phone(_)) => return -1,
             Some(HostPeer::Iax(_)) => unsafe { iax_peer_mut(peer) }
                 .unwrap()
                 .peer
-                .send_prepared(bytes, frames, timestamp)
+                .send_prepared(payload(), frames, timestamp)
                 .map_err(|_| ()),
             None => return -1,
         };
@@ -1795,6 +1789,74 @@ mod tests {
                 "librptadv_resolver_adapter.so.1"
             ))
         );
+    }
+
+    #[test]
+    fn managed_network_retains_its_provider_selection_and_rejects_an_incomplete_incumbent() {
+        use std::sync::Arc;
+
+        unsafe extern "C" fn idle_step(_: *mut c_void) -> i32 {
+            0
+        }
+
+        let owner = HostServicesOwner::new(None).unwrap();
+        owner.open_asl();
+        assert!(owner.context.selected_ingress().is_none());
+        let access = owner.network_access();
+        let selected = access.open().unwrap();
+        assert!(ptr::eq(selected, access.open().unwrap()));
+        assert!(ptr::eq(selected, owner.context.selected_ingress().unwrap()));
+        let table = owner.descriptor();
+        let peer = owner.peer_handle(
+            crate::iax::tests::peer_for_host_callback(0, false, false),
+            "1000",
+            "2000",
+        );
+        // SAFETY: the wrapper is live. An unprepared managed peer is rejected
+        // before its transport handle can be passed to the native executor.
+        let mut token = ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                super::peer_step_attach(
+                    table.context,
+                    peer,
+                    Some(idle_step),
+                    ptr::null_mut(),
+                    &mut token,
+                )
+            },
+            -1
+        );
+        assert!(token.is_null());
+        owner.destroy_peer(peer);
+        let network = access.selected.get().unwrap();
+        // SAFETY: access retains the ProviderSet until both local executors drop.
+        let providers = unsafe { &*ptr::from_ref(network._providers.as_ref()) };
+        let ingress = |executor| super::PeerIngress {
+            executor,
+            jitter: selected.jitter,
+            client: selected.client.clone(),
+        };
+        let incumbent = super::NetworkAccess {
+            incumbent: Some(Arc::new(ingress(providers.iax_executor().unwrap()))),
+            selected: Arc::clone(&access.selected),
+        };
+        assert!(ptr::eq(
+            incumbent.open().unwrap(),
+            incumbent.incumbent.as_deref().unwrap(),
+        ));
+        let mut incomplete = providers.iax_executor().unwrap();
+        incomplete.ordinary = None;
+        let incumbent = super::NetworkAccess {
+            incumbent: Some(Arc::new(ingress(incomplete))),
+            selected: Arc::clone(&access.selected),
+        };
+        assert!(matches!(
+            incumbent.open(),
+            Err(crate::providers::ProviderError::IncompleteDescriptor(
+                "librptadviax2.so.2"
+            ))
+        ));
     }
 
     #[test]

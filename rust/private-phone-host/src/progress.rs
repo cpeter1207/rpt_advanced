@@ -14,7 +14,6 @@ const PRIVATE_RESIDENCE_NS: u64 = 50_000_000;
 const MAX_FRAMES: usize = 9600; // 200 ms at the largest negotiated rate (48 kHz).
 
 struct Block {
-    born: u64,
     available: u64,
     pcm: Box<[f32]>,
     used: usize,
@@ -59,12 +58,12 @@ impl Progress {
         }
     }
 
-    fn admit(&self, born: u64, samples: &[f32]) {
+    fn admit(&self, born: u64, samples: &[f32], now: impl FnOnce() -> u64) {
         // The only caller supplies the nonempty extent checked by capture.
         if self.ended.load(Ordering::Acquire) {
             return;
         }
-        let now = crate::frontend::monotonic_ns();
+        let now = now();
         if now == 0 || born > now || samples.len() > MAX_FRAMES {
             return;
         }
@@ -86,7 +85,6 @@ impl Progress {
         }
         if samples.len() <= allowed {
             queue.push_back(Block {
-                born,
                 available: now,
                 pcm: samples.into(),
                 used: 0,
@@ -96,9 +94,15 @@ impl Progress {
 
     /// Only raw writes to the validated, separate caller-provided PCM output.
     pub(crate) unsafe fn copy(&self, pcm: *mut f32, capacity: usize) -> (u32, u32, usize, u32) {
+        // A terminal event can arrive before or during the provisional copy.
+        let completed = || {
+            self.ended
+                .load(Ordering::Acquire)
+                .then(|| (0, self.status.load(Ordering::Acquire), 0, 0))
+        };
         let status = self.status.load(Ordering::Acquire);
-        if self.ended.load(Ordering::Acquire) {
-            return (0, status, 0, 0);
+        if let Some(terminal) = completed() {
+            return terminal;
         }
         let ring = u32::from(
             self.ringing.load(Ordering::Acquire) && !self.original.load(Ordering::Acquire),
@@ -110,9 +114,9 @@ impl Progress {
             let now = crate::frontend::monotonic_ns();
             while copied < capacity {
                 let Some(block) = q.front_mut() else { break };
-                if block.born <= block.available
-                    && now >= block.available
-                    && now - block.available <= PRIVATE_RESIDENCE_NS
+                if now
+                    .checked_sub(block.available)
+                    .is_some_and(|age| age <= PRIVATE_RESIDENCE_NS)
                 {
                     let count = (block.pcm.len() - block.used).min(capacity - copied);
                     unsafe {
@@ -131,19 +135,18 @@ impl Progress {
                 q.pop_front();
             }
         }
-        if self.ended.load(Ordering::Acquire) {
-            return (0, self.status.load(Ordering::Acquire), 0, 0);
-        }
-        (
-            ring,
-            status,
-            copied,
-            if copied == 0 {
-                0
-            } else {
-                self.rate.load(Ordering::Acquire)
-            },
-        )
+        completed().unwrap_or_else(|| {
+            (
+                ring,
+                status,
+                copied,
+                if copied == 0 {
+                    0
+                } else {
+                    self.rate.load(Ordering::Acquire)
+                },
+            )
+        })
     }
 }
 
@@ -158,9 +161,11 @@ unsafe extern "C" fn capture(
     if concealed == 0 && !birth.is_null() && count != 0 {
         // This sink is used only by the selected serial Media owner during read_checked.
         let owner = unsafe { &*ctx.cast::<Progress>() };
-        owner.admit(unsafe { (*birth).born_ns }, unsafe {
-            std::slice::from_raw_parts(pcm, count)
-        });
+        owner.admit(
+            unsafe { (*birth).born_ns },
+            unsafe { std::slice::from_raw_parts(pcm, count) },
+            crate::frontend::monotonic_ns,
+        );
     }
     count
 }
@@ -179,7 +184,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delayed_original_keeps_source_birth_and_ages_from_decoded_availability() {
+    fn delayed_original_ages_from_decoded_availability() {
         let progress = Progress::default();
         let now = crate::frontend::monotonic_ns();
         let sink = progress.sink(8000, now);
@@ -194,7 +199,6 @@ mod tests {
         };
         let samples = [0.4, 0.2];
         unsafe { capture(sink.context, 0, samples.as_ptr(), samples.len(), 0, &birth) };
-        assert_eq!(progress.frames.lock().unwrap().front().unwrap().born, born);
         let mut out = [0.0];
         assert_eq!(
             unsafe { progress.copy(out.as_mut_ptr(), 1) },
@@ -274,19 +278,38 @@ mod tests {
             (1, 180, 0, 0)
         );
 
-        progress.admit(u64::MAX, &pcm);
-        progress.admit(now, &[0.25; MAX_FRAMES + 1]);
+        progress.admit(u64::MAX, &pcm, || now);
+        progress.admit(now, &[0.25; MAX_FRAMES + 1], || now);
+        progress.admit(now, &pcm, || 0);
         assert!(progress.frames.lock().unwrap().is_empty());
         {
             let held = progress.frames.lock().unwrap();
-            progress.admit(now, &pcm);
+            progress.admit(now, &pcm, || now);
             let mut out = [0.0];
             assert_eq!(unsafe { progress.copy(out.as_mut_ptr(), 1) }.2, 0);
             assert!(held.is_empty());
         }
 
-        progress.admit(now, &[1.0; 1600]);
-        progress.admit(now, &pcm);
+        // A partial consumer read frees that space for the next original block.
+        // The available frame budget is exactly full, so the older suffix stays first.
+        progress.admit(now, &pcm, || now);
+        let mut prefix = [0.0; 2];
+        assert_eq!(
+            unsafe { progress.copy(prefix.as_mut_ptr(), prefix.len()) },
+            (0, 180, 2, 8000)
+        );
+        assert_eq!(prefix, [0.25; 2]);
+        progress.admit(now, &[0.5; 802], || now);
+        let mut combined = [0.0; 1600];
+        assert_eq!(
+            unsafe { progress.copy(combined.as_mut_ptr(), combined.len()) },
+            (0, 180, 1600, 8000)
+        );
+        assert_eq!(&combined[..798], &[0.25; 798]);
+        assert_eq!(&combined[798..], &[0.5; 802]);
+
+        progress.admit(now, &[1.0; 1600], || now);
+        progress.admit(now, &pcm, || now);
         let mut out = [0.0; 2];
         assert_eq!(
             unsafe { progress.copy(out.as_mut_ptr(), 2) },
@@ -298,17 +321,18 @@ mod tests {
             assert_eq!(queue.len(), 1);
             let older = queue.front_mut().unwrap();
             older.available = now - PRIVATE_RESIDENCE_NS - 1;
-            older.born = older.available;
         }
-        progress.admit(now, &[0.5; 2]);
+        progress.admit(now, &[0.5; 2], || now);
         assert_eq!(
             unsafe { progress.copy(out.as_mut_ptr(), 2) },
             (0, 180, 2, 8000)
         );
         assert_eq!(out, [0.5; 2]);
-        progress.admit(now, &[1.0; 1601]);
+        progress.admit(now, &[1.0; 1601], || now);
         progress.observe(false, true, 486);
-        progress.admit(now, &pcm);
+        progress.admit(now, &pcm, || {
+            panic!("terminal media must not sample the clock")
+        });
         assert!(progress.frames.lock().unwrap().is_empty());
         assert_eq!(
             unsafe { progress.copy(out.as_mut_ptr(), 2) },

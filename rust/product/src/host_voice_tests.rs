@@ -17,6 +17,21 @@ use std::{
 
 const OWNER: &str = "d9b08a5d-d8e7-4dc7-a429-fc1cb9081180";
 
+thread_local! {
+    pub(super) static REFUSE_STORAGE_WORKERS: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+impl Host {
+    pub(crate) fn fixture_exchange_voice_store(
+        &mut self,
+        store: Option<Arc<VoiceStore>>,
+    ) -> Option<Arc<VoiceStore>> {
+        std::mem::replace(&mut self.voice.store, store)
+    }
+}
+
 fn keypad(host: &mut Host, source: &PhoneSource, now: &mut RuntimeClock, digits: &str) {
     for digit in digits.chars() {
         now.now_ms += 1;
@@ -54,15 +69,27 @@ fn until(host: &mut Host, now: &mut RuntimeClock, condition: impl Fn(&Host) -> b
 
 #[test]
 fn phone_ivr_keeps_drafts_private_marks_playback_and_publishes_announcements() {
-    exercise_phone_ivr(false);
+    exercise_phone_ivr(IvrCase::Publish);
 }
 
 #[test]
 fn phone_ivr_edits_only_port_announcements_and_preserves_audio_on_interval_change() {
-    exercise_phone_ivr(true);
+    exercise_phone_ivr(IvrCase::Edit);
 }
 
-fn exercise_phone_ivr(edit_existing: bool) {
+#[test]
+fn removing_a_port_cancels_an_admitted_rf_inbox_read() {
+    exercise_phone_ivr(IvrCase::RetirePort);
+}
+
+enum IvrCase {
+    Publish,
+    Edit,
+    RetirePort,
+}
+
+fn exercise_phone_ivr(case: IvrCase) {
+    let edit_existing = matches!(case, IvrCase::Edit);
     const MAX_MESSAGES: usize = 3;
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -206,6 +233,12 @@ fn exercise_phone_ivr(edit_existing: bool) {
                         "enabled":false,"content":"Site announcement"
                     }),
                 ),
+                (
+                    LOCAL,
+                    ResourceKind::Tail,
+                    "first",
+                    json!({"name":"First tail","enabled":false,"content":"Tail notice"}),
+                ),
             ]);
         }
         let configuration = station::prepare(&[(LOCAL, "1000", json!({}))], &rows);
@@ -235,17 +268,6 @@ fn exercise_phone_ivr(edit_existing: bool) {
             Err(RuntimeError::Unavailable)
         );
         let access = Arc::new(access);
-        host.install_voice_services(Arc::clone(&store), Some(Arc::clone(&access)));
-        let (published, announcements) = mpsc::channel();
-        host.install_voice_announcement_publisher(Arc::new(
-            move |owner, scope, member, minutes, audio| {
-                published
-                    .send((owner, scope, member, minutes, audio))
-                    .unwrap();
-                Ok(())
-            },
-        ));
-
         let (phone, state) = private_phone_peer_on(LOCAL);
         state.lock().unwrap().continuous_async = true;
         let source = host.phone_calls.admit(phone, now.now_ms).unwrap();
@@ -253,24 +275,108 @@ fn exercise_phone_ivr(edit_existing: bool) {
         host.phone_calls
             .start_transport(&source, &reply, &mut host.peer_io)
             .unwrap();
-        let profiles = &host.runtime.modular_configuration().unwrap().scopes[&scope].mailboxes;
-        let credentials = host.radio_preparation.credentials.as_ref().unwrap();
-        assert_eq!(
-            host.phone_calls
-                .authenticate_scoped(
-                    &source,
-                    &reply,
-                    profiles,
-                    |mailbox| credentials.get(mailbox.binding.id, CredentialSlot::Pin),
-                    ("100", "1234"),
-                    now.now_ms
-                )
-                .unwrap(),
-            PhoneLogin::Authenticated
-        );
+        if matches!(case, IvrCase::RetirePort) {
+            host.install_voice_services(Arc::clone(&store), Some(Arc::clone(&access)));
+            host.pump_voice(now);
+            assert_eq!(host.phone_reply(&source).as_ref(), Some(&reply));
+            assert!(!reply.phone_authenticated() && !reply.ended());
+            assert!(host.retire_phone(&source));
+
+            let rf = Source::Rf(LOCAL.into());
+            host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+            radio_keypad(&mut host, &mut now, "100#1234#1#");
+            assert!(matches!(host.voice.sessions[&rf].stage, Stage::Folders));
+            assert_eq!(host.voice.sessions[&rf].mailbox, Some(mailbox));
+
+            // Hold the accepted folder read until the configured port has been removed.
+            let (dispatch, queued) = mpsc::channel();
+            let worker = host.voice.worker.replace(dispatch).unwrap();
+            radio_keypad(&mut host, &mut now, "1#");
+            host.voice.worker = Some(worker);
+            let read = queued.try_recv().expect("submitted RF inbox read");
+            host.fixture_reload(station::prepare(&[], &[]), now)
+                .unwrap();
+            assert!(host.runtime.node(LOCAL).is_none());
+            let session = &host.voice.sessions[&rf];
+            assert!(!session.exact.is_current());
+            let Stage::Waiting(Permission::VoiceMessaging, result) = &session.stage else {
+                panic!("expected the retired port's queued inbox read");
+            };
+            read();
+            assert!(matches!(
+                result.try_recv(),
+                Ok(Err(voice_storage::Error::Unavailable))
+            ));
+            host.pump_voice(now);
+            assert!(!host.voice.sessions.contains_key(&rf));
+            assert!(store.list(mailbox, unix_ms()).unwrap().is_empty());
+            assert!(host.fixture_stop(now.now_ms));
+            return;
+        }
+        let authenticate = |host: &mut Host, source: &PhoneSource, reply: &PeerReply, now_ms| {
+            let profiles = &host.runtime.modular_configuration().unwrap().scopes[&scope].mailboxes;
+            let credentials = host.radio_preparation.credentials.as_ref().unwrap();
+            assert_eq!(
+                host.phone_calls
+                    .authenticate_scoped(
+                        source,
+                        reply,
+                        profiles,
+                        |mailbox| credentials.get(mailbox.binding.id, CredentialSlot::Pin),
+                        ("100", "1234"),
+                        now_ms
+                    )
+                    .unwrap(),
+                PhoneLogin::Authenticated
+            );
+        };
+        authenticate(&mut host, &source, &reply, now.now_ms);
+        let key = Source::Phone(source.clone());
+        assert!(!host.voice_after_phone_login(LOCAL, &reply, now).unwrap());
+        assert!(reply.phone_authenticated());
+        assert!(!host.voice.sessions.contains_key(&key));
+
+        if matches!(case, IvrCase::Publish) {
+            // An install with no successful worker must not publish a dead queue.
+            REFUSE_STORAGE_WORKERS.set(true);
+            host.install_voice_services(Arc::clone(&store), Some(Arc::clone(&access)));
+            assert!(host.voice.store.is_none());
+            assert!(host.voice.access.is_none());
+            assert!(host.voice.worker.is_none());
+            assert!(!host.voice_after_phone_login(LOCAL, &reply, now).unwrap());
+        }
+        host.install_voice_services(Arc::clone(&store), Some(Arc::clone(&access)));
+        assert!(host.voice_after_phone_login(LOCAL, &reply, now).unwrap());
+        assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
+        if edit_existing {
+            assert!(matches!(
+                host.main_voice_prompt(&host.voice.sessions[&key]),
+                Prompt::Menu {
+                    voice: true,
+                    announcement: false,
+                    phone: true
+                }
+            ));
+            keypad(&mut host, &source, &mut now, "4#");
+            assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
+        }
+        let (published, announcements) = mpsc::sync_channel(1);
+        let refused = Arc::new(AtomicBool::new(false));
+        let busy = Arc::clone(&refused);
+        host.install_voice_announcement_publisher(Arc::new(
+            move |owner, scope, member, minutes, audio| {
+                published
+                    .try_send((owner, scope, member, minutes, audio))
+                    .map_err(|error| {
+                        if matches!(error, mpsc::TrySendError::Full(_)) {
+                            busy.store(true, Ordering::Release);
+                        }
+                        voice_storage::Error::Unavailable
+                    })
+            },
+        ));
         host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
             .unwrap();
-        let key = Source::Phone(source.clone());
         if edit_existing {
             keypad(&mut host, &source, &mut now, "*88#");
             assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
@@ -295,6 +401,15 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert!(!reply.phone_media_allowed());
             host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
                 .unwrap();
+
+            // An overlong entry never executes, and its timeout permits a fresh command.
+            keypad(&mut host, &source, &mut now, &"0".repeat(64));
+            assert!(host.voice.sessions[&key].digits.symbols().is_empty());
+            now.now_ms += timeout;
+            host.pump_voice(now);
+            let session = &host.voice.sessions[&key];
+            assert!(matches!(session.stage, Stage::Menu));
+            assert!(!session.digits.expired(now.now_ms));
 
             // The periodic service turn must also execute an expired Exit
             // when the caller does not send another digit.
@@ -511,17 +626,17 @@ fn exercise_phone_ivr(edit_existing: bool) {
         ));
         keypad(&mut host, &source, &mut now, "4#1#");
         if edit_existing {
-            let choices: Vec<_> = host
-                .voice_announcements(port)
-                .map(|(id, name)| (id, name.to_owned()))
-                .collect();
-            assert_eq!(
-                choices.len(),
-                2,
-                "site-only announcements are outside this port's menu"
-            );
-            let first = choices[0].0;
-            let second = choices[1].0;
+            let media = &host.runtime.modular_configuration().unwrap().scopes[&scope].media;
+            let first = media.members[&(ResourceKind::Announcement, "first".into())]
+                .0
+                .id;
+            let second = media.members[&(ResourceKind::Announcement, "second".into())]
+                .0
+                .id;
+            let tail = media.members[&(ResourceKind::Tail, "first".into())].0.id;
+            assert_ne!(tail, first);
+            let choices: Vec<_> = host.voice_announcements(port).collect();
+            assert_eq!(choices, [(first, "First notice"), (second, "second")]);
             assert!(matches!(
                 host.voice.sessions[&key].stage,
                 Stage::AnnouncementChoice(0)
@@ -534,6 +649,11 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert!(matches!(
                 announcements.try_recv(),
                 Err(mpsc::TryRecvError::Empty)
+            ));
+            keypad(&mut host, &source, &mut now, "9#");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Announcement
             ));
             keypad(&mut host, &source, &mut now, "1#1#1#");
             assert!(matches!(
@@ -559,11 +679,31 @@ fn exercise_phone_ivr(edit_existing: bool) {
 
             keypad(&mut host, &source, &mut now, "4#1#1#3#7#");
             until(&mut host, &mut now, ready);
+            keypad(&mut host, &source, &mut now, "9#");
+            assert!(ready(&host), "an unassigned entry leaves recording active");
             capture(&mut host, &mut now, 0.4, 1);
+            keypad(&mut host, &source, &mut now, "9#");
+            assert!(review(&host));
+            assert!(matches!(
+                announcements.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
             keypad(&mut host, &source, &mut now, "3#");
             until(&mut host, &mut now, |host| {
                 matches!(host.voice.sessions[&key].stage, Stage::Menu)
             });
+            // Leave the accepted replacement outstanding while the caller records a new notice.
+            keypad(&mut host, &source, &mut now, "4#0#19#");
+            until(&mut host, &mut now, ready);
+            capture(&mut host, &mut now, 0.25, 1);
+            keypad(&mut host, &source, &mut now, "3#");
+            until(&mut host, &mut now, |host| {
+                matches!(host.voice.sessions[&key].stage, Stage::Menu)
+                    && refused.load(Ordering::Acquire)
+            });
+            let unavailable = host.voice.sessions[&key].prompt.clone().unwrap();
+            until(&mut host, &mut now, |_| unavailable.played());
+            assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
             let (owner, target, member, minutes, audio) = announcements.try_recv().unwrap();
             assert_eq!(owner.to_string(), OWNER);
             assert_eq!((target, member, minutes), (scope, Some(second), 7));
@@ -601,6 +741,34 @@ fn exercise_phone_ivr(edit_existing: bool) {
                 announcements.try_recv(),
                 Err(mpsc::TryRecvError::Empty)
             ));
+
+            // Over-level provider PCM must not become a stored announcement.
+            keypad(&mut host, &source, &mut now, "0#16#");
+            until(&mut host, &mut now, ready);
+            capture(&mut host, &mut now, 1.25, 1);
+            let Stage::Review(draft) = &host.voice.sessions[&key].stage else {
+                panic!("expected the captured announcement");
+            };
+            assert!(
+                draft
+                    .audio
+                    .samples()
+                    .iter()
+                    .any(|sample| sample.abs() > 1.0)
+            );
+            keypad(&mut host, &source, &mut now, "3#");
+            until(&mut host, &mut now, |host| {
+                host.voice.sessions[&key].followup.is_some()
+                    && matches!(host.voice.sessions[&key].stage, Stage::Menu)
+            });
+            let unavailable = host.voice.sessions[&key].prompt.clone().unwrap();
+            until(&mut host, &mut now, |_| unavailable.played());
+            assert!(matches!(
+                announcements.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
+            keypad(&mut host, &source, &mut now, "4#");
         }
         keypad(&mut host, &source, &mut now, "0#15#");
         until(&mut host, &mut now, ready);
@@ -631,9 +799,15 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert!(prompt.pending(), "the RF login prompt is still queued");
         assert!(host.voice.sessions.contains_key(&rf));
 
-        // Deliver the RF player's successful completion at the controlled clock.
-        prompt.complete();
+        // Finished and interrupted login prompts both start the idle interval on this turn.
+        if edit_existing {
+            prompt.cancel();
+        } else {
+            prompt.complete();
+        }
         host.pump_voice(now);
+        assert_eq!(prompt.played(), !edit_existing);
+        assert!(host.voice.sessions[&rf].prompt.is_none());
         now.now_ms += idle_ms - 1;
         host.pump_voice(now);
         assert!(host.voice.sessions.contains_key(&rf));
@@ -641,6 +815,19 @@ fn exercise_phone_ivr(edit_existing: bool) {
         host.pump_voice(now);
         assert!(!host.voice.sessions.contains_key(&rf));
         assert!(host.voice.sessions.contains_key(&key));
+
+        if edit_existing {
+            host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+            radio_keypad(&mut host, &mut now, &"0".repeat(33));
+            assert_eq!(host.voice.sessions[&rf].digits.symbols().len(), 33);
+            radio_keypad(&mut host, &mut now, "#");
+            let session = &host.voice.sessions[&rf];
+            assert!(matches!(session.stage, Stage::Login));
+            assert_eq!(session.failures, 0);
+            assert!(session.mailbox.is_none());
+            assert!(session.digits.symbols().is_empty());
+            host.voice_mode(LOCAL, None, true, now.now_ms).unwrap();
+        }
 
         assert!(!host.private_voice_rf_digit(LOCAL, DigitEvent::Lost, now));
         host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
@@ -702,6 +889,26 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert!(matches!(host.voice.sessions[&rf].stage, Stage::Menu));
         assert!(!reply.phone_media_allowed());
         assert!(host.phone_calls.pending_radio_attachments().is_empty());
+        if !edit_existing {
+            // A cancelled recording instruction must never arm RF capture.
+            let before = store.list(mailbox, unix_ms()).unwrap();
+            radio_keypad(&mut host, &mut now, "2#100#");
+            let session = &host.voice.sessions[&rf];
+            assert!(matches!(
+                session.stage,
+                Stage::Record { started: false, .. }
+            ));
+            let instruction = session.prompt.clone().unwrap();
+            assert!(instruction.pending());
+            instruction.cancel();
+            host.pump_voice(now);
+            assert!(!instruction.played());
+            assert!(!host.voice.sessions.contains_key(&rf));
+            assert!(host.voice.sessions.contains_key(&key));
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), before);
+            host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+            radio_keypad(&mut host, &mut now, "100#1234#");
+        }
         radio_keypad(&mut host, &mut now, "2#100#");
         let recording = |host: &Host| {
             matches!(
@@ -728,6 +935,29 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert!(matches!(host.voice.sessions[&rf].stage, Stage::Destination));
         assert_eq!(store.list(mailbox, unix_ms()).unwrap(), before_back);
         assert!(!reply.phone_media_allowed());
+
+        if !edit_existing {
+            radio_keypad(&mut host, &mut now, "100#");
+            until(&mut host, &mut now, recording);
+            crate::fixture::REVIEW_CARRIER.store(true, Ordering::Release);
+            until(&mut host, &mut now, captured);
+
+            // Leave the control owner idle while the RF callbacks fill all 256 capture spans.
+            let start = crate::fixture::REVIEW_CALLBACKS.load(Ordering::Acquire);
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while crate::fixture::REVIEW_CALLBACKS.load(Ordering::Acquire) - start < 257 {
+                assert!(Instant::now() < deadline, "fixture RF callbacks stalled");
+                thread::sleep(Duration::from_millis(1));
+            }
+            host.pump_voice(now);
+            crate::fixture::REVIEW_CARRIER.store(false, Ordering::Release);
+            let session = &host.voice.sessions[&rf];
+            assert!(matches!(session.stage, Stage::Menu));
+            let unavailable = session.prompt.clone().unwrap();
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), before_back);
+            until(&mut host, &mut now, |_| unavailable.played());
+            radio_keypad(&mut host, &mut now, "2#");
+        }
 
         radio_keypad(&mut host, &mut now, "100#");
         until(&mut host, &mut now, recording);
@@ -773,15 +1003,40 @@ fn exercise_phone_ivr(edit_existing: bool) {
         until(&mut host, &mut now, inbox);
         let session = &host.voice.sessions[&key];
         assert_eq!(session.inbox.len(), 2);
-        let skipped = session.inbox[0].id;
-        let next = session.inbox[1].id;
-        keypad(&mut host, &source, &mut now, "2#");
-        let session = &host.voice.sessions[&key];
-        assert_eq!(session.index, 1);
-        let removed = session.inbox[session.index].id;
-        assert_eq!(removed, next);
-        assert_ne!(removed, skipped);
-        assert_eq!(store.list(mailbox, unix_ms()).unwrap(), full);
+        let first = session.inbox[0].id;
+        let second = session.inbox[1].id;
+        let (removed, remaining) = if edit_existing {
+            // Hold the synthetic egress callback before it can finish this short clip.
+            let egress = state.lock().unwrap();
+            keypad(&mut host, &source, &mut now, "1#");
+            until(&mut host, &mut now, |host| {
+                host.voice.sessions[&key].playing.is_some()
+            });
+            let (id, playback) = host.voice.sessions[&key].playing.as_ref().unwrap();
+            assert_eq!(*id, first);
+            assert!(playback.pending());
+            playback.cancel();
+            drop(egress);
+
+            now.now_ms += 1;
+            host.pump_voice(now);
+            let session = &host.voice.sessions[&key];
+            assert!(matches!(session.stage, Stage::Inbox));
+            assert!(session.playing.is_none());
+            assert_eq!(session.inactive_since, now.now_ms);
+            assert_eq!(session.inbox[session.index].id, first);
+            assert!(session.inbox[session.index].unread);
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), full);
+            (first, second)
+        } else {
+            keypad(&mut host, &source, &mut now, "2#");
+            let session = &host.voice.sessions[&key];
+            assert_eq!(session.index, 1);
+            assert_eq!(session.inbox[session.index].id, second);
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), full);
+            (second, first)
+        };
+        assert_ne!(removed, remaining);
         keypad(&mut host, &source, &mut now, "4#");
         until(&mut host, &mut now, inbox);
         let retained: Vec<_> = full
@@ -791,8 +1046,8 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert_eq!(store.list(mailbox, unix_ms()).unwrap(), retained);
         let session = &host.voice.sessions[&key];
         assert_eq!(session.inbox.len(), 1);
-        assert_eq!(session.index, session.inbox.len());
-        assert_eq!(session.inbox[0].id, skipped);
+        assert_eq!(session.index, usize::from(!edit_existing));
+        assert_eq!(session.inbox[0].id, remaining);
         assert!(session.inbox[0].unread);
 
         keypad(&mut host, &source, &mut now, "*0#*0#2#100#");
@@ -813,9 +1068,46 @@ fn exercise_phone_ivr(edit_existing: bool) {
         assert!(!reply.phone_media_allowed());
 
         if !edit_existing {
+            // A storage worker can leave after accepting the folder read but before
+            // returning its result. The caller can retry without losing this call.
+            let (dispatch, queued) = mpsc::channel();
+            let pool = host.voice.worker.replace(dispatch).unwrap();
+            keypad(&mut host, &source, &mut now, "1#1#");
+            let folder_read = queued.try_recv().expect("submitted folder read");
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Waiting(_, _)
+            ));
+            keypad(&mut host, &source, &mut now, "4#");
+            assert!(matches!(queued.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            host.voice.worker = Some(pool);
+            drop(folder_read);
+            host.pump_voice(now);
+            let session = &host.voice.sessions[&key];
+            assert!(matches!(session.stage, Stage::Menu));
+            assert!(session.playing.is_none() && session.followup.is_some());
+            let unavailable = session.prompt.clone().unwrap();
+            until(&mut host, &mut now, |host| {
+                unavailable.played() && host.voice.sessions[&key].followup.is_none()
+            });
+            assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+
             keypad(&mut host, &source, &mut now, "1#1#");
             until(&mut host, &mut now, inbox);
             let session = &host.voice.sessions[&key];
+            assert_eq!(
+                session
+                    .inbox
+                    .iter()
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>(),
+                final_inbox
+                    .iter()
+                    .filter(|entry| !entry.saved)
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>()
+            );
             let stale = session.inbox[session.index].id;
             keypad(&mut host, &source, &mut now, "9#");
             let session = &host.voice.sessions[&key];
@@ -823,6 +1115,45 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert_eq!(session.inbox[session.index].id, stale);
             assert!(session.playing.is_none());
 
+            // Schedule a real deletion, but hold its dispatch until the account change arrives.
+            let (dispatch, queued) = mpsc::channel();
+            let pool = host.voice.worker.replace(dispatch).unwrap();
+            keypad(&mut host, &source, &mut now, "4#");
+            host.voice.worker = Some(pool);
+            let delete_message = queued.try_recv().unwrap();
+            assert!(matches!(
+                host.voice.sessions[&key].stage,
+                Stage::Waiting(Permission::VoiceMessaging, _)
+            ));
+            access
+                .fixture_policy_edit(json!([{"permission":"announcement_management"}]))
+                .unwrap();
+            delete_message();
+            let waiter = &host.voice.sessions[&key];
+            let Stage::Waiting(_, result) = &waiter.stage else {
+                unreachable!()
+            };
+            assert!(matches!(
+                result.try_recv(),
+                Ok(Err(voice_storage::Error::Unavailable))
+            ));
+            host.pump_voice(now);
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+
+            access
+                .fixture_policy_edit(json!([
+                    {"permission":"voice_messaging"},
+                    {"permission":"announcement_management"}
+                ]))
+                .unwrap();
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+            keypad(&mut host, &source, &mut now, "1#1#");
+            until(&mut host, &mut now, inbox);
+            let session = &host.voice.sessions[&key];
+            assert_eq!(session.inbox[session.index].id, stale);
             // The same mailbox can change through another reader while the phone retains a list.
             store.delete(mailbox, stale, unix_ms()).unwrap();
             final_inbox.retain(|entry| entry.id != stale);
@@ -850,10 +1181,95 @@ fn exercise_phone_ivr(edit_existing: bool) {
             final_inbox.retain(|entry| entry.id != first);
             assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
             assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
+            assert!(session.playing.is_none());
+            let recorded = store.audio(mailbox, next, unix_ms()).unwrap();
+
+            // Revoking inbox access while an unread message is selected retires the IVR.
+            access
+                .fixture_policy_edit(json!([{"permission":"announcement_management"}]))
+                .unwrap();
+            host.pump_voice(now);
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(reply.phone_authenticated() && !reply.ended() && !reply.phone_media_allowed());
+            host.voice_mode(LOCAL, Some(&reply), false, now.now_ms)
+                .unwrap();
+            keypad(&mut host, &source, &mut now, "1#");
+            let denied = &host.voice.sessions[&key];
+            assert!(matches!(denied.stage, Stage::Menu));
+            assert!(denied.playing.is_none());
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+            assert_eq!(store.audio(mailbox, next, unix_ms()).unwrap(), recorded);
+
+            access
+                .fixture_policy_edit(json!([
+                    {"permission":"voice_messaging"},
+                    {"permission":"announcement_management"}
+                ]))
+                .unwrap();
+            host.pump_voice(now);
+            keypad(&mut host, &source, &mut now, "1#1#");
+            until(&mut host, &mut now, inbox);
+            let restored = &host.voice.sessions[&key];
+            assert_eq!(restored.inbox[restored.index].id, next);
+            assert!(restored.inbox[restored.index].unread);
             keypad(&mut host, &source, &mut now, "*0#*0#");
             assert!(matches!(host.voice.sessions[&key].stage, Stage::Menu));
         }
 
+        if edit_existing {
+            // The final key can arrive after a role edit and before the next reconciliation turn.
+            for (open, choice, retained) in [
+                ("1#1#", "1#", "announcement_management"),
+                ("2#", "100#", "announcement_management"),
+                ("4#", "1#", "voice_messaging"),
+                ("2#100#", "3#", "announcement_management"),
+            ] {
+                keypad(&mut host, &source, &mut now, open);
+                if open == "1#1#" {
+                    until(&mut host, &mut now, inbox);
+                } else if open == "2#100#" {
+                    until(&mut host, &mut now, ready);
+                    // Removing announcement management leaves this voicemail recording active.
+                    access
+                        .fixture_policy_edit(json!([{"permission":"voice_messaging"}]))
+                        .unwrap();
+                    host.pump_voice(now);
+                    assert!(ready(&host));
+                    assert_eq!(
+                        host.voice.sessions[&key].authority_revision,
+                        access.authority_revision()
+                    );
+                    capture(&mut host, &mut now, 0.25, final_inbox.len());
+                }
+                assert!(matches!(
+                    (open, &host.voice.sessions[&key].stage),
+                    ("1#1#", Stage::Inbox)
+                        | ("2#", Stage::Destination)
+                        | ("4#", Stage::Announcement)
+                        | ("2#100#", Stage::Review(_))
+                ));
+                access
+                    .fixture_policy_edit(json!([{"permission":retained}]))
+                    .unwrap();
+                keypad(&mut host, &source, &mut now, choice);
+                let session = &host.voice.sessions[&key];
+                assert!(matches!(session.stage, Stage::Menu), "{open} {choice}");
+                assert!(session.playing.is_none() && session.followup.is_some());
+                assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
+                assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+                assert!(matches!(
+                    announcements.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                access
+                    .fixture_policy_edit(json!([
+                        {"permission":"voice_messaging"},
+                        {"permission":"announcement_management"}
+                    ]))
+                    .unwrap();
+                host.pump_voice(now);
+            }
+        }
         keypad(&mut host, &source, &mut now, "2#100#");
         until(&mut host, &mut now, ready);
         capture(&mut host, &mut now, 0.25, final_inbox.len());
@@ -941,13 +1357,297 @@ fn exercise_phone_ivr(edit_existing: bool) {
             assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
             host.voice_mode(LOCAL, None, true, now.now_ms).unwrap();
         } else {
+            // Leave room for this submission so the mailbox limit cannot mask a late deposit.
+            let removed = final_inbox.pop().unwrap();
+            store.delete(mailbox, removed.id, unix_ms()).unwrap();
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+
+            let (dispatch, queued) = mpsc::channel();
+            let worker = host.voice.worker.replace(dispatch).unwrap();
+            keypad(&mut host, &source, &mut now, "3#");
+            host.voice.worker = Some(worker);
+            let deposit = queued.try_recv().expect("submitted recording job");
+            let session = &host.voice.sessions[&key];
+            let Stage::Waiting(Permission::VoiceMessaging, result) = &session.stage else {
+                panic!("expected a pending mailbox deposit");
+            };
+
+            state.lock().unwrap().source_closed = true;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !reply.ended() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the provider did not close the call"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(session.exact.is_current());
+            deposit();
+            assert!(matches!(
+                result.try_recv(),
+                Ok(Err(voice_storage::Error::Unavailable))
+            ));
+            host.pump_voice(now);
+            assert!(!host.voice.sessions.contains_key(&key));
+            assert!(host.voice.sessions.contains_key(&rf));
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
             assert!(host.retire_phone(&source));
         }
         assert!(!host.voice.sessions.contains_key(&key));
         assert!(!prompt.pending());
         assert_eq!(store.list(mailbox, unix_ms()).unwrap(), final_inbox);
+
+        if edit_existing {
+            let (peer, _state) = crate::link::session::tests::private_phone_peer_with_call(
+                LOCAL,
+                b"00000000000000000000000000000042",
+                42,
+            );
+            let caller = host.phone_calls.admit(peer, now.now_ms).unwrap();
+            let target = host.phone_reply(&caller).unwrap();
+            let mut egress = host
+                .phone_calls
+                .fixture_reply_queue(&caller, &target)
+                .unwrap();
+            authenticate(&mut host, &caller, &target, now.now_ms);
+            let session = Source::Phone(caller.clone());
+
+            // Model a paused private egress consumer while a real mailbox operation finishes.
+            // Listing changes nothing, a successful deletion stays committed, and a second
+            // viewer can remove the clip before playback starts.
+            for choice in [None, Some("4#"), Some("1#")] {
+                host.voice_mode(LOCAL, Some(&target), false, now.now_ms)
+                    .unwrap();
+                let seeded = choice.map(|_| {
+                    store
+                        .deposit(mailbox, mailbox, 8_000, &[0.25; 800], unix_ms())
+                        .unwrap()
+                });
+                let mut expected = store.list(mailbox, unix_ms()).unwrap();
+                keypad(&mut host, &caller, &mut now, "1#1#");
+                if let Some((digits, seeded)) = choice.zip(seeded) {
+                    until(&mut host, &mut now, |h| {
+                        matches!(h.voice.sessions[&session].stage, Stage::Inbox)
+                    });
+                    let index = host.voice.sessions[&session]
+                        .inbox
+                        .iter()
+                        .position(|item| item.id == seeded.id)
+                        .unwrap();
+                    for _ in 0..index {
+                        keypad(&mut host, &caller, &mut now, "2#");
+                    }
+                    let menu = &host.voice.sessions[&session];
+                    let id = menu.inbox[menu.index].id;
+                    assert_eq!(id, seeded.id);
+                    if digits == "1#" {
+                        store.delete(mailbox, id, unix_ms()).unwrap();
+                    }
+                    keypad(&mut host, &caller, &mut now, digits);
+                    expected.retain(|item| item.id != id);
+                }
+                assert!(matches!(
+                    host.voice.sessions[&session].stage,
+                    Stage::Waiting(..)
+                ));
+
+                let notice = || Box::new(Clip(vec![0.25; 240].into_iter()));
+                for _ in 0..16 {
+                    if host
+                        .phone_calls
+                        .queue_reply(&caller, &target, notice())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                assert!(matches!(
+                    host.phone_calls.queue_reply(&caller, &target, notice()),
+                    Err(crate::Error::Allocation)
+                ));
+                until(&mut host, &mut now, |h| {
+                    !h.voice.sessions.contains_key(&session)
+                });
+                assert!(target.phone_authenticated() && !target.ended());
+                assert!(!target.phone_media_allowed());
+                assert_eq!(store.list(mailbox, unix_ms()).unwrap(), expected);
+                assert!(egress.pop().is_some());
+                while egress.pop().is_some() {}
+            }
+            host.voice_mode(LOCAL, Some(&target), false, now.now_ms)
+                .unwrap();
+            assert!(matches!(host.voice.sessions[&session].stage, Stage::Menu));
+            assert!(host.retire_phone(&caller));
+
+            // The port can be removed while its RF operator is listening to mail.
+            let seeded = store
+                .deposit(mailbox, mailbox, 8_000, &[0.25; 960], unix_ms())
+                .unwrap();
+            let before = store.list(mailbox, unix_ms()).unwrap();
+            host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+            radio_keypad(&mut host, &mut now, "100#1234#1#1#");
+            until(&mut host, &mut now, |host| {
+                matches!(host.voice.sessions[&rf].stage, Stage::Inbox)
+            });
+            let index = host.voice.sessions[&rf]
+                .inbox
+                .iter()
+                .position(|item| item.id == seeded.id)
+                .unwrap();
+            for _ in 0..index {
+                radio_keypad(&mut host, &mut now, "2#");
+            }
+            radio_keypad(&mut host, &mut now, "1#");
+            until(&mut host, &mut now, |host| {
+                host.voice.sessions[&rf]
+                    .playing
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == seeded.id)
+            });
+            host.fixture_reload(station::prepare(&[], &[]), now)
+                .unwrap();
+            assert!(host.runtime.node(LOCAL).is_none());
+            let late_digit = DigitEvent::Digit {
+                digit: '2',
+                now_ms: now.now_ms,
+            };
+            assert!(host.private_voice_rf_digit(LOCAL, late_digit, now));
+            assert!(!host.voice.sessions.contains_key(&rf));
+            assert!(!host.private_voice_rf_digit(
+                LOCAL,
+                DigitEvent::Unkey { now_ms: now.now_ms },
+                now
+            ));
+            assert_eq!(store.list(mailbox, unix_ms()).unwrap(), before);
+        }
         assert!(host.fixture_stop(now.now_ms));
     });
     drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn rf_mailbox_login_refused_by_full_telemetry_leaves_keypad_free_for_retry() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let directory = std::env::temp_dir().join(format!(
+        "rpt-rf-voice-busy-{}",
+        rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+    ));
+    let store = VoiceStore::open(directory.clone(), voice_storage::Limits::default()).unwrap();
+    let config = station::prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
+            (
+                LOCAL,
+                ResourceKind::Command,
+                "",
+                json!({"mappings":{"exit_voice_menu":{"command":"B"}}}),
+            ),
+            (
+                LOCAL,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+            ),
+        ],
+    );
+    let mut now = clock();
+    let mut host = Host::fixture_start(
+        config,
+        preparer(Arc::<SpeechFixture>::default()),
+        services(),
+        Instant::now(),
+        now,
+    )
+    .unwrap();
+    host.install_voice_services(Arc::new(store), None);
+    let lease = Arc::clone(&host.leases[0].1);
+    until(&mut host, &mut now, |_| lease.lock().unwrap().quiesce());
+    let mut owners = lease.lock().unwrap().owners.take().unwrap();
+
+    for _ in 0..4 {
+        host.runtime
+            .queue_rf_voice(
+                LOCAL,
+                Box::new(Clip(vec![0.25; 240].into_iter())),
+                Some("Earlier notice"),
+            )
+            .unwrap();
+    }
+    let rf = Source::Rf(LOCAL.into());
+    assert_eq!(
+        host.voice_mode(LOCAL, None, false, now.now_ms),
+        Err(RuntimeError::Busy)
+    );
+    assert!(!host.voice.sessions.contains_key(&rf));
+    assert!(!host.private_voice_rf_digit(
+        LOCAL,
+        DigitEvent::Digit {
+            digit: '1',
+            now_ms: now.now_ms
+        },
+        now
+    ));
+
+    for _ in 0..4 {
+        owners
+            .1
+            .acquire()
+            .unwrap()
+            .state()
+            .controller
+            .process_audio(false, false, &[], &mut [0.0; 12_480]);
+    }
+    let (events, lost, _) = host
+        .runtime
+        .node(LOCAL)
+        .unwrap()
+        .drain_telemetry_observations();
+    assert!(!lost);
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |event| event.phase == rpt_advanced_core::controller::TelemetryPhase::Started
+                    && event.display_text() == Some("Earlier notice")
+            )
+            .count(),
+        4
+    );
+    host.voice_mode(LOCAL, None, false, now.now_ms).unwrap();
+    let login = &host.voice.sessions[&rf];
+    assert!(matches!(login.stage, Stage::Login));
+    assert!(login.mailbox.is_none());
+    assert!(login.prompt.as_ref().unwrap().pending());
+    let pending_prompt = login.prompt.as_ref().unwrap().clone();
+    let scope = ResourceScope::Port(login.port);
+    let digit_timeout = host.runtime.modular_configuration().unwrap().scopes[&scope]
+        .commands
+        .language
+        .inactivity_timeout_ms;
+
+    // Keep the receiver keyed. Its decoded exit command completes at the digit deadline.
+    crate::host::tests::receive_rf_digits(&mut owners, "B", now.now_ms);
+    host.pump(now).unwrap();
+    assert_eq!(host.voice.sessions[&rf].digits.symbols(), "B");
+    now.now_ms += digit_timeout - 1;
+    host.pump(now).unwrap();
+    assert!(host.voice.sessions.contains_key(&rf));
+    now.now_ms += 1;
+    host.pump(now).unwrap();
+    assert!(!host.voice.sessions.contains_key(&rf));
+    assert!(!pending_prompt.pending());
+    assert!(!pending_prompt.played());
+    lease.lock().unwrap().owners = Some(owners);
+    assert!(host.fixture_stop(now.now_ms));
+    drop(host);
     std::fs::remove_dir_all(directory).unwrap();
 }

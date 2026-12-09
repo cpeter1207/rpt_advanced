@@ -54,21 +54,30 @@ impl Outbound {
             .services
             .originate_asl(&account.identity(), remote, proof.endpoint, current)
             .map_err(|_| RuntimeError::Rejected)?;
-        if peer.identity().protocol() != ProtocolId::AllStarLink
-            || peer.local() != account.wire.to_string()
-            || peer.identity().wire_identity() != remote
-            || (engine
-                .services
-                .asl_provider()
-                .map_err(|_| RuntimeError::Rejected)?
-                .media_kind
-                == 1)
-                != peer.async_owner().is_some()
-        {
-            return Err(RuntimeError::Rejected);
-        }
+        check_peer(&engine.services, &account, remote, &peer)?;
         Ok((peer, proof))
     }
+}
+
+fn check_peer(
+    services: &HostServices,
+    account: &Account,
+    remote: &str,
+    peer: &crate::services::PeerIo,
+) -> Result<(), RuntimeError> {
+    if peer.identity().protocol() != ProtocolId::AllStarLink
+        || peer.local() != account.wire.to_string()
+        || peer.identity().wire_identity() != remote
+        || (services
+            .asl_provider()
+            .map_err(|_| RuntimeError::Rejected)?
+            .media_kind
+            == 1)
+            != peer.async_owner().is_some()
+    {
+        return Err(RuntimeError::Rejected);
+    }
+    Ok(())
 }
 
 pub(crate) static ADMISSION: abi::rptadv_asl_admission_v1 = abi::rptadv_asl_admission_v1 {
@@ -171,19 +180,7 @@ unsafe extern "C" fn complete(proof: *mut c_void, peer: *mut c_void) -> i32 {
         let engine = Arc::clone(&proof.call.0);
         let io = unsafe { engine.services.peer(peer) }.map_err(|_| RuntimeError::Rejected)?;
         consumed.set(true);
-        if io.identity().protocol() != ProtocolId::AllStarLink
-            || io.local() != proof.account.wire.to_string()
-            || io.identity().wire_identity() != proof.remote
-            || (engine
-                .services
-                .asl_provider()
-                .map_err(|_| RuntimeError::Rejected)?
-                .media_kind
-                == 1)
-                != io.async_owner().is_some()
-        {
-            return Err(RuntimeError::Rejected);
-        }
+        check_peer(&engine.services, &proof.account, &proof.remote, &io)?;
         let clock = engine.clock();
         engine.run_inner(true, move |host| {
             proof.check(host)?;
@@ -194,5 +191,61 @@ unsafe extern "C" fn complete(proof: *mut c_void, peer: *mut c_void) -> i32 {
         Ok(Ok(())) => 0,
         _ if consumed.get() => -1,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_admission_leaves_no_proof_for_incomplete_provider_input() {
+        let identity = abi::rptadv_asl_identity_v1 {
+            station_uuid: [0; 16],
+            account_uuid: [0; 16],
+            wire: 1000,
+            generation: 1,
+            udp_port: 4569,
+            reserved: 0,
+        };
+        let id = ptr::from_ref(&identity);
+        let unaligned = id.cast::<u8>().wrapping_add(1).cast();
+        let span = |bytes: &[u8]| abi::rptadv_peer_bytes_v1 {
+            data: bytes.as_ptr(),
+            length: bytes.len(),
+        };
+        let remote = span(b"2000");
+        let source = span(b"192.0.2.10");
+        let long_address = [b'0'; 64];
+        let invalid_utf8 = [0xff];
+        let no_bytes = abi::rptadv_peer_bytes_v1 {
+            data: ptr::null(),
+            length: 4,
+        };
+
+        // These calls end at the input checks, before any directory owner is needed.
+        assert_eq!(
+            unsafe { authorize(id, remote, source, ptr::null_mut()) },
+            -1
+        );
+        for (candidate, number, address) in [
+            (ptr::null(), remote, source),
+            (unaligned, remote, source),
+            (id, remote, span(b"")),
+            (id, remote, span(&long_address)),
+            (id, no_bytes, source),
+            (id, remote, span(&invalid_utf8)),
+            (id, remote, span(b"unresolved.invalid")),
+        ] {
+            let mut proof = ptr::from_ref(&identity).cast_mut().cast();
+            // SAFETY: valid spans point into live byte arrays. Null and unaligned
+            // identities fail validation before the ABI record can be read.
+            assert_eq!(
+                unsafe { authorize(candidate, number, address, &mut proof) },
+                -1
+            );
+            assert!(proof.is_null());
+        }
+        assert_eq!(unsafe { complete(ptr::null_mut(), ptr::null_mut()) }, 1);
     }
 }

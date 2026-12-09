@@ -26,8 +26,8 @@ impl Lease {
         )
     }
 
-    fn phase(&self, admitted: bool) -> &'static str {
-        if admitted && Instant::now() < self.until {
+    fn phase(admitted: bool, now: Instant, until: Instant) -> &'static str {
+        if admitted && now < until {
             "applied"
         } else {
             "restoring"
@@ -129,7 +129,11 @@ impl<R: Runtime> Backend<R> {
             if !row.is_active(port, &live) {
                 return Err(Fault::Gone);
             }
-            let phase = row.phase(self.runtime.permits_save(&row.revision));
+            let phase = Lease::phase(
+                self.runtime.permits_save(&row.revision),
+                Instant::now(),
+                row.until,
+            );
             return Ok(preview_reply(
                 StatusCode::OK,
                 route,
@@ -150,7 +154,11 @@ impl<R: Runtime> Backend<R> {
             if req.headers.contains_key("if-none-match") {
                 return Err(Fault::PreconditionFailed);
             }
-            let phase = row.phase(self.runtime.permits_save(&row.revision));
+            let phase = Lease::phase(
+                self.runtime.permits_save(&row.revision),
+                Instant::now(),
+                row.until,
+            );
             require(&req.headers, &row.etag(path, phase))?;
             if req.method == Method::DELETE {
                 self.restore_radio_preview(port, row, &live)?;
@@ -175,9 +183,6 @@ impl<R: Runtime> Backend<R> {
                 Some(_) => return Err(Fault::PreconditionFailed),
                 None => return Err(Fault::PreconditionRequired),
             }
-        }
-        if req.body.as_bytes().len() > authoring::LIMITS.request_bytes {
-            return Err(Fault::TooLarge);
         }
         let base_etag;
         let config;
@@ -328,4 +333,58 @@ fn preview_reply(
         row.etag(path, phase).parse().expect("preview validator"),
     );
     reply
+}
+
+#[cfg(test)]
+#[test]
+fn preview_expires_at_its_deadline_even_if_the_port_still_permits_saving() {
+    let now = Instant::now();
+    let until = now + LIFETIME;
+    assert_eq!(Lease::phase(true, now, until), "applied");
+    assert_eq!(Lease::phase(false, now, until), "restoring");
+    assert_eq!(Lease::phase(true, until, until), "restoring");
+    assert_eq!(
+        Lease::phase(true, until + Duration::from_millis(1), until),
+        "restoring"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_preview_cannot_prepare_another_registered_configuration_resource() {
+    use crate::configuration_transaction::tests::{
+        RuntimeFixture, with_confirmed_management_store,
+    };
+
+    with_confirmed_management_store(|store| {
+        let runtime = Arc::new(RuntimeFixture::default());
+        let app = Coordinator::new(
+            store,
+            KeyId::new("example").unwrap(),
+            "/api/v1",
+            Arc::clone(&runtime),
+        )
+        .unwrap();
+        let observed = runtime.observed();
+        let target = "/configuration/site/";
+        assert_eq!(
+            app.api
+                .lookup(&format!("/api/v1{target}"))
+                .unwrap()
+                .0
+                .target,
+            Target::Metadata,
+        );
+        assert!(matches!(
+            app.backend.prepare_radio_preview(
+                fresh().unwrap(),
+                Kind::Radio,
+                target,
+                "irrelevant",
+                &json!({}),
+                &observed,
+            ),
+            Err(Fault::Missing)
+        ));
+    });
 }

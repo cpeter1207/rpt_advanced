@@ -25,6 +25,30 @@ use std::{
 
 type Selection = BTreeMap<ResourceId, Account>;
 
+/// A transaction operation sent to the managed ASL provider ABI.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(super) enum Phase {
+    Apply = 1,
+    Publish = 2,
+    Reverse = 3,
+    Finish = 4,
+}
+
+impl TryFrom<u32> for Phase {
+    type Error = RuntimeError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Apply),
+            2 => Ok(Self::Publish),
+            3 => Ok(Self::Reverse),
+            4 => Ok(Self::Finish),
+            _ => Err(RuntimeError::Rejected),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "host_asl_tests.rs"]
 mod tests;
@@ -138,11 +162,8 @@ impl Participant {
             return Err(RuntimeError::Busy);
         }
         let mut next = Selection::new();
-        let mut wires = BTreeSet::new();
+        // Core resolves these profiles with unique node numbers and nonzero listener ports.
         for plan in account_plans(domain) {
-            if plan.settings.local_port == 0 || !wires.insert(plan.wire) {
-                return Err(RuntimeError::Preparation);
-            }
             let old = self.active.get(&plan.station).filter(|a| {
                 a.account == plan.account
                     && a.wire == plan.wire
@@ -331,26 +352,26 @@ impl Participant {
         &mut self,
         services: HostServices,
         attempt: NonZeroU64,
-        phase: u32,
+        phase: Phase,
     ) -> Result<bool, RuntimeError> {
         let stage = self.stage(attempt)?;
-        if phase == 1 && stage.applied {
+        if phase == Phase::Apply && stage.applied {
             return Ok(true);
         }
-        if phase == 2 && stage.published {
+        if phase == Phase::Publish && stage.published {
             return Ok(true);
         }
-        if phase == 3 && stage.reversed {
+        if phase == Phase::Reverse && stage.reversed {
             return Ok(true);
         }
-        if phase == 3 && stage.irreversible {
+        if phase == Phase::Reverse && stage.irreversible {
             return Err(RuntimeError::Restore);
         }
-        if phase == 1 {
+        if phase == Phase::Apply {
             stage.started = true;
         }
         if stage.finished {
-            return if phase == 4 {
+            return if phase == Phase::Finish {
                 Ok(true)
             } else {
                 Err(RuntimeError::Rejected)
@@ -358,27 +379,26 @@ impl Participant {
         }
         if let Some(token) = stage.token {
             let group = services.asl_provider().map_err(|_| RuntimeError::Device)?;
-            match unsafe { group.step.unwrap()(services.context(), token.as_ptr(), phase) } {
+            match unsafe { group.step.unwrap()(services.context(), token.as_ptr(), phase as u32) } {
                 0 => {}
                 1 => return Ok(false),
                 _ => return Err(RuntimeError::Device),
             }
         }
         match phase {
-            1 => stage.applied = true,
-            2 => stage.published = true,
-            3 => {
+            Phase::Apply => stage.applied = true,
+            Phase::Publish => stage.published = true,
+            Phase::Reverse => {
                 stage.published = false;
                 stage.reversed = true;
                 stage.applied = false;
             }
-            4 => {
+            Phase::Finish => {
                 stage.finished = true;
                 if stage.token.take().is_some() && stage.published {
                     self.basis = attempt.get();
                 }
             }
-            _ => {}
         }
         Ok(true)
     }
@@ -387,6 +407,12 @@ impl Participant {
         self.staged
             .as_ref()
             .is_some_and(|s| s.attempt == attempt && !s.started && !s.irreversible)
+    }
+
+    pub(super) fn has_staged(&self, attempt: NonZeroU64) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|stage| stage.attempt == attempt)
     }
 
     pub(super) fn release(&mut self, attempt: NonZeroU64) -> Result<(), RuntimeError> {
@@ -408,14 +434,18 @@ impl Participant {
             let attempt = stage.attempt;
             if self.withdrawing {
                 if !stage.published
-                    && (!self.step(services, attempt, 1)? || !self.step(services, attempt, 2)?)
+                    && (!self.step(services, attempt, Phase::Apply)?
+                        || !self.step(services, attempt, Phase::Publish)?)
                 {
                     return Ok(false);
                 }
-            } else if stage.started && !stage.irreversible && !self.step(services, attempt, 3)? {
+            } else if stage.started
+                && !stage.irreversible
+                && !self.step(services, attempt, Phase::Reverse)?
+            {
                 return Ok(false);
             }
-            if !self.step(services, attempt, 4)? {
+            if !self.step(services, attempt, Phase::Finish)? {
                 return Ok(false);
             }
             self.release(attempt)?;
@@ -467,18 +497,18 @@ impl Host {
         &mut self,
         attempt: NonZeroU64,
     ) -> Result<bool, RuntimeError> {
-        let owner = self
-            .radio_preparation
+        self.radio_preparation
             .account_owner
             .as_ref()
             .filter(|owner| owner.attempt == attempt)
             .ok_or(RuntimeError::Rejected)?;
-        if owner.phone {
+        let phone_pending = self.phone_accounts.has_pending(attempt);
+        if phone_pending {
             self.phone_accounts
                 .ready_to_finish(attempt)
                 .map_err(|_| RuntimeError::Device)?;
         }
-        Ok(owner.phone)
+        Ok(phone_pending)
     }
 
     pub(crate) fn begin_account_release(
@@ -488,7 +518,7 @@ impl Host {
         let stage = self
             .asl
             .staged
-            .as_ref()
+            .as_mut()
             .filter(|s| s.attempt == attempt)
             .ok_or(RuntimeError::Rejected)?;
         if !stage.irreversible {
@@ -498,9 +528,7 @@ impl Host {
                 {
                     continue;
                 }
-                let Ok(port) = peer.local.parse::<ResourceId>() else {
-                    continue;
-                };
+                let port = peer.station_id();
                 if !stage.affected.contains(&port) {
                     continue;
                 }
@@ -515,7 +543,7 @@ impl Host {
                     self.asl.retiring.push(peer.control.request_retirement());
                 }
             }
-            self.asl.stage(attempt)?.irreversible = true;
+            stage.irreversible = true;
         }
         Ok(())
     }
@@ -553,7 +581,8 @@ impl Host {
         attempt: NonZeroU64,
         phase: u32,
     ) -> Result<bool, RuntimeError> {
-        if phase == 4 && !self.asl.retiring.is_empty() {
+        let phase = Phase::try_from(phase)?;
+        if phase == Phase::Finish && !self.asl.retiring.is_empty() {
             self.asl.stage(attempt)?;
             self.peer_io.reap();
             self.asl
@@ -564,14 +593,10 @@ impl Host {
             }
         }
         let ready = self.asl.step(self.services, attempt, phase)?;
-        if !ready && matches!(phase, 1 | 3) {
+        if !ready && matches!(phase, Phase::Apply | Phase::Reverse) {
             let stage = self.asl.stage(attempt)?;
             for peer in &self.peers {
-                if peer
-                    .local
-                    .parse()
-                    .is_ok_and(|id: ResourceId| stage.affected.contains(&id))
-                {
+                if stage.affected.contains(&peer.station_id()) {
                     peer.control.wake().notify();
                 }
             }

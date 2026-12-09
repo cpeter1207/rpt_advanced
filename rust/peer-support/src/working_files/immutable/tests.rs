@@ -28,6 +28,34 @@ const PAYLOAD_SHA256: [u8; 32] = [
     0x59, 0xc4, 0x8a, 0x22, 0x3e, 0x02, 0xb0, 0x0d, 0xd0, 0x0e, 0x1c, 0x6c, 0xda, 0xe8, 0x98, 0x63,
 ];
 
+#[test]
+fn immutable_errors_keep_storage_diagnostics_value_free() {
+    for (error, expected) in [
+        (InstallError::Limits, "immutable artifact limit exceeded"),
+        (
+            InstallError::Store(CaptureError::UnsafeFile),
+            "protected immutable artifact location is unavailable",
+        ),
+        (
+            InstallError::Conflict,
+            "immutable artifact already exists with different bytes",
+        ),
+        (
+            InstallError::DurabilityUnknown,
+            "immutable artifact durability is unconfirmed",
+        ),
+        (InstallError::Io, "immutable artifact installation failed"),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
+    for (error, expected) in [
+        (CaptureError::Changed, "working files or edit lock changed"),
+        (CaptureError::Io, "working-file I/O failed"),
+    ] {
+        assert_eq!(ReadError::Store(error).to_string(), expected);
+    }
+}
+
 fn manifests(fixture: &Fixture) -> PathBuf {
     let path = fixture.root.join("manifests");
     directory(&path);

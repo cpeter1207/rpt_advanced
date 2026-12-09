@@ -309,6 +309,14 @@ fn regeneration_backpressure_does_not_block_fanout_and_retires_with_generation()
     assert!(!registration.queue_digit('5'));
     registration.activate();
     assert!(!registration.queue_digit('x'));
+    let departed = PeerSignals::new().reply_target();
+    let origin = departed.regeneration_origin().unwrap();
+    departed.retire();
+    assert!(!registration.queue_digit(RegenerationDigit {
+        symbol: '5',
+        origin: Some(origin),
+    }));
+    assert_eq!(registration.regeneration_dropped(), 0);
     for _ in 0..127 {
         assert!(registration.queue_digit('5'));
     }

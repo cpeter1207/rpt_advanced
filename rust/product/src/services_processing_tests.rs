@@ -7,7 +7,8 @@ use std::sync::{
 };
 
 struct State {
-    mode: usize,
+    mode: AtomicUsize,
+    rate: u32,
     processed: AtomicUsize,
     processed_samples: AtomicUsize,
     nonzero_samples: AtomicUsize,
@@ -23,9 +24,9 @@ unsafe extern "C" fn process(
     count: u32,
 ) -> i32 {
     assert_eq!(direction, abi::URP_AST_LINK_DIRECTION_READ);
-    assert_eq!(rate, 8000);
     // SAFETY: the typed graph keeps the transferred Arc and PCM block live.
     let state = unsafe { &*context.cast::<State>() };
+    assert_eq!(rate, state.rate);
     state.processed.fetch_add(1, Ordering::Relaxed);
     let samples = unsafe { std::slice::from_raw_parts_mut(samples, count as usize) };
     state
@@ -35,12 +36,13 @@ unsafe extern "C" fn process(
         samples.iter().filter(|sample| **sample != 0).count(),
         Ordering::Relaxed,
     );
-    if state.mode == 7 {
+    let mode = state.mode.load(Ordering::Relaxed);
+    if mode == 7 {
         samples.fill(i16::MAX);
         return -1;
     }
     for sample in samples {
-        if state.mode == 10 {
+        if mode == 10 {
             *sample = state.previous.swap(*sample, Ordering::Relaxed);
         } else {
             *sample /= 2;
@@ -57,12 +59,12 @@ unsafe extern "C" fn process_f32(
     count: u32,
 ) -> i32 {
     assert_eq!(direction, abi::URP_AST_LINK_DIRECTION_READ);
-    assert_eq!(rate, 8000);
     // SAFETY: the typed graph keeps the transferred Arc and PCM block live.
     let state = unsafe { &*context.cast::<State>() };
+    assert_eq!(rate, state.rate);
     state.processed.fetch_add(1, Ordering::Relaxed);
     let samples = unsafe { std::slice::from_raw_parts_mut(samples, count as usize) };
-    if state.mode == 7 {
+    if state.mode.load(Ordering::Relaxed) == 7 {
         samples.fill(1.0);
         return -1;
     }
@@ -79,15 +81,17 @@ unsafe extern "C" fn destroy(context: *mut c_void) {
 }
 
 fn fixture(mode: usize) -> (Arc<State>, Result<PreparedPeer, PreparationError>) {
-    fixture_with_float(mode, false)
+    fixture_with_float(mode, false, 8_000)
 }
 
 fn fixture_with_float(
     mode: usize,
     float: bool,
+    rate: u32,
 ) -> (Arc<State>, Result<PreparedPeer, PreparationError>) {
     let state = Arc::new(State {
-        mode,
+        mode: AtomicUsize::new(mode),
+        rate,
         processed: AtomicUsize::new(0),
         processed_samples: AtomicUsize::new(0),
         nonzero_samples: AtomicUsize::new(0),
@@ -98,7 +102,7 @@ fn fixture_with_float(
     // typed callbacks process the same context and release it once on destroy.
     let graph = unsafe {
         fixture_native_peer(
-            8000,
+            rate,
             |table| {
                 table.link_process = Some(process);
                 table.link_process_f32 = if float { Some(process_f32) } else { None };
@@ -306,7 +310,7 @@ fn peer_processor_filters_native_ring_output_including_concealment_once() {
 
 #[test]
 fn peer_processor_preserves_float_headroom_before_native_dsp() {
-    let (state, graph) = fixture_with_float(0, true);
+    let (state, graph) = fixture_with_float(0, true, 8_000);
     let mut source = Source::new(Some(4));
     source.block_sample = 1.25;
     let mut input = ProcessedPeer::modular(source, graph.unwrap(), 4);
@@ -320,7 +324,7 @@ fn peer_processor_preserves_float_headroom_before_native_dsp() {
     assert_eq!(oversized, [0.0; 5]);
     assert_eq!(state.processed.load(Ordering::Relaxed), 1);
 
-    let (state, graph) = fixture_with_float(7, true);
+    let (state, graph) = fixture_with_float(7, true, 8_000);
     let mut failed = ProcessedPeer::modular(Source::new(Some(4)), graph.unwrap(), 4);
     assert_eq!(failed.render(&mut samples), None);
     assert_eq!(samples, [0.0; 4]);
@@ -346,6 +350,58 @@ fn peer_processor_failure_silences_only_its_block_and_preserves_bypass() {
     assert_eq!(unavailable.render_sample(), None);
     let mut bypass_sample = ProcessedPeer::new(Source::new(Some(1)));
     assert_eq!(bypass_sample.render_sample(), Some(0.5));
+}
+
+#[test]
+fn failed_native_peer_dsp_clears_its_meter_without_erasing_the_ring_meter() {
+    use crate::{link::ring::tests::receive_render_endpoints, status_meter::Quality};
+
+    let (state, graph) = fixture_with_float(0, true, NATIVE_RATE);
+    let (mut producer, consumer, mark_unavailable) = receive_render_endpoints();
+    let observer = producer.observer();
+    let mut input = ProcessedPeer::modular(consumer, graph.unwrap(), 960).with_native_ingress();
+    assert_eq!(producer.write(&[0.25; 1_280]), Ok(1_280));
+    producer.finish().unwrap();
+
+    let mut render = |block: u64, audio: &mut [f32]| {
+        input.begin_observation_span(
+            SourcePosition {
+                generation: 19,
+                stream: 4,
+                sample: block * 960,
+                born_ns: Some(block * 20_000_000),
+            },
+            audio.len(),
+        );
+        input.render(audio)
+    };
+    let mut samples = [0.0; 960];
+    for block in 0..5 {
+        assert!(render(block, &mut samples).is_some());
+    }
+    let before = observer.native_ingress().unwrap();
+    assert!(before.dsp_output.measurement.unwrap().valid_samples > 0);
+
+    state.mode.store(7, Ordering::Relaxed);
+    assert_eq!(render(5, &mut samples), None);
+    assert_eq!(samples, [0.0; 960]);
+    let after = observer.native_ingress().unwrap();
+    assert!(after.ring_output.measurement.unwrap().valid_samples > 0);
+    let dsp = after.dsp_output.measurement.unwrap();
+    assert_eq!(dsp.quality, Quality::Fault);
+    assert_eq!(dsp.valid_samples, 0);
+
+    state.mode.store(0, Ordering::Relaxed);
+    assert!(render(6, &mut samples).is_some());
+    mark_unavailable();
+    assert_eq!(render(7, &mut samples), None);
+    assert_eq!(samples, [0.0; 960]);
+    let lost = observer.native_ingress().unwrap();
+    for stage in [lost.ring_output, lost.dsp_output] {
+        let measurement = stage.measurement.unwrap();
+        assert_eq!(measurement.quality, Quality::Unavailable);
+        assert_eq!(measurement.valid_samples, 0);
+    }
 }
 
 #[test]
@@ -475,9 +531,82 @@ fn native_link_observer_outlives_its_matching_rate_graph_and_exposes_no_mismatch
 }
 
 #[test]
+fn unavailable_link_observations_preserve_native_peer_audio() {
+    use crate::configuration_radio::{ProviderOutputState, RadioPreparationApi};
+
+    enum Failure {
+        Missing,
+        Create,
+        Read,
+    }
+
+    unsafe extern "C" fn decline_create(_: *mut c_void, out: *mut *mut c_void) -> i32 {
+        // SAFETY: link_observer_create receives one writable output slot.
+        unsafe { out.write(ptr::null_mut()) };
+        -1
+    }
+    unsafe extern "C" fn decline_read(
+        _: *const c_void,
+        _: *mut crate::abi::UrpAstLinkObservation,
+    ) -> i32 {
+        -1
+    }
+
+    for failure in [Failure::Missing, Failure::Create, Failure::Read] {
+        // SAFETY: only the optional observation callbacks change. Neither failing
+        // callback transfers a lease; a successful create retains its native destroy.
+        let api = unsafe {
+            RadioPreparationApi::fixture_descriptors(|ordinary, _| match failure {
+                Failure::Missing => ordinary.link_observer_create = None,
+                Failure::Create => ordinary.link_observer_create = Some(decline_create),
+                Failure::Read => ordinary.link_observer_read = Some(decline_read),
+            })
+        }
+        .unwrap();
+        let mut graph = api
+            .prepare_link(None)
+            .unwrap()
+            .prepare_peer(48_000, 960)
+            .unwrap();
+        let observer = graph.output_observer();
+        let mut pcm: [i16; 960] = std::array::from_fn(|i| if i % 48 < 24 { 2048 } else { -2048 });
+        graph.process(&mut pcm).unwrap();
+        assert!(pcm.iter().any(|&sample| sample > 0));
+        assert!(pcm.iter().any(|&sample| sample < 0));
+        let output = observer.output();
+        assert_eq!(output.rate, 48_000);
+        assert!(matches!(
+            (failure, output.state),
+            (
+                Failure::Missing | Failure::Create,
+                ProviderOutputState::ObserverUnavailable
+            ) | (Failure::Read, ProviderOutputState::ReadFailed)
+        ));
+    }
+}
+
+#[test]
+fn peer_dsp_handles_the_controller_frame_limit_before_dispatching_to_a_provider() {
+    let maximum = crate::host::MAXIMUM_FRAMES;
+    for float in [false, true] {
+        let (provider, graph) = fixture_with_float(0, float, 48_000);
+        let mut peer = ProcessedPeer::modular(Source::new(Some(maximum)), graph.unwrap(), maximum);
+        let mut pcm = vec![0.0; maximum + 1];
+
+        assert_eq!(peer.render(&mut pcm[..maximum]), Some(maximum));
+        assert!(pcm[..maximum].iter().all(|&sample| sample == 0.25));
+        assert_eq!(provider.processed.load(Ordering::Relaxed), 1);
+
+        assert_eq!(peer.render(&mut pcm), None);
+        assert!(pcm.iter().all(|&sample| sample == 0.0));
+        assert_eq!(provider.processed.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
 fn peer_dsp_protects_signed_input_and_float_output_at_their_own_boundaries() {
     for float in [false, true] {
-        let (_, graph) = fixture_with_float(0, float);
+        let (_, graph) = fixture_with_float(0, float, 8_000);
         let mut peer = ProcessedPeer::modular(Source::new(Some(4)), graph.unwrap(), 4);
         // The fixture graph halves its input. The float graph can consume the
         // original headroom, while the signed graph must first preserve shape.

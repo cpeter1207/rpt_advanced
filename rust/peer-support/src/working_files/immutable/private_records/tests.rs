@@ -30,6 +30,30 @@ const SEALED: SealedLimits = SealedLimits {
 };
 const PAYLOAD: &[u8] = b"private-test-plaintext\0\xff";
 
+#[test]
+fn private_store_diagnostics_preserve_the_opaque_error_categories() {
+    for (error, expected) in [
+        (
+            PrivateRecordError::Install(InstallError::Conflict),
+            "immutable artifact already exists with different bytes",
+        ),
+        (
+            PrivateRecordError::Read(ReadError::DigestMismatch),
+            "immutable artifact digest mismatch",
+        ),
+        (
+            PrivateRecordError::Key(KeyLoadError::Missing),
+            "systemd credential is missing",
+        ),
+        (
+            PrivateRecordError::Sealed(SealedError::InvalidEnvelope),
+            "invalid sealed record envelope",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
 fn scope() -> RecordScope {
     RecordScope::new(STORE_UUID, "B2222222-2222-4222-8222-222222222222").unwrap()
 }

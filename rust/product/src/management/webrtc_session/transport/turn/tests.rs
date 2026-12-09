@@ -119,6 +119,22 @@ fn protected_turn_credentials_enforce_transport_and_expiry() {
         TurnAccess::load("tls").unwrap().transport,
         RelayTransport::Tls { .. }
     ));
+    let mut stale_tls_fields = udp.clone();
+    stale_tls_fields["transport"] = json!("tcp");
+    write_credential(&directory, "tcp-with-tls-fields", &stale_tls_fields);
+    assert!(TurnAccess::load("tcp-with-tls-fields").is_err());
+
+    let mut incomplete_tls = udp.clone();
+    assert!(
+        incomplete_tls
+            .as_object_mut()
+            .unwrap()
+            .remove("tls_name")
+            .is_some()
+    );
+    write_credential(&directory, "tls-without-name", &incomplete_tls);
+    assert!(TurnAccess::load("tls-without-name").is_err());
+
     udp["tls_issuer"] = json!("missing");
     write_credential(&directory, "tls-untrusted", &udp);
     assert!(TurnAccess::load("tls-untrusted").is_err());

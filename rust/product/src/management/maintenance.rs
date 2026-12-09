@@ -8,6 +8,9 @@ use std::{
 };
 
 const LIMIT: usize = 1024;
+#[cfg(test)]
+pub(crate) static EXPIRE_PENDING_RENEWAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +51,19 @@ impl Grant {
     }
     pub(crate) fn revoke(&self) {
         *self.deadline.lock().expect("maintenance deadline") = None;
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_competing_grant(&self) -> Arc<Self> {
+        Arc::new(Self {
+            port: self.port,
+            generation: self.generation,
+            revision: self.revision.clone(),
+            mount: self.mount.clone(),
+            actor: self.actor.clone(),
+            connection: self.connection.clone(),
+            deadline: Mutex::new(*self.deadline.lock().unwrap()),
+            gate: self.gate.clone(),
+        })
     }
     fn owned(&self, actor: &str, connection: &ConnectionProof) -> bool {
         self.actor == actor && self.connection.same_connection(connection)
@@ -121,6 +137,24 @@ struct Entry {
 }
 #[derive(Default)]
 pub(super) struct Book(BTreeMap<(Id, Id), Entry>);
+
+#[cfg(test)]
+impl<R: Runtime> Coordinator<R> {
+    /// Borrow the exact grant admitted by the test listener for a pending physical operation.
+    pub(crate) fn fixture_maintenance_grant(&self, port: Id, lease: Id) -> Arc<Grant> {
+        Arc::clone(&self.backend.maintenance.lock().unwrap().0[&(port, lease)].grant)
+    }
+
+    pub(crate) fn fixture_check_disconnected_maintenance_request(&self, req: &AdmittedRequest) {
+        let (route, parameters) = self.api.lookup(req.target.path()).unwrap();
+        assert!(route.target == Target::MaintenanceLease);
+        assert!(matches!(
+            self.backend.lease_request(req, route, parameters),
+            Err(Fault::Conflict)
+        ));
+    }
+}
+
 impl<R: Runtime> Backend<R> {
     pub(super) fn maintenance_grant(
         &self,
@@ -276,8 +310,16 @@ impl<R: Runtime> Backend<R> {
         let until = Instant::now() + Duration::from_millis(settings.ttl_ms);
         let created = old.is_none();
         if let Some(row) = book.0.get_mut(&key) {
+            #[cfg(test)]
+            if EXPIRE_PENDING_RENEWAL.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                let before = *row.grant.deadline.lock().expect("maintenance deadline");
+                if let Some(before) = before {
+                    std::thread::sleep(before.saturating_duration_since(Instant::now()));
+                }
+            }
             let mut deadline = row.grant.deadline.lock().expect("maintenance deadline");
-            if row.grant.revision != rev || deadline.is_none_or(|t| t <= Instant::now()) {
+            // The existing lease and staged request already matched the same revision.
+            if deadline.is_none_or(|t| t <= Instant::now()) {
                 return Err(Fault::Conflict);
             }
             *deadline = settings.active.then_some(until);

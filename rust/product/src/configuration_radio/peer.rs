@@ -25,10 +25,7 @@ impl RadioPreparationApi {
             Some(profile) => serde_json::json!({"link":profile}),
             None => serde_json::json!({}),
         };
-        let bytes = serde_json::to_vec(&body).map_err(|_| PreparationError::Limit)?;
-        if bytes.len() > 1_048_576 {
-            return Err(PreparationError::Limit);
-        }
+        let bytes = super::settings_bytes(&body)?;
         let mut out = ptr::null_mut();
         let mut field = None;
         // SAFETY: the checked operation synchronously copies the bounded bytes and lends diagnostic tokens.
@@ -152,11 +149,17 @@ impl PreparedPeer {
 
     /// Prefer the float callback when the admitted provider exposes it.
     /// A missing callback allows the old signed-PCM path, but a failed call does not.
-    pub(crate) fn process_f32(&mut self, samples: &mut [f32]) -> Option<Result<()>> {
+    pub(crate) fn process_f32(
+        &mut self,
+        samples: &mut [f32],
+        maximum_frames: usize,
+    ) -> Option<Result<()>> {
         let process = self.product.ordinary().link_process_f32?;
-        let Ok(count) = u32::try_from(samples.len()) else {
+        let maximum_frames = maximum_frames.min(u32::MAX as usize);
+        if samples.len() > maximum_frames {
             return Some(Err(PreparationError::Limit));
-        };
+        }
+        let count = samples.len() as u32;
         // SAFETY: this exclusive graph owner retains the provider and writable PCM
         // span throughout the call.
         Some(succeeded(unsafe {

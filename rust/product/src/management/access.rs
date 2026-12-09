@@ -47,8 +47,8 @@ impl AccessProvisioning {
                 .components()
                 .any(|part| part == Component::ParentDir)
             && url::Url::parse(&self.issuer).is_ok_and(|url| {
+                // The URL parser requires a host for HTTPS.
                 url.scheme() == "https"
-                    && url.host().is_some()
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.query().is_none()
@@ -322,8 +322,12 @@ pub(super) fn route_authority(
         target if target.is_webrtc() => Permission::RadioListen,
         Target::Operation => return Ok(()), // Check the assembled action and targets.
         _ if *method == Method::GET || target.is_voice() => return Ok(()),
-        Target::Collection(Kind::Metadata) | Target::Metadata
-            if *method == Method::POST || *method == Method::DELETE && params.port.is_some() =>
+        target
+            if matches!(
+                target,
+                Target::Collection(Kind::Metadata) | Target::Metadata
+            ) && (*method == Method::POST
+                || *method == Method::DELETE && params.port.is_some()) =>
         {
             return authority
                 .permits(Permission::PortManagement, None)
@@ -755,6 +759,7 @@ impl Access {
         }
     }
 
+    /// Handle an access request after the coordinator selects a supported method.
     pub(super) fn request<R: super::Runtime>(
         &self,
         api: &Api,
@@ -763,9 +768,6 @@ impl Access {
         route: &Route,
         params: Parameters<'_>,
     ) -> Result<Response<Vec<u8>>, Fault> {
-        if !route.methods.contains(&request.method.as_str()) {
-            return Err(Fault::Method);
-        }
         if request.target.query().is_some() {
             return Err(Fault::Malformed);
         }
@@ -823,9 +825,6 @@ impl Access {
         }
         let prior = username
             .map(|name| {
-                if !linux_username(name) {
-                    return Err(Fault::Invalid);
-                }
                 serde_json::from_value::<User>(self.accounts(&json!({"op":"get","username":name}))?)
                     .map_err(|_| Fault::Unavailable)
             })
@@ -853,15 +852,10 @@ impl Access {
         let previous_mailbox = prior.as_ref().map_or(Value::Null, |user| {
             mailbox::summary(snapshot, user.authority.id)
         });
+        let mut editable_mailbox = previous_mailbox.as_object().cloned().unwrap_or_default();
+        editable_mailbox.remove("pin_configured");
         let mut base = existing.clone();
-        base["mailbox"] = if previous_mailbox.is_null() {
-            json!({})
-        } else {
-            previous_mailbox.clone()
-        };
-        if let Some(fields) = base["mailbox"].as_object_mut() {
-            fields.remove("pin_configured");
-        }
+        base["mailbox"] = Value::Object(editable_mailbox);
         let mut staged = edit(
             request,
             &base,
@@ -1174,6 +1168,26 @@ impl Access {
 }
 
 #[cfg(test)]
+impl<R: super::Runtime> super::Coordinator<R> {
+    /// Deliver a listener-admitted request directly to the access handler.
+    pub(crate) fn fixture_deliver_to_access_handler(&self, request: AdmittedRequest) {
+        assert!(request.browser_principal().is_some());
+        let path = request.target.path();
+        let (route, params) = self.api.lookup(path).expect("registered fixture route");
+        let reply = self
+            .access
+            .as_ref()
+            .expect("fixture account broker")
+            .request(&self.api, &self.backend, &request, route, params)
+            .unwrap_or_else(|fault| {
+                let relative = &path[self.api.mount.len()..];
+                super::error_response(&self.api, relative, &route.profile, fault, Some(route))
+            });
+        request.respond(reply);
+    }
+}
+
+#[cfg(test)]
 impl Access {
     pub(crate) fn fixture_policy_edit(&self, grants: Value) -> Result<Value, Fault> {
         self.accounts(&json!({
@@ -1187,6 +1201,486 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_link_commands_distinguish_view_link_and_port_permissions() {
+        use rpt_advanced_core::{
+            command::{Command, LinkAction as L},
+            command_language::Action,
+        };
+
+        for (action, without_grants, link_operator, port_editor) in [
+            (L::Status, true, true, true),
+            (L::Message, true, true, true),
+            (L::Transceive, false, true, false),
+            (L::DisconnectPermanentAll, false, true, false),
+            (L::ParrotEnable, false, false, true),
+            (L::ParrotDisable, false, false, true),
+            (L::AdminUnlock, false, false, false),
+            (L::AdminLock, false, false, false),
+            (L::PadTest, false, false, false),
+            (L::RemoteBase, false, false, false),
+        ] {
+            let command = Action::Link(Command {
+                action,
+                node: "".into(),
+            });
+            for (link, configuration, allowed) in [
+                (false, false, without_grants),
+                (true, false, link_operator),
+                (false, true, port_editor),
+                (true, true, link_operator || port_editor),
+            ] {
+                assert_eq!(
+                    browser_dtmf_action_allowed(&command, link, configuration, true, true),
+                    allowed,
+                    "{action:?} with link={link} configuration={configuration}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn public_access_fields_validate_each_independent_constraint() {
+        let local_socket = std::env::temp_dir().join("accounts.sock");
+        let parent_path = local_socket.join("..").join("accounts.sock");
+        for (account_socket, issuer, accepted) in [
+            (local_socket.clone(), "https://fixture.local", true),
+            (
+                PathBuf::from("accounts.sock"),
+                "https://fixture.local",
+                false,
+            ),
+            (parent_path, "https://fixture.local", false),
+            (local_socket.clone(), "not an issuer URL", false),
+            (local_socket.clone(), "https://", false),
+            (local_socket.clone(), "https://:443/", false),
+            (local_socket.clone(), "file:///accounts", false),
+            (local_socket.clone(), "http://fixture.local", false),
+            (
+                local_socket.clone(),
+                "https://operator@fixture.local",
+                false,
+            ),
+            (
+                local_socket.clone(),
+                "https://fixture.local?mode=test",
+                false,
+            ),
+            (local_socket, "https://fixture.local#user", false),
+        ] {
+            assert_eq!(
+                AccessProvisioning {
+                    account_socket,
+                    issuer: issuer.into()
+                }
+                .valid(),
+                accepted
+            );
+        }
+
+        let exact_name = "é".repeat(80);
+        assert_eq!(key_name(&exact_name), Some(exact_name));
+        for name in [
+            "  ".to_owned(),
+            "é".repeat(81),
+            "key\u{0007}name".to_owned(),
+        ] {
+            assert_eq!(key_name(&name), None);
+        }
+        assert_eq!(key_name("  Test label  ").as_deref(), Some("Test label"));
+
+        let exact = json!("é".repeat(256));
+        assert_eq!(password(&exact).unwrap().len(), 512);
+        for input in [
+            json!(null),
+            json!(""),
+            json!("é".repeat(257)),
+            json!("two\nlines"),
+        ] {
+            assert_eq!(password(&input), None);
+        }
+    }
+
+    #[test]
+    fn port_collection_and_member_route_guards_keep_their_distinct_edit_scopes() {
+        use rpt_advanced_core::config::resources::candidate::ResourceKind::Metadata;
+
+        let port = fresh().unwrap();
+        let site = Parameters::default();
+        let scoped = Parameters {
+            port: Some(port),
+            ..site
+        };
+        let authority = |permission, scope: Option<Id>| AccountAuthority {
+            id: fresh().unwrap(),
+            username: "operator".into(),
+            managed: true,
+            enabled: true,
+            effective_grants: vec![Grant {
+                permission,
+                port: scope.map(|id| id.to_string()),
+            }],
+        };
+        let operator = authority(Permission::PortConfiguration, Some(port));
+        let site_editor = authority(Permission::SiteAdministration, None);
+        let port_manager = authority(Permission::PortManagement, None);
+        for (target, parameters, method, editor) in [
+            (
+                Target::Collection(Metadata),
+                site,
+                Method::POST,
+                &port_manager,
+            ),
+            (Target::Metadata, scoped, Method::DELETE, &port_manager),
+            (Target::Metadata, scoped, Method::PUT, &operator),
+            (Target::Metadata, scoped, Method::PATCH, &operator),
+            (Target::Metadata, site, Method::PUT, &site_editor),
+        ] {
+            assert_eq!(route_authority(editor, target, parameters, &method), Ok(()));
+        }
+        for (target, parameters, method, editor) in [
+            (
+                Target::Collection(Metadata),
+                site,
+                Method::POST,
+                &site_editor,
+            ),
+            (
+                Target::Collection(Metadata),
+                site,
+                Method::PUT,
+                &port_manager,
+            ),
+            (
+                Target::Collection(Metadata),
+                site,
+                Method::DELETE,
+                &port_manager,
+            ),
+            (Target::Metadata, scoped, Method::DELETE, &operator),
+            (Target::Metadata, site, Method::DELETE, &port_manager),
+            (Target::Metadata, site, Method::PATCH, &operator),
+        ] {
+            assert_eq!(
+                route_authority(editor, target, parameters, &method),
+                Err(Fault::Forbidden)
+            );
+        }
+    }
+
+    struct KeyTestDirectory(PathBuf);
+
+    impl KeyTestDirectory {
+        fn new(id: Id) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+
+            let path = std::env::temp_dir().join(format!("rptak-{id}"));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for KeyTestDirectory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn key_store() -> (KeyTestDirectory, ManagedStore, Access) {
+        use rptadv_peer_support::working_files::{CaptureLimits, WorkingFiles};
+
+        let store_id = fresh().unwrap();
+        let root = KeyTestDirectory::new(store_id);
+        WorkingFiles::provision(&root.0, store_id.uuid()).unwrap();
+        let limits = CaptureLimits {
+            max_paths: 16,
+            max_path_bytes: 256,
+            max_file_bytes: LIMIT,
+            max_total_bytes: 2 * LIMIT,
+        };
+        let store = ManagedStore::open(&root.0, store_id, limits).unwrap();
+        let access = Access::new(AccessProvisioning {
+            account_socket: root.0.join("unused.sock"),
+            issuer: "https://fixture.local".into(),
+        });
+        (root, store, access)
+    }
+
+    #[test]
+    fn api_key_issuance_at_capacity_preserves_the_saved_roster() {
+        let (_root, store, access) = key_store();
+        let label = "\u{1f4fb}".repeat(80);
+        assert_eq!(key_name(&label).as_deref(), Some(label.as_str()));
+        let entry = |index: usize| {
+            (
+                format!("42000000-0000-4000-8000-{index:012x}"),
+                Key {
+                    name: label.clone(),
+                    digest: "0".repeat(64),
+                },
+            )
+        };
+        let mut items = BTreeMap::from([entry(0)]);
+        // An additional entry takes the same bytes as the first, minus the
+        // extra map delimiter counted when serializing a one-entry map.
+        let row_bytes = serde_json::to_vec(&items).unwrap().len() - 1;
+        let capacity = (LIMIT as usize - 1) / row_bytes;
+        items.extend((1..capacity).map(entry));
+        let saved = serde_json::to_vec(&items).unwrap();
+        assert!(saved.len() <= LIMIT as usize);
+        assert!(saved.len() + row_bytes > LIMIT as usize);
+        {
+            let edit = store.files.try_edit().unwrap();
+            edit.replace_access_keys(None, &saved, LIMIT).unwrap();
+        }
+
+        let count = || {
+            access
+                .with_keys(&store, |roster| Ok(roster.items.len()))
+                .unwrap()
+        };
+        assert_eq!(count(), capacity);
+        assert_eq!(
+            access.change_keys(&store, |roster| roster.issue(label.clone()).map(|_| ())),
+            Err(Fault::Storage)
+        );
+        assert!(access.keys.lock().unwrap().is_none());
+        assert!(
+            store
+                .files
+                .try_edit()
+                .unwrap()
+                .read_access_keys(LIMIT)
+                .unwrap()
+                == Some(saved)
+        );
+        assert_eq!(count(), capacity);
+
+        let first = entry(0).0;
+        access
+            .change_keys(&store, |roster| {
+                roster
+                    .items
+                    .remove(&first)
+                    .map(|_| ())
+                    .ok_or(Fault::Missing)
+            })
+            .unwrap();
+        assert_eq!(count(), capacity - 1);
+        access
+            .change_keys(&store, |roster| roster.issue(label).map(|_| ()))
+            .unwrap();
+        assert_eq!(count(), capacity);
+    }
+
+    #[test]
+    fn api_key_issuance_with_unconfirmed_durability_returns_no_key() {
+        use std::{env, fs, os::fd::AsRawFd};
+
+        const CHILD: &str = "RPTADV_TEST_KEY_ROSTER_SYNC_CHILD";
+        const SELECTOR: &str = "management::access::tests::api_key_issuance_with_unconfirmed_durability_returns_no_key";
+        if env::var_os(CHILD).is_none() {
+            crate::fixture::run_native_preload(
+                SELECTOR,
+                CHILD,
+                r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static _Thread_local struct stat roster_directory;
+static _Thread_local bool armed;
+static _Thread_local bool refused;
+
+int rptadv_test_arm_roster_sync(int fd) {
+    struct stat roster;
+    if (fstat(fd, &roster_directory) != 0 || !S_ISDIR(roster_directory.st_mode))
+        return -1;
+    if (fstatat(fd, "access-keys.json", &roster, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
+        return -1;
+    armed = true;
+    refused = false;
+    return 0;
+}
+
+int rptadv_test_roster_sync_refused(void) {
+    return refused;
+}
+
+int fsync(int fd) {
+    int saved_errno = errno;
+    struct stat directory;
+    struct stat roster;
+    if (armed && fstat(fd, &directory) == 0 &&
+        directory.st_dev == roster_directory.st_dev &&
+        directory.st_ino == roster_directory.st_ino &&
+        fstatat(fd, "access-keys.json", &roster, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(roster.st_mode)) {
+        armed = false;
+        refused = true;
+        errno = EIO;
+        return -1;
+    }
+    int (*canonical)(int) = dlsym(RTLD_NEXT, "fsync");
+    if (!canonical)
+        abort();
+    errno = saved_errno;
+    return canonical(fd);
+}
+"#,
+            );
+            return;
+        }
+
+        let (root, store, access) = key_store();
+        let directory = fs::File::open(&root.0).unwrap();
+        assert!(
+            access
+                .with_keys(&store, |roster| Ok(roster.items.is_empty()))
+                .unwrap()
+        );
+        let process = libloading::os::unix::Library::this();
+        // SAFETY: only the exact test child loads the fixture above. Both
+        // symbols use its C signatures and it borrows the directory descriptor.
+        let (arm, refused) = unsafe {
+            (
+                process
+                    .get::<unsafe extern "C" fn(libc::c_int) -> libc::c_int>(
+                        b"rptadv_test_arm_roster_sync\0",
+                    )
+                    .unwrap(),
+                process
+                    .get::<unsafe extern "C" fn() -> libc::c_int>(
+                        b"rptadv_test_roster_sync_refused\0",
+                    )
+                    .unwrap(),
+            )
+        };
+        assert_eq!(unsafe { arm(directory.as_raw_fd()) }, 0);
+        let label = "Fixture key";
+        let issued = access.change_keys(&store, |roster| roster.issue(label.into()));
+        assert_eq!(unsafe { refused() }, 1);
+        assert_eq!(issued.err(), Some(Fault::DurabilityUnknown));
+        assert!(access.keys.lock().unwrap().is_none());
+
+        // The rename took effect, so reconcile the undelivered entry before retrying.
+        let undelivered = access
+            .with_keys(&store, |roster| {
+                assert_eq!(roster.items.len(), 1);
+                let (id, key) = roster.items.first_key_value().unwrap();
+                assert_eq!(key.name, label);
+                Ok(id.clone())
+            })
+            .unwrap();
+        access
+            .change_keys(&store, |roster| {
+                roster
+                    .items
+                    .remove(&undelivered)
+                    .map(|_| ())
+                    .ok_or(Fault::Missing)
+            })
+            .unwrap();
+        let (replacement, token) = access
+            .change_keys(&store, |roster| roster.issue(label.into()))
+            .unwrap();
+        assert_ne!(replacement, undelivered);
+        assert_eq!(
+            access.machine(&store, token.as_str()).unwrap(),
+            ServiceId::new(&format!("api-key-{replacement}")).unwrap()
+        );
+        assert!(
+            access
+                .with_keys(&store, |roster| Ok(roster.items.len() == 1))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn broker_read_checks_its_reply_budget_and_maps_declared_errors() {
+        use std::{fs, os::unix::net::UnixListener, thread};
+
+        let folder = std::env::temp_dir().join(format!("rpt-accounts-{}", fresh().unwrap()));
+        fs::create_dir(&folder).unwrap();
+        let socket = folder.join("accounts.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let access = Access::new(AccessProvisioning {
+            account_socket: socket,
+            issuer: "https://fixture.local".into(),
+        });
+        let operation = json!({"op":"get","username":"operator"});
+        let initial_revision = access.authority_revision();
+
+        let mut bounded = br#"{"result":{"name":"operator"}}"#.to_vec();
+        bounded.resize(LIMIT as usize, b' ');
+        let mut excessive = bounded.clone();
+        excessive.push(b' ');
+        let replies = [
+            (bounded, Ok(json!({"name":"operator"}))),
+            (excessive, Err(Fault::Unavailable)),
+            (br#"{"error":"missing"}"#.to_vec(), Err(Fault::Missing)),
+            (br#"{"error":"invalid"}"#.to_vec(), Err(Fault::Invalid)),
+            (
+                br#"{"error":"unknown_result"}"#.to_vec(),
+                Err(Fault::Unavailable),
+            ),
+        ];
+        thread::scope(|scope| {
+            let operation = &operation;
+            let replies = &replies;
+            scope.spawn(move || {
+                for (reply, _) in replies {
+                    let (mut client, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    client.read_to_end(&mut request).unwrap();
+                    assert_eq!(rptadv_json::decode_value(&request).unwrap(), *operation);
+                    client.write_all(reply).unwrap();
+                }
+            });
+            for (_, expected) in replies {
+                assert_eq!(&access.accounts(operation), expected);
+                assert_eq!(access.authority_revision(), initial_revision);
+            }
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn broker_user_projection_refuses_an_invalid_public_path_name() {
+        let api = Api::with_access_owner("/review/v1", false, false, true).unwrap();
+        let mut user = User {
+            authority: AccountAuthority {
+                id: fresh().unwrap(),
+                username: "valid-fixture".into(),
+                managed: true,
+                enabled: true,
+                effective_grants: Vec::new(),
+            },
+            first_name: Some("Operator".into()),
+            roles: Vec::new(),
+            role_groups: Vec::new(),
+            revision: "fixture".into(),
+        };
+        let public = user.public(&api, None).unwrap();
+        assert_eq!(public["first_name"], "Operator");
+        assert_eq!(
+            public["_links"]["self"]["href"],
+            "/review/v1/access/users/valid-fixture/"
+        );
+        for name in ["", "two names", "UPPER"] {
+            user.authority.username = name.into();
+            assert_eq!(user.public(&api, None), Err(Fault::Unavailable));
+        }
+    }
 
     #[test]
     fn per_port_grant_does_not_grant_site_or_other_radio_control() {
@@ -1239,6 +1733,49 @@ mod tests {
             Err(Fault::Forbidden)
         );
 
+        let other = fresh().unwrap();
+        use rpt_advanced_core::config::resources::candidate::ResourceKind::Announcement;
+        let sessions = |port| Parameters {
+            port: Some(port),
+            ..Default::default()
+        };
+        let listen = |authority: &AccountAuthority, port| {
+            route_authority(
+                authority,
+                Target::WebRtcSessions,
+                sessions(port),
+                &Method::GET,
+            )
+        };
+        assert_eq!(listen(&authority, port), Err(Fault::Forbidden));
+        authority.effective_grants.push(Grant {
+            permission: Permission::RadioListen,
+            port: Some(port.to_string()),
+        });
+        assert_eq!(listen(&authority, port), Ok(()));
+        assert_eq!(listen(&authority, other), Err(Fault::Forbidden));
+
+        assert_eq!(
+            route_authority(
+                &authority,
+                Target::Collection(Announcement),
+                sessions(port),
+                &Method::POST,
+            ),
+            Ok(())
+        );
+        let message = |port: Id| {
+            json!({
+                "action":{"action":"message","message":"Testing","destination":"local"},
+                "targets":[port.to_string()]
+            })
+        };
+        assert_eq!(operation_authority(&authority, &message(port)), Ok(()));
+        assert_eq!(
+            operation_authority(&authority, &message(other)),
+            Err(Fault::Forbidden)
+        );
+
         let apply = json!({
             "submitted": true,
             "action": {"action":"apply_configuration"},
@@ -1253,6 +1790,14 @@ mod tests {
             port: None,
         });
         assert_eq!(operation_authority(&authority, &apply), Ok(()));
+        for action in ["restart_controller", "reboot_system"] {
+            let operation = json!({"action":{"action":action}});
+            assert_eq!(
+                operation_authority(&authority, &operation),
+                Ok(()),
+                "{action}"
+            );
+        }
         authority
             .effective_grants
             .retain(|grant| grant.permission != Permission::WebConsole);
@@ -1413,6 +1958,13 @@ mod tests {
             );
             assert!(
                 browser_dtmf_action_allowed(&action, true, true, true, true),
+                "{digits}"
+            );
+        }
+        for digits in ["*802", "*803", "*82"] {
+            let action = language.match_completed(digits).unwrap().decode().unwrap();
+            assert!(
+                !browser_dtmf_action_allowed(&action, true, true, true, true),
                 "{digits}"
             );
         }

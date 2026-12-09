@@ -92,6 +92,36 @@ struct PendingSelection {
     rows: Rows,
     result: SyncSender<Result<(), Error>>,
 }
+
+impl PendingSelection {
+    fn outcome(
+        &self,
+        table: &BTreeMap<String, (u64, u32)>,
+        iax_ready: bool,
+        iax_service: Result<(), Error>,
+        sip_ready: Result<bool, &Error>,
+    ) -> Option<Result<(), Error>> {
+        let complete = iax_ready
+            && sip_ready == Ok(true)
+            && self.rows.len() == table.len()
+            && self
+                .rows
+                .iter()
+                .all(|(id, row)| table.get(id) == Some(&(row.generation(), 2)));
+        if complete {
+            Some(Ok(()))
+        } else if iax_service.is_err()
+            || sip_ready.is_err()
+            || table.values().any(|(_, state)| *state == 4)
+            || self.started.elapsed() >= Duration::from_secs(70)
+        {
+            Some(Err(Error::Provider))
+        } else {
+            None
+        }
+    }
+}
+
 struct PendingDial {
     native: crate::calls::Outgoing,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -141,11 +171,19 @@ impl DialAttempt {
 
     /// Poll on the selected host. An answer transfers only under its original account.
     pub fn poll(&mut self, host: &PhoneHost) -> Result<Option<PrivateCall>, Error> {
-        if host.observe(&self.port, &self.account, self.generation)? != 2 {
+        let (port, account, generation) = (self.port, self.account, self.generation);
+        self.poll_with_readiness(|| host.observe(&port, &account, generation))
+    }
+
+    fn poll_with_readiness(
+        &mut self,
+        mut observed: impl FnMut() -> Result<u32, Error>,
+    ) -> Result<Option<PrivateCall>, Error> {
+        if observed()? != 2 {
             return Err(Error::Retired);
         }
         let call = self.advance()?;
-        if call.is_some() && host.observe(&self.port, &self.account, self.generation)? != 2 {
+        if call.is_some() && observed()? != 2 {
             return Err(Error::Retired);
         }
         Ok(call)
@@ -168,6 +206,30 @@ struct Worker {
     retired_uncertain: bool,
     live_jitter: bool,
     observed: Arc<Mutex<BTreeMap<String, (u64, u32)>>>,
+}
+
+fn record_registrations(
+    observed: &mut BTreeMap<String, (u64, u32)>,
+    iax: Vec<(String, u64, u32)>,
+    sip: Result<&[(String, crate::sip_provider::Status)], &Error>,
+) {
+    observed.clear();
+    observed.extend(
+        iax.into_iter()
+            .map(|(account, generation, status)| (account, (generation, status))),
+    );
+    if let Ok(registrations) = sip {
+        for (account, status) in registrations {
+            let state = match status.state {
+                0 | 1 => 1,
+                2 => 2,
+                3 | 6 => 3,
+                4 | 7 => 0,
+                _ => 4,
+            };
+            observed.insert(account.clone(), (status.generation, state));
+        }
+    }
 }
 
 impl Worker {
@@ -199,12 +261,9 @@ impl Worker {
                             providers,
                             result,
                         }) => {
-                            if pending.is_some() {
-                                let _ = result.send(Err(Error::Provider));
-                                continue;
-                            }
-                            // This worker is off control and off BOTH transport executors.
-                            // No other selection can run until its actual resolver returns.
+                            // The sole sender of selections holds the current ticket
+                            // until this worker takes its pending receipt and replies.
+                            // Resolution stays off both transport executors.
                             let next = resolve(&rows, &routes).and_then(|next| {
                                 if sip.is_none()
                                     && let Some(provider) = providers.sip
@@ -271,18 +330,21 @@ impl Worker {
                                 let _ = result.send(reply);
                             } else if cancel.load(std::sync::atomic::Ordering::Acquire) {
                                 let _ = result.send(DialReply::Final(Err(Error::Retired)));
-                            } else if outgoing.try_reserve(1).is_err() {
-                                let _ = result.send(DialReply::Final(Err(Error::Provider)));
                             } else {
-                                match sip.as_ref().ok_or(Error::Provider).and_then(|s| {
-                                    s.originate_with_progress(
-                                        &port,
-                                        &account,
-                                        generation,
-                                        &destination,
-                                        progress,
-                                    )
-                                }) {
+                                let start = outgoing
+                                    .try_reserve(1)
+                                    .or(Err(Error::Provider))
+                                    .and(sip.as_ref().ok_or(Error::Provider))
+                                    .and_then(|s| {
+                                        s.originate_with_progress(
+                                            &port,
+                                            &account,
+                                            generation,
+                                            &destination,
+                                            progress,
+                                        )
+                                    });
+                                match start {
                                     Ok(native) => outgoing.push(PendingDial {
                                         native,
                                         cancel,
@@ -303,74 +365,34 @@ impl Worker {
                         .as_ref()
                         .map_or_else(|| Ok((true, Vec::new())), SipPhones::observe);
                     let mut table = snapshot.lock().map_err(|_| Error::Provider)?;
-                    table.clear();
-                    table.extend(
-                        iax_states
-                            .into_iter()
-                            .map(|(account, generation, status)| (account, (generation, status))),
+                    record_registrations(
+                        &mut table,
+                        iax_states,
+                        sip_state.as_ref().map(|(_, entries)| entries.as_slice()),
                     );
-                    if let Ok((_, registrations)) = &sip_state {
-                        for (account, status) in registrations {
-                            table.insert(
-                                account.clone(),
-                                (
-                                    status.generation,
-                                    match status.state {
-                                        0 | 1 => 1,
-                                        2 => 2,
-                                        3 | 6 => 3,
-                                        4 | 7 => 0,
-                                        _ => 4,
-                                    },
-                                ),
-                            );
-                        }
-                    }
-                    if let Some(PendingSelection {
-                        started: start,
-                        rows,
-                        ..
-                    }) = &pending
-                    {
-                        let complete = iax_ready
-                            && matches!(&sip_state, Ok((true, _)))
-                            && rows.len() == table.len()
-                            && rows
-                                .iter()
-                                .all(|(id, row)| table.get(id) == Some(&(row.generation(), 2)));
-                        let resolution = if complete {
-                            Some(Ok(()))
-                        } else if serviced.is_err()
-                            || sip_state.is_err()
-                            || table.values().any(|(_, v)| *v == 4)
-                            || start.elapsed() >= Duration::from_secs(70)
-                        {
-                            Some(Err(Error::Provider))
-                        } else {
-                            None
-                        };
-                        if let Some(outcome) = resolution {
-                            let sender = pending
-                                .take()
-                                .expect("observed outstanding selection")
-                                .result;
-                            let _ = sender.send(outcome);
-                        }
+                    let sip_ready = sip_state.as_ref().map(|(ready, _)| *ready);
+                    let resolution = pending
+                        .as_ref()
+                        .and_then(|plan| plan.outcome(&table, iax_ready, serviced, sip_ready));
+                    if let Some(outcome) = resolution {
+                        let sender = pending
+                            .take()
+                            .expect("observed outstanding selection")
+                            .result;
+                        let _ = sender.send(outcome);
                     }
                     drop(table);
                     outgoing.retain_mut(|dial| {
                         if dial.cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
                         }
-                        match dial.native.poll() {
-                            Ok(None) => true,
-                            result => {
-                                let _ = dial.result.send(DialReply::Final(
-                                    result.and_then(|call| call.ok_or(Error::Retired)),
-                                ));
-                                false
-                            }
-                        }
+                        let result = match dial.native.poll() {
+                            Ok(None) => return true,
+                            Ok(Some(call)) => Ok(call),
+                            Err(error) => Err(error),
+                        };
+                        let _ = dial.result.send(DialReply::Final(result));
+                        false
                     });
                     // The product independently authorizes this exact installed account
                     // before any prompt or mailbox lookup. Call only after dropping all maps.
@@ -456,27 +478,33 @@ fn resolve(
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
                 .unwrap_or(host);
-            let address = match host.parse::<IpAddr>() {
-                Ok(ip) => SocketAddr::new(ip, port),
+            let route = match host.parse::<IpAddr>() {
+                Ok(ip) => {
+                    Route::new(Arc::clone(row), SocketAddr::new(ip, port)).ok_or(Error::Input)?
+                }
                 Err(_) => (host, port)
                     .to_socket_addrs()
                     .map_err(|_| Error::Provider)?
-                    .find(|s| !s.ip().is_unspecified() && !s.ip().is_multicast())
+                    .find_map(|address| Route::new(Arc::clone(row), address))
                     .ok_or(Error::Provider)?,
             };
-            Arc::new(Route::new(Arc::clone(row), address).ok_or(Error::Input)?)
+            Arc::new(route)
         };
         next.insert(id.clone(), route);
     }
     Ok(next)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+struct WaitingSelection {
+    submitted: Instant,
+    result: Receiver<Result<(), Error>>,
+}
+
 enum Phase {
     Dormant,
-    Applying,
+    Applying(WaitingSelection),
     Applied,
-    Reversing,
+    Reversing(WaitingSelection),
     Reversed,
     FailedApply,
     FailedReverse,
@@ -485,8 +513,6 @@ struct Ticket {
     id: usize,
     next: Rows,
     phase: Phase,
-    submitted: Instant,
-    pending: Option<Receiver<Result<(), Error>>>,
 }
 struct State {
     worker: Option<Worker>,
@@ -575,8 +601,6 @@ impl PhoneHost {
             id,
             next,
             phase: Phase::Dormant,
-            submitted: Instant::now(),
-            pending: None,
         });
         Ok(id)
     }
@@ -593,25 +617,25 @@ impl PhoneHost {
             .as_mut()
             .filter(|p| p.id == id)
             .ok_or(Error::Retired)?;
-        if let Some(result) = &plan.pending {
-            let terminal = match result.try_recv() {
+        if let Phase::Applying(waiting) | Phase::Reversing(waiting) = &plan.phase {
+            let terminal = match waiting.result.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) if plan.submitted.elapsed() >= Duration::from_secs(75) => {
+                Err(TryRecvError::Empty)
+                    if waiting.submitted.elapsed() >= Duration::from_secs(75) =>
+                {
                     return Err(Error::Provider);
                 }
                 Err(TryRecvError::Empty) => return Ok(false),
                 Err(TryRecvError::Disconnected) => Err(Error::Provider),
             };
-            plan.pending = None;
-            plan.phase = match (plan.phase, terminal.is_ok()) {
-                (Phase::Applying, true) => Phase::Applied,
-                (Phase::Applying, false) => Phase::FailedApply,
-                (Phase::Reversing, true) => Phase::Reversed,
-                (Phase::Reversing, false) => Phase::FailedReverse,
-                _ => return Err(Error::Retired),
+            plan.phase = match (matches!(plan.phase, Phase::Reversing(_)), terminal.is_ok()) {
+                (false, true) => Phase::Applied,
+                (false, false) => Phase::FailedApply,
+                (true, true) => Phase::Reversed,
+                (true, false) => Phase::FailedReverse,
             };
         }
-        let rows = match (reverse, plan.phase) {
+        let rows = match (reverse, &plan.phase) {
             (false, Phase::Applied) | (true, Phase::Reversed) => return Ok(true),
             (true, Phase::Dormant) => {
                 plan.phase = Phase::Reversed;
@@ -624,12 +648,14 @@ impl PhoneHost {
         let Some(reply) = worker.as_ref().ok_or(Error::Provider)?.select(rows)? else {
             return Ok(false);
         };
-        plan.pending = Some(reply);
-        plan.submitted = Instant::now();
+        let waiting = WaitingSelection {
+            submitted: Instant::now(),
+            result: reply,
+        };
         plan.phase = if reverse {
-            Phase::Reversing
+            Phase::Reversing(waiting)
         } else {
-            Phase::Applying
+            Phase::Applying(waiting)
         };
         Ok(false)
     }
@@ -643,7 +669,7 @@ impl PhoneHost {
         let state = self.state.lock().map_err(|_| Error::Provider)?;
         let id = uuid::Uuid::from_bytes(*account).to_string();
         let rows = match &state.ticket {
-            Some(plan) if plan.phase == Phase::Applied => &plan.next,
+            Some(plan) if matches!(plan.phase, Phase::Applied) => &plan.next,
             _ => &state.selected,
         };
         if !rows
@@ -724,7 +750,7 @@ impl PhoneHost {
             return Err(Error::Provider);
         }
         let plan = state.ticket.take().expect("verified current ticket");
-        if plan.phase == Phase::Applied {
+        if matches!(plan.phase, Phase::Applied) {
             state.selected = plan.next;
         }
         Ok(())
@@ -754,9 +780,36 @@ impl PhoneHost {
 }
 
 #[cfg(test)]
-mod dial_tests {
+pub(crate) mod dial_tests {
     use super::*;
     use crate::phone::AccountRow;
+
+    pub(crate) fn a_final_call_is_rejected_when_readiness_changes(
+        host: &PhoneHost,
+        call: PrivateCall,
+    ) {
+        let (port, account, _) = call.identity();
+        let port = uuid::Uuid::parse_str(port).unwrap();
+        let account = uuid::Uuid::parse_str(account).unwrap();
+        let mut attempt = host
+            .begin_dial(
+                *port.as_bytes(),
+                *account.as_bytes(),
+                call.generations().0,
+                "741",
+            )
+            .unwrap();
+        let Some(Request::Dial { result, .. }) = attempt.command.take() else {
+            panic!("expected a dial awaiting its worker");
+        };
+        assert!(result.send(DialReply::Final(Ok(call))).is_ok());
+        let mut observed = [2, 1].into_iter();
+        assert!(matches!(
+            attempt.poll_with_readiness(|| Ok(observed.next().unwrap())),
+            Err(Error::Retired)
+        ));
+        assert_eq!(observed.next(), None);
+    }
 
     fn account(server: &str, port: u16, jitter_ms: [u32; 3]) -> PreparedAccount {
         PreparedAccount::copy(AccountRow {
@@ -839,6 +892,76 @@ mod dial_tests {
     }
 
     #[test]
+    fn pending_selection_needs_both_workers_and_exact_registration_receipts() {
+        let row = Arc::new(account("127.0.0.1", 5060, [20, 40, 100]));
+        let id = row.account_id().to_string();
+        let (result, _receipt) = mpsc::sync_channel(1);
+        let now = Instant::now();
+        let mut plan = PendingSelection {
+            started: now,
+            rows: BTreeMap::from([(id.clone(), row)]),
+            result,
+        };
+        let mut observed = BTreeMap::from([(id.clone(), (1, 2))]);
+        assert_eq!(
+            plan.outcome(&observed, true, Ok(()), Ok(true)),
+            Some(Ok(()))
+        );
+        assert_eq!(plan.outcome(&observed, false, Ok(()), Ok(true)), None);
+        assert_eq!(plan.outcome(&observed, true, Ok(()), Ok(false)), None);
+        assert_eq!(
+            plan.outcome(&observed, false, Err(Error::Provider), Ok(true)),
+            Some(Err(Error::Provider))
+        );
+        assert_eq!(
+            plan.outcome(&observed, true, Ok(()), Err(&Error::Provider)),
+            Some(Err(Error::Provider))
+        );
+        assert_eq!(plan.outcome(&BTreeMap::new(), true, Ok(()), Ok(true)), None);
+        observed.insert(id.clone(), (2, 2));
+        assert_eq!(plan.outcome(&observed, true, Ok(()), Ok(true)), None);
+        observed.insert(id, (1, 4));
+        assert_eq!(
+            plan.outcome(&observed, true, Ok(()), Ok(true)),
+            Some(Err(Error::Provider))
+        );
+        plan.started = now - Duration::from_secs(70);
+        assert_eq!(
+            plan.outcome(&BTreeMap::new(), true, Ok(()), Ok(true)),
+            Some(Err(Error::Provider))
+        );
+    }
+
+    #[test]
+    fn failing_one_transport_discards_its_old_observations_without_hiding_the_other() {
+        let mut observed = BTreeMap::new();
+        let statuses = [1, 1, 2, 3, 0, 4, 3, 0, 4];
+        let native: Vec<_> = statuses
+            .iter()
+            .enumerate()
+            .map(|(state, _)| {
+                (
+                    format!("sip-{state}"),
+                    crate::sip_provider::Status {
+                        generation: state as u64 + 1,
+                        state: state as u32,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let iax = || vec![(String::from("iax"), 12, 2)];
+        record_registrations(&mut observed, iax(), Ok(&native));
+        for ((id, native), expected) in native.iter().zip(statuses) {
+            assert_eq!(observed[id], (native.generation, expected));
+        }
+        assert_eq!(observed["iax"], (12, 2));
+
+        record_registrations(&mut observed, iax(), Err(&Error::Provider));
+        assert_eq!(observed, BTreeMap::from([(String::from("iax"), (12, 2))]));
+    }
+
+    #[test]
     fn a_full_handoff_retries_the_same_request_and_cancels_only_its_owner() {
         let (requests, worker) = mpsc::sync_channel(1);
         let attempt = |destination: &str| {
@@ -899,5 +1022,348 @@ mod dial_tests {
         assert!(result.send(DialReply::Final(Err(Error::Provider))).is_ok());
         assert!(matches!(second.advance(), Err(Error::Provider)));
         assert!(matches!(worker.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn a_cancelled_dial_remains_retired_when_the_worker_receives_it() {
+        let jitter = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        let paths = NativePaths {
+            jitter: jitter.into(),
+            sip: PathBuf::new(),
+            iax: PathBuf::new(),
+            g711: PathBuf::new(),
+        };
+        let mut worker = Worker::open(
+            &paths,
+            Arc::new(|_| panic!("an unowned request cannot admit a call")),
+        )
+        .unwrap();
+
+        for (cancelled, expected) in [(true, Error::Retired), (false, Error::Provider)] {
+            let (result, reply) = mpsc::sync_channel(1);
+            let request = Request::Dial {
+                progress: Arc::new(crate::progress::Progress::default()),
+                port: uuid::Uuid::from_bytes([1; 16]).to_string(),
+                account: uuid::Uuid::from_bytes([2; 16]).to_string(),
+                generation: 1,
+                destination: "741".into(),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(cancelled)),
+                result,
+            };
+            assert!(worker.requests.send(request).is_ok());
+            assert!(matches!(
+                reply.recv_timeout(Duration::from_secs(2)),
+                Ok(DialReply::Final(Err(error))) if error == expected
+            ));
+        }
+        assert_eq!(worker.stop(Duration::from_secs(2)), Ok(true));
+    }
+
+    #[test]
+    fn an_unconfirmed_iax_selection_cannot_accept_a_queued_dial_or_report_clean_shutdown() {
+        let jitter = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        let paths = NativePaths {
+            jitter: jitter.into(),
+            sip: PathBuf::new(),
+            iax: PathBuf::new(),
+            g711: PathBuf::new(),
+        };
+        let mut worker = Worker::open(
+            &paths,
+            Arc::new(|_| panic!("an unconfirmed account cannot admit a call")),
+        )
+        .unwrap();
+        let row = PreparedAccount::copy(crate::phone::AccountRow {
+            port_id: [1; 16],
+            account_id: [2; 16],
+            generation: 1,
+            protocol: Protocol::Iax2,
+            server: "127.0.0.1",
+            port: 4569,
+            username: "test",
+            credential: b"fixture-only",
+            jitter_ms: [20, 40, 100],
+        })
+        .unwrap();
+        let port = row.port_id().to_string();
+        let account = row.account_id().to_string();
+        let selection = worker
+            .select(BTreeMap::from([(account.clone(), Arc::new(row))]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selection.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(Error::Provider)
+        );
+
+        let (result, reply) = mpsc::sync_channel(1);
+        let request = Request::Dial {
+            progress: Arc::new(crate::progress::Progress::default()),
+            port,
+            account,
+            generation: 1,
+            destination: "741".into(),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            result,
+        };
+        assert!(worker.requests.send(request).is_ok());
+        assert!(matches!(
+            reply.recv_timeout(Duration::from_secs(2)),
+            Ok(DialReply::Final(Err(Error::Retired)))
+        ));
+        assert_eq!(worker.stop(Duration::from_secs(2)), Err(Error::Provider));
+    }
+
+    // Keep the control owner live while its existing worker requests and receipts are
+    // advanced manually. The real registrar tests exercise production worker service.
+    fn configured_control_owner() -> (PhoneHost, Receiver<Request>) {
+        control_owner_for(Arc::new(account("127.0.0.1", 5060, [20, 40, 100])))
+    }
+
+    fn control_owner_for(row: Arc<PreparedAccount>) -> (PhoneHost, Receiver<Request>) {
+        let host = PhoneHost::new(
+            NativePaths {
+                sip: PathBuf::new(),
+                iax: PathBuf::new(),
+                g711: PathBuf::new(),
+                jitter: PathBuf::new(),
+            },
+            Arc::new(|_| panic!("no incoming call is expected")),
+        );
+        let key = row.account_id().to_string();
+        let generation = row.generation();
+        let (requests, pending) = mpsc::sync_channel(1);
+        let (_, departed) = mpsc::sync_channel(1);
+        {
+            let mut state = host.state.lock().unwrap();
+            state.selected.insert(key.clone(), row);
+            state.worker = Some(Worker {
+                requests,
+                providers: Providers::default(),
+                finished: None,
+                departed,
+                stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                retired_uncertain: false,
+                live_jitter: false,
+                observed: Arc::new(Mutex::new(BTreeMap::from([(key, (generation, 2))]))),
+            });
+        }
+        (host, pending)
+    }
+
+    // Deliver the exact public dial request to a deterministic selected-account mailbox.
+    pub(crate) fn forward_iax_dial(
+        row: Arc<PreparedAccount>,
+        forward: impl FnOnce(
+            String,
+            Arc<std::sync::atomic::AtomicBool>,
+            SyncSender<DialReply>,
+        ) -> crate::iax::DialHandoff,
+    ) -> (PhoneHost, DialAttempt) {
+        let (host, requests) = control_owner_for(Arc::clone(&row));
+        let mut attempt = host
+            .begin_dial(
+                *row.port_id().as_bytes(),
+                *row.account_id().as_bytes(),
+                row.generation(),
+                "1842",
+            )
+            .unwrap();
+        assert!(attempt.poll(&host).unwrap().is_none());
+        let Request::Dial {
+            destination,
+            cancel,
+            result,
+            ..
+        } = requests.try_recv().unwrap()
+        else {
+            panic!("expected the selected account's dial request");
+        };
+        let handoff = forward(destination, cancel, result.clone());
+        assert!(result.try_send(DialReply::Iax(handoff)).is_ok());
+        assert!(attempt.poll(&host).unwrap().is_none());
+        (host, attempt)
+    }
+
+    pub(crate) fn configured_account_status(status: u32) -> PhoneHost {
+        let (host, _) = configured_control_owner();
+        {
+            let state = host.state.lock().unwrap();
+            let mut observed = state.worker.as_ref().unwrap().observed.lock().unwrap();
+            observed.values_mut().next().unwrap().1 = status;
+        }
+        host
+    }
+
+    #[test]
+    fn a_provider_without_live_jitter_retains_the_running_selection() {
+        let (host, requests) = configured_control_owner();
+        let changed = account("127.0.0.1", 5060, [20, 60, 100]);
+        assert_eq!(host.prepare(vec![changed]), Err(Error::Provider));
+        assert_eq!(host.observe(&[1; 16], &[2; 16], 1), Ok(2));
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+        let state = host.state.lock().unwrap();
+        assert!(state.ticket.is_none());
+        assert_eq!(
+            state.selected.values().next().unwrap().jitter_ms(),
+            [20, 40, 100]
+        );
+    }
+
+    #[test]
+    fn a_pending_dial_cannot_enter_the_worker_after_registration_readiness_changes() {
+        let (host, requests) = configured_control_owner();
+        let mut dial = host.begin_dial([1; 16], [2; 16], 1, "222").unwrap();
+        {
+            let state = host.state.lock().unwrap();
+            let mut observed = state.worker.as_ref().unwrap().observed.lock().unwrap();
+            observed.values_mut().next().unwrap().1 = 1;
+        }
+        assert!(matches!(dial.poll(&host), Err(Error::Retired)));
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn an_unconfirmed_worker_shutdown_retains_its_failure_after_join() {
+        let (host, _requests) = configured_control_owner();
+        let mut state = host.state.lock().unwrap();
+        let owner = state.worker.as_mut().unwrap();
+        let (finish, release) = mpsc::channel();
+        let (departure, departed) = mpsc::channel();
+        owner.departed = departed;
+        owner.finished = Some(thread::spawn(move || {
+            let _departure = departure;
+            release.recv().map_err(|_| Error::Provider)?;
+            Err(Error::Provider)
+        }));
+        assert_eq!(owner.stop(Duration::ZERO), Ok(false));
+        assert_eq!(owner.stop(Duration::from_millis(1)), Ok(false));
+        finish.send(()).unwrap();
+        assert_eq!(owner.stop(Duration::from_secs(2)), Err(Error::Provider));
+        assert!(owner.finished.is_none());
+        assert_eq!(owner.stop(Duration::ZERO), Err(Error::Provider));
+    }
+
+    #[test]
+    fn a_legacy_iax_executor_rejects_unsupported_buffer_policies_before_publication() {
+        use std::path::Path;
+
+        let (host, requests) = configured_control_owner();
+        let mut client = crate::iax::IaxClient::open(
+            Path::new("librptadviax2.so.2"),
+            Path::new("librptadv_codec_g711.so.1"),
+        )
+        .unwrap();
+        client.use_legacy_executor_for_test();
+        let row = |jitter_ms| crate::calls::echo_account_generation(4569, 1, jitter_ms);
+        let initial = Arc::new(row([20, 40, 100]));
+        let alternative = row([10, 20, 40]);
+        let id = initial.account_id().to_string();
+        {
+            let mut state = host.state.lock().unwrap();
+            state.selected.clear();
+            let owner = state.worker.as_mut().unwrap();
+            owner.live_jitter = true;
+            owner.providers.iax = Some(client);
+            *owner.observed.lock().unwrap() = BTreeMap::from([(id.clone(), (1, 2))]);
+        }
+        // First installation rejects a buffer profile the older executor cannot create.
+        assert_eq!(host.prepare(vec![alternative]), Err(Error::Provider));
+        {
+            host.state
+                .lock()
+                .unwrap()
+                .selected
+                .insert(id, Arc::clone(&initial));
+        }
+        // An installed account also cannot apply an unsupported live policy change.
+        assert_eq!(host.prepare(vec![row([10, 20, 40])]), Err(Error::Provider));
+        let accepted = host.prepare(vec![row([20, 40, 100])]).unwrap();
+        assert_eq!(host.release(accepted), Ok(()));
+        assert_eq!(
+            host.observe(
+                initial.port_id().as_bytes(),
+                initial.account_id().as_bytes(),
+                1
+            ),
+            Ok(2)
+        );
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn pending_configuration_withdrawal_survives_pressure_and_keeps_its_owner_on_failure() {
+        let (host, requests) = configured_control_owner();
+        assert_eq!(host.stop(), Ok(false));
+        let mut dial = host.begin_dial([1; 16], [2; 16], 1, "222").unwrap();
+        assert!(dial.poll(&host).unwrap().is_none());
+        let withdraw = host.prepare(Vec::new()).unwrap();
+        assert_eq!(host.drive(withdraw, false), Ok(false));
+        let Request::Dial {
+            destination,
+            result,
+            ..
+        } = requests.try_recv().unwrap()
+        else {
+            panic!("the queued dial must stay first")
+        };
+        assert_eq!(destination, "222");
+        drop(result);
+        assert!(matches!(dial.poll(&host), Err(Error::Provider)));
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+
+        assert_eq!(host.drive(withdraw, false), Ok(false));
+        let Request::Select { rows, result, .. } = requests.try_recv().unwrap() else {
+            panic!("expected withdrawal after mailbox capacity returns")
+        };
+        assert!(rows.is_empty());
+        assert_eq!(host.drive(withdraw, true), Ok(false));
+        assert_eq!(host.release(withdraw), Err(Error::Provider));
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+        {
+            let mut state = host.state.lock().unwrap();
+            let Phase::Applying(waiting) = &mut state.ticket.as_mut().unwrap().phase else {
+                panic!("the withdrawal must still be in flight");
+            };
+            waiting.submitted = Instant::now() - Duration::from_secs(75);
+        }
+        assert_eq!(host.drive(withdraw, true), Err(Error::Provider));
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(host.observe(&[1; 16], &[2; 16], 1), Ok(2));
+
+        drop(result);
+        assert_eq!(host.drive(withdraw, true), Ok(false));
+        let Request::Select { rows, result, .. } = requests.try_recv().unwrap() else {
+            panic!("expected reversal to restore the prior selection")
+        };
+        let id = uuid::Uuid::from_bytes([2; 16]).to_string();
+        assert_eq!(rows.len(), 1);
+        assert!(Arc::ptr_eq(
+            &rows[&id],
+            &host.state.lock().unwrap().selected[&id]
+        ));
+        result.send(Err(Error::Provider)).unwrap();
+        assert_eq!(host.drive(withdraw, true), Err(Error::Provider));
+        assert_eq!(host.release(withdraw), Err(Error::Provider));
+        assert_eq!(host.stop(), Ok(false));
+        assert_eq!(host.observe(&[1; 16], &[2; 16], 1), Ok(2));
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn disconnected_configuration_owner_leaves_an_unsubmitted_plan_reversible() {
+        let (host, requests) = configured_control_owner();
+        let withdraw = host.prepare(Vec::new()).unwrap();
+        let mut dial = host.begin_dial([1; 16], [2; 16], 1, "222").unwrap();
+        drop(requests);
+        assert!(matches!(dial.poll(&host), Err(Error::Provider)));
+        assert_eq!(host.drive(withdraw, false), Err(Error::Provider));
+        assert_eq!(host.drive(withdraw, true), Ok(true));
+        assert_eq!(host.drive(withdraw, false), Err(Error::Provider));
+        assert_eq!(host.release(withdraw), Ok(()));
+        assert_eq!(host.observe(&[1; 16], &[2; 16], 1), Ok(2));
+        assert_eq!(host.stop(), Ok(false));
     }
 }

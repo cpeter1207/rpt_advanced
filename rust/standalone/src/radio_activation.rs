@@ -56,11 +56,25 @@ pub struct ProductRadioCallbacks {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdatePhase {
-    Idle,
     AwaitingAcceptance,
     Staged,
     Finishing(bool),
     Recovery,
+}
+
+struct NativeUpdate {
+    phase: UpdatePhase,
+    accept: unsafe extern "C" fn(*mut c_void) -> i32,
+    finish: unsafe extern "C" fn(*mut c_void, u32) -> i32,
+}
+
+impl NativeUpdate {
+    fn candidate_acknowledged(&self) -> bool {
+        matches!(
+            self.phase,
+            UpdatePhase::Staged | UpdatePhase::Finishing(true)
+        )
+    }
 }
 
 /// Native station handle; its shared product owns every hardware and DSP resource.
@@ -70,7 +84,7 @@ pub struct ActiveRadio {
     // native handle from successful creation through synchronous destruction.
     handle: NonNull<c_void>,
     api: abi::UrpAstDescriptor,
-    update: UpdatePhase,
+    update: Option<NativeUpdate>,
     stop: unsafe extern "C" fn(*mut c_void) -> i32,
     destroy: unsafe extern "C" fn(*mut c_void),
     site_bind: unsafe extern "C" fn(*mut c_void, u32, *const abi::UrpAstSiteBinding) -> i32,
@@ -83,7 +97,7 @@ impl std::fmt::Debug for ActiveRadio {
         formatter
             .debug_struct("ActiveRadio")
             .field("open", &true)
-            .field("updating", &(self.update != UpdatePhase::Idle))
+            .field("updating", &self.update.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -193,7 +207,7 @@ impl ActiveRadio {
             physical_providers,
             handle,
             api: retain_operations(api),
-            update: UpdatePhase::Idle,
+            update: None,
             stop,
             destroy,
             site_bind,
@@ -329,10 +343,7 @@ impl ActiveRadio {
         generation_id: u64,
         maximum_frames: u32,
     ) -> Result<Option<NativeUpdateToken>, i32> {
-        if self.update != UpdatePhase::Idle {
-            return Err(-5);
-        }
-        let (Some(begin), Some(_), Some(_), Some(destroy)) = (
+        let (Some(begin), Some(accept), Some(finish), Some(destroy)) = (
             self.api.native_begin_update,
             self.api.native_accept_update,
             self.api.native_finish_update,
@@ -373,7 +384,11 @@ impl ActiveRadio {
         if token.handle.is_null() {
             return Err(-1);
         }
-        self.update = UpdatePhase::AwaitingAcceptance;
+        self.update = Some(NativeUpdate {
+            phase: UpdatePhase::AwaitingAcceptance,
+            accept,
+            finish,
+        });
         // SAFETY: this uniquely owned token is transferred into its original
         // station mailbox. Destroying its emptied wrapper never frees live ports.
         let code = unsafe { begin(self.handle.as_ptr(), token.handle) };
@@ -386,14 +401,6 @@ impl ActiveRadio {
         }
     }
 
-    fn accept_once(&self) -> i32 {
-        let Some(accept) = self.api.native_accept_update else {
-            return -7;
-        };
-        // SAFETY: this serialized native station owns the same in-flight update.
-        unsafe { accept(self.handle.as_ptr()) }
-    }
-
     /// Stage on this native owner and poll once. Only a preparation-time incompatibility
     /// may request an untouched device handoff; an error after begin requires recovery.
     pub(crate) fn stage_typed(
@@ -402,12 +409,15 @@ impl ActiveRadio {
         generation: u64,
         maximum: u32,
     ) -> i32 {
+        if self.has_typed_update() {
+            return -5;
+        }
         match self.begin_update(plan, generation, maximum) {
             Ok(Some(_token)) => self.poll_typed_stage(),
             Ok(None) => 1,
             Err(code) => {
-                if self.update == UpdatePhase::AwaitingAcceptance {
-                    self.update = UpdatePhase::Recovery;
+                if let Some(update) = self.update.as_mut() {
+                    update.phase = UpdatePhase::Recovery;
                 }
                 if code < 0 { code } else { -7 }
             }
@@ -415,55 +425,60 @@ impl ActiveRadio {
     }
 
     pub(crate) fn poll_typed_stage(&mut self) -> i32 {
-        match self.update {
-            UpdatePhase::Staged => 0,
-            UpdatePhase::AwaitingAcceptance => match self.accept_once() {
-                0 => {
-                    self.update = UpdatePhase::Staged;
-                    0
+        match self.update.as_mut() {
+            Some(NativeUpdate {
+                phase: UpdatePhase::Staged,
+                ..
+            }) => 0,
+            Some(update) if update.phase == UpdatePhase::AwaitingAcceptance => {
+                // SAFETY: this serialized station retains the callbacks for this update.
+                match unsafe { (update.accept)(self.handle.as_ptr()) } {
+                    0 => {
+                        update.phase = UpdatePhase::Staged;
+                        0
+                    }
+                    1 => 2,
+                    code => {
+                        update.phase = UpdatePhase::Recovery;
+                        if code < 0 { code } else { -7 }
+                    }
                 }
-                1 => 2,
-                code => {
-                    self.update = UpdatePhase::Recovery;
-                    if code < 0 { code } else { -7 }
-                }
-            },
+            }
             _ => -7,
         }
     }
 
     pub(crate) fn has_typed_update(&self) -> bool {
-        self.update != UpdatePhase::Idle
+        self.update.is_some()
     }
 
     pub(crate) fn candidate_acknowledged(&self) -> bool {
-        matches!(
-            self.update,
-            UpdatePhase::Staged | UpdatePhase::Finishing(true)
-        )
+        self.update
+            .as_ref()
+            .is_some_and(NativeUpdate::candidate_acknowledged)
     }
 
     /// Poll one finish step. Reversal remains possible during partial adoption, but an
     /// unacknowledged or recovery-only edit can never be committed.
     pub(crate) fn finish_typed(&mut self, commit: bool) -> i32 {
-        if !self.has_typed_update() || (commit && !self.candidate_acknowledged()) {
-            return -7;
-        }
-        let Some(finish) = self.api.native_finish_update else {
+        let Some(update) = self.update.as_mut() else {
             return -7;
         };
+        if commit && !update.candidate_acknowledged() {
+            return -7;
+        }
         // SAFETY: the exact candidate and station remain retained between these bounded polls.
-        match unsafe { finish(self.handle.as_ptr(), u32::from(commit)) } {
+        match unsafe { (update.finish)(self.handle.as_ptr(), u32::from(commit)) } {
             0 => {
-                self.update = UpdatePhase::Idle;
+                self.update = None;
                 0
             }
             1 => {
-                self.update = UpdatePhase::Finishing(commit);
+                update.phase = UpdatePhase::Finishing(commit);
                 2
             }
             code => {
-                self.update = UpdatePhase::Recovery;
+                update.phase = UpdatePhase::Recovery;
                 if code < 0 { code } else { -7 }
             }
         }
@@ -714,23 +729,29 @@ pub(crate) mod tests {
         }
 
         let mut radio = radio_without_optional_operations();
-        radio.api.native_accept_update = Some(accept);
-        radio.api.native_finish_update = Some(finish);
+        assert_eq!(radio.finish_typed(false), -7);
         for (provider_status, expected) in [(-23, -23), (3, -7)] {
-            radio.update = UpdatePhase::AwaitingAcceptance;
+            radio.update = Some(NativeUpdate {
+                phase: UpdatePhase::AwaitingAcceptance,
+                accept,
+                finish,
+            });
             ACCEPT_STATUS.set(1);
             assert_eq!(radio.poll_typed_stage(), 2);
             ACCEPT_STATUS.set(provider_status);
             assert_eq!(radio.poll_typed_stage(), expected);
-            assert_eq!(radio.update, UpdatePhase::Recovery);
+            assert_eq!(radio.update.as_ref().unwrap().phase, UpdatePhase::Recovery);
             assert_eq!(radio.finish_typed(true), -7);
 
             FINISH_STATUS.set(provider_status);
             assert_eq!(radio.finish_typed(false), expected);
-            assert_eq!(radio.update, UpdatePhase::Recovery);
+            assert_eq!(radio.update.as_ref().unwrap().phase, UpdatePhase::Recovery);
             FINISH_STATUS.set(1);
             assert_eq!(radio.finish_typed(false), 2);
-            assert_eq!(radio.update, UpdatePhase::Finishing(false));
+            assert_eq!(
+                radio.update.as_ref().unwrap().phase,
+                UpdatePhase::Finishing(false)
+            );
             FINISH_STATUS.set(0);
             assert_eq!(radio.finish_typed(false), 0);
             assert!(!radio.has_typed_update());
@@ -782,7 +803,7 @@ pub(crate) mod tests {
             physical_providers: None,
             handle: NonNull::<u8>::dangling().cast(),
             api,
-            update: UpdatePhase::Idle,
+            update: None,
             stop,
             destroy,
             site_bind,
@@ -1297,20 +1318,28 @@ pub(crate) mod tests {
         api.native_site_publish = Some(site_publish);
         api.native_site_snapshot = Some(site_snapshot);
         providers.abi_version = 1;
-        for (scenario, expected_status, expected_calls) in [
+        for (scenario, feedback, expected_status, expected_calls) in [
             (
                 (0, true, 0),
+                true,
                 None,
                 &["create", "feedback", "start", "stop", "destroy"][..],
             ),
             (
+                (0, true, 0),
+                false,
+                None,
+                &["create", "start", "stop", "destroy"][..],
+            ),
+            (
                 (0, true, -8),
+                true,
                 Some(-8),
                 &["create", "feedback", "start", "stop", "destroy"][..],
             ),
-            ((-7, true, 0), Some(-7), &["create", "destroy"][..]),
-            ((-7, false, 0), Some(-7), &["create"][..]),
-            ((0, false, 0), Some(-1), &["create"][..]),
+            ((-7, true, 0), true, Some(-7), &["create", "destroy"][..]),
+            ((-7, false, 0), true, Some(-7), &["create"][..]),
+            ((0, false, 0), true, Some(-1), &["create"][..]),
         ] {
             CALLS.with(|calls| calls.borrow_mut().clear());
             RESULTS.set(scenario);
@@ -1320,7 +1349,7 @@ pub(crate) mod tests {
                 transmit: Some(transmit),
                 transmit_context: NonNull::<u8>::dangling().as_ptr().cast(),
                 metadata: None,
-                feedback: Some(abi::UrpRadioFeedbackPort {
+                feedback: feedback.then_some(abi::UrpRadioFeedbackPort {
                     struct_size: std::mem::size_of::<abi::UrpRadioFeedbackPort>() as u32,
                     abi_version: abi::URP_RADIO_FEEDBACK_ABI_VERSION,
                     context: std::ptr::null_mut(),

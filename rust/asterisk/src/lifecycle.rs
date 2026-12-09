@@ -111,6 +111,30 @@ unsafe extern "C" fn load(
     file: *const ffi::rptadv_file_descriptor,
     speech: *const ffi::rptadv_speech_descriptor,
 ) -> i32 {
+    // SAFETY: the loader retains these modules and descriptors through initialization and confirmed unload.
+    unsafe {
+        load_with_asl(
+            module,
+            product,
+            management,
+            control,
+            file,
+            speech,
+            crate::services::HostServicesOwner::install_asl,
+        )
+    }
+}
+
+/// Run the module load with the host's fallible ASL worker installation step.
+unsafe fn load_with_asl(
+    module: *mut c_void,
+    product: *const ffi::rptadv_product_descriptor_v1,
+    management: *const ffi::rptadv_product_management_v1,
+    control: *const ffi::rptadv_control_descriptor_v1,
+    file: *const ffi::rptadv_file_descriptor,
+    speech: *const ffi::rptadv_speech_descriptor,
+    install_asl: fn(&mut crate::services::HostServicesOwner) -> std::io::Result<()>,
+) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         let mut selected = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if selected.is_some()
@@ -147,7 +171,7 @@ unsafe extern "C" fn load(
         let mut services = crate::services::HostServicesOwner::new();
         services.install_private(product.descriptor());
         services.install_echo(product.descriptor(), control);
-        if services.install_asl().is_err() {
+        if install_asl(&mut services).is_err() {
             return 1;
         }
         // SAFETY: input is borrowed synchronously and the live host is retained

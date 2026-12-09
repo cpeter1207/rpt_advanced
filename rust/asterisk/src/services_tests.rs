@@ -19,6 +19,7 @@ const FEEDBACK_ACK_WRONG: u8 = 61;
 const REMOTE_TICKET_EMPTY: u8 = 62;
 const REMOTE_TICKET_WITHOUT_CONTEXT: u8 = 63;
 const REMOTE_TICKET_WITHOUT_TAKE: u8 = 64;
+const FEEDBACK_OPTION_FAILED: u8 = 65;
 
 thread_local! {
     static PARTIAL_TICKET_DROPS: Cell<u8> = const { Cell::new(0) };
@@ -33,7 +34,12 @@ fn feedback_binding_requires_public_channel_ack_and_preserves_legacy_ownership()
     unsafe {
         let mut radio = null;
         assert_eq!(radio_open(null, c"usb".as_ptr(), 3, 8, &mut radio), 0);
-        for (failure, expected) in [(FEEDBACK_ACK_MISSING, -7), (FEEDBACK_ACK_WRONG, -7), (0, 0)] {
+        for (failure, expected) in [
+            (FEEDBACK_ACK_MISSING, -7),
+            (FEEDBACK_ACK_WRONG, -7),
+            (FEEDBACK_OPTION_FAILED, -11),
+            (0, 0),
+        ] {
             host(|state| state.failure = failure);
             let mut binding: ffi::rptadv_radio_feedback_binding_v1 = std::mem::zeroed();
             binding.request.struct_size = size_of_val(&binding) as u32;
@@ -519,6 +525,7 @@ unsafe extern "C" fn ast_channel_setoption(
         binding.accepted_abi_version = match host(|state| state.failure) {
             FEEDBACK_ACK_MISSING => 0,
             FEEDBACK_ACK_WRONG => 2,
+            FEEDBACK_OPTION_FAILED => return -11,
             _ => ffi::URP_AST_FEEDBACK_OPTION_ABI_VERSION,
         };
         return 0;
@@ -995,7 +1002,7 @@ fn peer_services_validate_buffers_dispatch_borrowed_events_and_release_once() {
         // A transport ending without its own channel's hangup source is a failure.
         host(|state| state.failure = 31);
         for (source, expected) in [(c"", -1), (c"IAX2/test", ffi::RPTADV_PEER_REMOTE_HANGUP)] {
-            host(|state| state.hangup_source = source);
+            host(|state| state.hangup_source = Some(source));
             assert_eq!(peer_ready(null, peer), expected);
             assert_eq!(peer_read(null, peer, Some(event), context), expected);
         }

@@ -58,3 +58,29 @@ impl HostServicesOwner {
             .is_none_or(|host| host.stop_within(std::time::Duration::from_secs(2)) == Ok(true))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installing_phone_requires_both_product_callbacks() {
+        // SAFETY: the unfilled ABI callbacks and fields are nullable pointers and scalars.
+        let product: ffi::rptadv_product_descriptor_v1 = unsafe { std::mem::zeroed() };
+        let mut host = HostServicesOwner::new();
+        host.install_private(&product);
+        assert!(host.descriptor().phone_provider.is_null());
+        assert!(host.private_stopped());
+    }
+
+    #[test]
+    fn private_transport_refuses_an_ordinary_iax_channel() {
+        crate::fixture::reset();
+        let peer = PeerIo::dial(c"radio@host/200", c"100", 8, || true).unwrap();
+        let raw = into_raw(peer, "1000", "2000");
+        // SAFETY: raw owns a live IAX member of the common frontend enum.
+        assert!(unsafe { Adapter::call(raw) }.is_none());
+        unsafe { peer_destroy(ptr::null_mut(), raw) };
+        crate::fixture::host(|state| state.clean());
+    }
+}

@@ -235,6 +235,7 @@ mod tests {
     struct Stub {
         created: Option<(u64, u32)>,
         prepared: Vec<(u64, u32)>,
+        stopped_after_prepare: bool,
         pending_accept: bool,
         finish_calls: u32,
         reverted: bool,
@@ -289,8 +290,15 @@ mod tests {
     }
 
     unsafe extern "C" fn begin(handle: *mut c_void, _: *mut c_void) -> i32 {
-        unsafe { observe(handle, |state| state.pending_accept = true) };
-        0
+        unsafe {
+            observe(handle, |state| {
+                if state.stopped_after_prepare {
+                    return abi::URP_AST_NOT_READY;
+                }
+                state.pending_accept = true;
+                0
+            })
+        }
     }
 
     unsafe extern "C" fn accept(handle: *mut c_void) -> i32 {
@@ -440,12 +448,30 @@ mod tests {
         drop(station.prepare_update(&candidate, 2, 1).unwrap());
         assert_eq!(guard.lock().unwrap().tokens_destroyed, 1);
         assert_eq!(station.accept_update(), Err(PreparationError::NoUpdate));
+
+        // Native stop can occur after preparation and before the token transfers.
+        let update = station.prepare_update(&candidate, 2, 160).unwrap();
+        guard.lock().unwrap().stopped_after_prepare = true;
+        assert_eq!(
+            update.begin(),
+            Err(PreparationError::Rejected {
+                status: abi::URP_AST_NOT_READY,
+                field: None,
+            })
+        );
+        assert_eq!(station.accept_update(), Err(PreparationError::NoUpdate));
+        {
+            let mut state = guard.lock().unwrap();
+            assert_eq!(state.tokens_destroyed, 2);
+            assert!(!state.native_destroyed);
+            state.stopped_after_prepare = false;
+        }
         station
             .prepare_update(&candidate, 3, 4096)
             .unwrap()
             .begin()
             .unwrap();
-        assert_eq!(guard.lock().unwrap().tokens_destroyed, 2);
+        assert_eq!(guard.lock().unwrap().tokens_destroyed, 3);
         assert_eq!(station.accept_update().unwrap(), UpdateStatus::Pending);
         assert_eq!(
             station.prepare_update(&candidate, 4, 160).err(),
@@ -487,9 +513,9 @@ mod tests {
         assert_eq!(station.accept_update(), Err(PreparationError::NoUpdate));
         assert_eq!(
             guard.lock().unwrap().prepared,
-            [(2, 1), (3, 4096), (4, 160)]
+            [(2, 1), (2, 160), (3, 4096), (4, 160)]
         );
-        assert_eq!(guard.lock().unwrap().tokens_destroyed, 3);
+        assert_eq!(guard.lock().unwrap().tokens_destroyed, 4);
         assert!(!guard.lock().unwrap().reverted);
         drop(station);
         assert!(guard.lock().unwrap().native_destroyed);

@@ -160,7 +160,18 @@ pub struct TextExecutor {
     nodes: BTreeMap<String, Arc<AtomicUsize>>,
     node_count: usize,
 }
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_WORKER_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl TextExecutor {
+    #[cfg(test)]
+    pub(crate) fn refuse_next_worker_start() {
+        REFUSE_WORKER_START.set(true);
+    }
+
     /// Allocate checked admission storage before publishing a station generation.
     pub fn new(node_count: usize, preparer: NativeMediaPreparer) -> Result<Self, MediaError> {
         let mut executor = Self::prepare(node_count, preparer)?;
@@ -195,6 +206,10 @@ impl TextExecutor {
         }
         if !self.workers.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if REFUSE_WORKER_START.replace(false) {
+            return Err(MediaError::Io);
         }
         for index in 0..2 {
             let state = Arc::clone(&self.state);
@@ -554,9 +569,6 @@ fn produce(state: &State, job: &Job) -> Result<(), MediaError> {
     })?;
     let mut chunk = [0.0; 4096];
     let first = stream.read(&mut chunk, &cancelled)?;
-    if first == 0 {
-        return Err(MediaError::InvalidOutput);
-    }
     let rate = stream.sample_rate_hz();
     let (producer, ring) =
         InboundRing::open(rate, InboundPolicy::Media).map_err(|_| MediaError::Io)?;

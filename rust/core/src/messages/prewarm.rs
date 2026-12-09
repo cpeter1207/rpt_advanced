@@ -56,15 +56,15 @@ impl MessageCatalog {
 
     /// Extract the fixed clock cue and independently resolved daypart sentences.
     pub(crate) fn clock_warmup(&self) -> Vec<String> {
-        let Some((_, pattern)) = self.warmup_pattern("time-announcement") else {
-            return Vec::new();
-        };
+        let elements = self
+            .warmup_pattern("time-announcement")
+            .map_or(&[][..], |(_, pattern)| pattern.elements.as_slice());
         let [
             greeting,
             PatternElement::TextElement { value },
             time,
             ending @ ..,
-        ] = pattern.elements.as_slice()
+        ] = elements
         else {
             return Vec::new();
         };

@@ -310,7 +310,7 @@ impl Record {
         limits: CaptureLimits,
         request: Request,
         working: Working,
-        final_state: &[u8],
+        final_state: String,
         gc: Option<GcResult>,
         work: Work,
     ) -> Result<Self> {
@@ -320,7 +320,7 @@ impl Record {
             request,
             bounds: limits.into(),
             working,
-            final_state: document(final_state)?,
+            final_state,
             gc,
             pending: Some(work),
         };
@@ -534,25 +534,28 @@ impl Record {
 pub(super) fn limit(limits: CaptureLimits) -> u64 {
     limits.max_total_bytes.min(64 * 1024 * 1024)
 }
+
+struct RecordBuffer {
+    bytes: Vec<u8>,
+    remaining: u64,
+}
+
+impl Write for RecordBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(data.len() as u64)
+            .ok_or_else(|| io::Error::other("record limit"))?;
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn encode<T: Serialize>(value: &T, cap: u64) -> Result<Vec<u8>> {
-    struct Bounded {
-        bytes: Vec<u8>,
-        remaining: u64,
-    }
-    impl Write for Bounded {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.remaining = self
-                .remaining
-                .checked_sub(data.len() as u64)
-                .ok_or_else(|| io::Error::other("record limit"))?;
-            self.bytes.extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut w = Bounded {
+    let mut w = RecordBuffer {
         bytes: Vec::new(),
         remaining: cap,
     };
@@ -580,4 +583,41 @@ pub(super) fn read(
         return Err(MaintenanceError::InvalidGraph);
     }
     Ok(Some((r, hash(&bytes))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::configuration_transaction::tests::with_public_transaction;
+
+    #[test]
+    fn record_buffer_preserves_its_bytes_and_budget_after_flush() {
+        let mut buffer = RecordBuffer {
+            bytes: Vec::new(),
+            remaining: 4,
+        };
+        buffer.write_all(b"ab").unwrap();
+        buffer.flush().unwrap();
+        assert!(buffer.write_all(b"cde").is_err());
+        buffer.write_all(b"cd").unwrap();
+        assert_eq!(buffer.bytes, b"abcd");
+
+        assert_eq!(encode(&"ab", 4).unwrap(), b"\"ab\"");
+        assert!(matches!(encode(&"ab", 3), Err(MaintenanceError::Limits)));
+    }
+
+    #[test]
+    fn registered_files_alone_cannot_confirm_a_working_directory_transition() {
+        with_public_transaction(|guard, _, limits| {
+            let complete = Transaction::new(guard, limits).inventory().unwrap();
+            let observed = Working::capture(&complete).unwrap();
+            let site = CapturePath::new("site/metadata.json", FileRequirement::Required).unwrap();
+            let registered = guard.capture(&[site], limits).unwrap();
+
+            assert!(registered.files().eq(complete.files()));
+            assert!(registered.directories().is_none());
+            assert!(!observed.permits_transition(&observed, &registered));
+            assert!(observed.permits_transition(&observed, &complete));
+        });
+    }
 }

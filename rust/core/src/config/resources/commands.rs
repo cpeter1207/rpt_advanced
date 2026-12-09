@@ -16,14 +16,19 @@ pub struct ScopedCommands {
     pub scope: ResourceScope,
     /// Effective commands and bounded macro sequences.
     pub language: std::sync::Arc<CommandLanguage>,
-    /// Recognized action/collector fields keyed by their actual authoring resource.
-    local: BTreeMap<ResourceId, Map<String, Value>>,
+    /// Recognized action and collector fields in site then port order.
+    local: [BTreeMap<ResourceId, Map<String, Value>>; 2],
     macro_owners: BTreeMap<String, ResourceBinding>,
 }
 impl ScopedCommands {
     /// Return accepted fields for one concrete resource. No default or inherited fields are inserted.
     pub fn local(&self, id: ResourceId) -> Option<&Map<String, Value>> {
-        self.local.get(&id)
+        self.local.iter().find_map(|layer| layer.get(&id))
+    }
+    /// Iterate the invoking scope's own declarations, with no inherited fields.
+    pub fn authored(&self) -> impl Iterator<Item = (ResourceId, &Map<String, Value>)> {
+        let layer = usize::from(matches!(self.scope, ResourceScope::Port(_)));
+        self.local[layer].iter().map(|(&id, fields)| (id, fields))
     }
     /// Resolve the same exact macro key for a schedule, nested action or DTMF binding.
     pub fn named_macro(&self, key: &str) -> Option<(ResourceBinding, &[PreparedAction])> {
@@ -141,25 +146,25 @@ impl ModularCandidate<'_> {
                 return Err(LanguageError::MissingResource);
             }
         }
-        let mut local = BTreeMap::new();
+        let mut local = [BTreeMap::new(), BTreeMap::new()];
         for (i, owner) in scopes.into_iter().enumerate() {
             let Some(owner) = owner else { continue };
             let mut settings = language.local[i]
                 .as_object()
                 .expect("resolved command layer")
                 .clone();
-            if let Some(Value::Object(macros)) = settings.remove("macros") {
-                for (key, body) in macros {
-                    let binding = registry
-                        .named_binding(owner, ResourceKind::Macro, &super::PortKey::new(key))
-                        .expect("registered macro");
-                    if let Value::Object(fields) = body {
-                        local.insert(binding.id, fields);
-                    }
-                }
+            // Every present scope submitted a macros object, including an empty one.
+            let mut macros = settings.remove("macros").expect("resolved macro layer");
+            let macros = std::mem::take(macros.as_object_mut().expect("resolved macros object"));
+            for (key, mut body) in macros {
+                let binding = registry
+                    .named_binding(owner, ResourceKind::Macro, &super::PortKey::new(key))
+                    .expect("registered macro");
+                let fields = std::mem::take(body.as_object_mut().expect("resolved macro body"));
+                local[i].insert(binding.id, fields);
             }
             if let Some(binding) = registry.binding(owner, ResourceKind::Command) {
-                local.insert(binding.id, settings);
+                local[i].insert(binding.id, settings);
             }
         }
         Ok(ScopedCommands {

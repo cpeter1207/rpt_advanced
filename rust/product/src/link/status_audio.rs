@@ -222,6 +222,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_decoded_rate_without_exact_meter_windows_stays_unavailable() {
+        let rate = 11_025;
+        let (mut producer, reader) = DecodedMeter::new(rate);
+        assert!(reader.is_none());
+        let readers = PeerReaders::new(rate, reader, (None, None));
+        producer.accept(3, 4, Some(0), 500, &[0.25; 512]);
+        producer.discontinuity();
+        let decoded = readers.readings(Some(3)).decoded;
+        assert_eq!(decoded.rate, rate);
+        assert!(!decoded.available);
+        assert!(decoded.measurement.is_none());
+    }
+
+    #[test]
     fn accepted_prefixes_warm_exactly_once_and_unavailable_stages_stay_explicit() {
         let (mut producer, reader) = DecodedMeter::new(8_000);
         let readers = PeerReaders::new(8_000, reader, (None, None));
@@ -325,12 +339,12 @@ mod native_ingress_tests {
             ended.dsp_output.measurement.unwrap().quality,
             Quality::Fault
         );
-        assert!(
-            !NativeIngressWriter::new(false)
-                .1
-                .readings()
-                .dsp_output
-                .available
-        );
+        let (mut bypass, mut bypass_readers) = NativeIngressWriter::new(false);
+        bypass.ring(Some(span), &[0.25; 4_800]);
+        bypass.dsp_failed();
+        let bypassed = bypass_readers.readings();
+        assert!(bypassed.ring_output.measurement.is_some());
+        assert!(!bypassed.dsp_output.available);
+        assert!(bypassed.dsp_output.measurement.is_none());
     }
 }

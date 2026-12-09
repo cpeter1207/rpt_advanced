@@ -74,7 +74,10 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
                 LOCAL,
                 Kind::PhonePatch,
                 "",
-                json!({"deny_mailboxes":denied}),
+                json!({
+                    "deny_mailboxes":denied,
+                    "provider":{"protocol":"sip","server":"127.0.0.1","port":5060,"username":"desk"}
+                }),
             ),
             (
                 station::SITE,
@@ -88,6 +91,12 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
                 "200",
                 json!({"first_name":"Two","callsign":"N0TWO"}),
             ),
+            (
+                station::SITE,
+                Kind::Mailbox,
+                "400",
+                json!({"first_name":"Site","callsign":"N0FOUR"}),
+            ),
         ];
         if include_last {
             resources.push((
@@ -95,6 +104,12 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
                 Kind::Mailbox,
                 "300",
                 json!({"first_name":"Three","callsign":"N0THR"}),
+            ));
+            resources.push((
+                LOCAL,
+                Kind::Mailbox,
+                "400",
+                json!({"first_name":"Local","callsign":"N0FOUR"}),
             ));
         }
         stations(
@@ -119,6 +134,21 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
     let restricted = mailbox("100");
     let pin_rotated = mailbox("200");
     let removed = mailbox("300");
+    let shadow = mailbox("400");
+    let site_mailbox = prior.runtime().scopes[&ResourceScope::Port(second)]
+        .mailboxes
+        .effective["400"]
+        .binding
+        .id;
+    assert_ne!(site_mailbox, shadow);
+    assert_eq!(
+        candidate.runtime().scopes[&ResourceScope::Port(first)]
+            .mailboxes
+            .effective["400"]
+            .binding
+            .id,
+        site_mailbox
+    );
     let admissions = [
         (first, restricted, false),
         (second, restricted, true),
@@ -126,6 +156,9 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
         (second, pin_rotated, false),
         (first, removed, false),
         (second, removed, false),
+        (first, shadow, false),
+        (first, site_mailbox, true),
+        (second, site_mailbox, true),
     ];
     let check_fences = |participant: &Participant| {
         for (port, id, admitted) in admissions {
@@ -152,12 +185,16 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
     stage_prior(&mut participant, unused).unwrap();
     let changed =
         MailboxChanges::between(prior.runtime(), candidate.runtime(), |id| id != pin_rotated);
+    let mut requested = Vec::new();
     participant
         .stage(
             attempt,
             services,
             &candidate.runtime().protocols,
-            |_| None,
+            |id| {
+                requested.push(id);
+                None
+            },
             |_| true,
             changed,
         )
@@ -167,6 +204,15 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
             .iter()
             .all(|&(port, id, _)| participant.admits_mailbox(port, id))
     );
+    let phone = candidate
+        .runtime()
+        .protocols
+        .port(first)
+        .unwrap()
+        .phone_patch
+        .as_ref()
+        .unwrap();
+    assert_eq!(requested, [phone.binding.id]);
     assert_eq!(participant.finish(unused), Err(crate::Error::Admission));
     assert!(participant.apply(attempt).unwrap());
     assert_eq!(
@@ -186,6 +232,8 @@ fn abandoned_mailbox_updates_keep_affected_admissions_fenced_until_confirmation(
     );
     assert!(participant.apply(next).unwrap());
     participant.finish(next).unwrap();
+    assert_eq!(participant.observations().count(), 0);
+    assert!(participant.dial_selection(services, LOCAL).is_none());
     assert!(
         admissions
             .iter()
@@ -236,6 +284,49 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
         unsafe { crate::fixture::asl::PROVIDER.step.unwrap()(context, token, phase) }
     }
 
+    #[cfg(target_os = "linux")]
+    static REFUSE_PHONE: AtomicBool = AtomicBool::new(false);
+    #[cfg(target_os = "linux")]
+    static PHONE_PREPARES: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    static PHONE_RESTORE_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    static PHONE_RELEASES: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" fn prepare_phone(
+        _: *mut c_void,
+        _: *const rptadv_private_phone_host::abi::rptadv_phone_account_v1,
+        count: usize,
+        token: *mut *mut c_void,
+    ) -> i32 {
+        PHONE_PREPARES.fetch_add(count as u64, Ordering::AcqRel);
+        let selected = if REFUSE_PHONE.swap(false, Ordering::AcqRel) || count != 1 {
+            std::ptr::null_mut()
+        } else {
+            Box::into_raw(Box::new(0_u8)).cast()
+        };
+        // SAFETY: the fixture is called with the provider's live reservation output slot.
+        unsafe { token.write(selected) };
+        if selected.is_null() { -1 } else { 0 }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" fn restore_phone(_: *mut c_void, _: *mut c_void) -> i32 {
+        i32::from(
+            PHONE_RESTORE_DEFERRALS
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok(),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" fn release_phone(_: *mut c_void, token: *mut c_void) -> i32 {
+        // SAFETY: this successful acknowledgment consumes the original preparation token.
+        drop(unsafe { Box::from_raw(token.cast::<u8>()) });
+        PHONE_RELEASES.fetch_add(1, Ordering::AcqRel);
+        0
+    }
+
     static WAIT_FOR: AtomicU64 = AtomicU64::new(0);
     unsafe extern "C" fn defer_release(
         context: *mut std::ffi::c_void,
@@ -265,6 +356,14 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
     table.asl_provider = Box::leak(Box::new(asl));
     table.context = std::ptr::without_provenance_mut(1);
     table.managed_echo_provider = Box::leak(Box::new(provider));
+    #[cfg(target_os = "linux")]
+    {
+        let mut phone = *crate::link::session::tests::fixture_phone_provider();
+        phone.prepare = Some(prepare_phone);
+        phone.restore = Some(restore_phone);
+        phone.release = Some(release_phone);
+        table.phone_provider = std::ptr::from_mut(Box::leak(Box::new(phone))).cast();
+    }
     // The host retains this descriptor through every native operation.
     let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
 
@@ -293,19 +392,93 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
     let revision = host.runtime.revision();
     let active = host.runtime.modular_configuration().unwrap().clone();
 
-    let stage = |host: &mut Host| {
-        let ticket = host.stage_radio_plans(changed.runtime()).unwrap();
-        host.prepare_core(&ticket, changed.runtime().clone(), clock())
+    let stage_with = |host: &mut Host, candidate: &PreparedConfiguration, credentials| {
+        let ticket = host.stage_radio_plans(candidate.runtime()).unwrap();
+        host.prepare_core(&ticket, candidate.runtime().clone(), clock())
             .unwrap();
-        let credentials = AccountCredentials::fixture(&[(
-            account,
-            CredentialSlot::Directory,
-            version,
-            b"fixture",
-        )]);
-        host.bind_core_credentials(&ticket, changed.runtime(), credentials)?;
+        host.bind_core_credentials(&ticket, candidate.runtime(), credentials)?;
         Ok::<_, RuntimeError>(ticket)
     };
+    let stage = |host: &mut Host| {
+        stage_with(
+            host,
+            &changed,
+            AccountCredentials::fixture(&[(
+                account,
+                CredentialSlot::Directory,
+                version,
+                b"fixture",
+            )]),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let requested = configuration(
+            "usb",
+            &[(
+                Kind::PhonePatch,
+                "",
+                json!({"provider":{"protocol":"sip","server":"127.0.0.1","port":5060,"username":"desk"}}),
+            )],
+        );
+        let phone = requested
+            .runtime()
+            .registry
+            .binding(port, Kind::PhonePatch)
+            .unwrap()
+            .id;
+        let prepares = PHONE_PREPARES.load(Ordering::Acquire);
+        let credentials =
+            || AccountCredentials::fixture(&[(phone, CredentialSlot::Phone, version, b"fixture")]);
+        REFUSE_PHONE.store(true, Ordering::Release);
+        assert!(matches!(
+            stage_with(&mut host, &requested, credentials()),
+            Err(RuntimeError::Preparation)
+        ));
+        assert_eq!(PHONE_PREPARES.load(Ordering::Acquire), prepares + 1);
+        let reservation = host.radio_preparation.account_owner.as_ref().unwrap();
+        assert!(!host.phone_accounts.has_pending(reservation.attempt));
+        assert!(!host.asl.has_staged(reservation.attempt));
+        assert_eq!(host.reap_abandoned_accounts(), Ok(true));
+        assert!(host.radio_preparation.account_owner.is_none());
+        assert_eq!(host.runtime.revision(), revision);
+        assert_eq!(
+            asl_route(&host, "2000", None).unwrap(),
+            "radio@127.0.0.1:4569/2000"
+        );
+
+        // Rollback may start after the control executor refused to run Apply.
+        // Drop the ticket while Restore is pending, as when its next task is refused.
+        let abandoned = stage_with(&mut host, &requested, credentials()).unwrap();
+        let attempt = abandoned.attempt();
+        let releases = PHONE_RELEASES.load(Ordering::Acquire);
+        assert_eq!(host.step_network_accounts(attempt, 3), Ok(true));
+        PHONE_RESTORE_DEFERRALS.store(2, Ordering::Release);
+        assert_eq!(host.restore_private_accounts(attempt), Ok(false));
+        assert_eq!(PHONE_RESTORE_DEFERRALS.load(Ordering::Acquire), 1);
+        drop(abandoned);
+
+        assert_eq!(host.reap_abandoned_accounts(), Ok(false));
+        assert_eq!(PHONE_RESTORE_DEFERRALS.load(Ordering::Acquire), 0);
+        assert_eq!(PHONE_RELEASES.load(Ordering::Acquire), releases);
+        assert!(host.phone_accounts.has_pending(attempt));
+        assert_eq!(
+            host.radio_preparation
+                .account_owner
+                .as_ref()
+                .unwrap()
+                .attempt,
+            attempt
+        );
+        assert_eq!(host.reap_abandoned_accounts(), Ok(true));
+        assert_eq!(PHONE_RELEASES.load(Ordering::Acquire), releases + 1);
+        assert!(!host.phone_accounts.has_pending(attempt));
+        assert!(host.radio_preparation.account_owner.is_none());
+        assert!(Arc::ptr_eq(
+            host.runtime.modular_configuration().unwrap(),
+            &active
+        ));
+    }
     // A refused ASL preparation leaves only the earlier phone reservation to release.
     REFUSE_ASL.store(true, Ordering::Release);
     assert!(matches!(stage(&mut host), Err(RuntimeError::Preparation)));
@@ -319,6 +492,8 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
 
     let abandoned = stage(&mut host).unwrap();
     let old_attempt = abandoned.attempt();
+    assert!(host.phone_accounts.has_pending(old_attempt));
+    assert!(host.asl.has_staged(old_attempt));
     assert!(matches!(
         host.stage_radio_plans(changed.runtime()),
         Err(RuntimeError::Busy)
@@ -326,7 +501,10 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
 
     WAIT_FOR.store(old_attempt.get(), Ordering::Release);
     drop(abandoned);
-    assert_eq!(host.reap_abandoned_accounts(), Ok(false));
+    assert!(matches!(
+        host.stage_radio_plans(changed.runtime()),
+        Err(RuntimeError::Busy)
+    ));
     assert_eq!(
         host.radio_preparation
             .account_owner
@@ -354,6 +532,8 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
     host.pump(clock()).unwrap();
 
     assert!(host.radio_preparation.account_owner.is_none());
+    assert!(!host.phone_accounts.has_pending(old_attempt));
+    assert!(!host.asl.has_staged(old_attempt));
     assert_eq!(host.runtime.revision(), revision);
     assert!(Arc::ptr_eq(
         host.runtime.modular_configuration().unwrap(),
@@ -374,7 +554,27 @@ fn abandoned_private_account_candidate_waits_for_native_release() {
         replacement.attempt()
     );
 
+    let attempt = replacement.attempt();
+    // An ASL participant that crossed Apply needs an explicit reversal. Losing
+    // its aggregate ticket cannot turn it back into an unused reservation.
+    assert_eq!(
+        host.asl.step(host.services, attempt, asl::Phase::Apply),
+        Ok(true)
+    );
+    assert!(!host.asl.dormant(attempt));
     drop(replacement);
+    assert_eq!(host.reap_abandoned_accounts(), Ok(false));
+    assert!(host.asl.has_staged(attempt));
+    assert_eq!(host.runtime.revision(), revision);
+    assert_eq!(
+        host.asl.step(host.services, attempt, asl::Phase::Reverse),
+        Ok(true)
+    );
+    assert_eq!(
+        host.asl.step(host.services, attempt, asl::Phase::Finish),
+        Ok(true)
+    );
+    host.asl.release(attempt).unwrap();
     host.pump(clock()).unwrap();
     assert!(host.radio_preparation.account_owner.is_none());
     assert!(host.fixture_stop(20));
@@ -387,7 +587,13 @@ fn account_hangup_retires_the_exact_live_call_on_the_selected_port() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut host = Host::management_only(media(), services(), Instant::now()).unwrap();
+    let mut host = Host::management_only(
+        media(),
+        services(),
+        Instant::now(),
+        rpt_advanced_core::runtime::Runtime::idle(),
+    )
+    .unwrap();
     let (phone, _) = crate::link::session::tests::phone_peer_on(LOCAL);
     let call = phone.identity().call_id().unwrap();
     let source = host.phone_calls.admit(phone, clock().now_ms).unwrap();
@@ -423,8 +629,8 @@ fn account_hangup_retires_the_exact_live_call_on_the_selected_port() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
-    use crate::link::session::tests::private_phone_peer_with_call;
+fn remote_phone_departure_is_visible_before_the_host_reaps_its_call() {
+    use crate::link::session::tests::private_phone_peer_on;
     use rpt_advanced_core::command_language::PhoneHangupTarget;
 
     let _serial = crate::fixture::LIFECYCLE
@@ -432,6 +638,65 @@ fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
         .unwrap_or_else(|error| error.into_inner());
     let mut host = host();
     let now = clock();
+    let port = LOCAL.parse().unwrap();
+    let owners = std::collections::BTreeMap::from([(port, host.handoff_owner(LOCAL).unwrap())]);
+    let (io, provider) = private_phone_peer_on(LOCAL);
+    provider.lock().unwrap().continuous_async = true;
+    let source = host.phone_calls.admit(io, now.now_ms).unwrap();
+    let reply = host.phone_reply(&source).unwrap();
+    host.phone_calls
+        .start_transport(&source, &reply, &mut host.peer_io)
+        .unwrap();
+
+    let active = host.live_domain(&owners, now).unwrap();
+    let [call] = active.ports[&port].calls.as_slice() else {
+        panic!("expected the private inbound call");
+    };
+    assert_eq!(call.call_id, source.call_id().to_string());
+    assert_eq!(call.phase, "private");
+
+    provider.lock().unwrap().source_closed = true;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !reply.ended() {
+        assert!(
+            Instant::now() < deadline,
+            "provider close did not retire the call"
+        );
+        std::thread::yield_now();
+    }
+
+    let departed = host.live_domain(&owners, now).unwrap();
+    assert!(departed.ports[&port].calls.is_empty());
+    assert!(departed.ports[&port].call_meters.is_empty());
+    assert_eq!(host.phone_source(source.call_id()), Some(&source));
+    assert_eq!(
+        host.hangup_selected_phone(LOCAL, PhoneHangupTarget::Call(source.call_id())),
+        Err(RuntimeError::Rejected)
+    );
+    host.pump(now).unwrap();
+    assert!(host.phone_source(source.call_id()).is_none());
+    assert!(host.fixture_stop(now.now_ms + 1));
+    assert_eq!(provider.lock().unwrap().drops, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
+    use crate::link::session::tests::private_phone_peer_with_call;
+    use rpt_advanced_core::command_language::PhoneHangupTarget;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let now = clock();
+    let config = stations(
+        &[
+            (LOCAL, "1000", "usb", json!({})),
+            (SECOND_LOCAL, "1001", "usb2", json!({})),
+        ],
+        &[],
+    );
+    let mut host = Host::fixture_start(config, media(), services(), Instant::now(), now).unwrap();
     let start = |host: &mut Host, call_id, generation, outgoing| {
         let (io, provider) = private_phone_peer_with_call(LOCAL, call_id, generation);
         provider.lock().unwrap().no_async_thread = true;
@@ -454,6 +719,14 @@ fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
     let (inbound, inbound_reply, inbound_provider) =
         start(&mut host, b"2233445566778899aabbccddeeff0011", 11, false);
     host.phone_calls.confirm_radio_attachment(&first_reply);
+    assert_eq!(
+        host.phone_calls
+            .audio_routes(LOCAL)
+            .map(|(source, _, _)| source)
+            .collect::<Vec<_>>(),
+        [&first, &second]
+    );
+    assert!(host.phone_calls.audio_routes(SECOND_LOCAL).next().is_none());
 
     assert_eq!(
         host.hangup_selected_phone(LOCAL, PhoneHangupTarget::Call(second.call_id())),
@@ -477,12 +750,38 @@ fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
     assert_eq!(host.phone_source(second.call_id()), Some(&second));
 
     host.phone_calls.confirm_radio_attachment(&second_reply);
+    assert_eq!(
+        host.hangup_selected_phone(SECOND_LOCAL, PhoneHangupTarget::UniqueOutgoing),
+        Err(RuntimeError::Rejected),
+        "a unique call on another active station is not the selected station's call"
+    );
+    let local = LOCAL.parse().unwrap();
+    let other = SECOND_LOCAL.parse().unwrap();
+    let owners = std::collections::BTreeMap::from([
+        (local, host.handoff_owner(LOCAL).unwrap()),
+        (other, host.handoff_owner(SECOND_LOCAL).unwrap()),
+    ]);
+    let domain = host.live_domain(&owners, now).unwrap();
+    let call_id = second.call_id().to_string();
+    assert!(
+        domain.ports[&local]
+            .calls
+            .iter()
+            .any(|call| call.call_id == call_id
+                && call.phase == "attached"
+                && call.direction == "outgoing")
+    );
+    assert!(domain.ports[&other].calls.is_empty());
+    assert!(!second_reply.ended());
+    assert_eq!(second_provider.lock().unwrap().drops, 0);
+
     host.hangup_selected_phone(LOCAL, PhoneHangupTarget::UniqueOutgoing)
         .unwrap();
     host.peer_io.reap();
     assert!(second_reply.ended());
     assert_eq!(second_provider.lock().unwrap().drops, 1);
     assert!(!inbound_reply.ended());
+    assert!(host.phone_calls.audio_routes(LOCAL).next().is_none());
     assert_eq!(host.phone_source(inbound.call_id()), Some(&inbound));
 
     host.hangup_selected_phone(LOCAL, PhoneHangupTarget::All)
@@ -494,12 +793,14 @@ fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
 }
 
 #[test]
-fn accountless_phone_metadata_cannot_allocate_a_call_or_login_prompt() {
+fn phone_from_an_unregistered_provider_cannot_allocate_a_call_or_login_prompt() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut host = mailbox_host();
-    let (phone, state) = crate::link::session::tests::phone_peer_on(LOCAL);
+    let (phone, state) = crate::link::session::tests::private_phone_peer_on(LOCAL);
+    assert!(phone.source_media());
+    assert!(phone.phone_account().is_some());
     let call = phone.identity().call_id().unwrap();
     assert!(matches!(
         host.incoming_peer(phone, "203.0.113.9", clock()),
@@ -569,10 +870,34 @@ fn an_abandoned_login_retires_its_transport_and_reuse_gets_a_new_ingress() {
     let mut expired = clock();
     expired.now_ms = 60_010;
     let retired = host.phone_calls.expire_authentication(expired.now_ms);
-    assert_eq!(retired, [new_reply.clone()]);
+    assert_eq!(retired, [(fresh.clone(), new_reply.clone())]);
     assert!(new_reply.ended() && host.phone_source(call).is_none());
     assert_eq!(fresh_state.lock().unwrap().drops, 1);
     assert!(host.fixture_stop(60_020));
+}
+
+#[test]
+fn incoming_phone_requires_a_private_media_owner_before_admission() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = mailbox_host();
+    let (phone, provider) = crate::link::session::tests::phone_peer_on(LOCAL);
+    let call = phone.identity().call_id().unwrap();
+    assert!(!phone.source_media());
+
+    assert!(matches!(
+        host.incoming_peer(phone, "127.0.0.1", clock()),
+        Err(RuntimeError::Rejected)
+    ));
+
+    assert!(host.phone_source(call).is_none());
+    assert!(host.peers.is_empty());
+    let state = provider.lock().unwrap();
+    assert_eq!(state.drops, 1);
+    assert!(state.bound_radio.is_none());
+    drop(state);
+    assert!(host.fixture_stop(20));
 }
 
 #[test]
@@ -1009,6 +1334,56 @@ fn authenticated_command_phone(host: &mut Host) -> (PhoneSource, PeerReply) {
     (source, reply)
 }
 
+impl Host {
+    pub(crate) fn fixture_check_legacy_phone_controls(&mut self, local: &str, call: PhoneCallId) {
+        use crate::host::phone_auth::validate_phone_grammar_profile;
+        use rpt_advanced_core::{command_language::HostAction, phone_dtmf::PhoneDtmfAction};
+
+        let source = self.phone_source(call).unwrap().clone();
+        let reply = self.phone_reply(&source).unwrap();
+        assert_eq!(self.current_phone_reply(local, &reply).unwrap(), &source);
+        self.authorize_phone_owner(local, source.account(), source.account_generation())
+            .unwrap();
+        let profile = self
+            .runtime
+            .modular_configuration()
+            .unwrap()
+            .protocols
+            .port(local.parse().unwrap())
+            .unwrap()
+            .phone_patch
+            .as_ref()
+            .unwrap();
+        let mailbox = self.phone_calls.mailbox(&source, &reply).unwrap();
+        validate_phone_grammar_profile(profile, source.account(), &mailbox.id).unwrap();
+        let mut changed = profile.clone();
+        changed.binding.id = rptadv_peer_support::working_files::transaction::new_identity()
+            .unwrap()
+            .into();
+        assert!(matches!(
+            validate_phone_grammar_profile(&changed, source.account(), &mailbox.id),
+            Err(RuntimeError::Rejected)
+        ));
+        changed.binding.id = profile.binding.id;
+        changed.settings.deny_mailboxes.push(mailbox.id.clone());
+        assert!(matches!(
+            validate_phone_grammar_profile(&changed, source.account(), &mailbox.id),
+            Err(RuntimeError::Rejected)
+        ));
+        let grammar = HostAction::PhoneGrammar(Arc::new(PhoneDtmfAction::ExitCommandMode));
+        assert!(matches!(
+            self.private_action(local, reply.clone(), grammar),
+            Err(RuntimeError::Unavailable)
+        ));
+        assert!(matches!(
+            self.private_action(local, reply.clone(), HostAction::PhoneRetire),
+            Err(RuntimeError::Rejected)
+        ));
+        assert_eq!(self.phone_source(call), Some(&source));
+        assert!(reply.phone_authenticated() && !reply.ended() && !reply.phone_media_allowed());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
@@ -1037,6 +1412,64 @@ fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
     let pending = host.phone_calls.pending_radio_attachments();
     assert!(pending[LOCAL].contains(&reply.identity()));
 
+    // A second authenticated caller on this port has a full private playback queue.
+    let (second, _) = crate::link::session::tests::private_phone_peer_with_call(
+        LOCAL,
+        b"112233445566778899aabbccddeeff00",
+        10,
+    );
+    let second = host.phone_calls.admit(second, now.now_ms).unwrap();
+    let blocked = host.phone_reply(&second).unwrap();
+    let mut blocked_replies = host
+        .phone_calls
+        .fixture_reply_queue(&second, &blocked)
+        .unwrap();
+    authenticate_command_phone(&mut host, &second, &blocked, now.now_ms);
+    host.phone_calls.attach_radio(&second, &blocked).unwrap();
+    let queue_audio = |host: &mut Host| {
+        host.queue_phone_reply(
+            &second,
+            &blocked,
+            Box::new(crate::host::voice_menu::Clip(vec![0.25; 8].into_iter())),
+        )
+        .unwrap();
+    };
+    queue_audio(&mut host);
+    let mut in_flight = blocked_replies.pop().unwrap();
+    assert!(in_flight.current());
+    for _ in 0..16 {
+        queue_audio(&mut host);
+    }
+    assert_eq!(host.phone_calls.pending_radio_attachments()[LOCAL].len(), 2);
+
+    // Outgoing calls on this station belong to their own publication owners.
+    let mut outgoing = |id, generation| {
+        let (io, provider) =
+            crate::link::session::tests::private_phone_peer_with_call(LOCAL, id, generation);
+        provider.lock().unwrap().no_async_thread = true;
+        let source = host
+            .phone_calls
+            .admit_outgoing(io, now.now_ms, None)
+            .unwrap();
+        let reply = host.phone_calls.reply(&source).unwrap();
+        host.phone_calls
+            .start_transport(&source, &reply, &mut host.peer_io)
+            .unwrap();
+        (source, reply)
+    };
+    let (attached, attached_reply) = outgoing(b"2233445566778899aabbccddeeff0011", 11);
+    let (publishing, publishing_reply) = outgoing(b"33445566778899aabbccddeeff001122", 12);
+    host.phone_calls.confirm_radio_attachment(&attached_reply);
+    assert!(
+        host.phone_calls
+            .radio_attachment_confirmed(&attached, &attached_reply)
+    );
+    assert!(
+        !host
+            .phone_calls
+            .radio_attachment_confirmed(&publishing, &publishing_reply)
+    );
+
     // Model a route preparation failure while the existing call and station remain live.
     let port = LOCAL.parse().unwrap();
     let plan = host.radio_preparation.active.0.remove(&port).unwrap();
@@ -1054,6 +1487,29 @@ fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
     let mut spoken = Vec::new();
     collect_private_link_speech(|| prompt.take(), &speech, &mut spoken);
     assert_eq!(spoken, ["Command failed"]);
+    assert!(blocked.ended() && !blocked.phone_media_allowed());
+    assert!(host.phone_source(second.call_id()).is_none());
+    assert!(!in_flight.current());
+    let mut samples = [0.0; 8];
+    assert_eq!(in_flight.render(false, &mut samples), 0);
+    assert_eq!(samples, [0.0; 8]);
+
+    assert!(
+        host.phone_calls
+            .radio_attachment_confirmed(&attached, &attached_reply)
+    );
+    assert!(attached_reply.phone_media_allowed());
+    assert!(
+        !host
+            .phone_calls
+            .radio_attachment_confirmed(&publishing, &publishing_reply)
+    );
+    assert!(publishing_reply.phone_media_allowed());
+    host.phone_calls.confirm_radio_attachment(&publishing_reply);
+    assert!(
+        host.phone_calls
+            .radio_attachment_confirmed(&publishing, &publishing_reply)
+    );
 
     host.poll_phone_attachments(now);
     assert!(replies.pop().is_none());
@@ -1072,6 +1528,38 @@ fn phone_commands_confirm_mute_and_report_failures_privately() {
     let mut now = clock();
     // Time is a valid command, but cannot complete without a civil-time sample.
     now.civil = None;
+    host.phone_calls.detach_radio(&source, &reply).unwrap();
+    assert!(reply.phone_authenticated());
+    assert!(!reply.phone_media_allowed());
+    let mut detached = None;
+    for digit in "*99#".chars() {
+        now.now_ms += 1;
+        if let Some(outcome) = host.runtime.node(LOCAL).unwrap().links().phone_digit(
+            &source,
+            digit,
+            now.now_ms,
+            reply.clone(),
+        ) {
+            detached = Some(outcome);
+        }
+    }
+    let Some(DigitOutcome::Mapped(detached)) = detached else {
+        panic!("the detached authenticated call must collect the mute command");
+    };
+    assert!(!detached.private_phone_control());
+    host.immediate(
+        LOCAL,
+        LinkEffect::Digit(DigitOutcome::Mapped(detached)),
+        now,
+    )
+    .unwrap();
+    assert!(reply.rx_muted());
+    assert!(replies.pop().is_none());
+
+    host.phone_calls.attach_radio(&source, &reply).unwrap();
+    host.phone_calls.confirm_radio_attachment(&reply);
+    assert!(reply.phone_media_allowed());
+
     let mut missing = Vec::new();
     for (command, muted, expected_reply) in [
         ("*99#", false, true),
@@ -1388,7 +1876,9 @@ fn phone_status_disconnects_the_old_generation_before_reporting_a_reused_call_id
     assert_eq!(host.status_edges.drain().1.len(), 2);
 
     // The provider can retire and reuse an ID before the status owner samples again.
-    assert!(host.phone_calls.retire(&old).unwrap().ended());
+    let (retired_source, retired_reply) = host.phone_calls.retire(&old).unwrap();
+    assert_eq!(retired_source, old);
+    assert!(retired_reply.ended());
     let (replacement, _) = private_phone_peer_with_call(LOCAL, reused_id, 11);
     let replacement = host.phone_calls.admit(replacement, now + 1).unwrap();
     host.collect_phone_status_edges(now + 1);
@@ -1437,6 +1927,87 @@ fn stage_link_peer(host: &mut Host, remote: &str, io: PeerIo) -> (u64, PeerSessi
     (connection, session)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_earlier_webrtc_session_with_the_same_generation_preserves_public_link_diagnostics() {
+    use crate::{host::webrtc::PortAdmission, management::live::WebRtcObservation};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut host = host();
+    let port = LOCAL.parse().unwrap();
+    let binding = "10000000-0000-4000-8000-000000000001".parse().unwrap();
+    let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+    let owners = [(port, owner.id())].into();
+    let observation = Arc::new(Mutex::new(WebRtcObservation {
+        binding,
+        connection_generation: 1,
+        transceive: false,
+        graph_generation: 0,
+        anchor: None,
+        codec_input: None,
+        decoded: None,
+        ingress: None,
+        sender_rate: None,
+        receiver_quality: Vec::new(),
+    }));
+    let mut routes = host
+        .attach_webrtc(
+            PortAdmission {
+                port,
+                session: "10000000-0000-4000-8000-000000000002".parse().unwrap(),
+                transceive: false,
+                keys: None,
+                closed: Arc::default(),
+                observation: Arc::clone(&observation),
+            },
+            owner,
+            clock(),
+        )
+        .unwrap();
+    let mut endpoint = None;
+    pump_until(&mut host, |_| {
+        if endpoint.is_none() {
+            endpoint = routes.take();
+        }
+        endpoint.as_ref().is_some_and(|e| e.admitted())
+    });
+
+    let remote = "2000";
+    host.runtime.incoming(LOCAL, remote, true).unwrap();
+    let (connection, session) = stage_link_peer(&mut host, remote, peer(8000).0);
+    let reply = host.peers.last().unwrap().control.reply_target();
+    host.runtime
+        .node(LOCAL)
+        .unwrap()
+        .links()
+        .attach_ingress(PeerIdentity::from_operator(remote).unwrap(), reply)
+        .unwrap();
+    // ICE generations and numeric link connection generations are independent namespaces.
+    observation.lock().unwrap().connection_generation = connection;
+    let cut = host.live_domain(&owners, clock()).unwrap();
+    let status = &cut.ports[&port];
+    assert_eq!(status.webrtc[&binding].connection_generation, connection);
+    assert_eq!(
+        status
+            .peers
+            .iter()
+            .filter(|p| p.connection == Some(connection))
+            .count(),
+        2
+    );
+    assert_eq!(
+        status.link_meters.keys().collect::<Vec<_>>(),
+        [&("allstarlink:2000".to_owned(), connection)]
+    );
+
+    drop(endpoint);
+    drop(routes);
+    session.stop();
+    assert!(host.fixture_stop(20));
+}
+
 #[test]
 fn phone_link_feedback_waits_for_matching_ack_and_fences_reused_calls() {
     let _serial = crate::fixture::LIFECYCLE
@@ -1458,12 +2029,12 @@ fn phone_link_feedback_waits_for_matching_ack_and_fences_reused_calls() {
     let (other, other_session) = stage_link_peer(&mut host, "3000", peer(8000).0);
     host.pending_link_dials.insert(connection, receipt());
     assert!(host.take_phone_reply(&source, &reply).unwrap().is_none());
-    host.finish_link_dial(other, LOCAL, "3000", true);
+    host.announce_peer_attachment(LOCAL, "3000", other);
     assert!(host.take_phone_reply(&source, &reply).unwrap().is_none());
-    host.finish_link_dial(connection, LOCAL, "2000", true);
+    host.announce_peer_attachment(LOCAL, "2000", connection);
     let result = host.take_phone_reply(&source, &reply).unwrap().unwrap();
     assert_eq!(result.source(), &source);
-    host.finish_link_dial(connection, LOCAL, "2000", true);
+    host.announce_peer_attachment(LOCAL, "2000", connection);
     assert!(host.take_phone_reply(&source, &reply).unwrap().is_none());
 
     host.pending_link_dials.insert(other, receipt());
@@ -1471,7 +2042,7 @@ fn phone_link_feedback_waits_for_matching_ack_and_fences_reused_calls() {
     let (replacement, replacement_reply) = authenticated_command_phone(&mut host);
     assert_eq!(replacement.call_id(), source.call_id());
     assert_ne!(replacement.ingress(), source.ingress());
-    host.finish_link_dial(other, LOCAL, "3000", true);
+    host.announce_peer_attachment(LOCAL, "3000", other);
     assert!(!result.current());
     assert!(
         host.take_phone_reply(&replacement, &replacement_reply)
@@ -1595,8 +2166,25 @@ fn retired_caller_cannot_execute_admitted_patch_or_voice_controls_on_a_reused_ca
     let mut now = clock();
     let attach = admitted_caller_effect(&mut host, &old, &reply, "*3#", &mut now);
     let exit = admitted_caller_effect(&mut host, &old, &reply, "*88#", &mut now);
-    assert!(matches!(attach, LinkEffect::PrivatePhoneControl(..)));
+    let LinkEffect::PrivatePhoneControl(recipient, action, permit) = &attach else {
+        panic!("expected the private reverse-patch attach");
+    };
     assert!(matches!(exit, LinkEffect::VoiceMenu(true, _)));
+    assert_eq!(recipient, &reply);
+    assert!(permit.current(Some(now.now_ms)));
+
+    // Even a still-live accepted command belongs to its exact originating port.
+    assert!(matches!(
+        host.immediate(
+            SECOND_LOCAL,
+            LinkEffect::PrivatePhoneControl(recipient.clone(), action.clone(), permit.clone()),
+            now,
+        ),
+        Err(RuntimeError::Rejected)
+    ));
+    assert_eq!(host.phone_source(old.call_id()), Some(&old));
+    assert!(reply.phone_authenticated() && !reply.phone_media_allowed());
+    assert!(host.phone_calls.pending_radio_attachments().is_empty());
 
     assert!(host.retire_phone(&old));
     let (current, current_reply) = authenticated_command_phone(&mut host);
@@ -1734,6 +2322,42 @@ fn collect_marked_link_audio(
 }
 
 #[test]
+fn authenticated_phone_hears_link_status_on_its_private_reply_queue() {
+    use crate::media::text::tests::{SpeechFixture, preparer};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let speech = Arc::<SpeechFixture>::default();
+    let mut host = mailbox_host_with_rows(
+        preparer(Arc::clone(&speech)),
+        &[(
+            Kind::TelemetrySettings,
+            "",
+            json!({"speech":{"voice":"voice.onnx","level_db":0}}),
+        )],
+    );
+    let (source, reply, mut replies) = attached_command_phone(&mut host);
+    let mut now = clock();
+    let status = admitted_caller_effect(&mut host, &source, &reply, "*70#", &mut now);
+    host.immediate(LOCAL, status, now).unwrap();
+
+    let mut rendered = Vec::new();
+    collect_marked_link_audio(&mut replies, &source, &mut rendered);
+    assert_eq!(rendered.len(), 1);
+    assert!(!rendered[0].is_empty());
+    assert!(
+        speech
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message.eq_ignore_ascii_case("No links"))
+    );
+    assert!(host.fixture_stop(now.now_ms + 1));
+}
+
+#[test]
 fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages() {
     use crate::media::text::tests::{SpeechFixture, preparer};
 
@@ -1784,7 +2408,7 @@ fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages()
                     ..PendingLinkDial::default()
                 },
             );
-            host.finish_link_dial(connection, LOCAL, remote, true);
+            host.announce_peer_attachment(LOCAL, remote, connection);
         }
     }
     let mut actual = Vec::new();
@@ -1874,7 +2498,7 @@ fn phone_echolink_confirmation_obeys_the_originating_ports_announcement_setting(
                 ..PendingLinkDial::default()
             },
         );
-        host.finish_link_dial(connection, LOCAL, remote, true);
+        host.announce_peer_attachment(LOCAL, remote, connection);
         let mut actual = Vec::new();
         collect_private_link_speech(
             || host.take_phone_reply(&source, &reply).unwrap(),

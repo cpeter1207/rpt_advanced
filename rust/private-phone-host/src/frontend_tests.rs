@@ -44,6 +44,55 @@ fn span(value: &[u8]) -> abi::rptadv_peer_bytes_v1 {
 }
 
 #[test]
+fn frontend_preflights_buffer_extents_and_handle_alignment() {
+    fn check<T>() {
+        let limit = isize::MAX as usize / size_of::<T>();
+        assert_eq!(validate_extent::<T>(0, 0), Ok(()));
+        assert_eq!(validate_extent::<T>(0, limit), Ok(()));
+        assert_eq!(validate_extent::<T>(0, limit + 1), Err(Error::Input));
+        let last = usize::MAX - size_of::<T>();
+        assert_eq!(validate_extent::<T>(last, 1), Ok(()));
+        assert_eq!(validate_extent::<T>(last + 1, 1), Err(Error::Input));
+    }
+
+    check::<abi::rptadv_phone_account_v1>();
+    check::<f32>();
+    check::<u8>();
+    let mut output: *mut c_void = ptr::null_mut();
+    let aligned = ptr::from_mut(&mut output);
+    let unaligned = aligned.cast::<u8>().wrapping_add(1).cast();
+    assert!(can_write_handle(aligned));
+    assert!(!can_write_handle(unaligned));
+    assert!(!can_write_handle(ptr::null_mut()));
+}
+
+#[test]
+fn the_call_clock_rejects_negative_or_overflowing_native_time_values() {
+    unsafe extern "C" fn unavailable() -> u64 {
+        0
+    }
+    assert!(matches!(media_clock_reader(unavailable), Err(Error::Input)));
+    assert_eq!(
+        read_clock(|sample| {
+            sample.tv_sec = 1;
+            -1
+        }),
+        0,
+        "a failed clock read must never publish a partial sample"
+    );
+
+    for (tv_sec, tv_nsec, expected) in [
+        (1, 2, 1_000_000_002),
+        (-1, 0, 0),
+        (0, -1, 0),
+        (1, 1_000_000_000, 0),
+        (libc::time_t::MAX, 0, 0),
+    ] {
+        assert_eq!(time_value_ns(libc::timespec { tv_sec, tv_nsec }), expected);
+    }
+}
+
+#[test]
 fn private_account_prepare_rejects_unsupported_rows_and_clears_the_ticket() {
     let mut host = idle_host();
     let context = ptr::from_mut(&mut host).cast();
@@ -163,6 +212,57 @@ fn private_account_prepare_rejects_unsupported_rows_and_clears_the_ticket() {
 }
 
 #[test]
+fn private_dial_rejects_missing_generation_or_audio_capacity_and_leaves_no_handle() {
+    let mut host = idle_host();
+    let context = ptr::from_mut(&mut host).cast();
+    let callbacks = operations::<Fixture>();
+    let begin = callbacks.begin.unwrap();
+    let cancel = callbacks.cancel.unwrap();
+    let poll = callbacks.poll.unwrap();
+    let port = [1; 16];
+    let account = [2; 16];
+
+    // Beginning a call requires storage for the returned owner.
+    assert_eq!(
+        unsafe {
+            begin(
+                context,
+                port.as_ptr(),
+                account.as_ptr(),
+                7,
+                span(b"741"),
+                160,
+                ptr::null_mut(),
+            )
+        },
+        -1
+    );
+    for (generation, maximum_frames) in [(0, 160), (7, 0)] {
+        let mut pending = context;
+        assert_eq!(
+            unsafe {
+                begin(
+                    context,
+                    port.as_ptr(),
+                    account.as_ptr(),
+                    generation,
+                    span(b"741"),
+                    maximum_frames,
+                    &mut pending,
+                )
+            },
+            -1
+        );
+        assert!(pending.is_null());
+        unsafe { cancel(context, pending) };
+        assert_eq!(
+            unsafe { poll(context, pending, ptr::null_mut(), ptr::null_mut()) },
+            -1
+        );
+    }
+}
+
+#[test]
 fn private_phone_observation_and_clock_check_output_headers() {
     let mut host = idle_host();
     let context = ptr::from_mut(&mut host).cast();
@@ -202,6 +302,25 @@ fn private_phone_observation_and_clock_check_output_headers() {
         -1
     );
     assert_eq!((status.generation, status.state), (99, 3));
+
+    // A retained, withdrawn account exposes its state without an active generation.
+    for (state, generation) in [(0, 0), (1, 1), (2, 1)] {
+        let selected = crate::selection::dial_tests::configured_account_status(state);
+        let selected_context = ptr::from_ref(&selected).cast_mut().cast();
+        assert_eq!(
+            unsafe {
+                observe(
+                    selected_context,
+                    port.as_ptr(),
+                    account.as_ptr(),
+                    1,
+                    &mut status,
+                )
+            },
+            0
+        );
+        assert_eq!((status.state, status.generation), (state, generation));
+    }
 
     let clock = callbacks.media_clock_reader.unwrap();
     let size = size_of::<abi::rptadv_media_clock_reader_v1>() as u32;

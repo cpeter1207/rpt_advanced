@@ -14,7 +14,7 @@ use rpt_advanced_core::config::{
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{CString, c_char, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
@@ -98,45 +98,57 @@ fn direct_devices(
         }))
 }
 
+/// The legacy x86 device can be listed without opening it or touching I/O ports.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn raw_parallel_port(path: &Path) -> Option<String> {
+    fs::metadata(path)
+        .ok()?
+        .file_type()
+        .is_char_device()
+        .then(|| path.to_string_lossy().into_owned())
+}
+
+fn radio_interface_gpio(selector: String, configured: Option<&EquipmentDevices>) -> Device {
+    let (wiring, led) = match configured
+        .and_then(|settings| settings.get(&(SiteBackend::Cm119, selector.clone())))
+    {
+        Some(EquipmentDevice::SoundChipGpio {
+            wiring_profile,
+            clip_led_pin,
+        }) => (wiring_profile.as_deref(), *clip_led_pin),
+        _ => (None, None),
+    };
+    let wiring = [
+        WiringProfile::DudeUsb,
+        WiringProfile::SphUsb,
+        WiringProfile::Nhrc,
+        WiringProfile::Custom,
+    ]
+    .into_iter()
+    .find(|profile| Some(profile.as_str()) == wiring)
+    .unwrap_or(WiringProfile::DudeUsb);
+    let pins = (1..=8)
+        .filter(|n| wiring.ordinary_pin(*n) && led != Some(*n))
+        .map(|n| pin(n, DIGITAL))
+        .collect();
+    device("sound_chip_gpio", selector, pins)
+}
+
 /// Read product-supported device identities without requesting or driving lines.
 pub(super) fn inventory(configured: Option<&EquipmentDevices>) -> serde_json::Value {
-    let mut parallel = parallel_devices();
-    if cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-        && fs::metadata("/dev/port").is_ok_and(|m| m.file_type().is_char_device())
-    {
-        parallel.push("/dev/port".into());
-    }
+    let parallel = parallel_devices();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let parallel = parallel
+        .into_iter()
+        .chain(raw_parallel_port(Path::new("/dev/port")))
+        .collect();
     let mut devices: Vec<_> =
         direct_devices(parallel, serial_devices(), configured, device_number).collect();
-    devices.extend(gpio_chips(Path::new("/dev")));
+    devices.extend(gpio_chips(Path::new("/dev"), "libgpiod.so.3"));
     devices.extend(
         crate::site::backends::sound_chip_devices()
             .into_iter()
-            .map(|selector| {
-                let (wiring, led) = match configured
-                    .and_then(|settings| settings.get(&(SiteBackend::Cm119, selector.clone())))
-                {
-                    Some(EquipmentDevice::SoundChipGpio {
-                        wiring_profile,
-                        clip_led_pin,
-                    }) => (wiring_profile.as_deref(), *clip_led_pin),
-                    _ => (None, None),
-                };
-                let wiring = [
-                    WiringProfile::DudeUsb,
-                    WiringProfile::SphUsb,
-                    WiringProfile::Nhrc,
-                    WiringProfile::Custom,
-                ]
-                .into_iter()
-                .find(|profile| Some(profile.as_str()) == wiring)
-                .unwrap_or(WiringProfile::DudeUsb);
-                let pins = (1..=8)
-                    .filter(|n| wiring.ordinary_pin(*n) && led != Some(*n))
-                    .map(|n| pin(n, DIGITAL))
-                    .collect();
-                device("sound_chip_gpio", selector, pins)
-            }),
+            .map(|selector| radio_interface_gpio(selector, configured)),
     );
     serde_json::json!(devices)
 }
@@ -217,69 +229,93 @@ pub(super) fn coalesce_aliases(
     Ok(())
 }
 
+type Handle = *mut c_void;
+
+struct ChipQuery<'a> {
+    open: unsafe extern "C" fn(*const c_char) -> Handle,
+    close: unsafe extern "C" fn(Handle),
+    info: unsafe extern "C" fn(Handle) -> Handle,
+    count: unsafe extern "C" fn(Handle) -> usize,
+    free: unsafe extern "C" fn(Handle),
+    _library: std::marker::PhantomData<&'a Library>,
+}
+
+impl<'a> ChipQuery<'a> {
+    fn load(library: &'a Library) -> Result<Self, libloading::Error> {
+        // SAFETY: these names and signatures are the fixed public libgpiod 2 API.
+        unsafe {
+            Ok(Self {
+                open: *library.get(b"gpiod_chip_open")?,
+                close: *library.get(b"gpiod_chip_close")?,
+                info: *library.get(b"gpiod_chip_get_info")?,
+                count: *library.get(b"gpiod_chip_info_get_num_lines")?,
+                free: *library.get(b"gpiod_chip_info_free")?,
+                _library: std::marker::PhantomData,
+            })
+        }
+    }
+
+    fn lines(&self, path: &CStr) -> Option<usize> {
+        // SAFETY: the path is terminated. A successful open owns one chip handle.
+        let chip = unsafe { (self.open)(path.as_ptr()) };
+        let chip = std::ptr::NonNull::new(chip)?;
+        // SAFETY: the chip remains open until the query and owned info are finished.
+        let count = unsafe {
+            let info = (self.info)(chip.as_ptr());
+            let count = std::ptr::NonNull::new(info).map_or(0, |info| {
+                let count = (self.count)(info.as_ptr());
+                (self.free)(info.as_ptr());
+                count
+            });
+            (self.close)(chip.as_ptr());
+            count
+        };
+        Some(count)
+    }
+}
+
+fn is_gpio_chip(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("gpiochip"))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn gpio_chip_candidate(
+    name: &OsStr,
+    file_type: impl FnOnce() -> std::io::Result<fs::FileType>,
+) -> bool {
+    is_gpio_chip(name) && file_type().is_ok_and(|kind| kind.is_char_device())
+}
+
+fn gpio_device(path: &Path, probe: impl FnOnce(&CStr) -> Option<usize>) -> Option<Device> {
+    let selector = path.to_str()?;
+    let c_path = CString::new(selector).ok()?;
+    let pins = (0..probe(&c_path)?)
+        .map(|line| pin(line, DIGITAL))
+        .collect();
+    Some(device("gpiod", selector.to_owned(), pins))
+}
+
 // Only query the chip information. Line reservations remain with the worker.
-fn gpio_chips(root: &Path) -> Vec<Device> {
-    // SAFETY: libgpiod.so.3 is the installed Debian GPIO provider dependency.
-    let Ok(library) = (unsafe { Library::new("libgpiod.so.3") }) else {
+fn gpio_chips(root: &Path, library_name: &str) -> Vec<Device> {
+    // SAFETY: the installed Debian provider supplies the query symbols in production.
+    let Ok(library) = (unsafe { Library::new(library_name) }) else {
         return Vec::new();
     };
-    type Handle = *mut c_void;
-    type Open = unsafe extern "C" fn(*const c_char) -> Handle;
-    type Close = unsafe extern "C" fn(Handle);
-    type Info = unsafe extern "C" fn(Handle) -> Handle;
-    type Count = unsafe extern "C" fn(Handle) -> usize;
-    // SAFETY: fixed public libgpiod 2 symbols, used while the library is retained.
-    let symbols = unsafe {
-        (
-            library.get::<Open>(b"gpiod_chip_open"),
-            library.get::<Close>(b"gpiod_chip_close"),
-            library.get::<Info>(b"gpiod_chip_get_info"),
-            library.get::<Count>(b"gpiod_chip_info_get_num_lines"),
-            library.get::<Close>(b"gpiod_chip_info_free"),
-        )
-    };
-    let (Ok(open), Ok(close), Ok(info), Ok(count), Ok(free)) = symbols else {
+    let Ok(query) = ChipQuery::load(&library) else {
         return Vec::new();
     };
     let mut chips: Vec<_> = fs::read_dir(root)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_prefix("gpiochip"))
-                .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
-                && entry.file_type().is_ok_and(|ty| ty.is_char_device())
-        })
+        .filter(|entry| gpio_chip_candidate(&entry.file_name(), || entry.file_type()))
         .map(|entry| entry.path())
         .collect();
     chips.sort_unstable();
     chips
         .into_iter()
-        .filter_map(|path| {
-            let selector = path.to_str()?;
-            let c_path = CString::new(selector).ok()?;
-            // SAFETY: the path is terminated, and each non-null handle/info is released once.
-            let pins = unsafe {
-                let chip = open(c_path.as_ptr());
-                if chip.is_null() {
-                    return None;
-                }
-                let details = info(chip);
-                let lines = if details.is_null() {
-                    0
-                } else {
-                    let line_count = count(details);
-                    free(details);
-                    line_count
-                };
-                close(chip);
-                (0..lines).map(|n| pin(n, DIGITAL)).collect()
-            };
-            Some(device("gpiod", selector.to_owned(), pins))
-        })
+        .filter_map(|path| gpio_device(&path, |path| query.lines(path)))
         .collect()
 }
 
@@ -383,6 +419,152 @@ mod tests {
     }
     const SITE_ID: &str = "00000000-0000-4000-8000-000000000001";
     const PORT_ID: &str = "00000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn hardware_inventory_keeps_interface_pin_roles_and_ignores_unavailable_providers() {
+        let interface = "usb-panel";
+        let pin_names = |device: Device| {
+            assert_eq!(device.device, interface);
+            assert_eq!(device.r#type, "sound_chip_gpio");
+            assert!(device.pins.iter().all(|pin| pin.directions == DIGITAL));
+            device
+                .pins
+                .into_iter()
+                .map(|pin| pin.pin)
+                .collect::<Vec<_>>()
+        };
+        let defaults = pin_names(radio_interface_gpio(interface.into(), None));
+        assert_eq!(defaults, ["1", "2", "4", "5", "6", "7", "8"]);
+        for (profile, clip_led, expected) in [
+            (WiringProfile::SphUsb, Some(1), &[][..]),
+            (WiringProfile::Nhrc, None, &[][..]),
+            (WiringProfile::Custom, None, &["1"][..]),
+        ] {
+            let configured = EquipmentDevices::from([(
+                (SiteBackend::Cm119, interface.into()),
+                EquipmentDevice::SoundChipGpio {
+                    wiring_profile: Some(profile.as_str().to_owned()),
+                    clip_led_pin: clip_led,
+                },
+            )]);
+            let actual = pin_names(radio_interface_gpio(interface.into(), Some(&configured)));
+            assert!(
+                actual
+                    .iter()
+                    .map(String::as_str)
+                    .eq(expected.iter().copied())
+            );
+        }
+        assert!(same_device("/dev/null", "/dev/null"));
+        assert!(same_device("/dev/null", "/dev/./null"));
+        assert!(!same_device("/dev/null", "/dev/zero"));
+        assert!(!same_device("/dev/null", "/dev"));
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        for (path, expected) in [
+            ("/dev/null", Some("/dev/null")),
+            ("/dev", None),
+            ("/dev/null/missing", None),
+        ] {
+            assert_eq!(raw_parallel_port(Path::new(path)).as_deref(), expected);
+        }
+        assert!(gpio_chips(Path::new("/dev"), "/dev/null/missing").is_empty());
+        assert!(gpio_chips(Path::new("/dev"), "libc.so.6").is_empty());
+        assert!(gpio_chips(Path::new("/dev/null"), "libgpiod.so.3").is_empty());
+    }
+
+    #[test]
+    fn gpio_inventory_releases_every_open_chip_and_describes_only_valid_devices() {
+        use std::{
+            os::unix::ffi::OsStrExt,
+            ptr,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn open(path: *const c_char) -> Handle {
+            // SAFETY: ChipQuery passes an owned, terminated path, borrowed by this call.
+            let path = unsafe { CStr::from_ptr(path) }.to_bytes();
+            let lines = match path {
+                b"/devices/gpiochip1" => 3_usize,
+                b"/devices/gpiochip2" => 0,
+                _ => return ptr::null_mut(),
+            };
+            Box::into_raw(Box::new(lines)).cast()
+        }
+        unsafe extern "C" fn info(chip: Handle) -> Handle {
+            // SAFETY: the fixture allocated the live chip in open and retains it until close.
+            let lines = unsafe { *chip.cast::<usize>() };
+            if lines == 0 {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(Box::new(lines)).cast()
+            }
+        }
+        unsafe extern "C" fn count(info: Handle) -> usize {
+            // SAFETY: the fixture allocated this live info object in info.
+            unsafe { *info.cast::<usize>() }
+        }
+        unsafe extern "C" fn free(info: Handle) {
+            // SAFETY: the non-null info object transfers back to this table exactly once.
+            drop(unsafe { Box::from_raw(info.cast::<usize>()) });
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn close(chip: Handle) {
+            // SAFETY: the non-null chip transfers back to this table exactly once.
+            drop(unsafe { Box::from_raw(chip.cast::<usize>()) });
+            CLOSED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let query = ChipQuery {
+            open,
+            close,
+            info,
+            count,
+            free,
+            _library: std::marker::PhantomData,
+        };
+        for (name, expected) in [
+            ("gpiochip1", true),
+            ("gpiochip", false),
+            ("gpiochipA", false),
+            ("serial0", false),
+        ] {
+            assert_eq!(is_gpio_chip(OsStr::new(name)), expected);
+        }
+        let non_utf8 = OsStr::from_bytes(b"gpiochip\xff");
+        assert!(!is_gpio_chip(non_utf8));
+        let gpio_name = OsStr::new("gpiochip1");
+        assert!(gpio_chip_candidate(gpio_name, || {
+            fs::metadata("/dev/null").map(|info| info.file_type())
+        }));
+        assert!(!gpio_chip_candidate(gpio_name, || {
+            fs::metadata("/dev").map(|info| info.file_type())
+        }));
+        assert!(!gpio_chip_candidate(gpio_name, || {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }));
+        assert!(!gpio_chip_candidate(OsStr::new("tty0"), || {
+            panic!("don't inspect file types for unrelated names")
+        }));
+        for (path, expected) in [
+            (Path::new("/devices/gpiochip1"), Some(&["0", "1", "2"][..])),
+            (Path::new("/devices/gpiochip2"), Some(&[][..])),
+            (Path::new("/devices/gpiochip3"), None),
+            (Path::new(non_utf8), None),
+        ] {
+            let found = gpio_device(path, |path| query.lines(path));
+            assert_eq!(
+                found
+                    .as_ref()
+                    .map(|d| d.pins.iter().map(|p| p.pin.as_str()).collect::<Vec<_>>())
+                    .as_deref(),
+                expected
+            );
+        }
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+        assert_eq!(FREED.load(Ordering::Relaxed), 1);
+    }
 
     fn output(name: &str, endpoint: SiteEndpoint) -> OutputSettings {
         OutputSettings {

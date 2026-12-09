@@ -71,6 +71,15 @@ struct Pending {
     birth: Instant,
 }
 
+/// Open a fresh decoder that can attest the origin of its PCM output.
+pub(super) fn open_provenance_decoder(provider: &OpusProvider) -> Result<OpusDecoder, ()> {
+    let decoder = provider.decoder(MAX_RTP_PAYLOAD).map_err(|_| ())?;
+    if !decoder.supports_provenance() {
+        return Err(());
+    }
+    Ok(decoder)
+}
+
 impl Receiver {
     pub(super) fn new(
         provider: &OpusProvider,
@@ -80,10 +89,7 @@ impl Receiver {
         observation: Arc<Mutex<WebRtcObservation>>,
         keys: Arc<ReceiveStatus>,
     ) -> Result<Self, ()> {
-        let decoder = provider.decoder(MAX_RTP_PAYLOAD).map_err(|_| ())?;
-        if !decoder.supports_provenance() {
-            return Err(());
-        }
+        let decoder = open_provenance_decoder(provider)?;
         let (decoded, decoded_reader) = Tap::new();
         Ok(Self {
             clock: Instant::now(),
@@ -109,6 +115,11 @@ impl Receiver {
             spans: [DecodeSpan::default(); FRAME_ORIGINS],
             waiting: None,
         })
+    }
+
+    /// Share this ICE generation's receive-key observations with the station.
+    pub(super) fn receive_status(&self) -> Arc<ReceiveStatus> {
+        Arc::clone(&self.keys)
     }
 
     /// The old graph retires its accepted prefix. A compatible redirect keeps
@@ -440,6 +451,16 @@ impl Receiver {
         Ok(())
     }
 
+    fn take_fresh_arrival(
+        received: &mut HashMap<u64, Instant>,
+        timestamp: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        received
+            .remove(&timestamp)
+            .filter(|birth| now.saturating_duration_since(*birth) < MAX_MEDIA_AGE)
+    }
+
     pub(super) fn tick(&mut self, now: Instant, endpoint: &mut Endpoint) -> Result<(), ()> {
         self.expire(now, endpoint)?;
         let Some(talk) = &mut self.talk else {
@@ -464,14 +485,12 @@ impl Receiver {
                         // The PCM ring owns any playout concealment of this gap.
                     }
                     Kind::Packet => {
-                        let Some(birth) = self.received.remove(&decision.timestamp) else {
+                        let Some(birth) =
+                            Self::take_fresh_arrival(&mut self.received, decision.timestamp, now)
+                        else {
                             self.jitter.advance(now_ns, 0).map_err(|_| ())?;
                             continue;
                         };
-                        if now.saturating_duration_since(birth) >= MAX_MEDIA_AGE {
-                            self.jitter.advance(now_ns, 0).map_err(|_| ())?;
-                            continue;
-                        }
                         let skip = usize::try_from(
                             self.last_timestamp_end
                                 .map_or(0, |end| end.saturating_sub(decision.timestamp))
@@ -636,6 +655,32 @@ mod tests {
         )
     }
 
+    #[test]
+    fn the_jitter_queue_uses_the_original_arrival_deadline() {
+        use super::super::playout_tests::test_provider;
+
+        let (mut receiver, _) = test_receiver(&test_provider());
+        let birth = Instant::now();
+        let expiry = birth + MAX_MEDIA_AGE;
+        receiver.received.insert(96_000, birth);
+        receiver.received.insert(96_960, birth);
+
+        assert_eq!(
+            Receiver::take_fresh_arrival(&mut receiver.received, 96_000, expiry),
+            None
+        );
+        let just_before_expiry = expiry - Duration::from_millis(1);
+        assert_eq!(
+            Receiver::take_fresh_arrival(&mut receiver.received, 96_960, just_before_expiry),
+            Some(birth)
+        );
+        assert_eq!(
+            Receiver::take_fresh_arrival(&mut receiver.received, 96_960, just_before_expiry),
+            None
+        );
+        assert!(receiver.received.is_empty());
+    }
+
     #[tokio::test]
     async fn opus_concealment_waits_for_original_audio_and_then_counts_as_a_gap() {
         use super::super::playout_tests::{connected_audio_with, test_provider};
@@ -697,7 +742,9 @@ mod tests {
             (false, Some(frames), 1),
             (true, Some(2 * frames), 1),
             (false, Some(3 * frames), 2),
+            (false, Some(3 * frames), 2), // A valid Opus unit beyond the lease stays silent.
         ];
+        let mut last_admitted_packet = None;
         for (index, (concealed, expected_writer, pcm_publications)) in (0_u64..).zip(phases) {
             let start = RTP_START + u32::try_from(index * frames).unwrap();
             let bytes = if concealed {
@@ -787,6 +834,9 @@ mod tests {
                 renew(&mut receiver, &endpoint, now);
                 deliver(&mut receiver, &packet, &endpoint, now);
                 assert!(receiver.received.is_empty());
+            } else if index == 5 {
+                assert!(receiver.received.is_empty());
+                assert!(receiver.waiting.is_none());
             } else {
                 if index == 2 {
                     let arrival = packet.timestamp;
@@ -822,6 +872,9 @@ mod tests {
                 endpoint.ingress.signals().radio_keyed(),
                 expected_writer.is_some()
             );
+            if index == 4 {
+                last_admitted_packet = Some(packet);
+            }
         }
         let sender = receiver.source.unwrap().0;
         let observation = Arc::clone(&receiver.observation);
@@ -857,23 +910,224 @@ mod tests {
         assert_eq!(observation.lock().unwrap().sender_rate, Some(rate));
 
         assert_eq!(receiver.keys.key(), Some(true));
+        let release = Control::ReleaseTalk {
+            grant,
+            epoch: grant,
+        }
+        .encode()
+        .unwrap();
+        let deadline = receiver.deadline().unwrap();
+        let now = deadline - Duration::from_millis(1);
+        let receive_epoch = endpoint.ingress.signals().receive_epoch();
+        // A well-formed release has no effect when delivered to the timing channel.
+        receiver.timing(&release, &endpoint, now).unwrap();
+        assert_eq!(receiver.deadline(), Some(deadline));
+        assert_eq!(endpoint.ingress.signals().receive_epoch(), receive_epoch);
+        assert_eq!(receiver.keys.key(), Some(true));
         receiver
-            .control(
-                &Control::ReleaseTalk {
-                    grant,
-                    epoch: grant,
-                }
-                .encode()
-                .unwrap(),
-                &endpoint,
-                &mut station,
-                Instant::now(),
-            )
+            .control(&release, &endpoint, &mut station, now)
             .unwrap();
         assert_eq!(receiver.keys.key(), Some(false));
         assert!(receiver.deadline().is_none());
         receiver.sender_feedback(&feedback);
         assert!(observation.lock().unwrap().sender_rate.is_none());
+
+        let before = endpoint.ingress.signals().pcm_epoch();
+        let last_admitted_packet = last_admitted_packet.unwrap();
+        receiver
+            .packet(
+                &last_admitted_packet,
+                &mut station,
+                payload,
+                &endpoint,
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(receiver.received.is_empty());
+        assert!(receiver.source.is_none());
+        assert_eq!(endpoint.ingress.signals().pcm_epoch(), before);
+        assert_eq!(receiver.keys.key(), Some(false));
+
+        enum MediaFault {
+            ExtendedTimeOverflow,
+            InconsistentWireTimestamp,
+            TruncatedOpus,
+            JitterDurationMismatch,
+        }
+        let clean = Arc::clone(&last_admitted_packet.payload);
+        let base = receiver.last_timestamp_end.unwrap() + frames;
+        let mut packet = last_admitted_packet;
+        let request = Control::RequestObservedTalk {
+            ice_generation: Coordinate(key.ice_generation),
+        }
+        .encode()
+        .unwrap();
+        for fault in [
+            MediaFault::ExtendedTimeOverflow,
+            MediaFault::InconsistentWireTimestamp,
+            MediaFault::TruncatedOpus,
+            MediaFault::JitterDurationMismatch,
+        ] {
+            let now = Instant::now();
+            receiver
+                .control(&request, &endpoint, &mut station, now)
+                .unwrap();
+            let grant = Coordinate(receiver.talk.as_ref().unwrap().id);
+            packet.time = MediaTime::new(base, Frequency::FORTY_EIGHT_KHZ);
+            packet.header.timestamp = base as u32;
+            packet.timestamp = now;
+            packet.payload = Arc::clone(&clean);
+            receiver
+                .packet(&packet, &mut station, payload, &endpoint, now)
+                .unwrap();
+            assert!(receiver.talk.as_ref().unwrap().reference.is_some());
+            let start = base + frames;
+            let arrival = now + Duration::from_millis(1);
+            let lease = Lease {
+                grant,
+                epoch: grant,
+                sequence: Coordinate(1),
+                start: Coordinate(start),
+                end: Coordinate(start + 4 * frames),
+            };
+            receiver
+                .timing(&lease.encode().unwrap(), &endpoint, arrival)
+                .unwrap();
+            assert_eq!(receiver.deadline(), Some(arrival + KEY_LIFETIME));
+
+            packet.timestamp = arrival;
+            packet.time = MediaTime::new(start, Frequency::FORTY_EIGHT_KHZ);
+            packet.header.timestamp = start as u32;
+            let invalid_jitter_decision = match fault {
+                MediaFault::ExtendedTimeOverflow => {
+                    packet.time = MediaTime::new(u64::MAX, Frequency::FORTY_EIGHT_KHZ);
+                    packet.header.timestamp = u32::MAX;
+                    false
+                }
+                MediaFault::InconsistentWireTimestamp => {
+                    packet.header.timestamp += 1;
+                    false
+                }
+                MediaFault::TruncatedOpus => {
+                    // A two-frame VBR TOC carries a duration, but needs a frame length octet.
+                    packet.payload = Arc::from([0xfa]);
+                    assert_eq!(
+                        receiver.decoder.inspect(&packet.payload).unwrap().frames,
+                        2 * PACKET_FRAMES
+                    );
+                    false
+                }
+                MediaFault::JitterDurationMismatch => {
+                    // Preserve the valid encoded unit while supplying an inconsistent duration
+                    // through the real jitter adapter, as a broken adapter handoff could do.
+                    let arrival_ns = elapsed_ns(receiver.clock, arrival);
+                    assert_eq!(
+                        receiver
+                            .jitter
+                            .put(start, PACKET_FRAMES / 2, arrival_ns, &packet.payload)
+                            .unwrap(),
+                        Admission::Accepted
+                    );
+                    receiver.received.insert(start, arrival);
+                    true
+                }
+            };
+            if !invalid_jitter_decision {
+                receiver
+                    .packet(&packet, &mut station, payload, &endpoint, arrival)
+                    .unwrap();
+            }
+            for offset in [20, 40, 60, 80] {
+                if receiver.talk.is_none() {
+                    break;
+                }
+                receiver
+                    .tick(arrival + Duration::from_millis(offset), &mut endpoint)
+                    .unwrap();
+            }
+            assert!(receiver.talk.is_none());
+            assert!(receiver.received.is_empty() && receiver.waiting.is_none());
+            assert_eq!(receiver.jitter.observe().unwrap().queued_packets, 0);
+            assert_eq!(receiver.keys.key(), Some(false));
+            assert_eq!(endpoint.ingress.signals().pcm_epoch(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn station_receive_mute_pauses_both_talk_modes_until_the_operator_unmutes() {
+        use super::super::playout_tests::{connected_audio, test_provider};
+        use crate::{
+            fixture::station::LOCAL,
+            host::tests::commands::{at, command_host},
+            link::ring::{InboundPolicy, InboundRing},
+        };
+        use rpt_advanced_core::{
+            command_language::prepare_runtime_action,
+            link::{PeerIdentity, PeerSignals},
+        };
+        use serde_json::json;
+
+        let (mut station, _browser, _) = connected_audio().await;
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut host = command_host(json!({}));
+        let (mut receiver, key) = test_receiver(&test_provider());
+        let binding = receiver.observation.lock().unwrap().binding.uuid();
+        let (_, egress) = LinkAudioQueue::new(PACKET_FRAMES as usize, 2)
+            .unwrap()
+            .into_endpoints();
+        let mut endpoint = Endpoint::for_playout_test(Arc::new(SourceClock::default()), egress);
+        let grant = PeerSignals::for_webrtc(binding).reply_target();
+        let (ingress, _audio) =
+            InboundRing::redirected(CLOCK_HZ, InboundPolicy::Peer, &grant).unwrap();
+        endpoint.ingress = ingress;
+        host.runtime
+            .node(LOCAL)
+            .unwrap()
+            .links()
+            .attach_ingress(
+                PeerIdentity::webrtc(binding),
+                endpoint.ingress.signals().reply_target(),
+            )
+            .unwrap();
+        let action = prepare_runtime_action(
+            &json!({"action":"rx_mute_toggle","target":"peers","link_type":"webrtc"}),
+        )
+        .unwrap();
+        let mut toggle = || {
+            host.runtime
+                .management_action(LOCAL.parse().unwrap(), "operator", &action, at(10))
+                .unwrap();
+        };
+        let ice_generation = Coordinate(key.ice_generation);
+        let now = Instant::now();
+        for (id, request) in [
+            (1, Control::RequestTalk { ice_generation }),
+            (2, Control::RequestObservedTalk { ice_generation }),
+        ] {
+            let bytes = request.encode().unwrap();
+            toggle();
+            assert!(endpoint.admitted() && endpoint.ingress.signals().rx_muted());
+            receiver
+                .control(&bytes, &endpoint, &mut station, now)
+                .unwrap();
+            assert!(receiver.deadline().is_none());
+            assert!(!endpoint.ingress.signals().radio_keyed());
+
+            toggle();
+            assert!(!endpoint.ingress.signals().rx_muted());
+            receiver
+                .control(&bytes, &endpoint, &mut station, now)
+                .unwrap();
+            let talk = receiver.talk.as_ref().unwrap();
+            assert_eq!(talk.id, id);
+            assert_eq!(
+                talk.observed,
+                matches!(request, Control::RequestObservedTalk { .. })
+            );
+        }
+        assert!(host.fixture_stop(20));
     }
 
     #[tokio::test]
@@ -887,8 +1141,16 @@ mod tests {
             .into_endpoints();
         let endpoint = Endpoint::for_playout_test(Arc::new(SourceClock::default()), egress);
         let now = Instant::now();
-        let request = |generation| Control::RequestObservedTalk {
+        let observed = |generation| Control::RequestObservedTalk {
             ice_generation: Coordinate(generation),
+        };
+        let requests = |generation| {
+            [
+                Control::RequestTalk {
+                    ice_generation: Coordinate(generation),
+                },
+                observed(generation),
+            ]
         };
         let mut send = |receiver: &mut Receiver, message: Control| {
             receiver
@@ -896,7 +1158,7 @@ mod tests {
                 .unwrap();
         };
 
-        send(&mut receiver, request(key.ice_generation));
+        send(&mut receiver, observed(key.ice_generation));
         let retired = Coordinate(receiver.talk.as_ref().unwrap().id);
         let next = WorkKey {
             ice_generation: key.ice_generation + 1,
@@ -905,14 +1167,20 @@ mod tests {
         receiver
             .restart(next, Arc::new(ReceiveStatus::unkeyed()))
             .unwrap();
-        send(&mut receiver, request(key.ice_generation));
-        assert!(receiver.deadline().is_none());
+        for request in requests(key.ice_generation) {
+            send(&mut receiver, request);
+            assert!(receiver.deadline().is_none());
+        }
 
-        send(&mut receiver, request(next.ice_generation));
+        send(&mut receiver, observed(next.ice_generation));
         let current = Coordinate(receiver.talk.as_ref().unwrap().id);
         assert!(current.0 > retired.0);
-        send(&mut receiver, request(next.ice_generation));
-        assert_eq!(receiver.talk.as_ref().unwrap().id, current.0);
+        for request in requests(next.ice_generation) {
+            send(&mut receiver, request);
+            let held = receiver.talk.as_ref().unwrap();
+            assert_eq!(held.id, current.0);
+            assert!(held.observed);
+        }
         for grant in [retired, current] {
             send(
                 &mut receiver,
@@ -926,9 +1194,11 @@ mod tests {
         }
 
         endpoint.ingress.signals().end();
-        send(&mut receiver, request(next.ice_generation));
-        assert!(receiver.deadline().is_none());
-        assert_eq!(receiver.keys.key(), Some(false));
+        for request in requests(next.ice_generation) {
+            send(&mut receiver, request);
+            assert!(receiver.deadline().is_none());
+            assert_eq!(receiver.keys.key(), Some(false));
+        }
     }
 
     #[tokio::test]
@@ -1026,7 +1296,7 @@ mod tests {
             &mut receiver,
             Reference {
                 ssrc: 34,
-                ..reference
+                ..reference.clone()
             },
             later,
         );
@@ -1037,11 +1307,174 @@ mod tests {
             .control(&request, &endpoint, &mut station, later)
             .unwrap();
         assert_eq!(receiver.deadline(), Some(later + INITIAL_KEY_WAIT));
-        receiver
-            .expire(later + INITIAL_KEY_WAIT, &endpoint)
-            .unwrap();
+        let expired = Coordinate(receiver.talk.as_ref().unwrap().id);
+        let at = later + INITIAL_KEY_WAIT;
+        receiver.expire(at, &endpoint).unwrap();
         assert_eq!(receiver.deadline(), None);
         assert_eq!(receiver.keys.key(), Some(false));
+
+        let calibration = |epoch| {
+            Control::Anchor {
+                reference: Reference {
+                    epoch,
+                    ..reference.clone()
+                },
+            }
+            .encode()
+            .unwrap()
+        };
+        // Capture calibration can complete after the talk it describes has expired.
+        receiver
+            .control(&calibration(expired), &endpoint, &mut station, at)
+            .unwrap();
+        assert!(receiver.deadline().is_none());
+
+        // The next talk selects station-observed timing. Only an RTP observation can
+        // establish its reference, even when the browser has since calibrated its clock.
+        let observed_request = Control::RequestObservedTalk {
+            ice_generation: Coordinate(key.ice_generation),
+        };
+        receiver
+            .control(
+                &observed_request.encode().unwrap(),
+                &endpoint,
+                &mut station,
+                at,
+            )
+            .unwrap();
+        let grant = Coordinate(receiver.talk.as_ref().unwrap().id);
+        assert!(grant.0 > expired.0);
+        receiver
+            .control(&calibration(grant), &endpoint, &mut station, at)
+            .unwrap();
+        renew(
+            &mut receiver,
+            Lease {
+                grant,
+                epoch: grant,
+                ..lease
+            },
+            at,
+        );
+        assert!(receiver.talk.as_ref().unwrap().reference.is_none());
+        assert_eq!(receiver.deadline(), Some(at + INITIAL_KEY_WAIT));
+        assert_eq!(receiver.keys.key(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn capture_recalibration_reopens_receive_after_the_rtp_source_disagrees() {
+        use super::super::playout_tests::{connected_audio, test_provider};
+        use webrtc::channel::TimeBasis;
+
+        let (mut station, mut browser, mid) = connected_audio().await;
+        let provider = test_provider();
+        let (mut receiver, key) = test_receiver(&provider);
+        let (_, egress) = LinkAudioQueue::new(PACKET_FRAMES as usize, 2)
+            .unwrap()
+            .into_endpoints();
+        let mut endpoint = Endpoint::for_playout_test(Arc::new(SourceClock::default()), egress);
+        let mut coded = vec![0; provider.encoder_bytes()];
+        let encoded = provider
+            .encoder()
+            .unwrap()
+            .encode(&[0.2; PACKET_FRAMES as usize], &mut coded, false)
+            .unwrap();
+        assert_eq!(encoded.packet_frames, PACKET_FRAMES);
+        let payload = browser.opus_payload(mid).unwrap();
+        let audio = |index: u32| {
+            RtpWrite::new(
+                payload,
+                SeqNo::from(u64::from(103 + index)),
+                96_000 + index * PACKET_FRAMES,
+                Instant::now(),
+                coded[..encoded.encoded_bytes].to_vec(),
+            )
+        };
+        // The old calibration names the other real Opus stream in this association.
+        assert_eq!(station.opus_payload(mid), Some(payload));
+        let old_source = station.write_rtp(mid, audio(0)).unwrap();
+        let request = Control::RequestTalk {
+            ice_generation: Coordinate(key.ice_generation),
+        }
+        .encode()
+        .unwrap();
+
+        for index in 0..2 {
+            let source = browser.write_rtp(mid, audio(index)).unwrap();
+            assert_ne!(source, old_source);
+            let packet = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        event = browser.next_event() => { event.unwrap(); }
+                        event = station.next_event() => {
+                            if let Event::RtpPacket(packet) = event.unwrap() { break packet; }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("receive the browser's actual SRTP Opus packet");
+            assert_eq!(packet.header.ssrc, source);
+            let start = Coordinate(packet.time.numer());
+            let now = Instant::now();
+            receiver
+                .control(&request, &endpoint, &mut station, now)
+                .unwrap();
+            let grant = Coordinate(receiver.talk.as_ref().unwrap().id);
+            let anchor = Control::Anchor {
+                reference: Reference {
+                    binding: receiver.binding.clone(),
+                    ssrc: *(if index == 0 { old_source } else { source }),
+                    epoch: grant,
+                    source_generation: Coordinate(key.ice_generation),
+                    source_sample: start,
+                    rtp_timestamp: start,
+                    time_basis: Some(TimeBasis::SessionMonotonic),
+                    time_ns: Some(Coordinate(endpoint.clock.at_ns(now))),
+                    uncertainty_ns: Some(Coordinate(0)),
+                },
+            }
+            .encode()
+            .unwrap();
+            receiver
+                .control(&anchor, &endpoint, &mut station, now)
+                .unwrap();
+            let lease = Lease {
+                grant,
+                epoch: grant,
+                sequence: Coordinate(1),
+                start,
+                end: Coordinate(start.0 + u64::from(PACKET_FRAMES)),
+            };
+            receiver
+                .timing(&lease.encode().unwrap(), &endpoint, now)
+                .unwrap();
+            assert_eq!(receiver.deadline(), Some(now + KEY_LIFETIME));
+
+            receiver
+                .packet(&packet, &mut station, payload, &endpoint, now)
+                .unwrap();
+            if index == 0 {
+                assert!(receiver.deadline().is_none());
+                assert!(receiver.received.is_empty());
+                assert_eq!(receiver.keys.key(), Some(false));
+                assert!(!endpoint.ingress.signals().radio_keyed());
+            } else {
+                assert_eq!(receiver.received.get(&start.0), Some(&packet.timestamp));
+                for offset in (0..=80).step_by(4) {
+                    receiver
+                        .tick(now + Duration::from_millis(offset), &mut endpoint)
+                        .unwrap();
+                    if receiver.keys.key() == Some(true) {
+                        break;
+                    }
+                }
+                assert_eq!(receiver.talk.as_ref().unwrap().id, grant.0);
+                assert_eq!(receiver.keys.key(), Some(true));
+                assert!(endpoint.ingress.signals().radio_keyed());
+                assert_eq!(receiver.last_timestamp_end, Some(lease.end.0));
+            }
+        }
     }
 
     #[test]
@@ -1125,20 +1558,30 @@ mod tests {
             receiver.receiver_quality(invalid, now);
         }
         assert!(observed().is_empty());
-        receiver.receiver_quality(record.clone(), now);
+        let (_, egress) = LinkAudioQueue::new(PACKET_FRAMES as usize, 2)
+            .unwrap()
+            .into_endpoints();
+        let endpoint = Endpoint::for_playout_test(Arc::default(), egress);
+        let report = |receiver: &mut Receiver, quality: &ReceiverQuality| {
+            receiver
+                .timing(&quality.encode().unwrap(), &endpoint, now)
+                .unwrap();
+        };
+        report(&mut receiver, &record);
+        assert_eq!(observed(), [record.clone()]);
         let newer = ReceiverQuality {
             end: Coordinate(300),
             ..record.clone()
         };
-        receiver.receiver_quality(newer.clone(), now);
-        receiver.receiver_quality(record.clone(), now);
+        report(&mut receiver, &newer);
+        report(&mut receiver, &record);
         let second = ReceiverQuality {
             measurement: Measurement::Unavailable {
                 quantity: Quantity::Rssi,
             },
             ..record.clone()
         };
-        receiver.receiver_quality(second.clone(), now);
+        report(&mut receiver, &second);
         receiver.receiver_quality(
             ReceiverQuality {
                 end: Coordinate(400),
@@ -1181,7 +1624,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_opus_expires_before_playout_under_a_current_lease() {
+        exercise_receive_stall(ReceiveStall::Queued).await;
+    }
+
+    #[tokio::test]
     async fn receive_backpressure_retires_a_retained_frame_at_its_original_deadline() {
+        exercise_receive_stall(ReceiveStall::FullRing).await;
+    }
+
+    #[tokio::test]
+    async fn station_redirect_resumes_a_retained_opus_frame_without_old_gap_padding() {
+        exercise_receive_stall(ReceiveStall::RedirectDuringGap).await;
+    }
+
+    #[tokio::test]
+    async fn an_extended_rtp_gap_ends_receive_without_publishing_more_pcm() {
+        exercise_receive_stall(ReceiveStall::SourceGap).await;
+    }
+
+    #[tokio::test]
+    async fn an_overlapping_rtp_packet_does_not_advance_the_clock_observation() {
+        exercise_receive_stall(ReceiveStall::Overlapping).await;
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_and_a_batched_rtp_arrival_preserve_the_last_clock_observation() {
+        exercise_receive_stall(ReceiveStall::BatchedArrivals).await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_opus_releases_a_retired_station_endpoint_without_publishing() {
+        exercise_receive_stall(ReceiveStall::RetiredEndpoint).await;
+    }
+
+    #[tokio::test]
+    async fn observed_talk_waits_for_control_capacity_before_grant_and_reference() {
+        exercise_receive_stall(ReceiveStall::ControlBackpressure).await;
+    }
+
+    // Queue normal burst anchors without driving the socket, as when browser reads stall.
+    fn queue_control_anchors(station: &mut UdpDriver, binding: &str, first: u64) -> Control {
+        let mut last = None;
+        for epoch in first..first + 24 {
+            let sample = Coordinate(epoch * u64::from(PACKET_FRAMES));
+            let anchor = Control::Anchor {
+                reference: Reference {
+                    binding: binding.to_owned(),
+                    ssrc: 7,
+                    epoch: Coordinate(epoch),
+                    source_generation: Coordinate(1),
+                    source_sample: sample,
+                    rtp_timestamp: sample,
+                    time_basis: None,
+                    time_ns: None,
+                    uncertainty_ns: None,
+                },
+            };
+            let bytes = anchor.encode().unwrap();
+            if !station
+                .write_channel(ChannelKind::Control, false, &bytes, 4096, 4096)
+                .unwrap()
+            {
+                return last.expect("burst anchors filled the established control queue");
+            }
+            last = Some(anchor);
+        }
+        panic!("control channel failed to report backpressure");
+    }
+
+    async fn drain_control_through(
+        station: &mut UdpDriver,
+        browser: &mut UdpDriver,
+        last: Control,
+    ) {
+        let Control::Anchor { mut reference } = last.clone() else {
+            panic!("control drain requires the last queued anchor");
+        };
+        reference.epoch.0 += 1;
+        reference.source_sample.0 += u64::from(PACKET_FRAMES);
+        reference.rtp_timestamp.0 += u64::from(PACKET_FRAMES);
+        let resumed = Control::Anchor { reference }.encode().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut delivered = false;
+            let mut retry = tokio::time::interval(Duration::from_millis(2));
+            loop {
+                // Peer delivery can precede the sender's SCTP acknowledgement. Admit the
+                // next anchor at half capacity to leave space for either native response.
+                if delivered
+                    && station
+                        .write_channel(ChannelKind::Control, false, &resumed, 4096, 2048)
+                        .unwrap()
+                {
+                    break;
+                }
+                tokio::select! {
+                    event = station.next_event() => { event.unwrap(); }
+                    event = browser.next_event() => {
+                        if let Event::ChannelData(data) = event.unwrap()
+                            && Control::decode(&data.data).as_ref() == Some(&last)
+                        {
+                            delivered = true;
+                        }
+                    }
+                    _ = retry.tick() => {}
+                }
+            }
+        })
+        .await
+        .expect("browser delivery and sender control capacity both recover");
+    }
+
+    enum ReceiveStall {
+        ControlBackpressure,
+        Queued,
+        FullRing,
+        RedirectDuringGap,
+        SourceGap,
+        Overlapping,
+        BatchedArrivals,
+        RetiredEndpoint,
+    }
+
+    async fn exercise_receive_stall(stall: ReceiveStall) {
         use super::super::playout_tests::{connected_audio, test_provider};
         use crate::link::ring::{InboundPolicy, InboundRing};
         use rpt_advanced_core::link::PeerSignals;
@@ -1208,17 +1774,24 @@ mod tests {
         endpoint.ingress = ingress;
         let ring = endpoint.ingress.observer();
         let origin = Instant::now();
+        let request = Control::RequestObservedTalk {
+            ice_generation: Coordinate(key.ice_generation),
+        }
+        .encode()
+        .unwrap();
+        let control_backpressure = matches!(stall, ReceiveStall::ControlBackpressure);
+        if control_backpressure {
+            let tail = queue_control_anchors(&mut station, &receiver.binding, 1);
+            receiver
+                .control(&request, &endpoint, &mut station, origin)
+                .unwrap();
+            assert!(receiver.talk.is_none());
+            assert_eq!(receiver.next_grant, 0);
+            assert!(!endpoint.ingress.signals().radio_keyed());
+            drain_control_through(&mut station, &mut browser, tail).await;
+        }
         receiver
-            .control(
-                &Control::RequestObservedTalk {
-                    ice_generation: Coordinate(key.ice_generation),
-                }
-                .encode()
-                .unwrap(),
-                &endpoint,
-                &mut station,
-                origin,
-            )
+            .control(&request, &endpoint, &mut station, origin)
             .unwrap();
         let grant = Coordinate(receiver.talk.as_ref().unwrap().id);
         let mut lease = Lease {
@@ -1248,9 +1821,21 @@ mod tests {
             if index != 0 {
                 renew(&mut receiver, &endpoint, now);
             }
-            // Two missing coding units arrive when only a small amount of source space remains.
-            if !(18..20).contains(&index) {
-                let start = RTP_START + index * PACKET_FRAMES;
+            let transmit = match stall {
+                // Return after twelve consecutive missing 20 ms coding units.
+                ReceiveStall::SourceGap | ReceiveStall::Overlapping => {
+                    matches!(index, 0 | 1 | 14)
+                }
+                ReceiveStall::RedirectDuringGap => index <= 20 && !(18..20).contains(&index),
+                _ => !(18..20).contains(&index),
+            };
+            if transmit {
+                let overlaps = matches!(stall, ReceiveStall::Overlapping) && index == 14;
+                let start = if overlaps {
+                    RTP_START + PACKET_FRAMES + PACKET_FRAMES / 2
+                } else {
+                    RTP_START + index * PACKET_FRAMES
+                };
                 let frame = encoder.encode(&pcm, &mut encoded, false).unwrap();
                 assert_eq!(frame.packet_frames, PACKET_FRAMES);
                 browser
@@ -1278,10 +1863,164 @@ mod tests {
                 .await
                 .expect("the Opus packet reached the negotiated receiver");
                 assert_eq!(packet.header.timestamp, start);
-                packet.timestamp = now;
+                let batched = matches!(stall, ReceiveStall::BatchedArrivals);
+                // The second packet in this receive batch has the same arrival clock.
+                let batch_arrival = origin + CADENCE * 13 - Duration::from_millis(1);
+                packet.timestamp = if batched && (13..=14).contains(&index) {
+                    batch_arrival
+                } else {
+                    now
+                };
+                if control_backpressure {
+                    if index == 0 {
+                        let tail = queue_control_anchors(&mut station, &receiver.binding, 100);
+                        receiver
+                            .packet(&packet, &mut station, payload, &endpoint, now)
+                            .unwrap();
+                        let talk = receiver.talk.as_ref().unwrap();
+                        assert_eq!(talk.id, grant.0);
+                        assert!(talk.reference.is_none() && talk.watermark.is_none());
+                        assert!(talk.last_observation.is_none() && receiver.received.is_empty());
+                        assert!(!endpoint.ingress.signals().radio_keyed());
+                        drain_control_through(&mut station, &mut browser, tail).await;
+                        continue;
+                    }
+                    receiver
+                        .packet(&packet, &mut station, payload, &endpoint, now)
+                        .unwrap();
+                    let talk = receiver.talk.as_ref().unwrap();
+                    let reference = talk.reference.as_ref().unwrap();
+                    assert_eq!(reference.epoch, grant);
+                    assert_eq!(reference.rtp_timestamp, Coordinate(u64::from(start)));
+                    assert_eq!(talk.watermark, Some(u64::from(start) + frames));
+                    assert!(receiver.received.is_empty());
+                    assert!(!endpoint.ingress.signals().radio_keyed());
+                    return;
+                }
+                if matches!(stall, ReceiveStall::RetiredEndpoint) && index == 14 {
+                    assert!(endpoint.ingress.signals().radio_keyed());
+                    assert_eq!(receiver.deadline(), Some(now + KEY_LIFETIME));
+                    let publications = endpoint.ingress.signals().pcm_epoch();
+                    let previous_end = receiver.last_timestamp_end.unwrap();
+                    assert!(previous_end <= u64::from(start));
+
+                    // The packet arrived before the station retired its endpoint.
+                    endpoint.ingress.signals().end();
+                    receiver
+                        .packet(&packet, &mut station, payload, &endpoint, now)
+                        .unwrap();
+                    assert!(receiver.talk.is_none() && receiver.received.is_empty());
+                    assert_eq!(receiver.jitter.observe().unwrap().queued_packets, 0);
+                    assert_eq!(receiver.keys.key(), Some(false));
+                    assert!(!endpoint.ingress.signals().radio_keyed());
+                    assert_eq!(endpoint.ingress.signals().pcm_epoch(), publications);
+                    assert_eq!(receiver.last_timestamp_end, Some(previous_end));
+
+                    let request = Control::RequestObservedTalk {
+                        ice_generation: Coordinate(key.ice_generation),
+                    }
+                    .encode()
+                    .unwrap();
+                    receiver
+                        .control(&request, &endpoint, &mut station, now)
+                        .unwrap();
+                    assert_eq!(receiver.next_grant, grant.0);
+                    assert!(receiver.deadline().is_none());
+                    return;
+                }
+                if overlaps {
+                    let start = u64::from(start);
+                    let talk = receiver.talk.as_ref().unwrap();
+                    let next = talk.next_rtp.unwrap();
+                    assert_eq!(next, u64::from(RTP_START) + 2 * frames);
+                    assert!(start < next && start + frames > next);
+                    let prior = talk.last_observation.as_ref().unwrap();
+                    let prior = (prior.end, prior.received_at, prior.reported_at);
+                    assert!(start >= prior.0);
+                    assert!(packet.timestamp > prior.1);
+                    assert!(now.duration_since(prior.2) >= RTP_OBSERVATION_INTERVAL);
+                    let audio_epoch = endpoint.ingress.signals().pcm_epoch();
+
+                    receiver
+                        .packet(&packet, &mut station, payload, &endpoint, now)
+                        .unwrap();
+
+                    let talk = receiver.talk.as_ref().unwrap();
+                    assert_eq!(talk.id, grant.0);
+                    let latest = talk.last_observation.as_ref().unwrap();
+                    assert_eq!((latest.end, latest.received_at, latest.reported_at), prior);
+                    assert_eq!(talk.next_rtp, Some(next));
+                    assert_eq!(endpoint.ingress.signals().pcm_epoch(), audio_epoch);
+                    return;
+                }
                 receiver
                     .packet(&packet, &mut station, payload, &endpoint, now)
                     .unwrap();
+                if batched && index == 13 {
+                    // The normal 250 ms refresh was just published. A duplicate
+                    // reaches the receiver again before it drains the jitter queue.
+                    packet.timestamp = now;
+                    receiver
+                        .packet(&packet, &mut station, payload, &endpoint, now)
+                        .unwrap();
+                }
+                if batched && (13..=14).contains(&index) {
+                    let last = receiver
+                        .talk
+                        .as_ref()
+                        .unwrap()
+                        .last_observation
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(
+                        (last.end, last.received_at, last.reported_at),
+                        (
+                            u64::from(RTP_START) + 14 * frames,
+                            batch_arrival,
+                            origin + CADENCE * 13
+                        )
+                    );
+                    assert_eq!(
+                        receiver.received.get(&u64::from(start)),
+                        Some(&batch_arrival)
+                    );
+                    if index == 14 {
+                        return;
+                    }
+                }
+                if matches!(stall, ReceiveStall::SourceGap) && index == 14 {
+                    assert_eq!(receiver.received.get(&u64::from(start)), Some(&now));
+                    assert_eq!(receiver.writer_frame, Some(frames));
+                    assert!(endpoint.ingress.signals().radio_keyed());
+                }
+                if matches!(stall, ReceiveStall::Queued) && index == 1 {
+                    assert_eq!(receiver.received.get(&u64::from(start)), Some(&now));
+                    assert_eq!(receiver.jitter.observe().unwrap().queued_packets, 1);
+                    assert!(receiver.waiting.is_none());
+                    let pcm_epoch = endpoint.ingress.signals().pcm_epoch();
+                    let stalled = now + MAX_MEDIA_AGE + Duration::from_millis(1);
+                    let mut at = now;
+                    // Keep the same talk grant active while the playout worker falls behind.
+                    while at < stalled {
+                        at = (at + KEY_LIFETIME / 2).min(stalled);
+                        renew(&mut receiver, &endpoint, at);
+                        assert_eq!(receiver.deadline(), Some(at + KEY_LIFETIME));
+                    }
+
+                    receiver.tick(stalled, &mut endpoint).unwrap();
+                    assert_eq!(receiver.jitter.observe().unwrap().queued_packets, 0);
+                    assert!(receiver.received.is_empty());
+                    assert!(receiver.waiting.is_none());
+                    assert_eq!(receiver.deadline(), Some(stalled + KEY_LIFETIME));
+                    assert_eq!(receiver.talk.as_ref().unwrap().id, grant.0);
+                    assert_eq!(receiver.last_timestamp_end, None);
+                    assert_eq!(receiver.writer_frame, None);
+                    assert_eq!(ring.observe().unwrap().available_samples, 0);
+                    assert!(!endpoint.ingress.signals().radio_keyed());
+                    assert_eq!(endpoint.ingress.signals().pcm_epoch(), pcm_epoch);
+                    assert!(receiver.observation.lock().unwrap().decoded.is_none());
+                    return;
+                }
                 if blocked.is_some() {
                     assert_eq!(pending(&receiver), blocked);
                     assert!(!receiver.received.contains_key(&u64::from(start)));
@@ -1292,6 +2031,17 @@ mod tests {
             for offset in [0, 4, 8, 12, 16] {
                 let at = now + Duration::from_millis(offset);
                 receiver.tick(at, &mut endpoint).unwrap();
+                if matches!(stall, ReceiveStall::SourceGap) && receiver.talk.is_none() {
+                    assert!(index >= 14 && at - (origin + CADENCE * 14) < MAX_MEDIA_AGE);
+                    assert_eq!(receiver.writer_frame, Some(frames));
+                    assert_eq!(
+                        receiver.last_timestamp_end,
+                        Some(u64::from(RTP_START) + 2 * frames)
+                    );
+                    assert!(!endpoint.ingress.signals().radio_keyed());
+                    assert_eq!(receiver.keys.key(), Some(false));
+                    return;
+                }
                 if let Some(claim) = &receiver.waiting {
                     if claim.gap != 0 {
                         assert!(drained_credit.is_none());
@@ -1300,6 +2050,42 @@ mod tests {
                         assert_eq!(observation.available_samples, capacity);
                         assert_eq!(claim.rtp_start, u64::from(RTP_START) + 20 * frames);
                         assert_eq!(claim.gap, 2 * frames - (capacity - 17 * frames));
+                        if matches!(stall, ReceiveStall::RedirectDuringGap) {
+                            assert_eq!(claim.skip, 0);
+                            assert_eq!(claim.end as u64, frames);
+                            let end = claim.rtp_start + frames;
+                            let deadline = receiver.deadline();
+                            let (ingress, _replacement) =
+                                InboundRing::redirected(CLOCK_HZ, InboundPolicy::Peer, &reply)
+                                    .unwrap();
+
+                            // A station graph replacement retires the original ring but
+                            // keeps the receive grant and the unaccepted decoded packet.
+                            endpoint.ingress.signals().end();
+                            endpoint.ingress = ingress;
+                            receiver.endpoint_changed();
+                            assert!(receiver.writer_frame.is_none());
+                            receiver.tick(at, &mut endpoint).unwrap();
+
+                            assert!(receiver.waiting.is_none());
+                            assert_eq!(receiver.writer_frame, Some(frames));
+                            assert_eq!(receiver.last_timestamp_end, Some(end));
+                            assert_eq!(receiver.deadline(), deadline);
+                            assert_eq!(receiver.talk.as_ref().unwrap().id, grant.0);
+                            assert!(endpoint.ingress.signals().radio_keyed());
+                            assert_eq!(
+                                endpoint
+                                    .ingress
+                                    .observer()
+                                    .observe()
+                                    .unwrap()
+                                    .available_samples,
+                                frames
+                            );
+                            assert!(ring.signals().ended());
+                            assert_eq!(ring.observe().unwrap().available_samples, capacity);
+                            return;
+                        }
                         // Release room for the gap tail and only part of this decoded packet.
                         let mut output = vec![0.0; (claim.gap + frames / 2) as usize];
                         assert!(consumer.render(&mut output).unwrap() > 0);

@@ -57,6 +57,20 @@ fn phone_peer_metadata_admits_an_opaque_private_call() {
         admitted.is_ok(),
         "opaque private phone metadata was rejected"
     );
+
+    #[cfg(target_os = "linux")]
+    {
+        let (source, _) = crate::link::session::tests::private_phone_peer_on("1000");
+        assert!(source.source_media());
+        let without_provider = host_services(|table| {
+            *table = source.services.0;
+            table.phone_provider = ptr::null();
+        });
+        // SAFETY: both tables borrow the same live fixture handle and metadata callback.
+        let inspected = unsafe { without_provider.inspect_peer(source.handle.as_ptr()) };
+        assert!(matches!(inspected, Err(Error::Admission)));
+        assert!(unsafe { source.services.inspect_peer(source.handle.as_ptr()) }.is_ok());
+    }
 }
 
 unsafe extern "C" fn echo_info(
@@ -463,6 +477,20 @@ unsafe extern "C" fn unavailable_srv(
 ) -> i32 {
     1
 }
+unsafe extern "C" fn available_srv(
+    _: *mut c_void,
+    _: *const c_char,
+    _: usize,
+    sink: abi::rptadv_directory_srv_sink_v1,
+    context: *mut c_void,
+) -> i32 {
+    let Some(sink) = sink else {
+        return -1;
+    };
+    let host = c"peer.example";
+    unsafe { sink(context, host.as_ptr(), host.to_bytes().len(), 4571) };
+    0
+}
 unsafe extern "C" fn directory_notice(_: *mut c_void, reason: u32) {
     DIRECTORY_NOTICE.store(reason as u8, Ordering::Relaxed);
 }
@@ -499,6 +527,15 @@ fn directory_backend_failures_keep_host_diagnostics_and_selected_fallback() {
         Err(Error::Operation)
     );
     assert_eq!(DIRECTORY_NOTICE.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn directory_lookup_uses_the_selected_srv_port() {
+    let services = host_services(|table| table.directory_srv = Some(available_srv));
+    assert_eq!(
+        services.lookup(1, "", "", "123", None),
+        Ok("radio@127.0.0.1:4571/123".into())
+    );
 }
 
 #[test]
@@ -577,6 +614,42 @@ fn host_services(configure: impl FnOnce(&mut abi::rptadv_host_services_v11)) -> 
     let mut table = unsafe { crate::fixture::host_descriptor().read() };
     configure(&mut table);
     unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap()
+}
+
+#[test]
+fn read_only_station_binding_probe_rejects_an_unaligned_table() {
+    assert!(host_services(|_| {}).supports_station_binding());
+    let services = host_services(|table| {
+        table.station_binding = table.station_binding.cast::<u8>().wrapping_add(1).cast();
+        assert!(!table.station_binding.is_aligned());
+    });
+    assert!(!services.supports_station_binding());
+}
+
+#[test]
+fn a_radio_stages_only_plans_prepared_by_its_station_binding_owner() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let host = host_services(|_| {});
+    let local_plan = test_station::binding(host);
+    assert!(matches!(local_plan.open_radio(0), Err(Error::Admission)));
+    let mut radio = local_plan.open_radio(8).unwrap();
+
+    let other_context = host_services(|table| {
+        table.context = c"other-station-host".as_ptr().cast_mut().cast();
+    });
+    let other_binding = host_services(|table| {
+        table.station_binding = Box::leak(Box::new(test_station::BINDING.0));
+    });
+    for other_host in [other_context, other_binding] {
+        let other_plan = test_station::binding(other_host);
+        assert_eq!(radio.stage_station_binding(&other_plan), Err(-1));
+    }
+    assert_eq!(
+        radio.stage_station_binding(&local_plan),
+        Ok(StationStage::Handoff)
+    );
 }
 
 #[test]
@@ -669,6 +742,75 @@ fn radio_maintenance_validates_bounded_text_and_keeps_sink_errors() {
 }
 
 #[test]
+fn physical_status_requires_the_provider_to_confirm_the_requested_report_format() {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug)]
+    enum ReplyFormat {
+        Current,
+        Unaccepted,
+        ControlSize,
+        ControlVersion,
+        ControlOperation,
+        StatusSize,
+        StatusVersion,
+    }
+    thread_local! {
+        static FORMAT: Cell<ReplyFormat> = const { Cell::new(ReplyFormat::Current) };
+    }
+    unsafe extern "C" fn control(
+        _: *mut c_void,
+        _: *mut c_void,
+        request: *mut abi::rptadv_radio_control_v1,
+        _: abi::rptadv_text_sink_v1,
+        _: *mut c_void,
+    ) -> i32 {
+        // SAFETY: the live radio lends the control prefix for the duration of the callback.
+        let operation = unsafe { request.as_ref() }.map(|request| request.operation);
+        if operation != Some(abi::RPTADV_RADIO_CONTROL_PHYSICAL_STATUS) {
+            return -7;
+        }
+        // SAFETY: the physical-status operation lends the complete report.
+        let report = unsafe { &mut *request.cast::<abi::rptadv_radio_physical_status_v1>() };
+        report.accepted_abi_version = 1;
+        report.status.running = 1;
+        report.status.carrier_active = 1;
+        match FORMAT.get() {
+            ReplyFormat::Current => {}
+            ReplyFormat::Unaccepted => report.accepted_abi_version = 0,
+            ReplyFormat::ControlSize => report.request.struct_size = 0,
+            ReplyFormat::ControlVersion => report.request.abi_version = 0,
+            ReplyFormat::ControlOperation => report.request.operation = 0,
+            ReplyFormat::StatusSize => report.status.struct_size = 0,
+            ReplyFormat::StatusVersion => report.status.abi_version = 0,
+        }
+        0
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut radio = test_station::radio(
+        host_services(|table| table.radio_control = Some(control)),
+        8,
+    );
+    let current = radio.physical_status(12).unwrap();
+    assert_eq!(current.at_ms, 12);
+    assert!(current.receiver.unwrap().carrier_detected);
+    for format in [
+        ReplyFormat::Unaccepted,
+        ReplyFormat::ControlSize,
+        ReplyFormat::ControlVersion,
+        ReplyFormat::ControlOperation,
+        ReplyFormat::StatusSize,
+        ReplyFormat::StatusVersion,
+    ] {
+        FORMAT.set(format);
+        assert!(radio.physical_status(13).is_none(), "{format:?}");
+    }
+}
+
+#[test]
 fn host11_requires_the_complete_table_even_when_remote_callbacks_are_absent() {
     let mut table = unsafe { crate::fixture::host_descriptor().read() };
     assert_eq!(size_of_val(&table), 416);
@@ -708,9 +850,21 @@ fn radio_metadata_binding_preserves_null_callback_and_failures() {
     let mut radio = test_station::radio(services, 8);
     assert_eq!(radio.bind_metadata(Some(metadata)), Ok(()));
     assert_eq!(radio.bind_metadata(None), Err(Error::Operation));
-    let services = host_services(|table| table.radio_metadata_bind = None);
+    let services = host_services(|table| {
+        table.radio_metadata_bind = None;
+        table.radio_control = None;
+    });
     let mut radio = test_station::radio(services, 8);
     assert_eq!(radio.bind_metadata(Some(metadata)), Ok(()));
+    let port = abi::UrpRadioFeedbackPort {
+        struct_size: size_of::<abi::UrpRadioFeedbackPort>() as u32,
+        abi_version: abi::URP_RADIO_FEEDBACK_ABI_VERSION,
+        context: ptr::null_mut(),
+        publish: None,
+    };
+    // The optional feedback callback may be omitted by this radio provider.
+    unsafe { radio.bind_feedback(port) };
+    assert!(radio.physical_status(1).is_none());
 }
 
 unsafe extern "C" fn local_time_mode(
@@ -839,6 +993,10 @@ unsafe extern "C" fn ready_true(_: *mut c_void, _: *mut c_void) -> i32 {
 
 unsafe extern "C" fn ready_hangup(_: *mut c_void, _: *mut c_void) -> i32 {
     -1
+}
+
+unsafe extern "C" fn ready_remote_hangup(_: *mut c_void, _: *mut c_void) -> i32 {
+    abi::RPTADV_PEER_REMOTE_HANGUP
 }
 
 unsafe extern "C" fn peer_events(
@@ -1167,6 +1325,11 @@ fn peer_callbacks_dispatch_valid_events_and_reject_invalid_or_failed_operations(
     let services = host_services(|table| table.peer_ready = Some(ready_hangup));
     let mut peer = services.dial("remote", "1000", 8, || true).unwrap();
     assert_eq!(peer.ready(), Err(Error::Hangup));
+    drop(peer);
+
+    let services = host_services(|table| table.peer_ready = Some(ready_remote_hangup));
+    let mut peer = services.dial("remote", "1000", 8, || true).unwrap();
+    assert_eq!(peer.ready(), Err(Error::RemoteHangup));
     drop(peer);
 
     let services = host_services(|table| table.peer_read = Some(peer_events));

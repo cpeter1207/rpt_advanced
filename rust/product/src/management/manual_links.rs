@@ -5,7 +5,7 @@ use rpt_advanced_core::{
     config::resources::candidate::ResourceId,
     link::{Mode, PeerIdentity},
 };
-use rptadv_peer_support::working_files::immutable::{InstallError, artifact_sha256};
+use rptadv_peer_support::working_files::immutable::artifact_sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -129,10 +129,9 @@ impl ManagedStore {
                 &bytes,
                 limit,
             )
-            .map_err(|error| match error {
-                InstallError::Conflict => Fault::Conflict,
-                InstallError::DurabilityUnknown => Fault::DurabilityUnknown,
-                _ => Fault::Storage,
+            .map_err(|error| match Fault::from(error) {
+                Fault::TooLarge => Fault::Storage,
+                fault => fault,
             })
     }
 }
@@ -155,11 +154,27 @@ mod tests {
         assert_eq!(read(&write(&targets).unwrap()).unwrap(), targets);
         assert!(read(b"{\"version\":2,\"ports\":{}}").is_err());
         assert!(read(b"{\"version\":1,\"ports\":{},\"ports\":{}}").is_err());
-        targets
-            .get_mut(&port)
-            .unwrap()
-            .insert("512".into(), Mode::LISTEN);
-        assert!(write(&targets).is_err());
+        for (owner, peers) in [
+            (
+                port.to_string().to_uppercase(),
+                serde_json::json!({"51018":"transceive"}),
+            ),
+            (port.to_string(), serde_json::json!({})),
+            (
+                port.to_string(),
+                serde_json::json!({"not-a-node":"transceive"}),
+            ),
+        ] {
+            let record = serde_json::json!({"version":1,"ports":{(owner):peers}});
+            assert!(matches!(
+                read(&serde_json::to_vec(&record).unwrap()),
+                Err(Fault::Invalid)
+            ));
+        }
+        for (peer, mode) in [("512", Mode::LISTEN), ("not-a-node", Mode::TRANSCEIVE)] {
+            targets.insert(port, BTreeMap::from([(peer.to_owned(), mode)]));
+            assert!(matches!(write(&targets), Err(Fault::Invalid)));
+        }
         targets.get_mut(&port).unwrap().clear();
         assert!(read(&write(&targets).unwrap()).unwrap().is_empty());
     }

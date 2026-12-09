@@ -79,9 +79,22 @@ pub(crate) fn check_account_retirement(
     host: &ffi::rptadv_host_services_v11,
     set_fault: impl Fn(usize),
     defer_unload: impl FnOnce(),
+    retire_during_attach: bool,
 ) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
+    struct Withdrawal {
+        context: *mut c_void,
+        result: AtomicI32,
+    }
+    unsafe extern "C" fn withdraw(context: *mut c_void) -> i32 {
+        // SAFETY: the provider fixture invokes the callback while its synchronous
+        // attach call still borrows the live host and probe.
+        let probe = unsafe { &*context.cast::<Withdrawal>() };
+        let result = unsafe { managed_echo::OPERATIONS.shutdown.unwrap()(probe.context) };
+        probe.result.store(result, Ordering::Relaxed);
+        0
+    }
     unsafe extern "C" fn collect(context: *mut c_void, data: *const c_char, count: usize) {
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), count) };
         unsafe { &mut *context.cast::<Vec<u8>>() }.extend_from_slice(bytes);
@@ -96,7 +109,34 @@ pub(crate) fn check_account_retirement(
 
     let local = b"01010101-0101-0101-0101-010101010101";
     let destination = b"EchoLink/4294967295";
-    let read_status = || {
+    assert_eq!(
+        unsafe {
+            host.echo_account_status.unwrap()(
+                host.context,
+                local.as_ptr().cast(),
+                local.len(),
+                None,
+                ptr::null_mut(),
+            )
+        },
+        -1
+    );
+    let idle = HostServicesOwner::new();
+    let mut unconfigured = Vec::<u8>::new();
+    assert_eq!(
+        unsafe {
+            host.echo_account_status.unwrap()(
+                idle.descriptor().context,
+                local.as_ptr().cast(),
+                local.len(),
+                Some(collect),
+                ptr::from_mut(&mut unconfigured).cast(),
+            )
+        },
+        0
+    );
+    assert!(unconfigured.is_empty());
+    let read_status = |local: &[u8]| {
         let mut report = Vec::<u8>::new();
         let result = unsafe {
             host.echo_account_status.unwrap()(
@@ -109,24 +149,28 @@ pub(crate) fn check_account_retirement(
         };
         (result, report)
     };
-    let published = read_status();
+    let published = read_status(local);
     assert_eq!(published.0, 0);
     assert!(
         std::str::from_utf8(&published.1)
             .unwrap()
             .contains(" node=7 generation=4 ")
     );
+    assert_eq!(
+        read_status(b"09090909-0909-0909-0909-090909090909"),
+        (0, Vec::new())
+    );
     // The existing provider fixture makes the next account observation fail.
     set_fault(39);
-    assert_eq!(read_status(), (-1, Vec::new()));
+    assert_eq!(read_status(local), (-1, Vec::new()));
     set_fault(0);
-    assert_eq!(read_status(), published);
+    assert_eq!(read_status(local), published);
 
-    let dial = || {
+    let dial = |context| {
         let mut raw = ptr::null_mut();
         let result = unsafe {
             host.peer_dial.unwrap()(
-                host.context,
+                context,
                 destination.as_ptr().cast(),
                 destination.len(),
                 local.as_ptr().cast(),
@@ -141,7 +185,10 @@ pub(crate) fn check_account_retirement(
         let peer = (!raw.is_null()).then(|| unsafe { Box::from_raw(raw.cast::<PeerHandle>()) });
         (result, peer)
     };
-    let (status, peer) = dial();
+    let (status, unbound) = dial(ptr::null_mut());
+    assert_eq!(status, -1);
+    assert!(unbound.is_none());
+    let (status, peer) = dial(host.context);
     assert_eq!(status, 0);
     let mut owned_peer = peer.unwrap();
     let peer = ptr::from_mut(owned_peer.as_mut()).cast();
@@ -162,9 +209,30 @@ pub(crate) fn check_account_retirement(
     assert_eq!(info.account_generation, 4);
     assert_eq!(unsafe { peer_bind_radio(host.context, peer, raw_radio) }, 0);
 
-    // The unload callback confirms the application owner is retained despite the
-    // provider's stop refusal. Its closing account must fence every stale peer.
-    defer_unload();
+    if retire_during_attach {
+        let probe = Withdrawal {
+            context: host.context,
+            result: AtomicI32::new(-1),
+        };
+        let mut registration = ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                peer_step_attach(
+                    host.context,
+                    peer,
+                    Some(withdraw),
+                    ptr::from_ref(&probe).cast_mut().cast(),
+                    &mut registration,
+                )
+            },
+            -1
+        );
+        assert!(registration.is_null());
+        assert_eq!(probe.result.load(Ordering::Relaxed), 1);
+    } else {
+        // A refused unload retains the application, but fences each stale peer.
+        defer_unload();
+    }
     assert_eq!(unsafe { peer_info(host.context, peer, &mut info) }, -1);
     assert_eq!(
         unsafe { peer_bind_radio(host.context, peer, raw_radio) },
@@ -184,7 +252,7 @@ pub(crate) fn check_account_retirement(
     assert_eq!(status, -1);
     assert!(registration.is_null());
     assert_eq!(steps.load(Ordering::Relaxed), 0);
-    let (status, dialled) = dial();
+    let (status, dialled) = dial(host.context);
     assert_eq!(status, -1);
     assert!(dialled.is_none());
 }
@@ -193,7 +261,15 @@ pub(crate) fn check_account_retirement(
 fn echo_binding_rejects_a_quiesced_radio_reservation() {
     crate::fixture::reset();
     let fixture = support::Fixture::new("network");
-    let peer = Box::into_raw(Box::new(PeerHandle::Echo(fixture.peer()))).cast();
+    unsafe extern "C" fn refuse(_: *const ffi::rptadv_incoming_peer_v1, _: *mut c_void) -> i32 {
+        1
+    }
+    let echo = fixture.peer();
+    let owners = Arc::strong_count(&echo);
+    // SAFETY: this claimed fixture peer supplies its source and the callback consumes nothing.
+    unsafe { incoming_echo(refuse, Arc::clone(&echo)) };
+    assert_eq!(Arc::strong_count(&echo), owners);
+    let peer = Box::into_raw(Box::new(PeerHandle::Echo(echo))).cast();
     let mut live = ptr::null_mut();
     assert_eq!(
         unsafe { radio_open(ptr::null_mut(), c"usb".as_ptr(), 3, 8, &mut live) },

@@ -143,16 +143,16 @@ impl Credentials {
 
     fn selected_entry(&self, resource: ResourceId, slot: CredentialSlot) -> Option<&Entry> {
         let owner = self.owners.get(&(resource, slot))?;
-        let entry = self.entries.get(&(resource, slot)).or_else(|| {
-            if !matches!(owner.binding.scope, ResourceScope::Port(_)) || slot == CredentialSlot::Pin
-            {
-                return None;
-            }
-            let site = self.owners.iter().find(|((_, k), o)| {
-                *k == slot && matches!(o.binding.scope, ResourceScope::Site(_))
-            })?;
-            self.entries.get(site.0)
-        })?;
+        let exact = self.entries.get(&(resource, slot));
+        let entry = match (slot, owner.binding.scope) {
+            (CredentialSlot::Pin, _) | (_, ResourceScope::Site(_)) => exact,
+            (_, ResourceScope::Port(_)) => exact.or_else(|| {
+                let site = self.owners.iter().find(|((_, k), o)| {
+                    *k == slot && matches!(o.binding.scope, ResourceScope::Site(_))
+                })?;
+                self.entries.get(site.0)
+            }),
+        }?;
         owner
             .matches_affinity(slot, &entry.affinity)
             .then_some(entry)
@@ -240,34 +240,89 @@ fn check_envelope(binding: ResourceBinding, bytes: &[u8], staging: bool) -> bool
     {
         return false;
     }
+    let body = fields.get("configuration").and_then(|config| {
+        let BorrowedChildren::Object(fields) = &config.children else {
+            return None;
+        };
+        Some(fields)
+    });
     use ResourceKind::*;
-    if !matches!(
-        binding.kind,
-        Allstarlink | Echolink | EcholinkProxy | PhonePatch | Command | Mailbox
-    ) {
-        return true;
-    }
-    let Some(config) = fields.get("configuration") else {
-        return false;
-    };
-    let BorrowedChildren::Object(body) = &config.children else {
-        return false;
-    };
     match binding.kind {
-        Allstarlink | Echolink | EcholinkProxy | PhonePatch => {
-            !body.contains_key("credentials") && !body.contains_key("proxy")
-        }
-        Command => body.get("admin").is_none_or(|admin| match &admin.children {
-            BorrowedChildren::Object(fields) => {
-                !fields.contains_key("lock_hash") && !fields.contains_key("unlock_hash")
-            }
-            _ => staging && !has_admin_hash(admin),
+        Allstarlink | Echolink | EcholinkProxy | PhonePatch => body.is_some_and(|fields| {
+            !fields.contains_key("credentials") && !fields.contains_key("proxy")
         }),
-        Mailbox => ["pin", "pin_hash", "pin_configured"]
-            .iter()
-            .all(|key| !body.contains_key(*key)),
+        Command => body.is_some_and(|fields| {
+            fields
+                .get("admin")
+                .is_none_or(|admin| match &admin.children {
+                    BorrowedChildren::Object(fields) => {
+                        !fields.contains_key("lock_hash") && !fields.contains_key("unlock_hash")
+                    }
+                    _ => staging && !has_admin_hash(admin),
+                })
+        }),
+        Mailbox => body.is_some_and(|fields| {
+            ["pin", "pin_hash", "pin_configured"]
+                .iter()
+                .all(|key| !fields.contains_key(*key))
+        }),
         _ => true,
     }
+}
+struct IndexedRecord<'a> {
+    identity: &'a Value,
+    owner: &'a CredentialOwner,
+    key: SlotKey,
+    reference: PrivateReference,
+}
+
+fn index_rows(index: &Value, max_paths: usize) -> Result<&[Value], SecretsState> {
+    let invalid = SecretsState::Error;
+    let rows = index
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or(invalid)?;
+    if index["format_version"].as_u64() != Some(1) || rows.is_empty() || rows.len() >= max_paths {
+        return Err(invalid);
+    }
+    Ok(rows)
+}
+
+fn index_record<'a>(
+    row: &'a Value,
+    owners: &'a CredentialOwners,
+    records: &mut BTreeSet<ResourceId>,
+    warnings: &mut usize,
+    has_entry: impl FnOnce(&SlotKey) -> bool,
+) -> Result<IndexedRecord<'a>, SecretsState> {
+    let invalid = SecretsState::Error;
+    let [identity, reference] = row.as_array().ok_or(invalid)?.as_slice() else {
+        return Err(invalid);
+    };
+    let resource = identity
+        .get(2)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<ResourceId>().ok())
+        .ok_or(invalid)?;
+    let slot = identity.get(3).and_then(Value::as_str).ok_or(invalid)?;
+    let (&key, owner) = owners
+        .range((resource, CredentialSlot::AllStarLink)..=(resource, CredentialSlot::Pin))
+        .find(|((_, s), _)| s.tag() == slot)
+        .ok_or(invalid)?;
+    if *identity != owner.identity(key.1) {
+        return Err(invalid);
+    }
+    let decoded = PrivateReference::decode(reference).map_err(|_| invalid)?;
+    *warnings += reference.as_object().ok_or(invalid)?.len() - 3;
+    if !records.insert(decoded.record) || has_entry(&key) {
+        return Err(invalid);
+    }
+    Ok(IndexedRecord {
+        identity,
+        owner,
+        key,
+        reference: decoded,
+    })
 }
 
 /// Bounded guarded reader/writer. The public graph is charged by its caller.
@@ -421,43 +476,22 @@ impl PrivateStore<'_, '_> {
             result.key = Some(doc.key_id().clone());
             let index =
                 rptadv_json::decode_value(doc.plaintext().expose_bytes()).map_err(|_| invalid)?;
-            let rows = index
-                .get("records")
-                .and_then(Value::as_array)
-                .ok_or(invalid)?;
-            if index["format_version"].as_u64() != Some(1)
-                || rows.is_empty()
-                || rows.len() >= self.limits.max_paths
-            {
-                return Err(invalid);
-            }
+            let rows = index_rows(&index, self.limits.max_paths)?;
             result.warnings += doc.warnings().len() + index.as_object().ok_or(invalid)?.len() - 2;
             let mut records = BTreeSet::from([root.record]);
             for row in rows {
-                let [identity, reference] = row.as_array().ok_or(invalid)?.as_slice() else {
-                    return Err(invalid);
-                };
-                let resource = identity
-                    .get(2)
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<ResourceId>().ok())
-                    .ok_or(invalid)?;
-                let slot = identity.get(3).and_then(Value::as_str).ok_or(invalid)?;
-                let (&key, owner) = result
-                    .owners
-                    .range(
-                        (resource, CredentialSlot::AllStarLink)..=(resource, CredentialSlot::Pin),
-                    )
-                    .find(|((_, s), _)| s.tag() == slot)
-                    .ok_or(invalid)?;
-                if *identity != owner.identity(key.1) {
-                    return Err(invalid);
-                }
-                let r = PrivateReference::decode(reference).map_err(|_| invalid)?;
-                result.warnings += reference.as_object().ok_or(invalid)?.len() - 3;
-                if !records.insert(r.record) || result.entries.contains_key(&key) {
-                    return Err(invalid);
-                }
+                let IndexedRecord {
+                    identity,
+                    owner,
+                    key,
+                    reference: r,
+                } = index_record(
+                    row,
+                    &result.owners,
+                    &mut records,
+                    &mut result.warnings,
+                    |key| result.entries.contains_key(key),
+                )?;
                 let doc = open(r, &mut remaining)?;
                 if Some(doc.key_id()) != result.key.as_ref() {
                     return Err(invalid);
@@ -651,15 +685,20 @@ fn decode_value(bytes: &[u8], slot: CredentialSlot) -> Result<Option<SecretBytes
     Ok(Some(value))
 }
 
-fn decode_entry(
-    doc: &OpenedPrivateRecord,
-    reference: PrivateReference,
+struct EntryPayload {
+    affinity: Value,
+    value: Option<Arc<SecretBytes>>,
+    fields: usize,
+}
+
+fn decode_entry_payload(
+    plaintext: &[u8],
     identity: &Value,
     owner: &CredentialOwner,
     slot: CredentialSlot,
-) -> Result<(Entry, usize), SecretsState> {
+) -> Result<EntryPayload, SecretsState> {
     let invalid = SecretsState::Error;
-    let root = decode_borrowed(doc.plaintext().expose_bytes()).map_err(|_| invalid)?;
+    let root = decode_borrowed(plaintext).map_err(|_| invalid)?;
     let BorrowedChildren::Object(fields) = root.children else {
         return Err(invalid);
     };
@@ -681,7 +720,26 @@ fn decode_entry(
         }
         Some(Arc::new(decode_value(raw, slot)?.ok_or(invalid)?))
     };
-    let warnings = doc.warnings().len() + fields.len() - 4;
+    Ok(EntryPayload {
+        affinity,
+        value,
+        fields: fields.len(),
+    })
+}
+
+fn decode_entry(
+    doc: &OpenedPrivateRecord,
+    reference: PrivateReference,
+    identity: &Value,
+    owner: &CredentialOwner,
+    slot: CredentialSlot,
+) -> Result<(Entry, usize), SecretsState> {
+    let EntryPayload {
+        affinity,
+        value,
+        fields,
+    } = decode_entry_payload(doc.plaintext().expose_bytes(), identity, owner, slot)?;
+    let warnings = doc.warnings().len() + fields - 4;
     Ok((
         Entry {
             reference,
@@ -697,6 +755,203 @@ fn decode_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_envelope_shape_depends_on_the_registered_section_kind() {
+        use serde_json::json;
+        let id: ResourceId = "42000000-0000-4000-8000-000000000001".parse().unwrap();
+        for (kind, body, admitted, stageable) in [
+            (ResourceKind::Radio, Value::Null, true, true),
+            (ResourceKind::Allstarlink, json!({}), true, true),
+            (ResourceKind::Echolink, json!({"proxy":null}), false, false),
+            (ResourceKind::PhonePatch, Value::Null, false, false),
+            (
+                ResourceKind::Command,
+                json!({"admin":{"lock_hash":null}}),
+                false,
+                false,
+            ),
+            (
+                ResourceKind::Command,
+                json!({"admin":{"unlock_hash":null}}),
+                false,
+                false,
+            ),
+            (ResourceKind::Command, json!({"admin":[]}), false, true),
+            (
+                ResourceKind::Mailbox,
+                json!({"pin_configured":true}),
+                false,
+                false,
+            ),
+            (ResourceKind::Mailbox, json!({}), true, true),
+        ] {
+            let binding = ResourceBinding {
+                id,
+                kind,
+                scope: ResourceScope::Port(id),
+            };
+            let public =
+                json!({"id":id.to_string(),"kind":kind.as_str(),"configuration":body}).to_string();
+            assert_eq!(public_envelope(binding, public.as_bytes()), admitted);
+            assert_eq!(public_input_envelope(binding, public.as_bytes()), stageable);
+        }
+    }
+
+    #[test]
+    fn json_string_decoder_requires_the_full_input_to_be_one_value() {
+        for bytes in [
+            br#""fixture" trailing"#.as_slice(),
+            br#""fixture""extra""#.as_slice(),
+        ] {
+            assert!(matches!(
+                decode_secret_json_string(bytes),
+                Err(SecretsState::Error)
+            ));
+        }
+        assert!(decode_secret_json_string(br#""fixture""#).is_ok());
+    }
+
+    #[test]
+    fn private_index_requires_a_supported_version_and_bounded_nonempty_rows() {
+        for invalid in [
+            json!({"format_version":2,"records":[[]]}),
+            json!({"format_version":1,"records":[]}),
+            json!({"format_version":1,"records":[[],[]]}),
+            json!({"format_version":1,"records":{}}),
+        ] {
+            assert_eq!(index_rows(&invalid, 2), Err(SecretsState::Error));
+        }
+        let within_limit = json!({"format_version":1,"records":[[]]});
+        assert_eq!(index_rows(&within_limit, 2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn private_index_claims_only_one_record_for_the_registered_owner_and_slot() {
+        let id = |suffix| {
+            format!("42000000-0000-4000-8000-{suffix:012x}")
+                .parse::<ResourceId>()
+                .unwrap()
+        };
+        let slot = CredentialSlot::Unlock;
+        let owner = CredentialOwner {
+            binding: ResourceBinding {
+                id: id(2),
+                kind: ResourceKind::Command,
+                scope: ResourceScope::Site(id(1)),
+            },
+            parent: None,
+            affinity: Some(Value::Null),
+        };
+        let identity = owner.identity(slot);
+        let mut other_scope = identity.clone();
+        other_scope[0] = json!("port");
+        let other_slot = owner.identity(CredentialSlot::Lock);
+        let key = (owner.binding.id, slot);
+        let owners = BTreeMap::from([(key, owner)]);
+        let reference = PrivateReference {
+            record: id(4),
+            version: id(5),
+            sha256: ContentHash::from_bytes([0; 32]),
+        };
+        let mut records = BTreeSet::from([id(3)]);
+        let mut warnings = 0;
+        for invalid in [
+            json!([&identity]),
+            json!([&other_scope, reference.encode()]),
+            json!([&other_slot, reference.encode()]),
+        ] {
+            assert!(matches!(
+                index_record(&invalid, &owners, &mut records, &mut warnings, |_| false),
+                Err(SecretsState::Error)
+            ));
+        }
+        assert_eq!(records, BTreeSet::from([id(3)]));
+
+        let row = json!([&identity, reference.encode()]);
+        let accepted = index_record(&row, &owners, &mut records, &mut warnings, |_| false).unwrap();
+        assert_eq!(accepted.key, key);
+        assert_eq!(accepted.reference, reference);
+        assert!(matches!(
+            index_record(&row, &owners, &mut records, &mut warnings, |_| {
+                panic!("a duplicate record reached the owner lookup")
+            }),
+            Err(SecretsState::Error)
+        ));
+
+        let distinct_record = PrivateReference {
+            record: id(6),
+            ..reference
+        };
+        let row = json!([&identity, distinct_record.encode()]);
+        assert!(matches!(
+            index_record(&row, &owners, &mut records, &mut warnings, |candidate| {
+                *candidate == key
+            }),
+            Err(SecretsState::Error)
+        ));
+        assert_eq!(warnings, 0);
+    }
+
+    #[test]
+    fn private_leaf_requires_current_owner_and_allows_only_an_unbound_null_value() {
+        let id = |n| {
+            format!("42000000-0000-4000-8000-{n:012x}")
+                .parse::<ResourceId>()
+                .unwrap()
+        };
+        let scope = ResourceScope::Site(id(10));
+        let owner = CredentialOwner {
+            binding: ResourceBinding {
+                id: id(11),
+                kind: ResourceKind::Command,
+                scope,
+            },
+            parent: None,
+            affinity: Some(Value::Null),
+        };
+        let slot = CredentialSlot::Unlock;
+        let identity = owner.identity(slot);
+        let leaf = |version, identity: &Value, account: Value| {
+            json!({"format_version":version,"owner":identity,"account":account,"value":null})
+                .to_string()
+        };
+        let mut other_scope = identity.clone();
+        other_scope[0] = json!("port");
+        for invalid in [
+            "[]".to_owned(),
+            leaf(2, &identity, Value::Null),
+            leaf(1, &other_scope, Value::Null),
+            leaf(1, &identity, json!(["retained public affinity"])),
+        ] {
+            assert!(matches!(
+                decode_entry_payload(invalid.as_bytes(), &identity, &owner, slot),
+                Err(SecretsState::Error)
+            ));
+        }
+        let clear = leaf(1, &identity, Value::Null);
+        let decoded = decode_entry_payload(clear.as_bytes(), &identity, &owner, slot).unwrap();
+        assert_eq!(decoded.affinity, Value::Null);
+        assert!(decoded.value.is_none());
+        assert_eq!(decoded.fields, 4);
+
+        let mailbox = CredentialOwner {
+            binding: ResourceBinding {
+                id: id(12),
+                kind: ResourceKind::Mailbox,
+                scope,
+            },
+            parent: None,
+            affinity: Some(json!(["2742"])),
+        };
+        let slot = CredentialSlot::Pin;
+        let identity = mailbox.identity(slot);
+        let missing_pin = leaf(1, &identity, mailbox.affinity.clone().unwrap());
+        assert!(matches!(
+            decode_entry_payload(missing_pin.as_bytes(), &identity, &mailbox, slot),
+            Err(SecretsState::Error)
+        ));
+    }
+
     #[test]
     fn review_private_json_decoding_uses_one_plaintext_allocation() {
         for (raw, expected) in [

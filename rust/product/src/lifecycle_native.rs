@@ -84,3 +84,84 @@ impl Engine {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fixture::{self, station},
+        lifecycle::{
+            SKIP_TICKER_THREAD,
+            tests::{fixture_engine, fixture_stop},
+        },
+        management::{Fault, Runtime, native::NativeRuntime},
+    };
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+    use serde_json::json;
+    use std::{path::Path, sync::atomic::Ordering};
+
+    #[test]
+    fn unavailable_selected_site_provider_preserves_the_running_radio() {
+        let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(fixture_stop(), 0);
+        SKIP_TICKER_THREAD.store(true, Ordering::Release);
+        let configuration = |enabled| {
+            station::prepare(
+                &[(station::LOCAL, "1000", json!({}))],
+                &[
+                    (
+                        station::LOCAL,
+                        ResourceKind::Interface,
+                        "",
+                        json!({"audio":{"device_identifier":"usb"}}),
+                    ),
+                    (
+                        station::SITE,
+                        ResourceKind::Input,
+                        "contact",
+                        json!({"enabled":enabled,"source":{"type":"gpiod","device":"/dev/gpiochip0","line":"0"}}),
+                    ),
+                ],
+            )
+        };
+        // SAFETY: the fixture descriptors and their callbacks have process lifetime.
+        let engine = unsafe {
+            fixture_engine(
+                configuration(false),
+                fixture::host_descriptor(),
+                fixture::control_descriptor(),
+            )
+        }
+        .unwrap();
+        let runtime = NativeRuntime::new(engine);
+        let before = runtime.observed();
+        let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
+        let candidate = configuration(true);
+        assert!(candidate.runtime().acquisition.values().any(|scope| {
+            scope
+                .inputs
+                .iter()
+                .any(|input| input.name == "contact" && input.enabled)
+        }));
+
+        let missing = Path::new("/dev/null");
+        SiteBackends::fixture_modular_directory(missing);
+        assert!(matches!(
+            runtime.prepare(&candidate, "selected-provider-unavailable"),
+            Err(Fault::Unavailable)
+        ));
+        let after = runtime.observed();
+        assert_eq!(after.active_revision, before.active_revision);
+        assert_eq!(after.owners, before.owners);
+        assert!(runtime.permits_save(before.active_revision.as_deref().unwrap()));
+
+        SiteBackends::fixture_modular_directory(missing);
+        assert!(
+            runtime
+                .prepare(&configuration(false), "provider-unselected")
+                .is_ok()
+        );
+        assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+        assert_eq!(fixture_stop(), 0);
+    }
+}

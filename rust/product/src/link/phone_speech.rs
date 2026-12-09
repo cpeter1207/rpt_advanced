@@ -102,6 +102,22 @@ impl SpeechAnalysis {
         Ok((observed.last_voice_source_sample != u64::MAX)
             .then_some(observed.last_voice_source_sample))
     }
+
+    /// Refuse processing while preserving ownership of the real native classifier handle.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn refuse_processing(&mut self) {
+        unsafe extern "C" fn refuse(
+            _: *mut Handle,
+            _: *const f32,
+            _: u32,
+            _: u64,
+            _: *mut abi::rptadv_speech_analysis_result,
+        ) -> abi::rptadv_radio_result {
+            -2 // RPTADV_RADIO_PROVIDER_FAILED
+        }
+        self.api.process = refuse;
+    }
+
     pub(super) fn revoke(&mut self) {
         self.first = self.end;
     }
@@ -158,7 +174,43 @@ mod tests {
     use super::*;
     #[test]
     fn exact_native_classifier_owns_source_positions_and_resets_only_its_analysis() {
+        unsafe extern "C" fn refuse_reset(_: *mut Handle) -> abi::rptadv_radio_result {
+            -2 // RPTADV_RADIO_PROVIDER_FAILED
+        }
+
         assert!(unsafe { Api::open(ptr::null()) }.is_err());
+        // SAFETY: the linked library supplies the immutable full descriptor.
+        let released = unsafe { abi::rptadv_radio_descriptor().read() };
+        let legacy_size = offset_of!(abi::rptadv_radio_descriptor, speech_analysis_create) as u32;
+        for descriptor in [
+            abi::rptadv_radio_descriptor {
+                struct_size: legacy_size,
+                ..released
+            },
+            abi::rptadv_radio_descriptor {
+                abi_version: 4,
+                ..released
+            },
+            abi::rptadv_radio_descriptor {
+                capability_name: ptr::null(),
+                ..released
+            },
+            abi::rptadv_radio_descriptor {
+                capability_name: c"rptadv.rate-adjusting-pcm-ring.f32".as_ptr(),
+                ..released
+            },
+        ] {
+            // SAFETY: each complete local table covers its advertised readable prefix.
+            assert!(matches!(
+                unsafe { Api::open(&descriptor) },
+                Err(Error::UnsupportedFormat)
+            ));
+        }
+        assert!(matches!(
+            SpeechAnalysis::new(384_000, 160),
+            Err(Error::UnsupportedFormat)
+        ));
+
         let mut speech = SpeechAnalysis::new(8000, 160).unwrap();
         let mut at = 1200;
         for _ in 0..8 {
@@ -166,6 +218,13 @@ mod tests {
             at += 160;
         }
         assert!(speech.process(at, &[0.; 161]).is_err());
+        speech.admitted_voice(at, &[0.25; 160], Some(1)).unwrap();
+        let native_reset = std::mem::replace(&mut speech.api.reset, refuse_reset);
+        // A failed provider reset still fences all previously credited source PCM.
+        assert_eq!((speech.first, speech.end), (at, at + 160));
+        assert_eq!(speech.reset(), Err(Error::Translation));
+        assert_eq!(speech.first, speech.end);
+        speech.api.reset = native_reset;
         speech.reset().unwrap();
         assert_eq!(speech.process(0, &[0.; 160]).unwrap(), None);
     }

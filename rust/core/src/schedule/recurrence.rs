@@ -13,8 +13,9 @@ pub const MIN_SECOND: i64 = -62_135_510_400;
 /// Exclusive upper bound of a provider Unix-second query.
 pub const END_SECOND: i64 = 253_402_128_000;
 
-/// Bounded, value-free provider diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Bounded, value-free provider diagnostics with stable public status labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Error {
     /// Missing or incompatible recurrence descriptor or an invalid provider result.
     Provider,
@@ -97,29 +98,34 @@ unsafe fn validate(pointer: *const Descriptor) -> Result<&'static Descriptor, Er
     Ok(d)
 }
 
+fn matched_api(linked: *const ScheduleDescriptor) -> Result<Api, Error> {
+    // The opened schedule library must publish the exact base table used by the linked ABI.
+    unsafe {
+        let library = Library::new("librptadvschedule.so.1").map_err(|_| Error::Provider)?;
+        let base = library
+            .get::<unsafe extern "C" fn() -> *const ScheduleDescriptor>(
+                b"rptadv_schedule_descriptor\0",
+            )
+            .map_err(|_| Error::Provider)?;
+        if base() != linked {
+            return Err(Error::Provider);
+        }
+        let getter = library
+            .get::<unsafe extern "C" fn() -> *const Descriptor>(b"rptadv_recurrence_descriptor\0")
+            .map_err(|_| Error::Provider)?;
+        Ok(Api {
+            descriptor: validate(getter())?,
+            _library: library,
+        })
+    }
+}
+
 fn api() -> Result<&'static Descriptor, Error> {
     static API: OnceLock<Result<Api, Error>> = OnceLock::new();
     let provider = API
         .get_or_init(|| unsafe {
             super::provider_ready().map_err(|_| Error::Provider)?;
-            let library = Library::new("librptadvschedule.so.1").map_err(|_| Error::Provider)?;
-            let base = library
-                .get::<unsafe extern "C" fn() -> *const ScheduleDescriptor>(
-                    b"rptadv_schedule_descriptor\0",
-                )
-                .map_err(|_| Error::Provider)?;
-            if base() != rptadv_schedule_descriptor() {
-                return Err(Error::Provider);
-            }
-            let getter = library
-                .get::<unsafe extern "C" fn() -> *const Descriptor>(
-                    b"rptadv_recurrence_descriptor\0",
-                )
-                .map_err(|_| Error::Provider)?;
-            Ok(Api {
-                descriptor: validate(getter())?,
-                _library: library,
-            })
+            matched_api(rptadv_schedule_descriptor())
         })
         .as_ref()
         .map_err(|e| *e)?;
@@ -233,7 +239,35 @@ impl Recurrence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recurrence_issues_keep_their_public_status_labels() {
+        for (issue, label) in [
+            (Error::Provider, "provider"),
+            (Error::Text, "text"),
+            (Error::Zone, "zone"),
+            (Error::Parse, "parse"),
+            (Error::Range, "range"),
+            (Error::Limit, "limit"),
+        ] {
+            assert_eq!(serde_json::json!(Some(issue)), label);
+        }
+        assert_eq!(serde_json::json!(None::<Error>), serde_json::Value::Null);
+    }
     use crate::schedule::tests::{fail_equal, fail_recurrence_clone, missing_recurrence_zone};
+
+    #[test]
+    fn dynamic_recurrence_requires_the_linked_schedule_identity() {
+        let linked = super::super::provider_api().unwrap();
+        let separate = *linked;
+        // Coherent descriptor contents are insufficient if they belong to another table.
+        assert!(matches!(
+            matched_api(ptr::from_ref(&separate)),
+            Err(Error::Provider)
+        ));
+        let matched = matched_api(ptr::from_ref(linked)).unwrap();
+        assert!(ptr::eq(matched.descriptor, api().unwrap()));
+    }
 
     #[test]
     fn resolves_real_matched_recurrence_descriptor() {

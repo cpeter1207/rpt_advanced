@@ -365,14 +365,44 @@ impl AdminCodes {
 
 /// A symbol received while its collector awaits directory verification.
 pub struct HeldDigit {
-    /// Original symbol or unkey with the transport's monotonic receipt time.
-    pub event: DigitEvent,
+    digit: Option<char>,
+    received_at_ms: u64,
     /// Original mute epoch for an idle digit that remains eligible for regeneration.
     pub regeneration: Option<crate::link::RegenerationOrigin>,
 }
+impl HeldDigit {
+    fn capture(
+        event: DigitEvent,
+        regeneration: Option<crate::link::RegenerationOrigin>,
+    ) -> Option<Self> {
+        let (digit, received_at_ms) = match event {
+            DigitEvent::Digit { digit, now_ms } => (Some(digit), now_ms),
+            DigitEvent::Unkey { now_ms } => (None, now_ms),
+            DigitEvent::Lost => return None,
+        };
+        Some(Self {
+            digit,
+            received_at_ms,
+            regeneration,
+        })
+    }
+
+    /// Monotonic receipt time of the original digit or unkey.
+    pub fn received_at_ms(&self) -> u64 {
+        self.received_at_ms
+    }
+
+    pub(super) fn event(&self) -> DigitEvent {
+        let now_ms = self.received_at_ms;
+        match self.digit {
+            Some(digit) => DigitEvent::Digit { digit, now_ms },
+            None => DigitEvent::Unkey { now_ms },
+        }
+    }
+}
 impl Drop for HeldDigit {
     fn drop(&mut self) {
-        if let DigitEvent::Digit { digit, .. } = &mut self.event {
+        if let Some(digit) = &mut self.digit {
             zeroize::Zeroize::zeroize(digit);
         }
     }
@@ -442,18 +472,15 @@ impl DtmfCommands {
         let pending = self.selection.as_mut().unwrap();
         // Reserve once before storing any digit so reallocations cannot leave old symbols behind.
         const MAX_HELD: usize = 256;
-        if event == DigitEvent::Lost
-            || pending.buffered.len() >= MAX_HELD
-            || (pending.buffered.capacity() == 0
-                && pending.buffered.try_reserve_exact(MAX_HELD).is_err())
+        if let Some(held) = HeldDigit::capture(event, regeneration)
+            && pending.buffered.len() < MAX_HELD
+            && (pending.buffered.capacity() != 0
+                || pending.buffered.try_reserve_exact(MAX_HELD).is_ok())
         {
+            pending.buffered.push(held);
+        } else {
             self.selection = None;
             self.feed(DigitEvent::Lost);
-        } else {
-            pending.buffered.push(HeldDigit {
-                event,
-                regeneration,
-            });
         }
         true
     }
@@ -1068,3 +1095,6 @@ fn verify_hash(hash: &str, code: &str) -> bool {
 #[cfg(test)]
 #[path = "dtmf_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::refuse_test_selection_allocation;

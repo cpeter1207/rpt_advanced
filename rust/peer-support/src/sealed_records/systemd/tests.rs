@@ -359,11 +359,29 @@ fn tls_material_is_size_bounded_and_cannot_substitute_the_aead_credential() {
         mode(&tls, unsafe_mode);
         assert_eq!(read().err(), Some(KeyLoadError::Invalid));
     }
-    mode(&tls, 0o600);
-    fs::write(&tls, vec![0u8; 65537]).unwrap();
-    mode(&tls, 0o400);
-    assert_eq!(read().err(), Some(KeyLoadError::Invalid));
+    for size in [0, 65_537] {
+        mode(&tls, 0o600);
+        fs::write(&tls, vec![0u8; size]).unwrap();
+        mode(&tls, 0o400);
+        assert_eq!(read().err(), Some(KeyLoadError::Invalid));
+    }
     assert!(fixture.load().is_ok());
+}
+
+#[test]
+fn unavailable_credential_directory_uses_a_value_free_error() {
+    let fixture = Fixture::new();
+    // A component this long is rejected by the Linux path lookup before reading any file.
+    let unavailable = fixture.credentials.join("credentials".repeat(4096));
+    let error = read_tls(Some(&unavailable), &key_id()).unwrap_err();
+    assert_eq!(error, KeyLoadError::Unavailable);
+    for (error, expected) in [
+        (KeyLoadError::Missing, "systemd credential is missing"),
+        (KeyLoadError::Invalid, "systemd credential is invalid"),
+        (error, "systemd credential is unavailable"),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
 }
 
 #[test]

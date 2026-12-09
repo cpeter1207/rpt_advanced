@@ -69,11 +69,14 @@ fn memories_are_one_based_and_decimal_exact_while_absent_empty_and_invalid_overr
     let one = json!({"frequency":146.940001,"offset":{"enabled":true,"direction":"minus","frequency":0.600001},
         "rx_ctcss":{"enabled":false,"frequency":100.0},"tx_ctcss":{"enabled":true,"frequency":114.8},"mode":"FM"});
     let invalid = json!({"entries":[{"frequency":1}]});
+    let mut unsupported_mode = one.clone();
+    unsupported_mode["mode"] = json!("NFM");
     for (local, count, warned) in [
         (None, 1, false),
         (Some(json!({})), 1, false),
         (Some(json!({"entries":[]})), 0, false),
         (Some(invalid), 1, true),
+        (Some(json!({"entries":[unsupported_mode]})), 1, true),
     ] {
         with_port(
             &[
@@ -1218,6 +1221,32 @@ fn external_ctcss_encoder_respects_parallel_output_idle_polarity() {
 }
 
 #[test]
+fn nhrc_reserved_gpio_lines_cannot_be_authored_as_ordinary_outputs() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::GpioMode};
+    with_port(
+        &[(
+            true,
+            Kind::Interface,
+            Some(json!({"gpio":{"wiring_profile":"nhrc","pins":{"1":"out1"}}})),
+        )],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let gpio = &profiles.port(id(2)).unwrap().interface.gpio;
+            assert_eq!(gpio.pins[0], GpioMode::Input);
+            assert!(
+                profiles
+                    .warnings()
+                    .iter()
+                    .any(|w| w.warning == ResourceWarning::InvalidValue("pins"))
+            );
+            for pin in 0..=9 {
+                assert!(!gpio.wiring_profile.ordinary_pin(pin));
+            }
+        },
+    );
+}
+
+#[test]
 fn external_ctcss_encoder_respects_radio_interface_output_and_clip_indicator() {
     use rpt_advanced_core::config::resources::profiles::radio::GpioMode;
 
@@ -1823,6 +1852,32 @@ fn hamlib_port_cannot_enable_until_inherited_receive_limits_are_present() {
             },
         );
     }
+}
+
+#[test]
+fn raw_parallel_interface_does_not_supply_a_path_for_an_inactive_rig() {
+    with_port(
+        &[
+            (
+                true,
+                Kind::Interface,
+                Some(json!({"parallel":{"device":"","base_address":888}})),
+            ),
+            (
+                true,
+                Kind::Control,
+                Some(json!({"backend":"parallel","enabled":false,"parallel":{"model":"rtx"}})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let settings = profiles.port(id(2)).unwrap();
+            assert_eq!(settings.interface.parallel.device, "");
+            assert_eq!(settings.interface.parallel.base_address, 888);
+            assert!(!settings.remote.enabled);
+            assert_eq!(settings.remote.parallel_device, None);
+        },
+    );
 }
 
 #[test]
@@ -2460,6 +2515,8 @@ fn remote_projection_preserves_carrier_and_memory_tone_sources_without_an_extern
 
 #[test]
 fn remote_projection_preserves_independent_ptt_carrier_and_external_encoder_bindings() {
+    use rpt_advanced_core::config::resources::profiles::radio::{RadioPortProfile, SignalSource};
+
     for (encoder, output, expected_output, ptt, expected_ptt, squelch, expected_carrier) in [
         (
             "ctcss",
@@ -2536,6 +2593,39 @@ fn remote_projection_preserves_independent_ptt_carrier_and_external_encoder_bind
                 assert_eq!(dto["cor_source"], expected_carrier);
                 assert_eq!(dto["external_encode_output"], expected_output);
                 assert_eq!(dto["external_encode_inverted"], true);
+                if encoder == "ctcss" {
+                    // A caller constructing the public profile directly cannot project
+                    // an invalid typed signal as a usable hardware binding.
+                    let invalid_signals: [fn(&mut RadioPortProfile); 3] = [
+                        |p| p.settings.signals.rx.ctcss.binding.source = SignalSource::KeyDown,
+                        |p| p.settings.signals.tx.ptt.source = SignalSource::Dsp,
+                        |p| {
+                            p.settings.signals.rx.squelch.enabled = true;
+                            p.settings.signals.rx.squelch.binding.source = SignalSource::Hamlib;
+                        },
+                    ];
+                    for replace in invalid_signals {
+                        let mut invalid = port.clone();
+                        replace(&mut invalid);
+                        assert!(
+                            std::panic::catch_unwind(|| invalid.remote_settings("376")).is_err()
+                        );
+                    }
+                    let mut invalid = port.clone();
+                    invalid
+                        .settings
+                        .signals
+                        .tx
+                        .ctcss
+                        .output
+                        .as_mut()
+                        .unwrap()
+                        .pins
+                        .clear();
+                    let dto =
+                        serde_json::to_value(invalid.remote_settings("376").unwrap()).unwrap();
+                    assert!(dto["external_encode_output"].is_null());
+                }
             },
         );
     }
@@ -3207,7 +3297,7 @@ fn public_radio_timings_and_hamlib_device_are_lossless_before_native_projection(
                 false,
                 Kind::Control,
                 Some(
-                    json!({"hamlib":{"device":" /dev/station ","options":{"custom":" keep ","rig_pathname":"ignored"}}}),
+                    json!({"hamlib":{"device":" /dev/station ","options":{"custom":" keep ","rig_pathname":"ignored","bad\0name":"ignored"}}}),
                 ),
             ),
         ],
@@ -3418,7 +3508,8 @@ fn dedicated_serial_bindings_preserve_dte_names_and_fall_back_on_wrong_pin_direc
             (
                 false,
                 Kind::Interface,
-                Some(json!({"serial":{"device":"/dev/serial/by-id/example"}})),
+                Some(json!({"serial":{"device":"/dev/serial/by-id/example"},
+                    "audio":{"device_selection":"exact","device_identifier":"site-relay"}})),
             ),
             (
                 false,
@@ -3475,10 +3566,40 @@ fn dedicated_serial_bindings_preserve_dte_names_and_fall_back_on_wrong_pin_direc
                     ..Default::default()
                 },
             )]);
+            let checked = std::cell::Cell::new(0);
             profiles
-                .borrow_equipment_pins(&mut acquisition, &Default::default(), |a, b| a == b)
+                .borrow_equipment_pins(&mut acquisition, &Default::default(), |radio, contact| {
+                    checked.set(checked.get() + 1);
+                    assert_eq!(
+                        radio, "/dev/serial/by-id/example",
+                        "only a radio serial claim can own a serial contact"
+                    );
+                    assert_eq!(contact, "/dev/serial/by-id/site-relay");
+                    radio == contact
+                })
                 .unwrap();
+            assert_eq!(checked.get(), 1);
             assert_eq!(acquisition[&site].inputs, [input]);
+
+            // Neither a named modem pin nor a directly constructed numeric endpoint
+            // can borrow the serial line already owned by the radio's hardware lease.
+            for channel in ["DCD", "1"] {
+                let configured = acquisition.get_mut(&site).unwrap().inputs[0]
+                    .endpoint
+                    .as_mut()
+                    .unwrap();
+                configured.device = "/dev/serial/by-id/example".into();
+                configured.channel = channel.into();
+                let expected = configured.clone();
+                assert!(
+                    profiles
+                        .borrow_equipment_pins(&mut acquisition, &Default::default(), |a, b| a == b)
+                        .is_err()
+                );
+                let retained = &acquisition[&site].inputs[0];
+                assert_eq!(retained.endpoint.as_ref(), Some(&expected));
+                assert!(retained.interface.is_none());
+            }
         },
     );
 }

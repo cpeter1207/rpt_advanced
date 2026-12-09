@@ -8,6 +8,8 @@ pub(super) struct Calls {
     operations: Vec<u32>,
     replies: std::collections::VecDeque<i32>,
     unsupported: usize,
+    quiesce_pending: bool,
+    hold_quiescence: bool,
 }
 
 unsafe fn record(context: *mut c_void, radio: *mut c_void, operation: u32) -> bool {
@@ -91,6 +93,12 @@ unsafe extern "C" fn stage(context: *mut c_void, radio: *mut c_void, plan: *cons
     }
 }
 
+unsafe extern "C" fn quiesce(context: *mut c_void, _: *mut c_void) -> i32 {
+    // SAFETY: the test retains the shared tracker until radio destruction.
+    let mut calls = unsafe { &*context.cast::<Mutex<Calls>>() }.lock().unwrap();
+    i32::from(calls.hold_quiescence || std::mem::take(&mut calls.quiesce_pending))
+}
+
 pub(super) fn tracked_services(calls: &Mutex<Calls>) -> HostServices {
     let mut table = service_table();
     table.context = ptr::from_ref(calls).cast_mut().cast();
@@ -99,6 +107,7 @@ pub(super) fn tracked_services(calls: &Mutex<Calls>) -> HostServices {
     table.station_binding = Box::leak(Box::new(binding));
     table.radio_update = Some(update);
     table.radio_control = Some(maintenance);
+    table.radio_quiesce = Some(quiesce);
     // SAFETY: tests retain their boxed tracker beyond all radio owners; both tables are static.
     unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap()
 }
@@ -109,6 +118,44 @@ fn device_counts() -> (usize, usize) {
         crate::fixture::RADIO_OPENS.load(Ordering::Relaxed),
         crate::fixture::RADIO_DROPS.load(Ordering::Relaxed),
     )
+}
+
+impl Host {
+    pub(crate) fn fixture_check_maintenance_after_device_close(
+        &mut self,
+        grant: Arc<crate::management::maintenance::Grant>,
+    ) {
+        use crate::management::Effect;
+        use rpt_advanced_core::command_language::{MaintenanceAction, MixerTarget};
+
+        let name = grant.port.to_string();
+        let (_, lease) = self.leases.iter().find(|(port, _)| *port == name).unwrap();
+        let lease = Arc::clone(lease);
+        {
+            let live = lease.lock().unwrap();
+            assert!(live.worker.is_some());
+            assert!(live.maintenance.is_none());
+        }
+        Device {
+            name: name.clone(),
+            lease: Arc::clone(&lease),
+            services: self.services,
+        }
+        .close();
+        {
+            let closed = lease.lock().unwrap();
+            assert!(!closed.quiesced && !closed.quiescing && closed.worker.is_none());
+            assert!(!closed.binding.preview.occupied());
+        }
+        assert!(grant.gate.get().is_some());
+        assert!(grant.valid());
+        assert!(self.modular_revision_matches(&grant.revision));
+        assert_eq!(self.handoff_owner(&name), Some(grant.generation));
+        assert!(matches!(
+            self.execute_maintenance(grant, MaintenanceAction::GetMixer(MixerTarget::Receive)),
+            Effect::Rejected
+        ));
+    }
 }
 
 fn physical_query(host: &Host, operation: u32) {
@@ -434,12 +481,21 @@ fn effective_preview_recovery_restores_same_station_before_durable_adoption() {
         open_preview(&mut host, None),
         Err(RuntimeError::Busy)
     ));
+    assert!(matches!(
+        host.stage_radio_plans(disabled.runtime()),
+        Err(RuntimeError::Busy)
+    ));
     assert!(calls.lock().unwrap().operations.is_empty());
     assert_eq!(
         host.poll_radio_preview(&preview, false).unwrap(),
         Progress::Complete
     );
     assert!(host.modular_revision_matches(&revision));
+
+    assert!(matches!(
+        host.stage_radio_plans(disabled.runtime()),
+        Err(RuntimeError::Busy)
+    ));
 
     // A committed volatile preview needs a new restore on its retained physical owner.
     let (restore, reverse) = host.next_preview_recovery().unwrap().unwrap();
@@ -485,6 +541,10 @@ fn effective_preview_recovery_restores_same_station_before_durable_adoption() {
         host.observed_configuration(&revision, &inputs),
         Err(RuntimeError::Rejected)
     ));
+    assert!(matches!(
+        host.observed_configuration(&revision, &current_inputs),
+        Err(RuntimeError::Rejected)
+    ));
     let observed = host
         .observed_configuration(&current, &current_inputs)
         .unwrap();
@@ -494,6 +554,268 @@ fn effective_preview_recovery_restores_same_station_before_durable_adoption() {
         host.poll_radio_preview(&preview, false),
         Err(RuntimeError::Busy)
     ));
+
+    // A late reverse cannot write the saved binding back over the newly published one.
+    let operations = calls.lock().unwrap().operations.len();
+    assert!(matches!(
+        host.poll_radio_preview(&preview, true),
+        Err(RuntimeError::Restore)
+    ));
+    assert_eq!(calls.lock().unwrap().operations.len(), operations);
     assert_eq!(device_counts(), counts);
+
+    let lease = Arc::clone(
+        &host
+            .leases
+            .iter()
+            .find(|(name, _)| name == LOCAL)
+            .unwrap()
+            .1,
+    );
+    let candidate = configuration("usb", &[(Kind::RxAudio, "", json!({"output_gain_db":-12}))]);
+    let generation = observed.owners[&port];
+    let preview_for_current_owner = |host: &mut Host| {
+        host.begin_radio_preview(port, current.clone(), generation, Some(candidate.runtime()))
+    };
+    let pending = preview_for_current_owner(&mut host).unwrap().unwrap();
+    assert!(!lease.lock().unwrap().maintenance_blocked());
+    calls.lock().unwrap().quiesce_pending = true;
+    {
+        let mut lease = lease.lock().unwrap();
+        assert!(!lease.quiesce());
+        assert!(lease.quiescing && !lease.quiesced && lease.worker.is_some());
+        assert!(lease.maintenance_blocked());
+    }
+    assert_eq!(device_counts(), counts);
+    assert!(matches!(
+        preview_for_current_owner(&mut host),
+        Err(RuntimeError::Busy)
+    ));
+    assert!(matches!(
+        host.poll_radio_preview(&pending, true),
+        Err(RuntimeError::Restore)
+    ));
+    assert_eq!(calls.lock().unwrap().operations.len(), operations);
+
+    {
+        let mut lease = lease.lock().unwrap();
+        assert!(lease.quiesce());
+        assert!(lease.quiesced && !lease.quiescing && lease.worker.is_none());
+        assert!(lease.maintenance_blocked());
+    }
+    assert_eq!(device_counts(), (counts.0, counts.1 + 1));
+    assert!(matches!(
+        preview_for_current_owner(&mut host),
+        Err(RuntimeError::Busy)
+    ));
+    assert!(matches!(
+        host.poll_radio_preview(&preview, true),
+        Err(RuntimeError::Restore)
+    ));
+    assert_eq!(calls.lock().unwrap().operations.len(), operations);
+    let mut device = Device {
+        name: LOCAL.to_owned(),
+        lease: Arc::clone(&lease),
+        services: host.services,
+    };
+    device.close();
+    {
+        let lease = lease.lock().unwrap();
+        assert!(!lease.quiesced && !lease.quiescing && lease.worker.is_none());
+        assert!(lease.maintenance_blocked());
+    }
     assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn a_directory_answer_cannot_cross_a_pending_or_published_radio_edit() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let profile = |gain| {
+        configuration(
+            "usb",
+            &[
+                (
+                    Kind::Allstarlink,
+                    "",
+                    json!({
+                        "lookup_method":"file",
+                        "directory_file_contents":"[extnodes]\n4000 = radio@127.0.0.1:4572/4000,127.0.0.1\n"
+                    }),
+                ),
+                (Kind::RxAudio, "", json!({"output_gain_db":gain})),
+            ],
+        )
+    };
+    for finish_before_poll in [false, true] {
+        let calls = Box::new(Mutex::new(Calls::default()));
+        let mut host = Host::fixture_start(
+            profile(0),
+            media(),
+            tracked_services(&calls),
+            Instant::now(),
+            clock(),
+        )
+        .unwrap();
+        let previous = host.runtime.revision();
+        calls.lock().unwrap().replies.extend([2, 2]);
+        let mut adoption = host.fixture_begin_reload(profile(-9), clock()).unwrap();
+        assert!(host.runtime.reload_pending());
+        assert_eq!(host.runtime.revision(), previous);
+
+        let select = operation(LinkAction::Command, "4000");
+        assert!(matches!(
+            host.command(LOCAL, select.clone(), clock()),
+            Ok(LinkEffect::None)
+        ));
+        let [lookup]: [_; 1] = host.take_target_lookups().try_into().ok().unwrap();
+        lookup.resolve(host.services);
+        let mut finish = |host: &mut Host| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !adoption.poll(host, clock()).unwrap() {
+                assert!(Instant::now() < deadline, "radio adoption did not finish");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        if finish_before_poll {
+            finish(&mut host);
+            assert_ne!(host.runtime.revision(), previous);
+            assert!(host.has_target_selections());
+        }
+        assert_eq!(host.runtime.reload_pending(), !finish_before_poll);
+        host.poll_target_selections(clock()).unwrap();
+        assert!(!host.has_target_selections());
+
+        if !finish_before_poll {
+            finish(&mut host);
+        }
+        assert!(matches!(
+            host.command(LOCAL, select, clock()),
+            Ok(LinkEffect::None)
+        ));
+        assert_eq!(host.take_target_lookups().len(), 1);
+        host.cancel_target_selections();
+        assert!(host.fixture_stop(20));
+    }
+}
+
+#[test]
+fn directory_work_can_be_discarded_after_the_runtime_removes_its_port() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for poll in [true, false] {
+        let mut host = host();
+        assert!(matches!(
+            host.command(LOCAL, operation(LinkAction::Command, "4000"), clock()),
+            Ok(LinkEffect::None)
+        ));
+        let lookups = host.take_target_lookups();
+        assert_eq!(lookups.len(), 1);
+
+        assert_eq!(host.site_shutdown(20), Ok(true));
+        let _ = host.runtime.stop(20);
+        assert!(host.runtime.node(LOCAL).is_none());
+        assert!(host.has_target_selections());
+        if poll {
+            host.poll_target_selections(clock()).unwrap();
+        } else {
+            host.cancel_target_selections();
+        }
+        assert!(!host.has_target_selections());
+        assert!(host.take_site_links().is_empty());
+        drop(lookups);
+        assert!(host.fixture_stop(22));
+    }
+}
+
+#[test]
+fn retiring_port_drops_key_and_connect_status_before_physical_removal() {
+    use crate::management::status::edges::Payload;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let calls = Box::new(Mutex::new(Calls::default()));
+    let mut host = Host::fixture_start(
+        configuration("usb", &[]),
+        media(),
+        tracked_services(&calls),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    host.runtime.incoming(LOCAL, "2000", true).unwrap();
+    let (io, ready) = peer(8000);
+    host.attach_peer(LOCAL, "2000", Mode::TRANSCEIVE, io, clock())
+        .unwrap();
+    pump_until(&mut host, |host| {
+        host.peers[0].control.status_connected
+            && host
+                .runtime
+                .status(clock().now_ms)
+                .iter()
+                .all(|(_, status)| status.retiring.is_none())
+    });
+
+    // Keep the second transport at admission, before publishing an audio graph.
+    // A paused redirect on a published graph would prevent the removal from starting.
+    host.runtime.incoming(LOCAL, "4000", true).unwrap();
+    let (io, waiting) = peer_with_async(8000, true);
+    waiting.lock().unwrap().no_async_thread = true;
+    let (_, outbound) = LinkAudioQueue::new(9600, 64).unwrap().into_endpoints();
+    let (session, control) = PeerSession::prepare(io, outbound, "1000", "4000", true).unwrap();
+    assert!(host.peer_io.attach(session).is_ok());
+    assert!(!control.status_connected);
+    let connection = control.connection_generation();
+    host.peers.push(PeerOwner {
+        superseded: false,
+        local: LOCAL.into(),
+        remote: "4000".into(),
+        mode: Mode::TRANSCEIVE,
+        group: None,
+        announced: false,
+        control,
+    });
+
+    ready.lock().unwrap().input.extend([
+        Input::Text(b"!NEWKEY!"),
+        Input::RadioKey,
+        Input::RadioKey,
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !ready.lock().unwrap().input.is_empty()
+        || host.peers[0].control.receive_status_key() != Some(true)
+    {
+        assert!(Instant::now() < deadline, "provider did not read the key");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = host.status_edges.drain();
+
+    // Keep the physical handoff pending until both status receipts are read.
+    calls.lock().unwrap().hold_quiescence = true;
+    let adoption = host.fixture_begin_reload(stations(&[], &[]), clock());
+    calls.lock().unwrap().hold_quiescence = false;
+    let mut adoption = adoption.unwrap();
+    assert!(host.runtime.reload_pending());
+    assert!(host.runtime.node(LOCAL).unwrap().command_work().is_none());
+
+    host.collect_peer_status_edges();
+    assert!(host.peers[0].control.take_receive_status_edge().is_none());
+    host.peer_status_connected(LOCAL, connection, 11);
+    assert!(host.peers[1].control.status_connected);
+    let (lost, edges) = host.status_edges.drain();
+    assert!(!lost);
+    assert!(
+        edges
+            .iter()
+            .all(|edge| !matches!(edge.payload, Payload::Peer { .. }))
+    );
+
+    pump_until(&mut host, |host| adoption.poll(host, clock()).unwrap());
+    assert!(host.runtime.node(LOCAL).is_none());
+    assert!(host.fixture_stop(20));
+    assert_eq!(ready.lock().unwrap().drops, 1);
+    assert_eq!(waiting.lock().unwrap().drops, 1);
 }

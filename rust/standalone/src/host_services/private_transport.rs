@@ -26,6 +26,7 @@ unsafe impl Frontend for Adapter {
         unsafe { drop(Box::from_raw(peer.cast::<PeerHandle>())) };
     }
 }
+
 static OPERATIONS: rptadv_private_phone_host::abi::rptadv_phone_provider_v2 =
     frontend::operations::<Adapter>();
 impl HostServicesOwner {
@@ -56,5 +57,23 @@ impl HostServicesOwner {
             .phone
             .as_ref()
             .is_none_or(|host| host.stop() == Ok(true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_call_lookup_refuses_an_ordinary_iax_peer() {
+        let host = HostServicesOwner::new(None).unwrap();
+        let peer = host.peer_handle(
+            crate::iax::tests::peer_for_host_callback(0, false, false),
+            "1000",
+            "2000",
+        );
+        // SAFETY: this is a live handle using the shared host enum.
+        assert!(unsafe { Adapter::call(peer) }.is_none());
+        host.destroy_peer(peer);
     }
 }

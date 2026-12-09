@@ -145,17 +145,18 @@ impl AudioProfile {
     /// Current bounded packet policy, validated against the released provider.
     pub fn parameters(self) -> AudioParameters {
         use rptadv_codec_client::ProfileId;
-        let (provider_profile, pcm_rate_hz, rtp_clock_hz, packet_bytes) = match self {
-            Self::Mulaw => (ProfileId::G711Mu, 8000, 8000, 160),
-            Self::Alaw => (ProfileId::G711A, 8000, 8000, 160),
-            Self::G722 => (ProfileId::G722, 16000, 8000, 160),
-            Self::Gsm => (ProfileId::GsmFr, 8000, 8000, 33),
-            Self::G726 => (ProfileId::G726, 8000, 8000, 80),
-            Self::G726Aal2 => (ProfileId::G726Aal2, 8000, 8000, 80),
-            Self::L16Narrowband => (ProfileId::Pcm8, 8000, 8000, 320),
-            Self::L16Wideband => (ProfileId::Pcm16, 16000, 16000, 640),
-            Self::Ilbc30 => (ProfileId::Ilbc, 8000, 8000, 50),
+        let (provider_profile, rtp_clock_hz, packet_bytes) = match self {
+            Self::Mulaw => (ProfileId::G711Mu, 8000, 160),
+            Self::Alaw => (ProfileId::G711A, 8000, 160),
+            Self::G722 => (ProfileId::G722, 8000, 160),
+            Self::Gsm => (ProfileId::GsmFr, 8000, 33),
+            Self::G726 => (ProfileId::G726, 8000, 80),
+            Self::G726Aal2 => (ProfileId::G726Aal2, 8000, 80),
+            Self::L16Narrowband => (ProfileId::Pcm8, 8000, 320),
+            Self::L16Wideband => (ProfileId::Pcm16, 16000, 640),
+            Self::Ilbc30 => (ProfileId::Ilbc, 8000, 50),
         };
+        let pcm_rate_hz = provider_profile.sample_rate_hz();
         AudioParameters {
             provider_profile,
             mode_id: if self == Self::Ilbc30 { 30 } else { 0 },
@@ -681,6 +682,15 @@ fn receive_datagram(
     Err(error)
 }
 
+/// A readiness miss carries no datagram. An actual socket failure retains its errno.
+fn datagram_or_idle(result: std::io::Result<usize>) -> Result<Option<usize>, MediaError> {
+    match result {
+        Ok(length) => Ok(Some(length)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(MediaError::Socket(error.raw_os_error().unwrap_or(0))),
+    }
+}
+
 /// Serial datagram owner, separate from packet jitter and PCM processing.
 pub struct RtpEndpoint {
     socket: tokio::net::UdpSocket,
@@ -762,15 +772,18 @@ impl RtpEndpoint {
     pub(super) fn discard_incoming(&mut self) -> Result<(), MediaError> {
         let mut wire = [0; 2048];
         for _ in 0..64 {
-            match receive_datagram(&self.socket, &mut wire, 0, &mut self.receipt_floor) {
-                Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.source = None;
-                    self.events = [None; 16];
-                    self.next_event = 0;
-                    return Ok(());
-                }
-                Err(error) => return Err(MediaError::Socket(error.raw_os_error().unwrap_or(0))),
+            if datagram_or_idle(receive_datagram(
+                &self.socket,
+                &mut wire,
+                0,
+                &mut self.receipt_floor,
+            ))?
+            .is_none()
+            {
+                self.source = None;
+                self.events = [None; 16];
+                self.next_event = 0;
+                return Ok(());
             }
         }
         Err(MediaError::Network)
@@ -836,24 +849,18 @@ impl RtpEndpoint {
             // A cached WouldBlock is not an empty-socket observation. A real
             // nonconsuming probe keeps idle bounds current without stealing
             // data or introducing a second socket/receiver.
-            match receive_datagram(
+            let _ = datagram_or_idle(receive_datagram(
                 &self.socket,
                 &mut [0; 1],
                 libc::MSG_PEEK,
                 &mut self.receipt_floor,
-            ) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(MediaError::Socket(error.raw_os_error().unwrap_or(0))),
-            }
+            ))?;
         }
-        match result {
-            Ok(length) => self
-                .receive_wire(&wire[..length], output, inspect)
-                .map(|event| Some((event, self.receipt_floor))),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(MediaError::Socket(error.raw_os_error().unwrap_or(0))),
-        }
+        let Some(length) = datagram_or_idle(result)? else {
+            return Ok(None);
+        };
+        self.receive_wire(&wire[..length], output, inspect)
+            .map(|event| Some((event, self.receipt_floor)))
     }
     fn receive_wire(
         &mut self,
@@ -868,16 +875,7 @@ impl RtpEndpoint {
         let mut payload = wire;
         let header =
             rtp::header::Header::unmarshal(&mut payload).map_err(|_| MediaError::InvalidPacket)?;
-        if header.version != 2 || self.source.is_some_and(|source| source != header.ssrc) {
-            return Err(MediaError::InvalidPacket);
-        }
-        if header.padding {
-            let padding = usize::from(*payload.last().ok_or(MediaError::InvalidPacket)?);
-            if padding == 0 || padding > payload.len() {
-                return Err(MediaError::InvalidPacket);
-            }
-            payload = &payload[..payload.len() - padding];
-        }
+        let payload = rtp_payload(&header, self.source, payload)?;
         let event = if header.payload_type == self.media.receive_payload {
             if output.len() < payload.len() {
                 return Err(MediaError::InvalidPacket);
@@ -937,6 +935,25 @@ impl RtpEndpoint {
         }
         Ok(RtpEvent::Digit { digit, ended })
     }
+}
+
+/// Validate the decoded header and strip the declared padding before inspecting media.
+fn rtp_payload<'a>(
+    header: &rtp::header::Header,
+    source: Option<u32>,
+    payload: &'a [u8],
+) -> Result<&'a [u8], MediaError> {
+    if header.version != 2 || source.is_some_and(|source| source != header.ssrc) {
+        return Err(MediaError::InvalidPacket);
+    }
+    if !header.padding {
+        return Ok(payload);
+    }
+    let padding = usize::from(*payload.last().ok_or(MediaError::InvalidPacket)?);
+    if padding == 0 || padding > payload.len() {
+        return Err(MediaError::InvalidPacket);
+    }
+    Ok(&payload[..payload.len() - padding])
 }
 /// Independent contexts through the existing protocol-neutral codec client.
 pub use super::codec::{AudioCodec, DecodeProvenance};
@@ -1134,7 +1151,7 @@ impl RtpEgress {
             self.pending = None;
             return Ok(SendStatus::Expired);
         }
-        if packet.deadline_ms - now_ms > 200 || packet.payload.len() > self.wire.len() - 12 {
+        if packet.deadline_ms - now_ms > 200 {
             return Err(MediaError::InvalidPacket);
         }
         if self.pending.is_none() {

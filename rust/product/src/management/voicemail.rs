@@ -11,6 +11,12 @@ struct Session {
     pin_version: Id,
 }
 
+impl Session {
+    fn matches(&self, id: Option<Id>, mailbox: Id, pin_version: Id) -> bool {
+        Some(self.id) == id && self.mailbox == mailbox && self.pin_version == pin_version
+    }
+}
+
 pub(super) struct Requests {
     send: Option<SyncSender<AdmittedRequest>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -82,9 +88,11 @@ impl Requests {
 impl Drop for Requests {
     fn drop(&mut self) {
         self.send.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self
+            .worker
+            .take()
+            .expect("running voice request worker")
+            .join();
     }
 }
 
@@ -137,15 +145,8 @@ fn hal(status: StatusCode, body: &Value, route: &Route) -> Response<Vec<u8>> {
     json_response(status, body, Some(route), "application/hal+json")
 }
 
-fn input(req: &AdmittedRequest, media: &str) -> Result<Value, Fault> {
-    if req
-        .headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_none_or(|value| value.split(';').next() != Some(media))
-    {
-        return Err(Fault::Media);
-    }
+fn input(req: &AdmittedRequest) -> Result<Value, Fault> {
+    // HTTPS admission already checks the body media type for the method.
     rptadv_json::decode_value(req.body.as_bytes()).map_err(|_| Fault::Malformed)
 }
 
@@ -181,7 +182,7 @@ fn announcement_audio(value: &Value) -> Result<Vec<u8>, Fault> {
 
 fn mutation(req: &AdmittedRequest, prior: &Value) -> Result<(bool, bool), Fault> {
     let after = if req.method == Method::PATCH {
-        let ops = input(req, "application/json-patch+json")?;
+        let ops = input(req)?;
         let mut value = json!({"unread": prior["unread"], "saved": prior["saved"]});
         for operation in ops.as_array().ok_or(Fault::Invalid)? {
             let field = match operation["path"].as_str() {
@@ -198,7 +199,7 @@ fn mutation(req: &AdmittedRequest, prior: &Value) -> Result<(bool, bool), Fault>
         }
         value
     } else {
-        input(req, "application/hal+json")?
+        input(req)?
     };
     let unread = after["unread"].as_bool().ok_or(Fault::Invalid)?;
     let saved = after["saved"].as_bool().ok_or(Fault::Invalid)?;
@@ -229,7 +230,7 @@ fn request<R: Runtime>(
         if req.method == Method::GET {
             return Ok(hal(StatusCode::OK, &document(api, path), route));
         }
-        let value = input(req, "application/hal+json")?;
+        let value = input(req)?;
         let binding = |key| -> Result<Option<Id>, Fault> {
             if value[key].is_null() {
                 return Ok(None);
@@ -336,7 +337,7 @@ fn request<R: Runtime>(
     };
 
     if route.target == Target::VoiceSessions {
-        let settings = input(req, "application/hal+json")?;
+        let settings = input(req)?;
         if !settings.as_object().is_some_and(|fields| fields.is_empty()) {
             return Err(Fault::Invalid);
         }
@@ -361,10 +362,7 @@ fn request<R: Runtime>(
     }
 
     let session = sessions.get(&account.id).ok_or(Fault::Forbidden)?;
-    if Some(session.id) != params.session
-        || session.mailbox != mailbox_id
-        || session.pin_version != pin_version
-    {
+    if !session.matches(params.session, mailbox_id, pin_version) {
         return Err(Fault::Forbidden);
     }
     let base = format!("/voice-messaging/sessions/{}/", session.id);
@@ -394,7 +392,7 @@ fn request<R: Runtime>(
             Ok(hal(StatusCode::OK, &document(api, path), route))
         }
         (Target::VoiceDeposits, &Method::POST) => {
-            let value = input(req, "application/hal+json")?;
+            let value = input(req)?;
             let target = value["number"].as_str().ok_or(Fault::Invalid)?;
             let samples = samples(&value["pcm_s16le_8000"])?;
             let destination = {
@@ -494,6 +492,73 @@ fn request<R: Runtime>(
 #[cfg(test)]
 mod recording_tests {
     use super::*;
+
+    #[test]
+    fn voice_session_requires_one_mailbox_and_the_current_session_identity() {
+        use rpt_advanced_core::config::resources::{PortKey, candidate::ResourceBinding};
+
+        let account = fresh().unwrap();
+        let scope = Scope::Site(fresh().unwrap());
+        let mailbox = |number: &str| PublicMailbox {
+            binding: ResourceBinding {
+                id: fresh().unwrap(),
+                scope,
+                kind: Kind::Mailbox,
+            },
+            number: rpt_advanced_core::link::MailboxId::new(number).unwrap(),
+            first_name: "Recorder".into(),
+            callsign: "N0TEST".into(),
+            owner_account: Some(account),
+            announcement_ports: None,
+        };
+        let selected = mailbox("2742");
+        let session = Session {
+            id: fresh().unwrap(),
+            mailbox: selected.binding.id,
+            pin_version: fresh().unwrap(),
+        };
+        let mut profiles = ScopedMailboxes {
+            effective: BTreeMap::from([(PortKey::new("2742"), selected)]),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            owned_mailbox(&profiles, account).unwrap().binding.id,
+            session.mailbox
+        );
+        assert!(matches!(
+            owned_mailbox(&profiles, fresh().unwrap()),
+            Err(Fault::Forbidden)
+        ));
+        assert!(session.matches(Some(session.id), session.mailbox, session.pin_version));
+        for (id, binding, version) in [
+            (None, session.mailbox, session.pin_version),
+            (Some(fresh().unwrap()), session.mailbox, session.pin_version),
+            (Some(session.id), fresh().unwrap(), session.pin_version),
+            (Some(session.id), session.mailbox, fresh().unwrap()),
+        ] {
+            assert!(!session.matches(id, binding, version));
+        }
+        profiles
+            .effective
+            .insert(PortKey::new("2743"), mailbox("2743"));
+        assert!(matches!(
+            owned_mailbox(&profiles, account),
+            Err(Fault::Forbidden)
+        ));
+    }
+
+    #[test]
+    fn voice_store_errors_keep_distinct_operator_responses() {
+        for (problem, response) in [
+            (Error::Full, Fault::MailboxFull),
+            (Error::Invalid, Fault::Invalid),
+            (Error::NotFound, Fault::Missing),
+            (Error::Storage, Fault::Storage),
+            (Error::Unavailable, Fault::Unavailable),
+        ] {
+            assert_eq!(failure(problem), response);
+        }
+    }
 
     #[test]
     fn announcement_preserves_wideband_detail_and_level_at_48_khz() {

@@ -59,7 +59,7 @@ use rptadv_peer_support::{
     sealed_records::KeyId,
     working_files::{
         CaptureError, CaptureLimits, EditGuard, WorkingFiles, WriterLease,
-        immutable::artifact_sha256,
+        immutable::{InstallError, artifact_sha256},
     },
 };
 use serde_json::{Value, json};
@@ -150,6 +150,17 @@ impl From<TransactionError> for Fault {
             TransactionError::SecretsUnavailable => Self::Unavailable,
             TransactionError::StorageFault => Self::Storage,
             TransactionError::DurabilityUnknown => Self::DurabilityUnknown,
+        }
+    }
+}
+
+impl From<InstallError> for Fault {
+    fn from(error: InstallError) -> Self {
+        match error {
+            InstallError::Conflict => Self::Conflict,
+            InstallError::Limits => Self::TooLarge,
+            InstallError::DurabilityUnknown => Self::DurabilityUnknown,
+            _ => Self::Storage,
         }
     }
 }
@@ -252,6 +263,16 @@ impl Adoption {
         let (send, recv) = mpsc::sync_channel(1);
         (Self(Confirmation::Pending(recv)), send)
     }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_outcome(self) -> AdoptionOutcome {
+        match self.0 {
+            Confirmation::Observed(outcome) => outcome,
+            Confirmation::Pending(completion) => completion
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("native adoption did not report its outcome"),
+        }
+    }
 }
 
 /// Runtime handoff. Preparation is effect-free, adoption returns the actual owner result.
@@ -337,6 +358,12 @@ pub trait Runtime: Send + Sync + 'static {
     /// Test observation after private preparation and immediately before final inspection.
     #[cfg(test)]
     fn before_final_inspection(&self) {}
+    /// Test observation after a status request leaves the queue.
+    #[cfg(test)]
+    fn before_status_projection(&self, _: &std::sync::atomic::AtomicBool) {}
+    /// Test observation after a restore is prepared and before its edit guard is reacquired.
+    #[cfg(test)]
+    fn before_recovery_recheck(&self) {}
     /// Test observation of the existing recovery desired-selector rename.
     #[cfg(test)]
     fn recovery_desired_rename_observed(&self) -> bool {
@@ -787,10 +814,7 @@ impl<R: Runtime> Backend<R> {
         let blocked = if selected.status == StartupStatus::SecretsUnavailable {
             Some(Fault::Unavailable)
         } else if selected.status == StartupStatus::StorageFault
-            || startup
-                && (selected.status == StartupStatus::Interrupted
-                    || selected.state.activation != Activation::Confirmed
-                    || selected.state.journal.is_some())
+            || startup && selected.state.activation != Activation::Confirmed
         {
             Some(Fault::Storage)
         } else {
@@ -856,6 +880,14 @@ impl<R: Runtime> Backend<R> {
         relative: &str,
         progress: &SaveAttempt<'_>,
     ) -> Result<(StatusCode, Value, R::Prepared, String), Fault> {
+        let kind = match r.target {
+            Target::Collection(k)
+            | Target::Member(k)
+            | Target::Credentials(k)
+            | Target::Section(k) => k,
+            Target::Metadata => Kind::Metadata,
+            _ => return Err(Fault::Method),
+        };
         let guard = self.store.files.try_edit().map_err(lock_error)?;
         self.admit_writer(&guard, None)?;
         let transaction = Transaction::new(&guard, self.store.limits).with_write_key(&self.key);
@@ -883,14 +915,6 @@ impl<R: Runtime> Backend<R> {
         let scope = p
             .port
             .map_or(Scope::Site(snapshot.registry.site_id()), Scope::Port);
-        let kind = match r.target {
-            Target::Collection(k)
-            | Target::Member(k)
-            | Target::Credentials(k)
-            | Target::Section(k) => k,
-            Target::Metadata => Kind::Metadata,
-            _ => return Err(Fault::Method),
-        };
         let mut graph = Graph::selected(&selected.desired);
         let mut private = Vec::<CredentialEdit>::new();
         let mut written = None;
@@ -1152,6 +1176,7 @@ impl<R: Runtime> Backend<R> {
             }
             tx.record_activation(&selected, observed)
                 .map_err(|_| Fault::DurabilityUnknown)?;
+            // A successful receipt clears the bookkeeping fault under this edit guard.
             let selected = tx.inspect().map_err(|_| Fault::DurabilityUnknown)?;
             let inspection = self
                 .publish_verified(&selected, false, None)
@@ -1159,7 +1184,6 @@ impl<R: Runtime> Backend<R> {
             if observed == Activation::Confirmed
                 && inspection.status == StartupStatus::Ready
                 && inspection.projection_error.is_none()
-                && !inspection.bookkeeping_fault
                 && recorded_announcements::reclaim(
                     &self.store.voice_root(),
                     &guard,
@@ -1183,10 +1207,8 @@ impl<R: Runtime> Backend<R> {
     fn process(&self, req: AdmittedRequest) {
         let _foreground = self.runtime.user_activity();
         let path = req.target.path();
-        let Ok((r, p)) = self.api.lookup(path) else {
-            req.respond(error_response(&self.api, "/", "api", Fault::Missing, None));
-            return;
-        };
+        // The dispatcher and worker share the same immutable route inventory.
+        let (r, p) = self.api.lookup(path).expect("routed management write");
         let relative = &path[self.api.mount.len()..];
         if let Some((access, principal)) = self.access.as_ref().zip(req.browser_principal())
             && let Err(fault) = access
@@ -1383,6 +1405,8 @@ impl StatusProjection {
             .name("rpt-status-read".into())
             .spawn(move || {
                 while let Ok(req) = recv.recv() {
+                    #[cfg(test)]
+                    backend.runtime.before_status_projection(&backend.stopping);
                     if backend.stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
@@ -1391,7 +1415,7 @@ impl StatusProjection {
                     }
                     let api = &backend.api;
                     let rel = &req.target.path()[api.mount.len()..];
-                    // Coordinator::serve queues only literal status routes from this map.
+                    // Coordinator::serve queues only GETs for literal status routes.
                     let route = &api.routes[rel];
                     let output = status.handle(&req, route, api, backend.boot);
                     if backend.stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -1542,19 +1566,14 @@ impl<R: Runtime> Coordinator<R> {
             voicemail,
         }: ServiceOwners,
     ) -> Result<Self, Fault> {
-        let api = Arc::new(if access.is_some() {
-            Api::with_service_owners(
-                mount,
-                owner.is_some(),
-                runtime.supports_radio_preview(),
-                true,
-                voicemail.is_some(),
-            )?
-        } else if owner.is_some() || runtime.supports_radio_preview() {
-            Api::with_live_owners(mount, owner.is_some(), runtime.supports_radio_preview())?
-        } else {
-            Api::new(mount)?
-        });
+        let accounts_available = access.is_some();
+        let api = Arc::new(Api::with_service_owners(
+            mount,
+            owner.is_some(),
+            runtime.supports_radio_preview(),
+            accounts_available,
+            accounts_available && voicemail.is_some(),
+        )?);
         let cached = Arc::new(RwLock::new(None));
         let boot = fresh()?;
         let webrtc = owner.map(|transport| {
@@ -1694,6 +1713,25 @@ impl<R: Runtime> Coordinator<R> {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_record_announcement_with_existing_id(
+        &self,
+        owner: Id,
+        port: Id,
+        data: Vec<u8>,
+    ) -> Result<Id, Fault> {
+        graph::with_next_test_id(port, || {
+            self.backend
+                .record_announcement(recorded_announcements::Edit {
+                    owner,
+                    scope: Scope::Port(port),
+                    member: None,
+                    minutes: 7,
+                    data,
+                })
+        })
+    }
+
     pub(crate) fn host_reload(&self) -> HostReload {
         HostReload {
             writer: Arc::downgrade(self.send.as_ref().expect("running coordinator")),
@@ -1702,16 +1740,81 @@ impl<R: Runtime> Coordinator<R> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_reject_store_writes(
+        &mut self,
+        disconnected: bool,
+        verify: impl FnOnce(&Self, &std::sync::atomic::AtomicBool),
+    ) {
+        let (send, receive) = mpsc::sync_channel(1);
+        let receiver = (!disconnected).then_some(receive);
+        if receiver.is_some() {
+            let (receipt, _) = mpsc::sync_channel(1);
+            assert!(send.try_send(WriteRequest::HostReload(receipt)).is_ok());
+        }
+        self.send = Some(Arc::new(send));
+        verify(self, &self.busy);
+        if let Some(receiver) = receiver {
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(WriteRequest::HostReload(_))
+            ));
+        }
+    }
+
+    /// Deliver one registered read to an unrelated owner without changing its admission.
+    #[cfg(test)]
+    pub(crate) fn fixture_deliver_to_wrong_worker(&self, request: AdmittedRequest) {
+        assert_eq!(request.method, Method::GET);
+        let path = request.target.path();
+        let (route, params) = self.api.lookup(path).expect("registered fixture route");
+        if route.target == Target::WebRtcSession {
+            assert!(
+                self.voicemail
+                    .as_ref()
+                    .expect("fixture voicemail worker")
+                    .submit(request)
+                    .is_ok()
+            );
+            return;
+        }
+        assert_eq!(route.target, Target::Desired);
+        let principal = request.browser_principal().expect("admitted fixture user");
+        let authority = self
+            .access
+            .as_ref()
+            .expect("fixture account broker")
+            .browser_authority(principal)
+            .unwrap();
+        access::route_authority(&authority, route.target, params, &request.method).unwrap();
+        let progress = self.backend.save_progress.track();
+        let relative = &path[self.api.mount.len()..];
+        let fault = self
+            .backend
+            .mutate(&request, route, params, relative, &progress)
+            .err()
+            .expect("misrouted read must be rejected by the graph writer");
+        let reply = error_response(&self.api, relative, &route.profile, fault, Some(route));
+        request.respond(reply);
+    }
+
     /// Drain coalesced listener health events and then claim at most one request.
     pub fn poll_listener(
         &self,
         listener: &rptadv_peer_support::https::Listener,
         inbox: &mut CoordinatorInbox,
     ) -> bool {
-        for event in listener.take_diagnostics().events() {
+        self.report_listener_events(listener.take_diagnostics().events());
+        self.poll(inbox)
+    }
+
+    fn report_listener_events(
+        &self,
+        events: impl IntoIterator<Item = rptadv_peer_support::https::TransportEvent>,
+    ) {
+        for event in events {
             self.runtime.diagnostic(Diagnostic::Transport(event));
         }
-        self.poll(inbox)
     }
 
     /// Claim at most one authenticated request. GET uses only the published read snapshot.
@@ -1812,7 +1915,7 @@ impl<R: Runtime> Coordinator<R> {
             .then(|| self.runtime.user_activity())
             .flatten();
         if route.target.is_voice() {
-            if status_upgrade || !accepts(&req.headers, media) {
+            if !accepts(&req.headers, media) {
                 let reply = send_error(Fault::Accept);
                 req.respond(reply);
             } else if let Err(error) = self
@@ -1827,7 +1930,7 @@ impl<R: Runtime> Coordinator<R> {
             return;
         }
         if route.target.is_access() && req.method == Method::GET {
-            let reply = if status_upgrade || !accepts(&req.headers, media) {
+            let reply = if !accepts(&req.headers, media) {
                 send_error(Fault::Accept)
             } else {
                 self.access
@@ -1859,11 +1962,6 @@ impl<R: Runtime> Coordinator<R> {
             {
                 worker_unavailable(req);
             }
-            return;
-        }
-        if status_upgrade {
-            let reply = send_error(Fault::Malformed);
-            req.respond(reply);
             return;
         }
         if route.target.is_webrtc() {
@@ -1960,7 +2058,8 @@ impl<R: Runtime> Coordinator<R> {
             };
             if let Some((permissions, administers_accounts)) = browser_permissions {
                 body["permissions"] = permissions;
-                if !administers_accounts && let Some(links) = body["_links"].as_object_mut() {
+                if !administers_accounts {
+                    let links = body["_links"].as_object_mut().expect("root HAL links");
                     for relation in [
                         "rpt:access-users",
                         "rpt:access-roles",
@@ -2043,9 +2142,7 @@ impl<R> Drop for Coordinator<R> {
         self.voice_requests.stop();
         self.status_projection.stop();
         self.send.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.worker.take().expect("running coordinator").join();
     }
 }
 
@@ -2322,6 +2419,264 @@ mod request_validation_tests {
             pagination(Some("limit=1"), ports, &Method::PATCH),
             Err(Fault::Malformed)
         );
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::configuration_transaction::tests::{
+        RuntimeFixture, with_confirmed_management_store,
+    };
+    use rpt_advanced_core::config::resources::manifest::ContentHash;
+
+    #[test]
+    fn store_open_rejects_writer_lease_when_descriptors_are_exhausted() {
+        use rpt_advanced_core::runtime::RuntimeError;
+        use std::{env, fs::File, path::Path, process::Command};
+
+        const CHILD: &str = "RPTADV_TEST_MANAGEMENT_WRITER_DESCRIPTOR_LIMIT";
+        const SELECTOR: &str = "management::selection_tests::store_open_rejects_writer_lease_when_descriptors_are_exhausted";
+        if env::var_os(CHILD).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", SELECTOR, "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        with_confirmed_management_store(|store| {
+            let previous = env::current_dir().unwrap();
+            let path = store.path.clone();
+            let (identity, limits) = (store.trusted, store.limits);
+            drop(store);
+            env::set_current_dir(&path).unwrap();
+
+            let mut original = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: the exact test child owns its soft descriptor limit and cwd.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+                0
+            );
+            let limited = libc::rlimit {
+                rlim_cur: original.rlim_cur.min(64),
+                ..original
+            };
+            // SAFETY: only reduce the soft limit, leaving the hard limit unchanged.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) }, 0);
+            let mut retained = Vec::new();
+            loop {
+                match File::open("/dev/null") {
+                    Ok(file) => retained.push(file),
+                    Err(error) => {
+                        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                        break;
+                    }
+                }
+            }
+            drop(retained.pop().unwrap());
+            let current = Path::new(".");
+            let files = WorkingFiles::open(current).unwrap();
+            assert_eq!(files.try_writer_lease().err(), Some(CaptureError::Io));
+            drop(files);
+            let result = ManagedStore::open(current, identity, limits);
+
+            drop(retained);
+            // SAFETY: restore the original soft limit within the unchanged hard limit.
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
+                0
+            );
+            env::set_current_dir(previous).unwrap();
+            assert_eq!(result.err(), Some(RuntimeError::Preparation));
+            let reopened = ManagedStore::open(&path, identity, limits).unwrap();
+            assert!(reopened.writer.read().unwrap().is_some());
+            let guard = reopened.files.try_edit().unwrap();
+            let selected = Transaction::new(&guard, limits).inspect().unwrap();
+            assert_eq!(selected.state.activation, Activation::Confirmed);
+        });
+    }
+
+    #[test]
+    fn adoption_receipt_preserves_recordings_while_the_selected_projection_is_invalid() {
+        use crate::configuration_transaction::tests::fix1_keys;
+        use std::fs;
+
+        if fix1_keys(concat!(
+            "management::selection_tests::",
+            "adoption_receipt_preserves_recordings_while_the_selected_projection_is_invalid"
+        )) {
+            return;
+        }
+        with_confirmed_management_store(|store| {
+            let runtime = Arc::new(RuntimeFixture::default());
+            let app = Coordinator::new(
+                Arc::clone(&store),
+                KeyId::new("example").unwrap(),
+                "/api/v1",
+                Arc::clone(&runtime),
+            )
+            .unwrap();
+            let selected = {
+                let guard = store.files.try_edit().unwrap();
+                Transaction::new(&guard, store.limits).inspect().unwrap()
+            };
+            assert_eq!(selected.status, StartupStatus::Ready);
+            let revision = selected.state.desired.revision.as_str();
+            let healthy = Arc::clone(&app.cached.read().unwrap().as_ref().unwrap().views);
+            assert!(healthy.result.is_ok());
+            let set_views = |views| {
+                *app.cached.write().unwrap() =
+                    Some(Arc::new(Snapshot::from_selected(&selected, views)));
+            };
+            set_views(Arc::new(PreparedViews {
+                selection: healthy.selection.clone(),
+                result: Err(Fault::Invalid),
+                credential_slots: healthy.credential_slots.clone(),
+            }));
+            let voice = store.voice_root();
+            fs::create_dir(&voice).unwrap();
+            let orphan = voice.join(format!("announcement-{}.opus", fresh().unwrap()));
+            let original = b"unreferenced recording fixture";
+            fs::write(&orphan, original).unwrap();
+
+            app.backend
+                .finish_adoption(revision, Activation::Confirmed)
+                .unwrap();
+            assert!(runtime.report_contains_inhibit(revision, Fault::Invalid));
+            assert_eq!(fs::read(&orphan).unwrap(), original);
+
+            set_views(healthy);
+            app.backend
+                .finish_adoption(revision, Activation::Confirmed)
+                .unwrap();
+            assert!(!orphan.exists());
+            fs::remove_dir(voice).unwrap();
+        });
+    }
+
+    #[test]
+    fn listener_health_reports_preserve_the_published_configuration() {
+        use rptadv_peer_support::https::TransportEvent;
+
+        with_confirmed_management_store(|store| {
+            let runtime = Arc::new(RuntimeFixture::default());
+            let app = Coordinator::new(
+                store,
+                KeyId::new("example").unwrap(),
+                "/api/v1",
+                Arc::clone(&runtime),
+            )
+            .unwrap();
+            let selected = app.backend.cached.read().unwrap().clone().unwrap();
+
+            app.report_listener_events(std::iter::empty());
+            assert!(runtime.transport_events().is_empty());
+
+            let events = [
+                TransportEvent::AcceptFailed,
+                TransportEvent::AcceptRecovered,
+                TransportEvent::ConnectionTaskFailed,
+            ];
+            app.report_listener_events(events);
+            assert_eq!(runtime.transport_events(), events);
+            let current = app.backend.cached.read().unwrap().clone().unwrap();
+            assert!(Arc::ptr_eq(&selected, &current));
+        });
+    }
+
+    #[test]
+    fn final_admission_requires_both_selected_manifest_and_captured_state() {
+        with_confirmed_management_store(|store| {
+            let runtime = Arc::new(RuntimeFixture::default());
+            let app = Coordinator::new(
+                Arc::clone(&store),
+                KeyId::new("example").unwrap(),
+                "/api/v1",
+                Arc::clone(&runtime),
+            )
+            .unwrap();
+            let guard = store.files.try_edit().unwrap();
+            let tx = Transaction::new(&guard, store.limits);
+            let selected = tx.inspect().unwrap();
+            let current = selected.state.desired.clone();
+            let other_hash = ContentHash::from_bytes([23; 32]);
+            assert_ne!(other_hash, selected.digest);
+            assert_ne!(other_hash, current.sha256);
+            app.backend
+                .admit_selected(&tx, &current, false, None, Some(selected.digest))
+                .unwrap();
+
+            let mismatched_manifest = ManifestRef {
+                sha256: other_hash,
+                ..current.clone()
+            };
+            for (expected, digest) in [
+                (&mismatched_manifest, selected.digest),
+                (&current, other_hash),
+            ] {
+                assert_eq!(
+                    app.backend
+                        .admit_selected(&tx, expected, false, None, Some(digest)),
+                    Err(Fault::Unavailable),
+                );
+                assert!(
+                    runtime.report_contains_inhibit(
+                        current.revision.as_str(),
+                        Fault::DurabilityUnknown,
+                    )
+                );
+                assert_eq!(tx.inspect().unwrap().state.desired, current);
+            }
+        });
+    }
+
+    #[test]
+    fn a_stale_activation_receipt_fences_writes_without_changing_the_selected_revision() {
+        with_confirmed_management_store(|store| {
+            let runtime = Arc::new(RuntimeFixture::default());
+            let app = Coordinator::new(
+                Arc::clone(&store),
+                KeyId::new("example").unwrap(),
+                "/api/v1",
+                Arc::clone(&runtime),
+            )
+            .unwrap();
+            let selected = {
+                let guard = store.files.try_edit().unwrap();
+                Transaction::new(&guard, store.limits).inspect().unwrap()
+            };
+            let stale = fresh().unwrap().to_string();
+            assert_ne!(stale, selected.state.desired.revision.as_str());
+            assert_eq!(
+                app.backend.finish_adoption(&stale, Activation::Confirmed),
+                Err(Fault::DurabilityUnknown),
+            );
+            assert!(runtime.report_contains_inhibit(&stale, Fault::DurabilityUnknown));
+
+            let guard = store.files.try_edit().unwrap();
+            let tx = Transaction::new(&guard, store.limits);
+            let fenced = tx.inspect().unwrap();
+            assert!(fenced.bookkeeping_fault);
+            assert_eq!(fenced.digest, selected.digest);
+            assert_eq!(fenced.state.activation, Activation::Confirmed);
+            assert_eq!(
+                app.backend
+                    .admit_selected(&tx, &fenced.state.desired, false, None, None),
+                Err(Fault::Unavailable),
+            );
+        });
     }
 }
 

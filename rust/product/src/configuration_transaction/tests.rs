@@ -1,6 +1,8 @@
 //! Real store crash/retry sequence; accepted and observed runtime state remain separate.
 mod maintenance;
 mod private;
+pub(crate) use private::maintenance::fix1_keys;
+pub(super) use private::maintenance::with_private_transaction;
 mod review;
 use super::*;
 use rpt_advanced_core::config::resources::{
@@ -89,13 +91,36 @@ fn interrupted_publication_preserves_third_bytes_until_explicit_recovery() {
     let loaded = transaction.inspect().unwrap();
     assert_eq!(loaded.status, StartupStatus::Interrupted);
     assert!(loaded.state.last_known_good.is_none());
+    assert_eq!(loaded.state.activation, Activation::Pending);
+    let pending = transaction
+        .record_activation(&loaded, loaded.state.activation)
+        .unwrap_err();
+    assert_eq!(pending.observed, Activation::Pending);
+    assert_eq!(pending.error, TransactionError::Conflict);
+    let unchanged = transaction.inspect().unwrap();
+    assert_eq!(unchanged.digest, loaded.digest);
+    assert!(!unchanged.bookkeeping_fault);
+
+    let mut mismatched = transaction.inspect().unwrap();
+    mismatched.state.desired.revision = "r2".parse().unwrap();
+    let rejected = transaction
+        .record_activation(&mismatched, Activation::Confirmed)
+        .unwrap_err();
+    assert_eq!(rejected.observed, Activation::Confirmed);
+    assert_eq!(rejected.error, TransactionError::Conflict);
+    let unchanged = transaction.inspect().unwrap();
+    assert_eq!(unchanged.digest, loaded.digest);
+    assert_eq!(unchanged.state.desired, loaded.state.desired);
+    assert_eq!(unchanged.state.activation, Activation::Pending);
+
     transaction
         .record_activation(&loaded, Activation::Confirmed)
         .unwrap();
-    let loaded = transaction.inspect().unwrap();
-    assert_eq!(loaded.status, StartupStatus::Ready);
+    let confirmed = transaction.inspect().unwrap();
+    assert_eq!(confirmed.status, StartupStatus::Ready);
+    assert_eq!(confirmed.state.desired, loaded.state.desired);
     assert_eq!(
-        loaded.state.last_known_good.as_ref(),
+        confirmed.state.last_known_good.as_ref(),
         Some(&loaded.state.desired)
     );
     fs::write(&working, b"").unwrap();
@@ -169,6 +194,236 @@ fn first(tx: &Transaction<'_, '_>) {
         .unwrap();
 }
 
+pub(crate) fn with_confirmed_management_store(
+    test: impl FnOnce(std::sync::Arc<crate::management::ManagedStore>),
+) {
+    let (fixture, files) = Fixture::new();
+    {
+        let guard = files.try_edit().unwrap();
+        first(&Transaction::new(&guard, LIMITS));
+    }
+    drop(files);
+    test(fixture.managed_store().unwrap());
+}
+
+pub(super) fn with_public_gc_plan(
+    test: impl FnOnce(
+        &EditGuard<'_>,
+        &rptadv_peer_support::working_files::WriterLease,
+        ResourceId,
+        CaptureLimits,
+    ),
+) {
+    let (_fixture, files) = Fixture::new();
+    let guard = files.try_edit().unwrap();
+    first(&Transaction::new(&guard, LIMITS));
+    maintenance::fix1_orphan(&guard, "public-gc-orphan");
+    test(
+        &guard,
+        files.provisioning_writer_lease().unwrap(),
+        STORE.parse().unwrap(),
+        LIMITS,
+    );
+}
+
+pub(super) fn with_public_transaction(
+    test: impl FnOnce(&EditGuard<'_>, ResourceId, CaptureLimits),
+) {
+    let (_fixture, files) = Fixture::new();
+    let guard = files.try_edit().unwrap();
+    first(&Transaction::new(&guard, LIMITS));
+    test(&guard, STORE.parse().unwrap(), LIMITS);
+}
+
+#[test]
+fn private_edit_batch_rejects_unregistered_or_duplicate_credential_removals() {
+    use crate::configuration_private::{CredentialEdit, Credentials, PrivateStore};
+    use rpt_advanced_core::{
+        config::resources::profiles::credentials::{CredentialOwner, CredentialSlot},
+        management::patch::PrivateChange,
+    };
+
+    with_public_transaction(|guard, store, limits| {
+        let station = "42000000-0000-4000-8000-000000000102".parse().unwrap();
+        let id = "42000000-0000-4000-8000-000000000103".parse().unwrap();
+        let slot = CredentialSlot::Phone;
+        let owner = CredentialOwner {
+            binding: ResourceBinding {
+                id,
+                scope: ResourceScope::Port(station),
+                kind: ResourceKind::PhonePatch,
+            },
+            parent: None,
+            affinity: None,
+        };
+        let owners = std::collections::BTreeMap::from([((id, slot), owner)]);
+        let settings = PrivateStore {
+            guard,
+            store,
+            limits,
+            write_key: None,
+        };
+        let selected = guard.read_state(limits.max_file_bytes).unwrap().unwrap();
+        let remove = |resource| CredentialEdit {
+            resource,
+            slot,
+            change: PrivateChange::Remove,
+        };
+        for edits in [vec![remove(station)], vec![remove(id), remove(id)]] {
+            assert_eq!(
+                settings.prepare(&Credentials::default(), &owners, &edits),
+                Err(TransactionError::InvalidCandidate),
+            );
+        }
+        assert_eq!(
+            settings.prepare(&Credentials::default(), &owners, &[]),
+            Ok((None, 0)),
+        );
+        assert_eq!(
+            guard.read_state(limits.max_file_bytes).unwrap(),
+            Some(selected),
+        );
+    });
+}
+
+#[test]
+fn port_graph_preserves_named_overrides_when_a_create_has_the_wrong_scope_or_key() {
+    use crate::management::{Fault, graph::Graph};
+    use rpt_advanced_core::config::resources::PortKey;
+    use serde_json::{Value, json};
+
+    let (_fixture, working) = Fixture::new();
+    let guard = working.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let selected = tx.inspect().unwrap();
+    let site = ResourceScope::Site(selected.desired.manifest().registry().site_id());
+    let mut graph = Graph::selected(&selected.desired);
+    let mut create = |scope, kind, key: &str, fields: Value| {
+        let member = graph.create(scope, kind, Some(PortKey::new(key))).unwrap();
+        graph
+            .replace(member, fields.as_object().unwrap().clone())
+            .unwrap();
+        member
+    };
+    let port = create(
+        site,
+        ResourceKind::Metadata,
+        "north",
+        json!({"name":"North","inherit_from":"site"}),
+    );
+    let kind = ResourceKind::Announcement;
+    let site_notice = create(site, kind, "notice", json!({"content":"Site notice"}));
+    let local_notice = create(
+        port.scope,
+        kind,
+        "notice",
+        json!({"content":"North notice"}),
+    );
+    let mailbox = ResourceKind::Mailbox;
+    let site_box = create(site, mailbox, "8001", json!({"callsign":"N0A"}));
+    let port_box = create(port.scope, mailbox, "8002", json!({"callsign":"N0B"}));
+    let occupied = PortKey::new("8003");
+    create(site, mailbox, occupied.as_str(), json!({"callsign":"N0C"}));
+    assert_ne!(site_notice.id, local_notice.id);
+    let before = graph.manifest(port.id).unwrap();
+    let key = PortKey::new("notice");
+    for rejected in [ResourceKind::Sensor, ResourceKind::Allstarlink] {
+        assert_eq!(
+            graph.create(port.scope, rejected, Some(key.clone())),
+            Err(Fault::Conflict)
+        );
+    }
+    let after = graph.manifest(port.id).unwrap();
+    assert!(after.same_configuration(&before));
+    for member in [site_notice, local_notice] {
+        assert_eq!(
+            after.registry().named_binding(member.scope, kind, &key),
+            Some(member)
+        );
+    }
+    assert!(
+        after
+            .registry()
+            .binding(port.scope, ResourceKind::Allstarlink)
+            .is_none()
+    );
+    assert_eq!(
+        graph.rename_member(site_box, occupied),
+        Err(Fault::Conflict)
+    );
+    assert!(graph.manifest(port.id).unwrap().same_configuration(&before));
+
+    let port_number = PortKey::new("8002");
+    graph.rename_member(site_box, port_number.clone()).unwrap();
+    graph
+        .replace(
+            site_box,
+            serde_json::from_value(json!({"callsign":"N0A"})).unwrap(),
+        )
+        .unwrap();
+
+    let renamed = graph.manifest(port.id).unwrap();
+    for binding in [site_box, port_box] {
+        assert_eq!(
+            renamed
+                .registry()
+                .named_binding(binding.scope, mailbox, &port_number),
+            Some(binding)
+        );
+    }
+    assert_ne!(
+        renamed.reference(site_box.id),
+        before.reference(site_box.id)
+    );
+    assert_eq!(
+        renamed.reference(port_box.id),
+        before.reference(port_box.id)
+    );
+    graph.assemble(&renamed).unwrap();
+}
+
+#[test]
+fn manual_link_save_preserves_the_record_when_the_selection_exceeds_the_storage_limit() {
+    use crate::management::{Fault, ManagedStore, manual_links::ManualLinks};
+    use rpt_advanced_core::link::Mode;
+
+    let (fixture, working) = Fixture::new();
+    first(&Transaction::new(&working.try_edit().unwrap(), LIMITS));
+    drop(working);
+    let limits = CaptureLimits {
+        max_file_bytes: 1024,
+        ..LIMITS
+    };
+    let open = || ManagedStore::open(&fixture.0, STORE.parse().unwrap(), limits).unwrap();
+    let store = open();
+    let owner = crate::fixture::station::LOCAL.parse().unwrap();
+    let manual = |peer: &str, mode| ManualLinks::from([(owner, [(peer.to_owned(), mode)].into())]);
+    let saved = manual("2000", Mode::TRANSCEIVE);
+    assert!(store.read_manual_links().unwrap().is_empty());
+    store.save_manual_links(&saved).unwrap();
+    let path = fixture.0.join("permanent-links.json");
+    let saved_bytes = fs::read(&path).unwrap();
+
+    let oversized = ManualLinks::from([(
+        owner,
+        (4000..4064)
+            .map(|remote| (remote.to_string(), Mode::LOCAL_MONITOR))
+            .collect(),
+    )]);
+    assert_eq!(store.save_manual_links(&oversized), Err(Fault::Storage));
+    assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+    drop(store);
+
+    let store = open();
+    assert_eq!(store.read_manual_links().unwrap(), saved);
+    let replacement = manual("3009999", Mode::MONITOR);
+    store.save_manual_links(&replacement).unwrap();
+    assert_eq!(store.read_manual_links().unwrap(), replacement);
+    store.save_manual_links(&ManualLinks::new()).unwrap();
+    assert!(store.read_manual_links().unwrap().is_empty());
+}
+
 #[test]
 fn commit_rejects_duplicate_and_mismatched_objects_before_publication() {
     let (fixture, store) = Fixture::new();
@@ -185,6 +440,7 @@ fn commit_rejects_duplicate_and_mismatched_objects_before_publication() {
     let journal: ResourceId = "51000000-0000-4000-8000-000000000001".parse().unwrap();
     let duplicate = [(site, bytes.as_slice()), (site, bytes.as_slice())];
     let wrong_hash = [(site, mismatched.as_slice())];
+    let oversized = vec![(site, bytes.as_slice()); LIMITS.max_paths + 1];
     let submit = |objects: &[(ResourceId, &[u8])]| {
         tx.commit(
             Admission::Save { state: old.digest },
@@ -200,7 +456,7 @@ fn commit_rejects_duplicate_and_mismatched_objects_before_publication() {
         fixture.0.join(format!("journals/{journal}.json")),
     ];
 
-    for objects in [duplicate.as_slice(), wrong_hash.as_slice()] {
+    for objects in [duplicate.as_slice(), wrong_hash.as_slice(), &oversized] {
         assert_eq!(submit(objects), Err(TransactionError::InvalidCandidate));
         let selected = tx.inspect().unwrap();
         assert_eq!(selected.digest, old.digest);
@@ -209,6 +465,22 @@ fn commit_rejects_duplicate_and_mismatched_objects_before_publication() {
         assert!(unpublished.iter().all(|path| !path.try_exists().unwrap()));
     }
 
+    let tree = fixture.0.join("working");
+    let held = fixture.0.join("held-working");
+    fs::rename(&tree, &held).unwrap();
+    let interrupted = tx.inspect().unwrap();
+    assert_eq!(interrupted.status, StartupStatus::StorageFault);
+    assert_eq!(interrupted.digest, old.digest);
+    assert_eq!(
+        submit(&[(site, bytes.as_slice())]),
+        Err(TransactionError::StorageFault)
+    );
+    assert!(unpublished.iter().all(|path| !path.try_exists().unwrap()));
+    assert_eq!(
+        fs::read(held.join("site/metadata.json")).unwrap(),
+        old_bytes
+    );
+    fs::rename(held, tree).unwrap();
     submit(&[(site, bytes.as_slice())]).unwrap();
     tx.reconcile().unwrap();
     assert_eq!(fs::read(&working_path).unwrap(), bytes);
@@ -574,6 +846,33 @@ fn readback_refuses_publication_records_for_a_different_selection() {
 }
 
 #[test]
+fn public_import_rejects_an_allocated_id_already_in_the_inventory() {
+    let (fixture, files) = Fixture::new();
+    let guard = files.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    first(&tx);
+    let accepted = tx.inspect().unwrap();
+    let registry = accepted.desired.manifest().registry();
+    let working = "working/site/command/macros/new-collision.json";
+    let published = br#"{"kind":"macro","key":"collision","configuration":{"actions":[]}}"#;
+    fixture.put(working, published);
+    let inventory = tx.inventory().unwrap();
+
+    assert_eq!(
+        import::import_working_with(&inventory, registry, || Ok(registry.site_id())).err(),
+        Some(TransactionError::InvalidCandidate)
+    );
+    assert_eq!(tx.inspect().unwrap().digest, accepted.digest);
+    assert_eq!(fs::read(fixture.0.join(working)).unwrap(), published);
+
+    let retry = import::import_working(&inventory, registry).unwrap();
+    let member = retry.registry().members().first().unwrap().0;
+    assert_ne!(member.id, registry.site_id());
+    assert!(retry.envelope(member.id).is_some());
+    assert!(retry.assemble().is_ok());
+}
+
+#[test]
 fn import_new_tokens_canonicalizes_exact_keys_and_rejects_unassigned_ids() {
     use import::import_working;
     let (fixture, store) = Fixture::new();
@@ -582,6 +881,39 @@ fn import_new_tokens_canonicalizes_exact_keys_and_rejects_unassigned_ids() {
     first(&tx);
     let accepted = tx.inspect().unwrap();
     let registry = accepted.desired.manifest().registry();
+
+    let site = CapturePath::new("site/metadata.json", FileRequirement::Required).unwrap();
+    let partial = guard.capture(&[site], LIMITS).unwrap();
+    assert_eq!(
+        import_working(&partial, registry).err(),
+        Some(TransactionError::InvalidCandidate)
+    );
+
+    let note = "operator-note.txt";
+    fixture.put(&format!("working/{note}"), b"maintenance window");
+    let offline = guard
+        .inventory(LIMITS, |path| {
+            let name = path.to_str()?;
+            if name == note {
+                return Some(CatalogEntry::File);
+            }
+            match catalog::classify(name)? {
+                CatalogPath::Directory => Some(CatalogEntry::Directory),
+                CatalogPath::File(_) => Some(CatalogEntry::File),
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        import_working(&offline, registry).err(),
+        Some(TransactionError::InvalidCandidate)
+    );
+    let note_path = fixture.0.join("working").join(note);
+    assert_eq!(fs::read(&note_path).unwrap(), b"maintenance window");
+    assert_eq!(
+        fs::read(fixture.0.join("working/site/metadata.json")).unwrap(),
+        prepared("first").1
+    );
+    fs::remove_file(note_path).unwrap();
     fixture.put(
         "working/site/command/macros/new-a.json",
         br#"{"kind":"macro","key":"../a/KEY","configuration":{"actions":[]}}"#,
@@ -591,16 +923,25 @@ fn import_new_tokens_canonicalizes_exact_keys_and_rejects_unassigned_ids() {
         br#"{"kind":"macro","key":"B","configuration":{"actions":[]}}"#,
     );
     fixture.put("working/ports/new-test/metadata.json",br#"{"kind":"metadata","key":"../Port/1","configuration":{"name":"Port","inherit_from":"site"}}"#);
-    fixture.put(
-        "working/ports/new-test/protocols/echolink.json",
-        br#"{"kind":"echolink","configuration":{}}"#,
-    );
+    let echo = "working/ports/new-test/protocols/echolink.json";
     fixture.put(
         "working/ports/new-test/radio.json",
         br#"{"kind":"radio","configuration":{}}"#,
     );
+    let invalid = br#"{"kind":"echolink","configuration":{"proxy":null}}"#;
+    fixture.put(echo, invalid);
+    let draft = import_working(&tx.inventory().unwrap(), registry).unwrap();
+    assert!(matches!(
+        crate::management::graph::Graph::import(&draft, &accepted.desired),
+        Err(crate::management::Fault::Invalid)
+    ));
+    assert_eq!(tx.inspect().unwrap().digest, accepted.digest);
+    assert_eq!(fs::read(fixture.0.join(echo)).unwrap(), invalid);
+
+    fixture.put(echo, br#"{"kind":"echolink","configuration":{}}"#);
     let snapshot = tx.inventory().unwrap();
     let draft = import_working(&snapshot, registry).unwrap();
+    crate::management::graph::Graph::import(&draft, &accepted.desired).unwrap();
     let reg = draft.registry();
     assert_eq!(
         reg.members()
@@ -804,6 +1145,22 @@ fn selecting_fields_limits_and_unsafe_working_layout_fail_closed() {
         *trial.pointer_mut(pointer).unwrap() = bad;
         assert!(StatePointer::decode(trial.to_string().as_bytes()).is_err());
     }
+    let state_path = fixture.0.join("state.json");
+    let original = fs::read(&state_path).unwrap();
+    let mut inconsistent = state.clone();
+    inconsistent.clean_working = Some(hash(b"another working inventory"));
+    let inconsistent = inconsistent.encode().unwrap();
+    fs::write(&state_path, &inconsistent).unwrap();
+    assert!(matches!(tx.inspect(), Err(TransactionError::StorageFault)));
+    assert_eq!(tx.reconcile(), Err(TransactionError::StorageFault));
+    assert_eq!(fs::read(&state_path).unwrap(), inconsistent);
+    assert_eq!(
+        fs::read(fixture.0.join("working/site/metadata.json")).unwrap(),
+        bytes
+    );
+    fs::write(state_path, original).unwrap();
+    assert_eq!(tx.inspect().unwrap().status, StartupStatus::Ready);
+
     fixture.put("working/unrecognized", b"preserve");
     assert_eq!(tx.inspect().unwrap().status, StartupStatus::ExternalEdit);
     fs::remove_file(fixture.0.join("working/unrecognized")).unwrap();
@@ -817,6 +1174,7 @@ fn selecting_fields_limits_and_unsafe_working_layout_fail_closed() {
 }
 
 mod http;
+pub(crate) use http::RuntimeFixture;
 
 #[test]
 fn durable_zero_port_candidate_shares_prepared_owner_inputs_and_scoped_media() {
@@ -859,7 +1217,7 @@ fn management_only_executor_has_no_radio_generation_or_revision_before_adoption(
     use rptadv_peer_support::working_files::CaptureError;
     use std::sync::atomic::Ordering;
     let (fixture, provisioning) = Fixture::new();
-    let candidate = {
+    let (candidate, inputs) = {
         use crate::management::{PreparedConfiguration, ProfileInputs};
         let guard = provisioning.try_edit().unwrap();
         let tx = Transaction::new(&guard, LIMITS);
@@ -870,10 +1228,8 @@ fn management_only_executor_has_no_radio_generation_or_revision_before_adoption(
             messages: rpt_advanced_core::messages::InstalledMessageSources::capture(),
             interfaces: Default::default(),
         });
-        PreparedConfiguration::prepare(&captured, Some("UTC"), &inputs)
-            .unwrap()
-            .runtime()
-            .clone()
+        let prepared = PreparedConfiguration::prepare(&captured, Some("UTC"), &inputs).unwrap();
+        (prepared.runtime().clone(), inputs)
     };
     drop(provisioning);
     let observer = WorkingFiles::open(&fixture.0).unwrap();
@@ -915,6 +1271,11 @@ fn management_only_executor_has_no_radio_generation_or_revision_before_adoption(
     let clock = engine.clock();
     engine
         .run(move |host| {
+            use rpt_advanced_core::runtime::RuntimeError;
+
+            let ticket = host.stage_radio_plans(&candidate)?;
+            host.prepare_core(&ticket, candidate.clone(), clock)?;
+            host.verify_private_basis(&ticket)?;
             let mut stage = || {
                 host.runtime.prepare_configuration(
                     candidate.clone(),
@@ -936,9 +1297,48 @@ fn management_only_executor_has_no_radio_generation_or_revision_before_adoption(
             ));
             assert_eq!(
                 host.runtime.adopt_configuration(stale, clock),
-                Err(rpt_advanced_core::runtime::RuntimeError::Rejected)
+                Err(RuntimeError::Rejected)
             );
+            assert_eq!(
+                host.verify_private_basis(&ticket),
+                Err(RuntimeError::Rejected)
+            );
+            assert_eq!(
+                host.begin_core_adoption(
+                    ticket,
+                    "stale".into(),
+                    Default::default(),
+                    std::sync::Arc::clone(&inputs),
+                    clock
+                ),
+                Err(RuntimeError::Rejected)
+            );
+
+            // Even a freshly staged radio ticket waits for the host to observe the Core revision.
+            let current = host.stage_radio_plans(&candidate)?;
+            assert_eq!(
+                host.verify_private_basis(&current),
+                Err(RuntimeError::Rejected)
+            );
+            assert_eq!(host.poll_reload(clock), Ok(true));
+            host.verify_private_basis(&current)?;
+            assert_eq!(host.runtime.revision(), 1);
             assert!(host.runtime.node_names().is_empty());
+
+            host.prepare_core(&current, candidate, clock)?;
+            assert!(host.runtime.stop(clock.now_ms));
+            assert_eq!(
+                host.begin_core_adoption(
+                    current,
+                    "after-stop".into(),
+                    Default::default(),
+                    std::sync::Arc::clone(&inputs),
+                    clock
+                ),
+                Err(RuntimeError::Busy)
+            );
+            assert!(!host.runtime.reload_rollback_confirmed());
+            assert!(!host.modular_rollback_confirmed("after-stop"));
             Ok(())
         })
         .unwrap();

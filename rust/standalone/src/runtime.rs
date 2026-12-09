@@ -498,8 +498,23 @@ mod tests {
             std::thread::yield_now();
         }
     }
+
+    #[test]
+    fn private_transport_requires_both_product_admission_callbacks() {
+        let mut product = phone_product();
+        product.incoming = None;
+        let mut host = HostServicesOwner::new(None).unwrap();
+        host.install_private(&product);
+        assert!(host.descriptor().phone_provider.is_null());
+        assert!(host.private_stopped());
+    }
+
     #[test]
     fn scoped_sip_originate_reaches_the_registered_recipient_and_releases_its_dialog() {
+        unsafe extern "C" fn idle_step(_: *mut std::ffi::c_void) -> i32 {
+            0
+        }
+
         let product = phone_product();
         let mut host = HostServicesOwner::new(None).unwrap();
         host.install_private(&product);
@@ -511,6 +526,57 @@ mod tests {
                 table.context,
                 table.phone_provider.cast(),
                 |peer, info| {
+                    let mut registration = std::ptr::dangling_mut();
+                    let attach = table.peer_step_attach.unwrap();
+                    assert_eq!(
+                        attach(
+                            table.context,
+                            peer,
+                            None,
+                            std::ptr::null_mut(),
+                            &mut registration
+                        ),
+                        -1
+                    );
+                    assert!(registration.is_null());
+                    assert_eq!(
+                        attach(
+                            table.context,
+                            peer,
+                            Some(idle_step),
+                            std::ptr::null_mut(),
+                            &mut registration
+                        ),
+                        0
+                    );
+                    assert!(!registration.is_null());
+                    let mut duplicate = std::ptr::dangling_mut();
+                    assert_eq!(
+                        attach(
+                            table.context,
+                            peer,
+                            Some(idle_step),
+                            std::ptr::null_mut(),
+                            &mut duplicate,
+                        ),
+                        -1
+                    );
+                    assert!(duplicate.is_null());
+                    assert_eq!(
+                        table.peer_send_digit.unwrap()(table.context, peer, b'?'),
+                        -1
+                    );
+                    assert_eq!(
+                        table.peer_send_prepared.unwrap()(
+                            table.context,
+                            peer,
+                            std::ptr::null(),
+                            0,
+                            0,
+                            0
+                        ),
+                        -1
+                    );
                     let mut prior_info: abi::rptadv_peer_info_v1 = std::mem::zeroed();
                     // This extent still includes the common prefix, but cannot hold SIP metadata.
                     prior_info.struct_size = (std::mem::size_of_val(&prior_info) - 1) as u32;
@@ -617,7 +683,10 @@ mod tests {
                         submit_expired(encoded.encoded_bytes - 1, encoded.packet_frames),
                         -1
                     );
-                    peer_info(table.context, peer, info.cast())
+                    let result = peer_info(table.context, peer, info.cast());
+                    table.peer_step_stop.unwrap()(table.context, registration);
+                    table.peer_step_detach.unwrap()(table.context, registration);
+                    result
                 },
                 table.peer_destroy.unwrap(),
                 || host.private_stopped(),

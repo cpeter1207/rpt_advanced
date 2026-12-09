@@ -6,11 +6,33 @@ use super::media::{
 use crate::abi;
 use crate::sip::media::TelephoneEvent;
 use rptadv_codec_client::{CodecCatalog, DecodeSpan};
-use rptadv_jitter_client::{Admission, Jitter, Kind, Observation};
+use rptadv_jitter_client::{Admission, Decision, Jitter, Kind, Observation};
 use std::{mem::size_of, net::SocketAddr, sync::Arc};
 
 fn rejected_range(check: &'static str, left: u64, right: u64) -> MediaError {
     MediaError::JitterShape(RejectedJitterShape::Range { check, left, right })
+}
+
+fn checked_range_end(check: &'static str, start: u64, length: u64) -> Result<u64, MediaError> {
+    start
+        .checked_add(length)
+        .ok_or_else(|| rejected_range(check, start, length))
+}
+
+fn checked_prefix_start(check: &'static str, start: u64, prefix: u32) -> Result<u64, MediaError> {
+    let prefix = u64::from(prefix);
+    start
+        .checked_sub(prefix)
+        .ok_or_else(|| rejected_range(check, start, prefix))
+}
+
+/// Receipt shared by private digits and source retirement callbacks.
+fn source_event_accepted(status: i32) -> Result<bool, MediaError> {
+    match status {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(MediaError::SourceContract),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +53,18 @@ enum Pending {
     Digit(u8),
 }
 
+impl Pending {
+    /// A packet without a retained receipt contributes its prefix and suffix as one gap.
+    fn gap_without_birth(start: u64, count: u32, prefix: u32) -> Result<Self, MediaError> {
+        Ok(Self::Gap {
+            start: checked_prefix_start("unknown-birth-start", start, prefix)?,
+            count: count.checked_add(prefix).ok_or_else(|| {
+                rejected_range("unknown-birth-count", u64::from(count), u64::from(prefix))
+            })?,
+        })
+    }
+}
+
 /// Cumulative diagnostic projection; occupancy and delay are never cause authority.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Counters {
@@ -46,7 +80,10 @@ struct Counters {
 }
 impl Counters {
     fn read(jitter: &Jitter) -> Option<Self> {
-        let o = jitter.observe().ok()?;
+        Self::from_observation(jitter.observe().ok()?)
+    }
+
+    fn from_observation(o: Observation) -> Option<Self> {
         let values = [
             o.duplicate_drops,
             o.late_drops,
@@ -82,6 +119,60 @@ struct AdaptationWitness {
     counters: Counters,
 }
 
+impl AdaptationWitness {
+    fn after_advance(start: u64, mut before: Counters, after: Counters) -> Option<Self> {
+        let count = u32::try_from(after.skipped_span.checked_sub(before.skipped_span)?).ok()?;
+        before.skipped_span = after.skipped_span;
+        if count == 0 || before != after {
+            return None;
+        }
+        start.checked_add(u64::from(count))?;
+        Some(Self {
+            start,
+            count,
+            counters: after,
+        })
+    }
+
+    /// A matching wire interval alone cannot establish the successor's source age.
+    fn proves_received_prefix(&self, born: Option<u64>, prefix: u32) -> bool {
+        born.is_some() && prefix == self.count
+    }
+
+    fn survives_read(
+        &self,
+        before: Option<Counters>,
+        after: impl FnOnce() -> Option<Counters>,
+    ) -> bool {
+        before == Some(self.counters) && after() == before
+    }
+
+    fn identifies_cut(
+        &self,
+        timestamp: u64,
+        start_offset: i32,
+        original: impl FnOnce(u64) -> Option<PacketReceipt>,
+    ) -> bool {
+        // A partial cut starts at the previous wire end. A whole-packet cut
+        // has no native offset and requires the matching original receipt.
+        self.start == timestamp
+            || (start_offset == 0
+                && original(self.start).is_some_and(|r| r.frames.get() == self.count))
+    }
+
+    fn after_accepted_put(self, before: Counters, after: Counters) -> Option<Self> {
+        let cleaned = Counters {
+            late_drops: after.late_drops,
+            ..before
+        };
+        (self.counters == before && after.late_drops >= before.late_drops && cleaned == after)
+            .then_some(Self {
+                counters: after,
+                ..self
+            })
+    }
+}
+
 /// The old digit tail remains readable without the optional adaptation field.
 const DIGIT_TAIL_SIZE: usize = std::mem::offset_of!(abi::rptadv_peer_source_sink_v1, digit)
     + size_of::<abi::rptadv_peer_source_digit_v1>();
@@ -97,16 +188,16 @@ fn retained_span(
     spans
         .iter()
         .find_map(|span| {
-            let start = span.offset_frames as usize;
-            let end = start + span.frame_count as usize;
-            (start <= offset && offset < end).then_some((
-                end.saturating_sub(offset),
-                if span.origin == 0 {
+            // Validated spans cover the packet contiguously from frame zero.
+            let end = span.offset_frames as usize + span.frame_count as usize;
+            (offset < end).then(|| {
+                let origin = if span.origin == 0 {
                     DecodeProvenance::Original
                 } else {
                     DecodeProvenance::Concealed
-                },
-            ))
+                };
+                (end - offset, origin)
+            })
         })
         .ok_or(MediaError::Codec)
 }
@@ -124,6 +215,14 @@ struct Loss {
     offset: usize,
     born: u64,
     native_concealment: bool,
+}
+
+/// Let the kernel choose a local media port in the negotiated peer's address family.
+fn local_media_address(peer: SocketAddr) -> SocketAddr {
+    match peer {
+        SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+        SocketAddr::V6(_) => ([0; 8], 0).into(),
+    }
 }
 
 /// One pre-answer socket/offer, never an incoming receipt or a usable media handle.
@@ -145,14 +244,8 @@ impl Offer {
             send_payload: super::media::AudioProfile::Mulaw.payload(),
             telephone_events: [Some(TelephoneEvent::symmetric(101, 8000)), None],
         };
-        let local = if route.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        }
-        .parse()
-        .expect("literal endpoint");
-        let endpoint = RtpEndpoint::bind(local, media, session as u32, 0).await?;
+        let endpoint =
+            RtpEndpoint::bind(local_media_address(route), media, session as u32, 0).await?;
         let description = MediaDescription::offer(endpoint.local_addr()?, session)?;
         Ok(Self {
             endpoint,
@@ -274,14 +367,13 @@ impl Media {
         catalog: &CodecCatalog,
     ) -> Result<Self, MediaError> {
         let description = MediaDescription::parse(offer)?;
-        let local: SocketAddr = if description.remote.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        }
-        .parse()
-        .expect("literal endpoint");
-        let endpoint = RtpEndpoint::bind(local, description.clone(), call as u32, 0).await?;
+        let endpoint = RtpEndpoint::bind(
+            local_media_address(description.remote),
+            description.clone(),
+            call as u32,
+            0,
+        )
+        .await?;
         let answer = description.answer(endpoint.local_addr()?, call)?;
         Self::from_endpoint(
             endpoint,
@@ -370,16 +462,28 @@ impl Media {
         &mut self,
         progress: &crate::progress::Progress,
     ) -> Result<(), MediaError> {
-        let now = crate::frontend::monotonic_ns();
+        self.read_progress_at(progress, crate::frontend::monotonic_ns())
+    }
+
+    fn read_progress_at(
+        &mut self,
+        progress: &crate::progress::Progress,
+        now: u64,
+    ) -> Result<(), MediaError> {
         if now == 0 {
             return Err(MediaError::SourceContract);
         }
         let sink = progress.sink(self.pcm_rate(), now);
         let mut result = unsafe { std::mem::zeroed() };
         // Synchronous callbacks borrow progress only for this reactor turn.
-        match unsafe { self.read_checked(0, &sink, &mut result) } {
-            // A provisional peer may not yet listen or socket delivery may be interrupted.
-            // These observations say nothing terminal about this INVITE.
+        Self::provisional_read_result(unsafe { self.read_checked(0, &sink, &mut result) })
+    }
+
+    /// A temporary socket failure during early media does not terminate the INVITE.
+    pub(super) fn provisional_read_result(
+        result: Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        match result {
             Err(MediaError::Socket(
                 libc::EINTR
                 | libc::EAGAIN
@@ -503,24 +607,10 @@ impl Media {
         self.jitter
             .advance(now, 0)
             .map_err(|_| MediaError::Jitter)?;
-        if let (Some(start), Some(mut before), Some(after)) =
+        if let (Some(start), Some(before), Some(after)) =
             (end, before, Counters::read(&self.jitter))
         {
-            let count = after
-                .skipped_span
-                .checked_sub(before.skipped_span)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n != 0);
-            before.skipped_span = after.skipped_span;
-            if let Some(count) =
-                count.filter(|n| before == after && start.checked_add(u64::from(*n)).is_some())
-            {
-                self.adaptation_witness = Some(AdaptationWitness {
-                    start,
-                    count,
-                    counters: after,
-                });
-            }
+            self.adaptation_witness = AdaptationWitness::after_advance(start, before, after);
         }
         Ok(())
     }
@@ -538,18 +628,10 @@ impl Media {
             .jitter
             .put(timestamp, span, now, &self.packet[..length])
             .map_err(|_| MediaError::Jitter)?;
-        if let (Admission::Accepted, Some(mut witness), Some(before), Some(after)) =
+        if let (Admission::Accepted, Some(witness), Some(before), Some(after)) =
             (&admission, witness, before, Counters::read(&self.jitter))
         {
-            let mut cleaned = before;
-            cleaned.late_drops = after.late_drops;
-            if witness.counters == before
-                && after.late_drops.checked_sub(before.late_drops).is_some()
-                && cleaned == after
-            {
-                witness.counters = after;
-                self.adaptation_witness = Some(witness);
-            }
+            self.adaptation_witness = witness.after_accepted_put(before, after);
         }
         Ok(admission)
     }
@@ -560,7 +642,37 @@ impl Media {
             .find(|r| r.timestamp == timestamp)
             .copied()
     }
-    fn poll(&mut self, now: u64) -> Result<(), MediaError> {
+    /// Continuing across a proved cut also requires original source history and matching PCM.
+    fn can_bridge_audio(&self, bytes: usize, frames: u32) -> bool {
+        self.last_birth.is_some() && self.codec.inspect(&self.packet[..bytes]) == Ok(frames)
+    }
+
+    fn can_bridge_cut(&self, proven: Option<AdaptationWitness>, decision: &Decision) -> bool {
+        proven.is_some_and(|w| {
+            w.identifies_cut(decision.timestamp, decision.start_offset, |start| {
+                self.receipt(start)
+            })
+        }) && self.can_bridge_audio(decision.length, decision.span)
+    }
+
+    /// Bound an actual packet decision before using its encoded or PCM range.
+    fn packet_span(&self, decision: &Decision) -> Result<usize, MediaError> {
+        let span = decision.span as usize;
+        if decision.length == 0 || span > self.pcm.len() {
+            return Err(MediaError::JitterShape(RejectedJitterShape::Packet {
+                bytes: decision.length,
+                max_bytes: self.packet.len(),
+                frames: decision.span,
+                max_frames: self.pcm.len(),
+                offset: decision.start_offset,
+                timestamp: decision.timestamp,
+                wire_end: self.wire_end,
+            }));
+        }
+        Ok(span)
+    }
+
+    fn receive_packets(&mut self, now: u64) -> Result<Option<u8>, MediaError> {
         for _ in 0..8 {
             let codec = &self.codec;
             match self
@@ -570,8 +682,7 @@ impl Media {
                 Ok(None) => break,
                 Ok(Some((RtpEvent::None | RtpEvent::Digit { ended: false, .. }, _))) => {}
                 Ok(Some((RtpEvent::Digit { digit, ended: true }, _))) => {
-                    self.pending = Some(Pending::Digit(digit));
-                    return Ok(());
+                    return Ok(Some(digit));
                 }
                 Ok(Some((
                     RtpEvent::Audio {
@@ -602,6 +713,14 @@ impl Media {
                 Err(error) => return Err(error),
             }
         }
+        Ok(None)
+    }
+
+    fn poll(&mut self, now: u64) -> Result<(), MediaError> {
+        if let Some(digit) = self.receive_packets(now)? {
+            self.pending = Some(Pending::Digit(digit));
+            return Ok(());
+        }
         if self.clock.is_none() {
             return Ok(());
         }
@@ -611,8 +730,7 @@ impl Media {
             .jitter
             .get(now, self.profile.packet_frames, &mut self.packet)
             .map_err(|_| MediaError::Jitter)?;
-        let witness = witness
-            .filter(|w| before == Some(w.counters) && Counters::read(&self.jitter) == before);
+        let witness = witness.filter(|w| w.survives_read(before, || Counters::read(&self.jitter)));
         self.completed_packet_end = None;
         match decision.kind {
             Kind::NotDue => {
@@ -623,22 +741,7 @@ impl Media {
                 // The neutral ABI returns the packet timestamp, not the requested
                 // cursor. Positive offsets are missing prefixes; negative ones
                 // trim samples that have already been released (as in IAX playout).
-                let span = decision.span as usize;
-                if decision.length == 0
-                    || decision.length > self.packet.len()
-                    || span == 0
-                    || span > self.pcm.len()
-                {
-                    return Err(MediaError::JitterShape(RejectedJitterShape::Packet {
-                        bytes: decision.length,
-                        max_bytes: self.packet.len(),
-                        frames: decision.span,
-                        max_frames: self.pcm.len(),
-                        offset: decision.start_offset,
-                        timestamp: decision.timestamp,
-                        wire_end: self.wire_end,
-                    }));
-                }
+                let span = self.packet_span(&decision)?;
                 let skip = u64::from(decision.start_offset.saturating_neg().max(0) as u32).max(
                     self.wire_end
                         .map_or(0, |end| end.saturating_sub(decision.timestamp)),
@@ -650,9 +753,7 @@ impl Media {
                 }
                 let skip = skip as usize;
                 let count = span - skip;
-                let start = decision.timestamp.checked_add(skip as u64).ok_or_else(|| {
-                    rejected_range("packet-start", decision.timestamp, skip as u64)
-                })?;
+                let start = checked_range_end("packet-start", decision.timestamp, skip as u64)?;
                 // Native chronology can include an omitted interval before this suffix.
                 let mut prefix = if let Some(end) = self.wire_end {
                     u32::try_from(start - end)
@@ -661,28 +762,15 @@ impl Media {
                     decision.start_offset.max(0) as u32
                 };
                 let born = self.receipt(decision.timestamp).map(|r| r.born);
-                let proven = witness.filter(|w| {
-                    !self.discontinuity
-                        && born.is_some()
-                        && prefix == w.count
-                        && self.wire_end == Some(w.start)
-                        && w.start.checked_add(u64::from(w.count)) == Some(start)
-                });
+                // A witness belongs to the last fully credited packet. A new
+                // jitter decision consumes it before changing the wire cursor or
+                // requesting another discontinuity.
+                let proven = witness.filter(|w| w.proves_received_prefix(born, prefix));
                 if born.is_none() || prefix > decision.start_offset.max(0) as u32 {
                     // Native delay reduction can omit a prefix of this packet, or
                     // one entire admitted packet immediately before this successor.
                     // Neither creates host time, loss, or a new source generation.
-                    if proven.is_some_and(|w| {
-                        (w.start == decision.timestamp
-                            && i64::from(decision.start_offset) == -i64::from(w.count))
-                            || (decision.start_offset == 0
-                                && skip == 0
-                                && self
-                                    .receipt(w.start)
-                                    .is_some_and(|r| r.frames.get() == w.count))
-                    }) && self.last_birth.is_some()
-                        && self.codec.inspect(&self.packet[..decision.length]) == Ok(decision.span)
-                    {
+                    if self.can_bridge_cut(proven, &decision) {
                         self.wire_end = Some(start);
                         prefix = 0;
                     } else {
@@ -708,23 +796,12 @@ impl Media {
                         decode: Some((decision.length, skip)),
                     });
                 } else {
-                    self.pending = Some(Pending::Gap {
-                        start: start.checked_sub(u64::from(prefix)).ok_or_else(|| {
-                            rejected_range("unknown-birth-start", start, u64::from(prefix))
-                        })?,
-                        count: (count as u32).checked_add(prefix).ok_or_else(|| {
-                            rejected_range("unknown-birth-count", count as u64, u64::from(prefix))
-                        })?,
-                    });
+                    self.pending = Some(Pending::gap_without_birth(start, count as u32, prefix)?);
                 }
             }
             Kind::Missing => {
-                let end = decision
-                    .timestamp
-                    .checked_add(u64::from(decision.span))
-                    .ok_or_else(|| {
-                        rejected_range("missing-end", decision.timestamp, u64::from(decision.span))
-                    })?;
+                let end =
+                    checked_range_end("missing-end", decision.timestamp, u64::from(decision.span))?;
                 let start = self.wire_end.unwrap_or(decision.timestamp);
                 if start < decision.timestamp {
                     // The skipped prefix and this missing span are one counted
@@ -758,12 +835,9 @@ impl Media {
         offset: usize,
         count: usize,
     ) -> Result<CreditRange, MediaError> {
-        let wire = start
-            .checked_add(offset as u64)
-            .ok_or_else(|| rejected_range("credit-offset", start, offset as u64))?;
+        let wire = checked_range_end("credit-offset", start, offset as u64)?;
         let emitted = self.emitted_end.unwrap_or(wire);
-        wire.checked_add(count as u64)
-            .ok_or_else(|| rejected_range("credit-end", wire, count as u64))?;
+        checked_range_end("credit-end", wire, count as u64)?;
         emitted
             .checked_add(count as u64)
             .ok_or(MediaError::SourceContract)?;
@@ -938,38 +1012,31 @@ impl Media {
                     unsafe { sink.source_discontinuity.unwrap()(sink.context) }
                 }
             };
-            match result {
-                0 => {
-                    self.discontinuity = false;
-                    self.adaptation_cut = None;
-                    self.adaptation_offered = false;
-                }
-                1 => {
-                    output.progress = 2;
-                    return Ok(());
-                }
-                _ => return Err(MediaError::SourceContract),
-            }
-        }
-        if let Some(Pending::Audio { start, prefix, .. }) = &self.pending {
-            let (start, prefix) = (*start, *prefix);
-            if prefix != 0 {
-                let range = self.credit_range(
-                    start.checked_sub(u64::from(prefix)).ok_or_else(|| {
-                        rejected_range("retained-prefix", start, u64::from(prefix))
-                    })?,
-                    0,
-                    prefix as usize,
-                )?;
-                let accepted = self.read_loss(sink, range.emitted, prefix as usize)?;
-                let Some(Pending::Audio { prefix, .. }) = self.pending.as_mut() else {
-                    unreachable!()
-                };
-                *prefix -= accepted as u32;
-                output.progress = if *prefix == 0 { 1 } else { 2 };
-                self.credit_range_prefix(range, accepted);
+            if !source_event_accepted(result)? {
+                output.progress = 2;
                 return Ok(());
             }
+            self.discontinuity = false;
+            self.adaptation_cut = None;
+            self.adaptation_offered = false;
+        }
+        // Retain the complete successor while offering its missing prefix.
+        let mut pending = self.pending;
+        if let Some(Pending::Audio { start, prefix, .. }) = &mut pending
+            && *prefix != 0
+        {
+            let wire = checked_prefix_start("retained-prefix", *start, *prefix)?;
+            // The full prefix ends at start. Host time can trail wire time after a cut.
+            let range = CreditRange {
+                wire,
+                emitted: self.emitted_end.unwrap_or(wire),
+            };
+            let accepted = self.read_loss(sink, range.emitted, *prefix as usize)?;
+            *prefix -= accepted as u32;
+            output.progress = if *prefix == 0 { 1 } else { 2 };
+            self.pending = pending;
+            self.credit_range_prefix(range, accepted);
+            return Ok(());
         }
         if let Some(Pending::Audio {
             count,
@@ -1004,13 +1071,9 @@ impl Media {
             return Ok(());
         };
         let accepted = match pending {
-            Pending::Digit(symbol) => {
-                match unsafe { sink.digit.unwrap()(sink.context, u32::from(symbol)) } {
-                    0 => true,
-                    1 => false,
-                    _ => return Err(MediaError::SourceContract),
-                }
-            }
+            Pending::Digit(symbol) => source_event_accepted(unsafe {
+                sink.digit.unwrap()(sink.context, u32::from(symbol))
+            })?,
             Pending::Audio {
                 start,
                 count,
@@ -1094,6 +1157,67 @@ mod progress_tests {
         time::{Duration, Instant},
     };
 
+    #[test]
+    fn source_range_errors_keep_the_exact_operation_and_coordinates() {
+        let start = u64::MAX - 3;
+        for check in ["packet-start", "missing-end", "credit-offset", "credit-end"] {
+            assert_eq!(checked_range_end(check, start, 3), Ok(u64::MAX));
+            assert_eq!(
+                checked_range_end(check, start, 4),
+                Err(MediaError::JitterShape(RejectedJitterShape::Range {
+                    check,
+                    left: start,
+                    right: 4,
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_packet_without_a_birth_keeps_its_full_bounded_gap_or_reports_its_coordinates() {
+        // Exercise the signed decision shape without allocating or emitting its size.
+        let frames = 160u32;
+        let prefix = u32::MAX - frames;
+        assert!(matches!(
+            Pending::gap_without_birth(u64::from(prefix), frames, prefix),
+            Ok(Pending::Gap {
+                start: 0,
+                count: u32::MAX
+            })
+        ));
+        assert_eq!(
+            Pending::gap_without_birth(u64::from(prefix) + 1, frames, prefix + 1).err(),
+            Some(rejected_range(
+                "unknown-birth-count",
+                u64::from(frames),
+                u64::from(prefix) + 1
+            ))
+        );
+        assert_eq!(
+            Pending::gap_without_birth(15, frames, 16).err(),
+            Some(rejected_range("unknown-birth-start", 15, 16))
+        );
+        assert_eq!(checked_prefix_start("retained-prefix", 16, 16), Ok(0));
+        assert_eq!(
+            checked_prefix_start("retained-prefix", 15, 16),
+            Err(rejected_range("retained-prefix", 15, 16))
+        );
+    }
+
+    #[test]
+    fn incoming_and_outgoing_media_bind_an_ephemeral_port_in_the_peer_address_family() {
+        for (peer, expected) in [
+            ("127.0.0.1:5062", "0.0.0.0:0"),
+            ("[::1]:5062", "[::]:0"),
+            ("[fe80::1%3]:5062", "[::]:0"),
+        ] {
+            assert_eq!(
+                local_media_address(peer.parse().unwrap()),
+                expected.parse::<SocketAddr>().unwrap()
+            );
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct AudioOffer {
         start: u64,
@@ -1111,6 +1235,7 @@ mod progress_tests {
         resets: u32,
         gaps: u32,
         digits: u32,
+        digit_result: i32,
         credit: usize,
         overcredit: bool,
     }
@@ -1157,8 +1282,9 @@ mod progress_tests {
             }
 
             unsafe extern "C" fn digit(context: *mut c_void, _: u32) -> i32 {
-                unsafe { &mut *context.cast::<SourceCapture>() }.digits += 1;
-                0
+                let capture = unsafe { &mut *context.cast::<SourceCapture>() };
+                capture.digits += 1;
+                capture.digit_result
             }
 
             abi::rptadv_peer_source_sink_v1 {
@@ -1203,6 +1329,53 @@ mod progress_tests {
         let mut output = unsafe { std::mem::zeroed() };
         let result = unsafe { media.read(completion, sink, &mut output) };
         (result, output.state, output.progress)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_established_source_retires_on_a_refused_loopback_rtp_peer() {
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The fixture supplies the released native jitter provider.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (peer, mut media) = pcmu_source(&catalog, jitter).await;
+        media.reset().unwrap();
+        let mut capture = SourceCapture::default();
+        let sink = capture.sink();
+        assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 0));
+        assert_eq!(capture.resets, 1);
+
+        // The last outbound PCMU silence frame addresses a peer that just closed.
+        // No pending keypad transmission can consume the socket error before receive.
+        drop(peer);
+        let deadline = media.elapsed_ms() + 200;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match media.send(&[0xff; 160], 20, deadline).unwrap() {
+                    0 => break,
+                    1 => tokio::task::yield_now().await,
+                    status => panic!("PCMU send to the retired peer returned {status}"),
+                }
+            }
+            loop {
+                let result = read_source(&mut media, 0, &sink);
+                if result.0.is_err() {
+                    assert_eq!(result, (Err(MediaError::Socket(libc::ECONNREFUSED)), 3, 0));
+                    break;
+                }
+                assert_eq!(result, (Ok(()), 1, 0));
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the connected loopback socket must report its peer refusal");
+        assert_eq!(
+            read_source(&mut media, 0, &sink),
+            (Err(MediaError::Socket(libc::ECONNREFUSED)), 3, 0)
+        );
+        assert!(capture.audio.is_empty());
+        assert_eq!((capture.gaps, capture.digits, capture.resets), (0, 0, 1));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1251,6 +1424,157 @@ mod progress_tests {
                 (0, 0, 0),
                 "{label}"
             );
+        }
+    }
+
+    #[test]
+    fn only_an_isolated_native_skip_survives_accepted_packet_cleanup() {
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture supplies the released jitter provider.
+        let provider = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let mut jitter = provider.create(8_000, 160, 240, [40, 60, 500]).unwrap();
+        let pcmu = [0x99; 160];
+        let mut wire = [0; 240];
+        // The released adapter's steady 20 ms trace reduces its delay from 60 to 40 ms.
+        let (witness, before, after) = (0..100u64)
+            .find_map(|i| {
+                let arrived = 20_000_000 * i;
+                let due = 60_000_000 + arrived;
+                assert_eq!(
+                    jitter.put(1000 + 160 * i, 160, arrived, &pcmu).unwrap(),
+                    Admission::Accepted
+                );
+                let decision = jitter.get(due, 160, &mut wire).unwrap();
+                let before = Counters::read(&jitter).unwrap();
+                jitter.advance(due, 0).unwrap();
+                let after = Counters::read(&jitter).unwrap();
+                if decision.kind != Kind::Packet {
+                    return None;
+                }
+                let end = decision.timestamp + u64::from(decision.span);
+                AdaptationWitness::after_advance(end, before, after).map(|w| (w, before, after))
+            })
+            .expect("a received PCMU packet must establish a native delay reduction");
+
+        assert_eq!(
+            u64::from(witness.count),
+            after.skipped_span - before.skipped_span
+        );
+        assert!(AdaptationWitness::after_advance(witness.start, after, after).is_none());
+        assert!(AdaptationWitness::after_advance(u64::MAX, before, after).is_none());
+
+        // Apply independent changes to this observed snapshot. Only monotonic
+        // cleanup of the late queue may accompany an accepted put.
+        let late = Counters {
+            late_drops: after.late_drops + 1,
+            ..after
+        };
+        let unrelated = Counters {
+            duplicate_drops: after.duplicate_drops + 1,
+            ..after
+        };
+        assert!(witness.survives_read(Some(after), || Some(after)));
+        assert!(!witness.survives_read(Some(after), || Some(unrelated)));
+        assert!(!witness.survives_read(Some(before), || panic!("a stale witness")));
+
+        let subsequent = witness.start + u64::from(witness.count);
+        let receipt = |start| PacketReceipt::new(start, 1, witness.count);
+        assert!(witness.identifies_cut(subsequent, 0, receipt));
+        assert!(!witness.identifies_cut(subsequent, 1, receipt));
+        let carried = witness.after_accepted_put(after, late).unwrap();
+        assert_eq!(
+            (carried.start, carried.count),
+            (witness.start, witness.count)
+        );
+        assert!(carried.counters == late);
+        assert!(witness.after_accepted_put(before, after).is_none());
+        assert!(carried.after_accepted_put(late, after).is_none());
+        assert!(witness.after_accepted_put(after, unrelated).is_none());
+        assert!(AdaptationWitness::after_advance(witness.start, before, unrelated).is_none());
+
+        let mut exhausted = jitter.observe().unwrap();
+        exhausted.skipped_span = u64::MAX;
+        assert!(Counters::from_observation(exhausted).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn packet_shape_rejection_reports_native_extents_and_leaves_media_uncredited() {
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture provisions the released jitter adapter.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (_peer, mut media) = pcmu_source(&catalog, jitter).await;
+        let arrival = 1_000_000_000;
+        let packet = [0x99; 160];
+        let frames = media.codec.inspect(&packet).unwrap();
+        assert_eq!(
+            media.jitter.put(9600, frames, arrival, &packet).unwrap(),
+            Admission::Accepted
+        );
+        let mut wire = vec![0; media.packet.len()];
+        let waiting = media.jitter.get(arrival, frames, &mut wire).unwrap();
+        assert_eq!(waiting.kind, Kind::NotDue);
+        let mut received = media
+            .jitter
+            .get(waiting.deadline_ns, frames, &mut wire)
+            .unwrap();
+        assert_eq!(received.kind, Kind::Packet);
+        assert_eq!(media.packet_span(&received), Ok(160));
+
+        // Check the typed return boundary without asking the provider to copy an invalid buffer.
+        for (bytes, samples) in [(0, frames), (packet.len(), media.pcm.len() as u32 + 1)] {
+            received.length = bytes;
+            received.span = samples;
+            assert_eq!(
+                media.packet_span(&received),
+                Err(MediaError::JitterShape(RejectedJitterShape::Packet {
+                    bytes,
+                    max_bytes: media.packet.len(),
+                    frames: samples,
+                    max_frames: media.pcm.len(),
+                    offset: received.start_offset,
+                    timestamp: 9600,
+                    wire_end: None,
+                }))
+            );
+            assert!(
+                media.pending.is_none() && media.wire_end.is_none() && media.emitted_end.is_none()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_private_digit_retries_until_the_sink_accepts_or_retires_it() {
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture supplies the released jitter adapter.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        for result in [0, -1] {
+            let (_peer, mut media) = pcmu_source(&catalog, Arc::clone(&jitter)).await;
+            let mut capture = SourceCapture {
+                digit_result: 1,
+                ..Default::default()
+            };
+            let sink = capture.sink();
+            media.pending = Some(Pending::Digit(b'5'));
+            assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 2));
+            assert!(matches!(media.pending, Some(Pending::Digit(b'5'))));
+
+            capture.digit_result = result;
+            if result == 0 {
+                assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 1));
+                assert!(media.pending.is_none());
+            } else {
+                let terminal = (Err(MediaError::SourceContract), 3, 0);
+                assert_eq!(read_source(&mut media, 0, &sink), terminal);
+                capture.digit_result = 0;
+                assert_eq!(read_source(&mut media, 0, &sink), terminal);
+            }
+            assert_eq!(capture.digits, 2);
+            assert!(capture.audio.is_empty());
         }
     }
 
@@ -1511,6 +1835,100 @@ mod progress_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_native_adaptive_cut_preserves_contiguous_audible_sip_source_credit() {
+        let catalog = super::super::codec::load_catalog().unwrap();
+        let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
+        // SAFETY: The native fixture supplies the released jitter provider.
+        let jitter = unsafe { crate::JitterProvider::load(std::path::Path::new(&path)) }.unwrap();
+        let (peer, mut media) = pcmu_source(&catalog, jitter).await;
+        media.set_delays([40, 60, 500]).unwrap();
+        let remote = media.endpoint.local_addr().unwrap();
+        let mut capture = SourceCapture {
+            credit: usize::MAX,
+            ..Default::default()
+        };
+        let mut sink = capture.sink();
+        let base = sink.reference_now_ns;
+        let mut packet = [0x99; 172];
+        packet[..2].copy_from_slice(&[0x80, 0]);
+        packet[8..12].copy_from_slice(&74u32.to_be_bytes());
+
+        // Replay the released adapter's steady 20 ms PCMU arrival schedule.
+        // Each real socket receipt is admitted at its own time; the jitter
+        // decision runs on its playout clock, independently of reactor delay.
+        let first_wire = (1u64 << 32) + 1000;
+        let mut next_arrival = 0u64;
+        let mut cut_observation = None;
+        for seq in 0..100u64 {
+            let arrived = base + seq * 20_000_000;
+            // At a measured cut, supply the first successor as well as the packet
+            // being skipped. Both arrived before this tick's 60 ms playout deadline.
+            let through = media.adaptation_witness.map_or(seq, |w| {
+                let successor = w.start + u64::from(w.count);
+                seq.max((successor - first_wire).div_ceil(160))
+            });
+            assert!(through <= seq + 3, "successor is not due to have arrived");
+            while next_arrival <= through {
+                let ts = 1000 + 160 * next_arrival as u32;
+                let received = base + next_arrival * 20_000_000;
+                packet[2..4].copy_from_slice(&(next_arrival as u16).to_be_bytes());
+                packet[4..8].copy_from_slice(&ts.to_be_bytes());
+                peer.send_to(&packet, remote).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while media.receipt((1u64 << 32) + u64::from(ts)).is_none() {
+                        assert_eq!(media.receive_packets(received).unwrap(), None);
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                next_arrival += 1;
+            }
+            if let Some(w) = media.adaptation_witness {
+                cut_observation = Some((seq, w.start, w.count, through));
+            }
+
+            let proof = media.adaptation_witness;
+            let prior = capture.audio.last().copied();
+            let resets = capture.resets;
+            let gaps = capture.gaps;
+            let skew = media
+                .wire_end
+                .zip(media.emitted_end)
+                .map_or(0, |(w, e)| w - e);
+            sink.reference_now_ns = arrived + 60_000_000;
+            for _ in 0..3 {
+                let (result, state, _) = read_source(&mut media, 0, &sink);
+                assert_eq!((result, state), (Ok(()), 1));
+                if media.pending.is_none() {
+                    break;
+                }
+            }
+            assert!(
+                media.pending.is_none(),
+                "full-credit source retained its successor"
+            );
+            if let (Some(proof), Some(prior), Some(wire), Some(emitted)) =
+                (proof, prior, media.wire_end, media.emitted_end)
+                && wire - emitted > skew
+            {
+                assert_eq!(wire - emitted - skew, u64::from(proof.count));
+                assert_eq!((capture.resets, capture.gaps), (resets, gaps));
+                let next = capture.audio.last().unwrap();
+                assert!(next.original && next.audible);
+                assert_eq!(next.start, prior.start + prior.frames as u64);
+                assert_eq!(emitted, next.start + next.frames as u64);
+                return;
+            }
+        }
+        panic!(
+            "expected an admitted successor after a measured native adaptive cut: {cut_observation:?}, wire {:?}, host {:?}, resets {}, gap frames {}",
+            media.wire_end, media.emitted_end, capture.resets, capture.gaps
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn sip_duplicate_and_late_rtp_cannot_refresh_source_receipts() {
         async fn poll_until(media: &mut Media, now: u64, ready: impl Fn(&Media) -> bool) {
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -1590,6 +2008,91 @@ mod progress_tests {
         );
         assert_eq!(media.emitted_end, Some(start + 320));
         assert_eq!((capture.gaps, capture.resets), (0, 1));
+
+        let epoch = next.epoch;
+
+        // The released jitter owner resynchronizes on its next admission after
+        // more than twenty unsuccessful gets. Keep the SIP credit cursor live.
+        // Allow the native delay insertion before loss; a fixed ceiling resets the timeline.
+        media.set_delays([40, 40, 500]).unwrap();
+        let mut misses = 0;
+        let mut missing_span = media.observe().unwrap().jitter.missing_span;
+        for _ in 0..64 {
+            sink.reference_now_ns += 20_000_000;
+            let (status, state, _) = read_source(&mut media, 0, &sink);
+            assert_eq!((status, state), (Ok(()), 1));
+            let observed = media.observe().unwrap().jitter.missing_span;
+            if observed > missing_span {
+                misses += 1;
+                missing_span = observed;
+                if misses == 21 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(misses, 21);
+        assert_eq!(media.observe().unwrap().jitter.limit_resets, 0);
+        let credited = media.wire_end.unwrap();
+        assert_eq!(media.emitted_end, Some(credited));
+        let offers = (capture.audio.len(), capture.gaps, capture.resets);
+
+        // A late original arrives two packets behind the already credited
+        // cursor. It starts the new jitter timeline on this same socket/SSRC.
+        let delayed = credited - 320;
+        assert!(media.receipt(delayed).is_none());
+        send(3, delayed as u32);
+        poll_until(&mut media, sink.reference_now_ns, |m| {
+            m.receipt(delayed).is_some()
+        })
+        .await;
+        assert_eq!(media.observe().unwrap().jitter.queued_packets, 1);
+        sink.reference_now_ns += 40_000_000;
+        assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 0));
+        let after_packet = media.observe().unwrap().jitter;
+        assert_eq!(
+            (after_packet.queued_packets, after_packet.missing_span),
+            (0, missing_span)
+        );
+
+        // Its missing successor is also wholly inside the credited interval.
+        sink.reference_now_ns += 20_000_000;
+        assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 0));
+        let newly_missing = media.observe().unwrap().jitter.missing_span - missing_span;
+        assert!((1..=160).contains(&newly_missing));
+        assert_eq!(
+            (media.wire_end, media.emitted_end),
+            (Some(credited), Some(credited))
+        );
+        assert_eq!((capture.audio.len(), capture.gaps, capture.resets), offers);
+
+        send(4, credited as u32);
+        poll_until(&mut media, sink.reference_now_ns, |m| {
+            m.receipt(credited).is_some()
+        })
+        .await;
+        let born = media.receipt(credited).unwrap().born;
+        for _ in 0..4 {
+            sink.reference_now_ns += 20_000_000;
+            let (status, state, _) = read_source(&mut media, 0, &sink);
+            assert_eq!((status, state), (Ok(()), 1));
+            if capture.audio.len() > offers.0 {
+                break;
+            }
+        }
+        let resumed = capture.audio.last().unwrap();
+        assert!(resumed.original && resumed.audible);
+        assert_eq!(
+            (resumed.start, resumed.frames, resumed.born, resumed.epoch),
+            (credited, 160, born, epoch)
+        );
+        assert_eq!(
+            (capture.audio.len(), capture.gaps, capture.resets),
+            (offers.0 + 1, offers.1, offers.2)
+        );
+        assert_eq!(
+            (media.wire_end, media.emitted_end),
+            (Some(credited + 160), Some(credited + 160))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1699,6 +2202,28 @@ mod progress_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn sip_skipped_prefix_and_missing_packet_retire_concealment_until_original_audio() {
+        check_after_native_skip(Successor::Missing).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_packet_spanning_a_native_cut_credits_only_its_audible_suffix() {
+        check_after_native_skip(Successor::Spanning).await;
+        check_after_native_skip(Successor::InspectSpanning).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_real_loss_beyond_a_native_cut_remains_a_counted_gap() {
+        check_after_native_skip(Successor::AfterLoss).await;
+    }
+
+    enum Successor {
+        Missing,
+        Spanning,
+        InspectSpanning,
+        AfterLoss,
+    }
+
+    async fn check_after_native_skip(successor: Successor) {
         let catalog = super::super::codec::load_catalog().unwrap();
         let path = std::env::var_os("RPTADV_JITTER_TEST_PROVIDER")
             .unwrap_or_else(|| "librptadv_jitter_adapter.so.1".into());
@@ -1777,6 +2302,115 @@ mod progress_tests {
         };
         assert_eq!(capture.gaps, 0);
         assert_eq!(media.last_birth, Some(previous.born));
+
+        if matches!(successor, Successor::AfterLoss) {
+            let start = previous.start + previous.frames as u64;
+            let witness = media
+                .adaptation_witness
+                .expect("completed native source cut");
+            assert_eq!((witness.start, u64::from(witness.count)), (start, skipped));
+            // One lost packet covers the skipped interval plus 5 ms. The next
+            // real packet starts 40 samples beyond the native playout cursor.
+            let gap = skipped + 40;
+            let next_start = start + gap;
+            let offers = capture.audio.len();
+            admit(&mut media, &peer, sequence + 2, next_start as u32, now).await;
+            let born = media.receipt(next_start).unwrap().born;
+            now += 30_000_000;
+            assert_eq!(read(&mut media, now), 1);
+            assert_eq!(u64::from(capture.gaps), gap);
+            assert_eq!((capture.audio.len(), capture.resets), (offers, 2));
+            assert_eq!(media.last_birth, None);
+            let Some(Pending::Audio {
+                decode: Some((bytes, _)),
+                count,
+                ..
+            }) = media.pending
+            else {
+                panic!("the successor must remain pending after its gap is credited");
+            };
+            assert!(!media.can_bridge_audio(bytes, count as u32));
+            assert_eq!(
+                (media.wire_end, media.emitted_end),
+                (Some(next_start), Some(next_start))
+            );
+            assert_eq!(read(&mut media, now), 1);
+            let next = capture.audio.last().unwrap();
+            assert!(next.original && next.audible);
+            assert_eq!(
+                (next.start, next.frames, next.born, next.epoch),
+                (next_start, 240, born, previous.epoch)
+            );
+            assert_eq!(capture.audio.len(), offers + 1);
+            assert_eq!((u64::from(capture.gaps), capture.resets), (gap, 2));
+            let status = media.observe().unwrap();
+            assert_eq!((status.native_plc_frames, status.fallback_frames), (0, 0));
+            return;
+        }
+
+        if matches!(successor, Successor::Spanning | Successor::InspectSpanning) {
+            let start = previous.start + previous.frames as u64;
+            let witness = media
+                .adaptation_witness
+                .expect("completed native source cut");
+            assert_eq!((witness.start, u64::from(witness.count)), (start, skipped));
+            assert!(skipped < 240, "the admitted 30 ms packet must span the cut");
+            // The native cursor is already inside the next contiguous 30 ms packet.
+            // Offer the genuine suffix at its original birth on the continuous host clock.
+            let receipt = media.receipt(start).map(|r| r.born);
+            assert!(receipt.is_none());
+            assert!(!witness.proves_received_prefix(receipt, witness.count));
+            admit(&mut media, &peer, sequence + 1, start as u32, now).await;
+            let receipt = media.receipt(start).unwrap();
+            let born = receipt.born;
+            assert!(witness.proves_received_prefix(Some(born), witness.count));
+            if matches!(successor, Successor::InspectSpanning) {
+                let now = now + 30_000_000;
+                let quantum = media.packet_frames();
+                let witness = media
+                    .adaptation_witness
+                    .expect("accepted successor retains its cut");
+                let before = Counters::read(&media.jitter);
+                let decision = media.jitter.get(now, quantum, &mut media.packet).unwrap();
+                assert!(witness.survives_read(before, || Counters::read(&media.jitter)));
+                assert_eq!(decision.kind, Kind::Packet);
+                assert_eq!(
+                    (decision.timestamp, decision.span, decision.length),
+                    (start, 240, 240)
+                );
+                assert_eq!(decision.start_offset, -(skipped as i32));
+                assert!(media.can_bridge_cut(Some(witness), &decision));
+                // Keep the actual wire data and cut, and substitute the local
+                // 20 ms quantum for the independently reported source extent.
+                assert_eq!(quantum, 160);
+                let mismatched = Decision {
+                    span: quantum,
+                    ..decision
+                };
+                assert!(!media.can_bridge_cut(Some(witness), &mismatched));
+                media.jitter.advance(now, 0).unwrap();
+                return;
+            }
+            // PCMU uses one byte per sample. The peer sent 30 ms; the local
+            // 20 ms output quantum cannot stand in for its received frame count.
+            let frames = receipt.frames.get();
+            let bytes = frames as usize;
+            assert!(media.can_bridge_audio(bytes, frames));
+            assert!(!media.can_bridge_audio(bytes, media.packet_frames()));
+            assert_eq!(read(&mut media, now + 30_000_000), 1);
+            let next = capture.audio.last().unwrap();
+            assert!(next.original && next.audible);
+            assert_eq!(
+                (next.start, next.frames, next.born, next.epoch),
+                (start, 240 - skipped as usize, born, previous.epoch)
+            );
+            assert_eq!(media.wire_end, Some(start + 240));
+            assert_eq!(media.emitted_end, Some(start + 240 - skipped));
+            assert_eq!((capture.gaps, capture.resets), (0, 1));
+            let status = media.observe().unwrap();
+            assert_eq!((status.native_plc_frames, status.fallback_frames), (0, 0));
+            return;
+        }
 
         // Withhold the next RTP packet. Native jitter has advanced past the
         // last credited original; its miss and the skipped prefix form one gap.
@@ -1872,6 +2506,50 @@ mod progress_tests {
         assert_eq!(capture.gaps, [(960, 160), (960, 160), (1000, 120)]);
         assert_eq!(capture.audio_offers, 0);
         assert!(media.loss.is_none());
+
+        unsafe extern "C" fn counted_gap(
+            context: *mut std::ffi::c_void,
+            _: u64,
+            frames: u32,
+        ) -> u32 {
+            let capture = unsafe { &mut *context.cast::<SourceCapture>() };
+            capture.gaps += frames;
+            if capture.overcredit {
+                frames + 1
+            } else {
+                frames.min(capture.credit as u32)
+            }
+        }
+
+        // The next partial iLBC gap is offered through the normal source boundary.
+        // Keep the exact accepted prefix if the consumer overcredits the retry.
+        media.pending = Some(Pending::Gap {
+            start: 1120,
+            count: 160,
+        });
+        let mut callback = SourceCapture {
+            credit: 40,
+            ..Default::default()
+        };
+        let mut sink = callback.sink();
+        sink.gap = Some(counted_gap);
+        assert_eq!(read_source(&mut media, 0, &sink), (Ok(()), 1, 2));
+        assert_eq!(
+            (media.wire_end, media.emitted_end),
+            (Some(1160), Some(1160))
+        );
+        callback.overcredit = true;
+        let terminal = (Err(MediaError::SourceContract), 3, 0);
+        assert_eq!(read_source(&mut media, 0, &sink), terminal);
+        callback.overcredit = false;
+        assert_eq!(read_source(&mut media, 0, &sink), terminal);
+        assert_eq!(
+            (media.wire_end, media.emitted_end),
+            (Some(1160), Some(1160))
+        );
+        assert_eq!(callback.gaps, 160 + 120);
+        assert!(callback.audio.is_empty());
+        assert_eq!((media.fallback_frames, media.native_plc_frames), (320, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2132,6 +2810,11 @@ mod progress_tests {
                 .unwrap();
             let progress = crate::progress::Progress::default();
             progress.observe(true, false, 0);
+            assert_eq!(
+                media.read_progress_at(&progress, 0),
+                Err(MediaError::SourceContract)
+            );
+            assert!(media.host_epoch.is_none());
             let mut input = [0x99u8; 172];
             input[..2].copy_from_slice(&[0x80, 0]);
             input[8..12].copy_from_slice(&74u32.to_be_bytes());
@@ -2290,12 +2973,27 @@ mod progress_tests {
         assert_eq!((media.pcm_rate(), media.packet_frames()), (16_000, 320));
         assert_eq!(media.packet_bytes(), 160);
 
-        // The host starts a transmit epoch before handing PCM to the encoder.
-        media.reset().unwrap();
-        let mut packet = [0; 160];
+        let mut packet = [0x55; 160];
         // SAFETY: the codec result is a sized C record with integer fields.
         let mut encoded: abi::rptadv_codec_encode_result_v1 = unsafe { std::mem::zeroed() };
         encoded.struct_size = size_of::<abi::rptadv_codec_encode_result_v1>() as u32;
+        // A negotiated receive socket has no outbound epoch until the host starts it.
+        assert_eq!(
+            media.prepare(&[0.25; 320], &mut packet, 0, &mut encoded),
+            -1
+        );
+        assert_eq!((encoded.source_frames, encoded.encoded_bytes), (0, 0));
+        assert_eq!(packet, [0x55; 160]);
+        assert_eq!(
+            media.send(&packet, 160, media.elapsed_ms() + 200),
+            Err(MediaError::Retired)
+        );
+        let mut datagram = [0; 256];
+        assert!(
+            matches!(peer.try_recv_from(&mut datagram), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+
+        media.reset().unwrap();
         assert_eq!(media.prepare(&[0.25; 320], &mut packet, 0, &mut encoded), 0);
         let expired = media.elapsed_ms();
         assert_eq!(media.send(&packet, 180, expired).unwrap(), 2);

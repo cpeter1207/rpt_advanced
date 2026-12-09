@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use rptadv_codec_client::Decoder;
-use rptadv_codec_client::{CodecCatalog, Error, ProfileId, ProviderSelection, Status};
-pub use rptadv_codec_client::{DecodeError, DecodeSpan, Encoder, PacketInfo};
+use rptadv_codec_client::{CodecCatalog, Error, ProfileId, ProviderSelection};
+pub use rptadv_codec_client::{DecodeError, DecodeSpan, Encoder, PacketInfo, Status};
 
 /// Opus RTP and this provider's normalized PCM use the same 48 kHz clock.
 pub const CLOCK_HZ: u32 = 48_000;
@@ -32,12 +32,21 @@ impl OpusProvider {
             path: path.to_owned(),
             profiles: vec![ProfileId::Opus],
         }])?;
+        let (mode, encoder_bytes) = Self::selection(catalog.profile(ProfileId::Opus))?;
+        Ok(Self {
+            catalog,
+            mode,
+            encoder_bytes,
+        })
+    }
+
+    fn selection(profile: Option<&rptadv_codec_client::Profile>) -> Result<(u32, usize), Error> {
         let mismatch = || Error {
             status: Status::Unsupported,
             required_capacity: 0,
             operation: "Opus media profile",
         };
-        let profile = catalog.profile(ProfileId::Opus).ok_or_else(mismatch)?;
+        let profile = profile.ok_or_else(mismatch)?;
         if profile.sample_rate_hz != CLOCK_HZ
             || profile.maximum_frame_samples < RECEIVE_FRAMES as u32
         {
@@ -49,12 +58,7 @@ impl OpusProvider {
             .find(|mode| mode.frame_samples == PACKET_FRAMES && mode.frame_bytes == 0)
             .ok_or_else(mismatch)?
             .id;
-        let encoder_bytes = profile.maximum_frame_bytes as usize;
-        Ok(Self {
-            catalog,
-            mode,
-            encoder_bytes,
-        })
+        Ok((mode, profile.maximum_frame_bytes as usize))
     }
 
     /// Caller allocation for the selected outgoing encoded packet.
@@ -87,21 +91,8 @@ impl OpusProvider {
             PACKET_FRAMES,
             maximum_packet_bytes,
         )?;
-        let provenance = match decoder.require_provenance() {
-            Ok(()) => true,
-            Err(error) if error.status == Status::Unsupported => false,
-            Err(error) => {
-                return Err(Error {
-                    status: error.status,
-                    required_capacity: error.required_pcm_capacity,
-                    operation: "Opus decode provenance",
-                });
-            }
-        };
-        Ok(OpusDecoder {
-            decoder,
-            provenance,
-        })
+        let capability = decoder.require_provenance();
+        OpusDecoder::with_capability(decoder, capability)
     }
 }
 
@@ -119,7 +110,53 @@ pub struct OpusDecode {
     pub span_count: Option<usize>,
 }
 
+impl OpusDecode {
+    fn from_packet(
+        inspected_frames: u32,
+        decode: impl FnOnce() -> Result<Self, DecodeError>,
+    ) -> Result<Self, DecodeError> {
+        let expected = inspected_frames as usize;
+        if !(1..=RECEIVE_FRAMES).contains(&expected) {
+            return Err(DecodeError {
+                status: Status::Malformed,
+                required_pcm_capacity: 0,
+                required_span_capacity: 0,
+            });
+        }
+        let completed = decode()?;
+        if completed.frames != expected {
+            return Err(DecodeError {
+                status: Status::Failed,
+                required_pcm_capacity: expected,
+                required_span_capacity: 0,
+            });
+        }
+        Ok(completed)
+    }
+}
+
 impl OpusDecoder {
+    fn with_capability(
+        decoder: Decoder,
+        capability: Result<(), DecodeError>,
+    ) -> Result<Self, Error> {
+        let provenance = match capability {
+            Ok(()) => true,
+            Err(error) if error.status == Status::Unsupported => false,
+            Err(error) => {
+                return Err(Error {
+                    status: error.status,
+                    required_capacity: error.required_pcm_capacity,
+                    operation: "Opus decode provenance",
+                });
+            }
+        };
+        Ok(Self {
+            decoder,
+            provenance,
+        })
+    }
+
     /// Whether this exact checked provider can attest decoded sample origin.
     pub fn supports_provenance(&self) -> bool {
         self.provenance
@@ -143,36 +180,23 @@ impl OpusDecoder {
             required_pcm_capacity: error.required_capacity,
             required_span_capacity: 0,
         })?;
-        let expected = shape.frames as usize;
-        if expected == 0 || expected > RECEIVE_FRAMES {
-            return Err(DecodeError {
-                status: Status::Malformed,
-                required_pcm_capacity: 0,
-                required_span_capacity: 0,
-            });
-        }
-        let (frames, span_count) = if self.provenance {
-            let decoded = self.decoder.decode_with_provenance(packet, pcm, spans)?;
-            (decoded.frames, Some(decoded.span_count))
-        } else {
-            let frames = self
-                .decoder
-                .decode(packet, pcm)
-                .map_err(|error| DecodeError {
-                    status: error.status,
-                    required_pcm_capacity: error.required_capacity,
-                    required_span_capacity: 0,
-                })?;
-            (frames, None)
-        };
-        if frames != expected {
-            return Err(DecodeError {
-                status: Status::Failed,
-                required_pcm_capacity: expected,
-                required_span_capacity: 0,
-            });
-        }
-        Ok(OpusDecode { frames, span_count })
+        OpusDecode::from_packet(shape.frames, || {
+            let (frames, span_count) = if self.provenance {
+                let decoded = self.decoder.decode_with_provenance(packet, pcm, spans)?;
+                (decoded.frames, Some(decoded.span_count))
+            } else {
+                let frames = self
+                    .decoder
+                    .decode(packet, pcm)
+                    .map_err(|error| DecodeError {
+                        status: error.status,
+                        required_pcm_capacity: error.required_capacity,
+                        required_span_capacity: 0,
+                    })?;
+                (frames, None)
+            };
+            Ok(OpusDecode { frames, span_count })
+        })
     }
 
     /// Request native PLC for a known missing duration, with known provenance.
@@ -226,6 +250,51 @@ mod tests {
             OpusProvider::load()
         }
         .unwrap();
+        // Apply the same selection to a catalog advertising a different media contract.
+        let profile = provider.catalog.profile(ProfileId::Opus).unwrap();
+        assert_eq!(
+            OpusProvider::selection(Some(profile)).unwrap(),
+            (provider.mode, provider.encoder_bytes())
+        );
+        let mut alternate = profile.clone();
+        let mut short_mode = alternate.modes[0].clone();
+        short_mode.frame_samples = PACKET_FRAMES / 2;
+        alternate.modes.insert(0, short_mode);
+        assert_eq!(
+            OpusProvider::selection(Some(&alternate)).unwrap().0,
+            provider.mode
+        );
+        alternate.sample_rate_hz = 16_000;
+        assert_eq!(
+            OpusProvider::selection(Some(&alternate))
+                .unwrap_err()
+                .status,
+            Status::Unsupported
+        );
+        alternate.sample_rate_hz = CLOCK_HZ;
+        alternate.maximum_frame_samples = PACKET_FRAMES;
+        assert_eq!(
+            OpusProvider::selection(Some(&alternate))
+                .unwrap_err()
+                .status,
+            Status::Unsupported
+        );
+        alternate.maximum_frame_samples = profile.maximum_frame_samples;
+        for mode in &mut alternate.modes {
+            if mode.frame_samples == PACKET_FRAMES {
+                mode.frame_bytes = 32;
+            }
+        }
+        assert_eq!(
+            OpusProvider::selection(Some(&alternate))
+                .unwrap_err()
+                .status,
+            Status::Unsupported
+        );
+        assert_eq!(
+            OpusProvider::selection(None).unwrap_err().status,
+            Status::Unsupported
+        );
         let mut encoder = provider.encoder().unwrap();
         let mut decoder = provider.decoder(provider.encoder_bytes()).unwrap();
         let mut encoded = vec![0_u8; provider.encoder_bytes()];
@@ -240,6 +309,77 @@ mod tests {
         let packet = &encoded[..frame.encoded_bytes];
         assert_eq!(decoder.inspect(packet).unwrap().frames, PACKET_FRAMES);
 
+        assert!(matches!(
+            provider.decoder(provider.encoder_bytes() - 1),
+            Err(Error {
+                status: Status::Malformed,
+                ..
+            })
+        ));
+        let open = || {
+            provider
+                .catalog
+                .decoder(
+                    ProfileId::Opus,
+                    provider.mode,
+                    PACKET_FRAMES,
+                    provider.encoder_bytes(),
+                )
+                .unwrap()
+        };
+        let unsupported = DecodeError {
+            status: Status::Unsupported,
+            required_pcm_capacity: 0,
+            required_span_capacity: 0,
+        };
+        let mut legacy = OpusDecoder::with_capability(open(), Err(unsupported)).unwrap();
+        assert!(!legacy.supports_provenance());
+        for count in [0, RECEIVE_FRAMES as u32 + 1] {
+            let rejected = OpusDecode::from_packet(count, || {
+                panic!("invalid inspection must not advance decoder state")
+            })
+            .err()
+            .unwrap();
+            assert_eq!(rejected.status, Status::Malformed);
+            assert_eq!(
+                (
+                    rejected.required_pcm_capacity,
+                    rejected.required_span_capacity
+                ),
+                (0, 0)
+            );
+        }
+        let mut legacy_pcm = [0.0; PACKET_FRAMES as usize];
+        let short = legacy
+            .decode(packet, &mut legacy_pcm[..1], &mut [])
+            .err()
+            .unwrap();
+        assert_eq!(short.status, Status::OutputFull);
+        assert_eq!(short.required_pcm_capacity, PACKET_FRAMES as usize);
+        assert_eq!(short.required_span_capacity, 0);
+        let played = legacy.decode(packet, &mut legacy_pcm, &mut []).unwrap();
+        assert_eq!(played.frames, PACKET_FRAMES as usize);
+        assert_eq!(played.span_count, None);
+        // Pair a real completion with a distinct, individually valid Opus inspection.
+        let other = decoder.inspect(&[0xf0, 0xff, 0xfe]).unwrap();
+        assert_ne!(other.frames as usize, played.frames);
+        let mismatch = OpusDecode::from_packet(other.frames, || Ok(played))
+            .err()
+            .unwrap();
+        assert_eq!(mismatch.status, Status::Failed);
+        assert_eq!(mismatch.required_pcm_capacity, other.frames as usize);
+        assert_eq!(mismatch.required_span_capacity, 0);
+        assert!(legacy_pcm.iter().any(|x| x.abs() > 0.0001));
+        let failed = DecodeError {
+            status: Status::Failed,
+            required_pcm_capacity: 37,
+            required_span_capacity: 0,
+        };
+        let error = OpusDecoder::with_capability(open(), Err(failed))
+            .err()
+            .unwrap();
+        assert_eq!(error.status, Status::Failed);
+        assert_eq!(error.required_capacity, 37);
         let mut pcm = vec![0.0; RECEIVE_FRAMES];
         let mut origins = [DecodeSpan::default(); 48];
         assert!(matches!(
@@ -277,6 +417,41 @@ mod tests {
                 .iter()
                 .any(|value| value.abs() > 0.0001)
         );
+
+        // Libopus can legally pad the same coding unit past the selected wire budget.
+        // SAFETY: The released codec already depends on libopus and this public
+        // API receives a writable slice spanning both supplied byte counts.
+        let libopus = unsafe { libloading::Library::new("libopus.so.0") }.unwrap();
+        let pad = unsafe {
+            libopus.get::<unsafe extern "C" fn(*mut u8, i32, i32) -> i32>(b"opus_packet_pad\0")
+        }
+        .unwrap();
+        let mut padded = vec![0; provider.encoder_bytes() + 1];
+        padded[..packet.len()].copy_from_slice(packet);
+        assert_eq!(
+            unsafe {
+                pad(
+                    padded.as_mut_ptr(),
+                    i32::try_from(packet.len()).unwrap(),
+                    i32::try_from(padded.len()).unwrap(),
+                )
+            },
+            0
+        );
+        pcm.fill(0.25);
+        assert!(matches!(
+            decoder.decode(&padded, &mut pcm, &mut origins),
+            Err(DecodeError {
+                status: Status::Malformed,
+                required_pcm_capacity: 0,
+                required_span_capacity: 0,
+            })
+        ));
+        assert!(pcm.iter().all(|sample| *sample == 0.25));
+        let mut larger = provider.decoder(padded.len()).unwrap();
+        assert_eq!(larger.inspect(&padded).unwrap().frames, PACKET_FRAMES);
+        let decoded = larger.decode(&padded, &mut pcm, &mut origins).unwrap();
+        assert_eq!(decoded.frames, PACKET_FRAMES as usize);
 
         // A shorter Opus packet still has the same RTP clock and uses its
         // inspected duration. This is a 10 ms fullband silence packet.

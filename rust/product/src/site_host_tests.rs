@@ -259,7 +259,7 @@ fn reset_alarm_notice_uses_the_originating_macro_deadline() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for (delay_ms, expired) in [(100, false), (101, true)] {
+    for (dispatch_delay, notice_delay) in [(0, 100), (0, 101), (101, 0)] {
         let mut contact = door();
         contact.3["timing"] = json!({"debounce_ms":0});
         let mut host = bank_host_with(
@@ -319,8 +319,23 @@ fn reset_alarm_notice_uses_the_originating_macro_deadline() {
             .equipment_macro(LOCAL, "reset", None, now)
             .unwrap();
         let (effect, receipt) = host.runtime.advance_commands(LOCAL, now).unwrap().unwrap();
-        host.immediate(LOCAL, effect, now).unwrap();
-        receipt.settle(true);
+        now.now_ms += dispatch_delay;
+        let delivered = host.immediate(LOCAL, effect, now);
+        receipt.settle(delivered.is_ok());
+        if dispatch_delay > 100 {
+            assert_eq!(delivered, Err(RuntimeError::Rejected));
+            let status = host.status_text(LOCAL).unwrap();
+            assert!(
+                status
+                    .lines()
+                    .any(|line| line.contains("alarm open active=true")
+                        && line.contains("reset-ready=true")),
+                "{status}"
+            );
+            assert!(host.fixture_stop(now.now_ms));
+            continue;
+        }
+        delivered.unwrap();
         assert!(host.runtime.advance_commands(LOCAL, now).unwrap().is_none());
         assert!(
             !host
@@ -333,7 +348,8 @@ fn reset_alarm_notice_uses_the_originating_macro_deadline() {
                 .active
         );
 
-        now.now_ms += delay_ms;
+        now.now_ms += notice_delay;
+        let expired = notice_delay > 100;
         host.advance_sites(now);
         assert_eq!(
             host.status_text(LOCAL)
@@ -430,6 +446,91 @@ fn site_commands_preserve_protection_and_reject_during_owner_handoff() {
 }
 
 #[test]
+fn a_delayed_rf_output_command_requires_a_current_operator_grant() {
+    use crate::host::tests::commands::at;
+    use rpt_advanced_core::{
+        runtime::dtmf::{DigitEvent, DigitOutcome},
+        site::{OutputRequest, SiteCommand},
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let rows = [(
+        LOCAL,
+        Kind::Command,
+        "",
+        json!({"mappings":{"relay_off":{
+            "command":"AB","action":"set_output","name":"relay","state":"off","protected":true
+        }}}),
+    )];
+    let mut host = bank_host_with(&rows, false, 500);
+    let relay = |host: &mut Host, now| {
+        host.runtime
+            .node(LOCAL)
+            .unwrap()
+            .site()
+            .snapshot(now)
+            .outputs["relay"]
+    };
+    // The native bank has acknowledged startup. Publish its availability to the
+    // logical controller before attempting either receiver command.
+    host.advance_sites(at(2));
+    assert!(!relay(&mut host, 2).fault);
+    let hash =
+        "$argon2id$v=19$m=1024,t=2,p=1$Zml4dHVyZTE$B1VnpG+RsPUNLprBqRc964o5W2vBdnP8VyhbqpcwHyE";
+    host.runtime
+        .node(LOCAL)
+        .unwrap()
+        .links()
+        .configure_admin(hash, hash, 100);
+    let command = |host: &mut Host, digits: &str, now_ms| {
+        let Some(DigitOutcome::Mapped(input)) = digits.chars().find_map(|digit| {
+            host.runtime
+                .digit(LOCAL, DigitEvent::Digit { digit, now_ms })
+        }) else {
+            panic!("expected a complete local receiver command");
+        };
+        host.runtime
+            .dispatch_mapping(LOCAL, input, at(now_ms))
+            .unwrap()
+    };
+
+    command(&mut host, "*8001234#", 10);
+    let stale = command(&mut host, "AB#", 11);
+    let LinkEffect::SiteCommand(
+        SiteCommand::Output {
+            name,
+            request: OutputRequest::Off,
+        },
+        permit,
+    ) = &stale
+    else {
+        panic!("expected a protected relay-off command");
+    };
+    assert_eq!(name, "relay");
+    assert!(permit.current(Some(11)));
+    assert!(!permit.current(Some(110)));
+    assert_eq!(
+        host.immediate(LOCAL, stale, at(110)),
+        Err(RuntimeError::Rejected)
+    );
+    host.advance_sites(at(110));
+    let unchanged = relay(&mut host, 110);
+    assert!(unchanged.requested_on && !unchanged.fault);
+    assert_eq!(BANK.lock().unwrap().high, 0x40);
+
+    command(&mut host, "*8001234#", 111);
+    let current = command(&mut host, "AB#", 112);
+    assert!(matches!(&current, LinkEffect::SiteCommand(_, permit) if permit.current(Some(112))));
+    host.immediate(LOCAL, current, at(112)).unwrap();
+    host.poll_sites(112);
+    assert!(!relay(&mut host, 112).requested_on);
+    assert_eq!(BANK.lock().unwrap().high, 0);
+    assert!(host.fixture_stop(113));
+}
+
+#[test]
 fn site_host_status_separates_requested_submitted_and_unavailable_readback() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -469,6 +570,20 @@ fn site_host_status_separates_requested_submitted_and_unavailable_readback() {
     assert!(text.contains("output relay requested-on=true"), "{text}");
     assert!(text.contains("submitted=Some((1.0,"), "{text}");
     assert!(text.contains("readback=unavailable"), "{text}");
+    #[cfg(target_os = "linux")]
+    {
+        let snapshot = host.runtime.site_controller(LOCAL).unwrap().snapshot(6000);
+        assert_eq!(
+            Host::equipment_observation(Kind::Output, "relay", &snapshot, || None).unwrap()["requested_on"],
+            true
+        );
+        assert!(
+            Host::equipment_observation(Kind::Device, "relay", &snapshot, || {
+                panic!("a device resource cannot request an output observation")
+            })
+            .is_none()
+        );
+    }
     for now in 6000..6008 {
         if host.stop(now) {
             break;
@@ -514,9 +629,27 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
             ),
             (
                 station::SITE,
+                Kind::Alarm,
+                "bypass",
+                json!({"enabled":true,"source":"door","condition":"inactive"}),
+            ),
+            (
+                LOCAL,
+                Kind::Alarm,
+                "bypass",
+                json!({"condition":"unavailable"}),
+            ),
+            (
+                station::SITE,
                 Kind::Fan,
                 "cooling",
                 json!({"enabled":true,"output":"relay","mode":"ptt"}),
+            ),
+            (
+                station::SITE,
+                Kind::Fan,
+                "standby-cooling",
+                json!({"enabled":false,"output":"relay"}),
             ),
         ],
     );
@@ -534,6 +667,18 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
     let relay = binding(site, Kind::Output, "relay");
     let alarm = binding(site, Kind::Alarm, "open");
     let fan = binding(site, Kind::Fan, "cooling");
+    let disabled_fan = binding(site, Kind::Fan, "standby-cooling");
+    let site_bypass = binding(site, Kind::Alarm, "bypass");
+    let port_bypass = binding(allowed, Kind::Alarm, "bypass");
+    for scope in [allowed, denied] {
+        let key = (Kind::Fan, PortKey::new("standby-cooling"));
+        assert_eq!(
+            config.runtime().scopes[&scope].equipment.effective[&key]
+                .0
+                .id,
+            disabled_fan
+        );
+    }
     let mut host = bank_host_with_publish(config, bank_publish);
     let owners = BTreeMap::from(
         [LOCAL, SECOND_LOCAL]
@@ -604,6 +749,48 @@ fn shared_site_status_preserves_input_permissions_polarity_and_actuator_owner() 
     ] {
         assert!(text.contains(observation), "{observation}: {text}");
     }
+    assert!(!text.contains("fan standby-cooling"), "{text}");
+    for scope in [site, allowed, denied] {
+        assert!(!status.resources.contains_key(&(scope, disabled_fan)));
+    }
+    assert_eq!(status.resources[&(site, site_bypass)]["active"], true);
+    assert_eq!(status.resources[&(allowed, port_bypass)]["active"], false);
+    assert_eq!(status.resources[&(denied, site_bypass)]["active"], true);
+    assert!(!status.resources.contains_key(&(allowed, site_bypass)));
+
+    let next = RuntimeClock {
+        now_ms: 13,
+        ..clock()
+    };
+    host.site_command(
+        station::SITE,
+        SiteCommand::AlarmAcknowledge("bypass".into()),
+        next,
+    )
+    .unwrap();
+    let updated = host.live_domain(&owners, next).unwrap();
+    assert_eq!(
+        updated.resources[&(site, site_bypass)]["acknowledged"],
+        true
+    );
+    assert_eq!(
+        updated.resources[&(denied, site_bypass)]["acknowledged"],
+        true
+    );
+    assert_eq!(
+        updated.resources[&(allowed, port_bypass)]["acknowledged"],
+        false
+    );
+    let inherited = host.status_text(SECOND_LOCAL).unwrap();
+    assert!(
+        inherited.contains("alarm bypass active=true acknowledged=true"),
+        "{inherited}"
+    );
+    let overridden = host.status_text(LOCAL).unwrap();
+    assert!(
+        overridden.contains("alarm bypass active=false acknowledged=false"),
+        "{overridden}"
+    );
     assert!(host.fixture_stop(20));
 }
 
@@ -717,10 +904,22 @@ fn a_denied_port_cannot_change_the_shared_outputs_last_successful_value() {
     host.poll_sites(10);
     let writes = BANK.lock().unwrap().writes.clone();
     assert_eq!(BANK.lock().unwrap().high, 0x40);
-    assert_eq!(
-        host.site_command(SECOND_LOCAL, output(OutputRequest::Off), tick(12)),
-        Err(SiteError::Unavailable)
+    let unknown = "ddddddbf-0000-44b0-836a-1ca346d66290";
+    assert!(
+        host.runtime
+            .modular_configuration()
+            .unwrap()
+            .registry
+            .by_id(unknown.parse().unwrap())
+            .is_none()
     );
+    for caller in [SECOND_LOCAL, "unresolved-port", unknown] {
+        assert_eq!(
+            host.site_command(caller, output(OutputRequest::Off), tick(12)),
+            Err(SiteError::Unavailable),
+            "{caller}"
+        );
+    }
     host.poll_sites(13);
     host.poll_sites(14);
     assert_eq!(BANK.lock().unwrap().writes, writes);
@@ -740,6 +939,65 @@ fn a_denied_port_cannot_change_the_shared_outputs_last_successful_value() {
         status.resources[&(site, relay)]["submitted"]["level"],
         json!(1.0)
     );
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn an_allowed_fan_request_cannot_write_a_second_fans_restricted_output() {
+    use rpt_advanced_core::site::{SiteCommand, SiteError};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut interface = bridge_interface("3-1");
+    interface["gpio"]["pins"]["8"] = json!("out0");
+    let (_, _, _, mut restricted) = pin(Kind::Output, "restricted-relay", 7);
+    restricted["startup_state"] = json!("on");
+    restricted["deny_ports"] = json!(["1000"]);
+    let (_, _, _, allowed) = pin(Kind::Output, "allowed-relay", 8);
+    let config = station::prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (LOCAL, Kind::Interface, "", interface),
+            (station::SITE, Kind::Output, "restricted-relay", restricted),
+            (station::SITE, Kind::Output, "allowed-relay", allowed),
+            (
+                station::SITE,
+                Kind::Fan,
+                "restricted-fan",
+                json!({"enabled":true,"mode":"ptt","output":"restricted-relay"}),
+            ),
+            (
+                station::SITE,
+                Kind::Fan,
+                "allowed-fan",
+                json!({"enabled":true,"mode":"ptt","output":"allowed-relay"}),
+            ),
+        ],
+    );
+    let mut host = bank_host_with_publish(config, bank_publish);
+    let before = BANK.lock().unwrap().writes.len();
+    // The first command evaluates both site fans. This port can operate only one output.
+    assert_eq!(
+        host.site_command(
+            LOCAL,
+            SiteCommand::Fan {
+                name: "allowed-fan".into(),
+                duty: Some(1.0),
+            },
+            clock(),
+        ),
+        Err(SiteError::Unavailable)
+    );
+    host.poll_sites(11);
+    host.poll_sites(12);
+    assert_eq!(BANK.lock().unwrap().writes[before..], [(0xc0, 0xc0)]);
+    let status = host.status_text(station::SITE).unwrap();
+    assert!(
+        status.contains("site-action restricted-fan fault=Unavailable"),
+        "{status}"
+    );
+    assert!(!status.contains("site-action allowed-fan"), "{status}");
     assert!(host.fixture_stop(20));
 }
 
@@ -878,6 +1136,7 @@ fn site_host_fan_reports_delivery_failure_and_recovery_only_for_its_node() {
         (None, 0, false),
         (Some(0.5), 0, true),
         (Some(1.0), 0x40, false),
+        (Some(0.5), 0x40, true),
     ] {
         let applied = host.site_command(
             LOCAL,
@@ -912,12 +1171,36 @@ fn site_host_fan_reports_delivery_failure_and_recovery_only_for_its_node() {
         );
         assert_eq!(BANK.lock().unwrap().high, expected);
     }
-    for now in 3..12 {
+
+    // Removing the faulted port releases its relay and leaves the other radio published.
+    let survivor = station::prepare(
+        &[(SECOND_LOCAL, "2000", json!({}))],
+        &[(SECOND_LOCAL, Kind::Interface, "", bridge_interface("3-2"))],
+    );
+    let next = RuntimeClock {
+        now_ms: 13,
+        ..clock()
+    };
+    host.fixture_reload(survivor, next).unwrap();
+    {
+        let bank = BANK.lock().unwrap();
+        assert_eq!((bank.mask, bank.high), (0, 0));
+    }
+
+    host.advance_sites(next);
+    assert_eq!(host.status_text(LOCAL), Err(RuntimeError::MissingNode));
+    let owner = host.handoff_owner(SECOND_LOCAL).unwrap();
+    let port = SECOND_LOCAL.parse().unwrap();
+    let status = host.live_domain(&[(port, owner)].into(), next).unwrap();
+    assert_eq!(status.ports.len(), 1);
+    assert!(status.ports.contains_key(&port));
+    assert!(status.resources.is_empty());
+    for now in 14..23 {
         if host.stop(now) {
             break;
         }
     }
-    assert!(host.fixture_stop(12));
+    assert!(host.fixture_stop(23));
 }
 
 #[test]
@@ -1465,6 +1748,77 @@ fn round_one_host_merges_cached_sensor_calibration_quality_and_original_time() {
 }
 
 #[test]
+fn a_port_keeps_sampling_its_radio_after_site_acquisition_is_disabled() {
+    use std::sync::atomic::Ordering;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let config = |enabled| {
+        let (_, _, _, mut shared) = door();
+        shared["enabled"] = json!(enabled);
+        bank_config(
+            &[
+                (station::SITE, Kind::Input, "door", shared.clone()),
+                (station::SITE, Kind::Sensor, "level", shared),
+                (
+                    LOCAL,
+                    Kind::Input,
+                    "door",
+                    json!({"enabled":true,"active_level":"low"}),
+                ),
+                (LOCAL, Kind::Sensor, "level", json!({"enabled":true})),
+            ],
+            false,
+            500,
+        )
+    };
+    let mut host = bank_host_with_publish(config(true), bank_publish);
+    let radio_counts = || {
+        (
+            crate::fixture::RADIO_OPENS.load(Ordering::Relaxed),
+            crate::fixture::RADIO_DROPS.load(Ordering::Relaxed),
+        )
+    };
+    let initial = radio_counts();
+    let tick = |now_ms| RuntimeClock { now_ms, ..clock() };
+    for (time, owner) in [(12, station::SITE), (24, LOCAL)] {
+        if owner == LOCAL {
+            host.fixture_reload(config(false), tick(20)).unwrap();
+            assert_eq!(radio_counts(), initial);
+        }
+        {
+            let mut bank = BANK.lock().unwrap();
+            bank.input_high = 0x80;
+            bank.observed_at_ms = time;
+        }
+        let physical = host.poll_sites(time);
+        assert_eq!(physical[owner].inputs["door"].observed_at_ms, Some(time));
+        assert_eq!(physical[owner].sensors["level"].observed_at_ms, Some(time));
+        let other = if owner == LOCAL { station::SITE } else { LOCAL };
+        assert!(
+            physical
+                .get(other)
+                .is_none_or(|view| view.inputs.is_empty() && view.sensors.is_empty())
+        );
+
+        host.advance_sites(tick(time));
+        let port = host.runtime.node(LOCAL).unwrap().site().snapshot(time);
+        let input = &port.inputs["door"];
+        assert_eq!(
+            (input.value, input.quality, input.observed_at_ms),
+            (Some(false), ReadingQuality::Valid, Some(time))
+        );
+        let sensor = &port.sensors["level"].current;
+        assert_eq!(
+            (sensor.value, sensor.quality, sensor.observed_at_ms),
+            (Some(1.0), ReadingQuality::Valid, Some(time))
+        );
+    }
+    assert!(host.fixture_stop(26));
+}
+
+#[test]
 fn one_contact_trip_queues_a_notice_for_each_port_alarm() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -1514,4 +1868,109 @@ fn one_contact_trip_queues_a_notice_for_each_port_alarm() {
         );
     }
     assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn site_only_adoption_distinguishes_a_disabled_relay_from_an_unknown_output() {
+    use rpt_advanced_core::{
+        config::resources::PortKey,
+        site::{OutputRequest, SiteCommand, SiteError},
+    };
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = Host::management_only(
+        media(),
+        services(),
+        Instant::now(),
+        rpt_advanced_core::runtime::Runtime::idle(),
+    )
+    .unwrap();
+    let initial = host.live_domain(&Default::default(), clock()).unwrap();
+    assert!(initial.ports.is_empty());
+    assert!(initial.resources.is_empty());
+    let turn_on = || SiteCommand::Output {
+        name: "relay".into(),
+        request: OutputRequest::On,
+    };
+    assert_eq!(
+        host.site_command(station::SITE, turn_on(), clock()),
+        Err(SiteError::UnknownName)
+    );
+
+    let config = station::prepare(
+        &[],
+        &[(
+            station::SITE,
+            Kind::Output,
+            "relay",
+            json!({"enabled":false}),
+        )],
+    );
+    let site = ResourceScope::Site(station::SITE.parse().unwrap());
+    let relay = config
+        .runtime()
+        .registry
+        .named_binding(site, Kind::Output, &PortKey::new("relay"))
+        .unwrap()
+        .id;
+    host.fixture_reload(config, clock()).unwrap();
+    assert_eq!(
+        host.site_command(station::SITE, turn_on(), clock()),
+        Err(SiteError::Unavailable)
+    );
+    let status = host.live_domain(&Default::default(), clock()).unwrap();
+    assert!(status.ports.is_empty());
+    let output = &status.resources[&(site, relay)];
+    assert_eq!(output["requested_on"], false);
+    assert_eq!(output["submission_quality"], "unavailable");
+    assert_eq!(output.get("submitted"), Some(&Value::Null));
+
+    let _hardware = crate::site::backends::endpoint::tests::physical_fixture();
+    let enabled = station::prepare(
+        &[],
+        &[(
+            station::SITE,
+            Kind::Output,
+            "relay",
+            json!({"enabled":true,"source":{"type":"gpiod","device":"/dev/gpiochip0","line":"7"}}),
+        )],
+    );
+    let relay = enabled
+        .runtime()
+        .registry
+        .named_binding(site, Kind::Output, &PortKey::new("relay"))
+        .unwrap()
+        .id;
+    let at = RuntimeClock {
+        now_ms: 31,
+        ..clock()
+    };
+    host.fixture_reload_with_site(
+        enabled,
+        at,
+        Some(crate::site::backends::endpoint::tests::backends()),
+    )
+    .unwrap();
+    let wait_for_output = |host: &mut Host, mut current: RuntimeClock, level: f64| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            host.advance_sites(current);
+            let view = host.live_domain(&Default::default(), current).unwrap();
+            let output = &view.resources[&(site, relay)];
+            if output["submitted"]["level"].as_f64() == Some(level) {
+                break (current, output.clone());
+            }
+            assert!(Instant::now() < deadline, "shared output did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            current.now_ms += 1;
+        }
+    };
+    let (ready, _) = wait_for_output(&mut host, at, 0.0);
+    host.site_command(station::SITE, turn_on(), ready).unwrap();
+    let (applied_at, applied) = wait_for_output(&mut host, ready, 1.0);
+    assert_eq!(applied["requested_on"], true);
+    assert_eq!(applied["submission_quality"], "valid");
+    assert_eq!(applied["readback"], Value::Null);
+    assert!(host.fixture_stop(applied_at.now_ms + 1));
 }

@@ -353,13 +353,20 @@ fn read_model_name(read: ReadName, index: usize) -> Option<String> {
 }
 
 pub(super) fn parallel_devices() -> Vec<String> {
-    parallel_choices(Path::new("/dev"), |path| {
+    parallel_devices_at(Path::new("/dev"))
+}
+
+fn parallel_devices_at(root: &Path) -> Vec<String> {
+    parallel_choices(root, |path| {
         fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_char_device())
     })
 }
 
 pub(super) fn serial_devices() -> Vec<String> {
-    let root = Path::new("/dev");
+    serial_devices_at(Path::new("/dev"))
+}
+
+fn serial_devices_at(root: &Path) -> Vec<String> {
     serial_choices(root, |candidate| {
         let target = candidate.canonicalize().ok()?;
         (target.parent() == Some(root)
@@ -667,18 +674,38 @@ mod tests {
         descriptor.name = ptr::null();
         assert!(unsafe { admit_catalog(&descriptor) }.is_none());
         assert!(unsafe { admit_catalog(ptr::null()) }.is_none());
+        let misaligned = ptr::from_ref(&descriptor)
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast::<Catalog>();
+        assert!(!misaligned.is_aligned());
+        // SAFETY: admission rejects the unaligned pointer before dereferencing it.
+        assert!(unsafe { admit_catalog(misaligned) }.is_none());
         assert!(read_models(Path::new("/missing/librptadv_hamlib_adapter.so.1")).is_none());
     }
 
     #[test]
-    fn rig_control_options_handles_missing_provider_names() {
-        unsafe extern "C" fn read(index: usize, _name: *mut ModelName) -> i32 {
-            // An unavailable catalog row and a successful call that did not supply a name.
-            i32::from(index == 0)
+    fn rig_control_options_handles_unusable_provider_names() {
+        unsafe extern "C" fn read(index: usize, name: *mut ModelName) -> i32 {
+            match index {
+                0 => 1,
+                1 => 0,
+                _ => {
+                    // SAFETY: the controller lends a writable result record.
+                    unsafe {
+                        name.write(ModelName {
+                            data: b"Kenwood TM-V71".as_ptr(),
+                            size: usize::MAX,
+                        });
+                    }
+                    0
+                }
+            }
         }
 
         assert_eq!(read_model_name(read, 0), None);
         assert_eq!(read_model_name(read, 1), None);
+        assert_eq!(read_model_name(read, 2), None);
     }
 
     #[test]
@@ -719,6 +746,9 @@ mod tests {
         ] {
             fs::write(root.join(candidate), []).unwrap();
         }
+        // A Unix inventory can also contain names that cannot be exported as JSON strings.
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(root.join(std::ffi::OsStr::from_bytes(b"ttyUSB\xff")), []).unwrap();
         let result = serial_choices(root, |candidate| {
             let leaf = candidate.strip_prefix(root).unwrap().to_str().unwrap();
             let target = match leaf {
@@ -745,12 +775,20 @@ mod tests {
             result,
             ["parport0", "parport2"].map(|path| root.join(path).to_str().unwrap().to_owned())
         );
-        assert!(
-            parallel_choices(root, |candidate| {
-                fs::symlink_metadata(candidate)
-                    .is_ok_and(|metadata| metadata.file_type().is_char_device())
-            })
-            .is_empty()
-        );
+        // Exercise the same filesystem checks that qualify installed device nodes.
+        let root = root.canonicalize().unwrap();
+        fs::create_dir(root.join("pts")).unwrap();
+        fs::write(root.join("pts/0"), []).unwrap();
+        for (alias, target) in [
+            ("serial/by-id/removed", "ttyUSB9"),
+            ("serial/by-id/numbered", "ttyUSB0"),
+            ("serial/by-path/unnumbered", "tty999"),
+            ("serial/by-path/nested", "pts/0"),
+            ("parport3", "parport0"),
+        ] {
+            std::os::unix::fs::symlink(root.join(target), root.join(alias)).unwrap();
+        }
+        assert!(serial_devices_at(&root).is_empty());
+        assert!(parallel_devices_at(&root).is_empty());
     }
 }

@@ -7,7 +7,21 @@ use rptadv_private_phone_host::{
     frontend::{self, Frontend},
     selection::{NativePaths, PhoneHost},
 };
-use std::{ffi::c_void, path::PathBuf, ptr, sync::Arc};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    path::PathBuf,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+thread_local! {
+    static CLOSE_FIRST_STEP: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+    static REGISTRATION_RETRY_READS: Cell<Option<(bool, usize)>> = const { Cell::new(None) };
+}
 
 #[repr(C)]
 pub(super) struct Owners {
@@ -16,6 +30,10 @@ pub(super) struct Owners {
     phone: PhoneHost,
     trace: Trace,
     pub(super) refuse_next_attach: std::sync::atomic::AtomicBool,
+    pub(super) close_next_attach: std::sync::atomic::AtomicBool,
+    pub(super) refuse_next_dial: std::sync::atomic::AtomicBool,
+    defer_phone_apply: AtomicBool,
+    phone_apply_waiting: AtomicBool,
     reads: std::sync::Mutex<Option<ReadIdentity>>,
     pub(super) read_count: std::sync::atomic::AtomicUsize,
 }
@@ -69,6 +87,9 @@ const ORIGINAL: rptadv_private_phone_host::abi::rptadv_phone_provider_v2 =
     frontend::operations::<Adapter>();
 static PHONE: rptadv_private_phone_host::abi::rptadv_phone_provider_v2 =
     rptadv_private_phone_host::abi::rptadv_phone_provider_v2 {
+        apply: Some(apply),
+        begin: Some(begin),
+        observe: Some(observe),
         send_prepared_timed: Some(timed),
         ..ORIGINAL
     };
@@ -100,10 +121,47 @@ impl Owners {
             station: Counters::default(),
             trace: Default::default(),
             refuse_next_attach: Default::default(),
+            close_next_attach: Default::default(),
+            refuse_next_dial: Default::default(),
+            defer_phone_apply: Default::default(),
+            phone_apply_waiting: Default::default(),
             reads: Default::default(),
             read_count: Default::default(),
             phone,
         })
+    }
+
+    pub(super) fn with_phone_apply_paused(&self, check: impl FnOnce(&AtomicBool)) {
+        struct Resume<'a>(&'a AtomicBool);
+        impl Drop for Resume<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.phone_apply_waiting.store(false, Ordering::Release);
+        assert!(!self.defer_phone_apply.swap(true, Ordering::AcqRel));
+        let _resume = Resume(&self.defer_phone_apply);
+        check(&self.phone_apply_waiting);
+    }
+
+    pub(super) fn during_registration_retry<T>(retry_reads: usize, run: impl FnOnce() -> T) -> T {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                REGISTRATION_RETRY_READS.set(None);
+            }
+        }
+        // A live call remains registered at the turn's initial retention check.
+        // The next reads see the same generation retrying registration.
+        assert!(retry_reads > 0);
+        assert_eq!(
+            REGISTRATION_RETRY_READS.replace(Some((true, retry_reads))),
+            None
+        );
+        let _clear = Clear;
+        let result = run();
+        assert_eq!(REGISTRATION_RETRY_READS.get(), None);
+        result
     }
 
     pub(super) fn table(
@@ -157,6 +215,74 @@ impl Owners {
     }
 }
 
+unsafe extern "C" fn observe(
+    context: *mut c_void,
+    port: *const u8,
+    binding: *const u8,
+    generation: u64,
+    output: *mut rptadv_private_phone_host::abi::rptadv_phone_account_status_v1,
+) -> i32 {
+    // SAFETY: the unchanged native callback owns the ABI validation and output.
+    let result = unsafe { ORIGINAL.observe.unwrap()(context, port, binding, generation, output) };
+    if result == 0
+        && let Some((retain_first, remaining)) = REGISTRATION_RETRY_READS.get()
+        && let Some(status) = unsafe { output.as_mut() }
+        && status.state == 2
+        && status.generation == generation
+    {
+        if retain_first {
+            REGISTRATION_RETRY_READS.set(Some((false, remaining)));
+        } else {
+            status.state = 1;
+            REGISTRATION_RETRY_READS.set((remaining > 1).then_some((false, remaining - 1)));
+        }
+    }
+    result
+}
+
+unsafe extern "C" fn apply(context: *mut c_void, ticket: *mut c_void) -> i32 {
+    // SAFETY: the fixture retains the same Owners and native ticket through publication.
+    let owners = unsafe { &*context.cast::<Owners>() };
+    if owners.defer_phone_apply.load(Ordering::Acquire) {
+        owners.phone_apply_waiting.store(true, Ordering::Release);
+        return 1;
+    }
+    // SAFETY: pass the unchanged provider call through to its real account owner.
+    unsafe { ORIGINAL.apply.unwrap()(context, ticket) }
+}
+
+unsafe extern "C" fn begin(
+    ctx: *mut c_void,
+    port: *const u8,
+    account: *const u8,
+    generation: u64,
+    destination: rptadv_private_phone_host::abi::rptadv_peer_bytes_v1,
+    maximum_frames: usize,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: Product borrows the live reviewer owner and lends a writable pending-handle slot.
+    if unsafe { ctx.cast::<Owners>().as_ref() }.is_some_and(|owner| {
+        owner
+            .refuse_next_dial
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }) {
+        unsafe { out.write(ptr::null_mut()) };
+        return -1;
+    }
+    // SAFETY: forward the unchanged request and output slot to the actual phone provider.
+    unsafe {
+        ORIGINAL.begin.unwrap()(
+            ctx,
+            port,
+            account,
+            generation,
+            destination,
+            maximum_frames,
+            out,
+        )
+    }
+}
+
 unsafe extern "C" fn reject_unexpected_radio_update(_: *mut c_void, _: *mut c_void, _: u32) -> i32 {
     -1
 }
@@ -195,12 +321,27 @@ unsafe extern "C" fn attach(
     let (Some(call), Some(step)) = (unsafe { Adapter::call(peer) }, step) else {
         return -1;
     };
-    if unsafe { owner.cast::<Owners>().as_ref() }.is_some_and(|owner| {
+    let owners = unsafe { owner.cast::<Owners>().as_ref() };
+    if owners.is_some_and(|owner| {
         owner
             .refuse_next_attach
             .swap(false, std::sync::atomic::Ordering::AcqRel)
     }) {
         return -1;
+    }
+    if owners.is_some_and(|owner| {
+        owner
+            .close_next_attach
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }) {
+        // The ABI permits a step before attach returns. Run it before handing the
+        // callback to the native executor so the two calls cannot overlap.
+        CLOSE_FIRST_STEP.set(peer);
+        let result = unsafe { step(ctx) };
+        let closed = CLOSE_FIRST_STEP.replace(ptr::null_mut()).is_null();
+        if result != -1 || !closed {
+            return -1;
+        }
     }
     let Ok(registration) = (unsafe { call.attach(step, ctx) }) else {
         return -1;
@@ -350,6 +491,14 @@ unsafe extern "C" fn read(
     }) else {
         return -1;
     };
+    if CLOSE_FIRST_STEP.get() == peer {
+        CLOSE_FIRST_STEP.set(ptr::null_mut());
+        let Some(result) = (unsafe { out.as_mut() }) else {
+            return -1;
+        };
+        result.state = 3;
+        return 0;
+    }
     if let Some(input) = unsafe { sink.as_ref() } {
         if input.struct_size as usize >= std::mem::size_of::<abi::rptadv_peer_source_sink_v1>() {
             owners

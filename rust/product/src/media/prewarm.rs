@@ -99,7 +99,23 @@ pub(crate) struct Prewarm {
 }
 
 impl Prewarm {
+    #[cfg(test)]
+    pub(crate) fn fail_next_start_for_test() {
+        TEST_START_FAILURE.set(true);
+    }
+
     pub(crate) fn start(media: NativeMediaPreparer) -> std::io::Result<Self> {
+        #[cfg(test)]
+        if TEST_START_FAILURE.take() {
+            return Err(std::io::Error::other("speech cache worker could not start"));
+        }
+        Self::start_with_priority(media, idle_priority)
+    }
+
+    fn start_with_priority(
+        media: NativeMediaPreparer,
+        idle_priority: impl FnOnce() -> bool + Send + 'static,
+    ) -> std::io::Result<Self> {
         let selection = Arc::new(Selection::default());
         let shared = Arc::clone(&selection);
         let thread = thread::Builder::new()
@@ -144,21 +160,31 @@ impl Prewarm {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_START_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Drop for Prewarm {
     fn drop(&mut self) {
         self.request_stop();
         // A stopped worker cannot reference a provider after the host unloads it.
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.thread.take().expect("warm worker").join();
     }
 }
 
 #[cfg(target_os = "linux")]
 fn idle_priority() -> bool {
-    let parameters = libc::sched_param { sched_priority: 0 };
     // SAFETY: only this thread's scheduler changes, with zero priority for SCHED_IDLE.
-    if unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &parameters) } != 0 {
+    idle_priority_using(|parameters| unsafe {
+        libc::sched_setscheduler(0, libc::SCHED_IDLE, parameters)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn idle_priority_using(set_scheduler: impl FnOnce(&libc::sched_param) -> libc::c_int) -> bool {
+    let parameters = libc::sched_param { sched_priority: 0 };
+    if set_scheduler(&parameters) != 0 {
         return false;
     }
     // Linux I/O priority scope PROCESS with ID zero selects the calling thread.
@@ -281,6 +307,51 @@ mod tests {
             speed_percent: 100,
             level_db: 0,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn denied_idle_priority_discards_prewarm_but_keeps_foreground_speech_available() {
+        use crate::media::text::tests::{SpeechFixture, preparer};
+        use rpt_advanced_core::media::{Cancellation, SpeechRequest};
+
+        let provider = Arc::new(SpeechFixture::default());
+        let media = preparer(Arc::clone(&provider));
+        let (release, ready) = std::sync::mpsc::channel();
+        let warm = Prewarm::start_with_priority(media.clone(), move || {
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            idle_priority_using(|parameters| {
+                assert_eq!(parameters.sched_priority, 0);
+                -1
+            })
+        })
+        .unwrap();
+        let now = media.speech_wall_time();
+        warm.schedule(vec![(source("priority denied"), (now, now + 60))]);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !warm.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(warm.is_finished(), "scheduler refusal must stop prewarming");
+        drop(warm);
+        assert!(provider.opened.lock().unwrap().is_empty());
+
+        let mut spoken = media
+            .open_speech_stream(&SpeechRequest {
+                text: "foreground",
+                model: Path::new("voice.onnx"),
+                speed_percent: 100,
+                level_db: 0,
+                cancellation: &Cancellation::default(),
+            })
+            .unwrap();
+        assert_eq!(spoken.sample_rate_hz(), 48_000);
+        let mut samples = [0.0];
+        assert_eq!(spoken.read(&mut samples, &|| false), Ok(1));
+        assert_eq!(samples, [0.25]);
+        assert_eq!(spoken.read(&mut samples, &|| false), Ok(0));
+        assert_eq!(*provider.opened.lock().unwrap(), ["foreground"]);
     }
 
     #[test]

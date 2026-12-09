@@ -277,9 +277,10 @@ impl ModularCandidate<'_> {
                 (ResourceKind::RxSignaling, true),
                 (ResourceKind::TxSignaling, false),
             ] {
-                if let Some(binding) = registry.binding(scope, kind)
-                    && let Some(resource) = local.get_mut(&binding.id)
-                {
+                if let Some(binding) = registry.binding(scope, kind) {
+                    let resource = local
+                        .get_mut(&binding.id)
+                        .expect("registered signaling resource was normalized");
                     signals::prune_inherited_serial(
                         &mut resource.configuration,
                         receive,

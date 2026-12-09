@@ -206,6 +206,36 @@ fn unkeyed_status_refresh_uses_the_configured_interval() {
 }
 
 #[test]
+fn blank_status_urls_neither_start_a_worker_nor_keep_an_old_destination() {
+    let mut service = super::StatusPostService::default();
+    let disabled = super::PostConfig {
+        node: "1000".into(),
+        url: String::new(),
+        interval_seconds: 60,
+    };
+    configure(&mut service, vec![disabled.clone()]);
+    assert!(service.worker.is_none());
+    assert!(service.schedules.is_empty());
+
+    let enabled = super::PostConfig {
+        url: "http://127.0.0.1:1/status".into(),
+        ..disabled.clone()
+    };
+    configure(&mut service, vec![enabled]);
+    {
+        let worker = service.worker.as_ref().unwrap();
+        let mailbox = worker.mailbox.0.lock().unwrap();
+        assert_eq!(mailbox.destinations["1000"].generation, service.generation);
+    }
+    configure(&mut service, vec![disabled]);
+    assert!(service.schedules.is_empty());
+    service.observe("1000", 1000, 1, true, Vec::new());
+    let mailbox = service.worker.as_ref().unwrap().mailbox.0.lock().unwrap();
+    assert!(mailbox.destinations.is_empty());
+    assert!(mailbox.pending.is_empty());
+}
+
+#[test]
 fn worker_posts_to_a_local_http_endpoint() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

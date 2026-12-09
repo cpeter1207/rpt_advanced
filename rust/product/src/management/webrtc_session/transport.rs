@@ -1,10 +1,11 @@
 //! WebRTC provider tasks retired with the management service.
 
 use super::{
-    Approval, CandidateWork, Direction, Fault, Id, OfferWork, Receipt, Transport, WorkKey,
+    Approval, CandidateKey, CandidateWork, Direction, Fault, Id, OfferWork, Receipt, Transport,
+    WorkKey,
 };
 use crate::{
-    host::webrtc::{MediaRoutes, PortAdmission},
+    host::webrtc::{Endpoint, MediaRoutes, PortAdmission},
     lifecycle::{Engine, MediaAdmission},
     link::session::status::ReceiveStatus,
     management::live::WebRtcObservation,
@@ -58,7 +59,10 @@ const SETUP_STAGES: [&str; READY as usize] = [
 ];
 
 enum Command {
-    Candidate(CandidateWork),
+    Candidate {
+        sequence: usize,
+        contents: Option<SecretBytes>,
+    },
     Restart {
         key: WorkKey,
         offer: SdpOffer,
@@ -80,6 +84,8 @@ struct Running {
     receipts: mpsc::Receiver<Receipt>,
     #[cfg(test)]
     progress: Arc<AtomicU8>,
+    #[cfg(test)]
+    observation: Arc<Mutex<WebRtcObservation>>,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -106,15 +112,11 @@ impl Sessions {
         turn: Option<TurnAccess>,
     ) -> Result<Self, Fault> {
         let opus = OpusProvider::load().map_err(|_| Fault::Unavailable)?;
-        let jitter = opus
-            .decoder(receive::MAX_RTP_PAYLOAD)
-            .ok()
-            .filter(|decoder| decoder.supports_provenance())
-            .and_then(|_| {
-                let directory = Path::new(env!("RPT_ADVANCED_LIBDIR"));
-                // This is the same trusted installation path used for native providers.
-                unsafe { JitterProvider::load(&directory.join(JITTER_LIBRARY_NAME)) }.ok()
-            });
+        let jitter = receive::open_provenance_decoder(&opus).ok().and_then(|_| {
+            let directory = Path::new(env!("RPT_ADVANCED_LIBDIR"));
+            // This is the same trusted installation path used for native providers.
+            unsafe { JitterProvider::load(&directory.join(JITTER_LIBRARY_NAME)) }.ok()
+        });
         let executor = runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("rpt-webrtc")
@@ -184,6 +186,14 @@ impl Transport for Sessions {
         let restart_basis = IceRestartBasis::from_offer(&offer).map_err(|_| Fault::Invalid)?;
         let (rtc, answer) =
             webrtc::accept_offer(Instant::now(), offer).map_err(|_| Fault::Invalid)?;
+        if !answer.media_lines.iter().any(|line| {
+            !line.disabled
+                && rtc
+                    .media(line.mid())
+                    .is_some_and(|media| media.kind() == MediaKind::Audio)
+        }) {
+            return Err(Fault::Invalid);
+        }
         let answer = SecretBytes::new(answer.to_sdp_string().into_bytes());
         if self.running.contains_key(&key.session) {
             return Err(Fault::Conflict);
@@ -211,6 +221,8 @@ impl Transport for Sessions {
             sender_rate: None,
             receiver_quality: Vec::new(),
         }));
+        #[cfg(test)]
+        let test_observation = Arc::clone(&observation);
         let (commands, incoming) = mpsc::channel(16);
         let (send_receipts, receipts) = mpsc::channel(16);
         let start = Start {
@@ -243,12 +255,24 @@ impl Transport for Sessions {
         // The task owns its receipt sender. Dropping the handle leaves it running.
         drop(self.executor.spawn(async move {
             let _ = serve(start, rtc, answer).await;
+            #[cfg(test)]
+            playout_tests::wait_at_transport_checkpoint(
+                key,
+                playout_tests::Checkpoint::SetupNotice,
+            )
+            .await;
             if let Some(&stage) = SETUP_STAGES.get(usize::from(progress.load(Ordering::Acquire)))
                 && !canceled.load(Ordering::Acquire)
                 && let Some(engine) = station.upgrade()
             {
                 engine.webrtc_setup_notice(stage);
             }
+            #[cfg(test)]
+            playout_tests::wait_at_transport_checkpoint(
+                key,
+                playout_tests::Checkpoint::SetupNoticeChecked,
+            )
+            .await;
         }));
         self.running.insert(
             key.session,
@@ -261,6 +285,8 @@ impl Transport for Sessions {
                 receipts,
                 #[cfg(test)]
                 progress: test_progress,
+                #[cfg(test)]
+                observation: test_observation,
             },
         );
         Ok(())
@@ -294,11 +320,20 @@ impl Transport for Sessions {
         Ok(())
     }
 
-    fn candidate(&mut self, work: CandidateWork) -> Result<(), Fault> {
-        self.current(work.key.offer)?
+    fn candidate(&mut self, work: CandidateWork) -> Result<bool, Fault> {
+        // The serialized owner queues the restart before any candidate for that generation.
+        // The transport reads both commands from the same ordered queue.
+        match self
+            .current(work.key.offer)?
             .commands
-            .try_send(Command::Candidate(work))
-            .map_err(|_| Fault::Unavailable)
+            .try_send(Command::Candidate {
+                sequence: work.key.sequence,
+                contents: work.contents,
+            }) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Fault::Gone),
+        }
     }
 
     fn renew(&mut self, key: WorkKey, until: Instant) -> Result<(), Fault> {
@@ -360,6 +395,21 @@ struct Start {
     media_closed: Arc<AtomicBool>,
     progress: Arc<AtomicU8>,
     restart_basis: IceRestartBasis,
+}
+
+impl Start {
+    fn active_at(&self, now: Instant, wake: Instant) -> bool {
+        now < wake
+            && !self.closed.load(Ordering::Acquire)
+            && self.permit.current()
+            && !self.inhibit.load(Ordering::Acquire)
+    }
+
+    fn accepts_ingress(&self, now: Instant, relay_expiry: Option<Instant>) -> bool {
+        let until = self.authorization.borrow().until;
+        let until = relay_expiry.map_or(until, |expiry| expiry.min(until));
+        self.active_at(now, until) && !self.media_closed.load(Ordering::Acquire)
+    }
 }
 
 fn report(outbox: &mpsc::Sender<Receipt>, receipt: Receipt) -> Result<(), ()> {
@@ -440,15 +490,94 @@ fn ready(binding: Id, key: WorkKey) -> Result<Vec<u8>, ()> {
     .ok_or(())
 }
 
+fn publish_ready(
+    driver: &mut UdpDriver,
+    outbox: &mpsc::Sender<Receipt>,
+    key: WorkKey,
+    frame: &[u8],
+) -> Result<bool, ()> {
+    // Publish Ready only when the HAL owner can also observe the attachment.
+    let receipt = match outbox.try_reserve() {
+        Ok(receipt) => receipt,
+        Err(mpsc::error::TrySendError::Full(_)) => return Ok(false),
+        Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+    };
+    if !driver
+        .write_channel(ChannelKind::Control, false, frame, 4096, 4096)
+        .map_err(|_| ())?
+    {
+        return Ok(false);
+    }
+    receipt.send(Receipt::Attached(key));
+    Ok(true)
+}
+
+struct Attachment {
+    endpoint: Endpoint,
+    ready: Option<ReadyTrack>,
+}
+
+#[derive(Clone, Copy)]
+struct ReadyTrack {
+    since: Instant,
+    mid: Mid,
+    payload: Pt,
+}
+
+impl ReadyTrack {
+    fn receives(self, packet_at: Option<Instant>, source: impl FnOnce() -> Option<Mid>) -> bool {
+        packet_at.is_none_or(|at| at >= self.since) && source() == Some(self.mid)
+    }
+}
+
+struct DataChannels {
+    ids: [Option<ChannelId>; 2],
+    window: Instant,
+    received: [u16; 2],
+}
+
+impl DataChannels {
+    fn incoming(&mut self, id: ChannelId, now: Instant) -> Result<Option<usize>, ()> {
+        let Some(slot) = self
+            .ids
+            .iter()
+            .position(|id_in_slot| *id_in_slot == Some(id))
+        else {
+            return Ok(None);
+        };
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.received.fill(0);
+        }
+        self.received[slot] += 1;
+        if self.received[slot] > DATA_MESSAGES_PER_SECOND[slot] {
+            return Err(());
+        }
+        Ok(Some(slot))
+    }
+}
+
+/// Inbound events share the receive owner and the exact route that published Ready.
+fn ready_receive<'a>(
+    input: &'a mut Option<receive::Receiver>,
+    attachment: &'a Option<Attachment>,
+) -> Option<(&'a mut receive::Receiver, &'a Endpoint, ReadyTrack)> {
+    let input = input.as_mut()?;
+    let route = attachment.as_ref()?;
+    Some((input, &route.endpoint, route.ready?))
+}
+
 async fn media(
     mut session: Start,
     driver: &mut UdpDriver,
     relay_expiry: Option<Instant>,
 ) -> Result<(), ()> {
     let mut key = session.key;
-    let mut channels = [None::<ChannelId>; 2];
-    let mut message_window = Instant::now();
-    let mut received_messages = [0; 2];
+    let mut channels = DataChannels {
+        ids: [None; 2],
+        window: Instant::now(),
+        received: [0; 2],
+    };
     let mut track = None::<(Mid, Pt)>;
     let mut routes = None::<MediaRoutes>;
     let mut playout = playout::Playout::new(
@@ -459,42 +588,39 @@ async fn media(
         Arc::clone(&session.observation),
     )?;
     let mut ready_frame = ready(session.binding, key)?;
-    let mut keys =
-        (session.direction == Direction::Transceive).then(|| Arc::new(ReceiveStatus::unkeyed()));
-    let mut input = if let Some(keys) = &keys {
+    let mut input = if session.direction == Direction::Transceive {
         Some(receive::Receiver::new(
             &session.opus,
             session.jitter.as_ref().ok_or(())?,
             key,
             session.binding,
             Arc::clone(&session.observation),
-            Arc::clone(keys),
+            Arc::new(ReceiveStatus::unkeyed()),
         )?)
     } else {
         None
     };
-    let mut endpoint = None::<crate::host::webrtc::Endpoint>;
-    let mut announced = false;
+    let mut attachment = None::<Attachment>;
     let mut start_deadline = Instant::now() + SETUP_LIFETIME;
-    let mut ready_at = None;
     let mut pace = interval(Duration::from_millis(10));
     pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let until = session.authorization.borrow_and_update().until;
         let until = relay_expiry.map_or(until, |expiry| expiry.min(until));
-        let wake = if announced {
+        let wake = if attachment
+            .as_ref()
+            .is_some_and(|route| route.ready.is_some())
+        {
             until
         } else {
             until.min(start_deadline)
         };
-        if Instant::now() >= wake
-            || session.authorization.has_changed().is_err()
-            || session.closed.load(Ordering::Acquire)
-            || !session.permit.current()
+        // Running marks the session closed before dropping its authorization
+        // sender. The watch still wakes a worker already waiting in select.
+        if !session.active_at(Instant::now(), wake)
             || (routes.is_some()
                 && !session.media_closed.load(Ordering::Acquire)
                 && !driver.connection_state().secure_connected())
-            || session.inhibit.load(Ordering::Acquire)
         {
             return Ok(());
         }
@@ -505,31 +631,32 @@ async fn media(
         tokio::select! {
             _ = sleep_until(wake.into()) => return Ok(()),
             _ = sleep_until(lease_wakeup.into()), if lease_wakeup < wake => {
-                if let Some(endpoint) = &endpoint && let Some(input) = &mut input {
-                    input.expire(Instant::now(), endpoint)?;
-                }
+                // A receive lease starts on an attached endpoint. ICE restart clears both.
+                let input = input.as_mut().expect("receive lease owner");
+                let route = attachment.as_ref().expect("receive lease attachment");
+                input.expire(Instant::now(), &route.endpoint)?;
             }
             authorized = session.authorization.changed() => authorized.map_err(|_| ())?,
             command = session.commands.recv() => match command.ok_or(())? {
-                Command::Candidate(candidate) => {
-                    if candidate.key.offer == key && !session.media_closed.load(Ordering::Acquire) {
-                        if let Some(contents) = candidate.contents {
+                Command::Candidate { sequence, contents } => {
+                    if !session.media_closed.load(Ordering::Acquire) {
+                        if let Some(contents) = contents {
                             let text = std::str::from_utf8(contents.expose_bytes()).map_err(|_| ())?;
                             driver.add_remote_candidate(text).map_err(|_| ())?;
                         }
-                        report(&session.receipts, Receipt::CandidateAccepted(candidate.key))?;
+                        report(&session.receipts, Receipt::CandidateAccepted(CandidateKey {
+                            offer: key, sequence,
+                        }))?;
                     }
                 }
                 Command::Restart { key: next, offer, media_closed } => {
                     // The peer association stays alive. Replace only its media grant,
                     // graph, sample eligibility, and generation-scoped signaling.
                     routes = None;
-                    endpoint = None;
+                    attachment = None;
                     playout.discontinue()?;
                     if let Some(input) = &mut input {
-                        let next_keys = Arc::new(ReceiveStatus::unkeyed());
-                        input.restart(next, Arc::clone(&next_keys))?;
-                        keys = Some(next_keys);
+                        input.restart(next, Arc::new(ReceiveStatus::unkeyed()))?;
                     }
                     {
                         let mut view = session.observation.lock().unwrap_or_else(|error| error.into_inner());
@@ -546,8 +673,6 @@ async fn media(
                     session.media_closed = media_closed;
                     start_deadline = Instant::now() + SETUP_LIFETIME;
                     ready_frame = ready(session.binding, key)?;
-                    announced = false;
-                    ready_at = None;
                     report(&session.receipts, Receipt::Answer {
                         key, sdp: SecretBytes::new(answer.to_sdp_string().into_bytes()),
                     })?;
@@ -555,7 +680,10 @@ async fn media(
                 }
             },
             _ = pace.tick(), if !session.media_closed.load(Ordering::Acquire) => {
+                let Some(track) = track else { continue };
                 if let Some(routes) = &mut routes {
+                    #[cfg(test)]
+                    playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::PacedRoute).await;
                     if !routes.live() {
                         // The tick may have been selected just as restart retired this route.
                         if session.authorization.borrow().ice_generation > key.ice_generation {
@@ -563,32 +691,34 @@ async fn media(
                         }
                         return Ok(());
                     }
+                    #[cfg(test)]
+                    playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::TakeEndpoint).await;
                     if let Some(next) = routes.take() {
                         if let Some(input) = &mut input {
                             input.endpoint_changed();
                         }
-                        endpoint = Some(next);
+                        // Graph redirects keep the session's original Ready boundary.
+                        let ready = attachment.take().and_then(|route| route.ready);
+                        attachment = Some(Attachment { endpoint: next, ready });
                         playout.discontinue()?;
                     }
-                    if let Some(endpoint) = &mut endpoint
+                    if let Some(Attachment { endpoint, ready }) = &mut attachment
                         && endpoint.admitted()
-                        && let Some(track) = track
                     {
-                        if !announced {
-                            if !driver.write_channel(ChannelKind::Control, false, &ready_frame, 4096, 4096)
-                                .map_err(|_| ())?
-                            {
+                        if ready.is_none() {
+                            if !publish_ready(driver, &session.receipts, key, &ready_frame)? {
                                 continue;
                             }
-                            report(&session.receipts, Receipt::Attached(key))?;
-                            announced = true;
-                            ready_at = Some(Instant::now());
+                            *ready = Some(ReadyTrack {
+                                since: Instant::now(),
+                                mid: track.0,
+                                payload: track.1,
+                            });
                             session.progress.store(READY, Ordering::Release);
                         }
-                        if Instant::now() >= wake
-                            || !session.permit.current()
-                            || session.inhibit.load(Ordering::Acquire)
-                        {
+                        #[cfg(test)]
+                        playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::PacedEndpoint).await;
+                        if !session.active_at(Instant::now(), wake) {
                             return Ok(());
                         }
                         if let Some(input) = &mut input {
@@ -596,18 +726,21 @@ async fn media(
                         }
                         playout.send(endpoint, driver, track)?;
                     }
-                } else if track.is_some() && channels.iter().all(Option::is_some)
+                } else if channels.ids.iter().all(Option::is_some)
                     && driver.connection_state().secure_connected()
                 {
+                    #[cfg(test)]
+                    playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::StationOwner).await;
                     let Some(engine) = session.station.upgrade() else { return Ok(()) };
                     let station = session.station_generation;
-                    let direction = session.direction;
                     let revision = session.revision.clone();
                     let clock = engine.clock();
                     session.progress.store(4, Ordering::Release);
+                    #[cfg(test)]
+                    playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::StationAdmission).await;
                     let closed = Arc::clone(&session.media_closed);
                     let observation = Arc::clone(&session.observation);
-                    let keys = keys.clone();
+                    let keys = input.as_ref().map(receive::Receiver::receive_status);
                     let result = tokio::task::spawn_blocking(move || {
                         engine.run(move |host| {
                             if closed.load(Ordering::Acquire) || Instant::now() >= wake {
@@ -623,15 +756,20 @@ async fn media(
                             host.attach_webrtc(PortAdmission {
                                 port: key.port,
                                 session: key.session,
-                                transceive: direction == Direction::Transceive,
+                                transceive: keys.is_some(),
                                 keys,
                                 closed,
                                 observation,
                             }, owner, clock)
                         })
                     }).await.map_err(|_| ())?;
+                    if session.authorization.borrow().ice_generation > key.ice_generation {
+                        continue;
+                    }
+                    // Failed admission can close its own media grant as it unwinds.
+                    let admitted = result.map_err(|_| ())?;
                     if !session.media_closed.load(Ordering::Acquire) {
-                        routes = Some(result.map_err(|_| ())?);
+                        routes = Some(admitted);
                         session.progress.store(5, Ordering::Release);
                     }
                 }
@@ -639,6 +777,8 @@ async fn media(
             event = driver.next_event() => {
                 match event.map_err(|_| ())? {
                     Event::MediaAdded(media) if media.kind == MediaKind::Audio => {
+                        // str0m reports offered tracks even when the answer rejected their format.
+                        let Some(pt) = driver.opus_payload(media.mid) else { continue };
                         let expected = if session.direction == Direction::Transceive {
                             webrtc::Direction::SendRecv
                         } else {
@@ -647,33 +787,24 @@ async fn media(
                         if track.is_some() || media.direction != expected {
                             return Err(());
                         }
-                        let pt = driver.opus_payload(media.mid).ok_or(())?;
                         track = Some((media.mid, pt));
                     }
                     Event::Connected => {
                         session.progress.fetch_max(3, Ordering::Release);
                     }
                     Event::ChannelOpen(id, _) => match driver.bind_channel(id, TIMING_LIFETIME_MS) {
-                        Some(ChannelKind::Control) => channels[0] = Some(id),
-                        Some(ChannelKind::Timing) => channels[1] = Some(id),
+                        Some(ChannelKind::Control) => channels.ids[0] = Some(id),
+                        Some(ChannelKind::Timing) => channels.ids[1] = Some(id),
                         None => {}
                     },
                     Event::ChannelData(message) => {
-                        if let Some(slot) = channels.iter().position(|id| *id == Some(message.id)) {
+                        if let Some(slot) = channels.incoming(message.id, Instant::now())? {
+                            #[cfg(test)]
+                            playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::ControlMessage).await;
                             let now = Instant::now();
-                            if now.duration_since(message_window) >= Duration::from_secs(1) {
-                                message_window = now;
-                                received_messages.fill(0);
-                            }
-                            received_messages[slot] += 1;
-                            if received_messages[slot] > DATA_MESSAGES_PER_SECOND[slot] {
-                                return Err(());
-                            }
                             if !message.binary
-                                && announced
-                                && !session.media_closed.load(Ordering::Acquire)
-                                && let Some(input) = &mut input
-                                && let Some(endpoint) = &endpoint
+                                && session.accepts_ingress(now, relay_expiry)
+                                && let Some((input, endpoint, _)) = ready_receive(&mut input, &attachment)
                             {
                                 if slot == 0 {
                                     input.control(&message.data, endpoint, driver, now)?;
@@ -684,26 +815,28 @@ async fn media(
                         }
                     }
                     Event::RtpPacket(packet) => {
-                        if ready_at.is_some_and(|ready| packet.timestamp >= ready)
-                            && !session.media_closed.load(Ordering::Acquire)
-                            && let Some(input) = &mut input
-                            && let Some(endpoint) = &endpoint
-                            && let Some((mid, payload)) = track
-                            && driver.receive_track(packet.header.ssrc) == Some(mid)
+                        #[cfg(test)]
+                        playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::RtpPacket).await;
+                        let now = Instant::now();
+                        if session.accepts_ingress(now, relay_expiry)
+                            && let Some((input, endpoint, track)) =
+                                ready_receive(&mut input, &attachment)
+                            && track.receives(Some(packet.timestamp), || driver.receive_track(packet.header.ssrc))
                         {
-                            input.packet(&packet, driver, payload, endpoint, Instant::now())?;
+                            input.packet(&packet, driver, track.payload, endpoint, now)?;
                         }
                     }
                     Event::SenderFeedback(report) => {
-                        if announced
-                            && !session.media_closed.load(Ordering::Acquire)
-                            && let Some(input) = &mut input
-                            && track.is_some_and(|(mid, _)| mid == report.mid)
+                        #[cfg(test)]
+                        playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::SenderFeedback).await;
+                        if session.accepts_ingress(Instant::now(), relay_expiry)
+                            && let Some((input, _, track)) = ready_receive(&mut input, &attachment)
+                            && track.receives(None, || Some(report.mid))
                         {
                             input.sender_feedback(&report);
                         }
                     }
-                    Event::ChannelClose(id) if channels.contains(&Some(id)) => return Ok(()),
+                    Event::ChannelClose(id) if channels.ids.contains(&Some(id)) => return Ok(()),
                     Event::Closed => return Ok(()),
                     _ => {}
                 }

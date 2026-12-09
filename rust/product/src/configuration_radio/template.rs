@@ -296,15 +296,13 @@ fn settings(p: &RadioPortProfile, prefix: &str) -> Result<Vec<u8>> {
         if !enabled || binding.source != SignalSource::Serial {
             return 0u32;
         }
-        binding.serial_pins().fold(0, |bits, pin| {
-            bits | match pin {
-                "CTS" | "RTS" => 1,
-                "DSR" | "DTR" => 2,
-                "DCD" => 4,
-                "RI" => 8,
-                _ => 0,
-            }
-        })
+        // Native masks indexed by DB-9 pin. DCD=4, DTR/DSR=2, RTS/CTS=1, RI=8.
+        const MODEM_BITS_BY_PIN: [u32; 10] = [0, 4, 0, 0, 2, 0, 2, 1, 1, 8];
+        binding
+            .pins
+            .iter()
+            .filter_map(|pin| MODEM_BITS_BY_PIN.get(usize::from(*pin)))
+            .fold(0, |bits, line| bits | *line)
     };
     let carrier = mask(rx.squelch.enabled, &rx.squelch.binding);
     let tone = mask(rx.ctcss.enabled, &rx.ctcss.binding);
@@ -363,12 +361,7 @@ fn settings(p: &RadioPortProfile, prefix: &str) -> Result<Vec<u8>> {
     if let Some(remote) = p.remote_settings(prefix) {
         root["remote"] = serde_json::to_value(remote).map_err(|_| PreparationError::Limit)?;
     }
-    let bytes = serde_json::to_vec(&root).map_err(|_| PreparationError::Limit)?;
-    if bytes.len() > 1_048_576 {
-        Err(PreparationError::Limit)
-    } else {
-        Ok(bytes)
-    }
+    super::settings_bytes(&root)
 }
 
 #[cfg(test)]
@@ -384,6 +377,54 @@ mod tests {
             .port(station::LOCAL.parse().unwrap())
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn typed_station_rejects_roles_outside_the_native_signal_contract() {
+        let mut station = profile();
+        station.settings.signals.rx.squelch.enabled = true;
+        station.settings.signals.rx.squelch.binding.source = SignalSource::Hamlib;
+        assert!(matches!(
+            radio(&station),
+            Err(PreparationError::Unsupported("carrier_source"))
+        ));
+
+        station.settings.signals.rx.squelch.enabled = false;
+        station.settings.signals.rx.ctcss.enabled = true;
+        station.settings.signals.rx.ctcss.binding.source = SignalSource::KeyDown;
+        assert!(matches!(
+            radio(&station),
+            Err(PreparationError::Unsupported("receive_source"))
+        ));
+
+        station.settings.signals.rx.ctcss.enabled = false;
+        station.settings.remote.enabled = true;
+        station.settings.signals.tx.ptt.source = SignalSource::NoActuator;
+        assert_eq!(
+            with_request(&station, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("ptt_source"))
+        );
+
+        station.settings.remote.enabled = false;
+        station.settings.signals.tx.ptt.source = SignalSource::Dsp;
+        assert_eq!(
+            with_request(&station, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("ptt_source"))
+        );
+
+        station.settings.signals.tx.ptt.source = SignalSource::NoActuator;
+        station.settings.signals.tx.ctcss.enabled = true;
+        station.settings.signals.tx.ctcss.source = SignalSource::External;
+        station.settings.signals.tx.ctcss.output = Some(SignalBinding {
+            source: SignalSource::KeyDown,
+            pins: Vec::new(),
+            scancode: None,
+            inverted: false,
+        });
+        assert_eq!(
+            with_request(&station, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("external_encode_output"))
+        );
     }
 
     #[test]
@@ -532,6 +573,20 @@ mod tests {
                 .unwrap();
             }
         }
+        profile
+            .settings
+            .signals
+            .tx
+            .dcs
+            .output
+            .as_mut()
+            .unwrap()
+            .pins
+            .clear();
+        assert_eq!(
+            with_request(&profile, "6", |_| Ok(())),
+            Err(PreparationError::Unsupported("external_encode_output"))
+        );
         profile.settings.signals.tx.dcs.output = None;
         assert_eq!(
             with_request(&profile, "6", |_| Ok(())),
@@ -543,6 +598,50 @@ mod tests {
             with_request(&profile, "6", |_| Ok(())),
             Err(PreparationError::Unsupported("serial_device"))
         );
+    }
+
+    #[test]
+    fn invalid_serial_carrier_pin_keeps_the_inherited_native_mask() {
+        use crate::management::Diagnostic;
+        use rpt_advanced_core::config::resources::ResourceWarning;
+
+        let configuration = station::prepare(
+            &[(station::LOCAL, "selected", json!({}))],
+            &[
+                (
+                    station::SITE,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"serial":{"device":"/dev/ttyS0"}}),
+                ),
+                (
+                    station::SITE,
+                    ResourceKind::RxSignaling,
+                    "",
+                    json!({"squelch":{"enabled":true,"source":"serial","pin":["DCD","CTS","RI"],"inverted":true}}),
+                ),
+                (
+                    station::LOCAL,
+                    ResourceKind::RxSignaling,
+                    "",
+                    json!({"squelch":{"source":"serial","pin":["RTS"]}}),
+                ),
+            ],
+        );
+        assert!(configuration.diagnostics().iter().any(|diagnostic| matches!(
+            diagnostic,
+            Diagnostic::Resource(warning) if warning.warning == ResourceWarning::InvalidValue("pin")
+        )));
+        let profile = configuration
+            .runtime()
+            .radio
+            .port(station::LOCAL.parse().unwrap())
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&settings(profile, "6").unwrap()).unwrap();
+        let serial = &body["physical"]["serial"];
+        assert_eq!(serial["carrier"], 13);
+        assert_eq!(serial["carrier_inverted"], true);
     }
 
     #[test]

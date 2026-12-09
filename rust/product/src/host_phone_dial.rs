@@ -79,6 +79,21 @@ impl Pending {
                 .is_none_or(|deadline| Instant::now() < deadline)
     }
 
+    fn take_answer(&mut self) -> Result<Option<PeerIo>, RuntimeError> {
+        let Phase::Answered(answer) = &mut self.phase else {
+            return Ok(None);
+        };
+        let io = answer.take().ok_or(RuntimeError::Rejected)?;
+        if io.local() != self.local
+            || io.phone_account() != Some(&self.account.identity)
+            || io.generations().0 != self.account.generation
+            || !io.source_media()
+        {
+            return Err(RuntimeError::Rejected);
+        }
+        Ok(Some(io))
+    }
+
     fn ready(&mut self) -> Result<bool, RuntimeError> {
         if let Phase::Dialing(dial) = &mut self.phase {
             let mut pcm = [0.0; MAXIMUM_FRAMES];
@@ -289,8 +304,8 @@ impl Host {
         if retired.is_empty() {
             return Err(RuntimeError::Rejected);
         }
-        for reply in retired {
-            self.retire_phone_source(&reply);
+        for call in retired {
+            self.retire_phone_source(call);
         }
         Ok(())
     }
@@ -485,11 +500,8 @@ impl Host {
                 .iter()
                 .find(|(_, plan)| plan.progress.needs_cleanup())
                 .map(|(id, _)| id.to_string());
-            if let Some(local) = refresh.or(cleanup)
-                && matches!(self.try_refresh(&local, clock), Ok(true))
-                && let Ok(plan) = self.radio_preparation.active_plan(&local)
-            {
-                plan.progress.cleaned();
+            if let Some(local) = refresh.or(cleanup) {
+                let _ = self.try_refresh(&local, clock);
             }
             if self.phone_dials.len() > 1 {
                 self.phone_dials.rotate_left(1);
@@ -505,18 +517,9 @@ impl Host {
         if !attempt.current() {
             return Err(RuntimeError::Rejected);
         }
-        let local = &attempt.local;
         let account = &attempt.account;
-        self.authorize_phone_owner(local, &account.identity, account.generation)?;
-        if let Phase::Answered(answer) = &mut attempt.phase {
-            let io = answer.take().ok_or(RuntimeError::Rejected)?;
-            if io.local() != local
-                || io.phone_account() != Some(&account.identity)
-                || io.generations().0 != account.generation
-                || !io.source_media()
-            {
-                return Err(RuntimeError::Rejected);
-            }
+        self.authorize_phone_owner(&attempt.local, &account.identity, account.generation)?;
+        if let Some(io) = attempt.take_answer()? {
             let source = self
                 .phone_calls
                 .admit_outgoing(io, clock.now_ms, attempt.isolation.take())
@@ -556,7 +559,7 @@ impl Host {
             return Ok(true);
         }
         if !*submitted {
-            *submitted = self.try_refresh(local, clock)?;
+            *submitted = self.try_refresh(&attempt.local, clock)?;
         }
         *remaining -= 1;
         if *remaining == 0 {

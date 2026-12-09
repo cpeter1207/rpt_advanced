@@ -100,6 +100,148 @@ fn optional(relative: &str) -> CapturePath {
 }
 
 #[test]
+fn relative_provisioning_and_store_paths_resolve_under_the_service_working_directory() {
+    const CHILD: &str = "RPTADV_TEST_RELATIVE_STORE_CHILD";
+    const CONFIG: &[u8] = br#"{"store_path":"store"}"#;
+    if env::var_os(CHILD).is_some() {
+        assert_eq!(
+            read_service_provisioning(Path::new("store/../service.json")).unwrap(),
+            CONFIG
+        );
+        let store = WorkingFiles::open(Path::new("store/../store")).unwrap();
+        let sibling = WorkingFiles::open(Path::new("store")).unwrap();
+        let lease = store.try_writer_lease().unwrap();
+        let busy = sibling.try_writer_lease().unwrap_err();
+        assert_eq!(busy, CaptureError::Busy);
+        assert_eq!(busy.to_string(), "working-file lock is busy");
+        drop(lease);
+        assert!(sibling.try_writer_lease().is_ok());
+        assert!(matches!(
+            WorkingFiles::open(Path::new("")),
+            Err(CaptureError::UnsafePath)
+        ));
+        return;
+    }
+    let fixture = Fixture::new();
+    write(&fixture.parent.join("service.json"), CONFIG);
+    // Each test process has its own working directory; other tests keep theirs.
+    let status = std::process::Command::new(env::current_exe().unwrap())
+        .current_dir(&fixture.parent)
+        .args(["--exact", "working_files::tests::relative_provisioning_and_store_paths_resolve_under_the_service_working_directory"])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn provisioning_requires_a_regular_file_with_protected_permissions() {
+    let fixture = Fixture::new();
+    let source = fixture.parent.join("service.json");
+    directory(&source);
+    assert_eq!(
+        read_service_provisioning(&source),
+        Err(CaptureError::UnsafeFile)
+    );
+    fs::remove_dir(&source).unwrap();
+
+    write(&source, b"service settings");
+    mode(&source, 0o620);
+    assert_eq!(
+        read_service_provisioning(&source),
+        Err(CaptureError::UnsafeFile)
+    );
+    mode(&source, 0o600);
+    assert_eq!(
+        read_service_provisioning(&source).unwrap(),
+        b"service settings"
+    );
+
+    assert!(provisioning_owner_allowed(0, 1000));
+    assert!(provisioning_owner_allowed(1000, 1000));
+    assert!(!provisioning_owner_allowed(1001, 1000));
+}
+
+#[test]
+fn provisioning_keeps_the_new_file_when_its_readback_changes() {
+    let fixture = Fixture::new();
+    let path = fixture.parent.join("service.json");
+    let saved = fixture.parent.join("service.saved");
+    write(&path, b"original provisioning");
+    assert_eq!(
+        read_service_provisioning_with(&path, || {
+            fs::rename(&path, &saved).unwrap();
+            write(&path, b"new provisioning");
+        }),
+        Err(CaptureError::Changed)
+    );
+    assert_eq!(fs::read(&saved).unwrap(), b"original provisioning");
+    assert_eq!(
+        read_service_provisioning(&path).unwrap(),
+        b"new provisioning"
+    );
+}
+
+#[test]
+fn descriptor_exhaustion_does_not_open_or_change_provisioning() {
+    const CHILD: &str = "RPTADV_TEST_PROVISIONING_WITHOUT_NEW_DESCRIPTORS";
+    if env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "working_files::tests::descriptor_exhaustion_does_not_open_or_change_provisioning",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let path = fixture.parent.join("service.json");
+    write(&path, b"existing provisioning");
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: only this test child changes its soft limit and restores it before returning.
+    let result = unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut original), 0);
+        let limited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: original.rlim_max,
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limited), 0);
+        let result = read_service_provisioning(&path);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &original), 0);
+        result
+    };
+    assert_eq!(result, Err(CaptureError::Io));
+    assert_eq!(
+        read_service_provisioning(&path).unwrap(),
+        b"existing provisioning"
+    );
+}
+
+#[test]
+fn pinned_read_keeps_the_byte_limit_when_metadata_reports_zero() {
+    // The current test process's comm file is local, synthetic process metadata.
+    let process = File::open(format!("/proc/{}", std::process::id())).unwrap();
+    let handle = path_handle(&process, Path::new("comm")).unwrap();
+    let metadata = handle.metadata().unwrap();
+    assert_eq!(metadata.len(), 0);
+    assert_eq!(
+        read_pinned_regular(&handle, &metadata, 1).err(),
+        Some(CaptureError::Limits)
+    );
+}
+
+#[test]
 fn captures_exact_owned_bytes_with_value_free_debug() {
     let fixture = Fixture::new();
     let relative = "selected-path-value";
@@ -215,7 +357,10 @@ fn writer_lease_owns_its_directory_separately_from_working_edits() {
     let fixture = Fixture::new();
     let first = fixture.open();
     let second = fixture.open();
+    // The pinned inspection descriptor cannot itself hold the writer lease.
+    assert_eq!(lock_exclusive(&first.root), Err(CaptureError::Io));
     let writer = first.try_writer_lease().unwrap();
+    assert_eq!(format!("{writer:?}"), "WriterLease(..)");
     check_inode(&first.root, &writer.root).unwrap();
     assert!(
         rustix::io::fcntl_getfd(&writer.root)
@@ -235,6 +380,25 @@ fn writer_lease_owns_its_directory_separately_from_working_edits() {
     );
     mode(&fixture.root, 0o700);
     drop(second.try_writer_lease().unwrap());
+}
+
+#[test]
+fn protected_directory_recheck_distinguishes_retirement_from_replacement() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let name = Path::new("working");
+    let original = protected_directory(&store.root, name, store.uid).unwrap();
+    let path = fixture.root.join(name);
+    let saved = fixture.root.join("working.saved");
+    let check = || recheck_protected_directory(&original, &store.root, name, store.uid);
+    assert_eq!(check(), Ok(()));
+    fs::rename(&path, &saved).unwrap();
+    assert_eq!(check(), Err(CaptureError::Missing));
+    directory(&path);
+    assert_eq!(check(), Err(CaptureError::Changed));
+    fs::remove_dir(path).unwrap();
+    fs::rename(&saved, fixture.root.join(name)).unwrap();
+    assert_eq!(check(), Ok(()));
 }
 
 #[test]
@@ -382,6 +546,15 @@ fn root_lock_directories_and_files_require_the_effective_service_owner() {
     };
     let uid = Uid::from_raw(65_534);
     let lock = fixture.root.join("edit.lock");
+    let provisioning = fixture.parent.join("service.json");
+    write(&provisioning, br#"{"store_path":"store"}"#);
+    change_owner(&provisioning, uid);
+    assert_eq!(
+        read_service_provisioning(&provisioning),
+        Err(CaptureError::UnsafeFile)
+    );
+    change_owner(&provisioning, geteuid());
+    assert!(read_service_provisioning(&provisioning).is_ok());
 
     change_owner(&fixture.root, uid);
     assert_eq!(
@@ -688,7 +861,7 @@ fn immutable_inventory_and_removal_respect_caller_bounds() {
     let lease = store.try_writer_lease().unwrap();
     let guard = store.try_edit().unwrap();
     let bounds = CaptureLimits {
-        max_paths: 5,
+        max_paths: 7,
         max_path_bytes: 128,
         ..LIMITS
     };
@@ -706,7 +879,10 @@ fn immutable_inventory_and_removal_respect_caller_bounds() {
     guard
         .install_public_copy(manifest, b"{\"objects\":[]}", artifact_bounds)
         .unwrap();
+    let opaque_name = std::ffi::OsStr::from_bytes(b"notes-\xff");
     let notes = [
+        fixture.root.join("manifests").join(opaque_name),
+        fixture.root.join(shard).join(opaque_name),
         fixture.root.join(shard).join("README.txt"),
         fixture
             .root
@@ -718,14 +894,14 @@ fn immutable_inventory_and_removal_respect_caller_bounds() {
 
     let expected = [manifest.to_owned(), object.clone()];
     assert_eq!(guard.discover_artifacts(bounds).unwrap(), expected);
-    // Both unregistered notes count toward the inventory budget.
+    // Every unregistered entry counts toward the inventory budget.
     for limited in [
         CaptureLimits {
             max_paths: 2,
             ..bounds
         },
         CaptureLimits {
-            max_paths: 4,
+            max_paths: 6,
             ..bounds
         },
         CaptureLimits {
@@ -778,6 +954,16 @@ fn immutable_inventory_and_removal_respect_caller_bounds() {
         ),),
         Err(InstallError::Limits)
     ));
+    let object_path = fixture.root.join(&object);
+    fs::set_permissions(&object_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        guard.remove_artifact_checked(&lease, &object, captured.sha256(), artifact_bounds, || {
+            panic!("unprotected immutable file reached the removal recheck")
+        }),
+        Err(InstallError::Store(CaptureError::UnsafeFile))
+    );
+    assert_eq!(fs::read(&object_path).unwrap(), provisioned);
+    fs::set_permissions(&object_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(guard.discover_artifacts(bounds).unwrap(), expected);
     guard
         .remove_artifact_checked(&lease, &object, captured.sha256(), artifact_bounds, || {
@@ -791,6 +977,59 @@ fn immutable_inventory_and_removal_respect_caller_bounds() {
     for note in notes {
         assert_eq!(fs::read(note).unwrap(), b"operator notes");
     }
+}
+
+#[test]
+fn public_artifact_recovery_refuses_a_blocked_shard_and_private_targets() {
+    use super::immutable::{ArtifactLimits, InstallError, maintenance::ArtifactPath};
+
+    let fixture = Fixture::new();
+    for namespace in ["objects", "manifests", "journals", "private"] {
+        directory(&fixture.root.join(namespace));
+    }
+    let store = fixture.open();
+    let guard = store.try_edit().unwrap();
+    let id = uuid::Uuid::nil();
+    let shard = fixture.root.join("objects").join(id.to_string());
+    let public = format!("objects/{id}/retained.json");
+    let sealed = format!("private/{id}/{id}.sealed.json");
+    let limits = ArtifactLimits {
+        max_path_bytes: 128,
+        max_file_bytes: 64,
+    };
+    let discovery = CaptureLimits {
+        max_path_bytes: limits.max_path_bytes,
+        ..LIMITS
+    };
+    assert!(ArtifactPath::parse("notes/archive.txt").is_none());
+    assert_eq!(
+        guard.install_public_copy(&sealed, b"public bytes", limits),
+        Err(InstallError::InvalidTarget)
+    );
+    assert!(
+        fs::read_dir(fixture.root.join("private"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    write(&shard, b"retained operator notes");
+    assert_eq!(
+        guard.discover_artifacts(discovery),
+        Err(CaptureError::UnsafeFile)
+    );
+    assert_eq!(
+        guard.install_public_copy(&public, b"public bytes", limits),
+        Err(InstallError::Store(CaptureError::UnsafeFile))
+    );
+    assert_eq!(fs::read(&shard).unwrap(), b"retained operator notes");
+    let notes = fixture.parent.join("archive-notes");
+    fs::rename(shard, &notes).unwrap();
+    guard
+        .install_public_copy(&public, b"public bytes", limits)
+        .unwrap();
+    assert_eq!(guard.discover_artifacts(discovery).unwrap(), [public]);
+    assert_eq!(fs::read(notes).unwrap(), b"retained operator notes");
 }
 
 #[test]
@@ -836,6 +1075,91 @@ fn manual_permanent_links_require_expected_record_and_store_writer() {
             .unwrap(),
         Some(changed.to_vec())
     );
+}
+
+#[test]
+fn partial_voice_write_restores_the_committed_prefix_before_retry() {
+    use super::{
+        immutable::InstallError,
+        transaction::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, new_identity},
+    };
+
+    // File-size limits and SIGXFSZ disposition are process-wide.
+    const CHILD: &str = "RPTADV_TEST_PARTIAL_VOICE_WRITE";
+    let Some(mode) = env::var_os(CHILD) else {
+        for mode in ["restored", "unconfirmed"] {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "working_files::tests::partial_voice_write_restores_the_committed_prefix_before_retry",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{mode}: {stdout}"
+            );
+        }
+        return;
+    };
+    let unconfirmed = mode.as_encoded_bytes() == b"unconfirmed";
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let writer = store.try_writer_lease().unwrap();
+    let guard = store.try_edit().unwrap();
+    let id = new_identity().unwrap();
+    guard.create_voice(&writer, id, b"name", b"config").unwrap();
+    assert!(!guard.append_voice(&writer, id, 0, 6, b"abc").unwrap());
+    let dir = fixture.root.join(VOICE_DIRECTORY).join(id.to_string());
+    let staged = dir.join(STAGED_VOICE_MODEL);
+
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: these process-local calls run in the isolated child. Both limits are live.
+    let (result, restored) = unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut original), 0);
+        let limited = libc::rlimit {
+            rlim_cur: if unconfirmed { 2 } else { 4 },
+            rlim_max: original.rlim_max,
+        };
+        let prior = libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        assert_ne!(prior, libc::SIG_ERR);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limited), 0);
+        let result = guard.append_voice_with(&writer, id, 3, 6, b"def", || {
+            if unconfirmed {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&staged)
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+            }
+        });
+        let restored = libc::setrlimit(libc::RLIMIT_FSIZE, &original);
+        assert_ne!(libc::signal(libc::SIGXFSZ, prior), libc::SIG_ERR);
+        (result, restored)
+    };
+    assert_eq!(restored, 0);
+    let (prefix, retry, expected_error) = if unconfirmed {
+        (&b""[..], &b"abcdef"[..], InstallError::DurabilityUnknown)
+    } else {
+        (&b"abc"[..], &b"def"[..], InstallError::Io)
+    };
+    assert_eq!(result, Err(expected_error));
+    assert_eq!(fs::read(staged).unwrap(), prefix);
+    let draft = guard.voice_upload(id, 128).unwrap().unwrap();
+    assert_eq!((draft.offset, draft.ready), (prefix.len() as u64, false));
+    assert!(
+        guard
+            .append_voice(&writer, id, draft.offset, 6, retry)
+            .unwrap()
+    );
+    guard.commit_voice(&writer, id, 6).unwrap();
+    assert_eq!(fs::read(dir.join(VOICE_MODEL)).unwrap(), b"abcdef");
 }
 
 #[test]

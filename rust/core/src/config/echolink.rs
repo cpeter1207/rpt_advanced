@@ -384,3 +384,22 @@ impl EchoLinkSettings {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_field_defaults_and_legacy_pattern_lists_reject_ambiguous_entries() {
+        assert_eq!(default_value("transport"), Some("direct"));
+        assert_eq!(default_value("retired_voice_gain"), None);
+        assert_eq!(patterns(""), Some(Vec::new()));
+        assert_eq!(
+            patterns("n0abc, k1*"),
+            Some(vec!["N0ABC".to_owned(), "K1*".to_owned()])
+        );
+        for raw in ["N0ABC,", "N0ABC, ,K1*", ",K1*"] {
+            assert!(patterns(raw).is_none());
+        }
+    }
+}

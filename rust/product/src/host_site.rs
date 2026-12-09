@@ -165,11 +165,12 @@ impl Host {
         Ok(())
     }
     #[cfg(target_os = "linux")]
-    pub(super) fn live_site_status(
-        &mut self,
-        result: &mut crate::management::live::Domain,
-        clock: RuntimeClock,
-    ) {
+    pub(super) fn equipment_observation(
+        kind: ResourceKind,
+        name: &str,
+        s: &rpt_advanced_core::site::SiteSnapshot,
+        output_status: impl FnOnce() -> Option<crate::site::acquisition::OutputStatus>,
+    ) -> Option<serde_json::Value> {
         use rpt_advanced_core::site::ReadingQuality;
         use serde_json::json;
         let label = |quality| match quality {
@@ -178,6 +179,35 @@ impl Host {
             ReadingQuality::Fault => "fault",
             ReadingQuality::Unavailable => "unavailable",
         };
+        match kind {
+            ResourceKind::Sensor => s.sensors.get(name).map(|r| json!({
+                "value":r.current.value,"quality":label(r.current.quality),"observed_at_ms":r.current.observed_at_ms,
+                "smoothed":r.smoothed,"minimum":r.minimum.map(|v|v.value),"maximum":r.maximum.map(|v|v.value),
+                "minimum_at_ms":r.minimum.map(|v|v.observed_at_ms),"maximum_at_ms":r.maximum.map(|v|v.observed_at_ms)})),
+            ResourceKind::Input => s.inputs.get(name).map(|r| json!({
+                "value":r.value,"quality":label(r.quality),"observed_at_ms":r.observed_at_ms})),
+            ResourceKind::Alarm => s.alarms.get(name).map(|r| json!({
+                "active":r.active,"acknowledged":r.acknowledged,"unsafe":r.unsafe_condition,"reset_ready":r.reset_ready})),
+            ResourceKind::Fan => s.fans.get(name).map(|r| json!({
+                "requested_duty":r.duty,"fault":r.fault,"run_on_until_ms":r.run_on_until_ms})),
+            ResourceKind::Output => s.outputs.get(name).map(|r| {
+                let submitted = output_status();
+                json!({"requested_on":r.requested_on,"fault":r.fault,"pulse_deadline_ms":r.pulse_deadline_ms,
+                    "submitted":submitted.as_ref().and_then(|s|s.submitted).map(|(level,at)|json!({"level":level,"observed_at_ms":at})),
+                    "submission_quality":label(submitted.map_or(ReadingQuality::Unavailable,|s|s.quality)),
+                    "readback":null})
+            }),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn live_site_status(
+        &mut self,
+        result: &mut crate::management::live::Domain,
+        clock: RuntimeClock,
+    ) {
+        use serde_json::json;
         let Some(domain) = self.runtime.modular_configuration().cloned() else {
             return;
         };
@@ -206,28 +236,12 @@ impl Host {
                     continue;
                 };
                 let name = key.as_str();
-                let observation = match kind {
-                    ResourceKind::Sensor => s.sensors.get(name).map(|r| json!({
-                        "value":r.current.value,"quality":label(r.current.quality),"observed_at_ms":r.current.observed_at_ms,
-                        "smoothed":r.smoothed,"minimum":r.minimum.map(|v|v.value),"maximum":r.maximum.map(|v|v.value),
-                        "minimum_at_ms":r.minimum.map(|v|v.observed_at_ms),"maximum_at_ms":r.maximum.map(|v|v.observed_at_ms)})),
-                    ResourceKind::Input => s.inputs.get(name).map(|r| json!({
-                        "value":r.value,"quality":label(r.quality),"observed_at_ms":r.observed_at_ms})),
-                    ResourceKind::Alarm => s.alarms.get(name).map(|r| json!({
-                        "active":r.active,"acknowledged":r.acknowledged,"unsafe":r.unsafe_condition,"reset_ready":r.reset_ready})),
-                    ResourceKind::Fan => s.fans.get(name).map(|r| json!({
-                        "requested_duty":r.duty,"fault":r.fault,"run_on_until_ms":r.run_on_until_ms})),
-                    ResourceKind::Output => s.outputs.get(name).map(|r| {
-                        let local=scope_name(owner);
-                        let submitted=self.site_radio.output_status(&local,name)
-                            .or_else(|| self.site_acquisition.output_status(&local,name));
-                        json!({"requested_on":r.requested_on,"fault":r.fault,"pulse_deadline_ms":r.pulse_deadline_ms,
-                            "submitted":submitted.as_ref().and_then(|s|s.submitted).map(|(level,at)|json!({"level":level,"observed_at_ms":at})),
-                            "submission_quality":label(submitted.map_or(ReadingQuality::Unavailable,|s|s.quality)),
-                            "readback":null})
-                    }),
-                    _ => None,
-                };
+                let observation = Self::equipment_observation(*kind, name, s, || {
+                    let local = scope_name(owner);
+                    self.site_radio
+                        .output_status(&local, name)
+                        .or_else(|| self.site_acquisition.output_status(&local, name))
+                });
                 if let Some(mut fields) = observation {
                     fields["key"] = json!(name);
                     if *kind == ResourceKind::Sensor
@@ -245,52 +259,49 @@ impl Host {
     /// Append control snapshots only; requested/submitted values never imply electrical readback.
     pub(super) fn write_site_status(
         &mut self,
-        local: &str,
+        domain: &RuntimeConfiguration,
+        scope: ResourceScope,
         text: &mut String,
     ) -> Result<(), RuntimeError> {
         use std::fmt::Write;
+        let local = scope_name(scope);
         let now_ms = self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let mut snapshot = self
             .runtime
-            .site_controller(local)
+            .site_controller(&local)
             .ok_or(RuntimeError::MissingNode)?
             .snapshot(now_ms);
-        if let Some(domain) = self.runtime.modular_configuration().cloned()
-            && let Ok(id) = local.parse()
-            && let Some(view) = domain.scopes.get(&ResourceScope::Port(id))
+        if let ResourceScope::Port(_) = scope
+            && let Some(view) = domain.scopes.get(&scope)
         {
-            for ((kind, key), (binding, _)) in &view.equipment.effective {
-                if binding.scope == ResourceScope::Port(id)
-                    || !matches!(
-                        kind,
-                        ResourceKind::Alarm | ResourceKind::Output | ResourceKind::Fan
-                    )
-                {
-                    continue;
-                }
-                let Some(owner) = self.runtime.site_controller(&scope_name(binding.scope)) else {
-                    continue;
-                };
+            // Take one coherent snapshot of the port's shared site owner.
+            let site = ResourceScope::Site(domain.registry.site_id());
+            if let Some(owner) = self.runtime.site_controller(&scope_name(site)) {
                 let state = owner.snapshot(now_ms);
-                let key = key.as_str();
-                match kind {
-                    ResourceKind::Alarm => {
-                        if let Some(value) = state.alarms.get(key) {
-                            snapshot.alarms.insert(key.to_owned(), *value);
-                        }
-                    }
-                    ResourceKind::Output => {
-                        if let Some(value) = state.outputs.get(key) {
-                            snapshot.outputs.insert(key.to_owned(), *value);
-                        }
-                    }
-                    ResourceKind::Fan => {
-                        if let Some(value) = state.fans.get(key) {
-                            snapshot.fans.insert(key.to_owned(), *value);
-                        }
-                    }
-                    _ => {}
-                }
+                let inherits = |kind, name: &str| {
+                    view.equipment
+                        .effective
+                        .get(&(kind, PortKey::new(name)))
+                        .is_some_and(|(binding, _)| binding.scope == site)
+                };
+                snapshot.alarms.extend(
+                    state
+                        .alarms
+                        .into_iter()
+                        .filter(|(name, _)| inherits(ResourceKind::Alarm, name)),
+                );
+                snapshot.outputs.extend(
+                    state
+                        .outputs
+                        .into_iter()
+                        .filter(|(name, _)| inherits(ResourceKind::Output, name)),
+                );
+                snapshot.fans.extend(
+                    state
+                        .fans
+                        .into_iter()
+                        .filter(|(name, _)| inherits(ResourceKind::Fan, name)),
+                );
             }
         }
         let age = |observed: Option<u64>| observed.map(|time| now_ms.saturating_sub(time));
@@ -328,7 +339,7 @@ impl Host {
             );
         }
         for (name, output) in snapshot.outputs {
-            let owner = self.declaration(local, ResourceKind::Output, &name);
+            let owner = self.declaration(&local, ResourceKind::Output, &name);
             let submitted = self
                 .site_radio
                 .output_status(&owner, &name)
@@ -355,7 +366,7 @@ impl Host {
             );
         }
         for ((node, target, _), fault) in &self.site_delivery.faults {
-            if node == local {
+            if node == &local {
                 let _ = writeln!(text, "    site-action {target} fault={fault:?}");
             }
         }
@@ -365,13 +376,11 @@ impl Host {
     /// Drive station policy on the existing control owner, without waiting for I/O or media.
     pub(super) fn advance_sites(&mut self, clock: RuntimeClock) {
         if self.site_delivery.revision != self.runtime.revision() {
-            if self.runtime.modular_configuration().is_some() {
-                for (scope, name, kind) in self.site_delivery.faults.keys() {
-                    if let Some(kind) = kind
-                        && let Some(site) = self.runtime.site_controller(scope)
-                    {
-                        site.retry_actuator_delivery(*kind, name);
-                    }
+            for (scope, name, kind) in self.site_delivery.faults.keys() {
+                if let Some(kind) = kind
+                    && let Some(site) = self.runtime.site_controller(scope)
+                {
+                    site.retry_actuator_delivery(*kind, name);
                 }
             }
             self.site_delivery = Delivery {
@@ -440,12 +449,9 @@ impl Host {
         self.site_delivery.pending = pending;
     }
     fn live_ptt(&self, name: &str, now_ms: u64) -> Option<bool> {
-        with_live_station(
-            &self.leases,
-            name,
-            self.runtime.modular_configuration().is_some(),
-            |_, status| status.transmit_observation(now_ms),
-        )
+        with_live_station(&self.leases, name, |_, status| {
+            status.transmit_observation(now_ms)
+        })
         .flatten()
     }
 
@@ -694,9 +700,8 @@ impl Host {
         let mut readings = self
             .site_acquisition
             .poll(now_ms, |node| self.runtime.equipment_work(node));
-        let modular = self.runtime.modular_configuration().is_some();
         let radio = self.site_radio.poll(now_ms, |owner, bank, operation| {
-            with_live_station(&self.leases, owner, modular, |worker, _| {
+            with_live_station(&self.leases, owner, |worker, _| {
                 worker.site_operation(bank, operation)
             })
             .ok_or(-7)?
@@ -715,15 +720,12 @@ impl Host {
 pub(super) fn with_live_station<T>(
     leases: &[(String, Arc<Mutex<Lease>>)],
     name: &str,
-    modular: bool,
     visit: impl FnOnce(&mut RadioWorker, &crate::worker::RadioStatus) -> T,
 ) -> Option<T> {
-    #[cfg(not(target_os = "linux"))]
-    let _ = modular;
     for (_, lease) in leases.iter().rev().filter(|(key, _)| key == name) {
         let mut lease = lease.lock().unwrap_or_else(|error| error.into_inner());
         #[cfg(target_os = "linux")]
-        if modular && lease.binding.active.is_none() {
+        if lease.binding.active.is_none() {
             continue;
         }
         if lease.quiescing || lease.quiesced {
@@ -754,37 +756,25 @@ fn scope_observations(
 ) -> SiteObservations {
     let view = &domain.scopes[&scope].equipment;
     let mut result = SiteObservations::default();
-    for sensor in view.settings.sensors.iter().filter(|s| s.enabled) {
-        if let Some(binding) =
-            view.acquisition_owner(ResourceKind::Sensor, &PortKey::new(&sensor.name))
-            && let Some(value) = physical
-                .get(&scope_name(binding.scope))
-                .and_then(|p| p.sensors.get(&sensor.name))
+    for (name, owner) in view.sensor_acquisitions() {
+        if let Some(value) = physical
+            .get(&scope_name(owner))
+            .and_then(|p| p.sensors.get(name))
         {
-            result.sensors.insert(sensor.name.clone(), value.clone());
+            result.sensors.insert(name.to_owned(), value.clone());
         }
     }
-    for input in view
-        .settings
-        .inputs
-        .iter()
-        .filter(|i| i.enabled && view.allows(ResourceKind::Input, &i.name))
-    {
-        if let Some(binding) =
-            view.acquisition_owner(ResourceKind::Input, &PortKey::new(&input.name))
+    for (name, owner, invert) in view.input_acquisitions() {
+        if view.allows(ResourceKind::Input, name)
             && let Some(value) = physical
-                .get(&scope_name(binding.scope))
-                .and_then(|p| p.inputs.get(&input.name))
-            && let Some(owner) = domain.acquisition[&binding.scope]
-                .inputs
-                .iter()
-                .find(|i| i.name == input.name)
+                .get(&scope_name(owner))
+                .and_then(|p| p.inputs.get(name))
         {
             let mut logical = value.clone();
-            if owner.active_high != input.active_high {
+            if invert {
                 logical.value = logical.value.map(|v| !v);
             }
-            result.inputs.insert(input.name.clone(), logical);
+            result.inputs.insert(name.to_owned(), logical);
         }
     }
     for output in &view.settings.outputs {
@@ -797,4 +787,195 @@ fn scope_observations(
         }
     }
     result
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+    use crate::fixture::station::{LOCAL, SITE, prepare};
+    use rpt_advanced_core::site::{Observation, ReadingQuality};
+    use serde_json::json;
+
+    #[test]
+    fn an_inherited_contact_waits_for_a_physical_sample_and_keeps_its_timestamp() {
+        let config = prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"},"gpio":{"wiring_profile":"dudeusb","pins":{"8":"in"}}}),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Input,
+                    "door",
+                    json!({"enabled":true,"source":{"type":"interface","node":"1000","property":"/gpio/pins/8"}}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::Input,
+                    "door",
+                    json!({"active_level":"low"}),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Sensor,
+                    "door-level",
+                    json!({"enabled":true,"source":{"type":"interface","node":"1000","property":"/gpio/pins/8"}}),
+                ),
+            ],
+        );
+        let site = ResourceScope::Site(SITE.parse().unwrap());
+        let port = ResourceScope::Port(LOCAL.parse().unwrap());
+        let domain = config.runtime();
+        let mut physical = BTreeMap::new();
+        for readings in [None, Some(SiteObservations::default())] {
+            physical.extend(readings.map(|reading| (SITE.to_owned(), reading)));
+            for scope in [site, port] {
+                let missing = scope_observations(domain, scope, &physical);
+                assert!(missing.inputs.is_empty());
+                assert!(missing.sensors.is_empty());
+            }
+        }
+
+        physical.get_mut(SITE).unwrap().sensors.insert(
+            "door-level".into(),
+            Observation {
+                value: Some(1.0),
+                observed_at_ms: Some(72),
+                quality: ReadingQuality::Valid,
+            },
+        );
+        physical.get_mut(SITE).unwrap().inputs.insert(
+            "door".into(),
+            Observation {
+                value: Some(true),
+                observed_at_ms: Some(73),
+                quality: ReadingQuality::Valid,
+            },
+        );
+        for (scope, active) in [(site, true), (port, false)] {
+            let observed = scope_observations(domain, scope, &physical);
+            let reading = &observed.inputs["door"];
+            assert_eq!(reading.value, Some(active));
+            assert_eq!(reading.observed_at_ms, Some(73));
+            assert_eq!(reading.quality, ReadingQuality::Valid);
+            let sensor = &observed.sensors["door-level"];
+            assert_eq!(sensor.value, Some(1.0));
+            assert_eq!(sensor.observed_at_ms, Some(72));
+            assert_eq!(sensor.quality, ReadingQuality::Valid);
+        }
+    }
+
+    #[test]
+    fn shared_connector_names_keep_their_distinct_acquisition_owners() {
+        let source = |pin| {
+            json!({
+                "type":"interface",
+                "node":"1000",
+                "property":format!("/parallel/pins/{pin}")
+            })
+        };
+        let config = prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({
+                        "audio":{"device_identifier":"usb"},
+                        "parallel":{"device":"/dev/parport0","inputs":{"10":"in","12":"in"}}
+                    }),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Input,
+                    "door",
+                    json!({"enabled":true,"source":source(10)}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::Input,
+                    "door",
+                    json!({"active_level":"low","source":source(12)}),
+                ),
+                (
+                    SITE,
+                    ResourceKind::Sensor,
+                    "level",
+                    json!({"enabled":true,"source":source(10)}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::Sensor,
+                    "level",
+                    json!({"source":source(12)}),
+                ),
+            ],
+        );
+        let site = ResourceScope::Site(SITE.parse().unwrap());
+        let port = ResourceScope::Port(LOCAL.parse().unwrap());
+        let domain = config.runtime();
+        let readings = |level, active, time| SiteObservations {
+            sensors: [(
+                "level".into(),
+                Observation {
+                    value: Some(level),
+                    observed_at_ms: Some(time),
+                    quality: ReadingQuality::Valid,
+                },
+            )]
+            .into(),
+            inputs: [(
+                "door".into(),
+                Observation {
+                    value: Some(active),
+                    observed_at_ms: Some(time),
+                    quality: ReadingQuality::Valid,
+                },
+            )]
+            .into(),
+            ..SiteObservations::default()
+        };
+        let mut physical = BTreeMap::from([
+            (SITE.to_owned(), readings(1.0, true, 72)),
+            (LOCAL.to_owned(), readings(0.0, false, 73)),
+        ]);
+        for (scope, pin, level, active, time) in
+            [(site, 10, 1.0, true, 72), (port, 12, 0.0, false, 73)]
+        {
+            let settings = &domain.scopes[&scope].equipment;
+            for (kind, name) in [
+                (ResourceKind::Sensor, "level"),
+                (ResourceKind::Input, "door"),
+            ] {
+                let owner = settings
+                    .acquisition_owner(kind, &PortKey::new(name))
+                    .unwrap();
+                assert_eq!(owner.scope, scope);
+            }
+            let job = &domain.acquisition[&scope].inputs[0];
+            assert_eq!(
+                job.interface.as_ref().unwrap().property,
+                format!("/parallel/pins/{pin}")
+            );
+            let status = scope_observations(domain, scope, &physical);
+            assert_eq!(status.sensors["level"].value, Some(level));
+            assert_eq!(status.sensors["level"].observed_at_ms, Some(time));
+            assert_eq!(status.inputs["door"].value, Some(active));
+            assert_eq!(status.inputs["door"].observed_at_ms, Some(time));
+        }
+        physical.remove(LOCAL);
+        let status = scope_observations(domain, port, &physical);
+        assert!(status.sensors.is_empty());
+        assert!(status.inputs.is_empty());
+        assert_eq!(
+            scope_observations(domain, site, &physical).inputs["door"].value,
+            Some(true)
+        );
+    }
 }

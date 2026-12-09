@@ -18,6 +18,8 @@ const EXCHANGE_BUDGET: Duration = Duration::from_secs(15);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 mod transport;
+#[cfg(test)]
+pub(crate) use transport::with_busy_resolver;
 /// Release the shared DNS worker after the last registrar withdraws. A busy
 /// resolver retains this frontend and its code until a later successful retry.
 pub fn drain_resolver() -> bool {
@@ -286,18 +288,15 @@ fn read_registration_response(
 }
 
 fn request_body(target: &RegistrationTarget) -> SecretBytes {
-    use std::io::Write;
     // A JSON string expands by at most six bytes per UTF-8 byte. Reserve once
     // before writing any password so reallocation cannot release unwiped bytes.
     let password =
         std::str::from_utf8(target.secret.expose_bytes()).expect("validated registrar password");
     let capacity = 128 + 12 * target.node.len() + 6 * password.len();
     SecretBytes::try_fill(capacity, |out| -> std::io::Result<()> {
-        write!(
-            out,
-            "{{\"port\":{},\"data\":{{\"nodes\":{{",
-            target.local_port
-        )?;
+        out.extend_from_slice(b"{\"port\":");
+        out.extend_from_slice(target.local_port.to_string().as_bytes());
+        out.extend_from_slice(b",\"data\":{\"nodes\":{");
         serde_json::to_writer(&mut *out, &target.node)?;
         out.extend_from_slice(b":{\"node\":");
         serde_json::to_writer(&mut *out, &target.node)?;
@@ -339,18 +338,20 @@ pub struct RegistrarIdentity {
 }
 
 /// Sanitized remote state, independent of local listener adoption.
+/// Values are the managed ASL provider status codes consumed by Product.
+#[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RegistrarState {
     /// Prepared without starting network work.
-    Dormant,
+    Dormant = 1,
     /// A first request is scheduled or in flight.
-    Pending,
+    Pending = 2,
     /// The selected registrar confirmed this attempt.
-    Registered,
+    Registered = 3,
     /// A failed request will retry at the configured interval.
-    Retry,
+    Retry = 4,
     /// This attempt cannot publish another remote result.
-    Withdrawn,
+    Withdrawn = 5,
 }
 
 impl ManagedRegistrar {
@@ -425,6 +426,11 @@ impl ManagedRegistrar {
                 Err(error)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_worker_start(&mut self) -> std::io::Result<()> {
+        self.start_with(|_| Err(std::io::ErrorKind::WouldBlock.into()))
     }
 
     /// Observe only this attempt, including when an older request finishes late.
@@ -606,6 +612,31 @@ mod tests {
     }
 
     #[test]
+    fn registrar_preserves_response_bytes_across_an_interrupted_read() {
+        use std::io::{self, Read};
+
+        struct InterruptedOnce(bool);
+        impl Read for InterruptedOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        let reader = br#"{"refresh":47,"data":"success"#
+            .as_slice()
+            .chain(InterruptedOnce(true))
+            .chain(br#"fully registered"}"#.as_slice());
+        assert_eq!(
+            super::read_registration_response(reader, 60, TEST_NODE, || super::EXCHANGE_BUDGET),
+            Ok(Duration::from_secs(47))
+        );
+    }
+
+    #[test]
     fn expired_registrar_exchange_skips_lookup() {
         use std::{
             io,
@@ -731,7 +762,7 @@ mod tests {
             record_version: [3; 16],
             attempt: 1_u64.try_into().unwrap(),
         };
-        let mut registrar = ManagedRegistrar::prepare(
+        let registrar = ManagedRegistrar::prepare(
             identity,
             716701_u64.try_into().unwrap(),
             Some("https://fixture.invalid/"),
@@ -741,12 +772,34 @@ mod tests {
         )
         .unwrap();
         let dispatched = registrar.target.clone();
+        assert_eq!(dispatched.url(), "https://fixture.invalid/");
+        assert_eq!(dispatched.local_port(), 4569);
+        assert_eq!(dispatched.interval_seconds(), 60);
         registrar
             .state
             .store(super::PENDING, super::Ordering::Release);
+        assert!(dispatched.record_observation(true));
+        assert_eq!(registrar.state(), RegistrarState::Registered);
+        assert_eq!(registrar.state() as u32, 3);
         assert!(dispatched.record_observation(false));
         assert_eq!(registrar.state(), RegistrarState::Retry);
-        assert!(registrar.withdraw());
+        assert_eq!(registrar.state() as u32, 4);
+        // A result can arrive after withdrawal publishes its observation fence but before the
+        // worker sees its separate stop flag. The worker must exit without scheduling a retry.
+        let registrar = std::cell::RefCell::new(registrar);
+        let completed = std::cell::Cell::new(false);
+        super::registration_loop(
+            super::Arc::new(super::ArrayQueue::new(1)),
+            super::Arc::new(super::AtomicBool::new(false)),
+            vec![dispatched.clone()],
+            |_| {
+                assert!(!completed.replace(true), "withdrawn target was retried");
+                assert!(registrar.borrow_mut().withdraw());
+                Ok(Duration::ZERO)
+            },
+        );
+        assert!(completed.get());
+        let registrar = registrar.into_inner();
         for success in [true, false] {
             assert!(!dispatched.record_observation(success));
             assert_eq!(registrar.state(), RegistrarState::Withdrawn);
@@ -940,7 +993,8 @@ mod tests {
     #[test]
     fn registration_accepts_the_selected_node_status_from_asl() {
         for body in [
-            br#"{"data":["524951 successfully registered @192.0.2.15:4569."]}"#.as_slice(),
+            br#"{"data":[]}"#.as_slice(),
+            br#"{"data":["524951 successfully registered @192.0.2.15:4569."]}"#,
             br#"{"data":["524950 failed authentication. Please check your password and node number."]}"#,
             br#"{"data":["524950 successfully registered @not-a-socket."]}"#,
         ] {
@@ -1041,7 +1095,7 @@ mod tests {
             .unwrap();
             stream.write_all(body).unwrap();
         });
-        let busy = target.start_with(|_| Err(std::io::ErrorKind::WouldBlock.into()));
+        let busy = target.refuse_worker_start();
         assert_eq!(busy.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(target.state(), RegistrarState::Dormant);
         target.start().unwrap();

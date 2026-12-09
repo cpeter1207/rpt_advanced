@@ -62,6 +62,20 @@ pub(crate) struct Worker {
     incoming: mpsc::Receiver<calls::Receipt>,
     client: calls::Client,
 }
+
+fn finish_worker_startup(
+    ready: mpsc::Receiver<Result<(), Error>>,
+    thread: JoinHandle<Result<(), Error>>,
+) -> Result<JoinHandle<Result<(), Error>>, Error> {
+    match ready.recv().unwrap_or(Err(Error::Owner)) {
+        Ok(()) => Ok(thread),
+        Err(error) => {
+            let _ = thread.join();
+            Err(error)
+        }
+    }
+}
+
 impl Worker {
     pub(crate) fn from_provider(provider: Arc<Provider>) -> Result<Self, Error> {
         let catalog = Arc::new(super::codec::load_catalog().map_err(|_| Error::Owner)?);
@@ -90,21 +104,16 @@ impl Worker {
                 result
             })
             .map_err(|_| Error::Owner)?;
-        match started.recv().unwrap_or(Err(Error::Owner)) {
-            Ok(()) => Ok(Self {
-                sender,
-                thread: Some(thread),
-                _provider: provider,
-                _catalog: catalog,
-                stop_failed: false,
-                incoming: receipts,
-                client,
-            }),
-            Err(error) => {
-                let _ = thread.join();
-                Err(error)
-            }
-        }
+        let thread = finish_worker_startup(started, thread)?;
+        Ok(Self {
+            sender,
+            thread: Some(thread),
+            _provider: provider,
+            _catalog: catalog,
+            stop_failed: false,
+            incoming: receipts,
+            client,
+        })
     }
     /// Clone only the existing serial reactor's checked command sender.
     pub(crate) fn client(&self) -> calls::Client {
@@ -256,9 +265,7 @@ impl Reactor {
                 // The product can retry the old selection if this restoration also fails.
                 let mut restore = Ok(());
                 for (touched, old, _) in candidate.retained[..=index].iter().rev() {
-                    if let Err(error) = touched.borrow_mut().set_delays(*old) {
-                        restore = Err(error);
-                    }
+                    restore = touched.borrow_mut().set_delays(*old).and(restore);
                 }
                 self.retire(candidate.added);
                 return restore.and(Err(error));
@@ -419,14 +426,12 @@ impl Entry {
         now + Duration::from_secs(30)
     }
     fn activate(&mut self, now: Instant) -> Result<(), Error> {
-        {
-            if let Err(error) = self.account.activate() {
-                self.begin_shutdown(now);
-                return Err(error.into());
-            }
-            self.authentication = Some(self.auth_deadline(now));
-            self.last = self.account.status()?;
+        if let Err(error) = self.account.activate() {
+            self.begin_shutdown(now);
+            return Err(error.into());
         }
+        self.authentication = Some(self.auth_deadline(now));
+        self.last = self.account.status()?;
         Ok(())
     }
     fn begin_shutdown(&mut self, now: Instant) {
@@ -482,28 +487,7 @@ impl Entry {
         }
         false
     }
-    fn service(&mut self, now: Instant) {
-        let now = now.max(Instant::now());
-        // Check existing deadlines before native work or a queued success can renew them.
-        if self.expired(now) {
-            return;
-        }
-        let observed = self.account.service().and_then(|()| self.account.status());
-        let status = match observed {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!(
-                    "phone account {}: {error}",
-                    self.settings.account.account_id()
-                );
-                self.begin_shutdown(now);
-                return;
-            }
-        };
-        let now = now.max(Instant::now());
-        if !matches!(status.state, 7 | 8) && self.expired(now) {
-            return;
-        }
+    fn record_status(&mut self, status: Status, now: Instant) {
         if status.state != self.last.state || status.sip_status != self.last.sip_status {
             eprintln!(
                 "phone account {}: SIP state {} response {}",
@@ -521,22 +505,54 @@ impl Entry {
             self.binding = Some(now + Duration::from_secs(u64::from(status.accepted_expires)));
         }
         self.last = status;
+    }
+
+    fn fail_service_turn(&mut self, error: Error, now: Instant) {
+        eprintln!(
+            "phone account {}: {error}",
+            self.settings.account.account_id()
+        );
+        self.begin_shutdown(now);
+    }
+
+    fn service(&mut self, now: Instant) {
+        self.service_with_clock(now, &mut Instant::now);
+    }
+
+    fn service_with_clock(&mut self, now: Instant, read_clock: &mut dyn FnMut() -> Instant) {
+        let now = now.max(read_clock());
+        // Check existing deadlines before native work or a queued success can renew them.
+        if self.expired(now) {
+            return;
+        }
+        let observed = self.account.service().and_then(|()| self.account.status());
+        self.finish_service_turn(observed, now, read_clock);
+    }
+
+    fn finish_service_turn(
+        &mut self,
+        observed: Result<Status, crate::sip_provider::Error>,
+        now: Instant,
+        read_clock: &mut dyn FnMut() -> Instant,
+    ) {
+        let status = match observed {
+            Ok(status) => status,
+            Err(error) => {
+                self.fail_service_turn(error.into(), now);
+                return;
+            }
+        };
+        let now = now.max(read_clock());
+        if !matches!(status.state, 7 | 8) && self.expired(now) {
+            return;
+        }
+        self.record_status(status, now);
         if let Err(error) = self.collect_calls() {
-            eprintln!(
-                "phone account {}: {error}",
-                self.settings.account.account_id()
-            );
-            self.begin_shutdown(now);
+            self.fail_service_turn(error, now);
         }
         match status.state {
-            7 => {
-                if self.account.destroy().is_ok() {
-                    self.done = true;
-                } else {
-                    self.abandon();
-                }
-            }
-            8 => self.abandon(),
+            7 if self.account.destroy().is_ok() => self.done = true,
+            7 | 8 => self.abandon(),
             5 => self.begin_shutdown(now),
             4 if self.retiring => self.begin_shutdown(now),
             1 if self.authentication.is_none() => {
@@ -572,9 +588,125 @@ mod tests {
     }
 
     #[test]
+    fn failed_sip_startup_joins_the_actor_before_returning() {
+        use super::{Error, finish_worker_startup};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        for tell_owner in [true, false] {
+            let (ready, started) = mpsc::sync_channel(1);
+            let exited = Arc::new(AtomicBool::new(false));
+            let exit_guard = Arc::clone(&exited);
+            let worker = std::thread::spawn(move || {
+                if tell_owner {
+                    ready.send(Err(Error::Owner)).unwrap();
+                }
+                drop(ready);
+                exit_guard.store(true, Ordering::Release);
+                Err(Error::Owner)
+            });
+            assert!(matches!(
+                finish_worker_startup(started, worker),
+                Err(Error::Owner)
+            ));
+            assert!(exited.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn occupied_sip_bind_retries_on_the_same_released_loopback_port() {
+        use crate::sip_provider::{Account, Error, Settings};
+
+        fn shutdown(account: Account) {
+            account.shutdown().unwrap();
+            wait_for("native SIP shutdown did not complete", || {
+                account.service().unwrap();
+                (account.status().unwrap().state == 7).then_some(())
+            });
+            drop(account);
+        }
+
+        let provider = provider();
+        assert!(provider.can_originate());
+        let occupied = socket();
+        let binding = occupied.local_addr().unwrap();
+        let registrar = socket();
+        let endpoint = registrar.local_addr().unwrap();
+        registrar
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let settings = Settings {
+            generation: 7,
+            expires: 60,
+            bind: &binding.to_string(),
+            next_hop: &endpoint.to_string(),
+            registrar: &format!("sip:{endpoint}"),
+            aor: &format!("sip:desk@{endpoint}"),
+            username: "desk",
+            password: "fixture-only",
+        };
+        let error = match provider.prepare(&settings) {
+            Err(error) => error,
+            Ok(unexpected) => {
+                shutdown(unexpected);
+                panic!("Sofia accepted a bind while the exclusive UDP socket was live");
+            }
+        };
+        assert_eq!(error, Error::Status(-4));
+        assert_eq!(error.to_string(), "SIP registration provider returned -4");
+        assert!(receive_pending(&registrar, &mut [0; 8192]).is_none());
+        drop(occupied);
+
+        let account = provider.prepare(&settings).unwrap();
+        assert_eq!(account.status().unwrap().state, 0);
+        let mut wire = [0; 8192];
+        assert!(receive_pending(&registrar, &mut wire).is_none());
+        account.activate().unwrap();
+        let mut exchange = || {
+            account.service().unwrap();
+            receive_pending(&registrar, &mut wire)
+        };
+        let (register, source) =
+            wait_for("Sofia did not register on the retried port", &mut exchange);
+        assert_eq!(source, binding);
+        assert!(register.starts_with("REGISTER "));
+        registrar
+            .send_to(
+                registrar::response(&register, 200, false).as_bytes(),
+                source,
+            )
+            .unwrap();
+        wait_for("retried SIP registration was not accepted", || {
+            account.service().unwrap();
+            (account.status().unwrap().state == 2).then_some(())
+        });
+        account.unregister().unwrap();
+        let (withdrawal, source) = wait_for("Sofia did not withdraw the registration", exchange);
+        assert_eq!(source, binding);
+        assert_eq!(registrar::header(&withdrawal, "Expires"), "0");
+        registrar
+            .send_to(
+                registrar::response(&withdrawal, 200, false).as_bytes(),
+                source,
+            )
+            .unwrap();
+        wait_for("SIP withdrawal did not complete", || {
+            account.service().unwrap();
+            (account.status().unwrap().state == 4).then_some(())
+        });
+        shutdown(account);
+        drop(UdpSocket::bind(binding).unwrap());
+    }
+
+    #[test]
     fn unanswered_registration_and_expired_binding_shut_down_independently() {
         let provider = provider();
-        for granted in [None, Some(60)] {
+        for (granted, expires_during_service) in
+            [(None, false), (Some(60), false), (Some(60), true)]
+        {
             let registrar = socket();
             let mut registration = Entry::new(&provider, route(&registrar, 3, 7)).unwrap();
             let started = Instant::now();
@@ -591,6 +723,16 @@ mod tests {
                 poll_registrar(&mut registration, Instant::now())
             });
             assert!(initial.starts_with("REGISTER "));
+            assert_eq!(registration.last.state, 1);
+            let media = socket();
+            let offer =
+                crate::sip::media::MediaDescription::offer(media.local_addr().unwrap(), 7).unwrap();
+            let destination = format!("sip:741@{}", registrar.local_addr().unwrap());
+            assert_eq!(
+                registration.account.originate_call(&destination, &offer),
+                Err(crate::sip_provider::Error::Status(-3))
+            );
+            assert!(registration.account.next_call().unwrap().is_none());
 
             let deadline = if let Some(seconds) = granted {
                 registrar
@@ -600,13 +742,25 @@ mod tests {
                         contact,
                     )
                     .unwrap();
-                wait_for("SIP binding was not registered", || {
-                    registration.service(Instant::now());
-                    (registration.last.state == 2).then_some(())
-                });
-                assert_eq!(registration.last.accepted_expires, u32::from(seconds));
-                assert!(registration.authentication.is_none());
-                registration.binding.unwrap()
+                if expires_during_service {
+                    // The native success is ready for the host but has not renewed its lease.
+                    let accepted = wait_for("SIP provider did not accept the binding", || {
+                        registration.account.service().unwrap();
+                        let status = registration.account.status().unwrap();
+                        (status.state == 2).then_some(status)
+                    });
+                    assert_eq!(accepted.accepted_expires, u32::from(seconds));
+                    assert_eq!(registration.last.state, 1);
+                    registration.authentication.unwrap()
+                } else {
+                    wait_for("SIP binding was not registered", || {
+                        registration.service(Instant::now());
+                        (registration.last.state == 2).then_some(())
+                    });
+                    assert_eq!(registration.last.accepted_expires, u32::from(seconds));
+                    assert!(registration.authentication.is_none());
+                    registration.binding.unwrap()
+                }
             } else {
                 assert_eq!(registration.last.registrations, 0);
                 assert!(registration.binding.is_none());
@@ -617,8 +771,20 @@ mod tests {
                 registration.authentication.unwrap()
             };
 
-            assert!(!registration.expired(deadline - Duration::from_millis(1)));
-            registration.service(deadline);
+            let before = deadline - Duration::from_millis(1);
+            assert!(!registration.expired(before));
+            if expires_during_service {
+                let prior = registration.last;
+                let mut samples = [before, deadline].into_iter();
+                registration.service_with_clock(before, &mut || samples.next().unwrap());
+                assert!(samples.next().is_none());
+                assert_eq!(
+                    registration.last, prior,
+                    "expired success was not published"
+                );
+            } else {
+                registration.service(deadline);
+            }
             assert_eq!(registration.shutdown, Some(deadline + SHUTDOWN_LIMIT));
             assert!(registration.authentication.is_none());
             assert!(registration.binding.is_none());
@@ -651,22 +817,236 @@ mod tests {
     }
 
     #[test]
-    fn unanswered_withdrawal_leaves_native_owner_until_shutdown_completes() {
-        use super::{Command, Error, Reactor, calls, mailbox, mpsc};
-        use std::sync::Arc;
+    fn typed_provider_failure_quiesces_an_unaccepted_registration() {
+        let provider = provider();
+        for retry_activation in [false, true] {
+            let registrar = socket();
+            let mut registration = Entry::new(&provider, route(&registrar, 3, 7)).unwrap();
+            let now = Instant::now();
+            registration.activate(now).unwrap();
+            let pending = registration.last;
+            assert_eq!(pending.state, 1);
+            assert!(registration.authentication.is_some());
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (sender, receiver) = mailbox::channel(1);
-        let (incoming, _receipts) = mpsc::sync_channel(8);
-        let mut reactor = Reactor::new(
-            provider(),
-            calls::Client::new(sender.clone()),
-            incoming,
-            Arc::new(crate::sip::codec::load_catalog().unwrap()),
+            if retry_activation {
+                // The released provider only admits activation of a prepared account.
+                assert!(matches!(
+                    registration.activate(now),
+                    Err(super::Error::Provider(_))
+                ));
+            } else {
+                // The released provider rejects withdrawal of an unaccepted registration.
+                let error = registration.account.unregister().unwrap_err();
+                assert_eq!(error, crate::sip_provider::Error::Status(-3));
+                registration.finish_service_turn(Err(error), now, &mut || {
+                    panic!("a failed service turn must not sample a post-service time")
+                });
+            }
+            assert_eq!(registration.last, pending);
+            assert!(registration.authentication.is_none());
+            assert!(registration.binding.is_none());
+            assert_eq!(registration.shutdown, Some(now + SHUTDOWN_LIMIT));
+
+            wait_for(
+                "the failed SIP turn did not quiesce its native account",
+                || {
+                    registration.service(now);
+                    registration.done.then_some(())
+                },
+            );
+            assert!(!registration.abandoned);
+            assert_eq!(
+                registration.account.status(),
+                Err(crate::sip_provider::Error::Contract)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_native_activation_rejects_selection_until_rollback() {
+        use super::{Error, Provider, Worker};
+
+        let registrar = socket();
+        let mut failing_provider = provider();
+        Provider::refuse_registration_for_test(&mut failing_provider);
+        let mut worker = Worker::from_provider(failing_provider).unwrap();
+        worker.apply(vec![route(&registrar, 3, 7)]).unwrap();
+        wait_for(
+            "SIP activation refusal was not published",
+            || match worker.observe() {
+                Err(Error::Call) => Some(()),
+                Ok((false, _)) => None,
+                other => panic!("unexpected SIP selection state: {other:?}"),
+            },
         );
+
+        worker.apply(Vec::new()).unwrap();
+        wait_for("failed SIP selection did not roll back", || {
+            let (ready, rows) = worker.observe().unwrap();
+            assert!(rows.is_empty());
+            ready.then_some(())
+        });
+        worker.stop().unwrap();
+
+        registrar.set_nonblocking(true).unwrap();
+        assert_eq!(
+            registrar.recv_from(&mut [0; 1]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn delayed_registration_observations_respect_the_selected_owner_phase() {
+        let registrar = socket();
+        let mut registration = Entry::new(&provider(), route(&registrar, 3, 7)).unwrap();
+        let now = Instant::now();
+        let mut status = registration.account.status().unwrap();
+        status.state = 4;
+        registration.finish_service_turn(Ok(status), now, &mut || now);
+        assert!(registration.shutdown.is_none());
+
+        // An older ready observation cannot cancel an in-flight retirement deadline.
+        registration.retiring = true;
+        let deadline = registration.auth_deadline(now);
+        registration.authentication = Some(deadline);
+        status.state = 2;
+        registration.finish_service_turn(Ok(status), now, &mut || now);
+        assert_eq!(registration.authentication, Some(deadline));
+        assert!(registration.shutdown.is_none());
+
+        registration.begin_shutdown(now);
+        wait_for("the observed registration owner did not stop", || {
+            registration.service(now);
+            registration.done.then_some(())
+        });
+        assert!(!registration.abandoned);
+    }
+
+    #[test]
+    fn refused_native_shutdown_abandons_once_and_keeps_its_owner() {
+        let registrar = socket();
+        let mut refusing = provider();
+        let restore_shutdown = super::Provider::refuse_shutdown_for_test(&mut refusing);
+        let mut registration = Entry::new(&refusing, route(&registrar, 3, 7)).unwrap();
+        let now = Instant::now();
+        let prepared = registration.account.status().map(|status| status.state);
+
+        registration.begin_shutdown(now);
+        let first = (
+            registration.done,
+            registration.abandoned,
+            registration.shutdown,
+        );
+        assert!(!registration.retiring && registration.blocks_outgoing_answer());
+        registration.begin_shutdown(now + Duration::from_secs(1));
+        let repeated = (
+            registration.done,
+            registration.abandoned,
+            registration.shutdown,
+        );
+        let after_refusal = registration.account.status().map(|status| status.state);
+
+        // Clean up through the released action before checking the refusal observations.
+        let attempts = restore_shutdown(&registration.account).unwrap();
+        wait_for("SIP context did not stop after restoring shutdown", || {
+            registration.account.service().unwrap();
+            (registration.account.status().unwrap().state == 7).then_some(())
+        });
+        registration.account.destroy().unwrap();
+
+        assert_eq!(prepared, Ok(0));
+        assert_eq!(after_refusal, prepared);
+        assert_eq!(first, (true, true, None));
+        assert_eq!(repeated, first);
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            registration.account.status(),
+            Err(crate::sip_provider::Error::Contract)
+        );
+    }
+
+    #[test]
+    fn call_collection_failure_stops_the_account_before_failed_destroy() {
+        let registrar = socket();
+        let mut refusing = provider();
+        super::Provider::refuse_retirement_operations_for_test(&mut refusing);
+        let mut registration = Entry::new(&refusing, route(&registrar, 3, 7)).unwrap();
+        let now = Instant::now();
+        let prepared = registration.account.status().map(|status| status.state);
+
+        registration.service_with_clock(now, &mut || now);
+        let after_collection = (
+            registration.shutdown,
+            registration.done,
+            registration.abandoned,
+        );
+        wait_for("SIP shutdown did not reach the failed destroy", || {
+            registration.service_with_clock(now, &mut || now);
+            registration.done.then_some(())
+        });
+        let terminal = registration.account.status().map(|status| status.state);
+        let abandoned = registration.abandoned;
+
+        // The second destroy uses the released callback on the same stopped owner.
+        registration.account.destroy().unwrap();
+
+        assert_eq!(prepared, Ok(0));
+        assert_eq!(after_collection, (Some(now + SHUTDOWN_LIMIT), false, false));
+        assert_eq!(terminal, Ok(7));
+        assert!(abandoned);
+        assert_eq!(
+            registration.account.status(),
+            Err(crate::sip_provider::Error::Contract)
+        );
+    }
+
+    #[test]
+    fn fresh_status_renews_a_binding_after_the_registration_counter_saturates() {
+        let registrar = socket();
+        let mut registration = Entry::new(&provider(), route(&registrar, 3, 7)).unwrap();
+        let now = Instant::now();
+        let accepted = super::Status {
+            state: 2,
+            generation: 7,
+            sequence: u64::from(u32::MAX),
+            sip_status: 200,
+            accepted_expires: 60,
+            registrations: u32::MAX,
+            ..super::Status::default()
+        };
+        registration.record_status(accepted, now);
+        assert_eq!(registration.binding, Some(now + Duration::from_secs(60)));
+
+        let refresh = super::Status {
+            sequence: accepted.sequence + 1,
+            sip_status: 202,
+            accepted_expires: 90,
+            ..accepted
+        };
+        let refreshed = now + Duration::from_secs(1);
+        registration.record_status(refresh, refreshed);
+        let binding = Some(refreshed + Duration::from_secs(90));
+        assert_eq!(registration.last, refresh);
+        assert_eq!(registration.binding, binding);
+
+        registration.record_status(refresh, refreshed + Duration::from_secs(1));
+        assert_eq!(
+            registration.binding, binding,
+            "the same observation cannot renew"
+        );
+
+        registration.begin_shutdown(refreshed);
+        wait_for("the dormant SIP context did not stop", || {
+            registration.service(refreshed);
+            registration.done.then_some(())
+        });
+        assert!(!registration.abandoned);
+    }
+
+    fn expire_unanswered_withdrawal(
+        runtime: &tokio::runtime::Runtime,
+        reactor: &mut super::Reactor,
+    ) {
         let registrar = socket();
         registrar
             .set_read_timeout(Some(Duration::from_millis(20)))
@@ -757,18 +1137,59 @@ mod tests {
         );
         registration.account.destroy().unwrap();
         drop(registration);
+    }
 
-        let (reply, observed) = mpsc::sync_channel(1);
-        assert!(sender.try_send(Command::Observe(reply)).is_ok());
-        let (stopped, sent) = runtime
-            .block_on(async { tokio::join!(reactor.run(receiver), sender.send(Command::Stop)) });
-        assert!(sent.is_ok());
-        assert!(matches!(observed.try_recv(), Ok(Err(Error::Shutdown))));
-        let error = stopped.unwrap_err();
+    #[test]
+    fn unanswered_withdrawal_leaves_native_owner_until_shutdown_completes() {
+        use super::{Error, Reactor, Worker, calls, mailbox, mpsc};
+        use std::{sync::Arc, thread};
+
+        let provider = provider();
+        let catalog = Arc::new(crate::sip::codec::load_catalog().unwrap());
+        let (sender, receiver) = mailbox::channel(1);
+        let (incoming, receipts) = mpsc::sync_channel(8);
+        let client = calls::Client::new(sender.clone());
+        let (ready, retired) = mpsc::sync_channel(0);
+        let thread = {
+            let provider = Arc::clone(&provider);
+            let catalog = Arc::clone(&catalog);
+            let client = client.clone();
+            thread::spawn(move || {
+                client.owner.set(thread::current().id()).unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut reactor = Reactor::new(provider, client, incoming, catalog);
+                expire_unanswered_withdrawal(&runtime, &mut reactor);
+                ready.send(()).unwrap();
+                runtime.block_on(reactor.run(receiver))
+            })
+        };
+        retired.recv_timeout(Duration::from_secs(30)).unwrap();
+        let mut worker = Worker {
+            sender,
+            thread: Some(thread),
+            _provider: provider,
+            _catalog: catalog,
+            stop_failed: false,
+            incoming: receipts,
+            client,
+        };
+        assert_eq!(worker.observe(), Err(Error::Shutdown));
+        let error = worker.stop().unwrap_err();
         assert_eq!(error, Error::Shutdown);
         assert_eq!(
             error.to_string(),
             "SIP shutdown did not quiesce; provider lease retained"
         );
+
+        let departed = worker.observe().unwrap_err();
+        assert_eq!(departed, Error::Owner);
+        assert_eq!(
+            departed.to_string(),
+            "SIP registration owner is unavailable"
+        );
+        assert_eq!(worker.stop(), Err(Error::Shutdown));
     }
 }

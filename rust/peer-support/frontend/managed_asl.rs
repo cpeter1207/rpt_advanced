@@ -4,7 +4,7 @@ type Registrar = Arc<Mutex<ManagedRegistrar>>;
 type PeerCodecOrders = BTreeMap<String, Arc<[String]>>;
 type CodecOrders = BTreeMap<NonZeroU64, PeerCodecOrders>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct Registration {
     version: [u8; 16],
     url: String,
@@ -41,6 +41,8 @@ struct State {
     committed: Option<NonZeroU64>,
     last: u64,
     registrar_serial: u64,
+    #[cfg(test)]
+    next_registrar_start: Option<fn(&mut ManagedRegistrar) -> std::io::Result<()>>,
     published: Rows,
     callbacks: Option<abi::rptadv_asl_admission_v1>,
     pending: Option<Pending>,
@@ -202,33 +204,32 @@ impl State {
             let url = unsafe { borrowed(input.registration_url, 4 * 1024 * 1024) }?;
             let credential = unsafe { borrowed(input.registration_credential, 4 * 1024 * 1024) }?;
             let seconds = u16::try_from(input.registration_interval_s).ok()?;
-            let registration = if credential.is_empty() {
-                if input.record_version != [0; 16] {
-                    return None;
-                }
-                None
-            } else {
-                if !url.starts_with("https://") || input.record_version == [0; 16] {
-                    return None;
-                }
-                Some(Registration {
-                    version: input.record_version,
-                    url: url.to_owned(),
-                    seconds,
-                })
-            };
             let old = self
                 .published
                 .get(&a.station)
                 .filter(|old| old.authority == a);
-            let worker = if let Some(key) = &registration {
-                if let Some(old) = old.filter(|old| old.registration.as_ref() == Some(key)) {
-                    old.worker.clone()
+            let (registration, worker) = if credential.is_empty() {
+                if input.record_version != [0; 16] {
+                    return None;
+                }
+                (None, None)
+            } else {
+                if input.record_version == [0; 16] {
+                    return None;
+                }
+                let retained = old.filter(|row| {
+                    row.registration.as_ref().is_some_and(|key| {
+                        (key.version, key.url.as_str(), key.seconds)
+                            == (input.record_version, url, seconds)
+                    })
+                });
+                let worker = if let Some(retained) = retained {
+                    retained.worker.clone()
                 } else {
                     let identity = RegistrarIdentity {
                         station: a.station,
                         account: a.account,
-                        record_version: key.version,
+                        record_version: input.record_version,
                         attempt: serial(&mut serial_number)?,
                     };
                     Some(Arc::new(Mutex::new(ManagedRegistrar::prepare(
@@ -239,9 +240,13 @@ impl State {
                         seconds,
                         Some(credential),
                     )?)))
-                }
-            } else {
-                None
+                };
+                let registration = Registration {
+                    version: input.record_version,
+                    url: url.to_owned(),
+                    seconds,
+                };
+                (Some(registration), worker)
             };
             if input.admission_changed != 0
                 || old.is_none_or(|old| old.delays != delays || old.codecs != codecs)
@@ -431,14 +436,7 @@ unsafe extern "C" fn observe(
         {
             return -1;
         }
-        let value = match observed {
-            RegistrarState::Dormant => 1,
-            RegistrarState::Pending => 2,
-            RegistrarState::Registered => 3,
-            RegistrarState::Retry => 4,
-            RegistrarState::Withdrawn => 5,
-        };
-        unsafe { out.write(value) };
+        unsafe { out.write(observed as u32) };
         0
     })
 }
@@ -447,6 +445,7 @@ unsafe extern "C" fn observe(
 struct Owner {
     listeners: Listeners,
     materialized: bool,
+    listeners_reversed: bool,
     applied: bool,
     published: bool,
     restored: bool,
@@ -474,18 +473,32 @@ fn drain(from: &Rows, to: &Rows) -> bool {
     ready
 }
 
-fn start(from: &Rows, to: &Rows) -> Result<(), ()> {
-    for (_, worker) in changed_workers(from, to) {
-        let mut worker = worker.lock().unwrap_or_else(|e| e.into_inner());
-        if worker.state() == RegistrarState::Dormant {
-            worker.start().map_err(|_| ())?;
+impl Shared {
+    fn start_registrars(&self, from: &Rows, to: &Rows) -> Result<(), ()> {
+        for (_, worker) in changed_workers(from, to) {
+            let mut worker = worker.lock().unwrap_or_else(|e| e.into_inner());
+            if worker.state() == RegistrarState::Dormant {
+                #[cfg(test)]
+                let start = self
+                    .lock()
+                    .next_registrar_start
+                    .take()
+                    .unwrap_or(ManagedRegistrar::start);
+                #[cfg(not(test))]
+                let start = ManagedRegistrar::start;
+                start(&mut worker).map_err(|_| ())?;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 impl Owner {
     fn phase(&mut self, shared: &Shared, job: &Selection, phase: u32) -> Result<bool, ()> {
+        // A completed listener reversal cannot be published or finalized while its registrars drain.
+        if self.listeners_reversed && !self.restored && phase != 3 {
+            return Err(());
+        }
         match phase {
             1 => {
                 if self.restored {
@@ -506,7 +519,7 @@ impl Owner {
                 if !drain(&job.previous, &job.next) {
                     return Ok(false);
                 }
-                start(&job.next, &job.previous)?;
+                shared.start_registrars(&job.next, &job.previous)?;
                 Ok(true)
             }
             2 if self.applied && !self.restored => {
@@ -527,8 +540,9 @@ impl Owner {
                 if !shared.lock().peers.adjust(&job.previous, true)? {
                     return Ok(false);
                 }
-                if self.materialized {
+                if self.materialized && !self.listeners_reversed {
                     self.listeners.reverse(job.attempt).map_err(|_| ())?;
+                    self.listeners_reversed = true;
                 }
                 if self.previous.is_none() {
                     let mut restored = job.previous.clone();
@@ -546,7 +560,7 @@ impl Owner {
                     self.previous = Some(restored);
                 }
                 let restored = self.previous.as_ref().ok_or(())?;
-                start(restored, &job.previous)?;
+                shared.start_registrars(restored, &job.previous)?;
                 shared.lock().published = restored.clone();
                 self.restored = true;
                 self.published = false;
@@ -565,6 +579,7 @@ impl Owner {
                 }
                 state.peers.released();
                 self.materialized = false;
+                self.listeners_reversed = false;
                 self.applied = false;
                 self.published = false;
                 self.restored = false;

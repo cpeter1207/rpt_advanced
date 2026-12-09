@@ -21,6 +21,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -29,17 +30,29 @@ use std::{
 #[derive(PartialEq, Eq)]
 enum WorkingEditPoint {
     AfterPrepare,
+    AfterDesiredRename,
     BeforeFinalInspection,
 }
 
+enum OperationTransition {
+    Adopt(String),
+    StopGeneration,
+}
+
 #[derive(Default)]
-struct RuntimeFixture {
+pub(crate) struct RuntimeFixture {
     validate_message_uploads: AtomicBool,
+    speech_uploads_unavailable: AtomicBool,
+    speech_verification_pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     preview_enabled: AtomicBool,
+    preview_restore_busy: AtomicBool,
     saves_inhibited: AtomicBool,
     preview_updates: Mutex<Vec<bool>>,
     preview_transmit: Mutex<Option<(bool, bool)>>,
     hold: AtomicBool,
+    resume_preparation: Mutex<Option<mpsc::Receiver<()>>>,
+    report_slow_save: Mutex<Option<mpsc::Sender<&'static str>>>,
+    status_projection_arrival: Mutex<Option<mpsc::Sender<()>>>,
     contend: Mutex<Option<std::path::PathBuf>>,
     release_competitor: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     fail_admission: AtomicBool,
@@ -48,6 +61,7 @@ struct RuntimeFixture {
     damage_working: Mutex<Option<std::path::PathBuf>>,
     late_working_edit: Mutex<Option<(WorkingEditPoint, std::path::PathBuf)>>,
     fail_selector: AtomicBool,
+    confirm_before_recovery: Mutex<Option<std::path::PathBuf>>,
     prepared_credentials: std::sync::atomic::AtomicUsize,
     final_inspections: std::sync::atomic::AtomicUsize,
     adoptions: std::sync::atomic::AtomicUsize,
@@ -57,14 +71,25 @@ struct RuntimeFixture {
     inhibit_history: Mutex<Vec<(Option<String>, Fault)>>,
     inhibits: std::sync::atomic::AtomicUsize,
     warnings: std::sync::atomic::AtomicUsize,
+    transport_events: Mutex<Vec<rptadv_peer_support::https::TransportEvent>>,
+    private_setting_warnings: std::sync::atomic::AtomicUsize,
     recording_cleanup_warning: AtomicBool,
     resource_warnings:
         Mutex<Vec<rpt_advanced_core::config::resources::candidate::CandidateWarning>>,
 
     terminal: Mutex<Option<(String, std::sync::mpsc::SyncSender<AdoptionOutcome>)>>,
+    maintenance_ports: Mutex<BTreeMap<ResourceId, Arc<rpt_advanced_core::runtime::GenerationWork>>>,
+    maintenance_replacement:
+        Mutex<Option<(ResourceId, Arc<rpt_advanced_core::runtime::GenerationWork>)>>,
     hold_dispatch: AtomicBool,
+    operation_admission_delay_ms: std::sync::atomic::AtomicU64,
+    maintenance_attempts: std::sync::atomic::AtomicUsize,
+    operation_transition: Mutex<Option<OperationTransition>>,
+    reported_operation_owner: Mutex<Option<ResourceScope>>,
+    dispatch_attempts: std::sync::atomic::AtomicUsize,
     reject_credentials: AtomicBool,
     observed: Mutex<Observed>,
+    voice_reads_until_unavailable: std::sync::atomic::AtomicUsize,
     domain: Mutex<
         Option<(
             rpt_advanced_core::runtime::NodeHost<(), ()>,
@@ -75,6 +100,43 @@ struct RuntimeFixture {
 }
 
 impl RuntimeFixture {
+    pub(crate) fn transport_events(&self) -> Vec<rptadv_peer_support::https::TransportEvent> {
+        self.transport_events.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_save_inhibit(&self, inhibited: bool) {
+        self.saves_inhibited.store(inhibited, Ordering::Release);
+    }
+
+    pub(crate) fn report_contains_inhibit(&self, revision: &str, cause: Fault) -> bool {
+        self.inhibit_history
+            .lock()
+            .unwrap()
+            .contains(&(Some(revision.to_owned()), cause))
+    }
+
+    fn install_site_owner(&self) {
+        use rpt_advanced_core::runtime::{GenerationSettings, NodeHost, RuntimeGeneration};
+        let generation = RuntimeGeneration::prepare(
+            11,
+            GenerationSettings {
+                node: "fixture".into(),
+                device: "fixture".into(),
+                receive_maximum: 480,
+                transmit_maximum: 480,
+                squelch_delay_ms: 0,
+                status_snapshot_interval_ms: 50,
+            },
+            (),
+            (),
+        )
+        .unwrap();
+        *self.domain.lock().unwrap() = Some((
+            NodeHost::new(generation),
+            rpt_advanced_core::site::SiteController::new(Default::default()),
+        ));
+    }
+
     fn write_late_working_edit(&self, point: WorkingEditPoint) {
         let Some((_, path)) = self
             .late_working_edit
@@ -116,8 +178,20 @@ impl RuntimeFixture {
 }
 
 impl Runtime for RuntimeFixture {
+    fn before_status_projection(&self, stopping: &AtomicBool) {
+        let arrival = self.status_projection_arrival.lock().unwrap().take();
+        if let Some(arrival) = arrival {
+            arrival.send(()).unwrap();
+            let timeout = Instant::now() + Duration::from_secs(5);
+            while !stopping.load(Ordering::Acquire) {
+                assert!(Instant::now() < timeout, "coordinator did not stop");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     fn supports_speech_model_uploads(&self) -> bool {
-        true
+        !self.speech_uploads_unavailable.load(Ordering::Acquire)
     }
     fn verify_speech_model(&self, model: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), Fault> {
         // The HTTP review exercises transactional upload and sees the actual staged bytes.
@@ -126,6 +200,10 @@ impl Runtime for RuntimeFixture {
             return Err(Fault::Unavailable);
         }
         let staged = fs::read(model).map_err(|_| Fault::Invalid)?;
+        if let Some((entered, resume)) = self.speech_verification_pause.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            let _ = resume.recv();
+        }
         if staged == b"abcdef" {
             Ok(())
         } else {
@@ -149,6 +227,9 @@ impl Runtime for RuntimeFixture {
         {
             return Err(Fault::Conflict);
         }
+        if configuration.is_none() && self.preview_restore_busy.swap(false, Ordering::AcqRel) {
+            return Err(Fault::Conflict);
+        }
         *self.preview_transmit.lock().unwrap() = configuration.map(|configuration| {
             let profile = configuration.runtime().radio.port(port).unwrap();
             (
@@ -167,6 +248,10 @@ impl Runtime for RuntimeFixture {
     }
     type Prepared = String;
     fn prepare(&self, configuration: &PreparedConfiguration, rev: &str) -> Result<String, Fault> {
+        let resume = self.resume_preparation.lock().unwrap().take();
+        if let Some(resume) = resume {
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         if self.validate_message_uploads.load(Ordering::Acquire) {
             let media = crate::media::NativeMediaPreparer::new(
                 Path::new("ffmpeg"),
@@ -205,6 +290,20 @@ impl Runtime for RuntimeFixture {
         }
     }
     fn admission_rename_observed(&self) -> bool {
+        match self.operation_transition.lock().unwrap().take() {
+            Some(OperationTransition::Adopt(revision)) => {
+                self.adopt(revision);
+            }
+            Some(OperationTransition::StopGeneration) => {
+                let mut domain = self.domain.lock().unwrap();
+                domain.as_mut().unwrap().0.control().stop(0).unwrap();
+            }
+            None => {}
+        }
+        let delay = self.operation_admission_delay_ms.swap(0, Ordering::AcqRel);
+        if delay != 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
         !self.fail_admission.swap(false, Ordering::AcqRel)
     }
     fn after_publication(&self) {
@@ -221,7 +320,21 @@ impl Runtime for RuntimeFixture {
             wait.recv_timeout(Duration::from_secs(3)).unwrap();
         }
     }
+    fn before_recovery_recheck(&self) {
+        let path = self.confirm_before_recovery.lock().unwrap().take();
+        if let Some(path) = path {
+            let key = KeyId::new("example").unwrap();
+            let files = WorkingFiles::open(&path).unwrap();
+            let guard = files.try_edit().unwrap();
+            let tx = Transaction::new(&guard, LIMITS).with_write_key(&key);
+            let selected = tx.inspect().unwrap();
+            assert_eq!(selected.state.activation, Activation::Pending);
+            tx.record_activation(&selected, Activation::Confirmed)
+                .unwrap();
+        }
+    }
     fn recovery_desired_rename_observed(&self) -> bool {
+        self.write_late_working_edit(WorkingEditPoint::AfterDesiredRename);
         !self.fail_selector.swap(false, Ordering::AcqRel)
     }
     fn before_final_inspection(&self) {
@@ -261,6 +374,9 @@ impl Runtime for RuntimeFixture {
         }
     }
     fn diagnostic(&self, diagnostic: crate::management::Diagnostic) {
+        if let crate::management::Diagnostic::Transport(event) = diagnostic {
+            self.transport_events.lock().unwrap().push(event);
+        }
         if let crate::management::Diagnostic::Resource(warning) = diagnostic {
             self.resource_warnings.lock().unwrap().push(warning);
         }
@@ -268,10 +384,29 @@ impl Runtime for RuntimeFixture {
             self.recording_cleanup_warning
                 .store(true, Ordering::Release);
         }
+        if let crate::management::Diagnostic::PrivateSettings(count) = diagnostic {
+            self.private_setting_warnings
+                .fetch_add(count, Ordering::AcqRel);
+        }
+        if let crate::management::Diagnostic::SlowSave(phase) = diagnostic
+            && let Some(report) = self.report_slow_save.lock().unwrap().take()
+        {
+            let _ = report.send(phase);
+        }
         self.warnings.fetch_add(1, Ordering::AcqRel);
     }
     fn observed(&self) -> Observed {
-        self.observed.lock().unwrap().clone()
+        let mut snapshot = self.observed.lock().unwrap().clone();
+        if thread::current().name() == Some("rpt-voice-messaging")
+            && self.voice_reads_until_unavailable.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |remaining| remaining.checked_sub(1),
+            ) == Ok(1)
+        {
+            snapshot.active_revision = None;
+        }
+        snapshot
     }
     fn operation_owner(
         &self,
@@ -279,8 +414,28 @@ impl Runtime for RuntimeFixture {
         expected: &str,
         _: &rpt_advanced_core::command_language::PreparedAction,
     ) -> Result<OperationOwner, Fault> {
-        if self.observed().active_revision.as_deref() != Some(expected) {
+        let replacement = self
+            .maintenance_replacement
+            .lock()
+            .unwrap()
+            .take_if(|(port, _)| *port == target);
+        if let Some((port, work)) = replacement {
+            self.observed.lock().unwrap().owners.insert(port, work.id());
+            self.maintenance_ports.lock().unwrap().insert(port, work);
+        }
+        let observed = self.observed();
+        if observed.active_revision.as_deref() != Some(expected) {
             return Err(Fault::Conflict);
+        }
+        if let Some(work) = self.maintenance_ports.lock().unwrap().get(&target) {
+            if !work.is_current() || observed.owners.get(&target) != Some(&work.id()) {
+                return Err(Fault::Unavailable);
+            }
+            return Ok(OperationOwner {
+                scope: ResourceScope::Port(target),
+                generation: Arc::clone(work),
+                requires_grant: false,
+            });
         }
         let mut domain = self.domain.lock().unwrap();
         let (host, _) = domain.as_mut().ok_or(Fault::Unavailable)?;
@@ -288,12 +443,22 @@ impl Runtime for RuntimeFixture {
             return Err(Fault::Unavailable);
         }
         Ok(OperationOwner {
-            scope: ResourceScope::Site(target),
+            scope: self
+                .reported_operation_owner
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(ResourceScope::Site(target)),
             generation: Arc::new(host.control().work().ok_or(Fault::Unavailable)?),
             requires_grant: false,
         })
     }
+    fn maintenance(&self, _: Arc<crate::management::maintenance::Grant>, _: Invocation) -> Effect {
+        self.maintenance_attempts.fetch_add(1, Ordering::Relaxed);
+        Effect::Rejected
+    }
     fn dispatch(&self, expected: &str, intent: Invocation) -> Effect {
+        self.dispatch_attempts.fetch_add(1, Ordering::Relaxed);
         let until = Instant::now() + Duration::from_secs(8);
         while self.hold_dispatch.load(Ordering::Acquire) && Instant::now() < until {
             thread::sleep(Duration::from_millis(2));
@@ -554,7 +719,13 @@ impl Client<'_> {
     }
 }
 
-fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str, port_id: &str) {
+fn live_radio_preview(
+    client: &Client<'_>,
+    runtime: &RuntimeFixture,
+    port: &str,
+    port_id: &str,
+    site_metadata: &Path,
+) {
     let resource_id = port_id.parse().unwrap();
     runtime
         .observed
@@ -607,6 +778,30 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
 
     assert_eq!(client.send("PUT", &first, fresh, Some(&draft)).code, 403);
     assert_eq!(edit("PUT", &first, None, Some(&draft)).code, 428);
+    let oversized = json!({"base_etag": saved.headers["etag"], "configuration":{
+        "input_gain_db": -4, "extra": "x".repeat(1024 * 1024)
+    }});
+    assert_eq!(
+        client
+            .send_raw_as_account("PUT", &first, fresh, Some(&oversized), Some("alice"), None)
+            .code,
+        413
+    );
+    assert_eq!(edit("GET", &first, None, None).code, 404);
+    assert!(runtime.preview_updates.lock().unwrap().is_empty());
+    let original = fs::read(site_metadata).unwrap();
+    let mut edited: Value = serde_json::from_slice(&original).unwrap();
+    edited["configuration"]["name"] = json!("Working site name");
+    let working = serde_json::to_vec(&edited).unwrap();
+    fs::write(site_metadata, &working).unwrap();
+    let refused = edit("PUT", &first, fresh, Some(&draft));
+    assert_eq!(refused.code, 409, "{}", refused.body);
+    assert_eq!(refused.body["error"], "conflict");
+    assert_eq!(edit("GET", &first, None, None).code, 404);
+    assert!(runtime.preview_updates.lock().unwrap().is_empty());
+    assert_eq!(fs::read(site_metadata).unwrap(), working);
+    fs::write(site_metadata, original).unwrap();
+
     let applied = edit("PUT", &first, fresh, Some(&draft));
     assert_eq!(applied.code, 201, "{}", applied.body);
     assert_eq!(applied.body["phase"], "applied");
@@ -728,7 +923,22 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
     let mut fields = saved.body["configuration"].clone();
     fields["input_gain_db"] = json!(-2);
     let previous_revision = runtime.observed().active_revision.unwrap();
-    let committed = client.edit("PUT", &section, Some(&json!({"configuration":fields})));
+    let request = json!({"configuration":fields});
+    runtime.preview_restore_busy.store(true, Ordering::Release);
+    let refused = client.edit("PUT", &section, Some(&request));
+    assert_eq!(refused.code, 409, "{}", refused.body);
+    assert!(!runtime.preview_restore_busy.load(Ordering::Acquire));
+    assert_eq!(client.get(&section).headers["etag"], saved.headers["etag"]);
+    assert_eq!(
+        runtime.observed().active_revision.as_deref(),
+        Some(previous_revision.as_str())
+    );
+    let retained = edit("GET", &session, None, None);
+    assert_eq!(retained.code, 200, "{}", retained.body);
+    assert_eq!(retained.body["phase"], "applied");
+    assert_eq!(&runtime.preview_updates.lock().unwrap()[updates..], &[true]);
+
+    let committed = client.edit("PUT", &section, Some(&request));
     assert_eq!(committed.code, 202, "{}", committed.body);
     client.ready();
     assert_eq!(edit("GET", &session, None, None).code, 404);
@@ -757,6 +967,15 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
         &runtime.preview_updates.lock().unwrap()[updates..],
         &[true, false]
     );
+    assert_eq!(edit("PUT", &session, fresh, Some(&new_draft)).code, 201);
+    // A new physical owner starts with saved settings. Its configuration save
+    // must discard the old preview without restoring it on the new radio.
+    runtime
+        .observed
+        .lock()
+        .unwrap()
+        .owners
+        .insert(resource_id, 19);
     let restored = client.edit(
         "PUT",
         &section,
@@ -764,6 +983,11 @@ fn live_radio_preview(client: &Client<'_>, runtime: &RuntimeFixture, port: &str,
     );
     assert_eq!(restored.code, 202, "{}", restored.body);
     client.ready();
+    assert_eq!(edit("GET", &session, None, None).code, 404);
+    assert_eq!(
+        &runtime.preview_updates.lock().unwrap()[updates..],
+        &[true, false, true]
+    );
     assert_eq!(
         client.get(&section).body["configuration"],
         saved.body["configuration"]
@@ -1253,6 +1477,48 @@ fn cert(dir: &Path, name: &str) -> CertificateDer<'static> {
     CertificateDer::from(result.stdout)
 }
 
+fn start_review_listener(dir: &Path) -> (Listener, rptadv_peer_support::https::CoordinatorInbox) {
+    let privkey = Command::new("openssl")
+        .args(["pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in"])
+        .arg(dir.join("server.key"))
+        .output()
+        .unwrap();
+    assert!(privkey.status.success());
+    let trust = ServiceTrust::new(
+        vec![cert(dir, "client")],
+        ["cli", "nginx", "apache"]
+            .into_iter()
+            .map(|service| {
+                (
+                    ServiceTrust::leaf_pin(&cert(dir, service)),
+                    ServiceId::new(service).unwrap(),
+                )
+            })
+            .collect(),
+    )
+    .unwrap()
+    .with_browser_principal_proxies([ServiceTrust::leaf_pin(&cert(dir, "nginx"))])
+    .unwrap();
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    Listener::start(
+        address,
+        ServerIdentity::new(
+            vec![cert(dir, "server")],
+            PrivateKeyDer::try_from(privkey.stdout).unwrap(),
+        ),
+        trust,
+        OriginPolicy::new(
+            vec!["localhost".into(), format!("localhost:{}", address.port())],
+            vec!["https://console.local".into()],
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
 fn first_status_stream_frame(
     client: &Client<'_>,
     target: &str,
@@ -1399,6 +1665,11 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
                 tx.record_activation(&tx.inspect().unwrap(), activation)
                     .unwrap();
             }
+            if activation == Activation::Failed {
+                assert_eq!(tx.inspect().unwrap().status, StartupStatus::Interrupted);
+                startup.put("working/site/metadata.json", &prepared("edited").1);
+                assert_eq!(tx.inspect().unwrap().status, StartupStatus::ExternalEdit);
+            }
         }
         let probe = Arc::new(RuntimeFixture::default());
         drop(handle);
@@ -1410,8 +1681,12 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         )
         .unwrap();
         assert!(
-            probe.inhibits.load(Ordering::Acquire) > 0,
-            "startup did not inhibit {activation:?}"
+            probe
+                .inhibit_history
+                .lock()
+                .unwrap()
+                .contains(&(Some("startup".to_owned()), Fault::Storage)),
+            "startup did not inhibit {activation:?} for the selected revision"
         );
     }
     let dir = fixture.0.join("test-pki");
@@ -1428,45 +1703,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             .status
             .success()
     );
-    let privkey = Command::new("openssl")
-        .args(["pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in"])
-        .arg(dir.join("server.key"))
-        .output()
-        .unwrap();
-    assert!(privkey.status.success());
-    let trust = ServiceTrust::new(
-        vec![cert(&dir, "client")],
-        ["cli", "nginx", "apache"]
-            .into_iter()
-            .map(|service| {
-                (
-                    ServiceTrust::leaf_pin(&cert(&dir, service)),
-                    ServiceId::new(service).unwrap(),
-                )
-            })
-            .collect(),
-    )
-    .unwrap()
-    .with_browser_principal_proxies([ServiceTrust::leaf_pin(&cert(&dir, "nginx"))])
-    .unwrap();
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let (listener, mut inbox) = Listener::start(
-        address,
-        ServerIdentity::new(
-            vec![cert(&dir, "server")],
-            PrivateKeyDer::try_from(privkey.stdout).unwrap(),
-        ),
-        trust,
-        OriginPolicy::new(
-            vec!["localhost".into(), format!("localhost:{}", address.port())],
-            vec!["https://console.local".into()],
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let (listener, mut inbox) = start_review_listener(&dir);
     let client = Client {
         pki: &dir,
         port: listener.local_addr().port(),
@@ -1714,7 +1951,13 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             assert_eq!(page["data"]["selection"], snapshot.body["selection"]);
             assert_eq!(page["data"]["status"], snapshot.body["status"]);
         }
-        live_radio_preview(&client, &runtime, port, port_id);
+        live_radio_preview(
+            &client,
+            &runtime,
+            port,
+            port_id,
+            &fixture.0.join("working/site/metadata.json"),
+        );
         typed_profiles(&client, site, port);
         let commands = format!("{site}command/settings/");
         let warning_count = runtime.warnings.load(Ordering::Acquire);
@@ -2054,26 +2297,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         );
         assert_eq!(safe.code, 200);
         assert_eq!(client.edit("PUT", &op, Some(&draft)).code, 409);
-        // Use the existing generation fence and SiteController command implementation.
-        use rpt_advanced_core::runtime::{GenerationSettings, NodeHost, RuntimeGeneration};
-        let generation = RuntimeGeneration::prepare(
-            11,
-            GenerationSettings {
-                node: "fixture".into(),
-                device: "fixture".into(),
-                receive_maximum: 480,
-                transmit_maximum: 480,
-                squelch_delay_ms: 0,
-                status_snapshot_interval_ms: 50,
-            },
-            (),
-            (),
-        )
-        .unwrap();
-        *runtime.domain.lock().unwrap() = Some((
-            NodeHost::new(generation),
-            rpt_advanced_core::site::SiteController::new(Default::default()),
-        ));
+        runtime.install_site_owner();
         let effect = format!("/api/v1/operations/{boot}/{SITE}/");
         let active = runtime.observed().active_revision.unwrap();
         let request = json!({"configuration":{"submitted":true,"targets":[SITE],"expected_active_revision":active,"action":{"action":"set_transmit_inhibit","enabled":true,"parameter":"synthetic-private-operand"}}});

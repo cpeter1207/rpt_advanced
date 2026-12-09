@@ -209,14 +209,10 @@ impl Signaling {
                     ice_generation: input.ice_generation,
                     ..current
                 };
-                if let Some(work) =
-                    self.book
-                        .candidate(access, key, input.sequence, input.contents)?
-                    && let Err(error) = self.transport.candidate(work)
-                {
-                    let _ = self.book.revoke(key);
-                    return Err(error);
-                }
+                self.book
+                    .candidate(access, key, input.sequence, input.contents, |work| {
+                        self.transport.candidate(work)
+                    })?;
                 self.candidates_reply(access, api, route, key)
             }
             _ => Err(Fault::Method),

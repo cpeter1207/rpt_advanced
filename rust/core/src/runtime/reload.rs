@@ -43,12 +43,6 @@ pub(super) struct ReloadTransaction<A: Send, C: Send> {
     uncertain: bool,
 }
 
-impl<A: Send, C: Send> Candidate<A, C> {
-    fn keeps_station(&self, node: &RuntimeNode<A, C>) -> bool {
-        node.bounds.device == self.bounds.device && !self.station_changed
-    }
-}
-
 impl<A: Send, C: Send> RuntimeNode<A, C> {
     /// Stop physical callbacks and drain their generation guards before closing either lease.
     fn quiesce_handoff(&mut self, now_ms: u64) -> bool {
@@ -109,7 +103,7 @@ impl<A: Send, C: Send> ReloadTransaction<A, C> {
                     // before any reverse open, including stations omitted by the candidate.
                     for node in &mut runtime.nodes {
                         if !self.candidates.iter().any(|candidate| {
-                            candidate.name == node.name && candidate.keeps_station(node)
+                            candidate.name == node.name && !candidate.station_changed
                         }) {
                             node.failed_station_replacement = true;
                             node.publish_rf_inhibit();
@@ -206,12 +200,11 @@ impl<A: Send, C: Send> ReloadTransaction<A, C> {
                         .position(|node| node.name == candidate.name);
                     if let Some(old_index) = old {
                         let node = &mut runtime.nodes[old_index];
-                        if candidate.keeps_station(node) {
+                        if !candidate.station_changed {
                             self.states[index] = DeviceProgress::Ready;
                             return Ok(());
                         }
-                        if node.bounds.device == candidate.bounds.device
-                            && node.bounds.receive_maximum == candidate.bounds.receive_maximum
+                        if node.bounds.receive_maximum == candidate.bounds.receive_maximum
                             && node.bounds.transmit_maximum == candidate.bounds.transmit_maximum
                         {
                             self.updated.push(node.name.clone());

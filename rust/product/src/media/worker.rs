@@ -475,6 +475,16 @@ impl Drop for StationSession {
     }
 }
 
+#[cfg(test)]
+impl super::NativeMediaPreparer {
+    /// Size of the initial one-shot inbox reservation for allocation-fault tests.
+    pub(crate) fn first_notice_reservation_bytes() -> usize {
+        let mut jobs = VecDeque::<WorkerJob>::new();
+        jobs.try_reserve(1).unwrap();
+        jobs.capacity() * std::mem::size_of::<WorkerJob>()
+    }
+}
+
 #[derive(Clone, Default)]
 struct Inbox(Arc<Mutex<VecDeque<WorkerJob>>>);
 impl Inbox {
@@ -652,7 +662,7 @@ impl WorkerStream {
                     lifecycle::Opened::Speech(speech) => speech.step(out),
                 };
                 match event {
-                    StreamStep::Format | StreamStep::Pending => yield_visit().await,
+                    StreamStep::Pending => yield_visit().await,
                     StreamStep::Eof => return Ok(0),
                     StreamStep::Samples(n) => {
                         for sample in &mut out[..n] {
@@ -721,7 +731,7 @@ async fn open_source(
     stopping: &Arc<AtomicBool>,
     generation: u64,
     life: &Lifecycle,
-    first: &mut [f32],
+    first: &mut [f32; STREAM_CHUNK],
 ) -> Option<(WorkerStream, usize)> {
     let cancellation = Cancellation {
         control,
@@ -753,10 +763,10 @@ async fn open_source(
         };
         if let Ok(ticket) = life.submit(request) {
             let mut stream = WorkerStream::Provider(ticket, gain);
+            // A new provider stream reports EOF only after PCM. Prepared speech
+            // contains samples, and the first output buffer is a full chunk.
             if let Ok(n) = stream.read(first, &cancellation).await {
-                if n != 0 {
-                    return Some((stream, n));
-                }
+                return Some((stream, n));
             }
         }
         yield_visit().await;

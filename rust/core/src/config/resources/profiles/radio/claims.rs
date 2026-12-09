@@ -294,3 +294,62 @@ pub(super) fn reserve(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::resources::candidate::{ResourceKind, ResourceScope},
+        station_fixture::{PORT, configuration},
+    };
+
+    #[test]
+    fn incomplete_typed_signal_bindings_cannot_claim_a_connector_or_drive_an_encoder() {
+        let config = configuration(&[(PORT, "radio")], &[]);
+        let id = PORT.parse().unwrap();
+        let mut radio = config.radio.port(id).unwrap().settings.clone();
+        let owner = ResourceBinding {
+            id,
+            scope: ResourceScope::Port(id),
+            kind: ResourceKind::Metadata,
+        };
+        radio.signals.tx.ptt.source = SignalSource::Serial;
+        let mut routes = std::collections::BTreeMap::new();
+        reserve(
+            &mut routes,
+            &radio.interface,
+            &radio.signals,
+            &radio.remote,
+            owner,
+        )
+        .unwrap();
+        assert!(!routes.keys().any(|(class, _)| *class == "serial_device"));
+        radio.interface.serial.device = Some("/dev/serial/by-id/radio".to_owned());
+        routes.clear();
+        reserve(
+            &mut routes,
+            &radio.interface,
+            &radio.signals,
+            &radio.remote,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            routes.get(&("serial_device", "/dev/serial/by-id/radio".to_owned())),
+            Some(&owner)
+        );
+
+        radio.signals.tx.ctcss.enabled = true;
+        radio.signals.tx.ctcss.source = SignalSource::External;
+        radio.signals.tx.ctcss.output = Some(super::super::SignalBinding {
+            source: SignalSource::Dsp,
+            pins: vec![1],
+            scancode: None,
+            inverted: false,
+        });
+        let interface = radio.interface.clone();
+        let rejected = apply(&mut radio.interface, &radio.signals, None, false, owner).unwrap_err();
+        assert_eq!(rejected.field, "pin");
+        assert_eq!(radio.interface, interface);
+    }
+}

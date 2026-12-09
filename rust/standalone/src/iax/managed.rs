@@ -480,6 +480,30 @@ mod tests {
     }
 
     #[test]
+    fn listener_preparation_rejects_missing_authority_ids_without_reserving_the_ticket() {
+        let mut listeners = Listeners::default();
+        let local = account(1, NonZeroU16::new(1001).unwrap());
+        let ticket = number(1);
+        for invalid in [
+            Authority {
+                station: [0; 16],
+                ..local
+            },
+            Authority {
+                account: [0; 16],
+                ..local
+            },
+        ] {
+            assert_eq!(
+                listeners.prepare(None, ticket, &[invalid]),
+                Err(IaxError::InvalidParameters)
+            );
+            assert_eq!(listeners.basis(), None);
+        }
+        assert_eq!(listeners.prepare(None, ticket, &[local]), Ok(()));
+    }
+
+    #[test]
     fn polling_advances_an_independent_listener_after_a_group_error() {
         use super::super::{
             ServerAccept, ServerAuthorize,
@@ -543,6 +567,28 @@ mod tests {
             } != 0
             {
                 return -1;
+            }
+            // A stale local identity may be withdrawn after native authorization.
+            // Neither an unknown identity nor an absent peer reaches the admission owner.
+            for (identity, peer) in [
+                ("716709", std::ptr::dangling_mut::<c_void>()),
+                ("716702", std::ptr::null_mut()),
+            ] {
+                if unsafe {
+                    accept(
+                        ctx,
+                        identity.as_ptr(),
+                        identity.len(),
+                        remote.as_ptr(),
+                        remote.len(),
+                        source.as_ptr(),
+                        source.len(),
+                        peer,
+                    )
+                } != -1
+                {
+                    return -1;
+                }
             }
             unsafe {
                 accept(
@@ -709,6 +755,7 @@ mod tests {
         assert!(listeners.apply(number(3), &client, |_| Ok(())).is_err());
         assert_eq!(listeners.authority(a.port, a.wire), Some(a));
         assert_ne!(listeners.authority(b.port, b.wire), Some(b));
+        check_wire(&mut listeners, client.clone(), a, None);
         drop(occupied);
         assert_eq!(
             listeners.apply(number(3), &client, |_| Ok(())),
@@ -786,7 +833,14 @@ mod tests {
             .prepare(Some(number(2)), number(5), &[changed])
             .unwrap();
         listeners.apply(number(5), &client, |_| Ok(())).unwrap();
+        assert_eq!(listeners.authority(changed.port, changed.wire), None);
         listeners.publish(number(5)).unwrap();
+        assert_eq!(listeners.basis(), Some(number(2)));
+        assert_eq!(
+            listeners.authority(changed.port, changed.wire),
+            Some(changed)
+        );
+        check_wire(&mut listeners, client.clone(), changed, None);
         listeners.finish(number(5)).unwrap();
         assert_ne!(listeners.authority(a.port, a.wire), Some(a));
         assert_eq!(
@@ -823,6 +877,16 @@ mod tests {
         listeners.finish(incumbent).unwrap();
 
         for (ticket, codec) in [(2, "opus"), (3, "slin@48000")] {
+            assert!(matches!(
+                client.clone().dial_with_codecs(
+                    address,
+                    "716799",
+                    &local.wire.to_string(),
+                    &[codec.into()],
+                    500,
+                ),
+                Err(IaxError::Codec)
+            ));
             let ticket = number(ticket);
             listeners
                 .prepare_with_codecs(Some(incumbent), ticket, &[local], order(codec))
@@ -892,6 +956,23 @@ mod tests {
                 Some((expected, &offer)),
             );
         }
+
+        // The replacement omitted the original node but still contains its codec policy.
+        let old_node = local.wire.to_string();
+        let replacement_nodes = [number(local.wire.get() + 1).to_string()];
+        let stale_codecs = ["ulaw".to_owned()];
+        assert_eq!(
+            listeners
+                .sockets
+                .get_mut(&local.port)
+                .unwrap()
+                .configure_codecs(
+                    &replacement_nodes,
+                    [(old_node.as_str(), "716799", stale_codecs.as_slice())],
+                ),
+            Err(IaxError::Operation)
+        );
+        check_wire(&mut listeners, client, local, Some(("opus", &offer)));
     }
 
     #[test]

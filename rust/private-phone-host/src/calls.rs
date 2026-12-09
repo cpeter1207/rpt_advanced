@@ -479,12 +479,14 @@ impl Registration {
 mod active_sip_tests;
 
 #[cfg(test)]
-#[path = "calls/source_capture.rs"]
+#[path = "calls/source_capture_tests.rs"]
 mod source_capture;
 
 #[cfg(test)]
 #[path = "calls/active_iax_tests.rs"]
 mod active_iax_tests;
+#[cfg(test)]
+pub(crate) use active_iax_tests::{echo_account_generation, echo_pbx, incoming_offer_pbx};
 
 /// Use the optional fixture SDK override or the installed ABI SONAME.
 #[cfg(test)]

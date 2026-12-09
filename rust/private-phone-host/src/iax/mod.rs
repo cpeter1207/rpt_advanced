@@ -116,50 +116,33 @@ impl IaxClient {
     }
     pub(crate) fn open(path: &Path, codec: &Path) -> Result<Self, IaxError> {
         let library = unsafe { libloading::Library::new(path) }.map_err(|_| IaxError::Load)?;
-        unsafe fn table<T>(lib: &libloading::Library, name: &[u8]) -> Result<*const T, IaxError> {
-            let entry = unsafe { lib.get::<unsafe extern "C" fn() -> *const T>(name) }
-                .map_err(|_| IaxError::MissingSymbol)?;
-            Ok(unsafe { entry() })
-        }
-        let api = unsafe {
-            descriptor_prefix::<ClientDescriptor>(
-                table(&library, b"rptadv_iax2_client_descriptor_v2\0")?,
+        let client = unsafe {
+            required_descriptor::<ClientDescriptor>(
+                &library,
+                b"rptadv_iax2_client_descriptor_v2\0",
                 std::mem::offset_of!(ClientDescriptor, retire_egress) + size_of::<*const c_void>(),
-                ABI_VERSION,
                 *b"rptadv.iax2.v2\0\0",
             )
-        }?;
-        let server = unsafe {
-            descriptor_prefix::<ServerDescriptor>(
-                table(&library, b"rptadv_iax2_server_descriptor_v2\0")?,
-                std::mem::offset_of!(ServerDescriptor, dial_provider_account)
-                    + size_of::<*const c_void>(),
-                ABI_VERSION,
-                *b"rptadv.iaxsrv2\0\0",
-            )
-        }?;
+        };
+        let (api, server) = client.and_then(|api| {
+            unsafe {
+                required_descriptor::<ServerDescriptor>(
+                    &library,
+                    b"rptadv_iax2_server_descriptor_v2\0",
+                    std::mem::offset_of!(ServerDescriptor, dial_provider_account)
+                        + size_of::<*const c_void>(),
+                    *b"rptadv.iaxsrv2\0\0",
+                )
+            }
+            .map(|server| (api, server))
+        })?;
         validate_required_operations(&api, &server)?;
-        let provider_dial =
-            match unsafe { table(&library, b"rptadv_iax2_provider_dial_descriptor_v1\0") } {
-                Ok(pointer) => {
-                    let descriptor = unsafe {
-                        descriptor_prefix::<ProviderDialDescriptor>(
-                            pointer,
-                            size_of::<ProviderDialDescriptor>(),
-                            1,
-                            *b"rptadv.iaxdial\0\0",
-                        )
-                    }?;
-                    validate_provider_dial_operations(&descriptor)?;
-                    Some(descriptor)
-                }
-                Err(IaxError::MissingSymbol) => None,
-                Err(error) => return Err(error),
-            };
-        let executor = unsafe {
-            executor::Executor::new(table(&library, b"rptadv_iax2_async_descriptor_v1\0")?)
-        }
-        .map_err(|_| IaxError::IncompatibleAdapter)?;
+        let provider_dial = unsafe { load_provider_dial(&library) }?;
+        let executor = unsafe { required_table(&library, b"rptadv_iax2_async_descriptor_v1\0") }
+            .and_then(|descriptor| {
+                unsafe { executor::Executor::new(descriptor) }
+                    .map_err(|_| IaxError::IncompatibleAdapter)
+            })?;
         let path =
             CString::new(codec.as_os_str().as_encoded_bytes()).map_err(|_| IaxError::Codec)?;
         let selections = [1, 2].map(|profile_id| abi::rptadv_iax2_codec_selection_v2 {
@@ -183,19 +166,62 @@ impl IaxClient {
             _library: library,
         })))
     }
-    /// Adopt one peer handle returned by the matching inbound server descriptor.
+    /// Adopt one peer handle transferred by the matching server descriptor.
     ///
     /// # Safety
     /// `handle` must be a unique live IaxPeer handle from the same library ABI and is transferred
     /// to this wrapper exactly once.
-    pub unsafe fn adopt_inbound(self, handle: *mut c_void) -> Result<IaxPeer, IaxError> {
-        let handle = NonNull::new(handle).ok_or(IaxError::Operation)?;
-        Ok(IaxPeer {
+    unsafe fn adopt_peer(self, handle: NonNull<c_void>) -> IaxPeer {
+        IaxPeer {
             api: self.0.api,
             _owner: self,
             handle,
-        })
+        }
     }
+}
+
+/// The caller ensures that the named symbol uses the requested descriptor ABI.
+unsafe fn table<T>(lib: &libloading::Library, name: &[u8]) -> Option<*const T> {
+    let entry = unsafe { lib.get::<unsafe extern "C" fn() -> *const T>(name) }.ok()?;
+    Some(unsafe { entry() })
+}
+
+unsafe fn required_table<T>(lib: &libloading::Library, name: &[u8]) -> Result<*const T, IaxError> {
+    unsafe { table(lib, name) }.ok_or(IaxError::MissingSymbol)
+}
+
+unsafe fn required_descriptor<T>(
+    library: &libloading::Library,
+    name: &[u8],
+    minimum_size: usize,
+    capability: [u8; 16],
+) -> Result<T, IaxError> {
+    let pointer = unsafe { required_table(library, name) }?;
+    unsafe { descriptor_prefix(pointer, minimum_size, ABI_VERSION, capability) }
+}
+
+unsafe fn load_provider_dial(
+    library: &libloading::Library,
+) -> Result<Option<ProviderDialDescriptor>, IaxError> {
+    let pointer = unsafe { table(library, b"rptadv_iax2_provider_dial_descriptor_v1\0") };
+    pointer
+        .map(|pointer| unsafe { checked_provider_dial(pointer) })
+        .transpose()
+}
+
+unsafe fn checked_provider_dial(
+    pointer: *const ProviderDialDescriptor,
+) -> Result<ProviderDialDescriptor, IaxError> {
+    let descriptor = unsafe {
+        descriptor_prefix::<ProviderDialDescriptor>(
+            pointer,
+            size_of::<ProviderDialDescriptor>(),
+            1,
+            *b"rptadv.iaxdial\0\0",
+        )
+    }?;
+    validate_provider_dial_operations(&descriptor)?;
+    Ok(descriptor)
 }
 
 pub struct IaxServer {
@@ -255,9 +281,8 @@ impl IaxPeer {
     /// Send one completed DTMF digit.
     pub fn send_digit(&mut self, digit: u8) -> Result<(), IaxError> {
         // SAFETY: the peer has one mutable owner and the validated function table remains loaded.
-        (unsafe { self.api.send_digit.unwrap()(self.handle.as_ptr(), digit) } == 0)
-            .then_some(())
-            .ok_or(IaxError::Operation)
+        let result = unsafe { self.api.send_digit.unwrap()(self.handle.as_ptr(), digit) };
+        records::status(result).map_err(|_| IaxError::Operation)
     }
 }
 impl Drop for IaxPeer {

@@ -92,7 +92,8 @@ pub(crate) trait Transport: Send {
     /// Replace ICE credentials on the same authorized session and revoke its old media.
     fn restart(&mut self, previous: WorkKey, work: OfferWork, until: Instant) -> Result<(), Fault>;
 
-    fn candidate(&mut self, work: CandidateWork) -> Result<(), Fault>;
+    /// False means the transport is busy and did not queue this candidate.
+    fn candidate(&mut self, work: CandidateWork) -> Result<bool, Fault>;
 
     fn renew(&mut self, key: WorkKey, until: Instant) -> Result<(), Fault>;
 
@@ -325,12 +326,9 @@ impl Book {
         now: Instant,
     ) -> Result<(), Fault> {
         let row = self.provider(key, active, now)?;
-        match &mut row.state {
-            State::Pending(answer) => {
-                row.state = State::Active(answer.take().ok_or(Fault::Conflict)?);
-            }
-            State::Active(_) => {}
-            State::Closed => return Err(Fault::Gone),
+        // The provider lookup has checked liveness. A repeated attachment is idempotent.
+        if let State::Pending(answer) = &mut row.state {
+            row.state = State::Active(answer.take().ok_or(Fault::Conflict)?);
         }
         Ok(())
     }
@@ -341,7 +339,8 @@ impl Book {
         key: WorkKey,
         sequence: usize,
         contents: Option<SecretBytes>,
-    ) -> Result<Option<CandidateWork>, Fault> {
+        submit: impl FnOnce(CandidateWork) -> Result<bool, Fault>,
+    ) -> Result<(), Fault> {
         let row = self.owned(access, key)?;
         row.check_live(access.active, access.now)?;
         let fingerprint = if let Some(bytes) = &contents {
@@ -352,7 +351,7 @@ impl Book {
         };
         if let Some(previous) = row.candidates.get(sequence) {
             return (*previous == fingerprint)
-                .then_some(None)
+                .then_some(())
                 .ok_or(Fault::Conflict);
         }
         if sequence != row.candidates.len() || row.candidates.last() == Some(&None) {
@@ -364,14 +363,25 @@ impl Book {
         row.candidates
             .try_reserve(1)
             .map_err(|_| Fault::Unavailable)?;
-        row.candidates.push(fingerprint);
-        Ok(Some(CandidateWork {
+        let work = CandidateWork {
             key: CandidateKey {
                 offer: key,
                 sequence,
             },
             contents,
-        }))
+        };
+        match submit(work) {
+            Ok(true) => {
+                row.candidates.push(fingerprint);
+                Ok(())
+            }
+            // The browser can retry this exact generation and sequence.
+            Ok(false) => Err(Fault::Unavailable),
+            Err(error) => {
+                row.close();
+                Err(error)
+            }
+        }
     }
 
     fn local_candidate(

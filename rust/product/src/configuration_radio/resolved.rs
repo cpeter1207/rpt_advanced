@@ -14,14 +14,16 @@ type Destroy = unsafe extern "C" fn(*mut c_void);
 type RemoteOptions = unsafe extern "C" fn(*mut c_void, *mut abi::UrpRemoteCommandOptions) -> i32;
 
 #[derive(Clone, Copy)]
-struct Api {
+pub(super) struct Api {
     visit: Visit,
     destroy: Destroy,
     remote_options: RemoteOptions,
 }
 
 impl Api {
-    unsafe fn from_descriptor(descriptor: *const abi::UrpAstDescriptor) -> Result<Self, String> {
+    pub(super) unsafe fn from_descriptor(
+        descriptor: *const abi::UrpAstDescriptor,
+    ) -> Result<Self, String> {
         if descriptor.is_null() {
             return Err("shared radio configuration provider is unavailable".into());
         }
@@ -76,14 +78,9 @@ pub(crate) struct ResolvedRadio {
 }
 
 impl ResolvedRadio {
-    /// Adopt a uniquely owned result from the matching preparation capability.
-    pub(crate) unsafe fn from_prepared(
-        owner: NonNull<c_void>,
-        descriptor: *const abi::UrpAstDescriptor,
-    ) -> Result<Self, String> {
-        // SAFETY: the caller retains the matching product DSO for this object's entire lifetime.
-        let api = unsafe { Api::from_descriptor(descriptor) }?;
-        Ok(Self { owner, api })
+    /// Adopt a unique handle whose callbacks and DSO the caller retains through drop.
+    pub(super) unsafe fn from_prepared(owner: NonNull<c_void>, api: Api) -> Self {
+        Self { owner, api }
     }
     pub(crate) fn raw(&self) -> NonNull<c_void> {
         self.owner
@@ -129,7 +126,7 @@ impl ResolvedRadio {
             access,
         }))
     }
-    pub(crate) fn visit<F: FnMut(*const abi::UrpNativeStationConfig) -> Result<(), String>>(
+    pub(crate) fn visit<F: FnMut(&abi::UrpNativeStationConfig) -> Result<(), String>>(
         &self,
         callback: F,
     ) -> Result<(), String> {
@@ -137,19 +134,17 @@ impl ResolvedRadio {
             callback: F,
             error: Option<String>,
         }
-        unsafe extern "C" fn sink<
-            F: FnMut(*const abi::UrpNativeStationConfig) -> Result<(), String>,
-        >(
+        unsafe extern "C" fn sink<F: FnMut(&abi::UrpNativeStationConfig) -> Result<(), String>>(
             context: *mut c_void,
             request: *const abi::UrpNativeStationConfig,
         ) -> i32 {
             // SAFETY: visit retains this exact stack context for the synchronous callback.
             let context = unsafe { &mut *context.cast::<Context<F>>() };
-            let result = if request.is_null() {
-                Err("shared radio configuration returned no request".into())
-            } else {
-                catch_unwind(AssertUnwindSafe(|| (context.callback)(request)))
-                    .unwrap_or_else(|_| Err("configuration inspection failed".into()))
+            // SAFETY: the matched SDK lends the request for this synchronous visit.
+            let result = match unsafe { request.as_ref() } {
+                Some(request) => catch_unwind(AssertUnwindSafe(|| (context.callback)(request)))
+                    .unwrap_or_else(|_| Err("configuration inspection failed".into())),
+                None => Err("shared radio configuration returned no request".into()),
             };
             match result {
                 Ok(()) => 0,
@@ -380,14 +375,14 @@ mod tests {
         }
         let destroyed = Arc::new(AtomicUsize::new(0));
         for rejected in [false, true] {
-            let resolved = ResolvedRadio {
-                owner: NonNull::new(Box::into_raw(Box::new(destroyed.clone())).cast()).unwrap(),
-                api: Api {
-                    visit: visit_request,
-                    destroy,
-                    remote_options: remote_options_unavailable,
-                },
+            let owner = NonNull::new(Box::into_raw(Box::new(destroyed.clone())).cast()).unwrap();
+            let api = Api {
+                visit: visit_request,
+                destroy,
+                remote_options: remote_options_unavailable,
             };
+            // SAFETY: the boxed handle is unique and these callbacks outlive it.
+            let resolved = unsafe { ResolvedRadio::from_prepared(owner, api) };
             assert_eq!(
                 resolved
                     .visit(|_| if rejected {

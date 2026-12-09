@@ -209,3 +209,22 @@ fn review_stop_joins_during_persistent_failure_and_reports_abnormal_task_once() 
         assert_eq!(health.take().events().count(), 0);
     });
 }
+
+#[tokio::test]
+async fn stop_releases_connection_ownership_when_a_client_cannot_finish_in_time() {
+    let proof = ConnectionProof(Arc::new(true.into()));
+    let owner = ConnectionOwner(proof.clone());
+    let mut clients = tokio::task::JoinSet::new();
+    let (started, ready) = oneshot::channel();
+    clients.spawn(async move {
+        let _owner = owner;
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    ready.await.unwrap();
+    assert!(proof.is_alive());
+    let health = Health::default();
+    http::drain_clients(clients, &health, Duration::ZERO).await;
+    assert!(!proof.is_alive());
+    assert_eq!(health.take().events().count(), 0);
+}

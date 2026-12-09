@@ -15,6 +15,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 use unic_langid::LanguageIdentifier;
 
+/// Overlay sparse fields recursively when both values are objects and replace every other value.
+pub(crate) fn merge(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    for (key, value) in overlay {
+        match (base.get_mut(key), value) {
+            (Some(Value::Object(old)), Value::Object(new)) => merge(old, new),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// The required parent of a materialized metadata body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeParent {

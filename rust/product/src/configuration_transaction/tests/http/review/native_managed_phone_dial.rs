@@ -144,13 +144,8 @@ fn exercise_dialog(
     } else if let DialogMedia::Programme(forbidden) = check {
         caller.digits(forbidden);
     }
+    send_remote_bye(socket, invite);
     let contact = invite.source;
-    let authority = socket.local_addr().unwrap();
-    let bye = format!(
-        "BYE sip:desk@{contact} SIP/2.0\r\nVia: SIP/2.0/UDP {authority};branch=z9hG4bK-a5-end;rport\r\nMax-Forwards: 70\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n",
-        invite.to, invite.from, invite.call_id
-    );
-    socket.send_to(bye.as_bytes(), contact).unwrap();
     let mut media_retired = false;
     let mut command_isolated = true;
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -183,6 +178,16 @@ fn exercise_dialog(
         }
     }
     [ack, station_pcm, phone_pcm, command_isolated, media_retired]
+}
+
+fn send_remote_bye(socket: &UdpSocket, invite: &Invite) {
+    let contact = invite.source;
+    let authority = socket.local_addr().unwrap();
+    let bye = format!(
+        "BYE sip:desk@{contact} SIP/2.0\r\nVia: SIP/2.0/UDP {authority};branch=z9hG4bK-a5-end;rport\r\nMax-Forwards: 70\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n",
+        invite.to, invite.from, invite.call_id
+    );
+    socket.send_to(bye.as_bytes(), contact).unwrap();
 }
 
 fn withdraw(
@@ -335,7 +340,31 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
                 "name":"Radio","inherit_from":"site","enabled":true
             }})),
         );
-        (result, registrar.join().unwrap())
+        let contact = registrar.join().unwrap_or_else(|failure| {
+            let health = client.get("/api/v1/health/");
+            let state = &health.body["status"];
+            let wanted = result.body["desired_revision"].as_str();
+            let edit_error = match result.body["error"].as_str() {
+                Some("invalid_resource") => "invalid_resource",
+                Some("conflict") => "conflict",
+                Some("precondition_failed") => "precondition_failed",
+                Some("unavailable") => "unavailable",
+                Some("storage_fault") => "storage_fault",
+                Some(_) => "other",
+                None => "none",
+            };
+            eprintln!(
+                "SIP fixture activation enable_http={} enable_error={edit_error} health_http={} desired_selected={} active_selected={} activation_failed={} station_owned={}",
+                result.code,
+                health.code,
+                wanted.is_some() && state["desired_revision"].as_str() == wanted,
+                wanted.is_some() && state["active_revision"].as_str() == wanted,
+                state["historical_activation"] == "failed",
+                state["owners"][station].as_u64().is_some_and(|generation| generation != 0),
+            );
+            resume_unwind(failure)
+        });
+        (result, contact)
     });
 
     let mut invite = None;
@@ -503,6 +532,26 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
         };
         let media = invite.as_ref().map_or([false; 5], |call| {
             exercise_dialog(&socket, media, call, &witness, check, || {
+                if case == "standalone-managed-phone-dial" {
+                    let status = port.replacen("/configuration/", "/status/", 1);
+                    let calls = client.get(&format!("{status}calls/?limit=1"));
+                    assert_eq!(calls.code, 200);
+                    let active_call = &calls.body["_embedded"]["item"][0];
+                    assert_eq!(active_call["direction"], "outgoing");
+                    assert_eq!(active_call["attached"], true);
+                    let call_id = active_call["call_id"].as_str().unwrap();
+                    assert!(
+                        live_status::wait_for(&client, &format!("{status}peers/?limit=1"), |body| {
+                            let peer = &body["_embedded"]["item"][0];
+                            peer["call_id"] == call_id
+                                && peer["type"] == "phone"
+                                && peer["state"] == "connected"
+                                && peer.get("connection_generation").is_none()
+                                && peer.get("media").is_none()
+                        }),
+                        "attached SIP peer must be identified by its public call rather than a numeric link owner"
+                    );
+                }
                 test_hangup.then(|| {
                     hangup_result.request(&client, station, &active, terminator, &socket, call)
                 })

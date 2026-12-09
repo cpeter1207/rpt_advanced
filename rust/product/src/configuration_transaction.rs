@@ -72,6 +72,19 @@ pub struct Selected {
     journal: Option<PublicationJournal>,
 }
 impl Selected {
+    fn check_activation(&self, current: &Self) -> Result<(), TransactionError> {
+        if current.digest != self.digest {
+            return Err(TransactionError::Conflict);
+        }
+        if current.state.store != self.state.store
+            || current.state.desired != self.state.desired
+            || current.state.journal.is_some()
+        {
+            return Err(TransactionError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Roots still eligible for retirement include work carried by the selected journal.
     fn previous_ports(&self) -> BTreeSet<String> {
         self.desired
@@ -180,6 +193,13 @@ fn write_error(e: InstallError) -> TransactionError {
         _ => TransactionError::StorageFault,
     }
 }
+fn working_write_error(error: InstallError) -> TransactionError {
+    match error {
+        InstallError::Conflict => TransactionError::ExternalEdit,
+        error => write_error(error),
+    }
+}
+
 fn targets(manifest: &PublicManifest) -> BTreeMap<String, WorkingTarget> {
     manifest
         .registry()
@@ -368,6 +388,9 @@ pub(crate) enum Boundary {
     IntentRename,
     IntentBarrier,
     ReceiptRename,
+    MaintenanceReceiptRecheck,
+    MaintenanceWorkingInspected,
+    RestoreReservationRecheck,
 }
 
 /// The actual runtime coordinator owns this guard across capture, validation, prepare and commit.
@@ -582,7 +605,7 @@ impl<'a, 'store> Transaction<'a, 'store> {
                 );
                 if !consistent || !accepts(&snapshot) {
                     StartupStatus::ExternalEdit
-                } else if journal.is_some() || state.activation != Activation::Confirmed {
+                } else if state.activation != Activation::Confirmed {
                     StartupStatus::Interrupted
                 } else {
                     StartupStatus::Ready
@@ -705,7 +728,9 @@ impl<'a, 'store> Transaction<'a, 'store> {
                 }
                 (store, None, None, Vec::new())
             }
-            _ => {
+            Admission::Save { state: expect }
+            | Admission::Reload { state: expect, .. }
+            | Admission::Restore { state: expect, .. } => {
                 let old = self.inspect()?;
                 self.ordinary_writer_admission(old.state.store)?;
                 if old.status == StartupStatus::StorageFault {
@@ -714,34 +739,26 @@ impl<'a, 'store> Transaction<'a, 'store> {
                 if old.status == StartupStatus::SecretsUnavailable {
                     return Err(TransactionError::SecretsUnavailable);
                 }
-                let mut use_lkg = false;
                 let settled = old.state.journal.is_none();
-                let (expect, working, admitted) = match admission {
-                    Admission::Save { state } => (
-                        state,
-                        old.state.clean_working,
-                        settled && old.state.activation == Activation::Confirmed,
-                    ),
+                let (working, admitted, use_lkg) = match admission {
                     // Confirmed rollback settles the previous activation. An explicit,
                     // fingerprinted reload can replace that failed desired graph.
-                    Admission::Reload { state, working } => (
-                        state,
+                    Admission::Reload { working, .. } => (
                         Some(working),
                         settled
                             && matches!(
                                 old.state.activation,
                                 Activation::Confirmed | Activation::Failed
                             ),
+                        false,
                     ),
                     Admission::Restore {
-                        state,
-                        working,
-                        retained,
+                        working, retained, ..
                     } => {
                         if !edits.is_empty() {
                             return Err(TransactionError::InvalidCandidate);
                         }
-                        use_lkg = retained != old.state.desired;
+                        let use_lkg = retained != old.state.desired;
                         let source = if retained == old.state.desired {
                             Some(&old.desired)
                         } else if old.state.last_known_good.as_ref() == Some(&retained) {
@@ -752,9 +769,14 @@ impl<'a, 'store> Transaction<'a, 'store> {
                         if !source.is_some_and(|g| g.manifest().same_configuration(manifest)) {
                             return Err(TransactionError::InvalidCandidate);
                         }
-                        (state, Some(working), true)
+                        (Some(working), true, use_lkg)
                     }
-                    Admission::Provision { .. } => unreachable!(),
+                    // The outer arm has already handled first provisioning.
+                    _ => (
+                        old.state.clean_working,
+                        settled && old.state.activation == Activation::Confirmed,
+                        false,
+                    ),
                 };
                 if expect != old.digest
                     || !admitted
@@ -1048,13 +1070,9 @@ impl<'a, 'store> Transaction<'a, 'store> {
         }
         for dir in &j.prune_directories {
             let path = CapturePath::new(dir, FileRequirement::Optional).map_err(capture_error)?;
-            self.guard.prune_directory(&path).map_err(|e| {
-                if e == InstallError::Conflict {
-                    TransactionError::ExternalEdit
-                } else {
-                    write_error(e)
-                }
-            })?;
+            self.guard
+                .prune_directory(&path)
+                .map_err(working_write_error)?;
         }
         for change in j.changes.iter().filter(|c| c.target.is_some()) {
             self.publish_change(change)?;
@@ -1100,13 +1118,7 @@ impl<'a, 'store> Transaction<'a, 'store> {
                 target.as_ref(),
                 self.limits.max_file_bytes,
             )
-            .map_err(|e| {
-                if e == InstallError::Conflict {
-                    TransactionError::ExternalEdit
-                } else {
-                    write_error(e)
-                }
-            })?;
+            .map_err(working_write_error)?;
         #[cfg(test)]
         self.at(Boundary::Working)?;
         Ok(())
@@ -1131,17 +1143,8 @@ impl<'a, 'store> Transaction<'a, 'store> {
             if current.status == StartupStatus::SecretsUnavailable {
                 return Err(TransactionError::SecretsUnavailable);
             }
-            if current.digest != selected.digest {
-                return Err(TransactionError::Conflict);
-            }
-            let state = current.state;
-            if state.store != selected.state.store
-                || state.desired != selected.state.desired
-                || state.journal.is_some()
-            {
-                return Err(TransactionError::Conflict);
-            }
-            let next = with_observed_activation(state, observed);
+            selected.check_activation(&current)?;
+            let next = with_observed_activation(current.state, observed);
             self.switch(Some(selected.digest), &next, None, None)
         })();
         if result != Err(TransactionError::SecretsUnavailable) {
@@ -1184,4 +1187,4 @@ fn reconcilable(snapshot: &WorkingSnapshot, j: &PublicationJournal) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

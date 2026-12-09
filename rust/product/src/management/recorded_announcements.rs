@@ -29,9 +29,8 @@ fn retain_recordings(
         let Some(path) = value["configuration"]["file"].as_str().map(Path::new) else {
             continue;
         };
-        if path.parent() == Some(voice)
-            && let Some(name) = path.file_name()
-            && candidates.remove(&root.join(name))
+        if let Ok(relative) = path.strip_prefix(voice)
+            && candidates.remove(&root.join(relative))
         {
             continue;
         }
@@ -73,13 +72,13 @@ pub(super) fn reclaim(
         return Ok(());
     }
     retain_recordings(&mut candidates, voice, &root, &selected.desired)?;
-    if let Some(manifest) = &selected.last_known_good {
-        retain_recordings(&mut candidates, voice, &root, manifest)?;
-    }
-    for reference in &selected.state.retained_recovery {
-        if reference == &selected.state.desired
-            || Some(reference) == selected.state.last_known_good.as_ref()
-        {
+    for reference in selected
+        .state
+        .last_known_good
+        .iter()
+        .chain(&selected.state.retained_recovery)
+    {
+        if reference == &selected.state.desired {
             continue;
         }
         let manifest = load_public_manifest(
@@ -274,5 +273,37 @@ impl<R: Runtime> Backend<R> {
             return Err(Fault::Unavailable);
         }
         Ok(binding.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn unavailable_announcement_writer_releases_admission_for_retry() {
+        let (writer, requests) = mpsc::sync_channel(1);
+        let writer = Arc::new(writer);
+        let busy = Arc::new(AtomicBool::new(false));
+        let publisher = Publisher {
+            writer: Arc::downgrade(&writer),
+            busy: Arc::clone(&busy),
+        };
+        let owner = "e40f05b7-db1a-461a-b05e-82b5e55d19e1".parse().unwrap();
+        let site = "2d5b146b-e4a9-43f0-8178-8a419a40badc".parse().unwrap();
+        let edit = || Edit {
+            owner,
+            scope: Scope::Site(site),
+            member: None,
+            minutes: 10,
+            data: Vec::new(),
+        };
+
+        drop(requests);
+        for _ in 0..2 {
+            assert_eq!(publisher.submit(edit()), Err(Fault::Unavailable));
+            assert!(!busy.load(Ordering::Acquire));
+        }
     }
 }

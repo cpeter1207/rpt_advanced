@@ -86,10 +86,20 @@ impl Account {
 }
 
 impl Accounts {
-    pub(crate) fn admits(&self, local: &str, identity: &PhoneAccountId, generation: u64) -> bool {
+    fn admitted_port(
+        &self,
+        local: &str,
+        identity: &PhoneAccountId,
+        generation: u64,
+    ) -> Option<ResourceId> {
         self.0
             .get(identity)
-            .is_some_and(|owner| owner.local == local && owner.generation.get() == generation)
+            .filter(|owner| owner.local == local && owner.generation.get() == generation)
+            .map(|owner| owner.port)
+    }
+
+    pub(crate) fn admits(&self, local: &str, identity: &PhoneAccountId, generation: u64) -> bool {
+        self.admitted_port(local, identity, generation).is_some()
     }
 
     /// Private records are lent from the final authenticated store graph. The
@@ -360,6 +370,14 @@ impl Participant {
             .ok_or(Error::Admission)?;
         staged.ready_to_finish(&self.active)
     }
+
+    /// Whether this exact aggregate attempt retains a native phone reservation.
+    pub(crate) fn has_pending(&self, attempt: NonZeroU64) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == attempt)
+    }
+
     pub(crate) fn stage<'s>(
         &mut self,
         attempt: NonZeroU64,
@@ -445,15 +463,27 @@ impl Participant {
                     .is_some_and(|(_, pending)| !pending.mailboxes.0.contains(&(port, binding))))
     }
 
+    /// Return the typed port of the currently admitted native phone source.
+    pub(crate) fn admitted_port(
+        &self,
+        local: &str,
+        account: &PhoneAccountId,
+        generation: u64,
+    ) -> Option<ResourceId> {
+        if self.stopping || self.held_accounts.contains(account) {
+            return None;
+        }
+        let port = self.active.admitted_port(local, account, generation)?;
+        (!self.transitioning
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, staged)| staged.next.admits(local, account, generation)))
+        .then_some(port)
+    }
+
     pub(crate) fn admits(&self, local: &str, account: &PhoneAccountId, generation: u64) -> bool {
-        !self.stopping
-            && !self.held_accounts.contains(account)
-            && self.active.admits(local, account, generation)
-            && (!self.transitioning
-                || self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|(_, staged)| staged.next.admits(local, account, generation)))
+        self.admitted_port(local, account, generation).is_some()
     }
 }
 
@@ -550,5 +580,318 @@ impl Participant {
         }
         self.finish(serial)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+    use crate::{
+        fixture::station::{self, LOCAL},
+        link::session::tests::{fixture_phone_provider, peer_table},
+        management::PreparedConfiguration,
+    };
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+    use rptadv_private_phone_host::abi as phone_abi;
+    use serde_json::json;
+    use std::sync::{Mutex, MutexGuard};
+
+    #[derive(Default)]
+    struct Provider {
+        selected: Option<u64>,
+        registered: bool,
+        refuse_prepare: bool,
+        refuse_apply: bool,
+        refuse_restore: bool,
+        pending_restore: bool,
+        refuse_release: bool,
+        prepared: usize,
+        released: usize,
+    }
+
+    struct Selection {
+        prior: Option<u64>,
+        next: Option<u64>,
+    }
+
+    unsafe fn state<'a>(context: *mut c_void) -> MutexGuard<'a, Provider> {
+        // SAFETY: all table calls borrow the same live test-owned context.
+        unsafe { &*context.cast::<Mutex<Provider>>() }
+            .lock()
+            .unwrap()
+    }
+
+    unsafe extern "C" fn prepare(
+        context: *mut c_void,
+        rows: *const phone_abi::rptadv_phone_account_v1,
+        count: usize,
+        output: *mut *mut c_void,
+    ) -> i32 {
+        let mut provider = unsafe { state(context) };
+        // SAFETY: Product lends this unique output and the complete advertised span.
+        unsafe { output.write(ptr::null_mut()) };
+        if std::mem::take(&mut provider.refuse_prepare) || count > 1 {
+            return -1;
+        }
+        let next = (count == 1).then(|| unsafe { (*rows).generation });
+        let selection = Selection {
+            prior: provider.selected,
+            next,
+        };
+        provider.prepared += 1;
+        unsafe { output.write(Box::into_raw(Box::new(selection)).cast()) };
+        0
+    }
+
+    unsafe extern "C" fn apply(context: *mut c_void, token: *mut c_void) -> i32 {
+        // SAFETY: this provider retains the allocated selection through release.
+        let selection = unsafe { &*token.cast::<Selection>() };
+        let mut provider = unsafe { state(context) };
+        if std::mem::take(&mut provider.refuse_apply) {
+            return -1;
+        }
+        provider.selected = selection.next;
+        0
+    }
+
+    unsafe extern "C" fn restore(context: *mut c_void, token: *mut c_void) -> i32 {
+        let mut provider = unsafe { state(context) };
+        if std::mem::take(&mut provider.refuse_restore) {
+            return -1;
+        }
+        if std::mem::take(&mut provider.pending_restore) {
+            return 1;
+        }
+        // SAFETY: an incomplete reverse leaves both generations in the same live token.
+        provider.selected = unsafe { &*token.cast::<Selection>() }.prior;
+        0
+    }
+
+    unsafe extern "C" fn release(context: *mut c_void, token: *mut c_void) -> i32 {
+        let mut provider = unsafe { state(context) };
+        if std::mem::take(&mut provider.refuse_release) {
+            return -1;
+        }
+        // SAFETY: this successful release consumes the unique fixture token.
+        drop(unsafe { Box::from_raw(token.cast::<Selection>()) });
+        provider.released += 1;
+        0
+    }
+
+    unsafe extern "C" fn observe(
+        context: *mut c_void,
+        _: *const u8,
+        _: *const u8,
+        generation: u64,
+        output: *mut phone_abi::rptadv_phone_account_status_v1,
+    ) -> i32 {
+        let provider = unsafe { state(context) };
+        // SAFETY: Product passes the complete initialized output record.
+        let output = unsafe { &mut *output };
+        if provider.selected == Some(generation) {
+            output.generation = generation;
+            output.state = if provider.registered { 2 } else { 1 };
+        }
+        0
+    }
+
+    #[test]
+    fn failed_replacement_retains_the_incumbent_until_reverse_and_release_finish() {
+        let provider = phone_abi::rptadv_phone_provider_v2 {
+            prepare: Some(prepare),
+            apply: Some(apply),
+            restore: Some(restore),
+            release: Some(release),
+            observe: Some(observe),
+            ..*fixture_phone_provider()
+        };
+        let state = Mutex::new(Provider {
+            registered: true,
+            ..Default::default()
+        });
+        let mut table = peer_table(true, true, true);
+        table.phone_provider = ptr::from_ref(&provider).cast();
+        table.context = ptr::from_ref(&state).cast_mut().cast();
+        // SAFETY: both descriptor allocations and the context outlive every transaction.
+        let services = unsafe { HostServices::open(&table) }.unwrap();
+        let configuration_at = |local, protocol, port| {
+            station::prepare(
+                &[(local, "1000", json!({}))],
+                &[
+                    (
+                        local,
+                        ResourceKind::Interface,
+                        "",
+                        json!({"audio":{"device_identifier":"usb"}}),
+                    ),
+                    (
+                        local,
+                        ResourceKind::PhonePatch,
+                        "",
+                        json!({"provider":{
+                            "protocol":protocol,"server":"127.0.0.1","port":port,"username":"desk"
+                        }}),
+                    ),
+                ],
+            )
+        };
+        let configuration = |protocol, port| configuration_at(LOCAL, protocol, port);
+        let stage =
+            |phone: &mut Participant, serial: u64, selected: &PreparedConfiguration, unchanged| {
+                let credential = if unchanged {
+                    b"fixture".as_slice()
+                } else {
+                    b"rotated fixture".as_slice()
+                };
+                phone.stage(
+                    NonZeroU64::new(serial).unwrap(),
+                    services,
+                    &selected.runtime().protocols,
+                    |_| Some(credential),
+                    |_| unchanged,
+                    MailboxChanges::default(),
+                )
+            };
+        let initial = configuration("sip", 5060);
+        let replacement = configuration("sip", 5061);
+        let mut phone = Participant::default();
+        stage(&mut phone, 1, &initial, true).unwrap();
+        assert_eq!(phone.apply(NonZeroU64::MIN), Ok(true));
+        phone.finish(NonZeroU64::MIN).unwrap();
+        let incumbent = phone.observations().next().unwrap();
+
+        state.lock().unwrap().refuse_prepare = true;
+        assert_eq!(
+            stage(&mut phone, 2, &replacement, true),
+            Err(Error::Admission)
+        );
+        assert_eq!(phone.observations().next(), Some(incumbent));
+
+        let attempt = NonZeroU64::new(3).unwrap();
+        stage(&mut phone, attempt.get(), &replacement, true).unwrap();
+        state.lock().unwrap().registered = false;
+        assert_eq!(phone.apply(attempt), Err(Error::Operation));
+        assert!(phone.observations().next().is_none());
+
+        state.lock().unwrap().refuse_restore = true;
+        assert_eq!(phone.restore(attempt), Err(Error::Operation));
+        assert_eq!(phone.restore(attempt), Ok(true));
+        assert_eq!(phone.finish(attempt), Err(Error::Operation));
+        {
+            let mut provider = state.lock().unwrap();
+            assert_eq!(provider.selected, Some(incumbent.2));
+            assert_eq!((provider.prepared, provider.released), (2, 1));
+            provider.registered = true;
+            provider.refuse_release = true;
+        }
+        assert_eq!(phone.finish(attempt), Err(Error::Operation));
+        assert!(phone.observations().next().is_none());
+        phone.finish(attempt).unwrap();
+        assert_eq!(phone.observations().next(), Some(incumbent));
+
+        let call = phone.dial_selection(services, LOCAL).unwrap();
+        assert!(!phone.admits(station::SECOND_LOCAL, &call.identity, call.generation));
+        let rotation = NonZeroU64::new(4).unwrap();
+        stage(&mut phone, rotation.get(), &initial, false).unwrap();
+        assert_eq!(phone.apply(rotation), Ok(true));
+        let renewed = state.lock().unwrap().selected.unwrap();
+        assert_ne!(renewed, call.generation);
+        assert!(phone.dial_selection(services, LOCAL).is_none());
+
+        // Restore the native incumbent, but keep call admission fenced until
+        // a subsequent configuration adoption confirms the restored account.
+        assert_eq!(phone.abandon(rotation), Ok(true));
+        assert_eq!(state.lock().unwrap().selected, Some(call.generation));
+        assert!(!phone.admits(LOCAL, &call.identity, call.generation));
+        assert!(phone.dial_selection(services, LOCAL).is_none());
+
+        let retry = NonZeroU64::new(5).unwrap();
+        stage(&mut phone, retry.get(), &initial, true).unwrap();
+        assert_eq!(phone.apply(retry), Ok(true));
+        phone.finish(retry).unwrap();
+        assert_eq!(
+            phone.dial_selection(services, LOCAL).unwrap().generation,
+            call.generation
+        );
+
+        let iax = configuration("iax2", 4569);
+        let switch = NonZeroU64::new(6).unwrap();
+        stage(&mut phone, switch.get(), &iax, true).unwrap();
+        assert_eq!(phone.apply(switch), Ok(true));
+        phone.finish(switch).unwrap();
+        let (port, binding, generation) = phone.observations().next().unwrap();
+        assert_eq!((port, binding), (call.port, call.binding));
+        assert_ne!(generation, call.generation);
+        assert!(phone.registered(services, LOCAL, &call.identity, generation));
+        assert!(phone.dial_selection(services, LOCAL).is_none());
+
+        state.lock().unwrap().refuse_release = true;
+        assert_eq!(phone.stop(services), Err(Error::Operation));
+        assert!(phone.observations().next().is_none());
+        assert!(!phone.admits(LOCAL, &call.identity, generation));
+        assert_eq!(state.lock().unwrap().released, 5);
+        assert_eq!(phone.stop(services), Ok(true));
+        let receipt = || {
+            let provider = state.lock().unwrap();
+            (provider.selected, provider.prepared, provider.released)
+        };
+        assert_eq!(receipt(), (None, 6, 6));
+
+        // Run a fresh selection through a refused withdrawal and an asynchronous reverse.
+        let mut phone = Participant::default();
+        stage(&mut phone, 1, &initial, true).unwrap();
+        assert_eq!(phone.apply(NonZeroU64::MIN), Ok(true));
+        phone.finish(NonZeroU64::MIN).unwrap();
+        let incumbent = phone.dial_selection(services, LOCAL).unwrap();
+        let selected = Some(incumbent.generation);
+        assert_eq!(receipt(), (selected, 7, 7));
+
+        state.lock().unwrap().refuse_prepare = true;
+        assert_eq!(phone.stop(services), Err(Error::Admission));
+        assert_eq!(receipt(), (selected, 7, 7));
+        assert!(phone.dial_selection(services, LOCAL).is_none());
+        assert!(phone.observations().next().is_none());
+
+        state.lock().unwrap().refuse_apply = true;
+        assert_eq!(phone.stop(services), Err(Error::Operation));
+        assert_eq!(receipt(), (selected, 8, 7));
+        assert!(!phone.admits(LOCAL, &incumbent.identity, incumbent.generation));
+
+        state.lock().unwrap().pending_restore = true;
+        assert_eq!(phone.stop(services), Ok(false));
+        assert_eq!(receipt(), (selected, 8, 7));
+        assert_eq!(
+            stage(&mut phone, 2, &replacement, true),
+            Err(Error::Reservation)
+        );
+
+        assert_eq!(phone.stop(services), Ok(true));
+        assert_eq!(receipt(), (None, 9, 9));
+        assert!(phone.dial_selection(services, LOCAL).is_none());
+        assert_eq!(phone.stop(services), Ok(true));
+        assert_eq!(receipt(), (None, 9, 9));
+
+        // A replacement graph can bind the same public account to a different radio port.
+        let mut phone = Participant::default();
+        let moved = configuration_at(station::SECOND_LOCAL, "sip", 5060);
+        let mut adopt = |serial, config| {
+            let id = NonZeroU64::new(serial).unwrap();
+            stage(&mut phone, serial, config, true).unwrap();
+            assert_eq!(phone.apply(id), Ok(true));
+            phone.finish(id).unwrap();
+            phone.observations().next().unwrap()
+        };
+        let (old_port, old_binding, old_generation) = adopt(1, &initial);
+        let (new_port, binding, generation) = adopt(2, &moved);
+        assert_ne!(old_port, new_port);
+        assert_eq!(old_binding, binding);
+        assert_ne!(old_generation, generation);
+        assert!(phone.dial_selection(services, LOCAL).is_none());
+        let selected = phone
+            .dial_selection(services, station::SECOND_LOCAL)
+            .unwrap();
+        assert_eq!((selected.port, selected.generation), (new_port, generation));
+        assert_eq!(phone.stop(services), Ok(true));
     }
 }

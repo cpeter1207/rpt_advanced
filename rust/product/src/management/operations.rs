@@ -1,6 +1,6 @@
 //! Boot-scoped request identities and durable admission before any side effect.
 mod protected;
-use super::*;
+use super::{recovery::RestoreTarget, *};
 use protected::Operands;
 use rpt_advanced_core::{
     command_language::{CommandSource, Invocation, InvocationContext, prepare_runtime_action},
@@ -22,6 +22,15 @@ struct OperationInput<'a> {
     target: &'a str,
     headers: &'a HeaderMap,
     body: &'a [u8],
+}
+
+impl OperationInput<'_> {
+    fn try_edit<'store>(&self, files: &'store WorkingFiles) -> Result<EditGuard<'store>, Fault> {
+        files.try_edit().map_err(|error| match error {
+            CaptureError::Busy if self.connection.is_some() => Fault::Unavailable,
+            _ => lock_error(error),
+        })
+    }
 }
 
 const MAX_CURRENT_REQUESTS: usize = 256;
@@ -98,6 +107,23 @@ fn now() -> Result<u64, Fault> {
 }
 
 impl Ledger {
+    /// Finish a cache miss under the same lock as the receipt publisher.
+    fn recover_snapshot(
+        files: &WorkingFiles,
+        boot: Id,
+        snapshot: &RwLock<Option<Arc<Self>>>,
+    ) -> Result<Arc<Self>, Fault> {
+        // Startup may have found the edit lock busy. Read receipts without writing the ledger.
+        let guard = files.try_edit().map_err(lock_error)?;
+        let mut slot = snapshot.write().expect("operation snapshot");
+        if let Some(current) = slot.as_ref() {
+            return Ok(Arc::clone(current));
+        }
+        let ledger = Arc::new(Self::read(&guard, boot)?);
+        *slot = Some(Arc::clone(&ledger));
+        Ok(ledger)
+    }
+
     pub fn read(guard: &EditGuard<'_>, boot: Id) -> Result<Self, Fault> {
         let Some(bytes) = guard.read_operations(MAX_BYTES).map_err(lock_error)? else {
             return Ok(Self::default());
@@ -247,12 +273,7 @@ impl Ledger {
             .map_err(|_| Fault::Storage)?;
         let result = guard
             .replace_operations_checked(self.digest.as_ref(), &bytes, MAX_BYTES, after_rename)
-            .map_err(|e| match e {
-                InstallError::Conflict => Fault::Conflict,
-                InstallError::DurabilityUnknown => Fault::DurabilityUnknown,
-                InstallError::Limits => Fault::TooLarge,
-                _ => Fault::Storage,
-            });
+            .map_err(Fault::from);
         if result.is_ok() || result == Err(Fault::DurabilityUnknown) {
             self.digest = Some(artifact_sha256(&bytes));
         }
@@ -295,8 +316,16 @@ impl Ledger {
     }
 }
 
-/// Complete action or a recognized, bounded draft. Drafts can omit action/targets until submission.
 fn validate(body: &Value, actor: &str, submitted: bool) -> Result<(), Fault> {
+    validate_with_restore(body, actor, submitted).map(|_| ())
+}
+
+/// Complete action or a recognized, bounded draft. Drafts can omit action/targets until submission.
+fn validate_with_restore(
+    body: &Value,
+    actor: &str,
+    submitted: bool,
+) -> Result<Option<RestoreTarget>, Fault> {
     let fields = body.as_object().ok_or(Fault::Invalid)?;
     if actor == HOST_RELOAD && (!submitted || body["action"]["action"] != "reload_configuration") {
         return Err(Fault::Forbidden);
@@ -347,11 +376,14 @@ fn validate(body: &Value, actor: &str, submitted: bool) -> Result<(), Fault> {
             .parse::<ContentHash>()
             .map_err(|_| Fault::Invalid)?;
     }
-    if let Some(s) = fields.get("restore")
-        && !matches!(s.as_str(), Some("desired" | "last_known_good"))
-    {
-        return Err(Fault::Invalid);
-    }
+    let restore = fields
+        .get("restore")
+        .map(|value| match value.as_str() {
+            Some("desired") => Ok(RestoreTarget::Desired),
+            Some("last_known_good") => Ok(RestoreTarget::LastKnownGood),
+            _ => Err(Fault::Invalid),
+        })
+        .transpose()?;
     if let Some(href) = fields.get("maintenance_lease") {
         if body["action"]["action"] != "radio_maintenance"
             || !href
@@ -365,7 +397,7 @@ fn validate(body: &Value, actor: &str, submitted: bool) -> Result<(), Fault> {
         return if submitted {
             Err(Fault::Invalid)
         } else {
-            Ok(())
+            Ok(restore)
         };
     };
     let name = action["action"].as_str().ok_or(Fault::Invalid)?;
@@ -409,7 +441,7 @@ fn validate(body: &Value, actor: &str, submitted: bool) -> Result<(), Fault> {
             return Err(Fault::Invalid);
         }
     }
-    Ok(())
+    Ok(restore)
 }
 
 pub(super) enum Work<P> {
@@ -426,16 +458,7 @@ impl<R: Runtime> Backend<R> {
         if let Some(ledger) = self.ledger.read().expect("operation snapshot").as_ref() {
             return Ok(Arc::clone(ledger));
         }
-        // Startup may have found the edit lock busy. Recover the real receipts
-        // on demand without accepting a new boot identity or writing the ledger.
-        let guard = self.store.files.try_edit().map_err(lock_error)?;
-        let mut slot = self.ledger.write().expect("operation snapshot");
-        if let Some(current) = slot.as_ref() {
-            return Ok(Arc::clone(current));
-        }
-        let ledger = Arc::new(Ledger::read(&guard, self.boot)?);
-        *slot = Some(Arc::clone(&ledger));
-        Ok(ledger)
+        Ledger::recover_snapshot(&self.store.files, self.boot, &self.ledger)
     }
     fn read_ledger(&self, guard: &EditGuard<'_>) -> Result<Ledger, Fault> {
         let mut ledger = Ledger::read(guard, self.boot)?;
@@ -445,7 +468,6 @@ impl<R: Runtime> Backend<R> {
         if let Some(prior) = prior.as_ref() {
             for (key, row) in &prior.rows {
                 if let Some(predecessor) = row.uncertain_predecessor
-                    && key.0 == self.boot
                     && row.phase == Phase::Indeterminate
                     && ledger.rows.get(key).map(|r| r.version) == predecessor
                 {
@@ -594,10 +616,7 @@ impl<R: Runtime> Backend<R> {
         }
         let key = (boot, request);
         let work = {
-            let guard = self.store.files.try_edit().map_err(|error| match error {
-                CaptureError::Busy if req.connection.is_some() => Fault::Unavailable,
-                _ => lock_error(error),
-            })?;
+            let guard = req.try_edit(&self.store.files)?;
             let tx = Transaction::new(&guard, self.store.limits).with_write_key(&self.key);
             let mut ledger = self.read_ledger(&guard)?;
             let prior = ledger.rows.get(&key);
@@ -667,7 +686,9 @@ impl<R: Runtime> Backend<R> {
             fields.entry("submitted").or_insert(json!(false));
             let submitted = body["submitted"].as_bool().ok_or(Fault::Invalid)?;
             operands.apply(staged.private_edits)?;
-            operands.with_full(&body, |full| validate(full, req.actor, submitted))?;
+            let restore = operands.with_full(&body, |full| {
+                validate_with_restore(full, req.actor, submitted)
+            })?;
             let browser_authority =
                 if submitted && let Some(identity) = super::access::actor_account(req.actor) {
                     let access = self.access.as_deref().ok_or(Fault::Forbidden)?;
@@ -742,9 +763,7 @@ impl<R: Runtime> Backend<R> {
                 self.runtime.inhibit_uncertain(None, fault);
                 fault
             })?;
-            if selected.private.credentials().is_err()
-                || selected.status == StartupStatus::SecretsUnavailable
-            {
+            if selected.status == StartupStatus::SecretsUnavailable {
                 self.runtime.inhibit_uncertain(
                     Some(selected.state.desired.revision.as_str()),
                     Fault::Unavailable,
@@ -768,7 +787,7 @@ impl<R: Runtime> Backend<R> {
                     Some(
                         "apply_configuration" | "restore_configuration" | "reload_configuration",
                     ) => Some(Work::Configuration(Box::new(
-                        self.prepare_recovery(&tx, &selected, &body)?,
+                        self.prepare_recovery(&tx, &selected, &body, restore)?,
                     ))),
                     _ => {
                         if selected.bookkeeping_fault {
@@ -844,11 +863,7 @@ impl<R: Runtime> Backend<R> {
             );
             if let Some(lease) = fresh_lease {
                 // Keep the authorized lease from the first durable intent through native drain.
-                let mut writer = self.store.writer.write().expect("store writer lifetime");
-                if writer.is_some() {
-                    return Err(Fault::Conflict);
-                }
-                *writer = Some(HeldWriter {
+                *self.store.writer.write().expect("store writer lifetime") = Some(HeldWriter {
                     lease,
                     provisional: false,
                 });
@@ -919,6 +934,18 @@ impl<R: Runtime> Backend<R> {
                 Err(_) => Phase::Rejected,
             },
         };
+        self.finish_operation(key, phase, outcomes, results)
+    }
+
+    /// Publish the terminal result only against its frozen receipt.
+    fn finish_operation(
+        &self,
+        key: Key,
+        phase: Phase,
+        outcomes: BTreeMap<Id, &'static str>,
+        results: BTreeMap<Id, maintenance::QueryResult>,
+    ) -> Result<(StatusCode, Value), Fault> {
+        let (boot, request) = key;
         let recorded: Result<_, Fault> = (|| {
             let guard = self.store.files.try_edit().map_err(lock_error)?;
             self.admit_writer(&guard, None)?;

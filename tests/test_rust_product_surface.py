@@ -52,7 +52,7 @@ RING_MINIMUM_VERSION = "3.0.0~alpha6"
 SAMPLERATE_MINIMUM_VERSION = "0.2.0~alpha3"
 TONE_MINIMUM_VERSION = "0.1.0~alpha1"
 MORSE_MINIMUM_VERSION = "0.1.0~alpha1-1"
-DTMF_MINIMUM_VERSION = "0.1.0~alpha3-1"
+DTMF_MINIMUM_VERSION = "0.1.0~alpha4-1"
 TEMPLATE_MINIMUM_VERSION = "0.1.0~alpha1-1"
 SCHEDULE_MINIMUM_VERSION = "0.1.0~alpha3-1"
 USBRADIO_MINIMUM_VERSION = "0.1.0~alpha39-1"
@@ -484,6 +484,9 @@ def package(control: Path) -> None:
     assert "asl3-asterisk" not in contents, "ASL3-specific package dependency"
 
 
+NAMED_RUST_FUNCTION = re.compile(r"(?<![\w#])fn\s+(?:r#)?[^\W\d]")
+
+
 def _cfg_item_end(source: str) -> int:
     """Return the 1-based line where a cfg(test) item ends."""
     state = "code"
@@ -491,6 +494,7 @@ def _cfg_item_end(source: str) -> int:
     raw_end = ""
     braces = 0
     body = False
+    terminators = ";,"
     parentheses = brackets = 0
     line = 1
     index = 0
@@ -543,6 +547,14 @@ def _cfg_item_end(source: str) -> int:
                 brackets += 1
             elif char == "]":
                 brackets -= 1
+            elif (
+                char == "f"
+                and not body
+                and parentheses == brackets == 0
+                and NAMED_RUST_FUNCTION.match(source, index)
+            ):
+                # A named function can have commas in its generics, return type or where clause.
+                terminators = ";"
             elif char == "{":
                 body = True
                 braces += 1
@@ -550,7 +562,9 @@ def _cfg_item_end(source: str) -> int:
                 braces -= 1
                 if braces == 0:
                     return line
-            elif not body and parentheses == 0 and brackets == 0 and char in ";,":
+            elif (
+                not body and parentheses == 0 and brackets == 0 and char in terminators
+            ):
                 return line
         index += 1
     return line

@@ -205,6 +205,9 @@ impl Drop for Call {
     }
 }
 
+/// The exact call source and its revoked reply retained for control cleanup.
+pub type RetiredCall = (PhoneSource, PeerReply);
+
 /// Private calls owned by station control, separate from radio peer slots.
 pub struct PhoneCalls {
     calls: Vec<Call>,
@@ -319,6 +322,8 @@ impl PhoneCalls {
         reply: &PeerReply,
     ) -> Result<(), Error> {
         let call = self.current(source, reply)?;
+        #[cfg(test)]
+        tests::before_call_publication();
         if call.transport.is_none() || call.mailbox.is_none() || !reply.phone_authenticated() {
             return Err(Error::Admission);
         }
@@ -391,10 +396,11 @@ impl PhoneCalls {
     }
 
     pub(crate) fn confirm_radio_attachment(&mut self, reply: &PeerReply) {
-        if let Some(source) = reply.phone_source()
-            && let Ok(call) = self.current(source, reply)
-            && call.attachment == Attachment::Publishing
-        {
+        if let Some(call) = self.calls.iter_mut().find(|call| {
+            call.attachment == Attachment::Publishing
+                && call.signals.reply_target() == *reply
+                && !reply.ended()
+        }) {
             call.attachment = Attachment::Attached;
         }
     }
@@ -440,10 +446,7 @@ impl PhoneCalls {
     > {
         self.calls.iter().filter_map(move |call| {
             let reply = call.signals.reply_target();
-            if call.local != local
-                || !reply.phone_media_allowed()
-                || call.attachment == Attachment::Detached
-            {
+            if call.local != local || !reply.phone_media_allowed() {
                 return None;
             }
             Some((&call.source, &call.signals, call.transport.as_ref()?))
@@ -471,17 +474,13 @@ impl PhoneCalls {
             if reply.ended() || reply.outgoing_phone() {
                 continue;
             }
-            // Capture each bounded queue length once so newer symbols cannot
-            // starve another caller or move its inactivity deadline.
-            for _ in 0..transport.pending_digits() {
-                if let Some(digit) = transport.digit() {
-                    inputs.push((
-                        call.local.clone(),
-                        call.source.clone(),
-                        reply.clone(),
-                        digit,
-                    ));
-                }
+            for digit in transport.drain_digits() {
+                inputs.push((
+                    call.local.clone(),
+                    call.source.clone(),
+                    reply.clone(),
+                    digit,
+                ));
             }
         }
         inputs
@@ -546,7 +545,7 @@ impl PhoneCalls {
         &mut self,
         local: &str,
         selected: Option<PhoneCallId>,
-    ) -> Vec<PeerReply> {
+    ) -> Vec<RetiredCall> {
         let mut retired = Vec::new();
         self.calls.retain(|call| {
             if call.local != local || selected.is_some_and(|id| call.source.call_id() != id) {
@@ -558,7 +557,7 @@ impl PhoneCalls {
                 return true;
             }
             call.signals.end();
-            retired.push(reply);
+            retired.push((call.source.clone(), reply));
             false
         });
         retired
@@ -728,7 +727,7 @@ impl PhoneCalls {
             return Ok(PhoneLogin::Retry);
         };
         #[cfg(test)]
-        tests::before_authenticate();
+        tests::before_call_publication();
         if !call.signals.authenticate_phone() {
             return Err(Error::Admission);
         }
@@ -748,7 +747,7 @@ impl PhoneCalls {
             .and_then(|call| call.mailbox.as_ref())
     }
     /// Retire abandoned login resources without requiring another caller digit.
-    pub fn expire_authentication(&mut self, now_ms: u64) -> Vec<PeerReply> {
+    pub fn expire_authentication(&mut self, now_ms: u64) -> Vec<RetiredCall> {
         let mut retired = Vec::new();
         self.calls.retain(|call| {
             if call.signals.ended()
@@ -757,7 +756,7 @@ impl PhoneCalls {
                     && now_ms >= call.login_deadline_ms)
             {
                 call.signals.end();
-                retired.push(call.signals.reply_target());
+                retired.push((call.source.clone(), call.signals.reply_target()));
                 false
             } else {
                 true
@@ -869,18 +868,18 @@ impl PhoneCalls {
         Ok(self.current(source, reply)?.replies.pop_front())
     }
     /// Revoke one exact generation before destroying its transport and queued streams.
-    pub fn retire(&mut self, source: &PhoneSource) -> Option<PeerReply> {
+    pub fn retire(&mut self, source: &PhoneSource) -> Option<RetiredCall> {
         let index = self.calls.iter().position(|item| &item.source == source)?;
         let call = self.calls.remove(index);
         call.signals.end();
-        Some(call.signals.reply_target())
+        Some((call.source.clone(), call.signals.reply_target()))
     }
     /// Close only the actual retired call. Each exact PeerReply is revoked
     /// before the transport, media queue or mailbox can be reclaimed.
     pub(crate) fn retain_current(
         &mut self,
         mut keep: impl FnMut(&str, &PhoneSource, Option<&CallerMailbox>) -> bool,
-    ) -> Vec<PeerReply> {
+    ) -> Vec<RetiredCall> {
         let mut retired = Vec::new();
         self.calls.retain(|call| {
             if keep(call.local.as_str(), &call.source, call.mailbox.as_ref()) {
@@ -894,18 +893,18 @@ impl PhoneCalls {
             {
                 eprintln!("private PHONE retirement: scoped mailbox call ended");
             }
-            retired.push(call.signals.reply_target());
+            retired.push((call.source.clone(), call.signals.reply_target()));
             false
         });
         retired
     }
     /// Retire all calls at committed configuration replacement or module stop.
-    pub fn retire_all(&mut self) -> Vec<PeerReply> {
+    pub fn retire_all(&mut self) -> Vec<RetiredCall> {
         self.calls
             .drain(..)
             .map(|call| {
                 call.signals.end();
-                call.signals.reply_target()
+                (call.source.clone(), call.signals.reply_target())
             })
             .collect()
     }

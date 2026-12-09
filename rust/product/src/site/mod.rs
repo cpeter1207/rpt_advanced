@@ -10,4 +10,5 @@ pub mod worker;
 pub(crate) mod command;
 
 #[cfg(test)]
+#[path = "equipment_fixture_tests.rs"]
 mod equipment_fixture;

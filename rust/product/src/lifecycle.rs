@@ -191,6 +191,7 @@ impl Engine {
         executor: ControlClient,
         origin: Instant,
         media_activity: Arc<crate::media::prewarm::Activity>,
+        #[cfg(target_os = "linux")] configuration_gate: Arc<AtomicBool>,
     ) -> Self {
         Self {
             executor,
@@ -211,7 +212,7 @@ impl Engine {
             #[cfg(target_os = "linux")]
             _managed_store: None,
             #[cfg(target_os = "linux")]
-            management_state: Default::default(),
+            management_state: management::ManagementState::new(configuration_gate),
             #[cfg(target_os = "linux")]
             manual_links: Mutex::new(manual_links::Persistence::default()),
         }
@@ -234,17 +235,23 @@ impl Engine {
             media.use_speech_cache_directory(directory);
         }
         let origin = Instant::now();
+        let runtime = rpt_advanced_core::runtime::Runtime::idle();
+        let gate = runtime.configuration_gate();
+        gate.store(true, Ordering::Release);
         let engine = Arc::new(Self {
             _managed_store: Some(store),
-            ..Self::new(services, executor, origin, Arc::clone(&media.activity))
+            ..Self::new(
+                services,
+                executor,
+                origin,
+                Arc::clone(&media.activity),
+                gate,
+            )
         });
         let target = Arc::clone(&engine);
         let (send, receive) = mpsc::sync_channel(1);
         engine.enqueue(move || {
-            let result = Host::management_only(media, services, origin).map(|host| {
-                let gate = host.runtime.configuration_gate();
-                gate.store(true, Ordering::Release);
-                target.management_state.install_gate(gate);
+            let result = Host::management_only(media, services, origin, runtime).map(|host| {
                 assert!(
                     target
                         .management_state
@@ -475,11 +482,10 @@ impl Engine {
         let destination = if self.current(revision) && attempt.current(self.elapsed_ms()) {
             self.run(move |host| {
                 #[cfg(target_os = "linux")]
-                if host.runtime.modular_configuration().is_some()
-                    && rpt_advanced_core::link::PeerIdentity::from_operator(&destination_remote)
-                        .map_err(|_| RuntimeError::Rejected)?
-                        .protocol()
-                        == rpt_advanced_core::link::ProtocolId::AllStarLink
+                if rpt_advanced_core::link::PeerIdentity::from_operator(&destination_remote)
+                    .map_err(|_| RuntimeError::Rejected)?
+                    .protocol()
+                    == rpt_advanced_core::link::ProtocolId::AllStarLink
                 {
                     let account =
                         host.asl_account(name.parse().map_err(|_| RuntimeError::Rejected)?)?;
@@ -493,7 +499,7 @@ impl Engine {
                 }
                 Ok(DialTarget::Host {
                     destination: host.lookup(&name, &destination_remote, None)?,
-                    wire_local: host.wire_local(&name, &destination_remote)?,
+                    wire_local: name,
                 })
             })
         } else {
@@ -854,15 +860,10 @@ impl Engine {
             self.background(local, effect, revision, false)?;
         }
         for (local, operation) in operations {
-            let mapped = matches!(
-                operation,
-                rpt_advanced_core::runtime::dtmf::DigitOutcome::Mapped(_)
-            );
             if self
                 .digit_effect(&local, operation)
                 .and_then(|effect| self.background(local, effect, revision, true))
                 .is_err()
-                && !mapped
             {
                 self.lost_digits.store(true, Ordering::Release);
             }

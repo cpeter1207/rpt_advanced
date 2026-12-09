@@ -395,7 +395,7 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
             3,
             ResourceKind::Input,
             "door",
-            json!({"source":{"device":"gpiochip1"}}),
+            json!({"source":{"type":"iio","property":"/gpio/pins/1","device":"gpiochip1"}}),
         ),
         (
             11,
@@ -430,7 +430,7 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
             3,
             ResourceKind::Input,
             "gate",
-            json!({"source":{"line":"invalid-line"}}),
+            json!({"source":{"type":"unknown-source","line":"invalid-line"}}),
         ),
     ])
     .unwrap();
@@ -448,6 +448,22 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
             .unwrap()
             .id,
         identity(16)
+    );
+    assert_eq!(
+        views[2].local[&identity(16)]["source"],
+        json!({"device":"gpiochip1"})
+    );
+    assert_eq!(
+        views[2]
+            .warnings
+            .iter()
+            .filter(|w| w.resource.id == identity(16))
+            .map(|w| w.warning)
+            .collect::<Vec<_>>(),
+        [
+            ResourceWarning::InvalidValue("type"),
+            ResourceWarning::UnknownField
+        ]
     );
     let (binding, _) = &views[1].effective[&door];
     assert_eq!(binding.id, identity(11));
@@ -475,9 +491,21 @@ fn port_inputs_replace_inherited_pin_aliases_and_select_the_local_interface() {
             .iter()
             .any(|w| w.resource.id == identity(14) && w.warning == ResourceWarning::UnknownField)
     );
-    assert!(views[2].warnings.iter().any(
-        |w| w.resource.id == identity(15) && w.warning == ResourceWarning::InvalidValue("line")
-    ));
+    let diagnostics: Vec<_> = views[2]
+        .warnings
+        .iter()
+        .filter(|warning| warning.resource.id == identity(15))
+        .map(|warning| warning.warning)
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [
+            ResourceWarning::InvalidValue("type"),
+            ResourceWarning::InvalidValue("line"),
+            ResourceWarning::InvalidValue("source")
+        ]
+    );
+    assert!(!views[2].local[&identity(15)].contains_key("source"));
     assert!(
         matches!(projected(&[(13, 1, ResourceKind::Input, "unbound", json!({"enabled":true,"source":{"type":"interface","property":"/gpio/pins/1"}}))]), Err(EquipmentError::Relationship(resource)) if resource.id==identity(13))
     );
@@ -687,6 +715,7 @@ fn invalid_port_action_names_preserve_the_entire_inherited_input_action_list() {
     for action in [
         "fan::auto".to_owned(),
         "output:roof vent:on".to_owned(),
+        "output:lamp:blink".to_owned(),
         format!("macro:{}", "x".repeat(64)),
     ] {
         let views = projected(&[
@@ -854,6 +883,10 @@ fn port_fan_curves_replace_or_inherit_without_losing_independent_run_on_timing()
     for (curve, accepted) in [
         (json!([point(35, 0.5)]), false),
         (json!([point(30, 0.5), point(45, 1.5)]), false),
+        (
+            json!([{"temperature":-f64::MAX,"duty":0.25},{"temperature":f64::MAX,"duty":1.0}]),
+            false,
+        ),
         (json!([point(35, 0.5), point(35, 1.0)]), false),
         (json!([point(35, 0.5), point(40, 0.25)]), false),
         (json!([point(35, 0.5), point(40, 0.5)]), true),
@@ -1473,6 +1506,15 @@ fn round_one_fallback_provenance_and_finite_calibration_spans() {
     );
     assert_eq!(all[1].settings.sensors[0].calibration.apply(1.0), Some(0.5));
     assert!(all[1].local[&identity(11)].get("calibration").is_none());
+    // Finite engineering endpoints can still overflow when forming the output span.
+    rows[1].4["calibration"] =
+        json!({"mode":"two_point","input":{"low":0,"high":2},"value":{"low":-1e308,"high":1e308}});
+    let overflow = projected(&rows).unwrap();
+    assert_eq!(
+        overflow[1].settings.sensors[0].calibration.apply(1.0),
+        Some(0.5)
+    );
+    assert!(!overflow[1].local[&identity(11)].contains_key("calibration"));
     rows[0].4["calibration"] = bad;
     let all = projected(&rows).unwrap();
     assert!(all[0].local[&identity(10)].get("calibration").is_none());
@@ -1801,4 +1843,92 @@ fn equipment_rejects_malformed_and_unregistered_access_port_lists() {
             "{kind:?} {field}"
         );
     }
+}
+
+#[test]
+fn independently_prepared_equipment_fields_keep_provenance_and_check_acquisition_owners() {
+    use ResourceKind::{Alarm, Output, Sensor};
+
+    let mut rows = vec![
+        (
+            10,
+            1,
+            Sensor,
+            "temp",
+            json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"temp1"}}),
+        ),
+        (
+            11,
+            1,
+            Alarm,
+            "hot",
+            json!({"enabled":true,"source":"temp","condition":"above","trip_value":50.0,"clear_value":45.0,"on_trip":["output:lamp:on"]}),
+        ),
+        (12, 1, Output, "lamp", gpio("1")),
+        (
+            14,
+            1,
+            Sensor,
+            "voltage",
+            json!({"enabled":true,"source":{"type":"hwmon","device":"board","channel":"in1"}}),
+        ),
+    ];
+    let mut before = projected(&rows).unwrap();
+    rows[0].4["enabled"] = json!(false);
+    rows[1].4["trip_value"] = json!(50);
+    rows[1].4["clear_value"] = json!(40);
+    rows[1].4["on_trip"] = json!(["output:aux:on"]);
+    rows.push((13, 1, Output, "aux", gpio("2")));
+    let after = projected(&rows).unwrap();
+
+    // Independently published effective values still need the correct author.
+    let key = PortKey::new("hot");
+    let slot = (Alarm, key.clone());
+    let (author, fields) = &after[0].effective[&slot];
+    assert!(before[0].local[&author.id]["trip_value"].is_f64());
+    assert!(fields["trip_value"].is_u64());
+    before[0]
+        .effective
+        .get_mut(&slot)
+        .unwrap()
+        .1
+        .clone_from(fields);
+    assert_eq!(
+        before[0].source(Alarm, &key, &["trip_value"]),
+        Some(*author)
+    );
+    assert_eq!(before[0].source(Alarm, &key, &["clear_value"]), None);
+
+    // The newer alarm's target does not claim an output in the old registry.
+    let actions = &after[0].settings.alarms[0].on_trip;
+    assert!(matches!(actions.as_slice(), [SiteAction::Output { name, .. }] if name == "aux"));
+    before[0].settings.alarms[0].on_trip.clone_from(actions);
+    assert!(
+        !before[0]
+            .effective
+            .contains_key(&(Output, PortKey::new("aux")))
+    );
+    assert_eq!(ScopedEquipment::validate_owners(&before), Ok(()));
+
+    // An enabled port reading cannot poll a site sensor that has since been disabled.
+    let sensor = PortKey::new("temp");
+    let owner = before[1].acquisition_owner(Sensor, &sensor).unwrap();
+    assert_eq!(owner.id, identity(10));
+    let disabled = &after[0].settings.sensors[0];
+    assert!(!disabled.enabled);
+    let original = std::mem::replace(&mut before[0].settings.sensors[0], disabled.clone());
+    assert_eq!(
+        ScopedEquipment::acquisition_plan(&before).err(),
+        Some(EquipmentError::Relationship(owner)),
+    );
+    before[0].settings.sensors[0] = original;
+    let plan = ScopedEquipment::acquisition_plan(&before).unwrap();
+    let jobs = &plan[&owner.scope].sensors;
+    assert_eq!(
+        jobs.iter()
+            .map(|sensor| sensor.name.as_str())
+            .collect::<Vec<_>>(),
+        ["temp", "voltage"]
+    );
+    assert!(plan[&before[1].scope].sensors.is_empty());
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::resources::candidate::ResourceKind;
 
 fn pcm(value: f32, count: usize) -> PreparedMedia {
     PreparedMedia::new(Some(vec![value; count]), "E", MorseSettings::default()).unwrap()
@@ -79,6 +80,56 @@ fn tail_zero_and_positive_delay() {
             !node.tails.waiting_for_unkey(node.now),
             "started playback cannot begin another post-unkey delay"
         );
+    }
+}
+
+#[test]
+fn a_delayed_tail_plays_after_unkey_even_without_a_public_observation() {
+    for private in [false, true] {
+        let (mut node, mut control) = NodeController::new(
+            ControllerSettings {
+                full_duplex: true,
+                hang_ms: 1000,
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        let media = pcm(0.5, 1);
+        node.set_tails(vec![Tail {
+            media: if private {
+                media.private_telemetry()
+            } else {
+                media
+            },
+            interval_ms: 0,
+            delay_ms: 250,
+        }])
+        .unwrap();
+
+        assert!(at(&mut node, 0, true).0);
+        assert!(at(&mut node, 1000, false).0);
+        assert_eq!(at(&mut node, 1999, false), (true, 0.0));
+        assert_eq!(at(&mut node, 2000, false), (false, 0.0));
+        assert_eq!(at(&mut node, 2249, false), (false, 0.0));
+        assert_eq!(at(&mut node, 2250, false), (true, 0.5));
+        assert_eq!(at(&mut node, 2251, false).1, 0.0);
+
+        if !private {
+            let queued = control.take_telemetry_observation().unwrap();
+            assert_eq!(queued.phase, TelemetryPhase::Queued);
+            assert_eq!(queued.category, "tail");
+            assert_eq!(queued.deadline_sample, None);
+            for phase in [TelemetryPhase::Started, TelemetryPhase::Finished] {
+                let event = control.take_telemetry_observation().unwrap();
+                assert_eq!(event.id, queued.id);
+                assert_eq!(event.phase, phase);
+                assert_eq!(event.deadline_sample, Some(samples(2250)));
+            }
+        }
+        assert!(control.take_telemetry_observation().is_none());
     }
 }
 
@@ -445,10 +496,16 @@ fn tail_identifier_preempts_pending_values_only_on_an_audio_sample() {
 
 #[test]
 fn telemetry_enable_cancels_and_rearms_the_exact_automatic_source() {
-    for kind in [
-        ResourceKind::Identifier,
-        ResourceKind::Announcement,
-        ResourceKind::Tail,
+    for (kind, source) in [
+        (
+            ResourceKind::Identifier,
+            AutomaticTelemetrySource::Identifier(0),
+        ),
+        (
+            ResourceKind::Announcement,
+            AutomaticTelemetrySource::Announcement(0),
+        ),
+        (ResourceKind::Tail, AutomaticTelemetrySource::Tail(0)),
     ] {
         let ids = (kind == ResourceKind::Identifier)
             .then(|| Identifier {
@@ -492,7 +549,7 @@ fn telemetry_enable_cancels_and_rearms_the_exact_automatic_source() {
             scope: crate::config::resources::candidate::ResourceScope::Port(id),
             kind,
         };
-        node.bind_automatic_telemetry(&mut control, binding, "net", Some(0), false);
+        node.bind_automatic_telemetry(&mut control, binding, "net", Some(source), false);
         assert_eq!(at(&mut node, 100, true).1, 0.0, "{kind:?}");
         assert_eq!(at(&mut node, 101, false).1, 0.0, "{kind:?}");
         assert!(!control.set_automatic_telemetry(kind, "other", true));
@@ -545,7 +602,13 @@ fn higher_priority_id_preserves_a_disabled_siblings_original_deadline() {
             ),
             kind: ResourceKind::Identifier,
         };
-        node.bind_automatic_telemetry(&mut control, binding, "periodic", Some(1), low_enabled);
+        node.bind_automatic_telemetry(
+            &mut control,
+            binding,
+            "periodic",
+            Some(AutomaticTelemetrySource::Identifier(1)),
+            low_enabled,
+        );
 
         node.now = samples(1000);
         let mut first = [0.0; 8];

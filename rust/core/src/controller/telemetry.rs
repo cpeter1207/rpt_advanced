@@ -191,6 +191,17 @@ impl PreparedMedia {
         }
     }
 
+    pub(super) fn observe_started(
+        &mut self,
+        trace: &mut Trace,
+        now: u64,
+        display: Option<PlaybackLabel>,
+    ) {
+        if let Some(ticket) = &mut self.9 {
+            trace.started(ticket, now, display);
+        }
+    }
+
     /// Keep RF-only private voice prompts and captures out of the public status feed.
     pub(crate) fn private_telemetry(mut self) -> Self {
         self.6 = DisplayStatus::Private;
@@ -1208,6 +1219,7 @@ impl TelemetryPlanner {
             if epoch == self.parrot_epoch.load(Ordering::Relaxed) {
                 media.0.restart(false);
                 self.parrot = Some(media);
+                self.active = Some(Source::Parrot);
             } else {
                 self.cancel_parrot(media, now);
             }
@@ -1221,12 +1233,14 @@ impl TelemetryPlanner {
     /// Interrupt live parrot playback and return queued media to control for reclamation.
     pub fn disable_parrot(&mut self, now: u64) {
         self.discard_pending_parrot(now);
-        if self.active == Some(Source::Parrot) {
-            self.active = None;
-            if let Some(media) = self.parrot.take() {
-                self.cancel_parrot(media, now);
-            }
+        if let Some(media) = self.take_playing_parrot() {
+            self.cancel_parrot(media, now);
         }
+    }
+    fn take_playing_parrot(&mut self) -> Option<PreparedMedia> {
+        let media = self.parrot.take()?;
+        self.active = None;
+        Some(media)
     }
     fn cancel_parrot(&mut self, mut media: PreparedMedia, now: u64) {
         media.observe_queue(&mut self.trace, now, "parrot");
@@ -1240,7 +1254,7 @@ impl TelemetryPlanner {
         let _ = self.parrot_completed.push(media);
     }
     pub fn finish_parrot(&mut self) {
-        if let Some(media) = self.parrot.take() {
+        if let Some(media) = self.take_playing_parrot() {
             let _ = self.parrot_completed.push(media);
         }
     }

@@ -283,6 +283,59 @@ impl<R: Runtime> Backend<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        configuration_transaction::tests::{RuntimeFixture, with_confirmed_management_store},
+        management::Coordinator,
+    };
+    use rptadv_peer_support::sealed_records::KeyId;
+    use std::sync::Arc;
+
+    #[test]
+    fn mailbox_edits_require_the_current_revision_and_available_credentials() {
+        with_confirmed_management_store(|store| {
+            let runtime = Arc::new(RuntimeFixture::default());
+            let app = Coordinator::new(
+                Arc::clone(&store),
+                KeyId::new("example").unwrap(),
+                "/api/v1",
+                Arc::clone(&runtime),
+            )
+            .unwrap();
+            let revision = app
+                .cached
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revision
+                .clone();
+            let account = fresh().unwrap();
+            let attempt = |expected| {
+                app.backend.write_account_mailbox(
+                    account,
+                    "Operator",
+                    expected,
+                    Change::Remove,
+                    || -> Result<(), Fault> {
+                        panic!("an unadmitted edit reached the account broker")
+                    },
+                )
+            };
+            let stale = fresh().unwrap().to_string();
+            assert_ne!(stale, revision);
+            assert_eq!(attempt(&stale), Err(Fault::PreconditionFailed));
+            runtime.set_save_inhibit(true);
+            assert_eq!(attempt(&revision), Err(Fault::PreconditionFailed));
+            runtime.set_save_inhibit(false);
+
+            // This public fixture supplies no write credential.
+            assert_eq!(attempt(&revision), Err(Fault::Unavailable));
+            let guard = store.files.try_edit().unwrap();
+            let observed = Transaction::new(&guard, store.limits).inspect().unwrap();
+            assert_eq!(observed.state.desired.revision.as_str(), revision);
+            assert_eq!(observed.state.activation, Activation::Confirmed);
+        });
+    }
 
     #[test]
     fn editing_a_mailbox_preserves_an_omitted_pin_and_requires_a_pin_for_creation() {

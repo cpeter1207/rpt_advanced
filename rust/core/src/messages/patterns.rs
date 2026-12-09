@@ -290,4 +290,16 @@ mod tests {
         assert!(NativePattern::parse("x\n.other = injected").is_err());
         assert!(NativePattern::parse("\0").is_err());
     }
+
+    #[test]
+    fn literal_size_uses_unicode_characters_and_nested_placeables_retain_arguments() {
+        let limit = "é".repeat(65_536);
+        assert!(NativePattern::parse(&limit).is_ok());
+        assert!(matches!(
+            NativePattern::parse(&(limit + "é")),
+            Err(PatternError::InvalidText)
+        ));
+        let nested = NativePattern::parse("{ { $temperature } }").unwrap();
+        assert!(nested.dependencies().arguments.contains("temperature"));
+    }
 }

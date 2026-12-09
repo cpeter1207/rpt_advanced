@@ -547,6 +547,14 @@ mod tests {
         assert!(pending.pending());
         pending.cancel();
         refresh();
+        let reservation = crate::media::NativeMediaPreparer::first_notice_reservation_bytes();
+        crate::fixture::fail_allocation(reservation, || {
+            notices.pump(&mut host.runtime, &store, &jobs, now);
+        });
+        assert_eq!(notices.watches[&mailbox].load(Ordering::Acquire), 1);
+        assert_eq!(notices.ports[&key].next, now.now_ms);
+        assert!(notices.ports[&key].pending.is_none());
+
         notices.pump(&mut host.runtime, &store, &jobs, now);
         assert_eq!(notices.watches[&mailbox].load(Ordering::Acquire), 1);
         let playback = notices.ports[&key]

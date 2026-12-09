@@ -1,6 +1,40 @@
 //! Exercise the wire descriptions accepted before a private SIP media socket opens.
 use super::*;
 
+#[test]
+fn decoded_rtp_header_and_padding_preserve_the_selected_audio_payload() {
+    let mut header = rtp::header::Header {
+        version: 2,
+        ssrc: 41,
+        ..Default::default()
+    };
+    let audio = [0x80; 160];
+    assert_eq!(rtp_payload(&header, Some(41), &audio), Ok(audio.as_slice()));
+    assert_eq!(
+        rtp_payload(&header, Some(42), &audio),
+        Err(MediaError::InvalidPacket)
+    );
+    header.version = 1;
+    assert_eq!(
+        rtp_payload(&header, None, &audio),
+        Err(MediaError::InvalidPacket)
+    );
+    header.version = 2;
+    header.padding = true;
+    let mut padded = [0x80; 164];
+    padded[160..].copy_from_slice(&[0, 0, 0, 4]);
+    assert_eq!(
+        rtp_payload(&header, Some(41), &padded),
+        Ok(audio.as_slice())
+    );
+    for length_field in [&[][..], &[0], &[2]] {
+        assert_eq!(
+            rtp_payload(&header, Some(41), length_field),
+            Err(MediaError::InvalidPacket)
+        );
+    }
+}
+
 fn sdp(media: &str, attributes: &str) -> Vec<u8> {
     format!(
         "v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=loopback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n{media}\r\n{attributes}"
@@ -70,6 +104,7 @@ fn an_incoming_packet_time_ceiling_selects_a_compatible_codec() {
 fn a_peer_cannot_redefine_an_offered_audio_or_event_payload() {
     for (formats, attributes) in [
         ("0", "a=rtpmap:0 PCMA/8000\r\n"),
+        ("0 130", ""),
         ("96 0", "a=rtpmap:96 PCMU/8000\r\n"),
         ("101 0", "a=rtpmap:101 telephone-event/16000\r\n"),
         (
@@ -108,6 +143,7 @@ fn a_private_dialog_refuses_unsupported_media_and_invalid_packet_time() {
     for (media, attributes) in [
         ("m=audio 9000 RTP/SAVP 0", ""),
         ("m=audio 9000/2 RTP/AVP 0", ""),
+        ("m=audio 9000 RTP/AVP 0", "k=prompt\r\n"),
         ("m=audio 9000 RTP/AVP 0", "a=ice-ufrag:synthetic\r\n"),
         ("m=audio 9000 RTP/AVP 0", "a=sendonly\r\n"),
         ("m=audio 9000 RTP/AVP 0", "a=maxptime:19.999\r\n"),
@@ -120,6 +156,12 @@ fn a_private_dialog_refuses_unsupported_media_and_invalid_packet_time() {
             "{media} {attributes}"
         );
     }
+    let description = String::from_utf8(sdp("m=audio 9000 RTP/AVP 0", "")).unwrap();
+    let session_key = description.replacen("t=0 0\r\n", "t=0 0\r\nk=prompt\r\n", 1);
+    assert_eq!(
+        MediaDescription::parse(session_key.as_bytes()),
+        Err(MediaError::UnsupportedDescription)
+    );
 }
 
 #[test]
@@ -226,7 +268,7 @@ fn media_direction_and_address_override_the_session_defaults() {
 #[test]
 fn offers_ignore_unknown_formats_and_keep_the_first_keypad_map_per_clock() {
     let offered = sdp(
-        "m=audio 9000 RTP/AVP 0 130 110 111",
+        "m=audio 9000 RTP/AVP 0 18 130 110 111",
         "a=rtpmap:110 telephone-event/8000\r\na=rtpmap:111 telephone-event/8000\r\n",
     );
     let selected = MediaDescription::parse(&offered).unwrap();
@@ -559,20 +601,51 @@ fn failed_audio_and_expired_keypad_events_do_not_poison_the_sender() {
     );
     assert_eq!(egress.header.sequence_number, 0);
 
-    egress.epoch = u64::MAX;
     assert_eq!(egress.begin_digit(b'1', 115, 8_000, 330), 0);
+    let audio = TimedAudio {
+        timestamp: 16_000,
+        deadline_ms: 900,
+        ..audio
+    };
+    assert_eq!(
+        egress.send(audio, 779, |_| Err(ErrorKind::WouldBlock.into())),
+        Ok(SendStatus::WouldBlock)
+    );
     egress
-        .poll_digit(330, |_| Err(ErrorKind::WouldBlock.into()))
+        .poll_digit(780, |_| panic!("the expired keypad event cannot reach UDP"))
+        .unwrap();
+    assert!(egress.digit.is_none());
+    assert!(egress.pending.as_ref().is_some_and(|packet| packet.audio));
+    assert_eq!(
+        egress.send(audio, 781, |wire| Ok(wire.len())),
+        Ok(SendStatus::Sent)
+    );
+
+    assert_eq!(egress.begin_digit(b'2', 115, 8_000, 782), 0);
+    assert_eq!(
+        egress.poll_digit(782, |_| Err(Error::from_raw_os_error(libc::ECONNREFUSED))),
+        Err(MediaError::Socket(libc::ECONNREFUSED))
+    );
+    assert!(egress.pending.is_none());
+    assert_eq!(egress.header.sequence_number, 1);
+    egress.poll_digit(783, |wire| Ok(wire.len())).unwrap();
+    assert_eq!(egress.header.sequence_number, 2);
+
+    egress.epoch = u64::MAX;
+    egress.poll_digit(1232, |_| unreachable!()).unwrap();
+    assert_eq!(egress.begin_digit(b'1', 115, 8_000, 1233), 0);
+    egress
+        .poll_digit(1233, |_| Err(ErrorKind::WouldBlock.into()))
         .unwrap();
     assert!(egress.pending.is_some());
     assert_eq!(egress.retire(), Err(MediaError::Retired));
     assert!(egress.digit.is_none() && egress.pending.is_none());
-    assert_eq!(egress.begin_digit(b'1', 115, 8_000, 331), -1);
+    assert_eq!(egress.begin_digit(b'1', 115, 8_000, 1234), -1);
     egress
-        .poll_digit(331, |_| panic!("a retired keypad event cannot reach UDP"))
+        .poll_digit(1234, |_| panic!("a retired keypad event cannot reach UDP"))
         .unwrap();
     assert_eq!(
-        egress.send(audio, 331, |_| panic!("a retired source cannot reach UDP")),
+        egress.send(audio, 1234, |_| panic!("a retired source cannot reach UDP")),
         Ok(SendStatus::Expired)
     );
 }
@@ -602,14 +675,20 @@ async fn inadmissible_rtp_endpoints_fail_before_starting_media() {
             Err(MediaError::UnsupportedDescription)
         );
     }
-    let unusable_mapping = MediaDescription {
+    let unusable_send = MediaDescription {
         send_payload: 128,
         ..description.clone()
     };
-    assert!(matches!(
-        RtpEndpoint::bind(local, unusable_mapping.clone(), 1, 0).await,
-        Err(MediaError::UnsupportedDescription)
-    ));
+    let unusable_receive = MediaDescription {
+        receive_payload: 128,
+        ..description.clone()
+    };
+    for invalid in [&unusable_send, &unusable_receive] {
+        assert!(matches!(
+            RtpEndpoint::bind(local, invalid.clone(), 1, 0).await,
+            Err(MediaError::UnsupportedDescription)
+        ));
+    }
     assert!(matches!(
         RtpEndpoint::bind(peer_address, description.clone(), 1, 0).await,
         Err(MediaError::Network)
@@ -619,7 +698,7 @@ async fn inadmissible_rtp_endpoints_fail_before_starting_media() {
         remote: "[::1]:9000".parse().unwrap(),
         ..description.clone()
     };
-    for answer in [unusable_mapping, different_family] {
+    for answer in [unusable_send, unusable_receive, different_family] {
         let early = RtpEndpoint::bind(local, description.clone(), 1, 0)
             .await
             .unwrap();
@@ -632,6 +711,8 @@ async fn inadmissible_rtp_endpoints_fail_before_starting_media() {
 
 #[tokio::test]
 async fn rtp_keypad_maps_are_distinct_in_each_direction() {
+    use webrtc_util::marshal::Marshal;
+
     let local = "127.0.0.1:0".parse().unwrap();
     let remote = std::net::UdpSocket::bind(local).unwrap();
     let keypad = |receive_payload, send_payload, clock_rate_hz| TelephoneEvent {
@@ -641,23 +722,106 @@ async fn rtp_keypad_maps_are_distinct_in_each_direction() {
     };
     let narrowband = keypad(101, 111, 8_000);
     let wideband = keypad(102, 112, 16_000);
-    let selected = MediaDescription {
-        remote: remote.local_addr().unwrap(),
-        codec: AudioProfile::Mulaw,
-        receive_payload: 110,
-        send_payload: 119,
-        telephone_events: [Some(narrowband), Some(wideband)],
-    };
-    let endpoint = RtpEndpoint::bind(local, selected.clone(), 1, 0)
+    let selected = MediaDescription::parse_answer(&sdp(
+        &format!("m=audio {} RTP/AVP 119 111 112", remote.local_addr().unwrap().port()),
+        "a=rtpmap:119 L16/16000/1\r\na=rtpmap:111 telephone-event/8000\r\na=rtpmap:112 telephone-event/16000\r\n",
+    ))
+    .unwrap();
+    assert_eq!(selected.codec, AudioProfile::L16Wideband);
+    assert_eq!((selected.receive_payload, selected.send_payload), (99, 119));
+    assert_eq!(
+        selected.telephone_events,
+        [Some(narrowband), Some(wideband)]
+    );
+    assert_eq!(selected.transmit_event(), Some(wideband));
+    let mut endpoint = RtpEndpoint::bind(local, selected.clone(), 1, 0)
         .await
         .unwrap();
     assert_ne!(endpoint.local_addr().unwrap(), selected.remote);
+
+    // A frame filling the entire receive buffer cannot be distinguished from truncation.
+    let mut full_buffer = rtp::header::Header {
+        version: 2,
+        payload_type: selected.receive_payload,
+        ssrc: 28,
+        ..Default::default()
+    }
+    .marshal()
+    .unwrap()
+    .to_vec();
+    full_buffer.resize(2_048, 0);
+    assert_eq!(
+        endpoint.receive_wire(&full_buffer, &mut [0; 2_048], &|_| {
+            panic!("a full receive buffer must be rejected before decoding")
+        }),
+        Err(MediaError::InvalidPacket)
+    );
+
+    // A fax gateway's T.30 calling tone (IANA event 36) is not a keypad digit.
+    let mut fax = rtp::header::Header {
+        version: 2,
+        payload_type: narrowband.receive_payload,
+        sequence_number: 1,
+        timestamp: 1600,
+        ssrc: 28,
+        ..Default::default()
+    }
+    .marshal()
+    .unwrap()
+    .to_vec();
+    fax.extend([36, 0x8c, 0x0f, 0xa0]);
+    assert_eq!(
+        endpoint.receive_wire(&fax, &mut [], &|_| panic!("telephone event has no PCM")),
+        Err(MediaError::InvalidPacket)
+    );
+    assert!(endpoint.source.is_none());
+    assert!(endpoint.events.iter().all(Option::is_none));
+    assert_eq!(
+        endpoint.digit(8_000, 1_600, &[1, 0x4c, 0, 160]),
+        Err(MediaError::InvalidPacket)
+    );
+    assert!(endpoint.events.iter().all(Option::is_none));
+
+    // Equal numeric timestamps at two negotiated clocks do not identify one event.
+    let ended = RtpEvent::Digit {
+        digit: b'1',
+        ended: true,
+    };
+    for (sequence, payload, duration, expected) in [
+        (1, 101, 160u16, ended),
+        (2, 102, 320, ended),
+        (3, 101, 160, RtpEvent::None),
+        (4, 102, 320, RtpEvent::None),
+    ] {
+        let mut packet = rtp::header::Header {
+            version: 2,
+            payload_type: payload,
+            sequence_number: sequence,
+            timestamp: 1600,
+            ssrc: 7,
+            ..Default::default()
+        }
+        .marshal()
+        .unwrap()
+        .to_vec();
+        let [high, low] = duration.to_be_bytes();
+        packet.extend([1, 0x8c, high, low]);
+        assert_eq!(
+            endpoint.receive_wire(&packet, &mut [], &|_| panic!("keypad has no PCM")),
+            Ok(expected)
+        );
+    }
+    let next = RtpEvent::Digit {
+        digit: b'2',
+        ended: true,
+    };
+    assert_eq!(endpoint.digit(8_000, 1_600, &[2, 0x8c, 0, 160]), Ok(next));
 
     for (first, second) in [
         (keypad(101, 111, 16_000), wideband),
         (keypad(95, 111, 8_000), wideband),
         (keypad(101, 128, 8_000), wideband),
-        (keypad(110, 111, 8_000), wideband),
+        (keypad(99, 111, 8_000), wideband),
         (keypad(101, 119, 8_000), wideband),
         (narrowband, keypad(101, 112, 16_000)),
         (narrowband, keypad(102, 111, 16_000)),
@@ -671,6 +835,135 @@ async fn rtp_keypad_maps_are_distinct_in_each_direction() {
             Err(MediaError::UnsupportedDescription)
         ));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn refused_provisional_rtp_keeps_its_receipt_floor_and_can_adopt_a_listening_peer() {
+    use std::{net::UdpSocket, time::Duration};
+    use webrtc_util::marshal::Marshal;
+
+    let provisional = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let answered = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let description = |socket: &UdpSocket| {
+        MediaDescription::parse(&sdp(
+            &format!("m=audio {} RTP/AVP 0", socket.local_addr().unwrap().port()),
+            "",
+        ))
+        .unwrap()
+    };
+    let mut endpoint = RtpEndpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        description(&provisional),
+        7,
+        1,
+    )
+    .await
+    .unwrap();
+    let local = endpoint.local_addr().unwrap();
+    let wire = |ssrc| {
+        let mut packet = rtp::header::Header {
+            version: 2,
+            sequence_number: 1,
+            timestamp: 160,
+            ssrc,
+            ..Default::default()
+        }
+        .marshal()
+        .unwrap()
+        .to_vec();
+        packet.extend([0x99; 160]);
+        packet
+    };
+    async fn receive(endpoint: &mut RtpEndpoint, ssrc: u32) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                endpoint.socket.readable().await.unwrap();
+                if let Some((event, _)) = endpoint
+                    .try_receive(&mut [0; 160], &|bytes| Ok(bytes.len() as u32))
+                    .unwrap()
+                {
+                    assert!(
+                        matches!(event, RtpEvent::Audio { ssrc: id, span: 160, .. } if id == ssrc)
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    provisional.send_to(&wire(15), local).unwrap();
+    receive(&mut endpoint, 15).await;
+    let floor = endpoint.receipt_floor;
+    drop(provisional);
+    // Linux reports the retired connected loopback peer on the next receive.
+    // Wait for the kernel error itself without consuming SO_ERROR.
+    endpoint.socket.send(&wire(7)).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        endpoint.socket.ready(tokio::io::Interest::ERROR),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let received = endpoint
+        .try_receive(&mut [0; 160], &|_| panic!("failed receive has no payload"))
+        .map(|_| ());
+    assert_eq!(received, Err(MediaError::Socket(libc::ECONNREFUSED)));
+    let provisional_result = super::super::call_media::Media::provisional_read_result;
+    assert_eq!(provisional_result(received), Ok(()));
+    for fatal in [MediaError::Socket(libc::EBADF), MediaError::SourceContract] {
+        assert_eq!(provisional_result(Err(fatal)), Err(fatal));
+    }
+    assert_eq!(endpoint.receipt_floor, floor);
+    assert_eq!(endpoint.source, Some(15));
+
+    // Clear Tokio's cached read readiness with an actual empty receive.
+    assert_eq!(
+        endpoint.try_receive(&mut [0; 160], &|_| panic!("empty socket has no payload")),
+        Ok(None)
+    );
+    let floor = endpoint.receipt_floor;
+    let send_to_retired_peer = |endpoint: &RtpEndpoint| {
+        let packet = wire(7);
+        assert_eq!(endpoint.socket.try_send(&packet).unwrap(), packet.len());
+        let mut fd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&endpoint.socket),
+            events: libc::POLLERR,
+            revents: 0,
+        };
+        // SAFETY: This live descriptor and one writable poll record stay valid.
+        // Waiting on the kernel avoids servicing Tokio readiness on this thread;
+        // poll observes the pending error without consuming it.
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+        assert_ne!(fd.revents & libc::POLLERR, 0);
+    };
+    send_to_retired_peer(&endpoint);
+    assert_eq!(
+        endpoint.try_receive(&mut [0; 160], &|_| panic!("failed peek has no payload")),
+        Err(MediaError::Socket(libc::ECONNREFUSED))
+    );
+    assert_eq!(endpoint.receipt_floor, floor);
+    assert_eq!(endpoint.source, Some(15));
+
+    send_to_retired_peer(&endpoint);
+    assert_eq!(
+        endpoint.discard_incoming(),
+        Err(MediaError::Socket(libc::ECONNREFUSED))
+    );
+    assert_eq!(endpoint.receipt_floor, floor);
+    assert_eq!(endpoint.source, Some(15));
+
+    let mut endpoint = endpoint
+        .select_answer(description(&answered))
+        .await
+        .unwrap();
+    assert_eq!(endpoint.local_addr().unwrap(), local);
+    assert_eq!(endpoint.source, None);
+    answered.send_to(&wire(22), local).unwrap();
+    receive(&mut endpoint, 22).await;
 }
 
 #[tokio::test]

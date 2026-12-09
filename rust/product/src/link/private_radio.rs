@@ -45,7 +45,7 @@ pub(crate) struct Radio {
     native_origin: Option<u64>,
     ring_origin: u64,
     retry: Option<(u64, u64, u64, bool)>,
-    meter_credit: Option<(u64, u64, u64)>,
+    meter_credit: Option<(u64, u64)>,
 }
 impl Radio {
     pub(crate) fn new(
@@ -170,7 +170,15 @@ impl Radio {
             .and_then(|offset| self.ring_origin.checked_add(offset))
             .ok_or(Error::InvalidFrame)
     }
-    pub(super) fn take_meter_credit(&mut self) -> Option<(u64, u64, u64)> {
+
+    /// Select the provider's ordinary processing failure for this fixture's enabled detector.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn refuse_speech_processing(&mut self) {
+        self.speech.as_mut().unwrap().refuse_processing();
+    }
+
+    /// Take the call generation and receive epoch for the current accepted offer.
+    pub(super) fn take_meter_credit(&mut self) -> Option<(u64, u64)> {
         self.meter_credit.take()
     }
 
@@ -199,7 +207,7 @@ impl Radio {
                 // A declined suffix keeps the receipt of its first offer across provider reads.
                 let (credit_epoch, offer_end, first_allowed) = self
                     .retry
-                    .filter(|(next, end, _, _)| *next == start && *end >= start)
+                    .filter(|(next, _, _, _)| *next == start)
                     .map_or((receipt, end, true), |(_, end, old, allowed)| {
                         (old, end, allowed)
                     });
@@ -262,7 +270,7 @@ impl Radio {
                     && self.confirmed.load(Ordering::Acquire)
                     && self.call.phone_media_allowed()
                 {
-                    self.meter_credit = Some((start, generation, credit_epoch));
+                    self.meter_credit = Some((generation, credit_epoch));
                 }
                 #[cfg(test)]
                 self.record_credit("audio", start, presented, accepted);
@@ -482,6 +490,7 @@ mod tests {
         let (writer, _reader) =
             InboundRing::redirected(8000, InboundPolicy::Phone, &reply).unwrap();
         let (_, egress) = LinkAudioQueue::new(960, 2).unwrap().into_endpoints();
+        let confirmed = Arc::new(AtomicBool::new(true));
         let mut radio = Radio::new(
             writer,
             egress,
@@ -495,7 +504,7 @@ mod tests {
                 target_latency_ms: 250,
                 maximum_latency_ms: 500,
             },
-            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&confirmed),
         )
         .unwrap();
         let status = Arc::new(ReceiveStatus::default());
@@ -518,6 +527,25 @@ mod tests {
             radio.input(
                 Input::Audio {
                     start: 0,
+                    pcm: &[],
+                    born_ns: Some(now),
+                    concealed: false,
+                },
+                now,
+                epoch,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            radio.input(Input::Digit('5'), now, epoch),
+            Err(Error::InvalidFrame)
+        );
+        assert_eq!(status.next(), Some((20, false)));
+        assert_eq!(status.next(), None, "neither input supplies receiver audio");
+        assert_eq!(
+            radio.input(
+                Input::Audio {
+                    start: 0,
                     pcm: &[0.; 160],
                     born_ns: Some(now),
                     concealed: false,
@@ -530,9 +558,32 @@ mod tests {
 
         radio.observe_at(21);
         radio.control(true, None);
-        assert_eq!(status.next(), Some((20, false)));
         assert_eq!(status.next(), Some((20, true)));
         assert_eq!(status.next(), Some((21, false)));
+        assert_eq!(status.next(), None);
+
+        // A quiescing graph can withdraw confirmation during a receive turn.
+        // The current frame can finish without publishing receiver activity.
+        radio.control(false, None);
+        radio.observe_at(22);
+        let now = now + 20_000_000;
+        let epoch = radio.begin(now);
+        confirmed.store(false, Ordering::Release);
+        assert_eq!(
+            radio.input(
+                Input::Audio {
+                    start: 160,
+                    pcm: &[0.5; 160],
+                    born_ns: Some(now),
+                    concealed: false,
+                },
+                now,
+                epoch,
+            ),
+            Ok(160)
+        );
+        assert_eq!(radio.take_meter_credit(), None);
+        assert!(!radio.incoming.signals().output_radio_keyed(epoch));
         assert_eq!(status.next(), None);
     }
 
@@ -646,7 +697,7 @@ mod tests {
                     concealed: false,
                 };
                 assert_eq!(radio.input(input, now, receipt).unwrap(), 160);
-                assert_eq!(radio.take_meter_credit(), Some((160 * (i + 2), 5, receipt)));
+                assert_eq!(radio.take_meter_credit(), Some((5, receipt)));
                 now += 20_000_000;
             }
             assert_eq!(

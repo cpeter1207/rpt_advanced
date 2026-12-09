@@ -46,6 +46,22 @@ actions = [
     {"operation": "clear_manual"},
     {"operation": "get_mixer", "target": "receive"},
 ]
+# A committed RX gain preview owns the physical radio until its author restores it.
+preview_read = subprocess.run(
+    cli + ["tune", port],
+    input=json.dumps(actions[0]) + "\nquit\n",
+    text=True,
+    check=False,
+    capture_output=True,
+    timeout=24,
+)
+assert preview_read.returncode != 0, preview_read.stdout
+receipt = json.loads(preview_read.stdout)["receipt"]
+assert receipt["state"] == "rejected"
+assert receipt["outcomes"] == [{"target": op_port, "outcome": "rejected"}]
+print("preview mixer refused", flush=True)
+assert sys.stdin.readline() == "restored\n"
+
 session = subprocess.run(
     cli + ["tune", port],
     input="".join(json.dumps(a) + "\n" for a in actions) + "quit\n",
@@ -116,6 +132,19 @@ template = request(one, "GET", collection, 200)[0]["_links"]["rpt:lease"]["href"
 op = request(one, "GET", api + "/operations/", 200)[0]["_links"]["rpt:request"]["href"]
 create = ("If-None-Match", "*")
 
+
+def maintenance_command(lease, **action):
+    return {
+        "configuration": {
+            "submitted": True,
+            "expected_active_revision": revision,
+            "targets": [op_port],
+            "action": {"action": "radio_maintenance", **action},
+            "maintenance_lease": lease,
+        }
+    }
+
+
 # Check request admission against an unused lease before any synthetic radio operation.
 lease = template.replace("{lease}", str(uuid.uuid4()))
 configuration = {"active": True, "expected_active_revision": revision}
@@ -140,6 +169,24 @@ assert created["configuration"] == configuration | {"ttl_ms": 30000}
 assert created["meta"]["version"] == 1
 current, tag = request(one, "GET", lease, 200)
 assert tag is not None
+# Listings are scoped to the authenticated service, even on a fresh connection.
+assert request(two, "GET", collection, 200)[0]["_links"]["item"] == [{"href": lease}]
+apache = ssl.create_default_context(cafile=str(keys / "backend.pem"))
+apache.load_cert_chain(keys / "apache.pem", keys / "apache.key")
+other_actor = http.client.HTTPSConnection(
+    "localhost", int(listener), context=apache, timeout=7
+)
+try:
+    assert request(other_actor, "GET", collection, 200)[0]["_links"]["item"] == []
+    request(other_actor, "GET", lease, 403)
+    attempt = op.replace("{request}", str(uuid.uuid4()))
+    command = maintenance_command(lease, operation="get_mixer", target="receive")
+    refused, _ = request(other_actor, "PUT", attempt, 403, command, create)
+    assert refused["error"] == "forbidden"
+    request(one, "GET", attempt, 404)
+finally:
+    other_actor.close()
+assert request(one, "GET", lease, 200) == (current, tag)
 request(one, "PUT", lease, 412, body, create)
 contender = template.replace("{lease}", str(uuid.uuid4()))
 request(one, "PUT", contender, 409, body, create)
@@ -149,6 +196,15 @@ request(
     lease,
     409,
     [{"op": "test", "path": "/configuration/ttl_ms", "value": 29999}],
+    ("If-Match", tag),
+)
+assert request(one, "GET", lease, 200) == (current, tag)
+request(
+    one,
+    "PATCH",
+    lease,
+    409,
+    [{"op": "replace", "path": "/configuration/expected_active_revision", "value": "previous"}],
     ("If-Match", tag),
 )
 assert request(one, "GET", lease, 200) == (current, tag)
@@ -168,16 +224,25 @@ request(
 assert request(one, "GET", lease, 200) == (terminal, terminal_tag)
 
 
-def maintenance_command(lease, **action):
-    return {
-        "configuration": {
-            "submitted": True,
-            "expected_active_revision": revision,
-            "targets": [op_port],
-            "action": {"action": "radio_maintenance", **action},
-            "maintenance_lease": lease,
-        }
-    }
+# The fixture pauses the writer only after that request passes its first deadline check.
+expiring = template.replace("{lease}", str(uuid.uuid4()))
+print("renew within deadline", flush=True)
+assert sys.stdin.readline() == "renew\n"
+request(one, "PUT", expiring, 201, {"configuration": configuration | {"ttl_ms": 1000}}, create)
+_, expiring_tag = request(one, "GET", expiring, 200)
+assert expiring_tag is not None
+request(
+    one,
+    "PATCH",
+    expiring,
+    409,
+    [{"op": "replace", "path": "/configuration/ttl_ms", "value": 30000}],
+    ("If-Match", expiring_tag),
+)
+expired, _ = request(one, "GET", expiring, 200)
+assert expired["configuration"] == configuration | {"active": False, "ttl_ms": 1000}
+assert expired["meta"]["version"] == 1
+print("renewal was refused after expiry", flush=True)
 
 
 def maintenance_outcome(connection, lease, **action):
@@ -210,18 +275,121 @@ try:
     _, tag = request(one, "GET", old, 200)
     request(one, "DELETE", old, 503, conditional=("If-Match", tag))
     assert not request(one, "GET", old, 200)[0]["configuration"]["active"]
+    print("manual clear refused", old.rstrip("/").rsplit("/", 1)[-1], flush=True)
+    assert sys.stdin.readline() == "resume\n"
     request(two, "PUT", successor, 201, body, create)
     query = {"operation": "get_mixer", "target": "receive"}
     assert maintenance_outcome(two, successor, **query)["outcome"] == "rejected"
+    print("cancel during clear", successor.rstrip("/").rsplit("/", 1)[-1], flush=True)
+    assert sys.stdin.readline() == "cancelled\n"
 finally:
-    blocked.unlink()
+    blocked.unlink(missing_ok=True)
+assert not request(two, "GET", successor, 200)[0]["configuration"]["active"]
+successor = template.replace("{lease}", str(uuid.uuid4()))
+request(two, "PUT", successor, 201, body, create)
 assert maintenance_outcome(two, successor, **query) == {
     "target": op_port,
     "outcome": "admitted",
     "result": {"level": 317},
 }
+for target in ("transmit_a", "transmit_b"):
+    assert maintenance_outcome(two, successor, operation="get_mixer", target=target) == {
+        "target": op_port,
+        "outcome": "indeterminate",
+    }
 _, tag = request(two, "GET", successor, 200)
 request(two, "DELETE", successor, 200, conditional=("If-Match", tag))
+
+# Both a new site revision and a new command generation at the same revision
+# retire manual settings without disconnecting this client or replacing the radio.
+def reapply():
+    _, desired_tag = request(two, "GET", api + "/status/desired/", 200)
+    apply = {
+        "submitted": True,
+        "action": {"action": "apply_configuration"},
+        "desired_etag": desired_tag,
+    }
+    applied, _ = request(
+        two, "PUT", op.replace("{request}", str(uuid.uuid4())), 200,
+        {"configuration": apply}, create,
+    )
+    assert applied["receipt"]["state"] == "completed"
+
+
+for change in ("rename", "reapply"):
+    held = template.replace("{lease}", str(uuid.uuid4()))
+    cfg = {"configuration": {"active": True, "expected_active_revision": revision}}
+    acquired, _ = request(one, "PUT", held, 201, cfg, create)
+    outcome = maintenance_outcome(one, held, operation="set_ctcss_inhibit", enabled=True)
+    assert outcome == {"target": op_port, "outcome": "admitted"}
+    if change == "rename":
+        site = api + "/configuration/site/"
+        metadata, tag = request(two, "GET", site, 200)
+        saved, _ = request(
+            two,
+            "PUT",
+            site,
+            202,
+            {"configuration": metadata["configuration"] | {"name": "Maintenance handoff"}},
+            ("If-Match", tag),
+        )
+        assert saved["desired_revision"] != revision
+        revision = saved["desired_revision"]
+    else:
+        reapply()
+
+    print(change, flush=True)
+    assert sys.stdin.readline() == "cleared\n"
+    until = time.monotonic() + 8
+    while True:
+        health = request(two, "GET", api + "/health/", 200)[0]["status"]
+        if health["historical_activation"] == "confirmed" and health["active_revision"] == revision:
+            break
+        assert time.monotonic() < until, change
+        time.sleep(0.02)
+    if change == "rename":
+        print("previous revision", held.rstrip("/").rsplit("/", 1)[-1], flush=True)
+        assert sys.stdin.readline() == "rejected\n"
+    assert not request(one, "GET", held, 200)[0]["configuration"]["active"]
+    fresh = template.replace("{lease}", str(uuid.uuid4()))
+    cfg["configuration"]["expected_active_revision"] = revision
+    current, _ = request(one, "PUT", fresh, 201, cfg, create)
+    assert current["meta"]["generation"] != acquired["meta"]["generation"]
+    if change == "reapply":
+        # Keep this lease unused and connected as its command owner is replaced again.
+        # Let the physical owner see it before a fresh HTTP read refreshes the lease.
+        print("before reapply", fresh.rstrip("/").rsplit("/", 1)[-1], flush=True)
+        assert sys.stdin.readline() == "admitted\n"
+        reapply()
+        print("previous generation", fresh.rstrip("/").rsplit("/", 1)[-1], flush=True)
+        assert sys.stdin.readline() == "retired\n"
+        assert not request(one, "GET", fresh, 200)[0]["configuration"]["active"]
+    _, tag = request(one, "GET", fresh, 200)
+    request(one, "DELETE", fresh, 200, conditional=("If-Match", tag))
+
+# Keep the TLS connection open while the controller detects a storage fault.
+lease = template.replace("{lease}", str(uuid.uuid4()))
+cfg = {"configuration": {"active": True, "expected_active_revision": revision}}
+request(one, "PUT", lease, 201, cfg, create)
+assert maintenance_outcome(one, lease, operation="status")["outcome"] == "admitted"
+print("storage fault", lease.rstrip("/").rsplit("/", 1)[-1], flush=True)
+assert sys.stdin.readline() == "inhibited\n"
+assert not request(one, "GET", lease, 200)[0]["configuration"]["active"]
+reapply()
+
+
+def wait_for_activation(expected, failure):
+    until = time.monotonic() + 8
+    while True:
+        health = request(two, "GET", api + "/health/", 200)[0]["status"]
+        if (
+            health["historical_activation"] == "confirmed"
+            and health["active_revision"] == expected
+        ):
+            return
+        assert time.monotonic() < until, failure
+        time.sleep(0.02)
+
 
 for ending in ("expiry", "disconnect", "inactive", "disable"):
     lease = template.replace("{lease}", str(uuid.uuid4()))
@@ -299,16 +467,7 @@ for ending in ("expiry", "disconnect", "inactive", "disable"):
         finally:
             retiring.unlink(missing_ok=True)
             refused.unlink(missing_ok=True)
-        until = time.monotonic() + 8
-        while True:
-            health = request(two, "GET", api + "/health/", 200)[0]["status"]
-            if (
-                health["historical_activation"] == "confirmed"
-                and health["active_revision"] == saved["desired_revision"]
-            ):
-                break
-            assert time.monotonic() < until, "disable must confirm after physical clear"
-            time.sleep(0.02)
+        wait_for_activation(saved["desired_revision"], "disable must confirm after physical clear")
     else:
         _, tag = request(one, "GET", lease, 200)
         leaf, value = ("active", False) if ending == "inactive" else ("ttl_ms", 50)
@@ -327,6 +486,23 @@ for ending in ("expiry", "disconnect", "inactive", "disable"):
     request(
         one, "PUT", op.replace("{request}", str(uuid.uuid4())), 403, command, create
     )
+
+# Give the last physical shutdown its own enabled port and read-only lease.
+disabled, tag = request(two, "GET", port, 200)
+enabled, _ = request(
+    two, "PUT", port, 202,
+    {"configuration": disabled["configuration"] | {"enabled": True}},
+    ("If-Match", tag),
+)
+revision = enabled["desired_revision"]
+wait_for_activation(revision, "re-enabled port must have an active worker")
+lease = template.replace("{lease}", str(uuid.uuid4()))
+cfg = {"configuration": {"active": True, "expected_active_revision": revision}}
+request(one, "PUT", lease, 201, cfg, create)
+assert maintenance_outcome(one, lease, operation="status")["outcome"] == "admitted"
+print("worker close", lease.rstrip("/").rsplit("/", 1)[-1], flush=True)
+assert sys.stdin.readline() == "worker closed\n"
+assert request(one, "GET", lease, 200)[0]["configuration"]["active"]
 one.close()
 two.close()
 print(

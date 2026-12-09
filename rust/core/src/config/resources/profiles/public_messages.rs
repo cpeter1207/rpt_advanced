@@ -7,6 +7,7 @@ use super::{
     CandidateWarning, ModularCandidate, ResourceBinding, ResourceId, ResourceKind, ResourceScope,
     normalize::{self, Fields, Rule},
 };
+use crate::config::resources::merge;
 use crate::{
     audio::ToneSequence,
     composition::{Composition, MorseRequirement, PublicMessageSource},
@@ -296,17 +297,6 @@ fn payload(body: &Object, binding: ResourceBinding) -> Result<Option<Payload>, P
         return Err(PublicMessageError::Definition(binding));
     }
     Ok(kinds.pop())
-}
-
-fn merge(base: &mut Object, overlay: &Object) {
-    for (k, v) in overlay {
-        match (base.get_mut(k), v) {
-            (Some(Value::Object(old)), Value::Object(new)) => merge(old, new),
-            _ => {
-                base.insert(k.clone(), v.clone());
-            }
-        }
-    }
 }
 
 fn replace_payload(fields: &mut Object) {

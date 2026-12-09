@@ -82,8 +82,8 @@ pub(crate) unsafe fn fixture_engine_with_media(
         executor,
         origin,
         Arc::clone(&host.media.activity),
+        gate,
     ));
-    engine.management_state.install_gate(gate);
     engine.management_state.fixture_observed(observed);
     *engine.host.lock().unwrap() = Some(host);
     if let Err(error) = engine.start_ticker() {

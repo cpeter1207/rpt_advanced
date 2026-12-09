@@ -190,13 +190,14 @@ pub(super) fn timings<const N: usize>(
         .expect("built-in settings satisfy the relationship");
     for (i, &choice) in selected.iter().enumerate() {
         for source in &sources[i][..choice] {
-            if let Some(binding) = source.resource {
-                warn(
-                    warnings,
-                    binding,
-                    paths[i].last().expect("nonempty field path"),
-                );
-            }
+            // The built-in is the last candidate, outside every rejected prefix.
+            warn(
+                warnings,
+                source
+                    .resource
+                    .expect("only authored candidates can be rejected"),
+                paths[i].last().expect("nonempty field path"),
+            );
         }
     }
     (sources, selected)

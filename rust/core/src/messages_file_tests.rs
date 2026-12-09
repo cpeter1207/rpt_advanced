@@ -8,6 +8,80 @@ use std::{
 const ENGLISH: &str = include_str!("../../../messages/en-US.ftl");
 
 #[test]
+fn captured_builtin_arguments_keep_the_direct_catalog_rendering() {
+    let catalog = MessageCatalog::from_sources("en-US", ENGLISH, None).unwrap();
+    for message in [
+        Message::DtmfSymbol { symbol: '#' },
+        Message::VoiceUnread {
+            callsign: "K0ABC",
+            count: 2,
+        },
+        Message::VoiceAnnouncementChoice {
+            name: "Net reminder",
+            terminator: "pound",
+            back: "zero",
+        },
+        Message::PhoneAuthentication {
+            prompt: super::PhoneAuthenticationPrompt::Failed,
+        },
+        Message::ParrotLevels {
+            peak_dbfs: -3,
+            rms_dbfs: -18,
+        },
+    ] {
+        assert_eq!(
+            catalog
+                .format_named(message.id(), &message.captured_arguments())
+                .unwrap(),
+            catalog.format(&message).unwrap()
+        );
+    }
+}
+
+#[test]
+fn inherited_values_report_unavailable_only_for_the_named_variable() {
+    use super::{CandidateText, InheritedArguments, format_candidate_pattern, parse_bundle};
+
+    let layer = parse_bundle(
+        "en-US",
+        "reference-only = { missing-message }\nwith-sensor = { missing-message } { $sensor }\n",
+    )
+    .unwrap();
+    let inherited = InheritedArguments {
+        unavailable: [("sensor".into(), "Temperature".into())].into(),
+        ..InheritedArguments::default()
+    };
+    let args = fluent_bundle::FluentArgs::new();
+    let format = |name| {
+        let message = layer.bundle.get_message(name).unwrap();
+        format_candidate_pattern(
+            &layer.bundle,
+            message.value().unwrap(),
+            &args,
+            Some(&inherited),
+            |_| true,
+        )
+    };
+    assert!(format("reference-only").is_none());
+    assert!(matches!(
+        format("with-sensor"),
+        Some(CandidateText::Unavailable(label)) if label == "Temperature"
+    ));
+}
+
+#[test]
+fn a_broken_keypad_label_skips_only_the_unrenderable_menu_warmup() {
+    // English validation samples the star variant. The pound variant is
+    // first needed when the station prepares prompts for the default keypad.
+    let english = ENGLISH.replacen("[pound] pound", "[pound] { missing-keypad-label }", 1);
+    let catalog = MessageCatalog::from_sources("en-US", &english, None).unwrap();
+    assert!(catalog.voice_menu_keys('#').is_err());
+    assert!(catalog.voice_menu_warmup('#').is_empty());
+    assert!(catalog.voice_menu_keys('A').is_ok());
+    assert!(!catalog.voice_menu_warmup('A').is_empty());
+}
+
+#[test]
 fn composition_catalog_admin_english_is_additive_per_attribute() {
     let directories = TemporaryCatalogs::new();
     fs::write(
@@ -78,6 +152,41 @@ fn composition_catalog_admin_translation_keeps_package_attributes() {
         .project_locales(&"fr-CA".parse().unwrap(), &Default::default())
         .unwrap();
     assert_eq!(projected.format(&Message::NoLinks).unwrap().tts, "PACKAGE");
+}
+
+#[test]
+fn unavailable_prompt_falls_back_only_for_speech_with_a_nul() {
+    use super::PhoneAuthenticationPrompt;
+
+    let directories = TemporaryCatalogs::new();
+    fs::write(
+        directories.admin().join("fr-CA.ftl"),
+        r#"phone-authentication =
+    .text = Service indisponible
+    .tts = { $state ->
+        [unavailable] { "\u0000" }
+       *[other] Entrez votre numéro de boîte vocale.
+    }
+    .morse = SERVICE INDISPONIBLE
+"#,
+    )
+    .unwrap();
+    let catalog =
+        MessageCatalog::load_from_catalog_dirs("fr-CA", &[directories.admin()], &[]).unwrap();
+    let login = catalog
+        .format(&Message::PhoneAuthentication {
+            prompt: PhoneAuthenticationPrompt::Login,
+        })
+        .unwrap();
+    assert_eq!(login.tts, "Entrez votre numéro de boîte vocale.");
+    let unavailable = catalog
+        .format(&Message::PhoneAuthentication {
+            prompt: PhoneAuthenticationPrompt::Unavailable,
+        })
+        .unwrap();
+    assert_eq!(unavailable.text, "Service indisponible");
+    assert_eq!(unavailable.tts, "Requested operation is unavailable");
+    assert_eq!(unavailable.morse, "SERVICE INDISPONIBLE");
 }
 
 struct TemporaryCatalogs(PathBuf);
@@ -197,6 +306,12 @@ fn installed_catalog_snapshot_keeps_package_and_admin_layers_after_files_change(
     .unwrap();
     fs::write(admin.join("fr-CA.txt"), "not a catalog").unwrap();
     fs::write(admin.join("bad locale.ftl"), "not a locale").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let filename = std::ffi::OsStr::from_bytes(b"\xff.ftl");
+        fs::write(admin.join(filename), "no-links = IGNORED").unwrap();
+    }
     fs::create_dir(admin.join("en-US.ftl")).unwrap();
     let missing = admin.join("absent");
     let captured = InstalledMessageSources::capture_from_catalog_dirs(

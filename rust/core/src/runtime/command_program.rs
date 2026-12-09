@@ -17,6 +17,33 @@ use std::{
 };
 
 const QUEUE_CAPACITY: usize = 64;
+/// Visit non-call actions in execution order within one macro lookahead's action and depth limits.
+pub(super) fn macro_actions<'a>(
+    language: &'a crate::command_language::CommandLanguage,
+    actions: &'a [crate::command_language::PreparedAction],
+) -> impl Iterator<Item = &'a Action> {
+    let mut stack = vec![actions.iter()];
+    let mut remaining = language.limits.max_actions;
+    std::iter::from_fn(move || {
+        loop {
+            let Some(entry) = stack.last_mut()?.next() else {
+                stack.pop();
+                continue;
+            };
+            remaining = remaining.checked_sub(1)?;
+            if let Action::CallMacro(key) = &entry.action {
+                if stack.len() < language.limits.max_depth
+                    && let Some(nested) = language.macros.get(key)
+                {
+                    stack.push(nested.iter());
+                }
+            } else {
+                return Some(&entry.action);
+            }
+        }
+    })
+}
+
 struct Input {
     symbols: ProtectedOperand<String>,
     next: usize,
@@ -349,10 +376,8 @@ impl CommandPrograms {
     }
     fn finish(&mut self, p: Program, outcome: MacroOutcome) {
         p.terminal.finish(outcome);
-        if let Some(ticket) = &p.ticket
-            && let Some(s) = &mut self.scheduler
-        {
-            s.terminate(ticket, outcome);
+        if let Some((ticket, scheduler)) = p.ticket.as_ref().zip(self.scheduler.as_mut()) {
+            scheduler.terminate(ticket, outcome);
         }
         self.completed = Some(CommandCompletion {
             source: p.budget.context().source.clone(),
@@ -368,31 +393,13 @@ impl<A: Send, C: Send> RuntimeNode<A, C> {
         next: usize,
         source: &CommandSource,
     ) -> bool {
-        let Some(actions) = language.macros.get(key) else {
-            return false;
-        };
-        let mut stack = vec![actions.get(next..).unwrap_or_default().iter()];
-        let mut budget = language.limits.max_actions;
-        while let Some(actions) = stack.last_mut() {
-            let Some(action) = actions.next() else {
-                stack.pop();
-                continue;
-            };
-            let Some(remaining) = budget.checked_sub(1) else {
-                break;
-            };
-            budget = remaining;
-            if let Action::CallMacro(key) = &action.action {
-                if stack.len() < language.limits.max_depth
-                    && let Some(nested) = language.macros.get(key)
-                {
-                    stack.push(nested.iter());
-                }
-            } else if self.action_expects_rf_reply(&action.action, source) {
-                return true;
-            }
-        }
-        false
+        let remaining = language
+            .macros
+            .get(key)
+            .and_then(|actions| actions.get(next..))
+            .unwrap_or_default();
+        macro_actions(language, remaining)
+            .any(|action| self.action_expects_rf_reply(action, source))
     }
 
     pub(super) fn enqueue_program(

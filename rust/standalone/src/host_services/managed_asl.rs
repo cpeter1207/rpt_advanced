@@ -79,6 +79,12 @@ unsafe extern "C" fn prepare_with_codecs(
     )
 }
 
+fn valid_policy_extent(policies: *const abi::rptadv_asl_codec_policy_v1, count: usize) -> bool {
+    !policies.is_null()
+        && policies.is_aligned()
+        && count <= isize::MAX as usize / size_of::<abi::rptadv_asl_codec_policy_v1>()
+}
+
 unsafe fn copy_codec_orders(
     policies: *const abi::rptadv_asl_codec_policy_v1,
     count: usize,
@@ -87,10 +93,7 @@ unsafe fn copy_codec_orders(
     if count == 0 {
         return Some(orders);
     }
-    if policies.is_null()
-        || !policies.is_aligned()
-        || count > isize::MAX as usize / size_of::<abi::rptadv_asl_codec_policy_v1>()
-    {
+    if !valid_policy_extent(policies, count) {
         return None;
     }
     for policy in unsafe { std::slice::from_raw_parts(policies, count) } {
@@ -131,6 +134,46 @@ mod tests {
                 let _ = send.send(());
             }
         });
+    }
+
+    #[test]
+    fn empty_provider_inputs_and_codec_policy_extents_are_checked_before_copying() {
+        assert!(frontend(ptr::null_mut()).is_none());
+        let mut selector = [b'X'; 4];
+        // SAFETY: A missing peer has no codec. The supplied output is writable.
+        assert_eq!(
+            unsafe { peer_codec(ptr::null(), selector.as_mut_ptr(), selector.len()) },
+            0
+        );
+        assert_eq!(&selector, b"XXXX");
+        // SAFETY: Both null inputs are rejected or treated as an empty table before any read.
+        assert!(
+            unsafe { copy_codec_orders(ptr::null(), 0) }
+                .unwrap()
+                .is_empty()
+        );
+        assert!(unsafe { copy_codec_orders(ptr::null(), 1) }.is_none());
+        let policy = abi::rptadv_asl_codec_policy_v1 {
+            local_node: 716701,
+            remote: abi::rptadv_peer_bytes_v1 {
+                data: ptr::null(),
+                length: 0,
+            },
+            codecs: abi::rptadv_peer_bytes_v1 {
+                data: b"ulaw".as_ptr(),
+                length: 4,
+            },
+        };
+        let start = ptr::from_ref(&policy);
+        let limit = isize::MAX as usize / std::mem::size_of_val(&policy);
+        assert!(valid_policy_extent(start, limit));
+        assert!(!valid_policy_extent(start, limit + 1));
+        assert!(!valid_policy_extent(
+            start.cast::<u8>().wrapping_add(1).cast(),
+            1
+        ));
+        // SAFETY: The sole row and its string have their advertised extents.
+        assert_eq!(unsafe { copy_codec_orders(start, 1) }.unwrap().len(), 1);
     }
 
     #[test]
@@ -405,7 +448,48 @@ mod tests {
         complete_phase(replacement, 2, -1);
         step(replacement, &[4]);
         witness(&incumbent);
-        step(prepare(3, 7, &[]), &[1, 2, 4]);
+        let prior_worker = {
+            let state = shared.lock();
+            Arc::clone(state.published[&local.station].worker.as_ref().unwrap())
+        };
+
+        let disabled = abi::rptadv_asl_account_v2 {
+            registration_credential: span(b""),
+            record_version: [0; 16],
+            ..row
+        };
+        step(prepare(3, 7, &[disabled]), &[1, 2, 4]);
+        assert_eq!(observe(), (0, 0));
+        {
+            let state = shared.lock();
+            let selected = &state.published[&local.station];
+            assert_eq!(selected.authority, local);
+            assert!(selected.worker.is_none());
+        }
+        assert!(UdpSocket::bind(address).is_err());
+        assert_eq!(
+            prior_worker.lock().unwrap().state(),
+            RegistrarState::Withdrawn
+        );
+        assert_eq!(
+            incumbent.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        let restarted = prepare_registrar(7, 8, &incumbent, [3; 16], 60);
+        step(restarted, &[1, 2, 4]);
+        witness(&incumbent);
+        {
+            let state = shared.lock();
+            let selected = &state.published[&local.station];
+            assert_eq!(selected.authority, local);
+            assert!(!Arc::ptr_eq(
+                &prior_worker,
+                selected.worker.as_ref().unwrap()
+            ));
+        }
+        assert!(UdpSocket::bind(address).is_err());
+        step(prepare(8, 9, &[]), &[1, 2, 4]);
         assert_eq!(observe(), (-1, 0));
         assert!(host.join_asl());
 
@@ -414,8 +498,8 @@ mod tests {
             unsafe {
                 OPERATIONS.prepare_with_codecs.unwrap()(
                     context,
-                    7,
-                    8,
+                    9,
+                    10,
                     ptr::null(),
                     0,
                     &admission,
@@ -435,7 +519,7 @@ mod tests {
         let shared = Arc::new(Shared {
             state: Default::default(),
             wake: Condvar::new(),
-            network: host.network_access().unwrap(),
+            network: host.network_access(),
         });
         host.context.asl = Some(Frontend {
             shared: Arc::clone(&shared),
@@ -517,6 +601,9 @@ mod tests {
             matches!((result, status), (0, 1) | (-1, 0)),
             "observer exposed the withdrawn registrar"
         );
+        // Once reversal has installed the prepared replacement, a fresh observation sees its state.
+        let result = unsafe { observe(host.descriptor().context, &identity(local), &mut status) };
+        assert_eq!((result, status), (0, 1));
     }
 }
 

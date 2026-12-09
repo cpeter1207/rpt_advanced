@@ -246,4 +246,100 @@ mod tests {
         let host = unsafe { HostServices::open(&absent_binding) }.unwrap();
         assert!(host.station_ops().is_err());
     }
+
+    #[test]
+    fn refusing_a_replacement_plan_keeps_the_station_available_for_retry() {
+        use crate::fixture::{self, station};
+        use rpt_advanced_core::config::resources::candidate::ResourceKind;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct State {
+            refuse: AtomicBool,
+            opens: AtomicUsize,
+        }
+
+        unsafe extern "C" fn prepare_once(
+            context: *mut c_void,
+            request: *const abi::rptadv_station_request_v1,
+            output: *mut *mut c_void,
+        ) -> i32 {
+            // SAFETY: the test keeps this context and the provider table live throughout.
+            let state = unsafe { &*context.cast::<State>() };
+            if state.refuse.swap(false, Ordering::AcqRel) {
+                return -1;
+            }
+            // SAFETY: forward the unchanged borrowed preparation and unique output slot.
+            unsafe { (station::BINDING.0.prepare.unwrap())(context, request, output) }
+        }
+
+        unsafe extern "C" fn open_counted(
+            context: *mut c_void,
+            plan: *const c_void,
+            frames: usize,
+            output: *mut *mut c_void,
+        ) -> i32 {
+            // SAFETY: the complete context and original fixture plan outlive this call.
+            let state = unsafe { &*context.cast::<State>() };
+            state.opens.fetch_add(1, Ordering::Relaxed);
+            unsafe { (station::BINDING.0.open_prepared.unwrap())(context, plan, frames, output) }
+        }
+
+        let _serial = fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let state = State::default();
+        let mut ops = station::BINDING.0;
+        ops.prepare = Some(prepare_once);
+        ops.open_prepared = Some(open_counted);
+        // SAFETY: the process-lifetime fixture exposes a complete host descriptor.
+        let mut table = unsafe { *fixture::host_descriptor() };
+        table.station_binding = &ops;
+        table.context = ptr::from_ref(&state).cast_mut().cast();
+        // SAFETY: both typed tables and the context remain live until all owners drop.
+        let services = unsafe { HostServices::open(&table) }.unwrap();
+        let first = station::binding(services);
+        let mut radio = first.open_radio(160).unwrap();
+        let port = station::LOCAL;
+        let changed = station::prepare(
+            &[(port, "1000", json!({}))],
+            &[
+                (
+                    port,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (
+                    port,
+                    ResourceKind::RxAudio,
+                    "",
+                    json!({"output_gain_db":-6}),
+                ),
+            ],
+        );
+        let id = port.parse().unwrap();
+        let candidate = RadioPreparationApi::open()
+            .unwrap()
+            .prepare_station(changed.runtime().radio.port(id).unwrap(), "6")
+            .unwrap();
+        let attempt = NonZeroU64::new(2).unwrap();
+
+        state.refuse.store(true, Ordering::Release);
+        assert!(matches!(
+            services.prepare_station_binding(&candidate, attempt),
+            Err(Error::Operation)
+        ));
+        assert!(!state.refuse.load(Ordering::Acquire));
+
+        let replacement = services
+            .prepare_station_binding(&candidate, attempt)
+            .unwrap();
+        assert_eq!(
+            radio.stage_station_binding(&replacement),
+            Ok(StationStage::Handoff)
+        );
+        assert_eq!(state.opens.load(Ordering::Relaxed), 1);
+    }
 }

@@ -83,7 +83,7 @@ pub(super) struct Application {
     pub(super) port: ResourceId,
     session: ResourceId,
     pub(super) binding: ResourceId,
-    pub(super) keys: Option<Arc<ReceiveStatus>>,
+    keys: Option<Arc<ReceiveStatus>>,
     transceive: bool,
     owner: Arc<GenerationWork>,
     observation: Arc<Mutex<WebRtcObservation>>,
@@ -95,6 +95,10 @@ pub(super) struct Application {
 impl Application {
     pub(super) fn live(&self) -> bool {
         self.owner.is_current() && !self.reply.ended()
+    }
+    /// Return receive observations with the command generation retained at admission.
+    pub(super) fn receive_status(&self) -> Option<(&ReceiveStatus, u64)> {
+        self.keys.as_deref().map(|keys| (keys, self.owner.id()))
     }
     pub(super) fn status_observation(&self) -> Option<WebRtcObservation> {
         if !self.live() {
@@ -204,6 +208,8 @@ impl Redirect {
             return RedirectState::Closed;
         }
         if let Some(endpoint) = self.endpoint.take() {
+            #[cfg(test)]
+            tests::before_redirect_send();
             match self.next.try_send(endpoint) {
                 Ok(()) => {}
                 Err(TrySendError::Full(endpoint)) => {
@@ -244,6 +250,8 @@ impl Receipt {
         links: &mut NodeLinkControl,
         generation: u64,
     ) -> Result<Option<(ResourceId, InboundObserver)>, RuntimeError> {
+        #[cfg(test)]
+        tests::before_receipt_admit();
         let route = self.observer.signals().reply_target();
         if !route.ended() {
             links
@@ -261,6 +269,8 @@ impl Receipt {
                 view.decoded = None;
             }
             self.admitted.store(true, Ordering::Release);
+            #[cfg(test)]
+            tests::after_receipt_admit();
             return Ok(Some((self.binding, self.observer)));
         }
         Ok(None)
@@ -324,7 +334,7 @@ impl Host {
         {
             return Err(RuntimeError::Rejected);
         }
-        let source_clock = site::with_live_station(&self.leases, &local, true, |_, status| {
+        let source_clock = site::with_live_station(&self.leases, &local, |_, status| {
             Arc::clone(&status.source_clock)
         })
         .ok_or(RuntimeError::Unavailable)?;
@@ -356,6 +366,8 @@ impl Host {
             current: None,
         };
         self.refresh(&local, clock)?;
+        self.applications
+            .retain(|app| app.session != session || app.reply == routes.grant);
         Ok(routes)
     }
 }
@@ -440,6 +452,118 @@ mod tests {
         assert!(routes.take().is_none());
     }
 
+    std::thread_local! {
+        static BEFORE_REDIRECT_SEND: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        static BEFORE_RECEIPT_ADMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        static AFTER_RECEIPT_ADMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_redirect_send() {
+        if let Some(close) = BEFORE_REDIRECT_SEND.take() {
+            close();
+        }
+    }
+
+    pub(super) fn before_receipt_admit() {
+        if let Some(close) = BEFORE_RECEIPT_ADMIT.take() {
+            close();
+        }
+    }
+
+    pub(super) fn after_receipt_admit() {
+        if let Some(close) = AFTER_RECEIPT_ADMIT.take() {
+            close();
+        }
+    }
+
+    #[test]
+    fn closing_during_webrtc_receipt_admission_does_not_publish_live_ingress() {
+        use crate::{
+            fixture::station::LOCAL,
+            host::tests::{clock, host},
+        };
+        use std::collections::BTreeMap;
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let port = LOCAL.parse().unwrap();
+        let session = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let binding = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+
+        for published in [false, true] {
+            let mut host = host();
+            let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+            let owners = BTreeMap::from([(port, owner.id())]);
+            let observation = Arc::new(Mutex::new(WebRtcObservation {
+                binding,
+                connection_generation: 1,
+                transceive: false,
+                graph_generation: 0,
+                anchor: None,
+                codec_input: None,
+                decoded: None,
+                ingress: None,
+                sender_rate: None,
+                receiver_quality: Vec::new(),
+            }));
+            let mut routes = host
+                .attach_webrtc(
+                    PortAdmission {
+                        port,
+                        session,
+                        transceive: false,
+                        keys: None,
+                        closed: Arc::default(),
+                        observation: Arc::clone(&observation),
+                    },
+                    owner,
+                    clock(),
+                )
+                .unwrap();
+            let endpoint = routes.take().expect("transport received the pending graph");
+            assert!(!endpoint.admitted());
+
+            // The real transport closes around the control receipt. Both cases must
+            // keep the ended ingress out of live station status.
+            let close = Box::new(move || drop(routes));
+            if published {
+                AFTER_RECEIPT_ADMIT.set(Some(close));
+            } else {
+                BEFORE_RECEIPT_ADMIT.set(Some(close));
+            }
+            host.pump(clock()).unwrap();
+
+            assert_eq!(observation.lock().unwrap().graph_generation != 0, published);
+            assert!(endpoint.ingress.signals().ended());
+            assert!(!endpoint.admitted());
+            let status = host.live_domain(&owners, clock()).unwrap();
+            assert!(status.ports[&port].peers.is_empty());
+
+            drop(endpoint);
+            assert!(host.fixture_stop(clock().now_ms + 1));
+        }
+    }
+
+    #[test]
+    fn disconnect_during_webrtc_redirect_send_retires_the_pending_endpoint() {
+        let binding = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+        let (routes, next) = routes(binding);
+        let mut pending = redirect(binding, &routes.grant, &next);
+        let reply = pending.observer.signals().reply_target();
+        assert!(!reply.ended());
+
+        // Close and release the real media receiver after the sender checked the
+        // shared grant but before it tried to hand off this endpoint.
+        BEFORE_REDIRECT_SEND.set(Some(Box::new(move || drop(routes))));
+        assert!(matches!(pending.submit(), RedirectState::Closed));
+        assert!(reply.ended());
+        assert!(pending.endpoint.is_none());
+    }
+
     #[test]
     fn closed_webrtc_session_discards_queued_graph_and_pending_admission() {
         let binding = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
@@ -469,5 +593,74 @@ mod tests {
         .unwrap();
         assert!(receipt.admit(&mut links, 1).unwrap().is_none());
         assert!(!endpoint.admitted());
+    }
+
+    #[test]
+    fn replacing_a_closed_webrtc_application_returns_the_unacknowledged_route() {
+        use crate::{
+            fixture::station::LOCAL,
+            host::tests::{clock, host},
+        };
+        use std::time::Duration;
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut host = host();
+        let clock = clock();
+        let port = LOCAL.parse().unwrap();
+        let session = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let binding = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+        let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        let request = |connection_generation| PortAdmission {
+            port,
+            session,
+            transceive: false,
+            keys: None,
+            closed: Arc::default(),
+            observation: Arc::new(Mutex::new(WebRtcObservation {
+                binding,
+                connection_generation,
+                transceive: false,
+                graph_generation: 0,
+                anchor: None,
+                codec_input: None,
+                decoded: None,
+                ingress: None,
+                sender_rate: None,
+                receiver_quality: Vec::new(),
+            })),
+        };
+        let mut first = host
+            .attach_webrtc(request(1), Arc::clone(&owner), clock)
+            .unwrap();
+        let first_endpoint = first.take().expect("first graph offered to its transport");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            host.pump(clock).unwrap();
+            if host.runtime.status(clock.now_ms)[0].1.retiring.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first graph still owns a predecessor"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(first_endpoint.admitted());
+        drop(first);
+        assert!(!first_endpoint.admitted());
+
+        // Do not pump the closed predecessor separately. The restart replaces it
+        // while the new actor is still waiting for Host to return its endpoint.
+        let mut second = host.attach_webrtc(request(2), owner, clock).unwrap();
+        assert_eq!(host.applications.len(), 1);
+        let second_endpoint = second
+            .take()
+            .expect("replacement graph offered to its transport");
+        assert!(!second_endpoint.admitted());
+        host.pump(clock).unwrap();
+        assert!(second_endpoint.admitted());
+        assert!(host.fixture_stop(clock.now_ms + 1));
     }
 }

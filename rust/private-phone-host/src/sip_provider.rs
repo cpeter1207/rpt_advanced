@@ -310,14 +310,12 @@ impl Provider {
         };
         let mut context = std::ptr::null_mut();
         let code = unsafe { self.api.create.unwrap()(&config, &mut context) };
-        if code != 0 {
-            if !context.is_null() {
-                std::mem::forget(Arc::clone(self));
-            }
-            return Err(Error::Status(code));
-        }
+        let context = prepared_owner(code, NonNull::new(context), || {
+            // A failed provider can still hold native resources in this context.
+            std::mem::forget(Arc::clone(self));
+        })?;
         Ok(Account {
-            context: Cell::new(Some(NonNull::new(context).ok_or(Error::Contract)?)),
+            context: Cell::new(Some(context)),
             provider: Arc::clone(self),
             generation: settings.generation,
         })
@@ -331,15 +329,85 @@ pub struct Account {
     provider: Arc<Provider>,
     generation: u64,
 }
+
+fn operation_status(code: i32) -> Result<(), Error> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(Error::Status(code))
+    }
+}
+
+fn prepared_owner(
+    code: i32,
+    context: Option<NonNull<c_void>>,
+    retain_provider: impl FnOnce(),
+) -> Result<NonNull<c_void>, Error> {
+    if let Err(error) = operation_status(code) {
+        if context.is_some() {
+            retain_provider();
+        }
+        return Err(error);
+    }
+    context.ok_or(Error::Contract)
+}
+
+fn originated_token(code: i32, token: u64) -> Result<u64, Error> {
+    operation_status(code)?;
+    if token == 0 {
+        return Err(Error::Contract);
+    }
+    Ok(token)
+}
+
+fn retire_context(
+    has_context: bool,
+    destroy: impl FnOnce() -> Result<(), Error>,
+    retain_provider: impl FnOnce(),
+) {
+    if has_context && destroy().is_err() {
+        retain_provider();
+    }
+}
+
+fn status_snapshot(status: Status, generation: u64) -> Result<Status, Error> {
+    if status.struct_size != size_of::<Status>() as u32
+        || status.generation != generation
+        || status.state > 8
+    {
+        return Err(Error::Contract);
+    }
+    Ok(status)
+}
+
+fn call_observation(code: i32, call: Call, generation: u64) -> Result<Option<Call>, Error> {
+    match code {
+        0 => {
+            call.validate(generation)?;
+            Ok(Some(call))
+        }
+        1 => Ok(None),
+        _ => Err(Error::Status(code)),
+    }
+}
+
+fn validate_provisional(call: &Call, token: u64) -> Result<(), Error> {
+    if call.call != token
+        || call.direction != 1
+        || call.state != 1
+        || !(101..200).contains(&call.sip_status)
+        || call.offer_length == 0
+    {
+        return Err(Error::Contract);
+    }
+    Ok(())
+}
+
 impl Account {
     fn action(&self, action: Action) -> Result<(), Error> {
         let context = self.context.get().ok_or(Error::Contract)?;
         let code = unsafe { action(context.as_ptr(), self.generation) };
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(Error::Status(code))
-        }
+        operation_status(code)
     }
     /// Execute a bounded nonblocking native turn.
     pub fn service(&self) -> Result<(), Error> {
@@ -364,16 +432,8 @@ impl Account {
         let code = unsafe {
             self.provider.api.status.unwrap()(context.as_ptr(), self.generation, &mut status)
         };
-        if code != 0 {
-            return Err(Error::Status(code));
-        }
-        if status.struct_size != size_of::<Status>() as u32
-            || status.generation != self.generation
-            || status.state > 8
-        {
-            return Err(Error::Contract);
-        }
-        Ok(status)
+        operation_status(code)?;
+        status_snapshot(status, self.generation)
     }
     /// Poll one coalesced authoritative call observation. Terminal ownership
     /// persists until release_call even after this observation is consumed.
@@ -383,14 +443,7 @@ impl Account {
         let code = unsafe {
             self.provider.api.next_call.unwrap()(context.as_ptr(), self.generation, &mut call)
         };
-        match code {
-            0 => {
-                call.validate(self.generation)?;
-                Ok(Some(call))
-            }
-            1 => Ok(None),
-            _ => Err(Error::Status(code)),
-        }
+        call_observation(code, call, self.generation)
     }
     /// First early answer for this exact caller-issued token, including after coalescing.
     pub fn first_provisional(&self, token: u64) -> Result<Option<Call>, Error> {
@@ -404,22 +457,11 @@ impl Account {
                 &mut call,
             )
         };
-        match code {
-            0 => {
-                call.validate(self.generation)?;
-                if call.call != token
-                    || call.direction != 1
-                    || call.state != 1
-                    || !(101..200).contains(&call.sip_status)
-                    || call.offer_length == 0
-                {
-                    return Err(Error::Contract);
-                }
-                Ok(Some(call))
-            }
-            1 => Ok(None),
-            _ => Err(Error::Status(code)),
+        let call = call_observation(code, call, self.generation)?;
+        if let Some(call) = &call {
+            validate_provisional(call, token)?;
         }
+        Ok(call)
     }
     /// Explicitly accept with bounded SDP or reject with 400..699 and empty SDP.
     pub fn respond_call(&self, call: u64, status: u32, answer: &[u8]) -> Result<(), Error> {
@@ -436,11 +478,7 @@ impl Account {
                 },
             )
         };
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(Error::Status(code))
-        }
+        operation_status(code)
     }
     /// Originate one exact call using the retained local offer.
     pub fn originate_call(&self, destination: &str, offer: &[u8]) -> Result<u64, Error> {
@@ -459,13 +497,7 @@ impl Account {
                 &mut call,
             )
         };
-        if code != 0 {
-            return Err(Error::Status(code));
-        }
-        if call == 0 {
-            return Err(Error::Contract);
-        }
-        Ok(call)
+        originated_token(code, call)
     }
     /// ACK a final answer only after the consumer has validated its media contract.
     pub fn acknowledge_call(&self, call: u64) -> Result<(), Error> {
@@ -474,11 +506,7 @@ impl Account {
     fn call_action(&self, action: CallAction, call: u64) -> Result<(), Error> {
         let context = self.context.get().ok_or(Error::Contract)?;
         let code = unsafe { action(context.as_ptr(), self.generation, call) };
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(Error::Status(code))
-        }
+        operation_status(code)
     }
     /// End one exact call, without releasing its terminal observation.
     pub fn hangup_call(&self, call: u64) -> Result<(), Error> {
@@ -497,9 +525,90 @@ impl Account {
 }
 impl Drop for Account {
     fn drop(&mut self) {
-        if self.context.get().is_some() && self.destroy().is_err() {
-            // Native callbacks/storage remain live. Never dlclose underneath them.
-            std::mem::forget(Arc::clone(&self.provider));
+        retire_context(
+            self.context.get().is_some(),
+            || self.destroy(),
+            || {
+                // Native callbacks and storage must retain the code until quiescence.
+                std::mem::forget(Arc::clone(&self.provider));
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+impl Provider {
+    /// Use a signed refusal for activation while the released adapter owns the context.
+    pub(crate) fn refuse_registration_for_test(provider: &mut Arc<Self>) {
+        unsafe extern "C" fn refuse(_: *mut c_void, _: u64) -> i32 {
+            -3
+        }
+
+        let owner = Arc::get_mut(provider).expect("fixture owns the loaded provider");
+        owner.api.register_account = Some(refuse);
+    }
+
+    /// Refuse call collection and destruction once on this fixture's native owner.
+    pub(crate) fn refuse_retirement_operations_for_test(provider: &mut Arc<Self>) {
+        std::thread_local! {
+            static NEXT_CALL: Cell<Option<(CallRead, bool)>> = const { Cell::new(None) };
+            static DESTROY: Cell<Option<(Action, bool)>> = const { Cell::new(None) };
+        }
+
+        unsafe extern "C" fn next_call(
+            context: *mut c_void,
+            generation: u64,
+            out: *mut Call,
+        ) -> i32 {
+            let Some((original, refused)) = NEXT_CALL.get() else {
+                return -3;
+            };
+            if !refused {
+                NEXT_CALL.set(Some((original, true)));
+                return -3;
+            }
+            // SAFETY: The released callback receives the original owned context and output.
+            unsafe { original(context, generation, out) }
+        }
+
+        unsafe extern "C" fn destroy(context: *mut c_void, generation: u64) -> i32 {
+            let Some((original, refused)) = DESTROY.get() else {
+                return -3;
+            };
+            if !refused {
+                DESTROY.set(Some((original, true)));
+                return 1;
+            }
+            // SAFETY: The released callback receives the original owned context and generation.
+            unsafe { original(context, generation) }
+        }
+
+        let owner = Arc::get_mut(provider).expect("fixture owns the loaded provider");
+        NEXT_CALL.set(Some((
+            owner.api.next_call.replace(next_call).unwrap(),
+            false,
+        )));
+        DESTROY.set(Some((owner.api.destroy.replace(destroy).unwrap(), false)));
+    }
+
+    /// Refuse shutdown and return the original action for cleanup on the same owner.
+    pub(crate) fn refuse_shutdown_for_test(
+        provider: &mut Arc<Self>,
+    ) -> impl FnOnce(&Account) -> Result<usize, Error> + use<> {
+        std::thread_local! {
+            static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn refuse(_: *mut c_void, _: u64) -> i32 {
+            ATTEMPTS.set(ATTEMPTS.get() + 1);
+            -3
+        }
+
+        ATTEMPTS.set(0);
+        let owner = Arc::get_mut(provider).expect("fixture owns the loaded provider");
+        let shutdown = owner.api.shutdown.replace(refuse).unwrap();
+        move |account| {
+            account.action(shutdown)?;
+            Ok(ATTEMPTS.get())
         }
     }
 }
@@ -553,6 +662,189 @@ mod tests {
             first_provisional: Some(provisional),
         }
     }
+    #[test]
+    fn a_directory_cannot_supply_the_sip_provider() {
+        // SAFETY: The fixture passes an existing directory, which cannot supply native code.
+        let result = unsafe { Provider::load(&std::env::temp_dir()) };
+        let Err(error) = result else {
+            panic!("a directory was opened as the SIP registration provider");
+        };
+        assert_eq!(error, Error::Load);
+        assert_eq!(error.to_string(), "cannot load SIP registration provider");
+    }
+
+    #[test]
+    fn provider_snapshots_require_the_requested_account_and_call_phase() {
+        let snapshot = Status {
+            generation: 7,
+            state: 2,
+            ..Status::default()
+        };
+        assert_eq!(status_snapshot(snapshot, 7), Ok(snapshot));
+        assert_eq!(status_snapshot(snapshot, 6), Err(Error::Contract));
+        let short = Status {
+            struct_size: snapshot.struct_size - 1,
+            ..snapshot
+        };
+        let unknown = Status {
+            state: 9,
+            ..snapshot
+        };
+        for invalid in [short, unknown] {
+            assert_eq!(status_snapshot(invalid, 7), Err(Error::Contract));
+        }
+
+        let provisional = Call {
+            generation: 7,
+            call: 3,
+            direction: 1,
+            state: 1,
+            sip_status: 183,
+            offer_length: 1,
+            source_family: 4,
+            source_port: 5060,
+            source: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ..Call::default()
+        };
+        assert!(matches!(
+            call_observation(0, provisional.clone(), 7),
+            Ok(Some(_))
+        ));
+        assert!(matches!(call_observation(1, Call::default(), 7), Ok(None)));
+        assert!(matches!(
+            call_observation(-2, Call::default(), 7),
+            Err(Error::Status(-2))
+        ));
+        assert_eq!(validate_provisional(&provisional, 3), Ok(()));
+        assert_eq!(validate_provisional(&provisional, 4), Err(Error::Contract));
+        let invalid: [fn(&mut Call); 4] = [
+            |value| value.direction = 0,
+            |value| value.state = 2,
+            |value| value.sip_status = 200,
+            |value| value.offer_length = 0,
+        ];
+        for change in invalid {
+            let mut value = provisional.clone();
+            change(&mut value);
+            assert_eq!(validate_provisional(&value, 3), Err(Error::Contract));
+        }
+        assert_eq!(operation_status(0), Ok(()));
+        assert_eq!(operation_status(-2), Err(Error::Status(-2)));
+    }
+
+    #[test]
+    fn failed_preparation_retains_provider_code_only_when_an_owner_remains() {
+        let mut owner = 0;
+        let owner = NonNull::from(&mut owner).cast();
+        let retained = Cell::new(0);
+        let retain = || retained.set(retained.get() + 1);
+        for (code, context, expected) in [
+            (0, Some(owner), Ok(owner)),
+            (0, None, Err(Error::Contract)),
+            (-3, None, Err(Error::Status(-3))),
+            (-3, Some(owner), Err(Error::Status(-3))),
+        ] {
+            assert_eq!(prepared_owner(code, context, retain), expected);
+        }
+        assert_eq!(retained.get(), 1);
+        assert_eq!(originated_token(0, 7), Ok(7));
+        assert_eq!(originated_token(0, 0), Err(Error::Contract));
+        assert_eq!(originated_token(-3, 7), Err(Error::Status(-3)));
+    }
+
+    #[test]
+    fn account_retirement_keeps_the_provider_only_if_destruction_fails() {
+        let attempted = Cell::new(0);
+        let retained = Cell::new(0);
+        for (has_context, result) in [
+            (false, Err(Error::Contract)),
+            (true, Ok(())),
+            (true, Err(Error::Status(-3))),
+        ] {
+            retire_context(
+                has_context,
+                || {
+                    attempted.set(attempted.get() + 1);
+                    result
+                },
+                || retained.set(retained.get() + 1),
+            );
+        }
+        assert_eq!(attempted.get(), 2);
+        assert_eq!(retained.get(), 1);
+    }
+
+    #[test]
+    fn nonquiescent_native_drop_retains_the_provider_code() {
+        const CHILD: &str = "RPTADV_PRIVATE_SIP_DROP_CHILD";
+        const TEST: &str =
+            "sip_provider::tests::nonquiescent_native_drop_retains_the_provider_code";
+        if std::env::var(CHILD).as_deref() != Ok(TEST) {
+            // An abandoned native context is deliberately retained until this child exits.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, TEST)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "native SIP drop child failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let provider_path = std::env::var_os("RPTADV_SIP_TEST_PROVIDER")
+            .unwrap_or_else(|| "librptadv_sip_adapter.so.2".into());
+        // SAFETY: The native test environment provides the released SIP adapter.
+        let provider = unsafe { Provider::load(Path::new(&provider_path)) }.unwrap();
+        let settings = Settings {
+            generation: 7,
+            expires: 60,
+            bind: "127.0.0.1:0",
+            next_hop: &endpoint,
+            registrar: "sip:registrar.invalid",
+            aor: "sip:synthetic@registrar.invalid",
+            username: "synthetic",
+            password: "test-only",
+        };
+        let account = provider.prepare(&settings).unwrap();
+        assert_eq!(account.status().unwrap().state, 0);
+        assert_eq!(account.destroy(), Err(Error::Status(1)));
+
+        let retained_code = Arc::downgrade(&provider);
+        assert_eq!(retained_code.strong_count(), 2);
+        drop(account);
+        drop(provider);
+        assert_eq!(retained_code.strong_count(), 1);
+
+        // A provider can report failure after allocating resources. Its live
+        // context cannot be handed to the caller or have its code unloaded.
+        type Create = unsafe extern "C" fn(*const Config, *mut *mut c_void) -> i32;
+        std::thread_local! { static CREATE: Cell<Option<Create>> = const { Cell::new(None) }; }
+        unsafe extern "C" fn fail_after_create(
+            config: *const Config,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            let status = unsafe { CREATE.get().unwrap()(config, out) };
+            if status == 0 { -3 } else { status }
+        }
+        let mut failing = unsafe { Provider::load(Path::new(&provider_path)) }.unwrap();
+        let real_create = Arc::get_mut(&mut failing)
+            .unwrap()
+            .api
+            .create
+            .replace(fail_after_create);
+        CREATE.set(real_create);
+        let retained_code = Arc::downgrade(&failing);
+        assert!(matches!(failing.prepare(&settings), Err(Error::Status(-3))));
+        drop(failing);
+        assert_eq!(retained_code.strong_count(), 1);
+    }
+
     #[test]
     fn call_consumers_reject_registration_only_descriptor() {
         let mut table = descriptor();

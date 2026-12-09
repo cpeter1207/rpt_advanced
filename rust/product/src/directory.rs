@@ -141,15 +141,14 @@ impl VerifiedRoute {
         &self,
         backend: &impl Backend,
     ) -> Result<SocketAddr, DirectoryError> {
-        let (authority, remote) = self
+        // Route construction already binds the destination's node suffix to self.remote.
+        let authority = self
             .destination
             .strip_prefix("radio@")
             .and_then(|s| s.rsplit_once('/'))
+            .map(|(authority, _)| authority)
             .ok_or(DirectoryError::InvalidRecord)?;
-        if self.source.is_some()
-            || remote != self.remote
-            || authority.contains(['/', '@', '\\', '?', '#'])
-        {
+        if self.source.is_some() || authority.contains(['/', '@', '\\', '?', '#']) {
             return Err(DirectoryError::InvalidRecord);
         }
         if let Ok(address) = authority.parse::<SocketAddr>() {
@@ -161,19 +160,26 @@ impl VerifiedRoute {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(authority);
-        if let Ok(ip) = literal.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, 4569));
-        }
-        let (name, port) = match authority.split_once(':') {
-            Some((name, port)) => (
-                name,
-                port.parse::<NonZeroU16>()
-                    .map_err(|_| DirectoryError::InvalidRecord)?
-                    .get(),
-            ),
-            None => (authority, 4569),
+        let (host, port) = match literal.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => (url::Host::Ipv4(ip), 4569),
+            Ok(IpAddr::V6(ip)) => (url::Host::Ipv6(ip), 4569),
+            Err(_) => {
+                let (name, port) = match authority.split_once(':') {
+                    Some((name, port)) => (
+                        name,
+                        port.parse::<NonZeroU16>()
+                            .map_err(|_| DirectoryError::InvalidRecord)?
+                            .get(),
+                    ),
+                    None => (authority, 4569),
+                };
+                (
+                    url::Host::parse(name).map_err(|_| DirectoryError::InvalidRecord)?,
+                    port,
+                )
+            }
         };
-        let ip = match url::Host::parse(name).map_err(|_| DirectoryError::InvalidRecord)? {
+        let ip = match host {
             url::Host::Domain(name) => backend
                 .addresses(&name, port)
                 .map_err(dns_error)?

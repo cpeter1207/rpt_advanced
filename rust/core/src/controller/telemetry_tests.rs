@@ -282,9 +282,11 @@ fn parrot_queue_holds_one_item_until_callback_reclaims_it() {
     assert!(control.queue_prepared_parrot(parrot_media(&[0.4])));
     assert!(!control.queue_prepared_parrot(parrot_media(&[0.5])));
     planner.start_parrot(0);
-    assert!(planner.active.is_none());
+    assert!(planner.active == Some(Source::Parrot));
     assert!(planner.parrot.is_some());
     planner.finish_parrot();
+    assert!(planner.active.is_none());
+    assert!(planner.parrot.is_none());
     assert!(!control.queue_prepared_parrot(parrot_media(&[0.5])));
     control.reclaim().for_each(drop);
     assert!(control.queue_prepared_parrot(parrot_media(&[0.5])));
@@ -299,6 +301,7 @@ fn parrot_queue_retires_a_capture_from_the_previous_isolation_epoch() {
     // An admission racing the audio owner's epoch transition can reach the queue late.
     planner.parrot_epoch.store(2, Ordering::Release);
     planner.start_parrot(1);
+    assert!(planner.active.is_none());
     assert!(planner.parrot.is_none());
     let queued = control.take_telemetry_observation().unwrap();
     let cancelled = control.take_telemetry_observation().unwrap();

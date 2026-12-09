@@ -154,13 +154,6 @@ impl Phone {
                 self.acknowledged,
             )?
         };
-        if (event.discontinuity && event.media_epoch <= self.acknowledged)
-            || (!event.discontinuity && event.media_epoch != self.acknowledged)
-        {
-            #[cfg(test)]
-            eprintln!("IAX source diagnostic epoch-handoff");
-            return Err(IaxError::Operation);
-        }
         if self.pending.is_none() {
             if matches!(event.kind, Kind::None) && !event.discontinuity {
                 return Ok(());
@@ -179,6 +172,19 @@ impl Phone {
                 self.offset = 0;
             }
         }
+        unsafe { self.present_pending(samples, sink, output) }
+    }
+
+    /// Deliver the retained provider event to the validated downstream callbacks.
+    ///
+    /// # Safety
+    /// The current sink callbacks and context remain valid for this synchronous call.
+    unsafe fn present_pending(
+        &mut self,
+        samples: &[f32],
+        sink: &abi::rptadv_peer_source_sink_v1,
+        output: &mut abi::rptadv_peer_source_result_v1,
+    ) -> Result<(), IaxError> {
         let event = self.pending.as_mut().unwrap();
         if event.discontinuity {
             match unsafe { sink.source_discontinuity.unwrap()(sink.context) } {
@@ -198,18 +204,8 @@ impl Phone {
             }
         }
         let accepted = match event.kind {
-            Kind::Audio(count) if event.born_ns.is_some() => {
-                let birth = abi::rptadv_source_birth_v1 {
-                    struct_size: size_of::<abi::rptadv_source_birth_v1>() as u32,
-                    abi_version: 1,
-                    host_clock_epoch: sink.host_clock_epoch,
-                    born_ns: event.born_ns.unwrap(),
-                };
-                if birth.born_ns > sink.reference_now_ns {
-                    #[cfg(test)]
-                    eprintln!("IAX source diagnostic sink-future-birth");
-                    return Err(IaxError::Operation);
-                }
+            Kind::Audio { count, born_ns } => {
+                let birth = pending_birth(sink.host_clock_epoch, sink.reference_now_ns, born_ns)?;
                 let remaining = count - self.offset;
                 let accepted = unsafe {
                     sink.audio_timed.unwrap()(
@@ -221,19 +217,7 @@ impl Phone {
                         &birth,
                     )
                 };
-                if accepted > remaining {
-                    #[cfg(test)]
-                    eprintln!("IAX source diagnostic sink-credit");
-                    return Err(IaxError::Operation);
-                }
-                self.offset += accepted;
-                self.offset == count
-            }
-            Kind::Audio(count) => {
-                // Absent birth does not identify real media versus native PLC.
-                // Discard unavailable usable audio as exact counted source loss,
-                // never send ambiguous PCM to analysis or invent a concealment flag.
-                unsafe { self.offer_gap(sink, count as u32)? }
+                source_credit(&mut self.offset, count, accepted)?
             }
             Kind::Gap(count) => unsafe { self.offer_gap(sink, count)? },
             Kind::Digit(symbol) => {
@@ -241,10 +225,10 @@ impl Phone {
                     0 => true,
                     1 => false,
                     _ => {
-                    #[cfg(test)]
-                    eprintln!("IAX source diagnostic sink-digit");
-                    return Err(IaxError::Operation);
-                }
+                        #[cfg(test)]
+                        eprintln!("IAX source diagnostic sink-digit");
+                        return Err(IaxError::Operation);
+                    }
                 }
             }
             Kind::Hangup => {
@@ -276,12 +260,96 @@ impl Phone {
                 remaining,
             )
         };
-        if accepted > remaining {
-            #[cfg(test)]
-            eprintln!("IAX source diagnostic sink-credit");
-            return Err(IaxError::Operation);
-        }
-        self.offset += accepted as usize;
-        Ok(self.offset == count as usize)
+        source_credit(&mut self.offset, count as usize, accepted as usize)
+    }
+}
+
+fn pending_birth(
+    epoch: u64,
+    reference: u64,
+    born: u64,
+) -> Result<abi::rptadv_source_birth_v1, IaxError> {
+    // The reference may have changed since the first offer of this held packet.
+    if born > reference {
+        #[cfg(test)]
+        eprintln!("IAX source diagnostic sink-future-birth");
+        return Err(IaxError::Operation);
+    }
+    Ok(abi::rptadv_source_birth_v1 {
+        struct_size: size_of::<abi::rptadv_source_birth_v1>() as u32,
+        abi_version: 1,
+        host_clock_epoch: epoch,
+        born_ns: born,
+    })
+}
+
+fn source_credit(offset: &mut usize, count: usize, accepted: usize) -> Result<bool, IaxError> {
+    if accepted > count - *offset {
+        #[cfg(test)]
+        eprintln!("IAX source diagnostic sink-credit");
+        return Err(IaxError::Operation);
+    }
+    *offset += accepted;
+    Ok(*offset == count)
+}
+
+#[cfg(test)]
+mod source_credit_tests {
+    use super::*;
+
+    #[test]
+    fn source_overcredit_does_not_advance_the_retained_pcm_or_gap() {
+        let mut offset = 40;
+        assert_eq!(
+            source_credit(&mut offset, 160, 121),
+            Err(IaxError::Operation)
+        );
+        assert_eq!(offset, 40);
+        assert_eq!(source_credit(&mut offset, 160, 0), Ok(false));
+        assert_eq!(offset, 40);
+        assert_eq!(source_credit(&mut offset, 160, 60), Ok(false));
+        assert_eq!(offset, 100);
+        assert_eq!(source_credit(&mut offset, 160, 60), Ok(true));
+        assert_eq!(offset, 160);
+    }
+
+    #[test]
+    fn a_held_packet_keeps_its_original_birth_and_requires_a_current_reference() {
+        let first = pending_birth(4, 1000, 999).unwrap();
+        let retry = pending_birth(4, 1200, first.born_ns).unwrap();
+        assert_eq!((retry.host_clock_epoch, retry.born_ns), (4, 999));
+        assert!(matches!(
+            pending_birth(4, 998, first.born_ns),
+            Err(IaxError::Operation)
+        ));
+    }
+
+    #[test]
+    fn a_terminal_source_event_retires_the_call_and_its_egress_epoch() {
+        let pending = Event {
+            kind: Kind::Hangup,
+            media_epoch: 1,
+            source_start: 0,
+            discontinuity: false,
+        };
+        let mut source = Phone {
+            pending: Some(pending),
+            acknowledged: 1,
+            host_epoch: Some(1),
+            egress_epoch: Some(2),
+            ..Phone::default()
+        };
+        let progress = crate::progress::Progress::default();
+        let mut sink = progress.sink(8_000, 1000);
+        sink.host_clock_epoch = 1;
+        let mut output = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { source.present_pending(&[], &sink, &mut output) },
+            Ok(())
+        );
+        assert_eq!((output.state, output.progress), (3, 1));
+        assert!(!source.live());
+        assert!(!source.encoding_ready());
+        assert!(source.pending.is_none());
     }
 }

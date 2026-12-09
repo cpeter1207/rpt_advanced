@@ -379,10 +379,9 @@ type Render = unsafe extern "C" fn(*mut ffi::rpcr3_ring, *mut f32, u64, *mut u64
 static ORIGINAL_RENDER: OnceLock<Render> = OnceLock::new();
 struct RenderGate {
     reached: mpsc::SyncSender<()>,
-    resume: Mutex<mpsc::Receiver<()>>,
+    resume: mpsc::Receiver<()>,
 }
-static RENDER_GATE: OnceLock<RenderGate> = OnceLock::new();
-static PAUSE_RENDER: AtomicBool = AtomicBool::new(false);
+static RENDER_GATE: Mutex<Option<RenderGate>> = Mutex::new(None);
 static RENDER_HAD_AUDIO: AtomicBool = AtomicBool::new(false);
 unsafe extern "C" fn paused_render(
     ring: *mut ffi::rpcr3_ring,
@@ -392,7 +391,8 @@ unsafe extern "C" fn paused_render(
 ) -> i32 {
     // SAFETY: the copied descriptor retains the real provider and the unchanged writable spans.
     let status = unsafe { ORIGINAL_RENDER.get().unwrap()(ring, output, count, real) };
-    if PAUSE_RENDER.swap(false, Ordering::AcqRel) {
+    let gate = RENDER_GATE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(gate) = gate {
         // SAFETY: the caller owns count writable samples; the real render has returned.
         let samples = unsafe { std::slice::from_raw_parts(output, count as usize) };
         RENDER_HAD_AUDIO.store(
@@ -401,64 +401,35 @@ unsafe extern "C" fn paused_render(
                 .any(|sample| sample.abs() > 0.05 / crate::link::ring::RING_HEADROOM),
             Ordering::Release,
         );
-        let gate = RENDER_GATE.get().unwrap();
         if gate.reached.try_send(()).is_err() {
             return -1;
         }
-        if gate
-            .resume
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .recv_timeout(Duration::from_secs(5))
-            .is_err()
-        {
+        if gate.resume.recv_timeout(Duration::from_secs(5)).is_err() {
             return -1;
         }
     }
     status
 }
-#[test]
-fn old_tx_render_is_cancelled_after_rx_adopts_and_cancels_a_new_handoff() {
-    let _serial = crate::fixture::LIFECYCLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (mut runtime, mut worker) = setup();
+
+fn install_paused_render(worker: &mut RadioWorker) {
+    // SAFETY: copy the checked process-lifetime provider descriptor.
     let mut api =
-        // SAFETY: copy only the checked readable provider table; callback code has process lifetime.
         unsafe { crate::link::ring::checked_descriptor(ffi::rpcr3_descriptor()) }.unwrap();
-    assert!(
-        ORIGINAL_RENDER
-            .set(api.ring_consumer_render.unwrap())
-            .is_ok()
-    );
+    ORIGINAL_RENDER.get_or_init(|| api.ring_consumer_render.unwrap());
     api.ring_consumer_render = Some(paused_render);
-    let api = Box::leak(Box::new(api));
-    // SAFETY: the retained descriptor preserves real allocation and all operations except the render gate.
-    let (producer, consumer) = unsafe { crate::link::ring::tests::local_with_descriptor(api, 160) };
-    let mut update = LocalRingUpdate::prepare(160).unwrap();
-    update.transmit.observer = producer.observer();
-    update.receive.producer = producer;
-    update.transmit.consumer = consumer;
-    worker.observer = update.transmit.observer.clone();
-    worker.handoff = update.receive.handoff.clone();
-    worker.receive.state.get_mut().ring.current = update.receive;
-    worker.transmit.ring.get_mut().current = update.transmit;
-    let mut clock = 0;
-    grant(&worker, &mut clock, 1);
-    let next = metadata(clock, 960, true, true, 1, Some(clock + 959), 1);
-    assert_eq!(deliver(&worker, &next, &mut [0.25; 960]), 0);
-    clock += 960;
+    replace_local_provider(worker, api);
+}
+
+fn during_render(
+    worker: &mut RadioWorker,
+    change: impl FnOnce(&mut RadioWorker),
+) -> (i32, u32, [f32; 960]) {
     let (reached_send, reached_receive) = mpsc::sync_channel(1);
     let (resume_send, resume_receive) = mpsc::sync_channel(1);
-    assert!(
-        RENDER_GATE
-            .set(RenderGate {
-                reached: reached_send,
-                resume: Mutex::new(resume_receive)
-            })
-            .is_ok()
-    );
-    PAUSE_RENDER.store(true, Ordering::Release);
+    *RENDER_GATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(RenderGate {
+        reached: reached_send,
+        resume: resume_receive,
+    });
     let transmit_context = std::ptr::from_ref(&*worker.transmit).cast_mut() as usize;
     std::thread::scope(|scope| {
         let transmit = scope.spawn(move || {
@@ -491,6 +462,25 @@ fn old_tx_render_is_cancelled_after_rx_adopts_and_cancels_a_new_handoff() {
             RENDER_HAD_AUDIO.load(Ordering::Acquire),
             "the paused old frame must contain real queued audio"
         );
+        change(worker);
+        drop(release);
+        transmit.join().expect("TX callback finishes after release")
+    })
+}
+
+#[test]
+fn old_tx_render_is_cancelled_after_rx_adopts_and_cancels_a_new_handoff() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (mut runtime, mut worker) = setup();
+    install_paused_render(&mut worker);
+    let mut clock = 0;
+    grant(&worker, &mut clock, 1);
+    let next = metadata(clock, 960, true, true, 1, Some(clock + 959), 1);
+    assert_eq!(deliver(&worker, &next, &mut [0.25; 960]), 0);
+    clock += 960;
+    let (status, keyed, output) = during_render(&mut worker, |worker| {
         let generation = runtime.status(0)[0].1.active.unwrap();
         assert!(
             worker
@@ -498,7 +488,7 @@ fn old_tx_render_is_cancelled_after_rx_adopts_and_cancels_a_new_handoff() {
                 .is_ok()
         );
         let next = metadata(clock, 960, true, true, 1, Some(clock + 959), 1);
-        assert_eq!(deliver(&worker, &next, &mut [0.125; 960]), 0);
+        assert_eq!(deliver(worker, &next, &mut [0.125; 960]), 0);
         let mut cancel = crate::fixture::receive_metadata(false, 0, 0);
         cancel.status = -1;
         cancel.generation_id = 0;
@@ -514,13 +504,86 @@ fn old_tx_render_is_cancelled_after_rx_adopts_and_cancels_a_new_handoff() {
             },
             0
         );
-        drop(release);
-        let (status, keyed, output) = transmit
-            .join()
-            .expect("old TX callback finishes after release");
-        assert_eq!((status, keyed), (0, 0));
-        assert_eq!(output, [0.0; 960]);
     });
+    assert_eq!((status, keyed), (0, 0));
+    assert_eq!(output, [0.0; 960]);
+    drop(worker.stop());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in_flight_local_audio_cannot_overwrite_a_new_receive_burst_or_cross_operator_mute() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (mut runtime, mut worker) = setup();
+    install_paused_render(&mut worker);
+    let mut clock = 0;
+    grant(&worker, &mut clock, 2);
+    let last_voice = clock - 1;
+    // Continuous VAD can finish its hang while physical carrier stays open.
+    for _ in 0..49 {
+        let hang = metadata(clock, 960, true, true, 1, Some(last_voice), 2);
+        assert_eq!(deliver(&worker, &hang, &mut [0.25; 960]), 0);
+        clock += 960;
+        assert_eq!(tx(&worker, &mut [0.0; 960]), (0, 1));
+    }
+    let hang = metadata(clock, 960, true, true, 1, Some(last_voice), 2);
+    assert_eq!(deliver(&worker, &hang, &mut [0.25; 960]), 0);
+    clock += 960;
+    let first = worker.handoff.status_burst.load(Ordering::Acquire);
+    assert_ne!(first, 0);
+    let (status, keyed, output) = during_render(&mut worker, |worker| {
+        let quiet = metadata(clock, 960, true, false, 1, Some(last_voice), 2);
+        assert_eq!(deliver(worker, &quiet, &mut [0.0; 960]), 0);
+        clock += 960;
+        let voice = metadata(clock, 960, true, true, 1, Some(clock + 959), 2);
+        assert_eq!(deliver(worker, &voice, &mut [0.25; 960]), 0);
+        clock += 960;
+    });
+    assert_eq!((status, keyed), (0, 1));
+    assert!(output.iter().any(|sample| *sample > 0.05));
+    let next = worker.handoff.status_burst.load(Ordering::Acquire);
+    assert_eq!(next, first + 1);
+    assert_eq!(worker.transmit.receive_release.get_mut().active, None);
+    assert_eq!(tx(&worker, &mut [0.0; 960]), (0, 1));
+    assert_eq!(worker.transmit.receive_release.get_mut().active, Some(next));
+
+    grant(&worker, &mut clock, 2);
+    let voice = metadata(clock, 960, true, true, 1, Some(clock + 959), 2);
+    assert_eq!(deliver(&worker, &voice, &mut [0.25; 960]), 0);
+    clock += 960;
+    let port = station::LOCAL.parse().unwrap();
+    let toggle = rpt_advanced_core::command_language::prepare_runtime_action(
+        &json!({"action":"rx_mute_toggle","target":"port"}),
+    )
+    .unwrap();
+    let now = RuntimeClock {
+        now_ms: clock / 48,
+        wall_seconds: 0,
+        wall_subsecond_ms: 0,
+        civil: None,
+    };
+    let (status, keyed, output) = during_render(&mut worker, |_| {
+        // Both actions complete before the old render returns and the ordinary port gate is open again.
+        for _ in 0..2 {
+            runtime
+                .management_action(port, "operator", &toggle, now)
+                .unwrap();
+        }
+    });
+    assert_eq!((status, keyed), (0, 0));
+    assert_eq!(output, [0.0; 960]);
+    assert!(
+        (0..32).any(|_| {
+            let voice = metadata(clock, 960, true, true, 1, Some(clock + 959), 2);
+            assert_eq!(deliver(&worker, &voice, &mut [0.375; 960]), 0);
+            clock += 960;
+            let mut output = [0.0; 960];
+            tx(&worker, &mut output) == (0, 1) && output.iter().any(|sample| *sample > 0.3)
+        }),
+        "fresh voice resumes after the operator re-enables receive"
+    );
     drop(worker.stop());
 }
 

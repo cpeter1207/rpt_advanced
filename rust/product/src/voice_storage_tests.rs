@@ -1,11 +1,61 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use std::{cell::Cell, os::unix::fs::PermissionsExt};
+
+thread_local! {
+    static FAIL_DIRECTORY_SYNC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+pub(super) fn check_directory_sync(root: &Path) -> io::Result<()> {
+    let Some(remaining) = FAIL_DIRECTORY_SYNC_AFTER.take() else {
+        return Ok(());
+    };
+    if remaining != 0 {
+        FAIL_DIRECTORY_SYNC_AFTER.set(Some(remaining - 1));
+        return Ok(());
+    }
+    // O_PATH opens the fixture directory but cannot sync it, so Linux returns EBADF.
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(root)?
+        .sync_all()
+}
+
+#[test]
+fn recording_read_rejects_growth_or_truncation_from_the_observed_file_size() {
+    let recording = b"recording";
+    let size = recording.len() as u64;
+    assert_eq!(
+        read_at_file_size(&mut recording.as_slice(), size).unwrap(),
+        recording
+    );
+    for changed in [size - 1, size + 1] {
+        assert_eq!(
+            read_at_file_size(&mut recording.as_slice(), changed)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
 
 fn scratch() -> PathBuf {
     let root = std::env::temp_dir().join(format!("rpt-voice-test-{}", next_id().unwrap()));
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     root
+}
+
+#[test]
+fn private_voice_directory_requires_the_configured_service_owner() {
+    let root = scratch();
+    let metadata = fs::symlink_metadata(&root).unwrap();
+    assert!(check_storage_directory(&metadata, metadata.uid()).is_ok());
+    assert!(matches!(
+        check_storage_directory(&metadata, metadata.uid().wrapping_add(1)),
+        Err(Error::Storage)
+    ));
+    fs::remove_dir(root).unwrap();
 }
 
 #[test]
@@ -109,6 +159,12 @@ fn only_playback_completion_changes_unread_and_save_exempts_expiration() {
 
 #[test]
 fn failed_publish_and_full_quota_keep_existing_mail() {
+    for cause in [libc::ENOSPC, libc::EDQUOT] {
+        assert_eq!(
+            Error::from(io::Error::from_raw_os_error(cause)),
+            Error::Full
+        );
+    }
     let root = scratch();
     let owner = next_id().unwrap();
     let store = VoiceStore::open(
@@ -170,6 +226,84 @@ fn failed_publish_and_full_quota_keep_existing_mail() {
 }
 
 #[test]
+fn directory_sync_failure_reclaims_only_unselected_recordings() {
+    let root = scratch();
+    let owner = next_id().unwrap();
+    let store = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    let first = store.deposit(owner, owner, 48_000, &[0.2; 960], 1).unwrap();
+    let audio = store.audio(owner, first.id, 1).unwrap();
+    let unread = store.observe_unread(owner, 1).unwrap();
+    let directory_entries = fs::read_dir(&root).unwrap().count();
+
+    // The audio directory sync failed after linking and before index publication.
+    FAIL_DIRECTORY_SYNC_AFTER.set(Some(0));
+    assert_eq!(
+        store.deposit(owner, owner, 48_000, &[0.3; 480], 2),
+        Err(Error::Storage)
+    );
+    assert_eq!(FAIL_DIRECTORY_SYNC_AFTER.get(), None);
+    assert_eq!(
+        store.list(owner, 2).unwrap().as_slice(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(store.audio(owner, first.id, 2).unwrap(), audio);
+    assert_eq!(unread.load(Ordering::Acquire), 1);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), directory_entries);
+
+    // The audio sync succeeded. The next sync fails after the index rename.
+    FAIL_DIRECTORY_SYNC_AFTER.set(Some(1));
+    assert_eq!(
+        store.deposit(owner, owner, 48_000, &[0.3; 480], 3),
+        Err(Error::Storage)
+    );
+    assert_eq!(FAIL_DIRECTORY_SYNC_AFTER.get(), None);
+    let selected = store.list(owner, 3).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[1], first);
+    assert_eq!(selected[0].received_at_ms, 3);
+    assert_eq!(selected[0].duration_ms, 10);
+    assert_eq!(unread.load(Ordering::Acquire), 2);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), directory_entries + 1);
+
+    drop(store);
+    let recovered = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    assert_eq!(recovered.list(owner, 3).unwrap(), selected);
+    assert_eq!(recovered.audio(owner, first.id, 3).unwrap(), audio);
+    let newest_audio = recovered.audio(owner, selected[0].id, 3).unwrap();
+    assert_eq!(decode_clip(&newest_audio, 480).unwrap().samples.len(), 480);
+    drop(recovered);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn oversized_index_cannot_replace_the_last_readable_mailbox_index() {
+    let root = scratch();
+    let store = VoiceStore::open(root.clone(), Limits::default()).unwrap();
+    let owner = next_id().unwrap();
+    let existing = store.deposit(owner, owner, 48_000, &[0.2; 960], 1).unwrap();
+    let saved = fs::read(root.join(INDEX)).unwrap();
+    let mut records = store.records.lock().unwrap();
+    let record = records.values().next().unwrap().clone();
+    // Every row has a fixed-length UUID and the same encoded metadata as the existing row.
+    let rows = INDEX_LIMIT as usize / (saved.len() - 1) + 1;
+    let replacement = (0..rows)
+        .map(|index| {
+            (
+                format!("00000000-0000-4000-8000-{index:012x}"),
+                record.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(store.commit(&mut records, replacement), Err(Error::Full));
+    assert_eq!(records.len(), 1);
+    drop(records);
+    assert_eq!(fs::read(root.join(INDEX)).unwrap(), saved);
+    assert_eq!(store.list(owner, 2).unwrap().as_slice(), [existing]);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn startup_reclaims_interrupted_writes_only_after_the_previous_writer_exits() {
     let root = scratch();
     let limits = Limits::default();
@@ -198,6 +332,22 @@ fn startup_reclaims_interrupted_writes_only_after_the_previous_writer_exits() {
     ));
     assert!(interrupted.iter().all(|path| path.is_file()));
     drop(store);
+
+    let lock = root.join(".write-lock");
+    fs::remove_file(&lock).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&lock)
+            .status()
+            .unwrap()
+            .success(),
+    );
+    assert!(matches!(
+        VoiceStore::open(root.clone(), limits),
+        Err(Error::Unavailable)
+    ));
+    assert!(interrupted.iter().all(|path| path.is_file()));
+    fs::remove_file(lock).unwrap();
 
     let recovered = VoiceStore::open(root.clone(), limits).unwrap();
     assert!(interrupted.iter().all(|path| !path.exists()));

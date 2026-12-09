@@ -9,7 +9,7 @@ use crate::{
         candidate::{ResourceBinding, ResourceId, ResourceKind, ResourceScope},
         generation::RuntimeConfiguration,
     },
-    controller::Tail,
+    controller::{AutomaticTelemetrySource, Tail},
 };
 
 impl RuntimeConfiguration {
@@ -118,21 +118,20 @@ impl RuntimeConfiguration {
         let mut messages = MessagePreparation::new(generation);
         let mut automatic = Vec::new();
         let mut media_for = |kind,
-                             family: &'static str,
                              name: &String,
-                             automatic_index: Option<usize>|
+                             automatic_source: Option<AutomaticTelemetrySource>|
          -> Result<Option<PreparedMedia>, RuntimeError> {
-            let recipe = scope.media.recipes.get(&(family, name.clone()));
+            let recipe = scope.media.recipe(kind, name);
             let (binding, _) = scope
                 .media
                 .members
                 .get(&(kind, name.clone()))
                 .ok_or(RuntimeError::Preparation)?;
-            if let Some(index) = automatic_index {
+            if let Some(source) = automatic_source {
                 automatic.push((
                     *binding,
                     name.clone(),
-                    recipe.map(|_| index),
+                    recipe.map(|_| source),
                     scope.media.enabled(kind, name),
                 ));
             }
@@ -154,9 +153,8 @@ impl RuntimeConfiguration {
         for (name, id) in &scope.media.identifiers {
             if let Some(media) = media_for(
                 ResourceKind::Identifier,
-                "identifiers",
                 name,
-                Some(identifiers.len()),
+                Some(AutomaticTelemetrySource::Identifier(identifiers.len())),
             )? {
                 identifiers.push(Identifier {
                     media,
@@ -175,9 +173,8 @@ impl RuntimeConfiguration {
         for (name, announcement) in &scope.media.announcements {
             if let Some(media) = media_for(
                 ResourceKind::Announcement,
-                "announcements",
                 name,
-                Some(announcements.len()),
+                Some(AutomaticTelemetrySource::Announcement(announcements.len())),
             )? {
                 announcements.push(Announcement {
                     media,
@@ -189,7 +186,7 @@ impl RuntimeConfiguration {
         let mut phone_courtesy = None;
         let mut webrtc_courtesy = None;
         for (name, entry) in &scope.media.courtesies {
-            if let Some(media) = media_for(ResourceKind::Courtesy, "courtesies", name, None)? {
+            if let Some(media) = media_for(ResourceKind::Courtesy, name, None)? {
                 if entry.input == "receiver" {
                     courtesy.receiver = Some(media);
                 } else if entry.input == "phone" {
@@ -205,7 +202,11 @@ impl RuntimeConfiguration {
         }
         let mut tails = Vec::new();
         for (name, tail) in &scope.media.tails {
-            if let Some(media) = media_for(ResourceKind::Tail, "tails", name, Some(tails.len()))? {
+            if let Some(media) = media_for(
+                ResourceKind::Tail,
+                name,
+                Some(AutomaticTelemetrySource::Tail(tails.len())),
+            )? {
                 tails.push(Tail {
                     media,
                     interval_ms: tail.interval_ms,
@@ -225,8 +226,8 @@ impl RuntimeConfiguration {
         controller
             .set_tails(tails)
             .map_err(|_| RuntimeError::Preparation)?;
-        for (binding, name, index, enabled) in automatic {
-            controller.bind_automatic_telemetry(&mut control, binding, &name, index, enabled);
+        for (binding, name, source, enabled) in automatic {
+            controller.bind_automatic_telemetry(&mut control, binding, &name, source, enabled);
         }
         control.set_message_preparation(messages);
         Ok((controller, control))

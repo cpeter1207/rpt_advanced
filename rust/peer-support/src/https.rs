@@ -1,6 +1,8 @@
 //! Mandatory mTLS loopback transport. Only the host's serialized executor claims requests.
 mod http;
 #[cfg(test)]
+mod queue_tests;
+#[cfg(test)]
 mod review_tests;
 mod status;
 mod trust;
@@ -361,8 +363,7 @@ pub struct Listener {
     address: SocketAddr,
     identity: Arc<SingleCertAndKey>,
     state: Shared,
-    stop: Option<oneshot::Sender<()>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
     health: Arc<Health>,
 }
 impl Listener {
@@ -419,8 +420,7 @@ impl Listener {
                 address,
                 identity,
                 state,
-                stop: Some(stop),
-                worker: Some(worker),
+                worker: Some((stop, worker)),
                 health,
             },
             inbox,
@@ -449,12 +449,12 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.state.lock().expect("management state").close();
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let (stop, worker) = self
+            .worker
+            .take()
+            .expect("listener owns its worker until drop");
+        let _ = stop.send(());
+        let _ = worker.join();
     }
 }
 
@@ -481,6 +481,13 @@ impl Drop for Waiting {
 
 // Runs only on the network worker. A newer replacement can supersede this pass.
 fn refresh_pending(state: &Shared) {
+    refresh_pending_with(state, ClaimProof::verify);
+}
+
+fn refresh_pending_with(
+    state: &Shared,
+    mut verify: impl FnMut(Arc<ServiceTrust>, &Chain, &ServiceId, bool) -> Option<ClaimProof>,
+) {
     let (trust, pending) = {
         let queue = state.lock().expect("management state");
         let Some(trust) = queue.trust() else {
@@ -502,7 +509,7 @@ fn refresh_pending(state: &Shared) {
         (trust, pending)
     };
     for (id, chain, actor, requires_browser_proxy) in pending {
-        let proof = ClaimProof::verify(trust.clone(), &chain, &actor, requires_browser_proxy);
+        let proof = verify(trust.clone(), &chain, &actor, requires_browser_proxy);
         let mut queue = state.lock().expect("management state");
         if !queue.uses(&trust) {
             return;
@@ -512,7 +519,11 @@ fn refresh_pending(state: &Shared) {
         };
         if let Some(proof) = proof {
             queue.pending[index].proof = proof;
-        } else if let Some(rejected) = queue.pending.remove(index) {
+        } else {
+            let rejected = queue
+                .pending
+                .remove(index)
+                .expect("request found under queue lock");
             rejected.request.respond(http::empty(StatusCode::FORBIDDEN));
         }
     }
@@ -528,6 +539,54 @@ struct HttpInput {
     status_upgrade: bool,
 }
 
+fn enqueue(
+    state: &Shared,
+    chain: Chain,
+    identity: (ServiceId, ConnectionProof),
+    input: HttpInput,
+    proof: ClaimProof,
+    deadline: Instant,
+) -> Option<(oneshot::Receiver<CoordinatorReply>, Waiting)> {
+    let (actor, connection) = identity;
+    let (reply, result) = oneshot::channel();
+    let mut queue = state.lock().expect("management state");
+    if !queue.uses(&proof.trust) {
+        return None;
+    }
+    if queue.pending.len() >= QUEUE {
+        return None;
+    }
+    let next = queue.last_id.checked_add(1)?;
+    queue.last_id = next;
+    let id = DeliveryId(next);
+    let request = AdmittedRequest {
+        id,
+        actor,
+        connection,
+        method: input.method,
+        target: input.target,
+        headers: input.headers,
+        body: input.body,
+        browser_principal: input.browser_principal,
+        api_credential: input.api_credential,
+        status_upgrade: input.status_upgrade,
+        reply,
+    };
+    queue.pending.push_back(Pending {
+        request,
+        chain,
+        proof,
+        deadline,
+    });
+    Some((
+        result,
+        Waiting {
+            id,
+            state: state.clone(),
+        },
+    ))
+}
+
 async fn dispatch(
     state: Shared,
     chain: Chain,
@@ -535,56 +594,21 @@ async fn dispatch(
     input: HttpInput,
 ) -> CoordinatorReply {
     let error = |status| CoordinatorReply::Http(http::empty(status));
-    let (actor, connection) = identity;
     let deadline = Instant::now() + ADMISSION;
     let trust = state.lock().expect("management state").trust();
     let Some(proof) = trust.and_then(|trust| {
         ClaimProof::verify(
             trust,
             &chain,
-            &actor,
+            &identity.0,
             input.browser_principal.is_some() || input.api_credential.is_some(),
         )
     }) else {
         return error(StatusCode::FORBIDDEN);
     };
-    let (reply, mut result) = oneshot::channel();
-    let waiting = {
-        let mut state_guard = state.lock().expect("management state");
-        if !state_guard.uses(&proof.trust) {
-            return error(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if state_guard.pending.len() >= QUEUE {
-            return error(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let Some(next) = state_guard.last_id.checked_add(1) else {
-            return error(StatusCode::SERVICE_UNAVAILABLE);
-        };
-        state_guard.last_id = next;
-        let id = DeliveryId(next);
-        let request = AdmittedRequest {
-            id,
-            actor,
-            connection,
-            method: input.method,
-            target: input.target,
-            headers: input.headers,
-            body: input.body,
-            browser_principal: input.browser_principal,
-            api_credential: input.api_credential,
-            status_upgrade: input.status_upgrade,
-            reply,
-        };
-        state_guard.pending.push_back(Pending {
-            request,
-            chain,
-            proof,
-            deadline,
-        });
-        Waiting {
-            id,
-            state: state.clone(),
-        }
+    let Some((mut result, waiting)) = enqueue(&state, chain, identity, input, proof, deadline)
+    else {
+        return error(StatusCode::SERVICE_UNAVAILABLE);
     };
     // The queue lock decides whether the host claimed before the admission deadline.
     match tokio::time::timeout(ADMISSION, &mut result).await {

@@ -3,7 +3,8 @@ use super::{Caller, Duration, Instant, SocketAddr, UdpSocket};
 use std::{io::ErrorKind, path::Path, thread};
 
 const CALLER_B: usize = 500;
-const CALLER_A: usize = 650;
+// Separate the witnesses even when a tone occupies only part of an RTP frame.
+const CALLER_A: usize = 2_000;
 const PROMPT: usize = 800;
 const STATION: usize = 1_000;
 const BINS: [usize; 4] = [CALLER_B, CALLER_A, PROMPT, STATION];

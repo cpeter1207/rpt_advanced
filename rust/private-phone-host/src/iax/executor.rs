@@ -21,6 +21,22 @@ pub(crate) enum Error {
     Attach,
 }
 
+fn initialized(status: i32) -> Result<(), Error> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(Error::Initialize)
+    }
+}
+
+fn attached(status: i32, token: *mut c_void) -> Result<*mut c_void, Error> {
+    if status != 0 || token.is_null() {
+        Err(Error::Attach)
+    } else {
+        Ok(token)
+    }
+}
+
 /// One shared non-audio executor. Its host detaches every peer before releasing it.
 pub(crate) struct Executor {
     api: Descriptor,
@@ -105,9 +121,7 @@ impl Executor {
             None
         };
         let mut runtime = ptr::null_mut();
-        if unsafe { api.runtime_create.unwrap()(&mut runtime) } != 0 {
-            return Err(Error::Initialize);
-        }
+        initialized(unsafe { api.runtime_create.unwrap()(&mut runtime) })?;
         Ok(Self {
             api,
             configure_private,
@@ -151,11 +165,7 @@ impl Executor {
                 &mut token,
             )
         };
-        if status != 0 || token.is_null() {
-            Err(Error::Attach)
-        } else {
-            Ok(token)
-        }
+        attached(status, token)
     }
 
     /// Request stop without waiting; allowed inside the retained callback.
@@ -184,11 +194,7 @@ impl Executor {
         [min, initial, max]: [u32; 3],
     ) -> Result<(), Error> {
         let set = self.set_private.ok_or(Error::Descriptor)?;
-        if unsafe { set(peer, min, initial, max) } == 0 {
-            Ok(())
-        } else {
-            Err(Error::Initialize)
-        }
+        initialized(unsafe { set(peer, min, initial, max) })
     }
 
     pub(crate) fn supports_private(&self, delays: [u32; 3]) -> bool {
@@ -206,11 +212,7 @@ impl Executor {
         }
         let [min, initial, max] = delays;
         let configure = self.configure_private.ok_or(Error::Descriptor)?;
-        if unsafe { configure(peer, jitter, min, initial, max) } == 0 {
-            Ok(())
-        } else {
-            Err(Error::Initialize)
-        }
+        initialized(unsafe { configure(peer, jitter, min, initial, max) })
     }
     /// Install one codec-neutral jitter context before starting peer callbacks.
     ///
@@ -222,11 +224,7 @@ impl Executor {
         peer: *mut c_void,
         jitter: *const c_void,
     ) -> Result<(), Error> {
-        if unsafe { self.api.peer_configure_jitter.unwrap()(peer, jitter) } == 0 {
-            Ok(())
-        } else {
-            Err(Error::Initialize)
-        }
+        initialized(unsafe { self.api.peer_configure_jitter.unwrap()(peer, jitter) })
     }
 
     /// Start asynchronous socket routing without moving admission into the receive task.
@@ -234,11 +232,7 @@ impl Executor {
     /// # Safety
     /// Server belongs to this protocol DSO and is not being used concurrently.
     pub(crate) unsafe fn enable_server(&self, server: *mut c_void) -> Result<(), Error> {
-        if unsafe { self.api.server_enable.unwrap()(self.runtime.as_ptr(), server) } == 0 {
-            Ok(())
-        } else {
-            Err(Error::Initialize)
-        }
+        initialized(unsafe { self.api.server_enable.unwrap()(self.runtime.as_ptr(), server) })
     }
 
     /// Copy protocol diagnostics while executing the peer's sole serialized turn.
@@ -255,5 +249,22 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         unsafe { self.api.runtime_destroy.unwrap()(self.runtime.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_successful_executor_receipts_publish_a_registration() {
+        let storage = 0u8;
+        let token = ptr::from_ref(&storage).cast_mut().cast();
+        assert_eq!(initialized(0), Ok(()));
+        assert_eq!(initialized(-1), Err(Error::Initialize));
+        assert_eq!(initialized(1), Err(Error::Initialize));
+        assert_eq!(attached(0, token), Ok(token));
+        assert_eq!(attached(-1, token), Err(Error::Attach));
+        assert_eq!(attached(0, ptr::null_mut()), Err(Error::Attach));
     }
 }

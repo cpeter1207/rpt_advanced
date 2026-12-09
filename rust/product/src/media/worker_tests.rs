@@ -176,42 +176,51 @@ fn composition_producer_waits_for_the_two_live_segment_consumers() {
     let mut job = session.jobs.pop().unwrap();
     let control = Arc::clone(&job.control);
     reader.start();
-    let file = Arc::clone(&session.file);
-    let speech = Arc::clone(&session.speech);
-    let stopping = Arc::clone(&session.stopping);
-    let worker = thread::spawn(move || {
-        run_job(&mut job, 1, &file, &speech, &stopping, InboundRing::open);
-        job
-    });
-    // Acquire the playing segment, leaving its successor ready and neither retired.
-    let mut prefix = Vec::new();
-    for _ in 0..1_000 {
-        if control.consumer_outstanding.load(Ordering::Acquire) == 2 {
-            break;
-        }
-        let mut output = [0.0; 1];
-        match reader.render(&mut output) {
-            PcmRead::Samples(1) => prefix.push(output[0]),
-            PcmRead::Pending => {}
-            other => panic!("producer completed before backpressure: {other:?}"),
-        }
-        thread::sleep(Duration::from_millis(1));
+    let mut task = std::pin::pin!(produce(
+        &mut job,
+        1,
+        &session.file,
+        &session.speech,
+        &session.stopping,
+        &session.lifecycle,
+        InboundRing::open,
+    ));
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+
+    // Each ten-ms tone and its filter tail fit in one finite ring. Let the
+    // first segment finish while the reader leaves its ready slot full.
+    for _ in 0..32 {
+        assert!(task.as_mut().poll(&mut cx).is_pending());
     }
-    assert_eq!(control.consumer_outstanding.load(Ordering::Acquire), 2);
-    thread::sleep(Duration::from_millis(5));
+    assert_eq!(control.consumer_outstanding.load(Ordering::Acquire), 1);
     assert_eq!(control.completed.load(Ordering::Acquire), 0);
     assert_eq!(control.failed.load(Ordering::Acquire), 0);
-    let remaining = collect_samples(reader.as_mut(), &mut [0.0; 64]);
-    assert_eq!(prefix.len() + remaining.len(), 1_440);
-    assert_eq!(
-        worker
-            .join()
-            .unwrap()
-            .control
-            .completed
-            .load(Ordering::Acquire),
-        1
-    );
+
+    // Acquire one sample, freeing the ready slot while retaining its consumer.
+    assert_eq!(reader.render(&mut [0.0; 1]), PcmRead::Samples(1));
+    for _ in 0..32 {
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(control.consumer_outstanding.load(Ordering::Acquire), 2);
+    assert_eq!(control.completed.load(Ordering::Acquire), 0);
+    assert_eq!(control.failed.load(Ordering::Acquire), 0);
+
+    let mut samples = 1;
+    for _ in 0..128 {
+        if task.as_mut().poll(&mut cx).is_ready() {
+            assert_eq!(reader.render(&mut [0.0; 1]), PcmRead::Finished);
+            assert_eq!(samples, 1_440);
+            assert_eq!(control.completed.load(Ordering::Acquire), 1);
+            assert_eq!(control.consumer_outstanding.load(Ordering::Acquire), 0);
+            return;
+        }
+        match reader.render(&mut [0.0; 64]) {
+            PcmRead::Samples(count) | PcmRead::FinalSamples(count) => samples += count,
+            PcmRead::Finished | PcmRead::Pending => {}
+            PcmRead::Failed => panic!("composed media failed after backpressure"),
+        }
+    }
+    panic!("composed media did not finish after resuming the reader");
 }
 
 #[test]
@@ -1496,6 +1505,53 @@ fn file_open_failure_falls_back_to_streamed_speech_with_provider_gain() {
 }
 
 #[test]
+fn rejected_live_media_registration_leaves_the_next_prompt_playable() {
+    let mut probe = Vec::<Option<Slot>>::new();
+    probe.try_reserve(1).unwrap();
+    let reserve_bytes = probe.capacity() * std::mem::size_of::<Option<Slot>>();
+
+    for started in [false, true] {
+        let file = fixture_context(fixture(48_000, 256, 0.25), true, false);
+        let mut session = StationSession::new("1000".into(), 1, file, context(None)).unwrap();
+        let source = MediaSource {
+            file: Some("test.wav".into()),
+            ..MediaSource::default()
+        };
+        let mut refused = session.register_once(source.clone()).unwrap();
+        let refused_control = Arc::clone(&session.requests.0.lock().unwrap()[0].control);
+        if started {
+            refused.start();
+        }
+        let mut successor = session.register_once(source).unwrap();
+        successor.start();
+
+        let requests = session.requests.clone();
+        let file = Arc::clone(&session.file);
+        let speech = Arc::clone(&session.speech);
+        let stopping = Arc::clone(&session.stopping);
+        let lifecycle = Arc::clone(&session.lifecycle);
+        session.worker = Some(thread::spawn(move || {
+            // Refuse only the live scheduler's first expansion, after both valid
+            // requests have reached its inbox from the station owner.
+            crate::fixture::fail_allocation(reserve_bytes, || {
+                schedule(Vec::new(), requests, file, speech, stopping, lifecycle);
+            });
+        }));
+
+        let samples = collect_samples(successor.as_mut(), &mut [0.0; 64]);
+        assert!(samples.iter().any(|sample| *sample > 0.2));
+        assert_eq!(refused.render(&mut [0.0; 64]), PcmRead::Failed);
+        assert_eq!(
+            refused_control.failed.load(Ordering::Acquire),
+            u64::from(started)
+        );
+
+        session.stopping.store(true, Ordering::Release);
+        session.worker.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
 fn worker_loop_reclaims_consumer_after_stream_generation_is_cancelled() {
     READS.store(0, Ordering::Release);
     READING.store(false, Ordering::Release);
@@ -1661,6 +1717,66 @@ fn empty_or_failed_speech_reads_fall_through_to_tone() {
                 .any(|sample| sample.abs() > 0.1)
         );
     }
+}
+
+#[test]
+fn refused_provider_setup_plays_a_tone_and_leaves_the_next_file_playable() {
+    let lifecycle = Lifecycle::new().unwrap();
+    let file = fixture_context(fixture(48_000, 32, 0.25), true, false);
+    let speech = context(None);
+    let control = Arc::new(JobControl::default());
+    control.requested.store(1, Ordering::Release);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let source = MediaSource {
+        file: Some("test.wav".into()),
+        tone: Some(rpt_advanced_core::media::ToneSource {
+            sequence: "500/100".into(),
+            level_db: -6,
+        }),
+        ..MediaSource::default()
+    };
+    let reserve_bytes = Lifecycle::first_submission_allocation_bytes();
+
+    for refuse in [true, false] {
+        let mut pcm = [0.0; STREAM_CHUNK];
+        let (stream, count) = {
+            let mut open = std::pin::pin!(open_source(
+                &source,
+                (&file, &speech),
+                &control,
+                &stopping,
+                1,
+                &lifecycle,
+                &mut pcm,
+            ));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            if refuse {
+                // Only the registry reservation on this worker turn fails.
+                let first =
+                    crate::fixture::fail_allocation(reserve_bytes, || open.as_mut().poll(&mut cx));
+                assert!(first.is_pending());
+            }
+            let timeout = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Poll::Ready(result) = open.as_mut().poll(&mut cx) {
+                    break result.expect("one valid source must open");
+                }
+                assert!(std::time::Instant::now() < timeout, "media setup timed out");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        if refuse {
+            assert!(matches!(stream, WorkerStream::Tone(_)));
+            assert!(pcm[..count].iter().any(|sample| *sample < -0.2));
+            assert_eq!(Arc::strong_count(&file), 1);
+        } else {
+            assert!(matches!(stream, WorkerStream::Provider(..)));
+            assert_eq!(count, 32);
+            assert_eq!(pcm[..count], [0.25; 32]);
+        }
+    }
+    lifecycle.drain_station(&stopping);
+    assert_eq!(Arc::strong_count(&file), 1);
 }
 
 #[test]
@@ -2368,6 +2484,11 @@ fn stream_reader_reports_empty_cancelled_pending_and_failed_states() {
         .cancelled
         .store(reader.generation, Ordering::Release);
     assert_eq!(reader.render(&mut output), PcmRead::Pending);
+
+    control.registration_failed.store(true, Ordering::Release);
+    output.fill(0.25);
+    assert_eq!(reader.render(&mut output), PcmRead::Failed);
+    assert_eq!(output, [0.25]);
 }
 
 #[test]
@@ -3041,6 +3162,64 @@ fn dropping_a_reader_before_late_publication_releases_its_one_shot_ring() {
         drop(job);
         assert!(progress.upgrade().is_none());
     }
+}
+
+#[test]
+fn cancelled_file_open_settles_before_the_next_generation_opens() {
+    let (session, job, mut reader) = registered_file_job(fixture(48_000, 8, 0.25));
+    let open = |generation| {
+        let mut ticket = session
+            .lifecycle
+            .submit(lifecycle::Request {
+                context: session.file.clone(),
+                input: lifecycle::Input::File("test.wav".into()),
+                control: job.control.clone(),
+                station: session.stopping.clone(),
+                generation,
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match ticket.take_ready() {
+                Ok(false) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "media setup timed out"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+    };
+
+    reader.start();
+    reader.cancel();
+    assert_eq!(open(1), Err(MediaError::Cancelled));
+    reader.start();
+    assert_eq!(open(2), Ok(true));
+}
+
+#[test]
+fn dropping_unclaimed_opened_media_releases_the_provider_without_a_reader() {
+    let (session, job, mut reader) = registered_file_job(fixture(48_000, 8, 0.25));
+    let baseline = Arc::strong_count(&session.file);
+    reader.start();
+    let ticket = session
+        .lifecycle
+        .submit(lifecycle::Request {
+            context: session.file.clone(),
+            input: lifecycle::Input::File("test.wav".into()),
+            control: job.control.clone(),
+            station: session.stopping.clone(),
+            generation: 1,
+        })
+        .unwrap();
+    assert!(ticket.wait_for_unclaimed_stream(Duration::from_secs(5)));
+    assert_eq!(Arc::strong_count(&session.file), baseline + 1);
+    drop(ticket);
+    session.lifecycle.drain_station(&session.stopping);
+    assert_eq!(Arc::strong_count(&session.file), baseline);
 }
 
 #[test]

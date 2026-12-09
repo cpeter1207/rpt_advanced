@@ -7,6 +7,9 @@ use super::private_phone::registrar;
 #[path = "native_phone_mix_minus.rs"]
 mod mix_minus;
 
+const L16_PAYLOAD: u8 = 99;
+const L16_FRAMES: usize = 320;
+
 pub(super) struct Caller<'a> {
     signaling: &'a UdpSocket,
     contact: SocketAddr,
@@ -323,6 +326,47 @@ impl<'a> Caller<'a> {
         dialog: u32,
         telephone_events: bool,
     ) -> Self {
+        Self::connect_audio(signaling, contact, dialog, telephone_events, 0, "PCMU/8000")
+    }
+
+    pub(super) fn connect_wideband(
+        signaling: &'a UdpSocket,
+        contact: SocketAddr,
+        dialog: u32,
+    ) -> Self {
+        Self::connect_audio(
+            signaling,
+            contact,
+            dialog,
+            false,
+            L16_PAYLOAD,
+            "L16/16000/1",
+        )
+    }
+
+    pub(super) fn expect_invite_refused(signaling: &UdpSocket, contact: SocketAddr, dialog: u32) {
+        let (_, response) = Self::offer_audio(signaling, contact, dialog, true, 0, "PCMU/8000");
+        assert!(response.starts_with("SIP/2.0 480 "), "{response}");
+        let header = |key| registrar::header(&response, key);
+        // The failed INVITE's ACK belongs to the original Via branch.
+        let ack = format!(
+            "ACK sip:desk@{contact} SIP/2.0\r\nVia: {}\r\nMax-Forwards: 70\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n",
+            header("Via"),
+            header("From"),
+            header("To"),
+            header("Call-ID")
+        );
+        signaling.send_to(ack.as_bytes(), contact).unwrap();
+    }
+
+    fn offer_audio(
+        signaling: &UdpSocket,
+        contact: SocketAddr,
+        dialog: u32,
+        telephone_events: bool,
+        payload: u8,
+        format: &str,
+    ) -> (UdpSocket, String) {
         let media = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = media.local_addr().unwrap().port();
         let event_offer = if telephone_events { " 101" } else { "" };
@@ -332,7 +376,7 @@ impl<'a> Caller<'a> {
             ""
         };
         let body = format!(
-            "v=0\r\no=caller 1 1 IN IP4 127.0.0.1\r\ns=private\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {port} RTP/AVP 0{event_offer}\r\na=rtpmap:0 PCMU/8000\r\n{events}a=ptime:20\r\na=sendrecv\r\n"
+            "v=0\r\no=caller 1 1 IN IP4 127.0.0.1\r\ns=private\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {port} RTP/AVP {payload}{event_offer}\r\na=rtpmap:{payload} {format}\r\n{events}a=ptime:20\r\na=sendrecv\r\n"
         );
         request(
             signaling,
@@ -353,12 +397,31 @@ impl<'a> Caller<'a> {
             if response.starts_with("SIP/2.0 1") {
                 continue;
             }
-            assert!(
-                response.starts_with("SIP/2.0 200 "),
-                "native SIP invite failed"
-            );
             break response;
         };
+        (media, response)
+    }
+
+    fn connect_audio(
+        signaling: &'a UdpSocket,
+        contact: SocketAddr,
+        dialog: u32,
+        telephone_events: bool,
+        payload: u8,
+        format: &str,
+    ) -> Self {
+        let (media, response) = Self::offer_audio(
+            signaling,
+            contact,
+            dialog,
+            telephone_events,
+            payload,
+            format,
+        );
+        assert!(
+            response.starts_with("SIP/2.0 200 "),
+            "native SIP invite failed: {response}"
+        );
         let to = registrar::header(&response, "To").to_owned();
         let line = response
             .lines()
@@ -368,7 +431,15 @@ impl<'a> Caller<'a> {
         let port: u16 = media_fields.next().unwrap().parse().unwrap();
         assert_eq!(media_fields.next(), Some("RTP/AVP"));
         let accepted: Vec<_> = media_fields.collect();
-        assert!(accepted.contains(&"0"));
+        let offered = payload.to_string();
+        assert!(accepted.contains(&offered.as_str()));
+        if payload == L16_PAYLOAD {
+            assert_eq!(accepted, [offered.as_str()]);
+            assert!(response.lines().any(|line| {
+                line.eq_ignore_ascii_case("a=rtpmap:99 L16/16000")
+                    || line.eq_ignore_ascii_case("a=rtpmap:99 L16/16000/1")
+            }));
+        }
         let event_type: Option<u8> = response.lines().find_map(|line| {
             let (payload, encoding) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
             (encoding.eq_ignore_ascii_case("telephone-event/8000") && accepted.contains(&payload))
@@ -528,7 +599,8 @@ impl<'a> Caller<'a> {
         self.timestamp = self
             .timestamp
             .wrapping_add(u32::try_from(skipped * 160).unwrap());
-        self.next = now;
+        // A caller still sending on schedule must finish its current 20 ms interval.
+        self.next = self.next.max(now);
     }
 
     /// Compare audible segments on the call's RTP and receipt clocks.
@@ -606,6 +678,10 @@ impl<'a> Caller<'a> {
         })
         .expect("private greeting must be playing")
         .time
+    }
+
+    pub(super) fn finish_private_prompt(&mut self) {
+        self.drain_private_prompt(Duration::from_secs(20));
     }
 
     /// Check a currently audible greeting without requiring a second prompt producer.
@@ -781,6 +857,35 @@ impl<'a> Caller<'a> {
     }
 
     pub(super) fn receive_private_audio(&self) -> usize {
+        self.receive_prompt(0, |payload| {
+            payload.iter().any(|byte| !matches!(byte, 0xff | 0x7f))
+        })
+    }
+
+    pub(super) fn wideband_tone(&mut self) {
+        assert_eq!(
+            self.receive_prompt(L16_PAYLOAD, |payload| {
+                payload.iter().any(|byte| *byte != 0)
+            }),
+            L16_FRAMES * 2,
+        );
+        for part in 0..8 {
+            let mut wire = [0; L16_FRAMES * 2];
+            for (offset, sample) in wire.chunks_exact_mut(2).enumerate() {
+                let phase = (part * L16_FRAMES + offset) as f64 * std::f64::consts::TAU / 16_000.;
+                let level = 6_000. * ((770. * phase).sin() + (1336. * phase).sin());
+                sample.copy_from_slice(&(level as i16).to_be_bytes());
+            }
+            self.packet(L16_PAYLOAD, part == 0, self.timestamp, &wire);
+            self.timestamp = self.timestamp.wrapping_add(L16_FRAMES as u32);
+        }
+        for _ in 0..8 {
+            self.packet(L16_PAYLOAD, false, self.timestamp, &[0; L16_FRAMES * 2]);
+            self.timestamp = self.timestamp.wrapping_add(L16_FRAMES as u32);
+        }
+    }
+
+    fn receive_prompt(&self, payload: u8, audible: impl Fn(&[u8]) -> bool) -> usize {
         self.media
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -796,14 +901,14 @@ impl<'a> Caller<'a> {
             );
             assert_eq!(
                 data[1] & 0x7f,
-                0,
+                payload,
                 "private digits must never echo to the caller"
             );
-            if data[12..len].iter().any(|o| !matches!(o, 0xff | 0x7f)) {
+            if audible(&data[12..len]) {
                 return len - 12;
             }
         }
-        panic!("private prompt never delivered audible PCMU");
+        panic!("private prompt never delivered audible RTP payload {payload}");
     }
 
     pub(super) fn expect_revocation(self) {

@@ -37,6 +37,37 @@ impl Drop for Plan {
         unsafe { (self.ops.release.expect("validated"))(self.raw.as_ptr()) };
     }
 }
+/// Check the sized provider table while preserving the original descriptor identity.
+///
+/// # Safety
+/// An aligned, non-null pointer supplies a readable size prefix. A complete
+/// table and its non-null capability string stay live through the returned borrow.
+unsafe fn checked_station_binding<'provider>(
+    pointer: *const ffi::UrpAstStationBindingDescriptor,
+) -> Result<&'provider ffi::UrpAstStationBindingDescriptor, i32> {
+    if pointer.is_null()
+        || !pointer.is_aligned()
+        // SAFETY: this aligned, non-null ABI pointer supplies at least the leading size word.
+        || (unsafe { pointer.cast::<u32>().read() } as usize)
+            < size_of::<ffi::UrpAstStationBindingDescriptor>()
+    {
+        return Err(-2);
+    }
+    // SAFETY: the prefix admits the complete provider-owned table.
+    let ops = unsafe { &*pointer };
+    if ops.abi_version != 1
+        || ops.capability_name.is_null()
+        || unsafe { CStr::from_ptr(ops.capability_name) } != c"usbradioplus.asterisk-station1"
+        || ops.with_request.is_none()
+        || ops.stage.is_none()
+        || ops.finish.is_none()
+        || ops.release.is_none()
+    {
+        return Err(-2);
+    }
+    Ok(ops)
+}
+
 fn prepare_plan(
     context: *mut c_void,
     request: &ffi::rptadv_station_request_v1,
@@ -51,26 +82,8 @@ fn prepare_plan(
             )
             .map_err(|_| -2)?()
     };
-    if pointer.is_null()
-        || !pointer.is_aligned()
-        // SAFETY: this aligned, non-null ABI pointer supplies at least the leading size word.
-        || (unsafe { pointer.cast::<u32>().read() } as usize)
-            < size_of::<ffi::UrpAstStationBindingDescriptor>()
-    {
-        return Err(-2);
-    }
-    // SAFETY: the complete table was checked and this Plan retains the library.
-    let ops = unsafe { &*pointer };
-    if ops.abi_version != 1
-        || ops.capability_name.is_null()
-        || unsafe { CStr::from_ptr(ops.capability_name) } != c"usbradioplus.asterisk-station1"
-        || ops.with_request.is_none()
-        || ops.stage.is_none()
-        || ops.finish.is_none()
-        || ops.release.is_none()
-    {
-        return Err(-2);
-    }
+    // SAFETY: the getter supplies the ABI record, and Plan keeps its library loaded.
+    let ops = unsafe { checked_station_binding(pointer) }?;
     let transfer = ffi::UrpBoundStationRequest {
         struct_size: size_of::<ffi::UrpBoundStationRequest>() as u32,
         abi_version: 1,
@@ -288,6 +301,147 @@ mod tests {
         RELEASES.with(|count| count.set(count.get() + 1));
     }
 
+    unsafe extern "C" fn prepare_unavailable(
+        _: *const ffi::UrpBoundStationRequest,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: the caller supplies one writable plan output.
+        unsafe { *out = ptr::null_mut() };
+        -7
+    }
+
+    fn provider_descriptor() -> ffi::UrpAstStationBindingDescriptor {
+        ffi::UrpAstStationBindingDescriptor {
+            struct_size: size_of::<ffi::UrpAstStationBindingDescriptor>() as u32,
+            abi_version: 1,
+            capability_name: c"usbradioplus.asterisk-station1".as_ptr(),
+            prepare: Some(prepare_unavailable),
+            with_request: Some(with_request),
+            stage: Some(stage),
+            finish: Some(finish),
+            release: Some(release),
+        }
+    }
+
+    #[test]
+    fn asterisk_station_loads_the_fixture_and_prepares_owned_candidates() {
+        const CHILD: &str = "RPTADV_TEST_ASTERISK_STATION_CHILD";
+        let Some(directory) = std::env::var_os("RPTADV_TEST_ASTERISK_STATION_FIXTURE") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(directory);
+        if std::env::var_os(CHILD).is_none() {
+            let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+            let search = std::iter::once(directory).chain(std::env::split_paths(&inherited));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "services::station_binding::tests::asterisk_station_loads_the_fixture_and_prepares_owned_candidates",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("LD_LIBRARY_PATH", std::env::join_paths(search).unwrap())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let host = super::super::HostServicesOwner::new();
+        let context = host.descriptor().context;
+        let mut retained = ptr::null_mut();
+        // SAFETY: the child pins the exact fixture DSO. Its callbacks take complete
+        // borrowed SDK records and transfer uniquely owned, hardware-free plans.
+        unsafe {
+            let library = Library::new(directory.join("libusbradioplus_asterisk.so.1")).unwrap();
+            type PrepareCandidate = unsafe extern "C" fn(
+                *const u8,
+                u32,
+                *mut *const ffi::UrpAstDescriptor,
+                *mut *mut c_void,
+            ) -> i32;
+            let fixture_prepare = *library
+                .get::<PrepareCandidate>(b"rptadv_asterisk_station_fixture_prepare\0")
+                .unwrap();
+            let fixture_table = library
+                .get::<unsafe extern "C" fn() -> *const ffi::UrpAstStationBindingDescriptor>(
+                    b"usbradioplus_asterisk_station_binding_descriptor\0",
+                )
+                .unwrap()();
+            let ops = &OPS.0;
+            for (device, expected) in [(c"3-1", 0), (c"3-10", -1)] {
+                let mut product = ptr::null();
+                let mut prepared = ptr::null_mut();
+                let device = device.to_bytes();
+                assert_eq!(
+                    fixture_prepare(
+                        device.as_ptr(),
+                        device.len() as u32,
+                        &mut product,
+                        &mut prepared,
+                    ),
+                    0
+                );
+                assert!(!product.is_null() && !prepared.is_null());
+                let request = ffi::rptadv_station_request_v1 {
+                    struct_size: size_of::<ffi::rptadv_station_request_v1>() as u32,
+                    abi_version: 1,
+                    port_uuid: [18; 16],
+                    candidate_identity: 41,
+                    product,
+                    prepared,
+                };
+                let mut plan = ptr::null_mut();
+                let status = ops.prepare.unwrap()(context, &request, &mut plan);
+                (*product).native_configuration_destroy.unwrap()(prepared);
+                assert_eq!(status, expected);
+                if expected == 0 {
+                    assert!(!plan.is_null());
+                    let bound = &*plan.cast::<Arc<Plan>>();
+                    assert!(ptr::eq(bound.ops, fixture_table));
+                    retained = plan;
+                } else {
+                    assert!(plan.is_null());
+                }
+            }
+            drop(library);
+            ops.release_plan.unwrap()(context, retained);
+        }
+    }
+
+    #[test]
+    fn asterisk_station_accepts_only_complete_compatible_provider_tables() {
+        let table = provider_descriptor();
+        let invalid: [fn(&mut ffi::UrpAstStationBindingDescriptor); 8] = [
+            |table| table.struct_size = size_of::<u32>() as u32,
+            |table| table.abi_version = 2,
+            |table| table.capability_name = ptr::null(),
+            |table| table.capability_name = c"usbradioplus.asterisk-station2".as_ptr(),
+            |table| table.with_request = None,
+            |table| table.stage = None,
+            |table| table.finish = None,
+            |table| table.release = None,
+        ];
+        // SAFETY: both aligned tables and the deliberately unaligned address
+        // point into complete live allocations. The latter is refused before reading.
+        unsafe {
+            assert_eq!(checked_station_binding(ptr::null()).err(), Some(-2));
+            let unaligned = ptr::from_ref(&table).cast::<u8>().add(1).cast();
+            assert_eq!(checked_station_binding(unaligned).err(), Some(-2));
+            for change in invalid {
+                let mut incompatible = table;
+                change(&mut incompatible);
+                assert_eq!(checked_station_binding(&incompatible).err(), Some(-2));
+            }
+            assert!(ptr::eq(checked_station_binding(&table).unwrap(), &table));
+        }
+    }
+
     #[test]
     fn asterisk_station_rejects_invalid_abi_requests_without_opening_a_channel() {
         let mut request = ffi::rptadv_station_request_v1 {
@@ -366,16 +520,7 @@ mod tests {
     fn asterisk_services_retain_the_station_through_public_request_stage_and_safe_finish() {
         crate::fixture::reset();
         RELEASES.with(|value| value.set(0));
-        let provider = Box::leak(Box::new(ffi::UrpAstStationBindingDescriptor {
-            struct_size: size_of::<ffi::UrpAstStationBindingDescriptor>() as u32,
-            abi_version: 1,
-            capability_name: c"usbradioplus.asterisk-station1".as_ptr(),
-            prepare: None,
-            with_request: Some(with_request),
-            stage: Some(stage),
-            finish: Some(finish),
-            release: Some(release),
-        }));
+        let provider = Box::leak(Box::new(provider_descriptor()));
         let plan = |host, ops: &'static ffi::UrpAstStationBindingDescriptor| {
             Arc::new(Plan {
                 host,
@@ -398,6 +543,18 @@ mod tests {
             let open = ops.open_prepared.unwrap();
             let update = ops.stage_update.unwrap();
             let finish = host.radio_update.unwrap();
+            let mut conventional = ptr::null_mut();
+            assert_eq!(
+                super::super::radio_open(null, c"usb".as_ptr(), 3, 960, &mut conventional),
+                0
+            );
+            assert_eq!(finish(null, conventional, 0), 1);
+            for phase in [1, 2] {
+                assert_eq!(finish(null, conventional, phase), -7);
+            }
+            host.radio_destroy.unwrap()(null, conventional);
+            assert_eq!(crate::fixture::host(|state| state.channels), 0);
+
             let mut radio = ptr::dangling_mut();
             assert_eq!(open(null, raw, 0, &mut radio), -1);
             assert!(radio.is_null());

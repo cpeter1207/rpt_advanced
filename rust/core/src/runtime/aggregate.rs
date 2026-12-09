@@ -48,8 +48,12 @@ enum StatusAudience {
 }
 
 impl StatusAudience {
+    fn is_local_command(operator: bool, reply: Option<&crate::link::PeerReply>) -> bool {
+        operator && reply.is_none()
+    }
+
     fn response(reply: Option<crate::link::PeerReply>, operator: bool) -> Self {
-        if operator && reply.is_none() {
+        if Self::is_local_command(operator, reply.as_ref()) {
             Self::LocalCommand
         } else {
             Self::Normal(reply)
@@ -714,6 +718,12 @@ impl<A: Send, C: Send> Runtime<A, C> {
             }
         }
     }
+    /// Revoke the exact source's command collection on every active node.
+    pub fn retire_link_source(&mut self, reply: &crate::link::PeerReply) {
+        for node in &mut self.nodes {
+            node.links.retire_source(reply);
+        }
+    }
     /// Confirm a peer reader/channel has stopped before permitting any replacement attachment.
     pub fn peer_detached(&mut self, local: &str, remote: &str, now_ms: u64) {
         self.detaching
@@ -827,8 +837,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     .status(clock.now_ms)
                     .active
                     .expect("active node");
-                let handoff = old.bounds.device != candidate.bounds.device
-                    || (candidate.station_changed && !updated.contains(&candidate.name));
+                let handoff = candidate.station_changed && !updated.contains(&candidate.name);
                 let removed = old.links.withdraw_removed(&candidate.links);
                 if !removed.is_empty() {
                     self.effects
@@ -1215,18 +1224,17 @@ impl<A: Send, C: Send> Runtime<A, C> {
         node: &mut RuntimeNode<A, C>,
         index: usize,
     ) -> Result<bool, RuntimeError> {
-        node.control.telemetry.reclaim().for_each(drop);
-        if !node.control.telemetry.can_queue_status() {
-            return Ok(false);
-        }
-        Self::queue_routed_message(
+        match Self::queue_routed_message(
             node,
             index,
             None,
             Some(crate::controller::PlaybackDestination::Local),
             false,
-        )?;
-        Ok(true)
+        ) {
+            // A local notification has no addressed peer; only queue capacity can reject it.
+            Err(RuntimeError::Rejected) => Ok(false),
+            admitted => admitted.map(|()| true),
+        }
     }
 
     /// Admit a read-only site report, retaining the exact requesting connection.
@@ -1306,8 +1314,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
     ) -> Result<(), RuntimeError> {
         let playback = node.control.messages.items[index].playback();
         let audience = destination.or(playback.map(|(policy, _)| policy.destination));
-        let operator = operator
-            && reply.is_none()
+        let operator = StatusAudience::is_local_command(operator, reply.as_ref())
             && audience != Some(crate::controller::PlaybackDestination::Peers);
         node.control.telemetry.reclaim().for_each(drop);
         if reply.as_ref().is_some_and(crate::link::PeerReply::ended)
@@ -1448,9 +1455,6 @@ impl<A: Send, C: Send> Runtime<A, C> {
     ) -> Result<Box<dyn crate::audio::PcmStreamReader>, RuntimeError> {
         if clock.civil.is_none() {
             return Err(RuntimeError::Clock);
-        }
-        if node.control.media_session.is_none() {
-            return Err(RuntimeError::Preparation);
         }
         node.control
             .telemetry
@@ -2732,6 +2736,57 @@ fn stop_node<A: Send, C: Send>(
         for id in [before.active, before.retiring].into_iter().flatten() {
             node.detached(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod phone_reply_tests {
+    use super::*;
+    use crate::{
+        audio::PcmRead,
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+        runtime::aggregate_tests::command_runtime,
+        station_fixture::PORT,
+    };
+
+    #[test]
+    fn a_call_ending_before_private_link_feedback_retires_only_its_own_reply() {
+        let mut runtime = command_runtime(serde_json::json!({}), &[]);
+        let caller = |id| {
+            let phone = PeerSignals::for_reverse_phone(
+                PhoneSource::new(
+                    PhoneAccountId::new("voice").unwrap(),
+                    1,
+                    PhoneCallId::new([id; 16]).unwrap(),
+                    1,
+                    1,
+                )
+                .unwrap(),
+            );
+            assert!(phone.authenticate_phone());
+            phone
+        };
+        let first = caller(1);
+        let second = caller(2);
+        let ended = first.reply_target();
+        let live = second.reply_target();
+        first.end();
+        let rejection = || Message::LoopRejected { node: "1000" };
+        assert!(matches!(
+            runtime.prepare_phone_link_rejection(PORT, "1000", ended, rejection()),
+            Err(RuntimeError::Rejected)
+        ));
+        let effect = runtime
+            .prepare_phone_link_rejection(PORT, "1000", live.clone(), rejection())
+            .unwrap();
+        let LinkEffect::PrivatePhoneMedia(recipient, mut stream) = effect else {
+            panic!("the remaining caller owns the loop rejection");
+        };
+        assert_eq!(recipient, live);
+        let mut pcm = [0.0; 32];
+        assert_eq!(stream.render(&mut pcm), PcmRead::Samples(32));
+        assert_eq!(pcm, [0.25; 32]);
+        assert!(runtime.stop(0));
     }
 }
 

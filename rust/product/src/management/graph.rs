@@ -17,7 +17,30 @@ use std::{
 };
 
 pub(crate) fn fresh() -> Result<Id, Fault> {
+    #[cfg(test)]
+    if let Some(id) = NEXT_TEST_ID.take() {
+        return Ok(id);
+    }
     new_identity().map(Id::from).map_err(|_| Fault::Storage)
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_TEST_ID: std::cell::Cell<Option<Id>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::management) fn with_next_test_id<T>(id: Id, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NEXT_TEST_ID.set(None);
+        }
+    }
+    assert!(NEXT_TEST_ID.get().is_none());
+    NEXT_TEST_ID.set(Some(id));
+    let _reset = Reset;
+    run()
 }
 
 struct Row<'a> {
@@ -597,6 +620,20 @@ mod factory_profile_tests {
                 .unwrap();
             graph.seed_port(port.scope, profile).unwrap();
             let manifest = graph.manifest(fresh().unwrap()).unwrap();
+
+            assert_eq!(
+                with_next_test_id(port.id, || {
+                    graph.create(port.scope, Kind::Macro, Some(PortKey::new("macro")))
+                }),
+                Err(Fault::Conflict)
+            );
+            assert!(
+                graph
+                    .manifest(fresh().unwrap())
+                    .unwrap()
+                    .same_configuration(&manifest)
+            );
+
             let candidate = graph.assemble(&manifest).unwrap();
             let profiles = candidate.resolve_radio_profiles().unwrap();
             let effective = profiles.port(port.id).unwrap();

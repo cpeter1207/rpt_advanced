@@ -1,6 +1,18 @@
 //! Read-back records must honor the private adapter's timed polling contract.
 use super::*;
 
+#[test]
+fn only_a_completed_retirement_can_publish_an_egress_epoch() {
+    for (status, epoch, expected) in [
+        (0, 9, Ok(9)),
+        (0, 0, Err(IaxError::Operation)),
+        (1, 9, Err(IaxError::Operation)),
+        (-1, 0, Err(IaxError::Operation)),
+    ] {
+        assert_eq!(completed_egress_epoch(status, epoch), expected);
+    }
+}
+
 type Record = abi::rptadv_iax2_timed_event_v2;
 
 fn exchange(service: bool, kind: u32, length: usize) -> (Record, Record) {
@@ -28,7 +40,7 @@ fn exchange(service: bool, kind: u32, length: usize) -> (Record, Record) {
     let mut response = expected;
     response.prefix.event_kind = kind;
     response.prefix.event_length = length;
-    response.prefix.media_epoch = 12;
+    response.prefix.media_epoch = expected.prefix.acknowledged_media_epoch;
     response.prefix.source_start = 960;
     (expected, response)
 }
@@ -39,18 +51,32 @@ fn polls_keep_timed_pcm_and_discontinuities_distinct_from_signaling() {
     response.prefix.flags = 1;
     response.prefix.born_ns = 800;
     let audio = decode_source_record(0, &expected, &response, 16, b"").unwrap();
-    assert!(matches!(audio.kind, Kind::Audio(16)));
-    assert_eq!((audio.media_epoch, audio.source_start), (12, 960));
-    assert_eq!(audio.born_ns, Some(800));
+    assert!(matches!(
+        audio.kind,
+        Kind::Audio {
+            count: 16,
+            born_ns: 800
+        }
+    ));
+    assert_eq!((audio.media_epoch, audio.source_start), (11, 960));
     assert!(!audio.discontinuity);
+
+    let (expected, response) = exchange(false, 1, 16);
+    let unqualified = decode_source_record(0, &expected, &response, 16, b"").unwrap();
+    assert!(matches!(unqualified.kind, Kind::Gap(16)));
+    assert_eq!(
+        (unqualified.media_epoch, unqualified.source_start),
+        (11, 960)
+    );
+    assert!(!unqualified.discontinuity);
 
     let (expected, response) = exchange(false, 7, 24);
     let gap = decode_source_record(0, &expected, &response, 16, b"").unwrap();
     assert!(matches!(gap.kind, Kind::Gap(24)));
-    assert_eq!(gap.born_ns, None);
 
     let (expected, mut response) = exchange(true, 8, 0);
     response.prefix.flags = 2;
+    response.prefix.media_epoch += 1;
     let drained = decode_source_record(0, &expected, &response, 0, b"").unwrap();
     assert!(matches!(drained.kind, Kind::None) && drained.discontinuity);
 
@@ -117,6 +143,16 @@ fn polls_fail_closed_when_the_provider_changes_the_request_or_clock_context() {
         decode_source_record(0, &expected, &response, 0, b""),
         Err(IaxError::Operation)
     ));
+
+    for (kind, flags, epoch) in [(8, 2, 11), (0, 0, 12), (0, 0, 10)] {
+        let (expected, mut response) = exchange(false, kind, 0);
+        response.prefix.flags = flags;
+        response.prefix.media_epoch = epoch;
+        assert!(matches!(
+            decode_source_record(0, &expected, &response, 0, b""),
+            Err(IaxError::Operation)
+        ));
+    }
 }
 
 #[test]

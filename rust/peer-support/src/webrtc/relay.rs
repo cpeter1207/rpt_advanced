@@ -8,7 +8,10 @@ use str0m::{
     net::{Protocol, Transmit as RtcTransmit},
 };
 use turn_client_proto::{
-    api::{CreatePermissionError, TurnConfig, TurnEvent, TurnPeerData, TurnPollRet, TurnRecvRet},
+    api::{
+        CreatePermissionError, SendError, TurnConfig, TurnEvent, TurnPeerData, TurnPollRet,
+        TurnRecvRet,
+    },
     prelude::TurnClientApi,
     stun::agent::Transmit,
     tcp::TurnClientTcp,
@@ -82,6 +85,33 @@ pub struct RelayDatagram {
     pub destination: SocketAddr,
     /// The unmodified ICE, DTLS or SRTP datagram.
     pub bytes: Vec<u8>,
+}
+
+impl RelayDatagram {
+    fn from_peer(
+        allocation: Option<SocketAddr>,
+        closing: bool,
+        transport: TransportType,
+        source: SocketAddr,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        if closing || transport != UDP || bytes.len() > PEER_DATAGRAM {
+            return None;
+        }
+        Some(Self {
+            source,
+            destination: allocation?,
+            bytes: bytes.to_vec(),
+        })
+    }
+}
+
+fn allocation_deadline(receipt: TurnPollRet) -> Result<Option<TurnTime>, RelayError> {
+    match receipt {
+        TurnPollRet::WaitUntil(at) => Ok(Some(at)),
+        TurnPollRet::Closed => Ok(None),
+        _ => Err(RelayError::Protocol),
+    }
 }
 
 /// One item from the relay's serial poll.
@@ -187,14 +217,13 @@ impl Relay {
         &self,
         packet: TurnPeerData<T>,
     ) -> Option<RelayDatagram> {
-        if self.closing || packet.transport != UDP || packet.data().len() > PEER_DATAGRAM {
-            return None;
-        }
-        Some(RelayDatagram {
-            source: packet.peer,
-            destination: self.allocated?,
-            bytes: packet.data().to_vec(),
-        })
+        RelayDatagram::from_peer(
+            self.allocated,
+            self.closing,
+            packet.transport,
+            packet.peer,
+            packet.data(),
+        )
     }
 
     /// Consume a bounded read from the exact connected server socket.
@@ -231,14 +260,10 @@ impl Relay {
             return Ok(RelayOutput::Closed);
         }
         let time = self.turn_time(now);
-        let deadline = match self.client.poll(time) {
-            TurnPollRet::WaitUntil(deadline) => deadline,
-            TurnPollRet::Closed => {
-                self.closed = true;
-                self.allocated = None;
-                return Ok(RelayOutput::Closed);
-            }
-            _ => return Err(RelayError::Protocol),
+        let Some(deadline) = allocation_deadline(self.client.poll(time))? else {
+            self.closed = true;
+            self.allocated = None;
+            return Ok(RelayOutput::Closed);
         };
         let event = self.client.poll_event();
         match event {
@@ -260,14 +285,27 @@ impl Relay {
         if let Some(packet) = self.client.poll_transmit(time) {
             return self.network(packet).map(RelayOutput::Network);
         }
-        let next = if event.is_some() || drained_peer {
-            Some(now)
-        } else {
-            deadline
-                .checked_duration_since(TurnTime::ZERO)
-                .and_then(|duration| self.start.checked_add(duration))
-        };
-        Ok(RelayOutput::WaitUntil(next))
+        Ok(RelayOutput::WaitUntil(self.next_poll(
+            now,
+            deadline,
+            event.is_some(),
+            drained_peer,
+        )))
+    }
+
+    fn next_poll(
+        &self,
+        now: Instant,
+        deadline: TurnTime,
+        drained_event: bool,
+        drained_peer: bool,
+    ) -> Option<Instant> {
+        if drained_event || drained_peer {
+            return Some(now);
+        }
+        deadline
+            .checked_duration_since(TurnTime::ZERO)
+            .and_then(|duration| self.start.checked_add(duration))
     }
 
     /// Route one str0m UDP datagram with this allocation as its source.
@@ -291,11 +329,18 @@ impl Relay {
                 Err(_) => Err(RelayError::Protocol),
             };
         }
-        match self
+        let receipt = self
             .client
-            .send_to(UDP, destination, &packet.contents[..], time)
-        {
-            Ok(Some(packet)) => self.network(packet.build()).map(RelaySend::Network),
+            .send_to(UDP, destination, &packet.contents[..], time);
+        self.sent(receipt.map(|packet| packet.map(|packet| packet.build())))
+    }
+
+    fn sent(
+        &self,
+        receipt: Result<Option<Transmit<Vec<u8>>>, SendError>,
+    ) -> Result<RelaySend, RelayError> {
+        match receipt {
+            Ok(Some(packet)) => self.network(packet).map(RelaySend::Network),
             Ok(None) => Ok(RelaySend::Queued),
             Err(_) => Err(RelayError::Protocol),
         }
@@ -311,6 +356,141 @@ impl Relay {
         if self.client.delete(time).is_err() {
             self.closed = true;
             self.allocated = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_allocation_delivers_only_live_peer_data_and_rejects_tcp_peer_lifecycle() {
+        let relay: SocketAddr = "127.0.0.1:49160".parse().unwrap();
+        let peer = "127.0.0.1:51000".parse().unwrap();
+        let bytes = b"queued fixture audio";
+        let current = RelayDatagram::from_peer(Some(relay), false, UDP, peer, bytes).unwrap();
+        assert_eq!((current.source, current.destination), (peer, relay));
+        assert_eq!(current.bytes, bytes);
+        assert!(RelayDatagram::from_peer(Some(relay), true, UDP, peer, bytes).is_none());
+        assert!(
+            RelayDatagram::from_peer(Some(relay), false, TransportType::Tcp, peer, bytes).is_none()
+        );
+        assert!(RelayDatagram::from_peer(None, false, UDP, peer, bytes).is_none());
+        assert_eq!(
+            allocation_deadline(TurnPollRet::TcpClose {
+                local_addr: relay,
+                remote_addr: peer
+            }),
+            Err(RelayError::Protocol)
+        );
+    }
+
+    #[test]
+    fn consumed_turn_receipts_repoll_immediately_and_queued_sends_stay_owned() {
+        let start = Instant::now();
+        let local = "127.0.0.1:51000".parse().unwrap();
+        let server = "127.0.0.1:3478".parse().unwrap();
+        let mut relay = Relay::new(
+            local,
+            server,
+            RelayTransport::Tcp,
+            "fixture",
+            "fixture",
+            start,
+        )
+        .unwrap();
+        let now = start + std::time::Duration::from_secs(1);
+        let deadline = start + std::time::Duration::from_secs(5);
+        let native_deadline = relay.turn_time(deadline);
+        for (event, peer, expected) in [
+            (false, false, deadline),
+            (true, false, now),
+            (false, true, now),
+            (true, true, now),
+        ] {
+            assert_eq!(
+                relay.next_poll(now, native_deadline, event, peer),
+                Some(expected)
+            );
+        }
+
+        assert!(matches!(relay.sent(Ok(None)), Ok(RelaySend::Queued)));
+        let refused = relay
+            .client
+            .send_to(UDP, local, b"fixture".as_slice(), TurnTime::ZERO)
+            .expect_err("a new client has no peer permission");
+        assert!(matches!(refused, SendError::NoPermission));
+        for failure in [refused, SendError::NoTcpSocket] {
+            assert!(matches!(
+                relay.sent(Err(failure)),
+                Err(RelayError::Protocol)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_allocations_report_the_transport_fault_and_close_without_another_request() {
+        let now = Instant::now();
+        let mut relay = Relay::new(
+            "127.0.0.1:51000".parse().unwrap(),
+            "127.0.0.1:3478".parse().unwrap(),
+            RelayTransport::Udp,
+            "fixture",
+            "fixture",
+            now,
+        )
+        .unwrap();
+        assert!(matches!(relay.poll(now), Ok(RelayOutput::Network(_))));
+        // This is the pinned TURN client's public notification for a lost underlying transport.
+        // It queues the allocation failure event before reporting permanent closure.
+        relay.client.protocol_error();
+        assert!(matches!(relay.poll(now), Err(RelayError::Allocation)));
+        assert!(matches!(relay.poll(now), Ok(RelayOutput::Closed)));
+        relay.close(now);
+        assert!(matches!(relay.poll(now), Ok(RelayOutput::Closed)));
+    }
+
+    #[test]
+    fn prepared_turn_requests_belong_to_their_exact_transport_and_socket_pair() {
+        let now = Instant::now();
+        let local: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        let server: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let open = |local, server, transport| {
+            Relay::new(local, server, transport, "fixture", "fixture", now).unwrap()
+        };
+        let selected = open(local, server, RelayTransport::Udp);
+        for (transport, source, destination, matches) in [
+            (RelayTransport::Udp, local, server, true),
+            (RelayTransport::Tcp, local, server, false),
+            (
+                RelayTransport::Udp,
+                "127.0.0.1:51001".parse().unwrap(),
+                server,
+                false,
+            ),
+            (
+                RelayTransport::Udp,
+                local,
+                "127.0.0.1:3479".parse().unwrap(),
+                false,
+            ),
+        ] {
+            let mut candidate = open(source, destination, transport);
+            let time = candidate.turn_time(now);
+            let _ = candidate.client.poll(time);
+            let request = candidate
+                .client
+                .poll_transmit(time)
+                .expect("initial Allocate request");
+            let bytes = request.data.as_ref().to_vec();
+            assert!(!bytes.is_empty());
+            let result = selected.network(request);
+            if matches {
+                assert_eq!(result.unwrap(), bytes);
+            } else {
+                assert_eq!(result.unwrap_err(), RelayError::Route);
+            }
         }
     }
 }

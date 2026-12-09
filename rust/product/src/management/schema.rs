@@ -403,31 +403,9 @@ fn ice_generation() -> Value {
         "description":"Canonical nonzero unsigned 64-bit ICE generation."})
 }
 
-fn webrtc_request(target: Target) -> Value {
-    let offer = json!({"type":"string","minLength":1,"writeOnly":true,
-        "description":"Session description in SDP. The decoded size may not exceed 64 KiB."});
-    let generation = ice_generation();
-    match target {
-        Target::WebRtcSessions => json!({
-            "type":"object",
-            "properties":{"direction":{"enum":["receive_only","transceive"]},"offer":offer},
-            "required":["direction","offer"],"additionalProperties":false
-        }),
-        Target::WebRtcSession => json!({"oneOf":[
-            {"type":"object","properties":{"action":{"const":"renew"},"ice_generation":generation},
-                "required":["action","ice_generation"],"additionalProperties":false},
-            {"type":"object","properties":{"action":{"const":"restart"},"ice_generation":generation,"offer":offer},
-                "required":["action","ice_generation","offer"],"additionalProperties":false}
-        ]}),
-        Target::WebRtcCandidates => json!({
-            "type":"object","properties":{
-                "ice_generation":generation,"sequence":{"type":"integer","minimum":0},
-                "candidate":{"type":["string","null"],"minLength":1,"writeOnly":true,
-                    "description":"ICE candidate up to 4 KiB decoded, or null for end-of-candidates."}
-            },"required":["ice_generation","sequence","candidate"],"additionalProperties":false
-        }),
-        _ => unreachable!("signaling request target"),
-    }
+fn sdp_offer() -> Value {
+    json!({"type":"string","minLength":1,"writeOnly":true,
+        "description":"Session description in SDP. The decoded size may not exceed 64 KiB."})
 }
 
 pub(super) fn name(route: &Route, create: bool) -> String {
@@ -545,7 +523,7 @@ pub(super) fn response_document(route: &Route) -> Value {
         return s;
     }
     let link = json!({"type":"object","properties":{"href":{"type":"string"},"templated":{"type":"boolean"}},"required":["href"]});
-    let links = json!({"type":"object","properties":{"self":link,"profile":link,"item":{"type":"array","items":link},"curies":{"type":"array","items":link}},"required":["self","profile","curies"]});
+    let mut links = json!({"type":"object","properties":{"self":link,"profile":link,"item":{"type":"array","items":link},"curies":{"type":"array","items":link}},"required":["self","profile","curies"]});
     let text = json!({"type":"string"});
     let id = json!({"type":"string","format":"uuid"});
     if matches!(
@@ -562,35 +540,39 @@ pub(super) fn response_document(route: &Route) -> Value {
         s["required"] = json!(["_links", "etag"]);
         return s;
     }
-    if route.target.is_webrtc() {
-        let mut properties = json!({"_links":links});
-        properties["_links"]["properties"]["up"] = link.clone();
-        match route.target {
-            Target::WebRtcSessions => s["required"] = json!(["_links"]),
-            Target::WebRtcSession => {
-                properties["_links"]["properties"]["rpt:webrtc-candidates"] = link.clone();
-                properties["_links"]["properties"]["rpt:close"] = link;
-                properties["session_id"] = id.clone();
-                properties["port_id"] = id;
-                properties["phase"] = json!({"enum":["pending","active","closed"]});
-                properties["ice_generation"] = ice_generation();
-                properties["answer"] = json!({"type":"string","description":"SDP answer when ready. Available only to the owning browser."});
-                s["required"] =
-                    json!(["_links", "session_id", "port_id", "phase", "ice_generation"]);
-            }
-            Target::WebRtcCandidates => {
-                properties["ice_generation"] = ice_generation();
-                properties["candidates"] = json!({"type":"array","items":{
-                    "type":"object","properties":{
-                        "sequence":{"type":"integer","minimum":0},
-                        "candidate":{"type":["string","null"],"description":"Local trickled ICE candidate, or null for end-of-candidates."}
-                    },"required":["sequence","candidate"],"additionalProperties":false
-                }});
-                s["required"] = json!(["_links", "ice_generation", "candidates"]);
-            }
-            _ => unreachable!("signaling response target"),
+    let signaling_required = match route.target {
+        Target::WebRtcSessions => Some(json!(["_links"])),
+        Target::WebRtcSession => {
+            links["properties"]["rpt:webrtc-candidates"] = link.clone();
+            links["properties"]["rpt:close"] = link.clone();
+            s["properties"] = json!({
+                "session_id":id,"port_id":id,"phase":{"enum":["pending","active","closed"]},
+                "ice_generation":ice_generation(),
+                "answer":{"type":"string","description":"SDP answer when ready. Available only to the owning browser."}
+            });
+            Some(json!([
+                "_links",
+                "session_id",
+                "port_id",
+                "phase",
+                "ice_generation"
+            ]))
         }
-        s["properties"] = properties;
+        Target::WebRtcCandidates => {
+            s["properties"] = json!({"ice_generation":ice_generation(),"candidates":{"type":"array","items":{
+                "type":"object","properties":{
+                    "sequence":{"type":"integer","minimum":0},
+                    "candidate":{"type":["string","null"],"description":"Local trickled ICE candidate, or null for end-of-candidates."}
+                },"required":["sequence","candidate"],"additionalProperties":false
+            }}});
+            Some(json!(["_links", "ice_generation", "candidates"]))
+        }
+        _ => None,
+    };
+    if let Some(required) = signaling_required {
+        links["properties"]["up"] = link;
+        s["properties"]["_links"] = links;
+        s["required"] = required;
         s["additionalProperties"] = json!(false);
         return s;
     }
@@ -628,11 +610,11 @@ pub(super) fn response_document(route: &Route) -> Value {
                     }
                     if route.view == Some(View::Effective) && kind == Kind::Limits {
                         for key in ["modes", "rx_ranges_mhz"] {
-                            if let Some(constraints) =
-                                props.get_mut(key).and_then(Value::as_object_mut)
-                            {
-                                constraints.remove("minItems");
-                            }
+                            props
+                                .get_mut(key)
+                                .and_then(Value::as_object_mut)
+                                .expect("compiled radio limit array")
+                                .remove("minItems");
                         }
                     }
                     props.remove("credentials");
@@ -658,12 +640,11 @@ pub(super) fn response_document(route: &Route) -> Value {
                             "description":"Effective IANA timezones keyed by JSON pointer to each calendar expression."
                         });
                     }
-                    if let Some(fields) = cfg.get("properties").and_then(Value::as_object) {
-                        properties
-                            .as_object_mut()
-                            .expect("fields")
-                            .extend(fields.clone());
-                    }
+                    let event_fields = cfg["properties"].as_object_mut().expect("event properties");
+                    properties
+                        .as_object_mut()
+                        .expect("fields")
+                        .extend(std::mem::take(event_fields));
                 } else {
                     properties[if route.view == Some(View::Effective) {
                         "effective"
@@ -883,7 +864,27 @@ pub(super) fn response_document(route: &Route) -> Value {
 /// Rooted schema with only transitively used reusable definitions.
 pub(super) fn document(route: &Route, create: bool) -> Value {
     let mut schema = match route.target {
-        target if target.is_webrtc() => webrtc_request(target),
+        Target::WebRtcSessions => json!({
+            "type":"object",
+            "properties":{"direction":{"enum":["receive_only","transceive"]},"offer":sdp_offer()},
+            "required":["direction","offer"],"additionalProperties":false
+        }),
+        Target::WebRtcSession => {
+            let generation = ice_generation();
+            json!({"oneOf":[
+            {"type":"object","properties":{"action":{"const":"renew"},"ice_generation":generation},
+                "required":["action","ice_generation"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"const":"restart"},"ice_generation":generation,"offer":sdp_offer()},
+                "required":["action","ice_generation","offer"],"additionalProperties":false}
+            ]})
+        }
+        Target::WebRtcCandidates => json!({
+            "type":"object","properties":{
+                "ice_generation":ice_generation(),"sequence":{"type":"integer","minimum":0},
+                "candidate":{"type":["string","null"],"minLength":1,"writeOnly":true,
+                    "description":"ICE candidate up to 4 KiB decoded, or null for end-of-candidates."}
+            },"required":["ice_generation","sequence","candidate"],"additionalProperties":false
+        }),
         target if target.is_access() => {
             let mut schema = object(access_properties(target, false));
             match target {
@@ -940,20 +941,15 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
         Target::Credentials(k) => {
             let mut properties = json!({});
             for (path, _) in super::authoring::secrets(k) {
-                let tokens = path
-                    .trim_start_matches("/configuration/")
-                    .split('/')
-                    .collect::<Vec<_>>();
+                let field = path.trim_start_matches("/configuration/");
                 let private = json!({"type":"string","writeOnly":true});
-                match tokens.as_slice() {
-                    [key] => properties[*key] = private,
-                    [parent, key] => {
-                        if properties.get(*parent).is_none() {
-                            properties[*parent] = object(json!({}));
-                        }
-                        properties[*parent]["properties"][*key] = private;
+                if let Some((parent, key)) = field.split_once('/') {
+                    if properties.get(parent).is_none() {
+                        properties[parent] = object(json!({}));
                     }
-                    _ => unreachable!("documented credential paths"),
+                    properties[parent]["properties"][key] = private;
+                } else {
+                    properties[field] = private;
                 }
             }
             object(json!({"configuration":object(properties)}))
@@ -962,22 +958,19 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
     };
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!(name(route, create));
-    if (route.methods.contains(&"PUT") || route.target == Target::SpeechVoices)
-        && route.view != Some(View::Effective)
-        && !matches!(route.target,Target::Member(Kind::Event)|Target::Collection(Kind::Event) if create)
-        && schema["properties"].get("configuration").is_some()
-    {
-        schema["required"] = json!(["configuration"]);
-    }
-    if matches!(route.target, Target::RadioPreview(_)) {
-        schema["required"] = json!(["base_etag", "configuration"]);
-    }
+    let has_configuration = schema["properties"].get("configuration").is_some();
     if create && schema["properties"].get("key").is_some() {
-        schema["required"] = if schema["properties"].get("configuration").is_some() {
+        schema["required"] = if has_configuration {
             json!(["key", "configuration"])
         } else {
             json!(["key"])
         };
+    } else if matches!(route.target, Target::RadioPreview(_)) {
+        schema["required"] = json!(["base_etag", "configuration"]);
+    } else if has_configuration
+        && (route.methods.contains(&"PUT") || route.target == Target::SpeechVoices)
+    {
+        schema["required"] = json!(["configuration"]);
     }
     let mut defs = serde_json::Map::new();
     dependencies(&schema, &mut defs);
@@ -1172,6 +1165,26 @@ mod tests {
     }
 
     #[test]
+    fn schema_dependencies_collect_known_definitions_and_ignore_unknown_references() {
+        let schema = json!({"anyOf":[
+            {"$ref":"#/$defs/replacementGroupKeys"},
+            {"items":{"$ref":"#/$defs/replacementGroupKeys/items"}},
+            {"$ref":"#/$defs/test-definition-not-in-the-catalog"},
+            {"$ref":"#/properties/embedded"},
+            {"$ref":true}
+        ]});
+        let mut collected = serde_json::Map::new();
+        dependencies(&schema, &mut collected);
+        assert_eq!(
+            collected.get("replacementGroupKeys"),
+            definitions().get("replacementGroupKeys")
+        );
+        assert!(collected.contains_key("replacementGroupKeys"));
+        assert!(!collected.contains_key("test-definition-not-in-the-catalog"));
+        assert!(!collected.contains_key("embedded"));
+    }
+
+    #[test]
     fn every_advertised_schema_has_resolvable_references() {
         let routes =
             rpt_advanced_core::management::routes::inventory_with_voice(true, true, true, true);
@@ -1197,6 +1210,49 @@ mod tests {
             );
             assert_reference_closure(&schema, &schema);
         }
+    }
+
+    #[test]
+    fn signaling_discovery_describes_collection_member_and_candidate_fields() {
+        let routes =
+            rpt_advanced_core::management::routes::inventory_with_voice(true, true, true, true);
+        let collection = &routes["/webrtc/ports/{port}/sessions/"];
+        let member = &routes["/webrtc/ports/{port}/sessions/{boot}/{session}/"];
+        let candidates = &routes["/webrtc/ports/{port}/sessions/{boot}/{session}/candidates/"];
+
+        assert_eq!(
+            document(collection, true)["required"],
+            json!(["direction", "offer"])
+        );
+        let update = document(member, false);
+        assert_eq!(
+            update["oneOf"][0]["required"],
+            json!(["action", "ice_generation"])
+        );
+        assert_eq!(
+            update["oneOf"][1]["required"],
+            json!(["action", "ice_generation", "offer"])
+        );
+        assert_eq!(
+            document(candidates, true)["required"],
+            json!(["ice_generation", "sequence", "candidate"])
+        );
+
+        assert_eq!(response_document(collection)["required"], json!(["_links"]));
+        let session = response_document(member);
+        let relations = &session["properties"]["_links"]["properties"];
+        for relation in ["up", "rpt:webrtc-candidates", "rpt:close"] {
+            assert_eq!(relations[relation]["required"], json!(["href"]));
+        }
+        let page = response_document(candidates);
+        assert_eq!(
+            page["properties"]["candidates"]["items"]["required"],
+            json!(["sequence", "candidate"])
+        );
+        assert_eq!(
+            page["properties"]["ice_generation"],
+            session["properties"]["ice_generation"]
+        );
     }
 
     #[test]
@@ -1230,6 +1286,51 @@ mod tests {
     }
 
     #[test]
+    fn collection_request_schemas_distinguish_creation_from_membership_replacement() {
+        let routes = rpt_advanced_core::management::routes::inventory();
+        let events = &routes["/configuration/site/schedule/events/"];
+        let event = document(events, true);
+        assert_eq!(event["required"], json!(["key"]));
+        assert!(event["properties"].get("start").is_some());
+        assert!(event["properties"].get("configuration").is_none());
+
+        let membership = document(events, false);
+        assert_eq!(membership["required"], json!(["configuration"]));
+        assert_eq!(
+            membership["properties"]["configuration"]["required"],
+            json!(["members"])
+        );
+
+        let macros = document(&routes["/configuration/site/command/macros/"], true);
+        assert_eq!(macros["required"], json!(["key", "configuration"]));
+        let effective = document(&routes["/effective/site/command/macros/"], false);
+        assert!(effective.get("required").is_none());
+    }
+
+    #[test]
+    fn authored_and_effective_radio_limits_advertise_their_array_bounds() {
+        let routes = rpt_advanced_core::management::routes::inventory();
+        for scope in ["site", "ports/{port}"] {
+            let authored = response_document(&routes[&format!("/configuration/{scope}/limits/")]);
+            let effective = response_document(&routes[&format!("/effective/{scope}/limits/")]);
+            for field in ["modes", "rx_ranges_mhz"] {
+                let mut expected =
+                    authored["properties"]["configuration"]["properties"][field].clone();
+                assert_eq!(expected["type"], "array", "{scope}/{field}");
+                assert_eq!(
+                    expected.as_object_mut().unwrap().remove("minItems"),
+                    Some(json!(1)),
+                    "{scope}/{field}"
+                );
+                assert_eq!(
+                    effective["properties"]["effective"]["properties"][field], expected,
+                    "{scope}/{field}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn json_patch_schema_requires_the_exact_operands_for_each_operation() {
         let schema = patch();
         assert_eq!(schema["maxItems"], 512);
@@ -1254,6 +1355,24 @@ mod tests {
             assert_eq!(properties["path"]["pattern"], "^(|/.*)$");
             if operand == Some("from") {
                 assert_eq!(properties["from"], properties["path"]);
+            }
+        }
+    }
+
+    #[test]
+    fn credential_schemas_preserve_each_write_only_field_path() {
+        for route in rpt_advanced_core::management::routes::inventory().values() {
+            let Target::Credentials(kind) = route.target else {
+                continue;
+            };
+            let schema = document(route, false);
+            for (path, _) in super::super::authoring::secrets(kind) {
+                let pointer = path.replace('/', "/properties/");
+                assert_eq!(
+                    schema.pointer(&pointer),
+                    Some(&json!({"type":"string","writeOnly":true})),
+                    "{path}"
+                );
             }
         }
     }

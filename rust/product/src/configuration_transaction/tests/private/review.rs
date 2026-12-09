@@ -261,11 +261,14 @@ fn first_account_save_counts_the_public_graph_and_both_encrypted_records() {
             )
         };
         let overlong = "x".repeat(1500);
+        // A 1,402-byte JSON string grows past the cap when sealed.
+        let exceeds_envelope_limit = "x".repeat(1400);
         for (paths, bytes, password) in [
             (2, LIMITS.max_file_bytes, "fixture"),
             (3, LIMITS.max_file_bytes, "fixture"),
             (4, LIMITS.max_file_bytes, "fixture"),
             (5, 1500, overlong.as_str()),
+            (5, 1500, exceeds_envelope_limit.as_str()),
         ] {
             let bounded = Transaction::new(&guard, limits(paths, bytes)).with_write_key(&key);
             assert_eq!(
@@ -274,6 +277,7 @@ fn first_account_save_counts_the_public_graph_and_both_encrypted_records() {
             );
             assert_eq!(tx.inspect().unwrap().digest, original.digest);
             assert_eq!(digest(&tx.inventory().unwrap()), working);
+            assert_eq!(fs::read_dir(fixture.0.join("private")).unwrap().count(), 0);
         }
         let fits = Transaction::new(&guard, limits(5, LIMITS.max_file_bytes)).with_write_key(&key);
         save(&fits, "fixture").unwrap();
