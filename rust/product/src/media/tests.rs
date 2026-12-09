@@ -442,22 +442,13 @@ impl NativeMediaPreparer {
                 ffmpeg,
                 piper,
                 timeout_ms,
-                (ast_replace_sigchld, ast_unreplace_sigchld),
+                (no_reaper, no_reaper),
             )
         }
     }
 }
 
-static ACQUIRED: AtomicUsize = AtomicUsize::new(0);
-static RELEASED: AtomicUsize = AtomicUsize::new(0);
-#[unsafe(no_mangle)]
-extern "C" fn ast_replace_sigchld() {
-    ACQUIRED.fetch_add(1, Ordering::Relaxed);
-}
-#[unsafe(no_mangle)]
-extern "C" fn ast_unreplace_sigchld() {
-    RELEASED.fetch_add(1, Ordering::Relaxed);
-}
+extern "C" fn no_reaper() {}
 
 #[test]
 fn offline_media_resampling_preserves_peaks_without_clipping() {
@@ -528,7 +519,7 @@ fn incompatible_media_tables_are_rejected_before_context_creation() {
             path,
             path,
             1,
-            (ast_replace_sigchld, ast_unreplace_sigchld),
+            (no_reaper, no_reaper),
         )
     };
     let prefix = [8_u32, ffi::RPTADV_MEDIA_ABI_VERSION];
@@ -646,7 +637,7 @@ fn second_provider_creation_failure_destroys_only_the_first_owned_context() {
                 Path::new("file-only"),
                 Path::new("speech-only"),
                 1,
-                (ast_replace_sigchld, ast_unreplace_sigchld),
+                (no_reaper, no_reaper),
             )
         },
         Err(MediaError::Io)
@@ -1110,6 +1101,15 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
 
 #[test]
 fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
+    static ACQUIRED: AtomicUsize = AtomicUsize::new(0);
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn acquire_reaper() {
+        ACQUIRED.fetch_add(1, Ordering::Relaxed);
+    }
+    extern "C" fn release_reaper() {
+        RELEASED.fetch_add(1, Ordering::Relaxed);
+    }
+
     let directory =
         std::env::temp_dir().join(format!("rptadv-native-media-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
@@ -1119,8 +1119,18 @@ fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
         wave.extend_from_slice(&1000_i16.to_le_bytes());
     }
     fs::write(&path, wave).unwrap();
-    let adapter =
-        NativeMediaPreparer::new(Path::new("ffmpeg"), Path::new("missing-piper"), 30000).unwrap();
+    // SAFETY: the linked descriptors and these callbacks outlive the adapter.
+    let adapter = unsafe {
+        NativeMediaPreparer::from_descriptors(
+            rptadv_file_adapter_descriptor().cast(),
+            rptadv_speech_adapter_descriptor().cast(),
+            Path::new("ffmpeg"),
+            Path::new("missing-piper"),
+            30000,
+            (acquire_reaper, release_reaper),
+        )
+    }
+    .unwrap();
     let token = Cancellation::default();
     let audio = adapter
         .file(&FileRequest {
@@ -1215,8 +1225,6 @@ fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
         runtime::{NativeMediaPreparer as _, RuntimeError},
     };
     use serde_json::json;
-    unsafe extern "C" fn no_reaper() {}
-    // Use isolated callbacks so this case does not change the legacy reaper counters.
     let open = |decoder: &Path| {
         // SAFETY: the linked descriptors and this test's reaper code outlive the adapter.
         unsafe {
