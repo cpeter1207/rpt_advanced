@@ -304,6 +304,51 @@ mod tests {
     };
 
     #[test]
+    fn standalone_hamlib_ptt_cannot_share_serial_endpoint() {
+        use crate::{capture::Fixture, station_fixture::SECOND};
+        use serde_json::json;
+
+        let path = "/dev/serial/by-id/shared";
+        let fixture = Fixture::new(
+            &[(PORT, "first"), (SECOND, "second")],
+            &[
+                (
+                    PORT,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"serial":{"device":path}}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::TxSignaling,
+                    "",
+                    json!({"ptt":{"source":"serial","pin":["RTS"]}}),
+                ),
+                (
+                    SECOND,
+                    ResourceKind::Control,
+                    "",
+                    json!({
+                        "enabled":false,
+                        "backend":"hamlib",
+                        "hamlib":{"model":"RIG_MODEL_DUMMY","options":{"ptt_pathname":path}}
+                    }),
+                ),
+                (
+                    SECOND,
+                    ResourceKind::TxSignaling,
+                    "",
+                    json!({"ptt":{"source":"hamlib"}}),
+                ),
+            ],
+        );
+        let error = fixture.candidate().resolve_radio_profiles().unwrap_err();
+        assert_eq!(error.resource.id, SECOND.parse().unwrap());
+        assert_eq!(error.conflicting.unwrap().id, PORT.parse().unwrap());
+        assert_eq!(error.field, "hamlib_device");
+    }
+
+    #[test]
     fn incomplete_typed_signal_bindings_cannot_claim_a_connector_or_drive_an_encoder() {
         let config = configuration(&[(PORT, "radio")], &[]);
         let id = PORT.parse().unwrap();

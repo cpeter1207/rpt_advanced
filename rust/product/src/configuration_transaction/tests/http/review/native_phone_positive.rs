@@ -8,6 +8,8 @@ use super::{
 use rpt_advanced_core::link::PhoneCallId;
 use std::net::{SocketAddr, UdpSocket};
 
+const ACCOUNT_SOCKET: &str = "acct.sock";
+
 fn check_phone_account_rollback(
     owners: &Owners,
     table: &crate::abi::rptadv_host_services_v11,
@@ -1000,7 +1002,7 @@ pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
         return exercise_positive_phone(scenario, None);
     }
     let listener =
-        std::os::unix::net::UnixListener::bind(scenario.fixture.0.join("accounts.sock")).unwrap();
+        std::os::unix::net::UnixListener::bind(scenario.fixture.0.join(ACCOUNT_SOCKET)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = AtomicBool::new(false);
     let suspend = AtomicBool::new(false);
@@ -1053,7 +1055,7 @@ fn exercise_positive_phone(scenario: &Scenario<'_>, suspend: Option<&AtomicBool>
     let (mut document, address) = provisioning_with_browser(scenario, suspend.is_some());
     if unowned_mailbox || suspend.is_some() {
         document["access"] = json!({
-            "account_socket": scenario.fixture.0.join("accounts.sock"),
+            "account_socket": scenario.fixture.0.join(ACCOUNT_SOCKET),
             "issuer": "https://fixture.local/realms/test"
         });
     }

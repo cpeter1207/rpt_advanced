@@ -1719,8 +1719,13 @@ fn mapped_inputs_keep_distinct_ingress_and_redact_the_collected_symbols() {
                     .is_none()
             );
         }
+        assert!(
+            links
+                .legacy_peer_boundary(node, now_ms, reply.clone())
+                .is_none()
+        );
         let Some(DigitOutcome::Mapped(input)) = links.peer_digit(node, '#', now_ms, reply) else {
-            panic!("collected peer command");
+            panic!("the mapped peer command survives a legacy timer boundary");
         };
         assert!(!input.local_receiver());
         input

@@ -441,6 +441,29 @@ mod tests {
     }
 
     #[test]
+    fn default_dsp_decoder_frequency_does_not_claim_a_tone_list_author() {
+        let port = Scope::Port(LOCAL.parse().unwrap());
+        let prepared = prepare(
+            &[(LOCAL, "1000", json!({}))],
+            &[(
+                LOCAL,
+                Kind::RxSignaling,
+                "",
+                json!({"ctcss":{"enabled":true,"source":"dsp"}}),
+            )],
+        );
+        let origins = &prepared.public.sources[&(port, Kind::RxSignaling, None)];
+        assert!(matches!(
+            origins.get("/ctcss/frequency_hz"),
+            Some(Origin::BuiltIn)
+        ));
+        assert!(matches!(
+            origins.get("/ctcss/tones_hz"),
+            Some(Origin::BuiltIn)
+        ));
+    }
+
+    #[test]
     fn parallel_ptt_credits_inherited_wiring_and_a_port_override() {
         let station = &[(LOCAL, "1000", json!({}))];
         let site = Scope::Site(SITE.parse().unwrap());

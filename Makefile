@@ -176,7 +176,7 @@ rust-coverage: | build
 		export LIBRARY_PATH="$$CARGO_TARGET_DIR/release:$$LIBRARY_PATH"; \
 		export LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH"; \
 		integration_status=0; \
-		$(CARGO) test --locked --release --workspace --all-targets || integration_status=$$?; \
+		$(CARGO) test --locked --release --workspace --all-targets --no-fail-fast || integration_status=$$?; \
 		$(CARGO) test --locked --release -p rptadv-peer-support --lib \
 			webrtc::opus::tests::released_opus_negotiates_and_exports_frames_and_provenance \
 			-- --ignored --exact || integration_status=$$?; \

@@ -37,6 +37,7 @@ CASES = (
     "standalone-managed-phone-login-timers",
     "standalone-managed-phone-login-barge",
     "standalone-managed-phone-mix-minus",
+    "native-private-authorized",
     "native-private-mailbox-access",
     "native-private-mailbox-suspended",
     "native-private-unowned-mailbox",

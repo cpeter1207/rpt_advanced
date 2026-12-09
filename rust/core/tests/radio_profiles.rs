@@ -1720,6 +1720,13 @@ fn hamlib_controls_keep_data_lossless_and_limits_use_integral_hz_and_milliwatts(
             assert_eq!(r.hamlib_options.get("custom").unwrap(), " \"raw\" ");
             assert!(!r.hamlib_options.contains_key("retry"));
             assert_eq!(r.hamlib_options.get("next").unwrap(), "a;b#c");
+            let diagnostic = format!("{r:?}");
+            assert!(diagnostic.contains(&format!(
+                "transport_option_count: {}",
+                r.hamlib_options.len()
+            )));
+            assert!(!diagnostic.contains(r.hamlib_options["rig_pathname"].trim()));
+            assert!(!diagnostic.contains("raw"));
             for (resource, field) in [(4, "options"), (4, "model"), (7, "high_w")] {
                 assert!(
                     profiles
@@ -2809,6 +2816,52 @@ fn active_tone_maps_keep_both_compatible_inherited_arrays_and_independent_siblin
             assert_eq!(signals.tx.ctcss.tones.ordered, [1230, 1273]);
             assert_eq!(signals.tx.ctcss.level_dbfs, -28.0);
             assert!(p.warnings().iter().any(|w| w.resource.id == id(5)));
+        },
+    );
+}
+
+#[test]
+fn external_decoder_without_compatible_encoder_map_uses_default_tone_pair() {
+    use rpt_advanced_core::config::resources::{ResourceWarning, profiles::radio::SignalSource};
+
+    with_port(
+        &[
+            (
+                true,
+                Kind::Interface,
+                Some(json!({"gpio":{"wiring_profile":"sphusb"}})),
+            ),
+            (
+                true,
+                Kind::RxSignaling,
+                Some(json!({
+                    "ctcss":{
+                        "enabled":true,
+                        "source":"radio_interface_gpio",
+                        "pin":[2],
+                        "frequency_hz":123,
+                        "tones_hz":[100,103.5]
+                    }
+                })),
+            ),
+            (
+                true,
+                Kind::TxSignaling,
+                Some(json!({"ctcss":{"enabled":true}})),
+            ),
+        ],
+        |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let signals = &profiles.port(id(2)).unwrap().signals;
+            assert!(signals.rx.ctcss.enabled && signals.tx.ctcss.enabled);
+            assert_eq!(signals.rx.ctcss.binding.source, SignalSource::SoundChipGpio);
+            assert_eq!(signals.rx.ctcss.tones.frequency, 1230);
+            assert_eq!(signals.rx.ctcss.tones.ordered, [1000]);
+            assert_eq!(signals.tx.ctcss.tones.ordered, [1000]);
+            assert!(profiles.warnings().iter().any(|warning| {
+                warning.resource.id == id(4)
+                    && warning.warning == ResourceWarning::InvalidValue("tones_hz")
+            }));
         },
     );
 }

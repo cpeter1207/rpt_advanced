@@ -4197,6 +4197,27 @@ fn half_duplex_link_audio_during_local_receive_does_not_advance_transmit_hang() 
 }
 
 #[test]
+fn disabled_transmitter_suppresses_link_audio_ptt_and_ctcss() {
+    let (mut node, _) = NodeController::new(
+        ControllerSettings {
+            transmit_disabled: true,
+            ctcss_encode_on_input: false,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+
+    let mut output = [0.0; 4];
+    assert!(!node.process_audio(false, true, &[0.25; 4], &mut output));
+    assert_eq!(output, [0.0; 4]);
+    assert!(node.transmit_policy_status().inhibited);
+    assert!(!node.ctcss_enabled());
+}
+
+#[test]
 fn activity_scoped_ctcss_tracks_receive_and_its_own_hangtime() {
     let (mut node, _) = NodeController::new(
         ControllerSettings {

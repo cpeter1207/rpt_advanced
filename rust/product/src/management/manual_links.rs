@@ -5,7 +5,7 @@ use rpt_advanced_core::{
     config::resources::candidate::ResourceId,
     link::{Mode, PeerIdentity},
 };
-use rptadv_peer_support::working_files::immutable::artifact_sha256;
+use rptadv_peer_support::working_files::immutable::{InstallError, artifact_sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -99,6 +99,13 @@ fn write(targets: &ManualLinks) -> Result<Vec<u8>, Fault> {
     serde_json::to_vec(&Record { version: 1, ports }).map_err(|_| Fault::Invalid)
 }
 
+fn write_fault(error: InstallError) -> Fault {
+    match Fault::from(error) {
+        Fault::TooLarge => Fault::Storage,
+        fault => fault,
+    }
+}
+
 impl ManagedStore {
     /// Read previously accepted manual link intent without opening any transport.
     pub(crate) fn read_manual_links(&self) -> Result<ManualLinks, Fault> {
@@ -129,16 +136,23 @@ impl ManagedStore {
                 &bytes,
                 limit,
             )
-            .map_err(|error| match Fault::from(error) {
-                Fault::TooLarge => Fault::Storage,
-                fault => fault,
-            })
+            .map_err(write_fault)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_link_write_preserves_conflict_and_uncertain_durability() {
+        assert_eq!(write_fault(InstallError::Limits), Fault::Storage);
+        assert_eq!(write_fault(InstallError::Conflict), Fault::Conflict);
+        assert_eq!(
+            write_fault(InstallError::DurabilityUnknown),
+            Fault::DurabilityUnknown,
+        );
+    }
 
     #[test]
     fn link_intent_round_trips_all_manual_modes_and_rejects_ambiguous_data() {

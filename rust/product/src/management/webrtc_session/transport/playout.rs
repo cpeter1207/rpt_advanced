@@ -425,6 +425,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_partial_frame_cannot_complete_with_fresh_contiguous_source() {
+        const HALF: usize = FRAMES / 2;
+        let (mut station, _browser, mid) = connected_audio().await;
+        let track = (mid, station.opus_payload(mid).unwrap());
+        let (mut playout, observation) = test_playout(&test_provider());
+        let clock = Arc::new(SourceClock::new(Instant::now()));
+        clock.restart();
+        let (mut source, egress) = LinkAudioQueue::new(FRAMES, 2).unwrap().into_endpoints();
+        let mut endpoint = Endpoint::for_playout_test(clock.clone(), egress);
+        let span = |source_start| AudioSpan {
+            stream: clock.stream(),
+            generation: 4,
+            burst: 1,
+            source_start,
+            born_ns: Some(clock.now_ns()),
+        };
+        let previous = span(96_000);
+        assert_eq!(source.write(previous, &[0.2; HALF]), 0);
+        let sequence = playout.sequence;
+        playout.send(&mut endpoint, &mut station, track).unwrap();
+        assert_eq!(playout.basis, Some(previous));
+        assert_eq!(playout.used, HALF);
+        assert_eq!(playout.sequence, sequence);
+
+        tokio::time::sleep(Duration::from_nanos(EXPIRY_NS)).await;
+
+        // Source resumes on the same stream with no coordinate gap. The old
+        // half-frame must still expire before these new samples are appended.
+        let fresh = span(previous.source_start + HALF as u64);
+        assert_eq!(source.write(fresh, &[0.3; HALF]), 0);
+        playout.send(&mut endpoint, &mut station, track).unwrap();
+        assert_eq!(playout.basis, Some(fresh));
+        assert_eq!(playout.used, HALF);
+        assert_eq!(playout.sequence, sequence);
+        assert!(observation.lock().unwrap().anchor.is_none());
+
+        let rest = span(fresh.source_start + HALF as u64);
+        assert_eq!(source.write(rest, &[0.4; HALF]), 0);
+        playout.send(&mut endpoint, &mut station, track).unwrap();
+        assert_eq!(playout.sequence, sequence + 1);
+        assert!(playout.basis.is_none());
+        let reference = observation.lock().unwrap().anchor.clone().unwrap();
+        assert_eq!(reference.source_generation.0, fresh.stream);
+        assert_eq!(reference.source_sample.0, fresh.source_start);
+    }
+
+    #[tokio::test]
     async fn source_restart_during_frame_assembly_discards_the_old_partial_span() {
         let (mut station, _browser, mid) = connected_audio().await;
         let track = (mid, station.opus_payload(mid).unwrap());
@@ -929,6 +976,54 @@ const rptadv_codec_descriptor_v1_table *rptadv_codec_descriptor_v1(void) {
             decoder.inspect(&packet.payload).unwrap().frames,
             PACKET_FRAMES
         );
+    }
+
+    #[tokio::test]
+    async fn packet_discards_a_retained_run_from_a_different_source_stream() {
+        const HALF: usize = FRAMES / 2;
+        let (mut station, _browser, mid) = connected_audio().await;
+        let track = (mid, station.opus_payload(mid).unwrap());
+        let (mut playout, observation) = test_playout(&test_provider());
+        let clock = Arc::new(SourceClock::new(Instant::now()));
+        let (mut source, egress) = LinkAudioQueue::new(FRAMES, 2).unwrap().into_endpoints();
+        let mut endpoint = Endpoint::for_playout_test(Arc::clone(&clock), egress);
+        let first_span = |frames| {
+            clock.restart();
+            // Map the reopened source clock without leaving a sample gap.
+            clock.advance(0);
+            clock.observe();
+            let stamp = clock.advance(frames);
+            AudioSpan {
+                stream: stamp.stream,
+                generation: 4,
+                burst: 1,
+                source_start: stamp.sample,
+                born_ns: Some(stamp.born_ns.unwrap()),
+            }
+        };
+
+        let retired = first_span(FRAMES);
+        assert_eq!(source.write(retired, &[0.2; FRAMES]), 0);
+        playout.send(&mut endpoint, &mut station, track).unwrap();
+        assert_eq!(playout.run.as_ref().unwrap().origin, retired);
+        assert!(observation.lock().unwrap().anchor.is_some());
+        let sequence = playout.sequence;
+
+        // Exercise packet's own encoder boundary before send observes the
+        // route change. Graph, burst and next sample match the retained run.
+        let fresh = first_span(HALF);
+        assert_ne!(fresh.stream, retired.stream);
+        assert_eq!(fresh.source_start, playout.run.as_ref().unwrap().end);
+        playout.pcm[..HALF].fill(0.3);
+        playout
+            .packet(&endpoint, &mut station, track, fresh, HALF, false)
+            .unwrap();
+        let run = playout.run.as_ref().unwrap();
+        assert_eq!(run.origin, fresh);
+        assert_eq!(run.end, fresh.source_start + HALF as u64);
+        assert_eq!(run.wire_position, 0);
+        assert_eq!(playout.sequence, sequence);
+        assert!(observation.lock().unwrap().anchor.is_none());
     }
 
     #[tokio::test]

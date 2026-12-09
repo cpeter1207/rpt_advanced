@@ -478,14 +478,9 @@ impl Shared {
         for (_, worker) in changed_workers(from, to) {
             let mut worker = worker.lock().unwrap_or_else(|e| e.into_inner());
             if worker.state() == RegistrarState::Dormant {
-                #[cfg(test)]
-                let start = self
-                    .lock()
-                    .next_registrar_start
-                    .take()
-                    .unwrap_or(ManagedRegistrar::start);
-                #[cfg(not(test))]
                 let start = ManagedRegistrar::start;
+                #[cfg(test)]
+                let start = self.lock().next_registrar_start.take().unwrap_or(start);
                 start(&mut worker).map_err(|_| ())?;
             }
         }

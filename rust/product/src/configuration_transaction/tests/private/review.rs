@@ -348,6 +348,26 @@ pub(super) fn mixed_key_selection(
             sha256: ContentHash::from_bytes(*stored.sha256()),
         }
     };
+    let mut duplicate_index: Value =
+        serde_json::from_slice(open(root).plaintext().expose_bytes()).unwrap();
+    let rows = duplicate_index["records"].as_array_mut().unwrap();
+    let first_leaf = PrivateReference::decode(&rows[0][1]).unwrap();
+    rows.push(rows[0].clone());
+    let duplicate_root = reseal(
+        root,
+        &SecretBytes::new(serde_json::to_vec(&duplicate_index).unwrap()),
+        selected_key,
+    );
+    let (private, owners) = tx.private_graph_owner(store, &selected.desired);
+    let mut opened = Vec::new();
+    let rejected = private.select_with(Some(duplicate_root), owners, |reference, remaining| {
+        let record = private.open(reference, remaining)?;
+        opened.push(reference);
+        Ok(record)
+    });
+    assert_eq!(opened, [duplicate_root, first_leaf]);
+    assert_eq!(rejected.state(), SecretsState::Error);
+
     let mut index: Value = serde_json::from_slice(open(root).plaintext().expose_bytes()).unwrap();
     let reference = &mut index["records"][0][1];
     let leaf = PrivateReference::decode(reference).unwrap();

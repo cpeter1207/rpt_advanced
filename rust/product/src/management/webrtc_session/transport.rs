@@ -525,8 +525,18 @@ struct ReadyTrack {
 }
 
 impl ReadyTrack {
-    fn receives(self, packet_at: Option<Instant>, source: impl FnOnce() -> Option<Mid>) -> bool {
-        packet_at.is_none_or(|at| at >= self.since) && source() == Some(self.mid)
+    /// Dispatch only events from the track and receive epoch that published Ready.
+    fn receive(
+        self,
+        packet_at: Option<Instant>,
+        source: Option<Mid>,
+        apply: impl FnOnce() -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        if packet_at.is_none_or(|at| at >= self.since) && source == Some(self.mid) {
+            apply()
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -537,13 +547,18 @@ struct DataChannels {
 }
 
 impl DataChannels {
-    fn incoming(&mut self, id: ChannelId, now: Instant) -> Result<Option<usize>, ()> {
+    fn receive(
+        &mut self,
+        id: ChannelId,
+        now: Instant,
+        handle: impl FnOnce(usize) -> Result<(), ()>,
+    ) -> Result<(), ()> {
         let Some(slot) = self
             .ids
             .iter()
             .position(|id_in_slot| *id_in_slot == Some(id))
         else {
-            return Ok(None);
+            return Ok(());
         };
         if now.duration_since(self.window) >= Duration::from_secs(1) {
             self.window = now;
@@ -553,7 +568,7 @@ impl DataChannels {
         if self.received[slot] > DATA_MESSAGES_PER_SECOND[slot] {
             return Err(());
         }
-        Ok(Some(slot))
+        handle(slot)
     }
 }
 
@@ -768,6 +783,8 @@ async fn media(
                     }
                     // Failed admission can close its own media grant as it unwinds.
                     let admitted = result.map_err(|_| ())?;
+                    #[cfg(test)]
+                    playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::AdmissionResult).await;
                     if !session.media_closed.load(Ordering::Acquire) {
                         routes = Some(admitted);
                         session.progress.store(5, Ordering::Release);
@@ -798,9 +815,12 @@ async fn media(
                         None => {}
                     },
                     Event::ChannelData(message) => {
-                        if let Some(slot) = channels.incoming(message.id, Instant::now())? {
-                            #[cfg(test)]
+                        let received_at = Instant::now();
+                        #[cfg(test)]
+                        if channels.ids.contains(&Some(message.id)) {
                             playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::ControlMessage).await;
+                        }
+                        channels.receive(message.id, received_at, |slot| {
                             let now = Instant::now();
                             if !message.binary
                                 && session.accepts_ingress(now, relay_expiry)
@@ -812,7 +832,8 @@ async fn media(
                                     input.timing(&message.data, endpoint, now)?;
                                 }
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                     Event::RtpPacket(packet) => {
                         #[cfg(test)]
@@ -821,9 +842,11 @@ async fn media(
                         if session.accepts_ingress(now, relay_expiry)
                             && let Some((input, endpoint, track)) =
                                 ready_receive(&mut input, &attachment)
-                            && track.receives(Some(packet.timestamp), || driver.receive_track(packet.header.ssrc))
                         {
-                            input.packet(&packet, driver, track.payload, endpoint, now)?;
+                            let source = driver.receive_track(packet.header.ssrc);
+                            track.receive(Some(packet.timestamp), source, || {
+                                input.packet(&packet, driver, track.payload, endpoint, now)
+                            })?;
                         }
                     }
                     Event::SenderFeedback(report) => {
@@ -831,9 +854,11 @@ async fn media(
                         playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::SenderFeedback).await;
                         if session.accepts_ingress(Instant::now(), relay_expiry)
                             && let Some((input, _, track)) = ready_receive(&mut input, &attachment)
-                            && track.receives(None, || Some(report.mid))
                         {
-                            input.sender_feedback(&report);
+                            track.receive(None, Some(report.mid), || {
+                                input.sender_feedback(&report);
+                                Ok(())
+                            })?;
                         }
                     }
                     Event::ChannelClose(id) if channels.ids.contains(&Some(id)) => return Ok(()),

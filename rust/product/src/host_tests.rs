@@ -3876,6 +3876,31 @@ fn retained_port_status_survives_shared_site_retirement_until_radio_quiesces() {
     check_resources(&mut host, true);
 
     #[cfg(target_os = "linux")]
+    {
+        // With no port in the selected configuration, render the retained
+        // station snapshot without projecting additional site resources.
+        let site_only = stations(&[], &[]);
+        let port = rpt_advanced_core::config::resources::candidate::ResourceScope::Port(
+            LOCAL.parse().unwrap(),
+        );
+        assert!(!site_only.runtime().scopes.contains_key(&port));
+        let mut status = String::new();
+        let retained = host.runtime.site_controller(LOCAL).unwrap().snapshot(0);
+        host.write_site_status(site_only.runtime(), port, &mut status)
+            .unwrap();
+        let outputs: std::collections::BTreeSet<_> = status
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("output "))
+            .map(|line| line.split_once(' ').unwrap().0)
+            .collect();
+        assert!(outputs.contains("port-relay"));
+        assert_eq!(
+            outputs,
+            retained.outputs.keys().map(String::as_str).collect()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     let incumbent = (
         LOCAL.parse().unwrap(),
         host.radio_preparation.revision.clone().unwrap(),

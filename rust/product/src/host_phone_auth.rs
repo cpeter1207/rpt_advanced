@@ -28,6 +28,22 @@ pub(super) fn validate_phone_grammar_profile(
     Ok(())
 }
 
+fn adopted_mailbox_matches(
+    configuration: &RuntimeConfiguration,
+    port: ResourceId,
+    record: &CallerMailbox,
+) -> bool {
+    configuration
+        .scopes
+        .get(&ResourceScope::Port(port))
+        .and_then(|scope| scope.mailboxes.effective.get(record.id.as_str()))
+        .is_some_and(|current| {
+            Some(current.binding.id) == record.binding
+                && current.first_name == record.first_name
+                && current.callsign == record.callsign
+        })
+}
+
 impl Host {
     /// Borrow the source of an authenticated reply that still belongs to this port.
     pub(super) fn current_phone_reply<'reply>(
@@ -210,15 +226,7 @@ impl Host {
                     .binding
                     .is_none_or(|binding| accounts.admits_mailbox(port, binding))
                     && adopted.is_none_or(|configuration| {
-                        configuration
-                            .scopes
-                            .get(&ResourceScope::Port(port))
-                            .and_then(|scope| scope.mailboxes.effective.get(record.id.as_str()))
-                            .is_some_and(|current| {
-                                Some(current.binding.id) == record.binding
-                                    && current.first_name == record.first_name
-                                    && current.callsign == record.callsign
-                            })
+                        adopted_mailbox_matches(configuration, port, record)
                     })
             })
         });
@@ -593,6 +601,45 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adopted_mailbox_must_keep_its_exact_binding_and_number() {
+        use super::{CallerMailbox, ResourceScope, adopted_mailbox_matches};
+        use crate::fixture::station::{LOCAL, SITE, prepare};
+        use rpt_advanced_core::config::resources::candidate::ResourceKind;
+        use serde_json::json;
+
+        let station = [(LOCAL, "1000", json!({"enabled": false}))];
+        let fields = json!({"first_name":"Test","callsign":"N0CALL"});
+        let site = (SITE, ResourceKind::Mailbox, "0100", fields.clone());
+        let port = LOCAL.parse().unwrap();
+        let scope = ResourceScope::Port(port);
+        let inherited = prepare(&station, std::slice::from_ref(&site));
+        let current = &inherited.runtime().scopes[&scope].mailboxes.effective["0100"];
+        let caller = CallerMailbox {
+            binding: Some(current.binding.id),
+            id: current.number.clone(),
+            first_name: current.first_name.clone(),
+            callsign: current.callsign.clone(),
+        };
+
+        assert!(adopted_mailbox_matches(inherited.runtime(), port, &caller));
+
+        let override_config = prepare(
+            &station,
+            &[site, (LOCAL, ResourceKind::Mailbox, "0100", fields)],
+        );
+        let replacement = &override_config.runtime().scopes[&scope].mailboxes.effective["0100"];
+        assert_ne!(Some(replacement.binding.id), caller.binding);
+        assert!(!adopted_mailbox_matches(
+            override_config.runtime(),
+            port,
+            &caller
+        ));
+
+        let removed = prepare(&station, &[]);
+        assert!(!adopted_mailbox_matches(removed.runtime(), port, &caller));
+    }
+
     #[test]
     fn phone_redirect_filter_keeps_pending_work_without_a_station_owner() {
         let _serial = crate::fixture::LIFECYCLE

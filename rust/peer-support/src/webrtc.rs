@@ -56,7 +56,7 @@ pub fn accept_offer(now: Instant, offer: SdpOffer) -> Result<(Rtc, SdpAnswer), R
 
 fn accept_radio_offer(connection: &mut Rtc, offer: SdpOffer) -> Result<SdpAnswer, RtcError> {
     // Keep the first offered format and its RTP map without retaining ICE or DTLS attributes.
-    let offered_formats: Vec<_> = offer
+    let mut offered_formats: Vec<_> = offer
         .media_lines
         .iter()
         .map(|line| {
@@ -71,27 +71,34 @@ fn accept_radio_offer(connection: &mut Rtc, offer: SdpOffer) -> Result<SdpAnswer
         })
         .collect();
     let answer = connection.sdp_api().accept_offer(offer)?;
-    if !answer
-        .media_lines
-        .iter()
-        .any(|line| line.disabled && line.typ.is_media() && line.pts.is_empty())
-    {
-        return Ok(answer);
+    let mut repaired = None;
+    for index in missing_rejected_rtp_formats(&answer, offered_formats.len()) {
+        let repaired = repaired.get_or_insert_with(|| (*answer).clone());
+        let line = &mut repaired.media_lines[index];
+        let (_, payload, mapping) = offered_formats[index]
+            .take()
+            .filter(|(mid, _, _)| *mid == line.mid())
+            .ok_or_else(|| RtcError::RemoteSdp("Missing format for rejected media".into()))?;
+        line.pts.push(payload);
+        line.attrs.extend(mapping);
     }
+    Ok(repaired.map(SdpAnswer::from).unwrap_or(answer))
+}
 
+fn missing_rejected_rtp_formats(
+    answer: &SdpAnswer,
+    offered_lines: usize,
+) -> impl Iterator<Item = usize> + '_ {
     // str0m 0.24 can omit every payload type from a rejected RTP section.
     // RFC 3264 §6 still requires a format on the port-zero line.
-    let mut answer = (*answer).clone();
-    for (line, offered) in answer.media_lines.iter_mut().zip(offered_formats) {
-        if line.disabled && line.typ.is_media() && line.pts.is_empty() {
-            let (_, payload, mapping) = offered
-                .filter(|(mid, _, _)| *mid == line.mid())
-                .ok_or_else(|| RtcError::RemoteSdp("Missing format for rejected media".into()))?;
-            line.pts.push(payload);
-            line.attrs.extend(mapping);
-        }
-    }
-    Ok(SdpAnswer::from(answer))
+    answer
+        .media_lines
+        .iter()
+        .take(offered_lines)
+        .enumerate()
+        .filter_map(|(index, line)| {
+            (line.disabled && line.typ.is_media() && line.pts.is_empty()).then_some(index)
+        })
 }
 
 /// Classify an in-band channel only when its reliability and version match the
@@ -111,5 +118,52 @@ pub fn channel_kind(
             Some(ChannelKind::Timing)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rejected_rtp_without_a_format_needs_sdp_repair() {
+        let now = Instant::now();
+        let mut browser = Rtc::builder()
+            .set_rtp_mode(true)
+            .clear_codecs()
+            .enable_opus(true, false)
+            .enable_vp8(true)
+            .build(now);
+        let mut change = browser.sdp_api();
+        change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let formatted = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        change.add_channel("control".into());
+        let missing = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+        let (offer, _) = change.apply().unwrap();
+        let offered_lines = offer.media_lines.len();
+        let answer = transport(now).sdp_api().accept_offer(offer).unwrap();
+        let mut mixed = (*answer).clone();
+
+        // Supply two port-zero sections alongside str0m's rejected video.
+        let formatted = mixed
+            .media_lines
+            .iter_mut()
+            .find(|line| line.mid() == formatted)
+            .unwrap();
+        assert!(!formatted.pts.is_empty());
+        formatted.disabled = true;
+        let application = mixed
+            .media_lines
+            .iter_mut()
+            .find(|line| !line.typ.is_media())
+            .unwrap();
+        assert!(application.pts.is_empty());
+        application.disabled = true;
+
+        let mixed = SdpAnswer::from(mixed);
+        let repaired: Vec<_> = missing_rejected_rtp_formats(&mixed, offered_lines)
+            .map(|index| mixed.media_lines[index].mid())
+            .collect();
+        assert_eq!(repaired, [missing]);
     }
 }

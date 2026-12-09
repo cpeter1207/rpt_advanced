@@ -1043,18 +1043,39 @@ fn registration_observation_during_reload(replace_account: bool) {
             .poll(engine.elapsed_ms(), || None)
             .unwrap();
         let sample = Arc::new(sample);
-        engine.refresh_domain(Some(sample.clone()), false);
+        fixture::CONTROL_SUBMIT_MODE.store(1, Ordering::Release);
+        engine.refresh_domain(Some(sample.clone()), true);
+        assert_eq!(fixture::CONTROL_SUBMIT_MODE.load(Ordering::Acquire), 0);
+        assert!(Arc::ptr_eq(&engine.modular_observed().domain, &replacement));
 
-        let (entered, observed) = mpsc::channel();
-        let (release, suspended) = mpsc::channel();
-        assert!(
-            PAUSE
-                .lock()
-                .unwrap()
-                .replace((entered, suspended))
-                .is_none()
-        );
+        engine.refresh_domain(Some(sample.clone()), false);
+        let retained = engine.modular_observed();
         std::thread::scope(|scope| {
+            let (observed, release) = pause_registration();
+            let delayed = scope.spawn(|| engine.refresh_domain(None, true));
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            let generation = engine.revision.load(Ordering::Acquire);
+            assert!(engine.current(generation));
+            // Simulate only the lifecycle revision advance while the same
+            // native registration, station owners, and active revision remain selected.
+            engine.revision.fetch_add(1, Ordering::AcqRel);
+            assert!(!engine.current(generation));
+            release.send(()).unwrap();
+            delayed.join().unwrap();
+        });
+        let after_advance = engine.modular_observed();
+        assert_eq!(after_advance.owners, retained.owners);
+        assert_eq!(after_advance.active_revision, retained.active_revision);
+        assert!(Arc::ptr_eq(&after_advance.domain, &retained.domain));
+
+        engine.refresh_domain(Some(sample.clone()), true);
+        assert!(!Arc::ptr_eq(
+            &engine.modular_observed().domain,
+            &retained.domain
+        ));
+
+        std::thread::scope(|scope| {
+            let (observed, release) = pause_registration();
             let delayed = scope.spawn(|| engine.refresh_domain(None, true));
             observed.recv_timeout(Duration::from_secs(5)).unwrap();
             engine.inhibit_modular();

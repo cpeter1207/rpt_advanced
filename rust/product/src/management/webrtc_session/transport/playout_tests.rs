@@ -33,17 +33,27 @@ fn unbound_data_channel_cannot_consume_a_bound_channel_budget() {
         received: [0; 2],
     };
 
+    let ignored = |_| panic!("unbound or rejected messages must not reach a handler");
+    let control_message = |slot| {
+        assert_eq!(slot, 0);
+        Ok(())
+    };
     for _ in 0..DATA_MESSAGES_PER_SECOND[0] {
-        assert_eq!(channels.incoming(other, now), Ok(None));
-        assert_eq!(channels.incoming(control, now), Ok(Some(0)));
+        channels.receive(other, now, ignored).unwrap();
+        channels.receive(control, now, control_message).unwrap();
     }
-    assert_eq!(channels.incoming(timing, now), Ok(Some(1)));
-    assert_eq!(channels.incoming(control, now), Err(()));
+    channels
+        .receive(timing, now, |slot| {
+            assert_eq!(slot, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(channels.receive(control, now, ignored), Err(()));
 
     let next = now + Duration::from_secs(1);
-    assert_eq!(channels.incoming(other, next), Ok(None));
+    channels.receive(other, next, ignored).unwrap();
     assert_eq!(channels.window, now);
-    assert_eq!(channels.incoming(control, next), Ok(Some(0)));
+    channels.receive(control, next, control_message).unwrap();
     assert_eq!(channels.received, [1, 0]);
 }
 
@@ -73,12 +83,24 @@ fn ready_track_rejects_unassociated_media_and_previous_packets() {
         payload: Pt::from(111),
     };
 
-    assert!(!track.receives(Some(now), || panic!("previous RTP must be rejected first")));
-    assert!(!track.receives(Some(track.since), || None));
-    assert!(!track.receives(Some(track.since), || Some(other)));
-    assert!(!track.receives(None, || Some(other)));
-    assert!(track.receives(Some(track.since), || Some(mid)));
-    assert!(track.receives(None, || Some(mid)));
+    for (at, source, expected) in [
+        (Some(now), Some(mid), false),
+        (Some(track.since), None, false),
+        (Some(track.since), Some(other), false),
+        (None, Some(other), false),
+        (Some(track.since), Some(mid), true),
+        (None, Some(mid), true),
+    ] {
+        let mut applied = false;
+        track
+            .receive(at, source, || {
+                applied = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(applied, expected);
+    }
+    assert_eq!(track.receive(None, Some(mid), || Err(())), Err(()));
 }
 
 thread_local! {
@@ -1211,7 +1233,21 @@ fn check_browser_close(refuse_relay: bool, extra_media: Option<MediaKind>, extra
             browser.handle_input(Input::Timeout(Instant::now())).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    match sessions.next_receipt() {
+                    let receipt = if closing && !sessions.running[&key.session].commands.is_closed() {
+                        None
+                    } else {
+                        if closing {
+                            assert_eq!(
+                                sessions.candidate(CandidateWork {
+                                    key: CandidateKey { offer: key, sequence: 64 },
+                                    contents: None,
+                                }),
+                                Err(Fault::Gone)
+                            );
+                        }
+                        sessions.next_receipt()
+                    };
+                    match receipt {
                         Some(Receipt::CandidateAccepted(candidate)) => assert_eq!(candidate.offer, key),
                         Some(Receipt::Attached(current)) => {
                             assert_eq!(current, key);
@@ -1472,6 +1508,7 @@ pub(super) enum Checkpoint {
     PacedEndpoint,
     StationOwner,
     StationAdmission,
+    AdmissionResult,
     ControlMessage,
     RtpPacket,
     SenderFeedback,
@@ -1553,6 +1590,7 @@ enum AdmissionChange {
     RemoveWhilePacing,
     RemoveWhileControlSelected,
     Remove,
+    RemoveAfterHostAdmitted,
     Expire,
     ExpireWhilePacing,
     ReplaceStation,
@@ -1726,6 +1764,14 @@ async fn require_station_transport_closed(sessions: &mut Sessions, key: WorkKey,
     .expect("the native worker must release the retired station transport");
 }
 
+#[test]
+fn removal_after_station_admission_never_reports_ready() {
+    check_pending_station_admission(
+        Direction::ReceiveOnly,
+        AdmissionChange::RemoveAfterHostAdmitted,
+    );
+}
+
 fn check_pending_station_admission(direction: Direction, admission_change: AdmissionChange) {
     use std::sync::mpsc::sync_channel;
 
@@ -1758,6 +1804,7 @@ fn check_pending_station_admission(direction: Direction, admission_change: Admis
         AdmissionChange::ReceiveOnlyTalkRequest => "00000000-0000-4000-8000-00000000004c",
         AdmissionChange::RemoveWhilePacing => "00000000-0000-4000-8000-000000000043",
         AdmissionChange::RemoveWhileControlSelected => "00000000-0000-4000-8000-000000000051",
+        AdmissionChange::RemoveAfterHostAdmitted => "00000000-0000-4000-8000-00000000005a",
         AdmissionChange::ReplaceStation => "00000000-0000-4000-8000-000000000044",
         AdmissionChange::ReplaceWhileControlSelected => "00000000-0000-4000-8000-00000000004d",
         AdmissionChange::RestartWithControl => "00000000-0000-4000-8000-000000000045",
@@ -1968,6 +2015,26 @@ fn check_pending_station_admission(direction: Direction, admission_change: Admis
             assert_eq!(sessions.renew(key, until), Err(Fault::Gone));
             resume.send(()).unwrap();
             blocked.join().unwrap().unwrap();
+            assert!(sessions.next_receipt().is_none());
+            return;
+        }
+
+        if matches!(admission_change, AdmissionChange::RemoveAfterHostAdmitted) {
+            let (selected, advance) = pause_transport_at(key, Checkpoint::AdmissionResult);
+            resume.send(()).unwrap();
+            blocked.join().unwrap().unwrap();
+            tokio::time::timeout(wait, selected)
+                .await
+                .expect("the real station accepted the attachment")
+                .unwrap();
+            assert_eq!(progress.load(Ordering::Acquire), 4);
+            let commands = sessions.running[&key.session].commands.clone();
+            sessions.close(key);
+            advance.send(()).unwrap();
+            tokio::time::timeout(wait, commands.closed())
+                .await
+                .expect("the closed station transport must retire");
+            assert_eq!(progress.load(Ordering::Acquire), 4);
             assert!(sessions.next_receipt().is_none());
             return;
         }
