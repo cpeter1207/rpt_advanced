@@ -1133,3 +1133,91 @@ fn changed_permanence_is_a_different_route_identity() {
 
     assert!(!next.routes[0].paused);
 }
+
+#[test]
+fn event_and_operator_holds_keep_other_local_link_reservations_current() {
+    let first = "524950";
+    let second = "524951";
+    let route = |local: &str, remote: &str, grouped: bool| RouteSpec {
+        local: local.into(),
+        remote: remote.into(),
+        permanent: true,
+        group_label: grouped.then(|| "net".into()),
+        group_name: None,
+        group_priority: grouped.then_some(0),
+    };
+    let routes = vec![
+        route(first, "2000", true),
+        route(second, "3000", true),
+        route(first, "4000", false),
+    ];
+    let mut links = LinkScheduler::new(1, routes, vec![], None).unwrap();
+    let first_group = links.next_operation().unwrap();
+    let second_group = links.next_operation().unwrap();
+    let ungrouped = links.next_operation().unwrap();
+    assert_eq!(first_group.remote(), "2000");
+    assert_eq!(second_group.remote(), "3000");
+    assert_eq!(ungrouped.remote(), "4000");
+    assert!(links.suppresses_member_notice("2000", true));
+    assert!(!links.suppresses_member_notice("4000", true));
+
+    let held = std::collections::BTreeSet::from(["net"]);
+    assert!(links.event_groups(1, first, &held));
+    assert!(!links.current(&first_group));
+    assert!(links.current(&second_group));
+    assert!(links.current(&ungrouped));
+    links.tick(civil(10, 1), 0, 0, |_| None, |_| false);
+    assert!(links.next_operation().is_none());
+
+    links.pause(first);
+    assert!(!links.current(&ungrouped));
+    assert!(links.current(&second_group));
+    assert!(!links.suppresses_member_notice("2000", false));
+    assert!(links.suppresses_member_notice("3000", false));
+    assert!(!links.event_groups(2, first, &Default::default()));
+    assert!(links.event_groups(1, first, &Default::default()));
+    links.resume(second);
+    assert!(links.next_operation().is_none());
+    assert!(links.current(&second_group));
+
+    links.resume(first);
+    let new_group = links.next_operation().unwrap();
+    let new_ungrouped = links.next_operation().unwrap();
+    assert_eq!(new_group.remote(), first_group.remote());
+    assert_eq!(new_ungrouped.remote(), ungrouped.remote());
+    assert!(!links.complete(&first_group, true));
+    assert!(!links.complete(&ungrouped, true));
+    assert!(links.current(&new_group));
+    assert!(links.current(&new_ungrouped));
+    assert!(links.current(&second_group));
+}
+
+#[test]
+fn protocol_hold_invalidates_only_matching_configured_route_tokens() {
+    let node = "524950";
+    let route = |remote: &str| RouteSpec {
+        local: node.to_owned(),
+        remote: remote.to_owned(),
+        permanent: true,
+        group_label: None,
+        group_name: None,
+        group_priority: None,
+    };
+    let echo = Some(crate::link::ProtocolId::EchoLink);
+    let mut schedule =
+        LinkScheduler::new(1, vec![route("3000220"), route("220")], vec![], None).unwrap();
+    schedule.tick(civil(2, 0), 0, 0, |_| None, |_| false);
+    let echo_pending = schedule.next_operation().unwrap();
+    let asl_pending = schedule.next_operation().unwrap();
+    assert_eq!(echo_pending.remote(), "3000220");
+    assert_eq!(asl_pending.remote(), "220");
+    schedule.pause_filtered(node, echo);
+    assert!(!schedule.current(&echo_pending));
+    assert!(schedule.current(&asl_pending));
+    assert!(schedule.next_operation().is_none());
+    schedule.resume_filtered(node, echo);
+    let replacement = schedule.next_operation().unwrap();
+    assert_eq!(replacement.remote(), "3000220");
+    assert!(schedule.current(&replacement));
+    assert!(!schedule.current(&echo_pending));
+}

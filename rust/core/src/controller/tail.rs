@@ -1,6 +1,6 @@
 //! Release opportunities use traffic time, never telemetry's transmitter hang clock.
 
-use super::{ControllerError, PreparedMedia, samples};
+use super::{ControllerError, PreparedMedia, TelemetryPhase, observation::Trace, samples};
 
 /// One configured release message prepared on control, with an explicit audience.
 pub struct Tail {
@@ -14,6 +14,7 @@ pub struct Tail {
 
 pub(super) struct TailState {
     pub tail: Tail,
+    pub enabled: bool,
     pending: bool,
     pub started: bool,
     pub suspended: bool,
@@ -42,6 +43,7 @@ impl TailPlanner {
                 .into_iter()
                 .map(|tail| TailState {
                     tail,
+                    enabled: true,
                     pending: false,
                     started: false,
                     suspended: false,
@@ -60,12 +62,19 @@ impl TailPlanner {
         hang: u64,
         suppressed: bool,
         playback_allowed: bool,
+        trace: &mut Trace,
     ) {
         if active {
             self.hang_until = None;
             for item in &mut self.items {
                 if item.pending && !item.started {
                     item.tail.media.0.cancel();
+                    item.tail.media.observe_completion(
+                        trace,
+                        now,
+                        TelemetryPhase::Cancelled,
+                        Some("receive_resumed"),
+                    );
                     item.pending = false;
                     item.deadline = None;
                 } else if item.suspended && playback_allowed {
@@ -76,12 +85,14 @@ impl TailPlanner {
         } else if self.traffic {
             self.hang_until = (!suppressed).then(|| now.saturating_add(hang));
             for item in &mut self.items {
-                if !suppressed
+                if item.enabled
+                    && !suppressed
                     && !item.pending
                     && item.completed.is_none_or(|last| {
                         now.saturating_sub(last) >= samples(item.tail.interval_ms)
                     })
                 {
+                    item.tail.media.observe_queue(trace, now, "tail");
                     item.pending = true;
                     item.deadline = None;
                 }
@@ -133,6 +144,9 @@ impl TailPlanner {
                 .find(|item| item.pending)
                 .expect("waiting for unkey requires a pending tail");
             item.deadline = Some(now.saturating_add(samples(item.tail.delay_ms)));
+            if let Some(ticket) = &mut item.tail.media.9 {
+                ticket.deadline_sample = item.deadline;
+            }
         }
     }
 

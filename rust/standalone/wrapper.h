@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "../control-abi/include/rptadv_control_adapter.h"
 #include "../control-standalone-adapter/include/rptadv_control_standalone_adapter.h"
 #include "../file-adapter/include/rptadv_file_adapter.h"

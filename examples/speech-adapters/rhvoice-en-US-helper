@@ -1,0 +1,199 @@
+#!/usr/bin/python3
+"""Render literal UTF-8 with RHVoice Slt as mono 24 kHz s16le PCM."""
+
+import argparse
+import ctypes as c
+import re
+import sys
+from array import array
+
+MODEL = "/opt/rpt-advanced-tts/voices/rhvoice-en-US"
+VOICE = b"Slt"
+DATA_PATH = b"/usr/share/RHVoice"
+CONFIG_PATH = b"/opt/rpt-advanced-tts/voices"
+RATE = 24_000
+MAX_TEXT_BYTES = 4096
+MAX_SAMPLES = RATE * 300
+DIGITS = dict(
+    zip(
+        "0123456789",
+        [
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+        ],
+    )
+)
+SPELLING = re.compile(r"\b[a-z0-9](?:,[a-z0-9])+\b", re.IGNORECASE | re.ASCII)
+
+# Public Linux C ABI from RHVoice 1.14.0 RHVoice.h.
+SetRate = c.CFUNCTYPE(c.c_int, c.c_int, c.c_void_p)
+PlaySpeech = c.CFUNCTYPE(c.c_int, c.POINTER(c.c_short), c.c_uint, c.c_void_p)
+
+
+class Callbacks(c.Structure):
+    _fields_ = [
+        ("set_sample_rate", SetRate),
+        ("play_speech", PlaySpeech),
+        ("process_mark", c.c_void_p),
+        ("word_starts", c.c_void_p),
+        ("word_ends", c.c_void_p),
+        ("sentence_starts", c.c_void_p),
+        ("sentence_ends", c.c_void_p),
+        ("play_audio", c.c_void_p),
+        ("done", c.c_void_p),
+    ]
+
+
+class Init(c.Structure):
+    _fields_ = [
+        ("data_path", c.c_char_p),
+        ("config_path", c.c_char_p),
+        ("resource_paths", c.POINTER(c.c_char_p)),
+        ("callbacks", Callbacks),
+        ("options", c.c_uint),
+    ]
+
+
+class Synthesis(c.Structure):
+    _fields_ = [
+        ("voice_profile", c.c_char_p),
+        ("absolute_rate", c.c_double),
+        ("absolute_pitch", c.c_double),
+        ("absolute_volume", c.c_double),
+        ("relative_rate", c.c_double),
+        ("relative_pitch", c.c_double),
+        ("relative_volume", c.c_double),
+        ("punctuation_mode", c.c_int),
+        ("punctuation_list", c.c_char_p),
+        ("capitals_mode", c.c_int),
+        ("flags", c.c_int),
+    ]
+
+
+def bind(api, name, result, *arguments):
+    function = getattr(api, "RHVoice_" + name)
+    function.restype = result
+    function.argtypes = arguments
+    return function
+
+
+def synthesize(text, stretch):
+    api = c.CDLL("libRHVoice.so.5")
+    create_engine = bind(api, "new_tts_engine", c.c_void_p, c.POINTER(Init))
+    delete_engine = bind(api, "delete_tts_engine", None, c.c_void_p)
+    profile_count = bind(api, "get_number_of_voice_profiles", c.c_uint, c.c_void_p)
+    profiles = bind(api, "get_voice_profiles", c.POINTER(c.c_char_p), c.c_void_p)
+    create_message = bind(
+        api,
+        "new_message",
+        c.c_void_p,
+        c.c_void_p,
+        c.c_char_p,
+        c.c_uint,
+        c.c_int,
+        c.POINTER(Synthesis),
+        c.c_void_p,
+    )
+    delete_message = bind(api, "delete_message", None, c.c_void_p)
+    speak = bind(api, "speak", c.c_int, c.c_void_p)
+
+    writer = sys.stdout.buffer
+    total = 0
+    rate_confirmed = False
+    error = None
+
+    @SetRate
+    def set_rate(rate, _data):
+        nonlocal rate_confirmed, error
+        rate_confirmed = rate == RATE
+        if not rate_confirmed:
+            error = "Unexpected RHVoice sample rate"
+        return int(rate_confirmed)
+
+    @PlaySpeech
+    def play(samples, count, _data):
+        nonlocal total, error
+        if not rate_confirmed or count > MAX_SAMPLES - total or (count and not samples):
+            error = "Invalid RHVoice PCM format or duration"
+            return 0
+        if not count:
+            return 1
+        pcm = c.string_at(samples, count * 2)
+        if sys.byteorder == "big":
+            words = array("h")
+            words.frombytes(pcm)
+            words.byteswap()
+            pcm = words.tobytes()
+        try:
+            writer.write(pcm)
+            if not total:
+                writer.flush()
+        except OSError:
+            error = "RHVoice PCM output closed"
+            return 0
+        total += count
+        return 1
+
+    initialization = Init(DATA_PATH, CONFIG_PATH, None, Callbacks(set_rate, play), 0)
+    engine = create_engine(c.byref(initialization))
+    if not engine:
+        raise SystemExit("RHVoice initialization failed")
+    try:
+        returned_profiles = profiles(engine)
+        if (
+            not returned_profiles
+            or VOICE not in returned_profiles[: profile_count(engine)]
+        ):
+            raise SystemExit("RHVoice Slt profile is unavailable")
+        parameters = Synthesis(VOICE, 0, 0, 0, 1 / stretch, 1, 1, 1, None, 0, 0)
+        message = create_message(engine, text, len(text), 0, c.byref(parameters), None)
+        if not message:
+            raise SystemExit("RHVoice rejected the text message")
+        try:
+            if not speak(message) or error or not total:
+                raise SystemExit(error or "RHVoice produced no PCM")
+        finally:
+            delete_message(message)
+    finally:
+        delete_engine(engine)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, choices=(MODEL,))
+    parser.add_argument("--output_raw", action="store_true", required=True)
+    parser.add_argument("--length_scale", required=True, type=float)
+    args = parser.parse_args()
+    stretch = args.length_scale
+    if not 0.1 <= stretch <= 100:
+        parser.error("length scale is outside the controller range")
+
+    text = sys.stdin.buffer.read(MAX_TEXT_BYTES + 1)
+    if len(text) > MAX_TEXT_BYTES or b"\0" in text:
+        raise SystemExit("Invalid RHVoice input length or content")
+    try:
+        decoded = text.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SystemExit("Invalid UTF-8 input for RHVoice") from None
+
+    if any(character.isalnum() for character in decoded):
+        decoded = re.sub(r"\b(node),(?=[0-9])", r"\1 ", decoded, flags=re.IGNORECASE)
+        decoded = SPELLING.sub(
+            lambda word: " ".join(DIGITS.get(x, x) for x in word[0].split(",")), decoded
+        )
+        synthesize(decoded.encode("utf-8"), stretch)
+    else:
+        # A punctuation-only message is a brief pause without a speech fallback.
+        sys.stdout.buffer.write(b"\0" * (RATE * 2 // 100))
+
+
+if __name__ == "__main__":
+    main()

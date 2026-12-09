@@ -19,6 +19,43 @@ fn protected_node() -> (NodeController, ControllerControl) {
 }
 
 #[test]
+fn transmit_policy_reports_actual_held_timeout_and_inhibit_states() {
+    let (mut node, control) = protected_node();
+    assert!(node.process_audio(true, false, &[], &mut [0.5; 4]));
+    assert_eq!(
+        node.transmit_policy_status(),
+        TransmitPolicyStatus::default()
+    );
+    assert!(node.process_audio(false, false, &[], &mut [0.0; 4]));
+    assert!(node.transmit_policy_status().traffic_holding);
+
+    node.process_audio(true, false, &[], &mut [0.5; 960]);
+    assert_eq!(
+        node.transmit_policy_status(),
+        TransmitPolicyStatus {
+            timed_out: true,
+            ..TransmitPolicyStatus::default()
+        }
+    );
+    control.set_site_inhibit(true);
+    assert!(!node.process_audio(true, false, &[], &mut [0.5; 960]));
+    assert_eq!(
+        node.transmit_policy_status(),
+        TransmitPolicyStatus {
+            inhibited: true,
+            timed_out: true,
+            traffic_holding: false,
+        }
+    );
+    control.set_site_inhibit(false);
+    node.process_audio(false, false, &[], &mut [0.0; 960]);
+    assert_eq!(
+        node.transmit_policy_status(),
+        TransmitPolicyStatus::default()
+    );
+}
+
+#[test]
 fn timeout_speaks_over_muted_traffic_then_drops_without_traffic_hang() {
     let (mut node, _) = protected_node();
     let mut audio = [0.5; 4800];
@@ -80,13 +117,18 @@ fn timeout_notice_obeys_site_inhibit_without_losing_recovery() {
 }
 
 #[test]
-fn timeout_notices_are_local_only_even_with_regeneration_and_peer_fanout() {
+fn timeout_notices_are_station_monitor_telemetry_even_with_regeneration() {
     let (mut node, _) = protected_node();
     node.process_audio(true, true, &[], &mut [0.5; 48]);
     let mut audio = [0.5; 4];
     let mut parrot = [1.0; 4];
     let mut active = false;
     let mut replies = [PeerReplySample::default(); 4];
+    let mut voice = [1.0; 4];
+    let mut telemetry_input = [0.0; 4];
+    let mut telemetry = [0.0; 4];
+    let mut incoming_text = [1.0; 4];
+    let mut regeneration = [1.0; 4];
     assert!(node.process_audio_with_parrot(
         true,
         true,
@@ -94,19 +136,37 @@ fn timeout_notices_are_local_only_even_with_regeneration_and_peer_fanout() {
         &[0.125; 4],
         &mut audio,
         ParrotOutput {
+            branches: Some(LocalTransmitBranches {
+                station_input: &mut [0.5; 4],
+                voice: &mut voice,
+                public_telemetry_input: &mut telemetry_input,
+                public_telemetry: &mut telemetry,
+                incoming_text: &mut incoming_text,
+                regeneration: &mut regeneration,
+                preserve_timing: &mut false,
+            }),
             samples: &mut parrot,
             active: &mut active,
             replies: Some(&mut replies),
             regeneration: Some(&[Some(0.75); 4]),
-            local_media: Default::default(),
+            local_media: crate::link::LocalMedia {
+                samples: &[0.375; 4],
+                active: true,
+            },
         },
     ));
     assert_eq!(audio, [0.25; 4]);
+    assert_eq!(telemetry_input, audio);
+    assert_eq!(telemetry, audio);
+    assert_eq!(voice, [0.0; 4]);
+    assert_eq!(incoming_text, [0.0; 4]);
+    assert_eq!(regeneration, [0.0; 4]);
     assert_eq!(parrot, [0.0; 4]);
     assert!(!active);
     assert!(replies.iter().all(|reply| reply.target == 0
         && reply.sample == 0.0
-        && reply.broadcast.is_none()
+        && matches!(reply.broadcast,
+            Some(PublicTelemetry::StationMonitor(sample)) if sample == 0.25)
         && !reply.suppress_repeat));
 }
 
@@ -175,7 +235,7 @@ fn pending_or_failed_timeout_producer_cannot_leak_traffic_or_latch_ptt() {
     }
     let state = Arc::new(AtomicU8::new(0));
     let starts = Arc::new(AtomicUsize::new(0));
-    let (mut node, _) = protected_node();
+    let (mut node, mut control) = protected_node();
     node.set_timeout_media(std::array::from_fn(|_| {
         PreparedMedia::new_stream(Box::new(Stream {
             state: state.clone(),
@@ -196,6 +256,20 @@ fn pending_or_failed_timeout_producer_cannot_leak_traffic_or_latch_ptt() {
     state.store(2, Ordering::Release);
     assert!(!node.process_audio(false, false, &[], &mut [0.0; 4800]));
     assert_eq!(starts.load(Ordering::Relaxed), 2);
+    let trace: Vec<_> = std::iter::from_fn(|| control.take_telemetry_observation())
+        .filter(|event| event.category == "timeout")
+        .map(|event| (event.phase, event.reason))
+        .collect();
+    assert_eq!(
+        trace,
+        [
+            (TelemetryPhase::Queued, None),
+            (TelemetryPhase::Started, None),
+            (TelemetryPhase::Finished, None),
+            (TelemetryPhase::Queued, None),
+            (TelemetryPhase::Failed, Some("media_source"))
+        ]
+    );
     let mut restored = [0.8; 4];
     assert!(node.process_audio(true, false, &[], &mut restored));
     assert_eq!(restored, [0.8; 4]);

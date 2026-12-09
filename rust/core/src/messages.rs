@@ -1,11 +1,19 @@
 //! Fluent-backed bounded messages, prepared on control for their explicit audience.
 
+/// Native Fluent parsing and composition boundaries for modular configuration.
+pub mod patterns;
+mod prewarm;
+/// Configuration preparation of native Fluent locale overlays.
+pub mod projection;
+
 use crate::schedule::{CivilTime, Weekday};
 use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use unic_langid::LanguageIdentifier;
 
@@ -19,6 +27,19 @@ const ADMIN_DIRS: [&str; 2] = [
     "/etc/asterisk/rpt_advanced/messages",
 ];
 pub(crate) const MAX_MESSAGE_BYTES: usize = 127;
+/// Count audible source bytes without charging internal speech-assembly separators.
+pub(crate) fn speech_text_bytes(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{2062}' | '\u{2063}' | '\u{2066}' | '\u{2067}' | '\u{2068}' | '\u{2069}'
+            )
+        })
+        .map(char::len_utf8)
+        .sum()
+}
+
 const ATTRIBUTES: [&str; 3] = ["text", "tts", "morse"];
 const REQUIRED_IDS: &[&str] = &[
     "remote-applied",
@@ -51,6 +72,11 @@ const REQUIRED_IDS: &[&str] = &[
     "remote-command-unsupported",
     "dtmf-macro-stopped",
     "phone-authentication",
+    "voice-menu",
+    "voice-announcement-choice",
+    "voice-unread",
+    "operation-result",
+    "phone-dial-failure",
     "echo-peer-identity",
     "priority-group-selected",
     "priority-group-unavailable",
@@ -69,10 +95,45 @@ const REQUIRED_IDS: &[&str] = &[
 /// A typed built-in message request; callers cannot select arbitrary Fluent IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message<'a> {
+    /// Terminal result of the initiating station's outgoing call, without destination or SIP reason text.
+    PhoneDialFailure {
+        /// Final INVITE response, or zero for a local/provider failure.
+        status: u32,
+    },
     /// Credential-free prompt prepared exclusively for an exact private call.
     PhoneAuthentication {
         /// Login/result stage; no caller-supplied digits can enter the catalog.
         prompt: PhoneAuthenticationPrompt,
+    },
+    /// Credential-free RF or telephone voice navigation prompt.
+    VoiceMenu {
+        /// Menu stage.
+        prompt: VoicePrompt,
+        /// Localized name of the active DTMF terminator.
+        terminator: &'a str,
+        /// Localized name of the first digit in the Back command.
+        back: &'a str,
+    },
+    /// Name and operations of a periodic announcement.
+    VoiceAnnouncementChoice {
+        /// Configured display name.
+        name: &'a str,
+        /// Localized name of the active DTMF terminator.
+        terminator: &'a str,
+        /// Localized name of the first digit in the Back command.
+        back: &'a str,
+    },
+    /// Current count for a configured mailbox owner's call sign.
+    VoiceUnread {
+        /// Localized station identity.
+        callsign: &'a str,
+        /// Number of unread messages.
+        count: usize,
+    },
+    /// Fixed outcome of a local or caller command without supplied digits or credentials.
+    OperationResult {
+        /// One of the credential-free confirmation or failure states.
+        result: OperationResult,
     },
     /// Explain a denied or expired source-owned command expansion without its digits.
     DtmfMacroStopped,
@@ -203,12 +264,108 @@ pub enum Message<'a> {
 /// Private login wording; no account, mailbox or credential arguments are accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhoneAuthenticationPrompt {
-    /// Ask every admitted caller for mailbox and PIN.
+    /// Ask every admitted caller for the mailbox number only.
     Login,
+    /// Ask for the numeric password after the completed mailbox field.
+    Password,
     /// Generic failure, without revealing whether a mailbox exists.
     Retry,
     /// Confirm ordinary private access; this never promises node unlock.
     Authenticated,
+    /// The requested private route or media operation is not currently supported.
+    Unavailable,
+    /// Credential-free failure of the exact caller's requested operation.
+    Failed,
+}
+
+/// Voice menu stages with no caller-supplied values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePrompt {
+    /// Ask for a valid mailbox number.
+    Mailbox,
+    /// Ask for a valid PIN.
+    Pin,
+    /// Authentication failed.
+    Retry,
+    /// List the currently authorized menu choices.
+    Menu {
+        /// Mailbox inbox and deposit access.
+        voice: bool,
+        /// Announcement recording access.
+        announcement: bool,
+        /// The caller may select the same account's reverse patch.
+        phone: bool,
+    },
+    /// Select Inbox or Saved.
+    Folders,
+    /// Choose an inbox operation.
+    Inbox,
+    /// No further messages in the selected folder.
+    Empty,
+    /// Identify the recipient mailbox.
+    Destination,
+    /// Record one local receive burst.
+    RecordRf,
+    /// Record until the telephone end key.
+    RecordPhone,
+    /// Review a finished private telephone recording before delivery.
+    Review {
+        /// Sending voicemail, as opposed to saving a periodic announcement.
+        send: bool,
+    },
+    /// Confirm that a recording or inbox change was stored.
+    Saved,
+    /// Quota prevented a deposit.
+    Full,
+    /// Authenticated action failed or unavailable.
+    Unavailable,
+    /// Ask for the positive announcement interval.
+    Interval,
+    /// Ask for the existing announcement number or zero to create.
+    Announcement,
+}
+
+impl VoicePrompt {
+    /// The private submenu Back key sequence, before the terminator.
+    pub fn back_command(terminator: char) -> &'static str {
+        if terminator == '*' { "#0" } else { "*0" }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Mailbox => "mailbox",
+            Self::Pin => "pin",
+            Self::Retry => "retry",
+            Self::Menu { .. } => "menu",
+            Self::Folders => "folders",
+            Self::Inbox => "inbox",
+            Self::Empty => "empty",
+            Self::Destination => "destination",
+            Self::RecordRf => "record-rf",
+            Self::RecordPhone => "record-phone",
+            Self::Review { .. } => "review",
+            Self::Saved => "saved",
+            Self::Full => "full",
+            Self::Unavailable => "unavailable",
+            Self::Interval => "interval",
+            Self::Announcement => "announcement",
+        }
+    }
+}
+
+/// Generic operation outcomes returned only to the command source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationResult {
+    /// The operation finished successfully.
+    Completed,
+    /// Command authorization, routing or availability did not permit the operation.
+    Unavailable,
+    /// The operation failed after admission.
+    Failed,
+    /// The originating caller's transmit audio and keying are muted.
+    CallerMuted,
+    /// The originating caller's transmit audio and keying are unmuted.
+    CallerUnmuted,
 }
 
 /// Ordered units used by localized compound durations.
@@ -295,6 +452,23 @@ pub enum MessageArgument {
     Forms(MessageForms),
 }
 
+enum BuiltInArgument<'a> {
+    Text(Cow<'a, str>),
+    Number(f64),
+}
+
+struct BuiltInArguments<F>(F);
+
+impl<'a, F: FnMut(&'static str, BuiltInArgument<'a>)> BuiltInArguments<F> {
+    fn set(&mut self, name: &'static str, value: impl Into<Cow<'a, str>>) {
+        (self.0)(name, BuiltInArgument::Text(value.into()));
+    }
+
+    fn number(&mut self, name: &'static str, value: f64) {
+        (self.0)(name, BuiltInArgument::Number(value));
+    }
+}
+
 /// Catalog loading, validation, or formatting failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogError {
@@ -308,17 +482,95 @@ pub enum CatalogError {
     InvalidMessage,
 }
 
-type Bundle = FluentBundle<FluentResource>;
+type Bundle = FluentBundle<Arc<FluentResource>>;
 
+#[derive(Default)]
+pub(crate) struct InheritedArguments {
+    pub(crate) available: BTreeMap<String, MessageArgument>,
+    pub(crate) unavailable: BTreeMap<String, String>,
+}
+
+enum CandidateText {
+    Form(String),
+    Unavailable(String),
+}
+
+struct CatalogLayer {
+    bundle: Bundle,
+    resource: Arc<FluentResource>,
+    dependencies: std::sync::OnceLock<projection::Dependencies>,
+    // Complete lower same-language snapshots for argument-dependent per-form fallback.
+    lower: Vec<CatalogLayer>,
+    inherited: bool,
+}
+
+/// Immutable installed Fluent source layers in package/administrator precedence order.
+/// Each preparation gets a separate bundle based on these same pristine sources.
+pub struct InstalledMessageSources(BTreeMap<String, Vec<String>>);
+
+impl InstalledMessageSources {
+    /// Capture the installed locale files once on the management/bootstrap thread.
+    /// Missing optional translations use the same built-in English fallback as the runtime.
+    pub fn capture() -> Self {
+        Self::capture_from_catalog_dirs(&ADMIN_DIRS.map(Path::new), &PACKAGE_DIRS.map(Path::new))
+    }
+
+    fn capture_from_catalog_dirs(admin_dirs: &[&Path], package_dirs: &[&Path]) -> Self {
+        let mut layers = BTreeMap::<String, Vec<String>>::new();
+        for directory in package_dirs.iter().rev().chain(admin_dirs.iter().rev()) {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("ftl") {
+                    continue;
+                }
+                let Some(language) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if language.parse::<unic_langid::LanguageIdentifier>().is_ok()
+                    && let Some(source) = read_optional(&path)
+                {
+                    layers.entry(language.into()).or_default().push(source);
+                }
+            }
+        }
+        Self(layers)
+    }
+    /// Build a fresh installed-only catalog without filesystem access.
+    pub fn catalog(&self, language: &str) -> Result<MessageCatalog, CatalogError> {
+        MessageCatalog::from_installed(language, |language, catalog| {
+            if let Some(layers) = self.0.get(language) {
+                for layer in layers {
+                    catalog.add_overlay(language, layer);
+                }
+            }
+        })
+    }
+}
 /// One configuration generation's validated Fluent catalog.
 pub struct MessageCatalog {
-    english: Bundle,
+    english: CatalogLayer,
     // Low-to-high precedence; lookup falls back separately for each attribute.
-    overlays: Vec<Bundle>,
+    overlays: Vec<CatalogLayer>,
     translation_warnings: Vec<String>,
+    pub(crate) fallback_bindings: projection::MessageBindings,
+    pub(crate) inherited_bindings: projection::MessageBindings,
+    inherited_definitions: BTreeMap<String, projection::LocalizedMessage>,
 }
 
 impl MessageCatalog {
+    pub(crate) fn speech_is_english(&self) -> bool {
+        self.overlays
+            .last()
+            .unwrap_or(&self.english)
+            .bundle
+            .locales
+            .first()
+            .is_some_and(|locale| locale.language.as_str() == "en")
+    }
+
     /// Validation issues in the optional locale overlay; bad attributes use English fallback.
     pub fn translation_warnings(&self) -> &[String] {
         &self.translation_warnings
@@ -347,14 +599,23 @@ impl MessageCatalog {
         admin_dirs: &[PathBuf],
         package_dirs: &[PathBuf],
     ) -> Result<Self, CatalogError> {
-        let mut catalog = Self::from_sources("en-US", ENGLISH, None)?;
-        for language in std::iter::once("en-US").chain((locale != "en-US").then_some(locale)) {
-            let before = catalog.overlays.len();
+        Self::from_installed(locale, |language, catalog| {
             for directory in package_dirs.iter().rev().chain(admin_dirs.iter().rev()) {
                 if let Some(source) = read_optional(&catalog_path(directory, language)) {
                     catalog.add_overlay(language, &source);
                 }
             }
+        })
+    }
+
+    fn from_installed(
+        locale: &str,
+        mut layers: impl FnMut(&str, &mut Self),
+    ) -> Result<Self, CatalogError> {
+        let mut catalog = Self::from_sources("en-US", ENGLISH, None)?;
+        for language in std::iter::once("en-US").chain((locale != "en-US").then_some(locale)) {
+            let before = catalog.overlays.len();
+            layers(language, &mut catalog);
             if language != "en-US"
                 && before == catalog.overlays.len()
                 && catalog.translation_warnings.is_empty()
@@ -374,7 +635,7 @@ impl MessageCatalog {
         translation: Option<&str>,
     ) -> Result<Self, CatalogError> {
         let english = parse_bundle("en-US", english).map_err(|_| CatalogError::InvalidEnglish)?;
-        validate_english(&english)?;
+        validate_english(&english.bundle)?;
         let (translated, translation_warnings) = if locale == "en-US" {
             (None, Vec::new())
         } else {
@@ -383,7 +644,7 @@ impl MessageCatalog {
                 Some(source) => match parse_bundle(locale, source) {
                     Err(()) => (None, vec!["catalog is malformed".into()]),
                     Ok(bundle) => {
-                        let warnings = validate_translation(&bundle, true);
+                        let warnings = validate_translation(&bundle.bundle, true);
                         (Some(bundle), warnings)
                     }
                 },
@@ -393,6 +654,9 @@ impl MessageCatalog {
             english,
             overlays: translated.into_iter().collect(),
             translation_warnings,
+            fallback_bindings: Default::default(),
+            inherited_bindings: Default::default(),
+            inherited_definitions: Default::default(),
         })
     }
 
@@ -400,7 +664,7 @@ impl MessageCatalog {
         match parse_bundle(locale, source) {
             Ok(bundle) => {
                 self.translation_warnings
-                    .extend(validate_translation(&bundle, false));
+                    .extend(validate_translation(&bundle.bundle, false));
                 self.overlays.push(bundle);
             }
             Err(()) => self
@@ -412,6 +676,83 @@ impl MessageCatalog {
     /// Format three RF variants, falling back independently to English per attribute.
     pub fn format(&self, message: &Message<'_>) -> Result<MessageForms, CatalogError> {
         self.format_attributes(message.id(), |_| message.args())
+    }
+
+    /// Spell the callsign in speech while preserving its ordinary spelling in Morse and text.
+    pub(crate) fn format_voice_unread(
+        &self,
+        callsign: &str,
+        spoken_callsign: &str,
+        count: usize,
+    ) -> Result<MessageForms, CatalogError> {
+        self.format_attributes("voice-unread", |attribute| {
+            let mut args = FluentArgs::new();
+            args.set(
+                "callsign",
+                if attribute == "tts" {
+                    spoken_callsign
+                } else {
+                    callsign
+                },
+            );
+            args.set("count", count);
+            args
+        })
+    }
+
+    /// Resolve the keypad labels shared by menu rendering and speech prewarming.
+    pub(crate) fn voice_menu_keys(
+        &self,
+        terminator: char,
+    ) -> Result<(MessageForms, MessageForms), CatalogError> {
+        let back = char::from(VoicePrompt::back_command(terminator).as_bytes()[0]);
+        Ok((
+            self.format(&Message::DtmfSymbol { symbol: terminator })?,
+            self.format(&Message::DtmfSymbol { symbol: back })?,
+        ))
+    }
+
+    /// Resolve the fixed menu phrases for the active keypad and speech cache.
+    pub(crate) fn voice_menu_warmup(&self, symbol: char) -> Vec<String> {
+        let Ok((terminator, back)) = self.voice_menu_keys(symbol) else {
+            return Vec::new();
+        };
+        use VoicePrompt::*;
+        let prompts = [
+            Mailbox,
+            Pin,
+            Retry,
+            Folders,
+            Inbox,
+            Empty,
+            Destination,
+            RecordRf,
+            RecordPhone,
+            Review { send: true },
+            Review { send: false },
+            Saved,
+            Full,
+            Unavailable,
+            Interval,
+            Announcement,
+        ]
+        .into_iter()
+        .chain((1_u8..8).map(|abilities| Menu {
+            voice: abilities & 1 != 0,
+            announcement: abilities & 2 != 0,
+            phone: abilities & 4 != 0,
+        }));
+        prompts
+            .filter_map(|prompt| {
+                self.format(&Message::VoiceMenu {
+                    prompt,
+                    terminator: &terminator.tts,
+                    back: &back.tts,
+                })
+                .ok()
+            })
+            .map(|forms| forms.tts)
+            .collect()
     }
 
     /// Format the configured EchoLink identity in the normal local connection
@@ -524,29 +865,62 @@ impl MessageCatalog {
         )
     }
 
+    /// Use the real built-in contract during static validation for structural packaged parts.
+    pub(crate) fn validate_named(
+        &self,
+        id: &str,
+        args: &BTreeMap<String, MessageArgument>,
+    ) -> Result<MessageForms, CatalogError> {
+        self.format_attributes(id, |attribute| {
+            let mut values = required_sample_args(id);
+            set_named_arguments(&mut values, args, attribute);
+            values
+        })
+    }
+
     /// Format a validated configuration-selected ID; arguments are data, never content tokens.
     pub fn format_named(
         &self,
         id: &str,
         args: &BTreeMap<String, MessageArgument>,
     ) -> Result<MessageForms, CatalogError> {
-        self.format_attributes(id, |attribute| {
-            let mut values = FluentArgs::new();
-            for (name, value) in args {
-                match value {
-                    MessageArgument::Number(value) => values.set(name, *value),
-                    MessageArgument::Forms(forms) => values.set(
-                        name,
-                        match attribute {
-                            "text" => forms.text.as_str(),
-                            "tts" => forms.tts.as_str(),
-                            _ => forms.morse.as_str(),
-                        },
-                    ),
-                }
-            }
-            values
-        })
+        self.format_attributes(id, |attribute| named_arguments(args, attribute))
+    }
+
+    /// Format each candidate with the arguments supplied by its own declaration scope.
+    pub(crate) fn format_named_scoped(
+        &self,
+        id: &str,
+        current: &BTreeMap<String, MessageArgument>,
+        inherited: &InheritedArguments,
+    ) -> Result<MessageForms, CatalogError> {
+        self.format_candidates(
+            false,
+            |_| MAX_MESSAGE_BYTES,
+            |layer, attr| {
+                let message = layer.bundle.get_message(id)?;
+                let pattern = message.get_attribute(attr)?.value();
+                let args = named_arguments(
+                    if layer.inherited {
+                        &inherited.available
+                    } else {
+                        current
+                    },
+                    attr,
+                );
+                format_candidate_pattern(
+                    &layer.bundle,
+                    pattern,
+                    &args,
+                    layer.inherited.then_some(inherited),
+                    |text| {
+                        attr != "morse"
+                            || crate::runtime::morse_text(text).is_some()
+                            || (id == "remote-unit" && text.is_empty())
+                    },
+                )
+            },
+        )
     }
 
     fn format_attributes<'a>(
@@ -565,22 +939,63 @@ impl MessageCatalog {
         arguments: impl Fn(&str) -> FluentArgs<'a>,
         maximum: impl Fn(&str) -> usize,
     ) -> Result<MessageForms, CatalogError> {
+        self.format_checked(arguments, maximum, |bundle, attribute, args| {
+            let output = format_attribute(bundle, id, attribute, args)?;
+            // Named playback checks projected Morse per candidate, including lower same-locale forms.
+            let require = self.english.dependencies.get().is_some()
+                && attribute == "morse"
+                && !(id == "remote-unit" && output.is_empty());
+            (!require || crate::runtime::morse_text(&output).is_some()).then_some(output)
+        })
+    }
+
+    fn format_checked<'a>(
+        &self,
+        arguments: impl Fn(&str) -> FluentArgs<'a>,
+        maximum: impl Fn(&str) -> usize,
+        format: impl Fn(&Bundle, &str, &FluentArgs<'_>) -> Option<String>,
+    ) -> Result<MessageForms, CatalogError> {
+        self.format_candidates(false, maximum, |layer, attr| {
+            format(&layer.bundle, attr, &arguments(attr)).map(CandidateText::Form)
+        })
+    }
+
+    fn format_candidates(
+        &self,
+        english_only: bool,
+        maximum: impl Fn(&str) -> usize,
+        format: impl Fn(&CatalogLayer, &str) -> Option<CandidateText>,
+    ) -> Result<MessageForms, CatalogError> {
         let mut output = Vec::with_capacity(3);
         for attribute in ATTRIBUTES {
-            let args = arguments(attribute);
             let mut too_long = false;
             let text = self
                 .overlays
                 .iter()
                 .rev()
                 .chain(std::iter::once(&self.english))
+                .flat_map(|layer| std::iter::once(layer).chain(layer.lower.iter().rev()))
                 .find_map(|bundle| {
-                    let text = format_attribute(bundle, id, attribute, &args)?;
-                    if text.len() > maximum(attribute) {
+                    if english_only && !std::ptr::eq(bundle, &self.english) {
+                        return None;
+                    }
+                    let candidate = format(bundle, attribute)?;
+                    let CandidateText::Form(text) = candidate else {
+                        return Some(candidate);
+                    };
+                    if text.contains('\0') {
+                        return None;
+                    }
+                    let length = if attribute == "tts" {
+                        speech_text_bytes(&text)
+                    } else {
+                        text.len()
+                    };
+                    if length > maximum(attribute) {
                         too_long = true;
                         None
                     } else {
-                        Some(text)
+                        Some(CandidateText::Form(text))
                     }
                 })
                 .ok_or(if too_long {
@@ -588,7 +1003,20 @@ impl MessageCatalog {
                 } else {
                     CatalogError::InvalidMessage
                 })?;
-            output.push(text);
+            match text {
+                CandidateText::Form(text) => output.push(text),
+                CandidateText::Unavailable(label) => {
+                    let argument = MessageArgument::Forms(MessageForms {
+                        text: label.clone(),
+                        tts: label.clone(),
+                        morse: label,
+                    });
+                    return self.format_named(
+                        "site-value-unavailable",
+                        &BTreeMap::from([("label".into(), argument)]),
+                    );
+                }
+            }
         }
         let mut output = output.into_iter();
         Ok(MessageForms {
@@ -761,9 +1189,14 @@ impl MessageCatalog {
 }
 
 impl Message<'_> {
-    fn id(&self) -> &'static str {
+    pub(crate) fn id(&self) -> &'static str {
         match self {
+            Self::PhoneDialFailure { .. } => "phone-dial-failure",
             Self::PhoneAuthentication { .. } => "phone-authentication",
+            Self::VoiceMenu { .. } => "voice-menu",
+            Self::VoiceAnnouncementChoice { .. } => "voice-announcement-choice",
+            Self::VoiceUnread { .. } => "voice-unread",
+            Self::OperationResult { .. } => "operation-result",
             Self::DtmfMacroStopped => "dtmf-macro-stopped",
             Self::PadTestEmpty => "pad-test-empty",
             Self::PadTestOverflow => "pad-test-overflow",
@@ -799,14 +1232,110 @@ impl Message<'_> {
         }
     }
 
+    pub(crate) fn captured_arguments(&self) -> BTreeMap<String, MessageArgument> {
+        let mut captured = BTreeMap::new();
+        self.write_arguments(BuiltInArguments(|name: &'static str, value| {
+            let argument = match value {
+                BuiltInArgument::Text(value) => {
+                    let value = value.into_owned();
+                    MessageArgument::Forms(MessageForms {
+                        text: value.clone(),
+                        tts: value.clone(),
+                        morse: value,
+                    })
+                }
+                BuiltInArgument::Number(value) => MessageArgument::Number(value),
+            };
+            captured.insert(name.into(), argument);
+        }));
+        captured
+    }
+
     fn args(&self) -> FluentArgs<'_> {
         let mut args = FluentArgs::new();
+        self.write_arguments(BuiltInArguments(|name, value| match value {
+            BuiltInArgument::Text(value) => args.set(name, value),
+            BuiltInArgument::Number(value) => args.set(name, value),
+        }));
+        args
+    }
+
+    fn write_arguments<'a>(
+        &'a self,
+        mut args: BuiltInArguments<impl FnMut(&'static str, BuiltInArgument<'a>)>,
+    ) {
         match self {
+            Self::PhoneDialFailure { status } => {
+                args.set(
+                    "reason",
+                    match status {
+                        486 | 600 => "busy",
+                        408 | 480 => "unanswered",
+                        403 | 603 => "declined",
+                        _ => "failed",
+                    },
+                );
+            }
+            Self::OperationResult { result } => {
+                args.set(
+                    "result",
+                    match result {
+                        OperationResult::Completed => "completed",
+                        OperationResult::Unavailable => "unavailable",
+                        OperationResult::Failed => "failed",
+                        OperationResult::CallerMuted => "muted",
+                        OperationResult::CallerUnmuted => "unmuted",
+                    },
+                );
+            }
+            Self::VoiceMenu {
+                prompt,
+                terminator,
+                back,
+            } => {
+                args.set("state", prompt.key());
+                args.set("terminator", *terminator);
+                args.set("back", *back);
+                if let VoicePrompt::Review { send } = prompt {
+                    args.set("review_action", if *send { "send" } else { "save" });
+                }
+                let VoicePrompt::Menu {
+                    voice,
+                    announcement,
+                    phone,
+                } = *prompt
+                else {
+                    return;
+                };
+                for (key, allowed) in [
+                    ("voice", voice),
+                    ("announcement", announcement),
+                    ("phone", phone),
+                ] {
+                    args.set(key, if allowed { "shown" } else { "hidden" });
+                }
+            }
+            Self::VoiceAnnouncementChoice {
+                name,
+                terminator,
+                back,
+            } => {
+                args.set("name", *name);
+                args.set("terminator", *terminator);
+                args.set("back", *back);
+            }
+            Self::VoiceUnread { callsign, count } => {
+                args.set("callsign", *callsign);
+                args.number("count", *count as f64);
+            }
             Self::PhoneAuthentication { prompt } => {
                 args.set(
                     "state",
                     match prompt {
                         PhoneAuthenticationPrompt::Login => "login",
+                        PhoneAuthenticationPrompt::Password => "password",
+                        PhoneAuthenticationPrompt::Unavailable => "unavailable",
+                        PhoneAuthenticationPrompt::Failed => "failed",
                         PhoneAuthenticationPrompt::Retry => "retry",
                         PhoneAuthenticationPrompt::Authenticated => "authenticated",
                     },
@@ -843,7 +1372,7 @@ impl Message<'_> {
                 },
             ),
             Self::LinkStatus { count, peer, mode } => {
-                args.set("count", *count as i64);
+                args.number("count", (*count as i64) as f64);
                 args.set("peer", *peer);
                 args.set(
                     "mode",
@@ -892,7 +1421,7 @@ impl Message<'_> {
                 args.set("time_remaining", *time_remaining);
             }
             Self::DurationPart { count, unit } => {
-                args.set("count", *count as i64);
+                args.number("count", (*count as i64) as f64);
                 args.set("unit", unit.key());
             }
             Self::RepeaterTimedOut { duration } => args.set("duration", *duration),
@@ -900,21 +1429,49 @@ impl Message<'_> {
                 peak_dbfs,
                 rms_dbfs,
             } => {
-                args.set("peak_dbfs", i64::from(*peak_dbfs));
-                args.set("rms_dbfs", i64::from(*rms_dbfs));
+                args.number("peak_dbfs", f64::from(*peak_dbfs));
+                args.number("rms_dbfs", f64::from(*rms_dbfs));
             }
         }
-        args
     }
 }
 
-fn parse_bundle(locale: &str, source: &str) -> Result<Bundle, ()> {
+fn named_arguments<'a>(
+    args: &'a BTreeMap<String, MessageArgument>,
+    attribute: &str,
+) -> FluentArgs<'a> {
+    let mut values = FluentArgs::new();
+    set_named_arguments(&mut values, args, attribute);
+    values
+}
+
+fn set_named_arguments<'a>(
+    values: &mut FluentArgs<'a>,
+    args: &'a BTreeMap<String, MessageArgument>,
+    attribute: &str,
+) {
+    for (name, value) in args {
+        match value {
+            MessageArgument::Number(value) => values.set(name, *value),
+            MessageArgument::Forms(forms) => values.set(name, forms.attribute(attribute)),
+        }
+    }
+}
+
+fn parse_bundle(locale: &str, source: &str) -> Result<CatalogLayer, ()> {
     let locale: LanguageIdentifier = locale.parse().map_err(|_| ())?;
-    let resource = FluentResource::try_new(source.to_owned()).map_err(|_| ())?;
+    let resource = Arc::new(FluentResource::try_new(source.to_owned()).map_err(|_| ())?);
     let mut bundle = FluentBundle::new_concurrent(vec![locale]);
     bundle.set_use_isolating(false);
-    bundle.add_resource(resource).map_err(|_| ())?;
-    Ok(bundle)
+    bundle.add_builtins().map_err(|_| ())?;
+    bundle.add_resource(resource.clone()).map_err(|_| ())?;
+    Ok(CatalogLayer {
+        bundle,
+        resource,
+        dependencies: Default::default(),
+        lower: Vec::new(),
+        inherited: false,
+    })
 }
 
 fn validate_english(bundle: &Bundle) -> Result<(), CatalogError> {
@@ -990,8 +1547,28 @@ fn required_sample_args(id: &str) -> FluentArgs<'static> {
         return args;
     }
     match id {
+        "phone-dial-failure" => args.set("reason", "busy"),
+        "operation-result" => args.set("result", "failed"),
         "phone-authentication" => {
             args.set("state", "login");
+        }
+        "voice-menu" => {
+            args.set("state", "menu");
+            args.set("voice", "shown");
+            args.set("phone", "shown");
+            args.set("announcement", "shown");
+            args.set("terminator", "pound");
+            args.set("back", "star");
+            args.set("review_action", "send");
+        }
+        "voice-announcement-choice" => {
+            args.set("name", "Test announcement");
+            args.set("terminator", "pound");
+            args.set("back", "star");
+        }
+        "voice-unread" => {
+            args.set("callsign", "K1ABC");
+            args.set("count", 2);
         }
         "echo-peer-identity" => {
             args.set("mode", "both");
@@ -1053,6 +1630,38 @@ fn required_sample_args(id: &str) -> FluentArgs<'static> {
         _ => {}
     }
     args
+}
+
+// Resolve first so only variables the chosen Fluent branch actually reads can replace the segment.
+fn format_candidate_pattern(
+    bundle: &Bundle,
+    pattern: &fluent_syntax::ast::Pattern<&str>,
+    args: &FluentArgs<'_>,
+    inherited: Option<&InheritedArguments>,
+    valid: impl FnOnce(&str) -> bool,
+) -> Option<CandidateText> {
+    use fluent_bundle::{
+        FluentError,
+        resolver::{ResolverError, errors::ReferenceKind},
+    };
+    let mut errors = Vec::new();
+    let rendered = bundle.format_pattern(pattern, Some(args), &mut errors);
+    if errors.is_empty() {
+        return valid(&rendered).then(|| CandidateText::Form(rendered.into_owned()));
+    }
+    let inherited = inherited?;
+    errors.iter().find_map(|error| {
+        let FluentError::ResolverError(ResolverError::Reference(ReferenceKind::Variable { id })) =
+            error
+        else {
+            return None;
+        };
+        inherited
+            .unavailable
+            .get(id)
+            .cloned()
+            .map(CandidateText::Unavailable)
+    })
 }
 
 fn format_attribute(

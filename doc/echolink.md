@@ -119,8 +119,8 @@ An empty node value clears an inherited text or list value.
 | `directory_refresh_ms` | `240000` | Time between station-list updates. |
 | `directory_retry_ms` | `20000` | Wait after a failed directory operation before trying the next server. |
 | `directory_freshness_ms` | `900000` | Oldest station list allowed for a new call. |
-| `receive_gain_db` | `-3` | EchoLink receive gain, from -60 to +60 dB. |
-| `transmit_gain_db` | `3` | EchoLink send gain, from -60 to +60 dB. |
+| `receive_gain_db` | `0` | EchoLink receive gain, from -60 to +60 dB. |
+| `transmit_gain_db` | `0` | EchoLink send gain, from -60 to +60 dB. |
 | `announcement` | `node` | Connection notice: `off`, `node`, `callsign`, or `both`. Both says the node number first. |
 | `telemetry` | `demand` | Peer telemetry: `off`, `on`, `follow`, or `demand`. |
 | `telemetry_dynamic` | `yes` | Allow an unlocked administrator to change that mode by command. |

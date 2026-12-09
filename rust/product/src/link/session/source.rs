@@ -1,4 +1,5 @@
 //! Source-rate detection and retained mute metadata; the provider owns raw retries.
+use super::MAX_PEER_INPUT_SAMPLES;
 use crate::{
     Error,
     link::ring::{InboundProducer, MuteSpan},
@@ -10,7 +11,7 @@ const EMPTY: MuteSpan = MuteSpan { start: 0, end: 0 };
 /// Collect valid lookback in this burst's half-open window before opening mute.
 fn collect_mute_start(
     first: &mut Option<u64>,
-    signals: &PeerSignals,
+    signals: Option<&PeerSignals>,
     start: u64,
     end: u64,
     burst_start: u64,
@@ -20,28 +21,35 @@ fn collect_mute_start(
     let to = start.saturating_add_signed(range.end).min(end);
     if from < to {
         *first = Some(first.map_or(from, |old| old.min(from)));
-        signals.set_dtmf_muted(true);
+        if let Some(signals) = signals {
+            signals.set_dtmf_muted(true);
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Cached {
+    epoch: u64,
     start: u64,
     count: usize,
     next: usize,
     concealed: bool,
 }
 
-pub(super) struct Decoded<'a> {
+pub(in crate::link) struct Decoded<'a> {
     pub start: u64,
     pub pcm: &'a [f32],
+    pub epoch: u64,
     pub concealed: bool,
 }
 
 /// One serial receive owner. Cached metadata describes transformed samples in
 /// PeerSession's existing scratch block; raw rejected PCM remains provider-owned.
-pub(super) struct SourceIngress {
+pub(in crate::link) struct SourceIngress {
     detector: DtmfDetector,
+    partition: usize,
+    private: bool,
+    pending_tone: bool,
     muting: bool,
     command_muted: bool,
     generation: u64,
@@ -53,7 +61,7 @@ pub(super) struct SourceIngress {
     pending_mute: Option<MuteSpan>,
 }
 
-// PeerIo admits at most 4096 samples, divided into 64-sample partitions.
+// PeerIo admits at most 4096 samples, divided into partitions of at least 64 samples.
 // Each pass appends at most 64 ranges; merging can only reduce that count.
 fn span(spans: &mut [MuteSpan; 64], count: &mut usize, start: u64, end: u64) {
     if start >= end {
@@ -71,8 +79,22 @@ fn span(spans: &mut [MuteSpan; 64], count: &mut usize, start: u64, end: u64) {
 
 impl SourceIngress {
     pub(super) fn new(muting: bool) -> Result<Self, Error> {
+        Self::at_rate(muting, 8000, false)
+    }
+
+    pub(in crate::link) fn phone(rate: u32) -> Result<Self, Error> {
+        Self::at_rate(true, rate, true)
+    }
+
+    fn at_rate(muting: bool, rate: u32, private: bool) -> Result<Self, Error> {
+        if !matches!(rate, 8000 | 16000 | 48000) {
+            return Err(Error::UnsupportedFormat);
+        }
         Ok(Self {
-            detector: DtmfDetector::at_rate(muting, 8000).map_err(|_| Error::UnsupportedFormat)?,
+            detector: DtmfDetector::at_rate(muting, rate).map_err(|_| Error::UnsupportedFormat)?,
+            partition: rate as usize / 125,
+            private,
+            pending_tone: false,
             muting,
             command_muted: false,
             generation: 1,
@@ -91,6 +113,7 @@ impl SourceIngress {
             .map_err(|_| Error::InvalidFrame)?;
         self.generation = self.generation.checked_add(1).ok_or(Error::InvalidFrame)?;
         self.command_muted = false;
+        self.pending_tone = false;
         self.burst_start = None;
         self.cached = None;
         self.span_count = 0;
@@ -118,15 +141,20 @@ impl SourceIngress {
 
     // Loss is not contiguous fresh tone. Complete only an already qualified
     // real digit; never let analysis windows straddle unknown or codec-PLC PCM.
-    fn discontinuity(&mut self, mut emit: impl FnMut(char)) -> Result<(), Error> {
+    pub(in crate::link) fn discontinuity(
+        &mut self,
+        mut emit: impl FnMut(char),
+    ) -> Result<(), Error> {
         let command_muted = &mut self.command_muted;
         let muting = self.muting;
+        let private = self.private;
+        self.pending_tone = false;
         self.detector
             .process_spans(
                 false,
                 &mut [],
                 |digit| {
-                    *command_muted = muting && digit != '#';
+                    *command_muted = muting && (private || digit != '#');
                     emit(digit);
                 },
                 std::mem::drop,
@@ -134,19 +162,22 @@ impl SourceIngress {
             .map_err(|_| Error::InvalidFrame)
     }
 
-    pub(super) fn audio(
+    /// Detection takes place once, including when the provider retries a suffix on a later read.
+    pub(in crate::link) fn prepare(
         &mut self,
-        inbound: &mut InboundProducer,
-        scratch: &mut [f32],
-        block: Decoded<'_>,
+        signals: Option<&PeerSignals>,
+        scratch: &mut [f32; MAX_PEER_INPUT_SAMPLES],
+        block: &Decoded<'_>,
         mut emit: impl FnMut(char),
-    ) -> Result<usize, Error> {
-        if !self.flush_mute(inbound)? || block.pcm.is_empty() {
-            return Ok(0);
+        mut onset: impl FnMut(),
+    ) -> Result<(), Error> {
+        if block.pcm.is_empty()
+            || block.pcm.len() > scratch.len()
+            || block.start.checked_add(block.pcm.len() as u64).is_none()
+        {
+            return Err(Error::InvalidFrame);
         }
         if self.cached.is_none() {
-            // PeerIo bounds input to 4096 samples before entering this method;
-            // the sole caller supplies its equally sized, preallocated scratch.
             let burst_start = *self.burst_start.get_or_insert(block.start);
             let concealed_muted =
                 block.concealed && (self.command_muted || self.detector.suppressing());
@@ -157,8 +188,11 @@ impl SourceIngress {
             self.span_count = 0;
             // Eight-ms partitions bound the end-of-command mute granularity.
             // Each offered source block is detected once, never again on retry.
-            for (part, pcm) in scratch[..block.pcm.len()].chunks_mut(64).enumerate() {
-                let start = block.start + (part * 64) as u64;
+            for (part, pcm) in scratch[..block.pcm.len()]
+                .chunks_mut(self.partition)
+                .enumerate()
+            {
+                let start = block.start + (part * self.partition) as u64;
                 let end = start + pcm.len() as u64;
                 let was_muted = self.command_muted;
                 let mut digit = None;
@@ -175,7 +209,7 @@ impl SourceIngress {
                             |range| {
                                 collect_mute_start(
                                     &mut first,
-                                    inbound.signals(),
+                                    signals,
                                     start,
                                     end,
                                     burst_start,
@@ -184,6 +218,17 @@ impl SourceIngress {
                             },
                         )
                         .map_err(|_| Error::InvalidFrame)?;
+                }
+                if self.private && !block.concealed {
+                    let pending = if digit.is_some() {
+                        self.detector.suppressing()
+                    } else {
+                        self.pending_tone || first.is_some()
+                    };
+                    if pending && (!self.pending_tone || digit.is_some()) {
+                        onset();
+                    }
+                    self.pending_tone = pending;
                 }
                 let muted = self.muting
                     && (was_muted || first.is_some() || digit.is_some() || concealed_muted);
@@ -198,10 +243,11 @@ impl SourceIngress {
                     );
                 }
                 if !block.concealed {
-                    self.command_muted = muted && digit != Some('#');
+                    self.command_muted = muted && (self.private || digit != Some('#'));
                 }
             }
             self.cached = Some(Cached {
+                epoch: block.epoch,
                 start: block.start,
                 count: block.pcm.len(),
                 next: 0,
@@ -215,6 +261,63 @@ impl SourceIngress {
         {
             return Err(Error::InvalidFrame);
         }
+        Ok(())
+    }
+    pub(in crate::link) fn digit_capacity(&self, len: usize) -> usize {
+        if self.cached.is_some() {
+            0
+        } else {
+            len.div_ceil(self.partition)
+        }
+    }
+    pub(in crate::link) fn limit(&self, offered: usize) -> usize {
+        offered.min(self.cached.map_or(4096, |c| c.count - c.next))
+    }
+    pub(in crate::link) fn muted(&self) -> bool {
+        self.command_muted || self.detector.suppressing()
+    }
+    pub(in crate::link) fn hold(&mut self) {
+        self.command_muted = true;
+    }
+    pub(in crate::link) fn release(&mut self) -> bool {
+        if self.pending_tone || self.cached.is_some() {
+            return false;
+        }
+        self.command_muted = false;
+        true
+    }
+    pub(in crate::link) fn earliest_mute(&self) -> Option<u64> {
+        self.spans[..self.span_count].first().map(|span| span.start)
+    }
+    pub(in crate::link) fn accepted(&mut self, len: usize) -> Result<(), Error> {
+        let cached = self.cached.as_mut().ok_or(Error::InvalidFrame)?;
+        if len > cached.count - cached.next {
+            return Err(Error::InvalidFrame);
+        }
+        cached.next += len;
+        if cached.next == cached.count {
+            self.cached = None;
+        }
+        Ok(())
+    }
+    pub(in crate::link) fn abandon(&mut self, emit: impl FnMut(char)) -> Result<(), Error> {
+        self.cached = None;
+        self.burst_start = None;
+        self.discontinuity(emit)
+    }
+
+    pub(super) fn audio(
+        &mut self,
+        inbound: &mut InboundProducer,
+        scratch: &mut [f32; MAX_PEER_INPUT_SAMPLES],
+        block: Decoded<'_>,
+        mut emit: impl FnMut(char),
+    ) -> Result<usize, Error> {
+        if !self.flush_mute(inbound)? || block.pcm.is_empty() {
+            return Ok(0);
+        }
+        self.prepare(Some(inbound.signals()), scratch, &block, &mut emit, || {})?;
+        let cached = self.cached.as_mut().ok_or(Error::InvalidFrame)?;
         let end = block.start + block.pcm.len() as u64;
         let mut offered = [EMPTY; 64];
         let mut count = 0;
@@ -227,11 +330,12 @@ impl SourceIngress {
             );
         }
         let accepted = inbound
-            .write_tagged(
+            .write_received_tagged(
                 &scratch[cached.next..cached.next + block.pcm.len()],
                 self.generation,
                 block.start,
                 &offered[..count],
+                cached.epoch,
             )
             .map_err(|_| Error::Write)?;
         cached.next += accepted;
@@ -315,13 +419,13 @@ mod tests {
     fn clipped_empty_spans_are_ignored_and_disjoint_metadata_is_bounded() {
         let signals = PeerSignals::new();
         let mut first = None;
-        collect_mute_start(&mut first, &signals, 100, 164, 100, -64..0);
+        collect_mute_start(&mut first, Some(&signals), 100, 164, 100, -64..0);
         assert_eq!(first, None);
         assert!(!signals.dtmf_muted());
-        collect_mute_start(&mut first, &signals, 100, 164, 100, 32..100);
+        collect_mute_start(&mut first, Some(&signals), 100, 164, 100, 32..100);
         assert_eq!(first, Some(132));
         assert!(signals.dtmf_muted());
-        collect_mute_start(&mut first, &signals, 100, 164, 100, -32..16);
+        collect_mute_start(&mut first, Some(&signals), 100, 164, 100, -32..16);
         assert_eq!(first, Some(100));
         let mut spans = [EMPTY; 64];
         let mut count = 0;
@@ -354,6 +458,7 @@ mod tests {
                     &mut inbound,
                     &mut scratch,
                     Decoded {
+                        epoch: 0,
                         start: 0,
                         pcm: &[],
                         concealed: false
@@ -377,6 +482,7 @@ mod tests {
                     &mut inbound,
                     &mut scratch,
                     Decoded {
+                        epoch: 0,
                         start: 0,
                         pcm: &tone,
                         concealed: false
@@ -391,6 +497,7 @@ mod tests {
                         &mut inbound,
                         &mut scratch,
                         Decoded {
+                            epoch: 0,
                             start: 256,
                             pcm: &tone[..160],
                             concealed: true
@@ -418,6 +525,92 @@ mod tests {
     }
 
     #[test]
+    fn receive_source_rejects_invalid_blocks_without_spending_sample_credit() {
+        assert!(matches!(
+            SourceIngress::phone(44_100),
+            Err(Error::UnsupportedFormat)
+        ));
+        let mut source = SourceIngress::phone(48_000).unwrap();
+        let mut scratch = [0.0; MAX_PEER_INPUT_SAMPLES];
+        let too_large = [0.0; MAX_PEER_INPUT_SAMPLES + 1];
+        let quiet = [0.0; 120];
+        let mut offer = |source: &mut SourceIngress, start, pcm| {
+            source.prepare(
+                None,
+                &mut scratch,
+                &Decoded {
+                    epoch: 0,
+                    start,
+                    pcm,
+                    concealed: false,
+                },
+                |_| panic!("silence cannot contain a digit"),
+                || panic!("silence cannot start a digit"),
+            )
+        };
+        for (start, pcm) in [(0, &[][..]), (0, too_large.as_slice()), (u64::MAX, &quiet)] {
+            assert_eq!(offer(&mut source, start, pcm), Err(Error::InvalidFrame));
+            assert!(source.release());
+        }
+
+        offer(&mut source, 300, &quiet).unwrap();
+        source.accepted(80).unwrap();
+        assert_eq!(source.accepted(41), Err(Error::InvalidFrame));
+        assert_eq!(source.limit(120), 40);
+        offer(&mut source, 380, &quiet[80..]).unwrap();
+        source.accepted(40).unwrap();
+        assert!(source.release());
+        assert_eq!(source.limit(120), 120);
+    }
+
+    #[test]
+    fn private_command_mute_waits_for_buffered_audio_and_a_pending_digit() {
+        let mut source = SourceIngress::phone(8000).unwrap();
+        let mut scratch = [0.0; MAX_PEER_INPUT_SAMPLES];
+        let quiet = [0.0; 160];
+        let tone = five_tone(256);
+        let mut digits = Vec::new();
+        let mut onsets = 0;
+
+        source.hold();
+        let mut offer = |source: &mut SourceIngress, start, pcm| {
+            source.prepare(
+                None,
+                &mut scratch,
+                &Decoded {
+                    epoch: 0,
+                    start,
+                    pcm,
+                    concealed: false,
+                },
+                |digit| digits.push(digit),
+                || onsets += 1,
+            )
+        };
+        offer(&mut source, 0, &quiet).unwrap();
+        assert_eq!(source.digit_capacity(quiet.len()), 0);
+        source.accepted(80).unwrap();
+        assert!(!source.release());
+        assert!(source.muted());
+
+        // The retained suffix keeps its first analysis and releases the
+        // command only after the source has acknowledged all its samples.
+        offer(&mut source, 80, &quiet[80..]).unwrap();
+        source.accepted(80).unwrap();
+        assert!(source.release());
+        assert!(!source.muted());
+
+        offer(&mut source, 160, &tone).unwrap();
+        source.accepted(tone.len()).unwrap();
+        assert!(onsets > 0);
+        assert!(!source.release());
+        source.discontinuity(|digit| digits.push(digit)).unwrap();
+        assert_eq!(digits, ['5']);
+        assert!(source.release());
+        assert!(!source.muted());
+    }
+
+    #[test]
     fn enabling_muting_during_digit_completion_preserves_the_completed_command() {
         let (mut inbound, _) = InboundRing::open(8000, InboundPolicy::Echo).unwrap();
         let mut source = SourceIngress::new(false).unwrap();
@@ -431,6 +624,7 @@ mod tests {
                     &mut inbound,
                     &mut scratch,
                     Decoded {
+                        epoch: 0,
                         start,
                         pcm: &pcm,
                         concealed: false
@@ -447,6 +641,7 @@ mod tests {
                 &mut inbound,
                 &mut scratch,
                 Decoded {
+                    epoch: 0,
                     start: 408,
                     pcm: &[0.0; 102],
                     concealed: false
@@ -475,6 +670,7 @@ mod tests {
                     &mut inbound,
                     &mut scratch,
                     Decoded {
+                        epoch: 0,
                         start,
                         pcm: &pcm,
                         concealed: false
@@ -505,6 +701,7 @@ mod tests {
                 &mut inbound,
                 &mut scratch,
                 Decoded {
+                    epoch: 0,
                     start: 4096,
                     pcm: &pcm,
                     concealed: false
@@ -524,6 +721,7 @@ mod tests {
                     &mut inbound,
                     &mut scratch,
                     Decoded {
+                        epoch: 0,
                         start,
                         pcm: samples,
                         concealed
@@ -546,6 +744,7 @@ mod tests {
                 &mut inbound,
                 &mut scratch,
                 Decoded {
+                    epoch: 0,
                     start: 6176,
                     pcm: remaining,
                     concealed: false
@@ -574,6 +773,7 @@ mod tests {
                     &mut inbound,
                     &mut scratch,
                     Decoded {
+                        epoch: 0,
                         start: 0,
                         pcm: &five_tone(256),
                         concealed: false
@@ -594,6 +794,7 @@ mod tests {
                         &mut inbound,
                         &mut scratch,
                         Decoded {
+                            epoch: 0,
                             start: 416,
                             pcm: &[],
                             concealed: false
@@ -627,6 +828,7 @@ mod tests {
                 &mut inbound,
                 &mut scratch,
                 Decoded {
+                    epoch: 0,
                     start: 0,
                     pcm: &five_tone(256),
                     concealed: false

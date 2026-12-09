@@ -3,9 +3,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 pub mod abi;
+#[cfg(speech_adapter)]
+mod lexicon;
 mod process;
 mod provider;
 mod result;
+#[cfg(all(speech_adapter, target_os = "linux"))]
+mod sherpa_transport;
 #[cfg(file_adapter)]
 pub use provider::rptadv_file_adapter_descriptor;
 #[cfg(speech_adapter)]
@@ -17,7 +21,7 @@ pub struct Config {
     /// FFmpeg executable, resolved through PATH when not absolute.
     #[cfg(file_adapter)]
     pub ffmpeg: PathBuf,
-    /// Piper executable, resolved through PATH when not absolute.
+    /// Legacy helper dispatcher for non-neural voice selectors.
     #[cfg(speech_adapter)]
     pub piper: PathBuf,
     /// Monotonic time budget for each subprocess, normally 30 seconds.
@@ -37,18 +41,24 @@ pub struct ChildReaper {
 
 struct Preparation {
     config: Config,
+    #[cfg(all(speech_adapter, target_os = "linux"))]
+    sherpa: sherpa_transport::Session,
 }
 
 impl Preparation {
     fn new(config: Config) -> Self {
-        Self { config }
+        Self {
+            #[cfg(all(speech_adapter, target_os = "linux"))]
+            sherpa: sherpa_transport::Session::new(&config),
+            config,
+        }
     }
     #[cfg(file_adapter)]
     fn open_file(
         &self,
         path: &std::path::Path,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<process::PcmStream, MediaError> {
+    ) -> Result<provider::MediaStream, MediaError> {
         if cancelled() {
             return Err(MediaError::Cancelled);
         }
@@ -75,7 +85,9 @@ impl Preparation {
         ]);
         command.stdin(std::process::Stdio::from(input));
         let child = process::ChildStream::spawn(&self.config, &mut command, None, cancelled)?;
-        process::PcmStream::f32_wave(child, cancelled)
+        Ok(provider::MediaStream::child(process::PcmStream::f32_wave(
+            child,
+        )))
     }
     #[cfg(speech_adapter)]
     fn open_speech(
@@ -85,7 +97,7 @@ impl Preparation {
         speed_percent: u32,
         level_db: i32,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<process::PcmStream, MediaError> {
+    ) -> Result<provider::MediaStream, MediaError> {
         if text.is_empty() || !(1..=1000).contains(&speed_percent) || !(-60..=0).contains(&level_db)
         {
             return Err(MediaError::InvalidRequest);
@@ -93,19 +105,29 @@ impl Preparation {
         if cancelled() {
             return Err(MediaError::Cancelled);
         }
+        #[cfg(target_os = "linux")]
+        if model
+            .extension()
+            .is_some_and(|extension| extension == "onnx")
+        {
+            return self
+                .sherpa
+                .open(model, text, speed_percent, level_db)
+                .map(provider::MediaStream::sherpa);
+        }
         let model_config = model_config_path(model);
         let bytes = std::fs::read(model_config).map_err(process::io_error)?;
-        let config: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| MediaError::ProcessFailed)?;
+        let config = rptadv_json::decode_value(&bytes).map_err(|_| MediaError::ProcessFailed)?;
         let sample_rate_hz = config
             .get("audio")
             .and_then(|audio| audio.get("sample_rate"))
-            .and_then(serde_json::Value::as_u64)
+            .and_then(|rate| rate.as_u64())
             .and_then(|rate| u32::try_from(rate).ok())
             .filter(|rate| (8_000..=192_000).contains(rate))
             .ok_or(MediaError::InvalidOutput)?;
         let scale = 100_000_000 / speed_percent;
         let length = format!("{:03}.{:06}", scale / 1_000_000, scale % 1_000_000);
+        let gain = 10_f32.powf(level_db as f32 / 20.0);
         let mut command = std::process::Command::new(&self.config.piper);
         command
             .arg("--model")
@@ -113,14 +135,18 @@ impl Preparation {
             .arg("--output_raw")
             .arg("--length_scale")
             .arg(length);
-        let gain = 10_f32.powf(level_db as f32 / 20.0);
+        let text = lexicon::lexicalize(text);
         let child = process::ChildStream::spawn(
             &self.config,
             &mut command,
             Some(text.as_bytes()),
             cancelled,
         )?;
-        Ok(process::PcmStream::s16_raw(child, sample_rate_hz, gain))
+        Ok(provider::MediaStream::child(process::PcmStream::s16_raw(
+            child,
+            sample_rate_hz,
+            gain,
+        )))
     }
 }
 

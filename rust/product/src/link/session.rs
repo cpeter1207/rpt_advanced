@@ -7,6 +7,7 @@ use super::{
         RingError,
     },
     source_clock::SourceClock,
+    status_audio::{DecodedMeter, PeerMeasurements, PeerReaders},
 };
 use crate::{
     Error,
@@ -15,12 +16,12 @@ use crate::{
 use rpt_advanced_core::{
     audio::LinkAudioConsumer,
     link::{
-        ClassifiedText, HumanMessage, Peer, Protocol, ProtocolId, TextAudience, TextOrigin,
-        classify_asl,
+        ClassifiedText, HumanMessage, Peer, PeerReply, Protocol, ProtocolId, RegenerationOrigin,
+        TextAudience, TextOrigin, classify_asl,
     },
 };
 use rtrb::{Consumer, Producer, RingBuffer};
-mod source;
+pub(super) mod source;
 use source::{Decoded, SourceIngress};
 use std::{
     ffi::{CString, c_void},
@@ -56,21 +57,63 @@ pub enum Command {
         inbound: InboundProducer,
         /// Unique replacement native outbound consumer.
         outbound: LinkAudioConsumer,
+        /// Prepared peer ingress graph identity, installed with these endpoints.
+        ingress_graph_generation: u64,
         /// Resolved node setting, applied before this generation admits source PCM.
         dtmf_muting: bool,
     },
+}
+/// Source and clock captured before the peer owner releases copied signaling.
+#[derive(Clone)]
+pub struct SignalReceipt {
+    pub(crate) at: u64,
+    epoch: u64,
+    pub(crate) reply: PeerReply,
+    pub(crate) regeneration: Option<RegenerationOrigin>,
+}
+impl SignalReceipt {
+    fn capture(input: &InboundProducer, at: u64) -> Self {
+        let reply = input.signals().reply_target();
+        let epoch = input.epoch();
+        Self {
+            at,
+            epoch,
+            regeneration: reply
+                .regeneration_origin()
+                .filter(|_| epoch == input.epoch()),
+            reply,
+        }
+    }
 }
 /// Copied peer events for the serialized core control owner.
 pub enum Event {
     /// Strictly parsed protocol text requiring topology/relay policy.
     Text(Vec<u8>),
+    /// Signaling with its exact transport and monotonic receipt time.
+    ReceivedText(Vec<u8>, SignalReceipt),
+    /// Completed digit with receipt-time signaling authority.
+    ReceivedDigit(char, SignalReceipt),
+    /// Actual source unkey with its original transport fence.
+    ReceivedUnkey(SignalReceipt),
     /// Validated human text, distinct from controller signaling and commands.
     HumanText(HumanMessage),
-    /// Completed digit, including the existing three-second synthesized terminator.
+    /// Literal completed digit from the ingress.
     Digit(char),
+    /// Legacy session timeout/end hint. Modular collectors own their deadlines.
+    LegacyDigitBoundary,
     /// Actual source unkey, reserved for variable-argument remote-base commands.
     RemoteUnkey(u64),
     /// Replacement ingress is installed; control may acknowledge old-generation detachment.
+    Redirected(InboundObserver),
+}
+
+/// Events handed to the station owner carry the receipt for each transport signal.
+pub(crate) enum ReceivedEvent {
+    Text(Vec<u8>, SignalReceipt),
+    Digit(char, SignalReceipt),
+    Unkey(SignalReceipt),
+    HumanText(HumanMessage),
+    LegacyDigitBoundary,
     Redirected(InboundObserver),
 }
 
@@ -111,20 +154,33 @@ pub struct MediaSnapshot {
 pub type PeerObservation = crate::abi::rptadv_peer_observation_v1;
 
 mod observation;
+#[cfg(target_os = "linux")]
+pub(crate) mod status;
 use observation::PeerObservationCache;
 pub(crate) use observation::describe as describe_peer_observation;
 /// Single control producer/event consumer; never borrowed by audio callbacks.
 pub struct PeerControl {
     callsign: String,
+    #[cfg(target_os = "linux")]
+    pub(crate) codec: Option<String>,
     can_forward_text: bool,
     text_identity: Arc<TextIdentity>,
     egress: Arc<EgressStatistics>,
     commands: Producer<Command>,
-    events: Consumer<Event>,
+    events: Consumer<ReceivedEvent>,
     stop: Arc<AtomicBool>,
+    remote_hung_up: Arc<AtomicBool>,
     wake: PeerWake,
     observer: InboundObserver,
+    meters: PeerReaders,
+    ingress_graph_generation: Arc<AtomicU64>,
     peer_observation: Arc<PeerObservationCache>,
+    #[cfg(target_os = "linux")]
+    receive_status: Arc<status::ReceiveStatus>,
+    #[cfg(target_os = "linux")]
+    pub(crate) status_connected: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) status_outgoing: bool,
     #[cfg(test)]
     owner_thread: Arc<std::sync::Mutex<Option<thread::ThreadId>>>,
 }
@@ -135,6 +191,10 @@ impl PeerControl {
             .station
             .store(generation, Ordering::Release);
         self.text_origin()
+    }
+    /// Stable transport identity shared across this connection's ring replacements.
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.text_identity.connection
     }
     /// Snapshot this authenticated connection's current local-media generation.
     pub fn text_origin(&self) -> TextOrigin {
@@ -160,11 +220,11 @@ impl PeerControl {
     pub(crate) fn inbound_policy(&self) -> InboundPolicy {
         self.observer.policy()
     }
-    /// Queue bounded work, returning ownership to the caller when full.
-    pub fn send(&mut self, command: Command) -> Result<(), Command> {
+    /// Queue bounded work, returning the boxed command to the caller when full.
+    pub fn send(&mut self, command: Command) -> Result<(), Box<Command>> {
         self.commands
             .push(command)
-            .map_err(|rtrb::PushError::Full(command)| command)?;
+            .map_err(|rtrb::PushError::Full(command)| Box::new(command))?;
         self.wake.notify();
         Ok(())
     }
@@ -176,28 +236,85 @@ impl PeerControl {
     pub(crate) fn ended(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
-    /// Read one copied event for current-policy processing outside the IAX owner.
+    /// Read the remote hangup cause after observing that this connection ended.
+    pub(crate) fn remote_hung_up(&self) -> bool {
+        self.remote_hung_up.load(Ordering::Acquire)
+    }
+    /// Read one copied event using the compatibility view of transport signaling.
     pub fn event(&mut self) -> Option<Event> {
+        self.received_event().map(|event| match event {
+            ReceivedEvent::Text(text, _) => Event::Text(text),
+            ReceivedEvent::Digit(digit, _) => Event::Digit(digit),
+            ReceivedEvent::Unkey(receipt) => Event::RemoteUnkey(receipt.at),
+            ReceivedEvent::HumanText(message) => Event::HumanText(message),
+            ReceivedEvent::LegacyDigitBoundary => Event::LegacyDigitBoundary,
+            ReceivedEvent::Redirected(observer) => Event::Redirected(observer),
+        })
+    }
+    /// Preserve receipt metadata for the real serialized command owner.
+    pub(crate) fn received_event(&mut self) -> Option<ReceivedEvent> {
         // ACCEPT can reach the caller before this station's first audio
         // generation is published. Keep that first human message queued.
         let queued = self.events.peek().ok()?;
-        if matches!(queued, Event::HumanText(message)
+        if matches!(queued, ReceivedEvent::HumanText(message)
                 if message.origin.station_generation == 0
                     && self.text_identity.station.load(Ordering::Acquire) == 0)
         {
             return None;
         }
         let mut event = self.events.pop().ok()?;
-        if let Event::HumanText(message) = &mut event {
+        if let ReceivedEvent::HumanText(message) = &mut event {
             if message.origin.station_generation == 0 {
                 message.origin = self.text_origin();
             }
         }
-        if let Event::Redirected(observer) = &event {
+        if let ReceivedEvent::Redirected(observer) = &event {
             self.observer = observer.clone();
         }
         Some(event)
     }
+    /// Bind control attribution before the first connection publication.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_status_direction(mut self, outgoing: bool) -> Self {
+        self.status_outgoing = outgoing;
+        self
+    }
+
+    /// Take one recorded transport transition without polling the latest key state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_receive_status_edge(&self) -> Option<(u64, bool)> {
+        self.receive_status.next()
+    }
+
+    /// Bind the connection to public status without replaying pre-publication edges.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn discard_receive_status_edges(&self) {
+        self.receive_status.discard();
+    }
+
+    /// Last provider key observation, or unknown before any observation.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn receive_status_key(&self) -> Option<bool> {
+        self.receive_status.key()
+    }
+
+    /// A saturated status reader requires resynchronization without stopping peer media.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn receive_status_lost(&self) -> bool {
+        self.receive_status.lost()
+    }
+
+    /// Read the current direct-peer PCM stages without borrowing its media owner.
+    pub(crate) fn status_meters(&self) -> PeerMeasurements {
+        let graph = self.ingress_graph_generation.load(Ordering::Acquire);
+        PeerMeasurements {
+            native_ingress: self.observer.native_ingress(),
+            #[cfg(target_os = "linux")]
+            provider_output: self.observer.provider_output(),
+            ..self.meters.readings((graph != 0).then_some(graph))
+        }
+    }
+
     /// Copy diagnostics on control without formatting or allocating on audio workers.
     pub fn snapshot(&self) -> Result<MediaSnapshot, RingError> {
         let signal = self.observer.signals();
@@ -232,6 +349,13 @@ impl PeerControl {
         self.wake.notify();
     }
 
+    /// Retain the identity of this stop request until its registration has detached.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_retirement(&self) -> Arc<AtomicBool> {
+        self.stop();
+        Arc::clone(&self.stop)
+    }
+
     #[cfg(test)]
     pub(crate) fn owner_thread(&self) -> Option<thread::ThreadId> {
         *self.owner_thread.lock().unwrap()
@@ -248,10 +372,15 @@ pub struct PeerSession {
     text_identity: Arc<TextIdentity>,
     io: PeerIo,
     inbound: InboundProducer,
+    decoded_meter: DecodedMeter,
+    ingress_graph_generation: Arc<AtomicU64>,
     peer_observation: Arc<PeerObservationCache>,
+    #[cfg(target_os = "linux")]
+    receive_status: Arc<status::ReceiveStatus>,
     pending_input: Option<PendingInput>,
     pending_pcm: [f32; MAX_PEER_INPUT_SAMPLES],
     source_finish: Option<u64>,
+    deferred_source: Option<(u64, SignalReceipt)>,
     source_completion: SourceCompletion,
     source_dirty: bool,
     source: Option<SourceIngress>,
@@ -259,9 +388,10 @@ pub struct PeerSession {
     local: String,
     remote: String,
     commands: Consumer<Command>,
-    events: Producer<Event>,
-    pending_remote_unkey: Option<u64>,
+    events: Producer<ReceivedEvent>,
+    pending_remote_unkey: Option<SignalReceipt>,
     stop: Arc<AtomicBool>,
+    remote_hung_up: Arc<AtomicBool>,
     wake: PeerWake,
     outbound: Outbound,
     edge: u64,
@@ -278,11 +408,14 @@ static NEXT_TEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
 // Keep one copied edge under queue pressure; stop reading further source events
 // until it is queued, preserving digit/unkey order without closing the call.
-fn flush_remote_unkey(events: &mut Producer<Event>, pending: &mut Option<u64>) -> bool {
-    let Some(now_ms) = *pending else {
+fn flush_remote_unkey(
+    events: &mut Producer<ReceivedEvent>,
+    pending: &mut Option<SignalReceipt>,
+) -> bool {
+    let Some(receipt) = pending.as_ref() else {
         return true;
     };
-    if events.push(Event::RemoteUnkey(now_ms)).is_err() {
+    if events.push(ReceivedEvent::Unkey(receipt.clone())).is_err() {
         return false;
     }
     *pending = None;
@@ -311,7 +444,7 @@ const MAX_ASYNC_READS_PER_STEP: usize = 64;
 
 /// The sole partly admitted event; later host events must wait behind it.
 enum PendingInput {
-    Audio { next: usize, len: usize },
+    Audio { next: usize, len: usize, epoch: u64 },
     Gap(u64),
 }
 
@@ -334,8 +467,9 @@ struct AsyncPeer {
     services: HostServices,
     registration: NonNull<c_void>,
     stop: Arc<AtomicBool>,
-    observer: InboundObserver,
-    session: NonNull<PeerSession>,
+    reply: PeerReply,
+    session: NonNull<c_void>,
+    destroy: unsafe fn(*mut c_void),
     wake: PeerWake,
 }
 // SAFETY: the stable heap allocation moves only as a raw owner token. The host
@@ -345,7 +479,7 @@ impl AsyncPeer {
     fn signal_stop(&self) {
         self.wake.close();
         self.stop.store(true, Ordering::Release);
-        self.observer.signals().end();
+        self.reply.retire();
         self.services.peer_step_stop(self.registration);
     }
     fn detach(self) {
@@ -355,9 +489,13 @@ impl AsyncPeer {
         }
         self.services.peer_step_detach(self.registration);
         // SAFETY: detach guarantees no callback still borrows this peer.
-        drop(unsafe { Box::from_raw(self.session.as_ptr()) });
+        unsafe { (self.destroy)(self.session.as_ptr()) };
     }
 }
+unsafe fn destroy_session<T>(raw: *mut c_void) {
+    drop(unsafe { Box::from_raw(raw.cast::<T>()) });
+}
+
 unsafe extern "C" fn retained_step(context: *mut c_void) -> i32 {
     let Some(session) = (unsafe { context.cast::<PeerSession>().as_mut() }) else {
         return -1;
@@ -422,9 +560,9 @@ impl PeerIoWorker {
                         }
                         break;
                     }
-                    let now_ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                     let mut index = 0;
                     while index < sessions.len() {
+                        let now_ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                         if sessions[index].step(now_ms).is_err() {
                             sessions.swap_remove(index);
                         } else {
@@ -447,33 +585,12 @@ impl PeerIoWorker {
         if self.stop.load(Ordering::Acquire) {
             return Err(session);
         }
-        if let Some((services, peer)) = session.io.async_owner() {
-            if self.async_peers.try_reserve(1).is_err() {
-                return Err(session);
-            }
+        if let Some(owner) = session.io.async_owner() {
             let stop = Arc::clone(&session.stop);
-            let observer = session.inbound.observer();
+            let reply = session.inbound.observer().signals().reply_target();
             let wake = session.wake.clone();
             session.async_epoch = Some(self.epoch);
-            // The host may invoke the callback before attach returns. Keep the
-            // peer allocation raw and stable until detach has quiesced it.
-            let context = Box::into_raw(session);
-            let registration = match unsafe {
-                services.peer_step_attach(peer, Some(retained_step), context.cast())
-            } {
-                Ok(registration) => registration,
-                Err(_) => return Err(unsafe { Box::from_raw(context) }),
-            };
-            services.attach_wake(&wake, registration);
-            self.async_peers.push(AsyncPeer {
-                services,
-                registration,
-                stop,
-                observer,
-                session: NonNull::new(context).unwrap(),
-                wake,
-            });
-            return Ok(());
+            return self.register_session(owner, session, retained_step, stop, reply, wake);
         }
         if self.thread.is_none() {
             let Some(incoming) = self.incoming.take() else {
@@ -498,6 +615,63 @@ impl PeerIoWorker {
         Ok(())
     }
 
+    fn register_session<T>(
+        &mut self,
+        (services, peer): (HostServices, *mut c_void),
+        session: Box<T>,
+        step: unsafe extern "C" fn(*mut c_void) -> i32,
+        stop: Arc<AtomicBool>,
+        reply: PeerReply,
+        wake: PeerWake,
+    ) -> Result<(), Box<T>> {
+        if self.stop.load(Ordering::Acquire) || self.async_peers.try_reserve(1).is_err() {
+            return Err(session);
+        }
+        // The provider may invoke step before returning. Never borrow a moved
+        // session until the paired host detach has quiesced its registration.
+        let context = Box::into_raw(session);
+        let registration =
+            match unsafe { services.peer_step_attach(peer, Some(step), context.cast()) } {
+                Ok(value) => value,
+                Err(_) => return Err(unsafe { Box::from_raw(context) }),
+            };
+        services.attach_wake(&wake, registration);
+        self.async_peers.push(AsyncPeer {
+            services,
+            registration,
+            stop,
+            reply,
+            wake,
+            session: NonNull::new(context.cast()).unwrap(),
+            destroy: destroy_session::<T>,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn attach_private(
+        &mut self,
+        io: PeerIo,
+        reply: PeerReply,
+        capacity: usize,
+    ) -> Result<super::private_phone::Control, Error> {
+        self.reap();
+        let owner = io.async_owner().ok_or(Error::Admission)?;
+        let (session, control) =
+            super::private_phone::Session::new(io, reply.clone(), self.epoch, capacity)?;
+        let stop = Arc::clone(&session.stop);
+        let wake = session.wake.clone();
+        self.register_session(
+            owner,
+            Box::new(session),
+            super::private_phone::step,
+            stop,
+            reply,
+            wake,
+        )
+        .map_err(|_| Error::Thread)?;
+        Ok(control)
+    }
+
     /// Reclaim disconnected async generations off the executor callback.
     pub fn reap(&mut self) {
         let mut index = 0;
@@ -515,6 +689,13 @@ impl PeerIoWorker {
                 index += 1;
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owns_session(&self, stop: &Arc<AtomicBool>) -> bool {
+        self.async_peers
+            .iter()
+            .any(|peer| Arc::ptr_eq(&peer.stop, stop))
     }
 
     /// Signal all owners, then wait off-callback before releasing peer handles.
@@ -554,12 +735,20 @@ impl PeerSession {
         if rpt_advanced_core::config::NodeId::new(local).is_err() || local.contains('\0') {
             return Err(Error::Reservation);
         }
-        let outbound = Outbound::new(io.rate(), outbound)?;
+        let rate = io.rate();
+        let mut outbound = Outbound::new(rate, outbound)?;
+        #[cfg(target_os = "linux")]
+        let codec = io.codec();
+        #[cfg(target_os = "linux")]
+        outbound.set_wire_codec(codec.as_deref());
+        let egress_meters = outbound.status_meters(io.prepared_media());
+        let (decoded_meter, decoded_reader) = DecodedMeter::new(rate);
+        let ingress_graph_generation = Arc::new(AtomicU64::new(0));
         let source = io.source_media();
         if source && io.rate() != 8000 {
             return Err(Error::UnsupportedFormat);
         }
-        let (inbound, _input) = InboundRing::open(
+        let (inbound, _input) = InboundRing::open_receiver(
             io.rate(),
             if source {
                 InboundPolicy::Echo
@@ -574,8 +763,11 @@ impl PeerSession {
         let (commands, incoming) = RingBuffer::new(64);
         let (events, outgoing) = RingBuffer::new(64);
         let stop = Arc::new(AtomicBool::new(false));
+        let remote_hung_up = Arc::new(AtomicBool::new(false));
         let wake = PeerWake::default();
         let peer_observation = Arc::new(PeerObservationCache::new());
+        #[cfg(target_os = "linux")]
+        let receive_status = Arc::new(status::ReceiveStatus::default());
         let text_identity = Arc::new(TextIdentity {
             station: AtomicU64::new(0),
             connection: NEXT_TEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
@@ -584,17 +776,30 @@ impl PeerSession {
         });
         #[cfg(test)]
         let owner_thread = Arc::new(std::sync::Mutex::new(None));
+        let observer = inbound.observer();
+        observer.signals().bind_peer_callsign(io.callsign());
         let control = PeerControl {
             callsign: io.callsign().to_owned(),
+            #[cfg(target_os = "linux")]
+            codec,
             can_forward_text: io.can_forward_text(),
             text_identity: Arc::clone(&text_identity),
             egress: outbound.statistics.clone(),
             commands,
             events: outgoing,
             stop: stop.clone(),
+            remote_hung_up: Arc::clone(&remote_hung_up),
             wake: wake.clone(),
-            observer: inbound.observer(),
+            observer,
+            meters: PeerReaders::new(rate, decoded_reader, egress_meters),
+            ingress_graph_generation: Arc::clone(&ingress_graph_generation),
             peer_observation: Arc::clone(&peer_observation),
+            #[cfg(target_os = "linux")]
+            receive_status: Arc::clone(&receive_status),
+            #[cfg(target_os = "linux")]
+            status_connected: false,
+            #[cfg(target_os = "linux")]
+            status_outgoing: false,
             #[cfg(test)]
             owner_thread: Arc::clone(&owner_thread),
         };
@@ -603,10 +808,15 @@ impl PeerSession {
                 text_identity,
                 io,
                 inbound,
+                decoded_meter,
+                ingress_graph_generation,
                 peer_observation,
+                #[cfg(target_os = "linux")]
+                receive_status,
                 pending_input: None,
                 pending_pcm: [0.0; MAX_PEER_INPUT_SAMPLES],
                 source_finish: None,
+                deferred_source: None,
                 source_completion: SourceCompletion::Pending,
                 source_dirty: false,
                 source: if source {
@@ -621,6 +831,7 @@ impl PeerSession {
                 events,
                 pending_remote_unkey: None,
                 stop,
+                remote_hung_up,
                 wake,
                 outbound,
                 edge: 0,
@@ -643,17 +854,37 @@ impl PeerSession {
     pub(crate) fn bind_clock(&mut self, clock: Arc<SourceClock>) {
         self.outbound.bind_clock(clock);
     }
-    fn event(&mut self, event: Event) -> Result<(), Error> {
+    pub(crate) fn bind_media_isolation(
+        &mut self,
+        isolation: Arc<rpt_advanced_core::link::MediaIsolation>,
+    ) {
+        self.inbound
+            .signals()
+            .reply_target()
+            .bind_media_isolation(Arc::clone(&isolation));
+        self.outbound.bind_media_isolation(isolation);
+    }
+    fn signal_receipt(&self, step_ms: u64) -> SignalReceipt {
+        let at = self.async_epoch.map_or(step_ms, |epoch| {
+            epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        });
+        SignalReceipt::capture(&self.inbound, at)
+    }
+    fn event(&mut self, event: ReceivedEvent) -> Result<(), Error> {
         self.events.push(event).map_err(|_| Error::Write)
     }
-    fn text(&mut self, bytes: Vec<u8>, _now_ms: u64) -> Result<(), Error> {
+    #[cfg(test)]
+    fn text(&mut self, bytes: Vec<u8>, at: u64) -> Result<(), Error> {
+        self.received_text(bytes, SignalReceipt::capture(&self.inbound, at))
+    }
+    fn received_text(&mut self, bytes: Vec<u8>, receipt: SignalReceipt) -> Result<(), Error> {
         let Some(protocol) = Protocol::parse(&bytes) else {
             if let ClassifiedText::Human(message) =
                 classify_asl(self.text_identity.snapshot(), &bytes)
             {
                 // A full local event queue rejects only the newest human message,
                 // never a healthy peer connection or its unrelated audio/control.
-                let _ = self.events.push(Event::HumanText(message));
+                let _ = self.events.push(ReceivedEvent::HumanText(message));
             }
             return Ok(());
         };
@@ -672,12 +903,16 @@ impl PeerSession {
             // NEWKEY1 disables separate radio-key controls; PCM remains the fallback.
             Protocol::NewKey1 => {
                 self.radio_control = RadioControlState::Disabled;
+                #[cfg(target_os = "linux")]
+                if self.inbound.signals().radio_keyed() {
+                    self.receive_status.observe(receipt.at, false);
+                }
                 self.inbound.signals().set_radio_keyed(false);
             }
             Protocol::IaxKey => {
                 self.io.send_text(c"!IAXKEY! 1 1 0 0")?;
             }
-            Protocol::Disconnect => return Err(Error::Hangup),
+            Protocol::Disconnect => return Err(Error::RemoteHangup),
             Protocol::Key {
                 ref destination,
                 ref source,
@@ -694,10 +929,10 @@ impl PeerSession {
                         }
                     }
                 }
-                self.event(Event::Text(bytes))?;
+                self.event(ReceivedEvent::Text(bytes, receipt))?;
             }
             // Addressed D messages retain their source and sequence through shared control.
-            _ => self.event(Event::Text(bytes))?,
+            _ => self.event(ReceivedEvent::Text(bytes, receipt))?,
         }
         Ok(())
     }
@@ -712,22 +947,27 @@ impl PeerSession {
         }
         Ok(())
     }
-    fn flush_pending_input(&mut self) -> Result<(), Error> {
+    fn flush_pending_input(&mut self, now_ms: u64) -> Result<(), Error> {
         let finished = match self.pending_input.as_mut() {
-            Some(PendingInput::Audio { next, len }) => {
+            Some(PendingInput::Audio { next, len, epoch }) => {
+                let pending = &self.pending_pcm[*next..*len];
                 let accepted = self
                     .inbound
-                    .write(&self.pending_pcm[*next..*len])
+                    .write_received(pending, *epoch)
                     .map_err(|_| Error::Write)?;
+                self.decoded_meter.accept(
+                    self.ingress_graph_generation.load(Ordering::Relaxed),
+                    self.text_identity.connection,
+                    None,
+                    now_ms,
+                    &pending[..accepted],
+                );
                 *next += accepted;
                 *next == *len
             }
             Some(PendingInput::Gap(remaining)) => {
                 let chunk = (*remaining).min(MAX_PEER_INPUT_SAMPLES as u64);
                 let accepted = self.inbound.gap(chunk).map_err(|_| Error::Write)?;
-                if accepted > chunk {
-                    return Err(Error::Write);
-                }
                 *remaining -= accepted;
                 *remaining == 0
             }
@@ -760,9 +1000,12 @@ impl PeerSession {
             };
             let mut admission_error = None;
             let mut accepted = false;
+            let receipt = self.signal_receipt(now_ms);
+            let mut selected_epoch = None;
             let inbound = &mut self.inbound;
             let events = &mut self.events;
             let identity = &self.text_identity;
+            let meter = &mut self.decoded_meter;
             let source = self.source.as_mut().ok_or(Error::Operation)?;
             let scratch = &mut self.pending_pcm;
             let peer = &mut self.peer;
@@ -771,6 +1014,10 @@ impl PeerSession {
                 // Future PCM must not advance detection or its current mute gate
                 // while the previous finite burst is still audible.
                 if finishing && !matches!(&input, SourceInput::Text { .. }) {
+                    if let SourceInput::Audio { start, .. } = &input {
+                        self.deferred_source
+                            .get_or_insert_with(|| (*start, receipt.clone()));
+                    }
                     return 0;
                 }
                 let credit = match input {
@@ -778,25 +1025,56 @@ impl PeerSession {
                         start,
                         samples,
                         concealed,
-                    } => source.audio(
-                        inbound,
-                        scratch,
-                        Decoded {
-                            start,
-                            pcm: samples,
-                            concealed,
-                        },
-                        |digit| {
-                            peer.digit(digit, now_ms);
-                            if events.push(Event::Digit(digit)).is_err() {
-                                admission_error = Some(Error::Write);
+                    } => {
+                        let saved = self
+                            .deferred_source
+                            .take()
+                            .filter(|(position, _)| *position == start);
+                        let receipt = saved.as_ref().map_or(&receipt, |(_, r)| r);
+                        // The selected-key edge and the first audio offered in this
+                        // provider turn share the same original receive authority.
+                        selected_epoch.get_or_insert(receipt.epoch);
+                        let credit = source.audio(
+                            inbound,
+                            scratch,
+                            Decoded {
+                                start,
+                                pcm: samples,
+                                epoch: receipt.epoch,
+                                concealed,
+                            },
+                            |digit| {
+                                peer.digit(digit, now_ms);
+                                if events
+                                    .push(ReceivedEvent::Digit(digit, receipt.clone()))
+                                    .is_err()
+                                {
+                                    admission_error = Some(Error::Write);
+                                }
+                            },
+                        );
+                        if let Ok(n) = credit {
+                            meter.accept(
+                                self.ingress_graph_generation.load(Ordering::Relaxed),
+                                identity.connection,
+                                Some(start),
+                                now_ms,
+                                &samples[..n],
+                            );
+                            if n < samples.len() {
+                                self.deferred_source = Some((start + n as u64, receipt.clone()));
                             }
-                        },
-                    ),
+                        }
+                        credit
+                    }
                     SourceInput::Gap { start, count } => {
+                        meter.discontinuity();
                         source.gap(inbound, start, count, |digit| {
                             peer.digit(digit, now_ms);
-                            if events.push(Event::Digit(digit)).is_err() {
+                            if events
+                                .push(ReceivedEvent::Digit(digit, receipt.clone()))
+                                .is_err()
+                            {
                                 admission_error = Some(Error::Write);
                             }
                         })
@@ -806,7 +1084,7 @@ impl PeerSession {
                         body,
                         represented_node_number,
                     } => {
-                        let _ = events.push(Event::HumanText(HumanMessage {
+                        let _ = events.push(ReceivedEvent::HumanText(HumanMessage {
                             origin: identity.snapshot(),
                             source: sender.to_owned(),
                             represented_source: (represented_node_number != 0).then(|| {
@@ -840,14 +1118,20 @@ impl PeerSession {
                 self.source_finish = None;
                 self.source_completion = SourceCompletion::Pending;
                 self.source_dirty = false;
+                self.decoded_meter.discontinuity();
                 source.reset()?;
             }
             self.source_dirty |= accepted;
             if let Some(keyed) = result.activity {
                 if !keyed && self.inbound.signals().radio_keyed() {
-                    self.pending_remote_unkey = Some(now_ms);
+                    self.pending_remote_unkey = Some(receipt.clone());
                 }
-                self.inbound.signals().set_radio_keyed(keyed);
+                let epoch = selected_epoch
+                    .or_else(|| self.deferred_source.as_ref().map(|(_, first)| first.epoch))
+                    .unwrap_or(receipt.epoch);
+                self.inbound.signals().set_radio_keyed_at(keyed, epoch);
+                #[cfg(target_os = "linux")]
+                self.receive_status.observe(receipt.at, keyed);
             }
             if !flush_remote_unkey(&mut self.events, &mut self.pending_remote_unkey) {
                 return Ok(true);
@@ -860,16 +1144,18 @@ impl PeerSession {
                     let mut overflow = false;
                     if !source.finish(&mut self.inbound, |digit| {
                         self.peer.digit(digit, now_ms);
-                        overflow |= self.events.push(Event::Digit(digit)).is_err();
+                        overflow |= self
+                            .events
+                            .push(ReceivedEvent::Digit(digit, receipt.clone()))
+                            .is_err();
                     })? {
                         return Ok(true);
                     }
                     if overflow {
                         return Err(Error::Write);
                     }
-                    if self.peer.deadline_ms().is_some() {
-                        self.peer.digit('#', now_ms);
-                        self.event(Event::Digit('#'))?;
+                    if self.peer.finish_digits() {
+                        self.event(ReceivedEvent::LegacyDigitBoundary)?;
                     }
                     self.source_finish = Some(self.inbound.finish().map_err(|_| Error::Write)?);
                 }
@@ -899,10 +1185,18 @@ impl PeerSession {
             // protocol owner. Requested stops remain non-error terminations.
             self.peer_observation.store(observation);
         }
-        if let Err(error) = result {
+        result.map_err(|error| {
+            let error = if self.peer_observation.load().is_some_and(|peer| {
+                peer.echo_valid != 0
+                    && peer.echo_first_cause == crate::abi::RPTADV_PEER_OBSERVATION_ECHO_REMOTE_BYE
+            }) {
+                Error::RemoteHangup
+            } else {
+                error
+            };
             self.fail("peer I/O", error);
-        }
-        result
+            error
+        })
     }
     fn step_inner(&mut self, now_ms: u64) -> Result<(), Error> {
         if self.stop.load(Ordering::Acquire) {
@@ -951,6 +1245,7 @@ impl PeerSession {
                 Command::Redirect {
                     inbound,
                     outbound,
+                    ingress_graph_generation,
                     dtmf_muting,
                 } => {
                     if self.source_dirty {
@@ -962,13 +1257,16 @@ impl PeerSession {
                         source.reset()?;
                         source.set_muting(dtmf_muting);
                     }
+                    self.decoded_meter.discontinuity();
                     self.inbound = inbound;
                     self.pending_input = None;
                     self.outbound.redirect(outbound)?;
+                    self.ingress_graph_generation
+                        .store(ingress_graph_generation, Ordering::Release);
                     self.peer.activity(false, now_ms);
                     self.edge = 0;
                     self.query_epoch = None;
-                    self.event(Event::Redirected(self.inbound.observer()))?;
+                    self.event(ReceivedEvent::Redirected(self.inbound.observer()))?;
                 }
             }
         }
@@ -1001,7 +1299,7 @@ impl PeerSession {
             if !flush_remote_unkey(&mut self.events, &mut self.pending_remote_unkey) {
                 break;
             }
-            self.flush_pending_input()?;
+            self.flush_pending_input(now_ms)?;
             if self.pending_input.is_some() || !self.io.ready()? {
                 break;
             }
@@ -1012,9 +1310,13 @@ impl PeerSession {
                 self.radio_control,
                 RadioControlState::Allowed | RadioControlState::LegacyAllowed
             );
+            let receipt = self.signal_receipt(now_ms);
             let inbound = &mut self.inbound;
+            let receive_epoch = receipt.epoch;
             let pending_input = &mut self.pending_input;
             let pending_pcm = &mut self.pending_pcm;
+            let meter = &mut self.decoded_meter;
+            let identity = &self.text_identity;
             let seen = self.io.read(|input| match input {
                 PeerInput::Text(bytes) => event = Some(Event::Text(bytes.into())),
                 PeerInput::Digit(digit) => event = Some(Event::Digit(digit)),
@@ -1022,30 +1324,39 @@ impl PeerSession {
                     if samples.len() > MAX_PEER_INPUT_SAMPLES {
                         admission_error = Some(Error::InvalidFrame);
                     } else {
-                        match inbound.write(samples) {
-                            Ok(accepted) if accepted <= samples.len() => {
+                        match inbound.write_received(samples, receive_epoch) {
+                            Ok(accepted) => {
+                                meter.accept(
+                                    self.ingress_graph_generation.load(Ordering::Relaxed),
+                                    identity.connection,
+                                    None,
+                                    now_ms,
+                                    &samples[..accepted],
+                                );
                                 if accepted < samples.len() {
                                     pending_pcm[..samples.len()].copy_from_slice(samples);
                                     *pending_input = Some(PendingInput::Audio {
+                                        epoch: receive_epoch,
                                         next: accepted,
                                         len: samples.len(),
                                     });
                                 }
                             }
-                            _ => admission_error = Some(Error::Write),
+                            Err(_) => admission_error = Some(Error::Write),
                         }
                     }
                 }
                 PeerInput::Gap(samples) => {
+                    meter.discontinuity();
                     let chunk = samples.min(MAX_PEER_INPUT_SAMPLES) as u64;
                     match inbound.gap(chunk) {
-                        Ok(accepted) if accepted <= chunk => {
+                        Ok(accepted) => {
                             let remaining = samples as u64 - accepted;
                             if remaining != 0 {
                                 *pending_input = Some(PendingInput::Gap(remaining));
                             }
                         }
-                        _ => admission_error = Some(Error::Write),
+                        Err(_) => admission_error = Some(Error::Write),
                     }
                 }
                 PeerInput::RadioKey => radio_keyed = Some(true),
@@ -1057,16 +1368,20 @@ impl PeerSession {
             if let Some(keyed) = radio_keyed {
                 if !keyed || radio_control_allowed {
                     if !keyed && self.inbound.signals().radio_keyed() {
-                        self.pending_remote_unkey = Some(now_ms);
+                        self.pending_remote_unkey = Some(receipt.clone());
                     }
-                    self.inbound.signals().set_radio_keyed(keyed);
+                    self.inbound
+                        .signals()
+                        .set_radio_keyed_at(keyed, receive_epoch);
+                    #[cfg(target_os = "linux")]
+                    self.receive_status.observe(receipt.at, keyed);
                 }
             }
             match event {
-                Some(Event::Text(bytes)) => self.text(bytes, now_ms)?,
+                Some(Event::Text(bytes)) => self.received_text(bytes, receipt)?,
                 Some(Event::Digit(digit)) => {
                     self.peer.digit(digit, now_ms);
-                    self.event(Event::Digit(digit))?;
+                    self.event(ReceivedEvent::Digit(digit, receipt))?;
                 }
                 _ => (),
             }
@@ -1075,7 +1390,7 @@ impl PeerSession {
             }
         }
         if self.pending_remote_unkey.is_none() && self.peer.expire_digit(now_ms) {
-            self.event(Event::Digit('#'))?;
+            self.event(ReceivedEvent::LegacyDigitBoundary)?;
             if let Some(source) = &mut self.source {
                 source.timeout(&self.inbound);
             }
@@ -1113,11 +1428,14 @@ impl PeerSession {
         self.inbound.signals().end();
     }
 
-    /// Record only the first unexpected termination; requested stops already own the flag.
+    /// Publish the remote cause before publishing termination to control.
     fn fail(&self, cause: &str, error: Error) {
+        if error == Error::RemoteHangup && !self.stop.load(Ordering::Acquire) {
+            self.remote_hung_up.store(true, Ordering::Release);
+        }
         let first = !self.stop.swap(true, Ordering::AcqRel);
         self.inbound.signals().end();
-        if first {
+        if first && error != Error::RemoteHangup {
             let detail = self
                 .peer_observation
                 .load()

@@ -36,6 +36,46 @@ fn links() -> NodeLinkControl {
 }
 
 #[test]
+fn an_admitted_direct_peer_cannot_borrow_private_reply_or_port_mute_ownership() {
+    use crate::{
+        command_language::{CommandSource, MuteTarget},
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
+    };
+
+    let mut links = links();
+    links.accept("2000", true).unwrap();
+    let direct = PeerIdentity::from_operator("2000").unwrap();
+    let caller = PhoneSource::new(
+        PhoneAccountId::new("provider").unwrap(),
+        1,
+        PhoneCallId::new([1; 16]).unwrap(),
+        1,
+        1,
+    )
+    .unwrap();
+    let private = PeerSignals::for_phone(caller);
+    assert!(private.authenticate_phone());
+    let private_reply = private.reply_target();
+    assert_eq!(
+        links.attach_ingress(direct.clone(), private_reply.clone()),
+        Err(AdmissionError::Denied)
+    );
+    assert!(links.command_peer(&private_reply).is_none());
+
+    let peer_reply = PeerSignals::new().reply_target();
+    links
+        .attach_ingress(direct.clone(), peer_reply.clone())
+        .unwrap();
+    assert_eq!(links.command_peer(&peer_reply), Some(&direct));
+    assert_eq!(
+        links.toggle_ingress(&MuteTarget::Port, &CommandSource::Receiver),
+        Err(AdmissionError::Invalid)
+    );
+    assert!(!peer_reply.rx_muted());
+    assert_eq!(links.command_peer(&peer_reply), Some(&direct));
+}
+
+#[test]
 fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
     use crate::link::{PhoneAccountId, PhoneSource};
     for permanent in [false, true] {
@@ -79,6 +119,8 @@ fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
             panic!("expected a pending private call command")
         };
         assert!(attempt.current_at(2));
+        assert_eq!(attempt.phone_reply(), Some(&reply));
+        assert!(!attempt.local_receiver());
         if permanent {
             assert_eq!(
                 links.finish_connect_at(attempt, false, 3, None, |_| None),
@@ -88,6 +130,7 @@ fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
                 .take_retry(10_000, host.control().work().unwrap())
                 .unwrap();
             assert!(retry.current_at(10_000));
+            assert_eq!(retry.phone_reply(), Some(&reply));
             links.retire_source(&reply);
             assert!(!retry.current_at(10_001));
             assert_eq!(
@@ -107,11 +150,145 @@ fn phone_pending_connect_and_initial_retry_end_with_the_actual_call() {
 }
 
 #[test]
-fn phone_grammar_macro_keeps_private_source_through_dispatch_and_retirement() {
+fn private_ingress_and_mute_keep_two_callers_separate() {
     use crate::{
-        link::{PhoneAccountId, PhoneSource},
-        phone_dtmf::{PhoneDtmfAction, PhoneDtmfGrammar, PhoneDtmfOptions},
+        command_language::{CommandSource, MuteTarget},
+        link::{PeerSignals, PhoneAccountId, PhoneCallId, PhoneSource},
     };
+
+    let mut links = links();
+    let first_id = PhoneCallId::new([21; 16]).unwrap();
+    let second_id = PhoneCallId::new([22; 16]).unwrap();
+    let phone = |call| {
+        let source =
+            PhoneSource::new(PhoneAccountId::new("voice").unwrap(), 1, call, 1, 1).unwrap();
+        let signals = PeerSignals::for_reverse_phone(source.clone());
+        let identity =
+            PeerIdentity::parse(ProtocolId::Phone, &source.call_id().to_string()).unwrap();
+        (source, signals, identity)
+    };
+    let (first_source, first, first_identity) = phone(first_id);
+    let (_, second, second_identity) = phone(second_id);
+    let first_reply = first.reply_target();
+    let second_reply = second.reply_target();
+    let caller = CommandSource::Connection {
+        origin: first_id.to_string(),
+        reply: first_reply.clone(),
+    };
+    assert_eq!(
+        links.attach_ingress(first_identity.clone(), first_reply.clone()),
+        Err(AdmissionError::Denied)
+    );
+    assert_eq!(
+        links.toggle_ingress(&MuteTarget::PhonePatch(None), &caller),
+        Err(AdmissionError::Denied)
+    );
+    assert!(first.authenticate_phone() && second.authenticate_phone());
+    assert_eq!(
+        links.attach_ingress(first_identity.clone(), second_reply.clone()),
+        Err(AdmissionError::Denied)
+    );
+    links
+        .attach_ingress(first_identity.clone(), first_reply.clone())
+        .unwrap();
+    links
+        .attach_ingress(first_identity.clone(), first_reply.clone())
+        .unwrap();
+    links
+        .attach_ingress(second_identity, second_reply.clone())
+        .unwrap();
+    assert_eq!(links.command_peer(&first_reply), Some(&first_identity));
+    let operator = PeerSignals::new();
+    let linked = CommandSource::Connection {
+        origin: "2000".into(),
+        reply: operator.reply_target(),
+    };
+    links.accept("2000", true).unwrap();
+    links
+        .attach_ingress(
+            PeerIdentity::from_operator("2000").unwrap(),
+            operator.reply_target(),
+        )
+        .unwrap();
+    assert_eq!(
+        links.toggle_ingress(&MuteTarget::PhonePatch(None), &linked),
+        Err(AdmissionError::Denied)
+    );
+
+    assert_eq!(
+        links.toggle_ingress(&MuteTarget::PhonePatch(None), &CommandSource::Receiver),
+        Err(AdmissionError::Denied)
+    );
+    let other = MuteTarget::PhonePatch(Some(second_id.to_string().into()));
+    assert_eq!(
+        links.toggle_ingress(&other, &caller),
+        Err(AdmissionError::Denied)
+    );
+    assert!(first_reply.rx_muted() && second_reply.rx_muted());
+    let own = MuteTarget::PhonePatch(Some(first_id.to_string().into()));
+    links.toggle_ingress(&own, &caller).unwrap();
+    assert!(!first_reply.rx_muted());
+    assert!(second_reply.rx_muted());
+    links
+        .toggle_ingress(&own, &CommandSource::Receiver)
+        .unwrap();
+    assert!(first_reply.rx_muted());
+
+    assert!(
+        links
+            .phone_digit(&first_source, '*', 1, first_reply.clone())
+            .is_none()
+    );
+    assert!(links.phone_input_active(&first_reply));
+    first.end();
+    assert!(
+        links
+            .expire_connection_digits(&first_reply, 10_000)
+            .is_empty()
+    );
+    assert_eq!(
+        links.attach_ingress(first_identity, first_reply),
+        Err(AdmissionError::Stale)
+    );
+    links
+        .toggle_ingress(&MuteTarget::PhonePatch(None), &linked)
+        .unwrap();
+    assert!(
+        second_reply.rx_muted(),
+        "only the caller can release its initial mute"
+    );
+    let remaining_caller = CommandSource::Connection {
+        origin: second_id.to_string(),
+        reply: second_reply.clone(),
+    };
+    links
+        .toggle_ingress(&MuteTarget::PhonePatch(None), &remaining_caller)
+        .unwrap();
+    assert!(!second_reply.rx_muted());
+    links
+        .toggle_ingress(&MuteTarget::PhonePatch(None), &linked)
+        .unwrap();
+    assert!(
+        second_reply.rx_muted(),
+        "the linked operator mutes the sole opted-in caller"
+    );
+    assert!(!operator.reply_target().rx_muted());
+    operator.end();
+    links.ended("2000");
+    links.reclaimed("2000", 10_000);
+    assert!(links.close().is_empty());
+    assert_eq!(
+        links.attach_ingress(
+            PeerIdentity::parse(ProtocolId::Phone, &second_id.to_string()).unwrap(),
+            second_reply
+        ),
+        Err(AdmissionError::Stale)
+    );
+}
+
+#[test]
+fn phone_macro_keeps_private_source_through_dispatch_and_retirement() {
+    use crate::link::{PhoneAccountId, PhoneSource};
     let mut links = links();
     let definition = crate::config::ResolvedDtmfMacroSettings {
         name: "private-status".into(),
@@ -152,23 +329,12 @@ fn phone_grammar_macro_keeps_private_source_through_dispatch_and_retirement() {
     assert!(links.advance_macros(1).is_empty());
     assert!(links.peer_commands.is_empty());
     assert!(signals.authenticate_phone());
-    let mut grammar =
-        PhoneDtmfGrammar::new(links.commands.command_map(), PhoneDtmfOptions::default()).unwrap();
-    for digit in "*41000#*95".chars() {
-        for action in grammar.digit(digit, 10) {
-            match action {
-                PhoneDtmfAction::SelectTarget(target) => assert_eq!(target, "1000"),
-                PhoneDtmfAction::NodeDigit { target, digit } => {
-                    assert_eq!(target, "1000");
-                    assert!(
-                        links
-                            .phone_digit(&source, digit, 10, reply.clone())
-                            .is_none()
-                    );
-                }
-                other => panic!("unexpected private-control action: {other:?}"),
-            }
-        }
+    for digit in "*95".chars() {
+        assert!(
+            links
+                .phone_digit(&source, digit, 10, reply.clone())
+                .is_none()
+        );
     }
     let outcomes = links.advance_macros(10);
     let [DigitOutcome::Operation(operation)] = outcomes.as_slice() else {
@@ -301,6 +467,7 @@ fn mailbox_login_never_unlocks_administration_or_enables_legacy_private_forwardi
     let mut request = operation(LinkAction::Command, "2000");
     request.reply = Some(reply.clone());
     request.origin = Some(source.call_id().to_string());
+    assert!(links.begin_command_selection(&request, 2).is_none());
     let mut host = NodeHost::new(generation(1));
     assert!(matches!(
         links.command(request.clone(), host.control().work().unwrap(), 2, true),
@@ -942,6 +1109,36 @@ fn dtmf_macro_remote_base_work_is_rejected_after_source_cancellation() {
 }
 
 #[test]
+fn configured_rig_prefix_moves_on_an_already_admitted_peer_collector() {
+    use crate::remote_base_command::{RemoteCommand, RemoteCommandConfiguration, RemoteDtmfAccess};
+    let mut links = links();
+    links.configure_remote("6", RemoteDtmfAccess::Open).unwrap();
+    links.accept("2000", true).unwrap();
+    let peer = crate::link::PeerSignals::new().reply_target();
+    for (prefix, at) in [('6', 1), ('A', 2)] {
+        if prefix == 'A' {
+            links
+                .configure_radio_owner(Some(&RemoteCommandConfiguration {
+                    prefix: prefix.to_string(),
+                    access: RemoteDtmfAccess::Open,
+                }))
+                .unwrap();
+        }
+        for digit in ['*', prefix, '5', '1'] {
+            assert!(links.peer_digit("2000", digit, at, peer.clone()).is_none());
+        }
+        let mut effects = links.peer_remote_unkey(at, peer.clone());
+        assert_eq!(effects.len(), 1);
+        let DigitOutcome::Operation(request) = effects.remove(0) else {
+            panic!("public rig status");
+        };
+        assert_eq!(request.remote, Some(RemoteCommand::Status { long: true }));
+        assert_eq!(request.origin.as_deref(), Some("2000"));
+        assert_eq!(request.reply.as_ref(), Some(&peer));
+    }
+}
+
+#[test]
 fn remote_dtmf_dispatch_retains_origin_and_rechecks_the_grant() {
     use crate::remote_base_command::{RemoteCommand, RemoteDtmfAccess};
     let mut host = NodeHost::new(generation(1));
@@ -1060,8 +1257,9 @@ fn read_only_selectors_reject_invalid_arguments_and_keep_the_exact_reply() {
         Ok(LinkEffect::CancelMessage)
     ));
     let signals = crate::link::PeerSignals::new();
+    let overlong = "9".repeat(128);
     for action in [LinkAction::SiteStatus, LinkAction::Message] {
-        for selector in ["", "0", "01", "unknown"] {
+        for selector in ["", "0", "01", "unknown", &overlong] {
             assert!(matches!(
                 links.command(
                     operation(action, selector),
@@ -1095,6 +1293,32 @@ fn read_only_selectors_reject_invalid_arguments_and_keep_the_exact_reply() {
 }
 
 #[test]
+fn legacy_peer_timer_finishes_only_the_current_direct_dial() {
+    let mut links = links();
+    links.accept("2000", true).unwrap();
+    let signals = crate::link::PeerSignals::new();
+    let reply = signals.reply_target();
+    for digit in "*33000".chars() {
+        assert!(!matches!(
+            links.peer_digit("2000", digit, 1, reply.clone()),
+            Some(DigitOutcome::Operation(_))
+        ));
+    }
+    let Some(DigitOutcome::Operation(dial)) = links.legacy_peer_boundary("2000", 2, reply.clone())
+    else {
+        panic!("pending direct dial must complete on its session boundary")
+    };
+    assert_eq!(dial.command.action, LinkAction::Transceive);
+    assert_eq!(dial.command.node, "3000");
+    assert_eq!(dial.origin.as_deref(), Some("2000"));
+    assert_eq!(dial.reply.as_ref(), Some(&reply));
+    assert!(!matches!(
+        links.legacy_peer_boundary("2000", 3, reply),
+        Some(DigitOutcome::Operation(_))
+    ));
+}
+
+#[test]
 fn remote_origin_reclamation_preserves_last_node_redial() {
     let mut links = links();
     links.accept("2000", true).unwrap();
@@ -1116,9 +1340,8 @@ fn remote_origin_reclamation_preserves_last_node_redial() {
             }]
         );
     }
-    assert_eq!(
-        links.peer_digit("2000", '5', 2, reply),
-        Some(DigitOutcome::Regenerate('5'))
+    assert!(
+        matches!(links.peer_digit("2000",'5',2,reply),Some(DigitOutcome::ReceivedDigit('5',origin)) if origin.current())
     );
 }
 
@@ -1132,7 +1355,7 @@ fn remote_origin_state_is_bounded_and_idle_collectors_are_reclaimed() {
         let text = format!("D 524950 {origin} 1 5");
         assert!(matches!(
             links.peer_text("2000", text.as_bytes(), reply.clone(), false, 0, 1),
-            Ok(LinkEffect::Digit(DigitOutcome::Regenerate('5')))
+            Ok(LinkEffect::Digit(DigitOutcome::ReceivedDigit('5', _)))
         ));
     }
     assert!(
@@ -1205,7 +1428,7 @@ fn remote_command_origins_do_not_share_authorization() {
     ));
     assert!(matches!(
         links.peer_text("2000", b"D 524950 4000 4 5", reply.clone(), false, 0, 4),
-        Ok(LinkEffect::Digit(DigitOutcome::Regenerate('5')))
+        Ok(LinkEffect::Digit(DigitOutcome::ReceivedDigit('5', _)))
     ));
     signals.end();
     assert!(
@@ -1431,6 +1654,220 @@ fn peer_remote_selection_and_disconnect_use_the_exact_collector() {
             .iter()
             .any(|(_, source, _)| source == &second)
     );
+}
+
+#[test]
+fn mapped_inputs_keep_distinct_ingress_and_redact_the_collected_symbols() {
+    use crate::{
+        command_language::CommandLanguage,
+        config::resources::{PortKey, candidate::ResourceScope},
+        link::PeerSignals,
+        runtime::dtmf::{CommandProfile, MappedInput},
+        station_fixture::PORT,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut links = links();
+    let owner = ResourceScope::Port(PORT.parse().unwrap());
+    let profile = |inactivity_timeout_ms| {
+        Arc::new(CommandProfile {
+            owner,
+            public_key: PortKey::new("station"),
+            network_node: Some("524950".into()),
+            route_generation: None,
+            language: Arc::new(
+                CommandLanguage::resolve(
+                    &json!({}),
+                    &json!({
+                        "inactivity_timeout_ms": inactivity_timeout_ms,
+                        "mappings":{
+                            "status":{"command":"AABC","action":"link_status","protected":false},
+                            "last":{"command":"AABD","action":"last_keyed","protected":false}
+                        }
+                    }),
+                )
+                .unwrap(),
+            ),
+        })
+    };
+    links.install_profile(profile(3000), 1);
+    let local = |links: &mut NodeLinkControl, symbols: &str, now_ms| -> MappedInput {
+        for digit in symbols.chars() {
+            assert!(links.digit(DigitEvent::Digit { digit, now_ms }).is_none());
+        }
+        let Some(DigitOutcome::Mapped(input)) = links.digit(DigitEvent::Unkey { now_ms }) else {
+            panic!("collected receiver command");
+        };
+        assert!(input.local_receiver());
+        input
+    };
+    let first = local(&mut links, "AABC", 10);
+    assert_eq!(first, local(&mut links, "AABC", 20));
+    assert_ne!(first, local(&mut links, "AABD", 30));
+
+    let peer = |links: &mut NodeLinkControl, node: &str, now_ms| -> MappedInput {
+        links.accept(node, true).unwrap();
+        let reply = PeerSignals::new().reply_target();
+        links
+            .attach_ingress(PeerIdentity::from_operator(node).unwrap(), reply.clone())
+            .unwrap();
+        for digit in "AABC".chars() {
+            assert!(
+                links
+                    .peer_digit(node, digit, now_ms, reply.clone())
+                    .is_none()
+            );
+        }
+        assert!(
+            links
+                .legacy_peer_boundary(node, now_ms, reply.clone())
+                .is_none()
+        );
+        let Some(DigitOutcome::Mapped(input)) = links.peer_digit(node, '#', now_ms, reply) else {
+            panic!("the mapped peer command survives a legacy timer boundary");
+        };
+        assert!(!input.local_receiver());
+        input
+    };
+    let second = peer(&mut links, "2000", 40);
+    assert_ne!(first, second);
+    assert_ne!(second, peer(&mut links, "3000", 50));
+    let diagnostic = format!("{second:?}");
+    assert!(diagnostic.contains("MappedInput") && diagnostic.contains(PORT));
+    assert!(!diagnostic.contains("AABC"));
+
+    links.install_profile(profile(2500), 2);
+    assert_ne!(first, local(&mut links, "AABC", 60));
+}
+
+#[test]
+fn held_peer_digits_follow_only_the_original_live_ingress_after_selection() {
+    use crate::link::PeerSignals;
+
+    let mut links = links();
+    links.accept("2000", true).unwrap();
+    links.accept("3000", true).unwrap();
+    let other = PeerSignals::new().reply_target();
+    links
+        .attach_ingress(PeerIdentity::from_operator("3000").unwrap(), other.clone())
+        .unwrap();
+    assert!(links.peer_digit("3000", '*', 0, other).is_none());
+
+    let signal = PeerSignals::new();
+    let reply = signal.reply_target();
+    links
+        .attach_ingress(PeerIdentity::from_operator("2000").unwrap(), reply.clone())
+        .unwrap();
+    assert!(links.peer_digit("2000", '*', 0, reply.clone()).is_none());
+
+    let mut request = operation(LinkAction::Command, "3000");
+    request.origin = Some("2000".into());
+    request.reply = Some(reply.clone());
+    let ticket = links.begin_command_selection(&request, 1).unwrap();
+    for (digit, at) in [('5', 2), ('6', 3)] {
+        assert!(links.peer_digit("2000", digit, at, reply.clone()).is_none());
+    }
+    assert!(links.peer_remote_unkey(4, reply.clone()).is_empty());
+    assert!(links.command_selection_current(&request, &ticket, 4));
+    let held = links.finish_command_selection(&request, &ticket).unwrap();
+    let [first, second, unkey] = held.as_slice() else {
+        panic!("two held symbols and an unkey")
+    };
+    assert_eq!(unkey.event(), DigitEvent::Unkey { now_ms: 4 });
+    let mut host = NodeHost::new(generation(1));
+    assert!(matches!(
+        links.command(request.clone(), host.control().work().unwrap(), 4, true),
+        Ok(LinkEffect::SelectedRemote)
+    ));
+    let Some(DigitOutcome::Operation(forward)) = links.replay_command_input(&request, first) else {
+        panic!("selected peer receives the first symbol");
+    };
+    assert_eq!(forward.command.node, "3000");
+    assert_eq!(forward.digit, Some('5'));
+    assert_eq!(forward.reply.as_ref(), Some(&reply));
+    assert!(links.begin_command_selection(&forward, 4).is_none());
+    assert!(
+        links
+            .begin_command_selection(&operation(LinkAction::Status, ""), 4)
+            .is_none()
+    );
+
+    // A retained alias on a receipt lacking its peer owner cannot feed the RF collector.
+    let local = operation(LinkAction::Command, "3000");
+    let local_ticket = links.begin_command_selection(&local, 4).unwrap();
+    let mut without_reply = request.clone();
+    without_reply.reply = None;
+    assert!(links.replay_command_input(&without_reply, second).is_none());
+    assert!(
+        links
+            .finish_command_selection(&local, &local_ticket)
+            .unwrap()
+            .is_empty()
+    );
+
+    links.reconfigure(
+        AccessPolicy::new("", "2000").unwrap(),
+        DtmfCommandMap::standard(),
+        None,
+    );
+    assert!(links.command_peer(&reply).is_some());
+    assert!(links.replay_command_input(&request, second).is_none());
+    links.reconfigure(
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        None,
+    );
+
+    // The directory lookup is still pending when the transport reports a hangup.
+    assert!(links.peer_digit("2000", '*', 5, reply.clone()).is_none());
+    let pending = links.begin_command_selection(&request, 5).unwrap();
+    assert!(links.peer_digit("2000", '7', 6, reply.clone()).is_none());
+    assert!(links.command_selection_current(&request, &pending, 6));
+    signal.end();
+    assert!(!links.command_selection_current(&request, &pending, 7));
+    assert!(links.finish_command_selection(&request, &pending).is_none());
+
+    let replacement = PeerSignals::new();
+    links
+        .attach_ingress(
+            PeerIdentity::from_operator("2000").unwrap(),
+            replacement.reply_target(),
+        )
+        .unwrap();
+    assert!(links.replay_command_input(&request, second).is_none());
+    assert!(links.replay_command_input(&request, unkey).is_none());
+    assert!(links.expire_command_input(&request, 7).is_none());
+}
+
+#[test]
+fn receiver_target_lookup_respects_policy_and_retires_on_close() {
+    let mut links = links();
+    links.reconfigure(
+        AccessPolicy::new("", "3000").unwrap(),
+        DtmfCommandMap::standard(),
+        None,
+    );
+    links.accept("4000", true).unwrap();
+
+    let denied = operation(LinkAction::Command, "3000");
+    assert!(links.begin_command_selection(&denied, 1).is_none());
+
+    let allowed = operation(LinkAction::Command, "4000");
+    let ticket = links.begin_command_selection(&allowed, 2).unwrap();
+    let digit = DigitEvent::Digit {
+        digit: '5',
+        now_ms: 3,
+    };
+    assert!(links.digit(digit).is_none());
+    assert!(links.command_selection_current(&allowed, &ticket, 3));
+
+    assert_eq!(links.close(), ["4000"]);
+    assert!(!links.command_selection_current(&allowed, &ticket, 4));
+    let discarded = links.finish_command_selection(&allowed, &ticket).unwrap();
+    assert_eq!(discarded.len(), 1);
+    assert_eq!(discarded[0].event(), digit);
+    assert!(links.begin_command_selection(&allowed, 4).is_none());
 }
 
 #[test]
@@ -1883,6 +2320,205 @@ fn slow_connect_revalidates_generation_and_new_loop_before_publication() {
     );
 }
 #[test]
+fn temporary_outgoing_link_recovers_after_transport_loss_until_disconnected() {
+    for (remote, action, mode) in [
+        ("2000", LinkAction::Monitor, Mode::MONITOR),
+        ("3009999", LinkAction::Transceive, Mode::TRANSCEIVE),
+    ] {
+        let mut host = NodeHost::new(generation(1));
+        let mut links = links();
+        let LinkEffect::Connect(attempt) = links
+            .command(
+                operation(action, remote),
+                host.control().work().unwrap(),
+                0,
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected an outgoing temporary dial");
+        };
+        assert_eq!(
+            links.finish_connect_at(attempt, true, 0, None, |_| None),
+            Ok(true)
+        );
+        links.ended(remote);
+        assert!(
+            links
+                .take_retry(1, host.control().work().unwrap())
+                .is_none()
+        );
+        links.reclaimed(remote, 2);
+
+        let retry = links
+            .take_retry(2, host.control().work().unwrap())
+            .expect("reclaimed outgoing temporary link must retain recovery");
+        assert_eq!((retry.remote(), retry.mode()), (remote, mode));
+        let retained = links.manager().snapshot();
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0].retrying && !retained[0].permanent);
+        assert!(links.manual_permanent_links().is_empty());
+        assert_eq!(links.finish_retry(retry, false, 2), Ok(false));
+        assert!(
+            links
+                .take_retry(1001, host.control().work().unwrap())
+                .is_none()
+        );
+        let retry = links
+            .take_retry(1002, host.control().work().unwrap())
+            .unwrap();
+        assert_eq!(links.finish_retry(retry, true, 1003), Ok(true));
+        let recovered = links.manager().snapshot();
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].retrying && !recovered[0].permanent);
+        assert_eq!(recovered[0].mode, mode);
+
+        links.ended(remote);
+        links.reclaimed(remote, 1004);
+        let retry = links
+            .take_retry(1004, host.control().work().unwrap())
+            .unwrap();
+        assert!(matches!(
+            links.command(
+                operation(LinkAction::Disconnect, remote),
+                host.control().work().unwrap(),
+                1005,
+                false
+            ),
+            Ok(LinkEffect::Detach(names)) if names == [remote]
+        ));
+        assert_eq!(
+            links.finish_retry(retry, true, 1006),
+            Err(AdmissionError::Stale)
+        );
+        assert!(
+            links
+                .take_retry(u64::MAX, host.control().work().unwrap())
+                .is_none()
+        );
+        assert!(links.manager().snapshot().is_empty());
+    }
+}
+
+#[test]
+fn permanent_peer_recovery_honors_hangup_and_transfers_restart_ownership_on_reload() {
+    use super::super::link_schedule::RouteSpec;
+    use crate::link::PeerSignals;
+
+    let mut host = NodeHost::new(generation(1));
+    let mut links = links();
+    let remote = "2000";
+    let LinkEffect::Connect(attempt) = links
+        .command(
+            operation(LinkAction::PermanentTransceive, remote),
+            host.control().work().unwrap(),
+            0,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("manual permanent connect");
+    };
+    assert!(
+        links
+            .finish_connect_at(attempt, true, 0, None, |_| None)
+            .unwrap()
+    );
+    let id = PeerIdentity::from_operator(remote).unwrap();
+    for (now, hangup) in [(1, false), (4, true)] {
+        let peer = PeerSignals::new();
+        links
+            .attach_ingress(id.clone(), peer.reply_target())
+            .unwrap();
+        if hangup {
+            assert!(matches!(
+                links.peer_text(remote, b"!!DISCONNECT!!", peer.reply_target(), false, 0, now),
+                Ok(LinkEffect::Detach(names)) if names == [remote]
+            ));
+        } else {
+            links.ended(remote);
+        }
+        assert_eq!(
+            links.attach_ingress(id.clone(), PeerSignals::new().reply_target()),
+            Err(AdmissionError::Denied)
+        );
+        peer.end();
+        links.reclaimed(remote, now);
+        if hangup {
+            assert!(
+                links
+                    .take_retry(now, host.control().work().unwrap())
+                    .is_none()
+            );
+            assert!(matches!(
+                links.command(
+                    operation(LinkAction::ReconnectPermanentAll, ""),
+                    host.control().work().unwrap(),
+                    now + 1,
+                    false,
+                ),
+                Ok(LinkEffect::None)
+            ));
+        }
+        let retry = links
+            .take_retry(now + 1, host.control().work().unwrap())
+            .unwrap();
+        assert_eq!((retry.remote(), retry.mode()), (remote, Mode::TRANSCEIVE));
+        assert!(links.finish_retry(retry, true, now + 2).unwrap());
+    }
+
+    assert_eq!(
+        links.manual_permanent_links(),
+        [(remote.to_owned(), Mode::TRANSCEIVE)]
+    );
+    let route = RouteSpec {
+        local: "524950".into(),
+        remote: remote.into(),
+        permanent: true,
+        group_label: Some("net".into()),
+        group_name: None,
+        group_priority: Some(0),
+    };
+    links.reconfigure(
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        Some(LinkScheduler::new(2, vec![route], vec![], None).unwrap()),
+    );
+    assert!(links.manager().owns_permanent(remote));
+    assert!(links.manual_permanent_links().is_empty());
+}
+
+#[test]
+fn temporary_failed_initial_dials_and_incoming_endings_do_not_retry() {
+    let mut host = NodeHost::new(generation(1));
+    let mut links = links();
+    let LinkEffect::Connect(attempt) = links
+        .command(
+            operation(LinkAction::Transceive, "2000"),
+            host.control().work().unwrap(),
+            0,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("expected an initial outgoing dial");
+    };
+    assert_eq!(
+        links.finish_connect_at(attempt, false, 0, None, |_| None),
+        Ok(false)
+    );
+    links.accept("3000", true).unwrap();
+    links.ended("3000");
+    links.reclaimed("3000", 1);
+    assert!(
+        links
+            .take_retry(u64::MAX, host.control().work().unwrap())
+            .is_none()
+    );
+    assert!(links.manager().snapshot().is_empty());
+}
+
+#[test]
 fn permanent_failure_retains_retry_and_operator_disconnect_cancels_it() {
     let mut host = NodeHost::new(generation(1));
     let (control, _, _) = host.split();
@@ -2172,6 +2808,56 @@ fn topology_blocked_automatic_route_retries_only_after_explicit_evidence_change(
 }
 
 #[test]
+fn reconnecting_a_permanent_route_waits_for_the_incoming_owner_of_the_same_node() {
+    let mut host = NodeHost::new(generation(1));
+    let mut links = links();
+    let LinkEffect::Connect(outgoing) = links
+        .command(
+            operation(LinkAction::PermanentTransceive, "2000"),
+            host.control().work().unwrap(),
+            0,
+            false,
+        )
+        .unwrap()
+    else {
+        panic!("outgoing permanent attempt");
+    };
+    links.accept("2000", true).unwrap();
+    assert_eq!(
+        links.finish_connect_at(outgoing, true, 1, None, |_| None),
+        Err(AdmissionError::Loop)
+    );
+    assert!(links.manager().owns_permanent("2000"));
+    assert!(
+        links
+            .take_retry(1, host.control().work().unwrap())
+            .is_none()
+    );
+    let visible = links.manager().snapshot();
+    assert_eq!(visible.len(), 1);
+    assert!(!visible[0].permanent && !visible[0].retrying);
+    assert!(matches!(
+        links.command(
+            operation(LinkAction::ReconnectPermanentAll, ""),
+            host.control().work().unwrap(),
+            2,
+            false
+        ),
+        Ok(LinkEffect::None)
+    ));
+    assert!(!links.manager().active_permanent("2000", Mode::TRANSCEIVE));
+    links.ended("2000");
+    links.reclaimed("2000", 3);
+    assert!(links.manager().active_permanent("2000", Mode::TRANSCEIVE));
+    let retry = links.take_retry(3, host.control().work().unwrap()).unwrap();
+    assert_eq!(retry.remote(), "2000");
+    assert!(links.finish_retry(retry, true, 4).unwrap());
+    let roster = links.manager().snapshot();
+    assert_eq!(roster.len(), 1);
+    assert!(roster[0].permanent && !roster[0].retrying && !roster[0].ended);
+}
+
+#[test]
 fn group_member_is_not_topology_blocked_but_other_routes_are() {
     use super::super::link_schedule::RouteSpec;
     use crate::schedule::Weekday;
@@ -2406,6 +3092,101 @@ fn callback_group_selection_republishes_topology_immediately() {
         .map(|peer| (peer.name, peer.mode.transmits()))
         .collect::<Vec<_>>();
     assert_eq!(modes, [("3000".into(), true), ("4000".into(), false)]);
+}
+
+#[test]
+fn scheduled_group_hold_detaches_only_the_live_reader_and_keeps_retirement_reserved() {
+    use super::super::link_schedule::RouteSpec;
+
+    let local = "524950";
+    let events = crate::runtime::scheduler::EventScheduler::new(1, vec![], None).unwrap();
+    assert!(!links().apply_event_groups(local, &events));
+    let members = ["3000", "4000"];
+    let routes = members
+        .into_iter()
+        .enumerate()
+        .map(|(priority, remote)| RouteSpec {
+            local: local.into(),
+            remote: remote.into(),
+            permanent: true,
+            group_label: Some("network".into()),
+            group_name: Some("Network".into()),
+            group_priority: Some(priority),
+        })
+        .collect();
+    let schedule = LinkScheduler::new(1, routes, vec![], None).unwrap();
+    let mut links = NodeLinkControl::new(
+        local,
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        Some(schedule),
+    )
+    .unwrap();
+    assert!(!links.apply_event_groups(local, &events));
+    let mut host = NodeHost::new(generation(1));
+    let (control, _, _) = host.split();
+
+    for remote in members {
+        let LinkEffect::Connect(attempt) = links.next_scheduled(control.work().unwrap()).unwrap()
+        else {
+            panic!("permanent group dial");
+        };
+        assert_eq!(attempt.remote(), remote);
+        assert_eq!(
+            links.finish_connect_at(attempt, true, 1, None, |_| None),
+            Ok(true)
+        );
+    }
+
+    links.ended("3000");
+    let held = std::collections::BTreeSet::from(["network"]);
+    assert!(
+        links
+            .schedule
+            .as_mut()
+            .unwrap()
+            .event_groups(1, local, &held)
+    );
+    assert!(matches!(
+        links.next_scheduled(control.work().unwrap()),
+        Some(LinkEffect::None)
+    ));
+    assert!(matches!(
+        links.next_scheduled(control.work().unwrap()),
+        Some(LinkEffect::Detach(names)) if names == ["4000"]
+    ));
+    assert!(links.next_scheduled(control.work().unwrap()).is_none());
+    let retiring = links.manager().snapshot();
+    assert_eq!(retiring.len(), 2);
+    assert!(retiring.iter().all(|peer| peer.ended && !peer.permanent));
+
+    for remote in members {
+        assert!(links.manager().reaches(remote, true));
+        links.reclaimed(remote, 2);
+        assert!(!links.manager().reaches(remote, true));
+    }
+    assert!(links.take_retry(2, control.work().unwrap()).is_none());
+    assert!(links.next_scheduled(control.work().unwrap()).is_none());
+
+    assert!(
+        links
+            .schedule
+            .as_mut()
+            .unwrap()
+            .event_groups(1, local, &Default::default())
+    );
+    for remote in members {
+        let LinkEffect::Connect(attempt) = links.next_scheduled(control.work().unwrap()).unwrap()
+        else {
+            panic!("released group must admit a fresh dial");
+        };
+        assert_eq!(attempt.remote(), remote);
+        assert_eq!(
+            links.finish_connect_at(attempt, true, 3, None, |_| None),
+            Ok(true)
+        );
+    }
+    assert!(links.next_scheduled(control.work().unwrap()).is_none());
 }
 
 #[test]
@@ -2938,6 +3719,16 @@ fn reconnect_permanent_all_detaches_scheduled_route_outside_its_window() {
     )
     .unwrap();
     let mut host = NodeHost::new(generation(1));
+    links.tick(clock(11), 0, 0, |_| None);
+    assert!(matches!(
+        links.command(
+            operation(LinkAction::ReconnectPermanentAll, ""),
+            host.control().work().unwrap(),
+            0,
+            false,
+        ),
+        Ok(LinkEffect::None)
+    ));
     links.tick(clock(12), 0, 0, |_| None);
     let LinkEffect::Connect(attempt) = links
         .next_scheduled(host.control().work().unwrap())
@@ -3022,4 +3813,87 @@ fn connect_commands_distinguish_temporary_links_and_existing_loops() {
         ),
         Err(AdmissionError::Loop)
     ));
+}
+
+#[test]
+fn manual_restart_retry_preserves_mode_and_survives_pause_but_not_disconnect() {
+    use super::super::link_schedule::RouteSpec;
+    let schedule = LinkScheduler::new(
+        1,
+        vec![RouteSpec {
+            local: "524950".into(),
+            remote: "3000".into(),
+            permanent: true,
+            group_label: Some("configured".into()),
+            group_name: None,
+            group_priority: Some(0),
+        }],
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    let mut links = NodeLinkControl::new(
+        "524950",
+        AccessPolicy::new("", "4000").unwrap(),
+        DtmfCommandMap::standard(),
+        Some(schedule),
+    )
+    .unwrap();
+    let mut host = NodeHost::new(generation(1));
+    for (target, mode, reason) in [
+        ("30000001", Mode::TRANSCEIVE, AdmissionError::Invalid),
+        ("2000", Mode::LISTEN, AdmissionError::Invalid),
+        ("4000", Mode::TRANSCEIVE, AdmissionError::Denied),
+        ("524950", Mode::TRANSCEIVE, AdmissionError::Loop),
+        ("3000", Mode::TRANSCEIVE, AdmissionError::Loop),
+    ] {
+        assert_eq!(
+            links.restore_manual_permanent_link(target, mode, 0),
+            Err(reason)
+        );
+    }
+    assert!(links.manual_permanent_links().is_empty());
+    links
+        .restore_manual_permanent_link("2000", Mode::LOCAL_MONITOR, 0)
+        .unwrap();
+    links
+        .restore_manual_permanent_link("2000", Mode::TRANSCEIVE, 0)
+        .unwrap();
+    let retry = links.take_retry(0, host.control().work().unwrap()).unwrap();
+    assert_eq!(retry.remote(), "2000");
+    assert_eq!(retry.mode(), Mode::LOCAL_MONITOR);
+    assert!(retry.phone_reply().is_none());
+    links.finish_retry(retry, false, 0).unwrap();
+    assert_eq!(
+        links.manual_permanent_links(),
+        vec![("2000".into(), Mode::LOCAL_MONITOR)]
+    );
+    links
+        .command(
+            operation(LinkAction::DisconnectPermanentAll, ""),
+            host.control().work().unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+    assert!(links.permanent_links_paused(ProtocolId::AllStarLink));
+    assert!(!links.permanent_links_paused(ProtocolId::Phone));
+    assert_eq!(
+        links.manual_permanent_links(),
+        vec![("2000".into(), Mode::LOCAL_MONITOR)]
+    );
+    links
+        .command(
+            operation(LinkAction::DisconnectPermanent, "2000"),
+            host.control().work().unwrap(),
+            2,
+            false,
+        )
+        .unwrap();
+    assert!(links.manual_permanent_links().is_empty());
+    assert!(links.close().is_empty());
+    assert_eq!(
+        links.restore_manual_permanent_link("6000", Mode::TRANSCEIVE, 3),
+        Err(AdmissionError::Denied)
+    );
 }

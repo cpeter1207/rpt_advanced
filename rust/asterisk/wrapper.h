@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /** @file Public Asterisk declarations used only by the Rust boundary. */
 #include "../control-asterisk-adapter/include/rptadv_control_asterisk_adapter.h"
 #include "../file-adapter/include/rptadv_file_adapter.h"

@@ -1,8 +1,11 @@
 use super::*;
+use crate::config::resources::candidate::ResourceKind;
+use crate::station_fixture::{PORT, configuration, projected_telemetry};
 use crate::{
     media::{FileRequest, SpeechRequest},
     schedule::Weekday,
 };
+use serde_json::json;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -103,7 +106,7 @@ impl NativeMediaPreparer for Media {
         node: &str,
         generation: u64,
     ) -> Result<Box<dyn StationMediaSession>, MediaError> {
-        assert_eq!(node, "1000");
+        assert_eq!(node, PORT);
         assert_eq!(generation, 7);
         Ok(Box::new(Session {
             sources: Arc::clone(&self.sources),
@@ -124,36 +127,42 @@ fn media(fail_register: bool, fail_start: bool) -> Media {
     }
 }
 fn settings() -> ResolvedIdentifierSettings {
-    ResolvedIdentifierSettings::resolve(
-        &ConfigDocument::parse("[1000]\n").unwrap(),
-        &NodeId::new("1000").unwrap(),
+    let config = configuration(&[(PORT, "radio")], &[]);
+    let id = PORT.parse().unwrap();
+    modular_controller(
+        &config,
+        id,
+        &config.station_settings(id).unwrap(),
+        &media(false, false),
+        7,
         None,
     )
     .unwrap()
-    .value
+    .2
 }
-
 #[test]
 fn timeout_notices_are_reusable_sources_prepared_before_station_start() {
-    let config = ConfigDocument::parse(
-        "[1000]\ntransmit_timeout_ms=180001\n\
-         [speech 1000]\nvoice=timeout.onnx\nspeed_percent=125\nlevel_db=-9\n\
-         [morse 1000]\nspeed_wpm=17\nfrequency_hz=725\nlevel_db=-12\n",
-    )
-    .unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[
+            (
+                PORT,
+                ResourceKind::TxSignaling,
+                "",
+                json!({"ptt":{"timing":{"timeout_ms":180001}}}),
+            ),
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"timeout.onnx","timing":{"speed_percent":125},"level_db":-9},"morse":{"timing":{"speed_wpm":17},"frequency_hz":725,"level_db":-12}}),
+            ),
+        ],
+    );
+    let node = PORT.parse().unwrap();
+    let resolved = config.station_settings(node).unwrap();
     let media = media(false, false);
-    controller(
-        &config,
-        &node,
-        &resolved,
-        &media,
-        7,
-        &crate::messages::MessageCatalog::load("en-US").unwrap(),
-        None,
-    )
-    .unwrap();
+    modular_controller(&config, node, &resolved, &media, 7, None).unwrap();
 
     assert!(media.started.load(Ordering::Acquire));
     assert_eq!(*media.one_shot.lock().unwrap(), [false, false]);
@@ -189,20 +198,19 @@ fn timeout_notices_are_reusable_sources_prepared_before_station_start() {
 
 #[test]
 fn disabled_timeout_registers_no_protection_sources() {
-    let config = ConfigDocument::parse("[1000]\ntransmit_timeout_ms=0\n").unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[(
+            PORT,
+            ResourceKind::TxSignaling,
+            "",
+            json!({"ptt":{"timing":{"timeout_ms":0}}}),
+        )],
+    );
+    let node = PORT.parse().unwrap();
+    let resolved = config.station_settings(node).unwrap();
     let media = media(false, false);
-    controller(
-        &config,
-        &node,
-        &resolved,
-        &media,
-        7,
-        &crate::messages::MessageCatalog::load("en-US").unwrap(),
-        None,
-    )
-    .unwrap();
+    modular_controller(&config, node, &resolved, &media, 7, None).unwrap();
     assert!(media.started.load(Ordering::Acquire));
     assert!(media.sources.lock().unwrap().is_empty());
     assert!(media.one_shot.lock().unwrap().is_empty());
@@ -210,20 +218,23 @@ fn disabled_timeout_registers_no_protection_sources() {
 
 #[test]
 fn prepared_timeout_sources_reach_the_controller_priority_playback() {
-    let config = ConfigDocument::parse("[1000]\nfull_duplex=yes\ntransmit_timeout_ms=1\n").unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[
+            (
+                PORT,
+                ResourceKind::TxSignaling,
+                "",
+                json!({"ptt":{"timing":{"timeout_ms":1}}}),
+            ),
+            (PORT, ResourceKind::Radio, "", json!({"duplex_mode":"full"})),
+        ],
+    );
+    let node = PORT.parse().unwrap();
+    let resolved = config.station_settings(node).unwrap();
     let media = media(false, false);
-    let (mut controller, _, _, _station, _) = controller(
-        &config,
-        &node,
-        &resolved,
-        &media,
-        7,
-        &crate::messages::MessageCatalog::load("en-US").unwrap(),
-        None,
-    )
-    .unwrap();
+    let (mut controller, _, _, _station, _) =
+        modular_controller(&config, node, &resolved, &media, 7, None).unwrap();
     controller.process_audio(true, false, &[], &mut [0.8; 48]);
     let mut notice = [0.8; 2];
     controller.process_audio(true, false, &[], &mut notice);
@@ -235,21 +246,21 @@ fn prepared_timeout_sources_reach_the_controller_priority_playback() {
 
 #[test]
 fn timeout_media_registration_and_start_failure_reject_preparation() {
-    let config = ConfigDocument::parse("[1000]\n").unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[(
+            PORT,
+            ResourceKind::TxSignaling,
+            "",
+            json!({"ptt":{"timing":{"timeout_ms":60000}}}),
+        )],
+    );
+    let node = PORT.parse().unwrap();
+    let resolved = config.station_settings(node).unwrap();
     for (fail_register, fail_start) in [(true, false), (false, true)] {
         let media = media(fail_register, fail_start);
         assert!(matches!(
-            controller(
-                &config,
-                &node,
-                &resolved,
-                &media,
-                7,
-                &crate::messages::MessageCatalog::load("en-US").unwrap(),
-                None,
-            ),
+            modular_controller(&config, node, &resolved, &media, 7, None,),
             Err(RuntimeError::Preparation)
         ));
         assert!(!media.started.load(Ordering::Acquire));
@@ -265,22 +276,19 @@ fn timeout_milliseconds_round_up_to_the_reported_second() {
         (60_000, "1 minute", "1M"),
         (60_001, "1 minute, and 1 second", "1M 1S"),
     ] {
-        let config =
-            ConfigDocument::parse(&format!("[1000]\ntransmit_timeout_ms={milliseconds}\n"))
-                .unwrap();
-        let node = NodeId::new("1000").unwrap();
-        let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+        let config = configuration(
+            &[(PORT, "radio")],
+            &[(
+                PORT,
+                ResourceKind::TxSignaling,
+                "",
+                json!({"ptt":{"timing":{"timeout_ms":milliseconds}}}),
+            )],
+        );
+        let node = PORT.parse().unwrap();
+        let resolved = config.station_settings(node).unwrap();
         let media = media(false, false);
-        controller(
-            &config,
-            &node,
-            &resolved,
-            &media,
-            7,
-            &crate::messages::MessageCatalog::load("en-US").unwrap(),
-            None,
-        )
-        .unwrap();
+        modular_controller(&config, node, &resolved, &media, 7, None).unwrap();
         let sources = media.sources.lock().unwrap();
         assert_eq!(
             sources[0].speech.as_ref().unwrap().text,
@@ -295,9 +303,17 @@ fn timeout_milliseconds_round_up_to_the_reported_second() {
 
 #[test]
 fn timeout_duration_uses_the_captured_calendar_with_a_no_clock_fallback() {
-    let config = ConfigDocument::parse("[1000]\ntransmit_timeout_ms=2419200000\n").unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[(
+            PORT,
+            ResourceKind::TxSignaling,
+            "",
+            json!({"ptt":{"timing":{"timeout_ms":2419200000u32}}}),
+        )],
+    );
+    let node = PORT.parse().unwrap();
+    let resolved = config.station_settings(node).unwrap();
     for (civil, speech, morse) in [
         (None, "4 weeks", "4W"),
         (
@@ -307,16 +323,7 @@ fn timeout_duration_uses_the_captured_calendar_with_a_no_clock_fallback() {
         ),
     ] {
         let media = media(false, false);
-        controller(
-            &config,
-            &node,
-            &resolved,
-            &media,
-            7,
-            &crate::messages::MessageCatalog::load("en-US").unwrap(),
-            civil,
-        )
-        .unwrap();
+        modular_controller(&config, node, &resolved, &media, 7, civil).unwrap();
         let sources = media.sources.lock().unwrap();
         assert_eq!(
             sources[0].speech.as_ref().unwrap().text,
@@ -331,36 +338,51 @@ fn timeout_duration_uses_the_captured_calendar_with_a_no_clock_fallback() {
 
 #[test]
 fn static_telemetry_is_registered_and_identifiers_request_fresh_attempts() {
-    let config = ConfigDocument::parse(
-        "[1000]\ntransmit_timeout_ms=0\n\
-         [identifier 1000 id]\ninterval_ms=1\nregardless_of_activity=yes\nsound_file=id.wav\nspeech_text=ID\nmorse_text=ID\n\
-         [announcement 1000 news]\nmorse_text=NEWS\n\
-         [courtesy 1000 link]\ninput=link\ntone_sequence=500/10\nmorse_text=L\n",
-    )
-    .unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[
+            (
+                PORT,
+                ResourceKind::TxSignaling,
+                "",
+                json!({"ptt":{"timing":{"timeout_ms":0}}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({"timing":{"interval_ms":1},"regardless_of_activity":true,"file":"id.wav","speech":{"text":"ID"},"morse":{"text":"ID"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Announcement,
+                "news",
+                json!({"morse":{"text":"NEWS"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Courtesy,
+                "link",
+                json!({"input":"link","tone":{"sequence":"500/10"},"morse":{"text":"L"}}),
+            ),
+        ],
+    );
+    let id = PORT.parse().unwrap();
     let media = media(false, false);
-    let (mut controller, mut control, _, _station, recipes) = controller(
+    let (mut controller, mut control, _, _station, recipes) = modular_controller(
         &config,
-        &node,
-        &resolved,
+        id,
+        &config.station_settings(id).unwrap(),
         &media,
         7,
-        &crate::messages::MessageCatalog::load("en-US").unwrap(),
         None,
     )
     .unwrap();
     assert!(media.started.load(Ordering::Acquire));
-    let sources = media.sources.lock().unwrap();
-    assert_eq!(sources.len(), 2);
-    assert_eq!(sources[0].morse.as_ref().unwrap().text, "NEWS");
-    assert_eq!(sources[1].tone.as_ref().unwrap().sequence, "500/10");
-    assert_eq!(sources[1].morse.as_ref().unwrap().text, "L");
     controller.process_audio(false, false, &[], &mut [0.0; 960]);
     let request = control.take_message_request().unwrap();
     let super::super::composition::MessageRecipe::Composition(recipe) =
-        &recipes.items[request.content_index]
+        &recipes.items[request.content_index.unwrap()]
     else {
         panic!("identifier composition");
     };
@@ -368,202 +390,259 @@ fn static_telemetry_is_registered_and_identifiers_request_fresh_attempts() {
     assert_eq!(source.file.as_deref(), Some(std::path::Path::new("id.wav")));
     assert_eq!(source.speech.as_ref().unwrap().text, "ID");
     assert_eq!(source.morse.as_ref().unwrap().text, "ID");
+    let prepared =
+        &config.scopes[&crate::config::resources::candidate::ResourceScope::Port(id)].media;
+    let news = &prepared.recipes[&("announcements", "news".into())]
+        .settings_for(None)
+        .media;
+    assert_eq!(news.morse.as_ref().unwrap().text, "NEWS");
+    let link = &prepared.recipes[&("courtesies", "link".into())]
+        .settings_for(None)
+        .media;
+    assert_eq!(link.tone.as_ref().unwrap().sequence, "500/10");
+    assert_eq!(link.morse.as_ref().unwrap().text, "L");
 }
 
 #[test]
 fn empty_sources_are_skipped_and_receiver_and_peer_courtesy_are_owned() {
-    let config = ConfigDocument::parse(
-        "[1000]\ntransmit_timeout_ms=0\n\
-         [identifier 1000 empty]\n\
-         [announcement 1000 empty]\n\
-         [announcement 1000 recorded]\nsound_file=news.wav\n\
-         [courtesy 1000 empty]\ninput=link\n\
-         [courtesy 1000 receiver]\ninput=receiver\nmorse_text=R\n\
-         [courtesy 1000 peer]\ninput=link\nremote_node=2000\nmorse_text=P\n",
-    )
+    let (_, _, p) = projected_telemetry(&[
+        (ResourceKind::Identifier, "empty", json!({})),
+        (ResourceKind::Announcement, "empty", json!({})),
+        (
+            ResourceKind::Announcement,
+            "recorded",
+            json!({"file":"news.wav"}),
+        ),
+        (ResourceKind::Courtesy, "empty", json!({"input":"link"})),
+        (
+            ResourceKind::Courtesy,
+            "receiver",
+            json!({"input":"receiver","morse":{"text":"R"}}),
+        ),
+        (
+            ResourceKind::Courtesy,
+            "peer",
+            json!({"input":"link","remote_node":"2000","morse":{"text":"P"}}),
+        ),
+    ])
     .unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
-    let media = media(false, false);
-
-    controller(
-        &config,
-        &node,
-        &resolved,
-        &media,
-        7,
-        &crate::messages::MessageCatalog::load("en-US").unwrap(),
-        None,
-    )
-    .unwrap();
-
-    let sources = media.sources.lock().unwrap();
-    assert_eq!(sources.len(), 3);
-    assert_eq!(
-        sources[0].file.as_deref(),
-        Some(std::path::Path::new("news.wav"))
-    );
-    assert_eq!(sources[1].morse.as_ref().unwrap().text, "R");
-    assert_eq!(sources[2].morse.as_ref().unwrap().text, "P");
+    assert_eq!(p.recipes.len(), 3);
+    assert_eq!(p.announcements["recorded"].sound_file, "news.wav");
+    assert_eq!(p.courtesies["receiver"].morse_text, "R");
+    assert_eq!(p.courtesies["peer"].remote_node, "2000");
+    assert_eq!(p.courtesies["peer"].morse_text, "P");
 }
 
 #[test]
-fn invalid_recurring_content_is_disabled_without_blocking_a_valid_tail() {
-    let config = ConfigDocument::parse(
-        "[1000]\ntransmit_hang_ms=0\ntransmit_timeout_ms=0\nkerchunk_max_ms=0\n\
-         [identifier 1000 broken]\ninterval_ms=1\nregardless_of_activity=yes\ncontent={message_macro_missing}\n\
-         [tail 1000 empty]\n\
-         [tail 1000 broken]\ncontent={message_macro_missing}\n\
-         [tail 1000 recorded]\nsound_file=tail.wav\nmorse_text=TAIL\n\
-         [event 1000 broken]\nat=daily 12:00\ncontent={message_macro_missing}\ndtmf_id=7\n\
-         [event 1000 action]\nat=daily 12:00\nmacro=resume\ndtmf_id=8\n\
-         [macro resume]\naction=reconnect_all\n",
-    )
-    .unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
-    let media = media(false, false);
-    let (mut controller, mut control, _, _station, recipes) = controller(
-        &config,
-        &node,
-        &resolved,
-        &media,
-        7,
-        &crate::messages::MessageCatalog::load("en-US").unwrap(),
-        None,
-    )
-    .unwrap();
-    let disabled = recipes
-        .warnings
-        .iter()
-        .filter(|warning| warning.fallback == "definition disabled")
-        .map(|warning| warning.section.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        disabled,
-        [
-            "identifier 1000 broken",
-            "tail 1000 broken",
-            "event 1000 broken"
-        ]
-    );
-    assert!(recipes.events.is_empty());
-    assert!(recipes.selectors.is_empty());
-    let mut requests = Vec::new();
-    for receiving in [true, false, false] {
-        controller.process_audio(receiving, false, &[], &mut [0.0; 48]);
-        if let Some(request) = control.take_message_request() {
-            requests.push(request);
+fn empty_telemetry_keeps_the_playable_recurring_member_scheduled() {
+    for (kind, on_release, playable) in [
+        (
+            ResourceKind::Identifier,
+            false,
+            json!({"timing":{"interval_ms":1},"regardless_of_activity":true,"morse":{"text":"ID"}}),
+        ),
+        (
+            ResourceKind::Announcement,
+            false,
+            json!({"timing":{"interval_ms":1},"morse":{"text":"NET"}}),
+        ),
+        (ResourceKind::Tail, true, json!({"morse":{"text":"TAIL"}})),
+    ] {
+        let config = configuration(
+            &[(PORT, "radio")],
+            &[
+                (PORT, ResourceKind::Radio, "", json!({"duplex_mode":"full"})),
+                (
+                    PORT,
+                    ResourceKind::TxSignaling,
+                    "",
+                    json!({"ptt":{"timing":{"hang_ms":0}}}),
+                ),
+                (
+                    PORT,
+                    ResourceKind::RxSignaling,
+                    "",
+                    json!({"timing":{"kerchunk_max_ms":0}}),
+                ),
+                (PORT, kind, "empty", json!({})),
+                (PORT, kind, "ready", playable),
+            ],
+        );
+        assert!(matches!(
+            config.prepare_station_controller(PORT.parse().unwrap(), 0, |_, _, _| panic!(
+                "a zero generation cannot register playback"
+            )),
+            Err(RuntimeError::Preparation)
+        ));
+        let mut registered = Vec::new();
+        let (mut station, mut control) = config
+            .prepare_station_controller(PORT.parse().unwrap(), 7, |_, name, _| {
+                registered.push(name.to_owned());
+                Ok(registered.len() - 1)
+            })
+            .unwrap();
+        assert_eq!(registered, ["ready"], "{kind:?}");
+
+        if on_release {
+            station.process_audio(true, false, &[], &mut [0.25; 960]);
+            assert!(control.take_message_request().is_none());
         }
+        station.process_audio(false, false, &[], &mut [0.0; 960]);
+        let request = control.take_message_request().expect("playable member");
+        assert_eq!(request.content_index, Some(0), "{kind:?}");
+        assert_eq!(request.attempt.generation, 7);
+        assert!(control.take_message_request().is_none());
     }
-    assert_eq!(requests.len(), 1);
-    let super::super::composition::MessageRecipe::Composition(recipe) =
-        &recipes.items[requests[0].content_index]
-    else {
-        panic!("recorded tail composition");
-    };
+}
+
+#[test]
+fn prepared_station_requests_the_courtesy_for_the_released_source() {
+    let courtesy = |key, body| (PORT, ResourceKind::Courtesy, key, body);
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[
+            (
+                PORT,
+                ResourceKind::RxSignaling,
+                "",
+                json!({"timing":{"kerchunk_max_ms":0}}),
+            ),
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"timing":{"courtesy_delay_ms":1}}),
+            ),
+            courtesy("local", json!({"input":"receiver","morse":{"text":"R"}})),
+            courtesy("browser", json!({"input":"webrtc","morse":{"text":"W"}})),
+            courtesy("telephone", json!({"input":"phone","morse":{"text":"T"}})),
+            courtesy("generic", json!({"input":"link","morse":{"text":"L"}})),
+            courtesy(
+                "named",
+                json!({"input":"link","remote_node":"2000","morse":{"text":"P"}}),
+            ),
+            courtesy("empty", json!({"input":"link","remote_node":"3000"})),
+        ],
+    );
+    for (source, expected) in [
+        ("receiver", "local"),
+        ("webrtc", "browser"),
+        ("phone", "telephone"),
+        ("2000", "named"),
+        ("3000", "generic"),
+    ] {
+        let mut recipes = Vec::new();
+        let (mut station, mut control) = config
+            .prepare_station_controller(PORT.parse().unwrap(), 1, |_, key, _| {
+                recipes.push(key.to_owned());
+                Ok(recipes.len() - 1)
+            })
+            .unwrap();
+        match source {
+            "receiver" => {
+                station.process_audio(true, false, &[], &mut [0.25; 48]);
+            }
+            "webrtc" => {
+                let session = uuid::Uuid::from_u128(1);
+                station.update_webrtc_courtesy(session, false);
+                station.update_webrtc_courtesy(session, true);
+            }
+            "phone" => {
+                station.phone_voice_edge(7, true);
+                station.phone_voice_edge(7, false);
+            }
+            peer => {
+                station.link_keyed(peer);
+                station.link_unkeyed(peer, "", false);
+            }
+        }
+        station.process_audio(false, false, &[], &mut [0.0; 96]);
+        let request = control
+            .take_message_request()
+            .expect("released source courtesy");
+        assert_eq!(
+            recipes[request.content_index.unwrap()],
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn unresolved_recurring_content_cannot_publish_and_a_valid_tail_prepares() {
+    let good = (
+        ResourceKind::Tail,
+        "recorded",
+        json!({"file":"tail.wav","morse":{"text":"TAIL"}}),
+    );
+    assert!(
+        projected_telemetry(&[
+            good.clone(),
+            (
+                ResourceKind::Identifier,
+                "broken",
+                json!({"content":"{ missing }"})
+            )
+        ])
+        .is_err()
+    );
+    let (_, _, prepared) = projected_telemetry(&[good]).unwrap();
     assert_eq!(
-        recipe.settings_for(None).media.file.as_deref(),
+        prepared.tails["recorded"].message.media.file.as_deref(),
         Some(std::path::Path::new("tail.wav"))
     );
-    assert!(media.sources.lock().unwrap().is_empty());
 }
 
 #[test]
 fn tails_allow_file_or_speech_without_relaxing_identifier_morse_requirements() {
-    for source in ["sound_file=tail.wav", "speech_text=Tail message"] {
-        let config = ConfigDocument::parse(&format!(
-            "[1000]\ntransmit_hang_ms=0\nkerchunk_max_ms=0\n\
-             [identifier 1000 recorded]\n{source}\n\
-             [tail 1000 recorded]\n{source}\n"
-        ))
-        .unwrap();
-        let node = NodeId::new("1000").unwrap();
-        let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
-        let media = media(false, false);
-        let (mut controller, mut control, _, _station, recipes) = controller(
-            &config,
-            &node,
-            &resolved,
-            &media,
-            7,
-            &crate::messages::MessageCatalog::load("en-US").unwrap(),
-            None,
-        )
-        .unwrap();
-        let disabled: Vec<_> = recipes
-            .warnings
-            .iter()
-            .filter(|warning| warning.fallback == "definition disabled")
-            .map(|warning| warning.section.as_str())
-            .collect();
-        assert_eq!(disabled, ["identifier 1000 recorded"], "{source}");
-        controller.process_audio(true, false, &[], &mut [0.0; 48]);
-        controller.process_audio(false, false, &[], &mut [0.0; 48]);
-        controller.process_audio(false, false, &[], &mut [0.0; 48]);
-        assert!(control.take_message_request().is_some(), "{source}");
+    for body in [
+        json!({"file":"tail.wav"}),
+        json!({"speech":{"text":"Tail message"}}),
+    ] {
+        assert!(
+            projected_telemetry(&[(ResourceKind::Identifier, "recorded", body.clone())]).is_err()
+        );
+        let (_, _, p) = projected_telemetry(&[(ResourceKind::Tail, "recorded", body)]).unwrap();
+        assert!(p.recipes.contains_key(&("tails", "recorded".into())));
     }
 }
 
 #[test]
 fn manual_message_selectors_share_the_identifier_and_tail_namespace() {
-    for (id_selector, tail_selector, valid) in
-        [(2, 3, true), (1, 3, false), (2, 1, false), (2, 2, false)]
-    {
-        let config = ConfigDocument::parse(&format!(
-            "[1000]\n[message report]\ncontent=Ready\ndtmf_id=1\n\
-             [identifier 1000 id]\nmorse_text=ID\ndtmf_id={id_selector}\n\
-             [tail 1000 tail]\nmorse_text=TAIL\ndtmf_id={tail_selector}\n"
-        ))
-        .unwrap();
-        let node = NodeId::new("1000").unwrap();
-        let settings = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
-        let media = media(false, false);
-        let result = controller(
-            &config,
-            &node,
-            &settings,
-            &media,
-            7,
-            &crate::messages::MessageCatalog::load("en-US").unwrap(),
-            None,
-        );
-        assert_eq!(
-            result.is_ok(),
-            valid,
-            "ID={id_selector}, tail={tail_selector}"
-        );
-        if let Ok((_, _, _, _, recipes)) = result {
+    for (id, tail, valid) in [
+        ("2", "3", true),
+        ("1", "3", false),
+        ("2", "1", false),
+        ("2", "2", false),
+    ] {
+        let result = projected_telemetry(&[
+            (
+                ResourceKind::Message,
+                "report",
+                json!({"content":"Ready","dtmf_id":"1"}),
+            ),
+            (
+                ResourceKind::Identifier,
+                "id",
+                json!({"morse":{"text":"ID"},"dtmf_id":id}),
+            ),
+            (
+                ResourceKind::Tail,
+                "tail",
+                json!({"morse":{"text":"TAIL"},"dtmf_id":tail}),
+            ),
+        ]);
+        assert_eq!(result.is_ok(), valid, "ID={id}, tail={tail}");
+        if let Ok((_, messages, prepared)) = result {
             assert_eq!(
-                recipes
-                    .selectors
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                ["1", "2", "3"]
+                messages.recipes["report"]
+                    .settings_for(None)
+                    .dtmf_id
+                    .as_deref(),
+                Some("1")
             );
-        }
-    }
-}
-
-#[test]
-fn event_selectors_share_the_existing_message_namespace() {
-    for selector in [1, 2] {
-        let config = ConfigDocument::parse(&format!("[1000]\n[message notice]\ncontent=Ready\ndtmf_id=1\n[event 1000 clock]\nat=every 1 hour\ncontent=Clock\ndtmf_id={selector}\n")).unwrap();
-        let node = NodeId::new("1000").unwrap();
-        let settings = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
-        let result = controller(
-            &config,
-            &node,
-            &settings,
-            &media(false, false),
-            7,
-            &crate::messages::MessageCatalog::load("en-US").unwrap(),
-            None,
-        );
-        assert_eq!(result.is_ok(), selector == 2);
-        if let Ok((_, _, _, _, recipes)) = result {
-            assert_eq!(recipes.selectors["2"], recipes.events["clock"]);
+            assert_eq!(prepared.identifiers["id"].dtmf_id.as_deref(), Some("2"));
+            assert_eq!(prepared.tails["tail"].message.dtmf_id.as_deref(), Some("3"));
         }
     }
 }
@@ -572,7 +651,7 @@ fn event_selectors_share_the_existing_message_namespace() {
 fn status_speech_and_morse_are_registered_as_one_producer_owned_chain() {
     let media = media(false, false);
     streamed_status(
-        &mut *media.station("1000", 7).unwrap(),
+        &mut *media.station(PORT, 7).unwrap(),
         &settings(),
         "L",
         "Connected",
@@ -586,7 +665,7 @@ fn status_speech_and_morse_are_registered_as_one_producer_owned_chain() {
 #[test]
 fn parrot_recording_is_prepared_without_a_spoken_report() {
     let media = media(false, false);
-    let mut station = media.station("1000", 7).unwrap();
+    let mut station = media.station(PORT, 7).unwrap();
     let playback = streamed_parrot(
         &mut *station,
         &settings(),
@@ -599,13 +678,10 @@ fn parrot_recording_is_prepared_without_a_spoken_report() {
 
 #[test]
 fn parrot_report_is_omitted_when_no_speech_model_is_configured() {
-    let config = ConfigDocument::parse("[1000]\n[speech]\nvoice=\n").unwrap();
-    let settings =
-        ResolvedIdentifierSettings::resolve(&config, &NodeId::new("1000").unwrap(), None)
-            .unwrap()
-            .value;
+    let mut settings = settings();
+    settings.speech_model.clear();
     let media = media(false, false);
-    let mut station = media.station("1000", 7).unwrap();
+    let mut station = media.station(PORT, 7).unwrap();
 
     let playback = streamed_parrot(
         &mut *station,
@@ -620,43 +696,42 @@ fn parrot_report_is_omitted_when_no_speech_model_is_configured() {
 
 #[test]
 fn config_failures_convert_to_the_runtime_error_boundary() {
-    let error = ConfigDocument::parse("[unterminated").unwrap_err();
-    assert_eq!(
-        RuntimeError::from(error.clone()),
-        RuntimeError::Config(error)
-    );
+    use crate::config::NodeId;
+
+    let maximum = "a".repeat(63);
+    for value in ["radio-a", maximum.as_str()] {
+        assert_eq!(NodeId::new(value).unwrap().as_str(), value);
+    }
+    let overlong = "a".repeat(64);
+    for value in ["", "radio a", "[radio]", overlong.as_str()] {
+        let error = NodeId::new(value).unwrap_err();
+        assert!(error.to_string().contains("invalid node identity"));
+        assert_eq!(
+            RuntimeError::from(error.clone()),
+            RuntimeError::Config(error)
+        );
+    }
 }
 
 #[test]
 fn station_registration_and_start_fail_before_publishing_controller_state() {
-    let config = ConfigDocument::parse(
-        "[1000]\ntransmit_timeout_ms=0\n[announcement 1000 news]\nmorse_text=NEWS\n",
-    )
-    .unwrap();
-    let node = NodeId::new("1000").unwrap();
-    let resolved = ResolvedNodeSettings::resolve(&config, &node).unwrap().value;
+    let config = configuration(
+        &[(PORT, "radio")],
+        &[(
+            PORT,
+            ResourceKind::TxSignaling,
+            "",
+            json!({"ptt":{"timing":{"timeout_ms":1000}}}),
+        )],
+    );
+    let node = PORT.parse().unwrap();
+    let resolved = config.station_settings(node).unwrap();
     assert!(matches!(
-        controller(
-            &config,
-            &node,
-            &resolved,
-            &media(true, false),
-            7,
-            &crate::messages::MessageCatalog::load("en-US").unwrap(),
-            None,
-        ),
+        modular_controller(&config, node, &resolved, &media(true, false), 7, None,),
         Err(RuntimeError::Preparation)
     ));
     assert!(matches!(
-        controller(
-            &config,
-            &node,
-            &resolved,
-            &media(false, true),
-            7,
-            &crate::messages::MessageCatalog::load("en-US").unwrap(),
-            None,
-        ),
+        modular_controller(&config, node, &resolved, &media(false, true), 7, None,),
         Err(RuntimeError::Preparation)
     ));
 }
@@ -665,4 +740,422 @@ fn station_registration_and_start_fail_before_publishing_controller_state() {
 fn status_clock_conversion_is_still_sample_rate_independent() {
     let civil = crate::schedule::CivilTime::new(2026, 9, 15, Weekday::Tuesday, 9, 7).unwrap();
     assert_eq!(civil.components().4, 9);
+}
+
+#[test]
+fn speech_prewarm_keeps_only_resolved_speech_for_enabled_ports() {
+    use crate::station_fixture::{SECOND, SITE, THIRD};
+
+    let config = configuration(
+        &[(PORT, "radio"), (SECOND, "dormant"), (THIRD, "other")],
+        &[
+            (
+                SITE,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({
+                    "speech":{"voice":"site.onnx","timing":{"speed_percent":90},"level_db":-5}
+                }),
+            ),
+            (SECOND, ResourceKind::Metadata, "", json!({"enabled":false})),
+            (
+                SECOND,
+                ResourceKind::Message,
+                "dormant",
+                json!({"content":"Dormant only."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({
+                    "speech":{"text":"Station identification ready.","model":"id.onnx",
+                              "timing":{"speed_percent":75},"level_db":-9},
+                    "morse":{"text":"ID"}
+                }),
+            ),
+            (
+                SITE,
+                ResourceKind::Message,
+                "shared",
+                json!({"content":"Saved message."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "dynamic",
+                json!({"content":"Current time { $time }."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Tail,
+                "tail",
+                json!({"content":"{ shared } Tail notice."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Announcement,
+                "news",
+                json!({
+                    "speech":{"text":"Local announcement."}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Macro,
+                "speak-inline",
+                json!({"actions":[{"action":"message","destination":"local","message":"Macro notice. At { $time }."}]}),
+            ),
+            (
+                PORT,
+                ResourceKind::Courtesy,
+                "link",
+                json!({
+                    "input":"link", "speech":{"text":"Courtesy only."}
+                }),
+            ),
+        ],
+    );
+    let requests = config.speech_prewarm();
+    let texts: Vec<_> = requests
+        .iter()
+        .map(|request| request.text.as_str())
+        .collect();
+    assert_eq!(
+        texts.first().copied(),
+        Some("Station identification ready.")
+    );
+    assert_eq!(requests[0].model, std::path::Path::new("id.onnx"));
+    assert_eq!((requests[0].speed_percent, requests[0].level_db), (75, -9));
+    for expected in [
+        "Saved message.",
+        "Tail notice.",
+        "Local announcement.",
+        "Courtesy only.",
+        "Macro notice.",
+        "No links",
+        "Good Morning.",
+        "Good Afternoon.",
+        "Good Evening.",
+        "The time is",
+        "0",
+        "59",
+        "90",
+        "thousand",
+        "point",
+        "AM",
+    ] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| {
+                    request.model == std::path::Path::new("site.onnx") && request.text == expected
+                })
+                .count(),
+            1,
+            "{expected}"
+        );
+    }
+    let fluent = texts.iter().position(|text| *text == "No links").unwrap();
+    for model in ["id.onnx", "site.onnx"] {
+        for atom in ["0", "5", "A", "slash", "node"] {
+            let queued = requests.iter().position(|request| {
+                request.text == atom && request.model == std::path::Path::new(model)
+            });
+            assert!(
+                queued.is_some_and(|index| (1..fluent).contains(&index)),
+                "{model}: {atom} should follow station IDs and precede the Fluent catalog"
+            );
+        }
+    }
+    assert_eq!(requests[1].model, std::path::Path::new("site.onnx"));
+    assert_eq!((requests[1].speed_percent, requests[1].level_db), (100, -5));
+    assert!(
+        !texts.iter().any(|text| matches!(*text, "Dormant only."))
+            && texts.contains(&"Current time")
+    );
+}
+
+#[test]
+fn speech_prewarm_skips_a_station_with_only_morse_telemetry() {
+    let config = configuration(
+        &[(PORT, "morse")],
+        &[
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":""}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({"morse":{"text":"N0CALL"}}),
+            ),
+        ],
+    );
+    assert!(config.speech_prewarm().is_empty());
+}
+
+#[test]
+fn speech_prewarm_uses_resolved_identities_and_remote_catalog() {
+    use crate::station_fixture::SECOND;
+
+    let long_name = "é".repeat(63);
+
+    let config = configuration(
+        &[(PORT, "radio"), (SECOND, "dormant")],
+        &[
+            (
+                PORT,
+                ResourceKind::Metadata,
+                "",
+                json!({"name":"Hilltop","callsign":"KG0BP"}),
+            ),
+            (
+                PORT,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"site.onnx","timing":{"speed":"slow"}}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Allstarlink,
+                "",
+                json!({"node_number":524950,"callsign":"K0TEST"}),
+            ),
+            (
+                PORT,
+                ResourceKind::PermanentGroup,
+                "Coffee",
+                json!({"remote_node":["51018"],"group_name":"Coffee Break"}),
+            ),
+            (
+                PORT,
+                ResourceKind::PermanentGroup,
+                long_name.as_str(),
+                json!({"remote_node":["51019"]}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({"speech":{"text":"Station { $node-callsign }.","model":"id.onnx","timing":{"speed":"fast"}},"morse":{"text":"ID"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "name",
+                json!({"content":"From { $node-name }."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "time-and-node",
+                json!({"content":"Node { $allstarlink-node-number }. Time { $time }."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Memories,
+                "",
+                json!({"entries":[{
+                    "frequency":445.975, "mode":"FM",
+                    "offset":{"enabled":false,"direction":"plus","frequency":0},
+                    "rx_ctcss":{"enabled":false,"frequency":100},
+                    "tx_ctcss":{"enabled":false,"frequency":100}
+                }]}),
+            ),
+            (
+                PORT,
+                ResourceKind::ScanLists,
+                "",
+                json!({"RidgeScan":{"selector":21,"members":[1]}, (long_name.as_str()):{"selector":22,"members":[1]}}),
+            ),
+            (
+                SECOND,
+                ResourceKind::Metadata,
+                "",
+                json!({"name":"Dormant Summit","enabled":false}),
+            ),
+            (
+                SECOND,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"dormant.onnx"}}),
+            ),
+        ],
+    );
+    let requests = config.speech_prewarm();
+    let for_voice = |model: &str, speed, text: &str| {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.model == std::path::Path::new(model)
+                    && request.speed_percent == speed
+                    && request.text == text),
+            "missing {text:?} for {model} at {speed}"
+        );
+    };
+    for_voice("id.onnx", 125, "Station \u{2066}K,G,0,B,P\u{2069}.");
+    for expected in [
+        "From \u{2066}Hilltop\u{2069}.",
+        "\u{2066}5,2,4,9,5,0\u{2069}",
+        "Memory 1, 1.",
+        "Scan list 21, RidgeScan.",
+        "Selector 21, choice 1.",
+        "Selector 22, choice 1.",
+    ] {
+        for_voice("site.onnx", 75, expected);
+    }
+    let id = PORT.parse().unwrap();
+    assert!(
+        config
+            .radio
+            .port(id)
+            .unwrap()
+            .scan_lists
+            .contains_key(&long_name)
+    );
+    assert!(
+        config.scopes[&crate::config::resources::candidate::ResourceScope::Port(id)]
+            .permanent
+            .effective
+            .contains_key(long_name.as_str())
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains(&long_name))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.text.contains("node,5,1,0,1,9"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.text.contains("Coffee Break")
+                && request.text.contains("node,5,1,0,1,8"))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains("Dormant Summit")
+                || request.model == std::path::Path::new("dormant.onnx")
+                || request.text.contains(['\u{2067}', '\u{2068}']))
+    );
+    // The radio projection can come from a generation without the speaking port.
+    let mut mixed = Arc::into_inner(config).unwrap();
+    mixed.radio = Arc::into_inner(configuration(&[(SECOND, "dormant")], &[]))
+        .unwrap()
+        .radio;
+    assert!(mixed.radio.port(PORT.parse().unwrap()).is_none());
+    let requests = mixed.speech_prewarm();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.text == "From \u{2066}Hilltop\u{2069}."
+                && request.model == std::path::Path::new("site.onnx")
+                && request.speed_percent == 75)
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains("RidgeScan"))
+    );
+}
+
+#[test]
+fn experimental_speech_warmup_uses_static_sentences_and_preserves_inherited_voice_settings() {
+    use crate::station_fixture::{SECOND, SITE};
+
+    let config = configuration(
+        &[(PORT, "radio"), (SECOND, "dormant")],
+        &[
+            (
+                SITE,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({
+                    "speech":{"voice":"site.sherpa.onnx","timing":{"speed_percent":90},"level_db":-5}
+                }),
+            ),
+            (SECOND, ResourceKind::Metadata, "", json!({"enabled":false})),
+            (
+                SITE,
+                ResourceKind::Message,
+                "shared",
+                json!({"content":"First saved sentence. Current time { $time }. Second saved sentence."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Identifier,
+                "id",
+                json!({
+                    "speech":{"text":"Welcome. The time is { $time }. Station ready.","model":"id.sherpa.onnx",
+                              "timing":{"speed_percent":75},"level_db":-9},
+                    "morse":{"text":"ID"}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Tail,
+                "tail",
+                json!({"content":"{ shared } Goodbye."}),
+            ),
+            (
+                PORT,
+                ResourceKind::Announcement,
+                "news",
+                json!({"speech":{"text":"News bulletin."}}),
+            ),
+            (
+                SECOND,
+                ResourceKind::Message,
+                "dormant",
+                json!({"content":"Dormant only."}),
+            ),
+        ],
+    );
+    let requests = config.speech_prewarm();
+    let request_for = |text| {
+        let mut matching = requests.iter().filter(|request| {
+            request.text == text
+                && if matches!(text, "Welcome." | "Station ready." | "The time is") {
+                    request.model == std::path::Path::new("id.sherpa.onnx")
+                } else {
+                    request.model == std::path::Path::new("site.sherpa.onnx")
+                }
+        });
+        let first = matching
+            .next()
+            .unwrap_or_else(|| panic!("missing {text:?}"));
+        assert!(matching.next().is_none(), "duplicated {text:?}");
+        first
+    };
+    for text in ["Welcome.", "Station ready."] {
+        let selected = request_for(text);
+        assert_eq!(selected.model, std::path::Path::new("id.sherpa.onnx"));
+        assert_eq!((selected.speed_percent, selected.level_db), (75, -9));
+    }
+    for text in [
+        "First saved sentence.",
+        "Current time",
+        "Second saved sentence.",
+        "Goodbye.",
+        "News bulletin.",
+        "No links",
+    ] {
+        let selected = request_for(text);
+        assert_eq!(selected.model, std::path::Path::new("site.sherpa.onnx"));
+        assert_eq!((selected.speed_percent, selected.level_db), (100, -5));
+    }
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.text.contains(['\u{2067}', '\u{2068}'])
+                || request.text == "Dormant only.")
+    );
 }

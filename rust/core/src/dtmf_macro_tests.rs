@@ -68,7 +68,12 @@ fn dtmf_macro_compiler_bounds_symbols_and_total_pause_without_overflow() {
     let map = DtmfCommandMap::standard();
     assert!(compile(&settings("*70#*73#"), limits, &map, "1000", &[]).is_ok());
     limits.max_symbols = 7;
-    assert!(compile(&settings("*70#*73#"), limits, &map, "1000", &[]).is_err());
+    assert_eq!(
+        compile(&settings("*70#*73#"), limits, &map, "1000", &[])
+            .unwrap_err()
+            .message(),
+        "macro expansion exceeds prepared bounds"
+    );
     limits = DtmfMacroLimits {
         pause_ms: 120_000,
         ..Default::default()

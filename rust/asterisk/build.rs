@@ -18,7 +18,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../control-abi/include/rptadv_control_adapter.h");
     println!("cargo:rerun-if-env-changed=RPTADV_CODEC_INCLUDE");
     println!("cargo:rerun-if-env-changed=URP_PRODUCT_INCLUDE");
-    println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,librptadv_asterisk_adapter.so.1");
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,librptadv_asterisk_adapter.so.2");
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")
         .clang_arg(format!("-I{}", env::var("URP_PRODUCT_INCLUDE").unwrap_or_else(|_| "/usr/include".to_owned())))
@@ -33,11 +33,17 @@ fn main() {
         .allowlist_function("ast_(config_load2|variable_retrieve|config_destroy|srv_lookup|srv_cleanup|sockaddr_resolve|sockaddr_stringify_fmt|sendtext|senddigit|waitfor)")
         .allowlist_function("ast_(replace_sigchld|unreplace_sigchld)")
         .allowlist_type("rptadv_.*")
+        .allowlist_var("RPTADV_PEER_REMOTE_HANGUP")
         .allowlist_var("RPTADV_SITE_.*")
+        .allowlist_var("RPTADV_RADIO_CONTROL_.*")
         .allowlist_type("UrpAstSite.*")
+        .allowlist_type("UrpAstStationBindingDescriptor")
         .allowlist_type("Urp(AstRemoteControl|RemoteOperation|RemoteTicket)")
         .allowlist_var("URP_AST_(REMOTE_.*|OPTION_REMOTE_CONTROL)")
         .allowlist_var("URP_AST_(SITE_.*|OPTION_SITE_IO)")
+        .allowlist_type("Urp(AstFeedbackBinding|RadioFeedbackPort)")
+        .allowlist_var("URP_AST_(OPTION_RADIO_FEEDBACK|FEEDBACK_OPTION_ABI_VERSION)")
+        .allowlist_var("URP_RADIO_FEEDBACK_ABI_VERSION")
         .allowlist_type("UrpAstDirectCallbacks")
         .allowlist_type("UrpAstChannelCommand")
         .allowlist_var("URP_AST_(OPTION_RECEIVE_POLICY|COMMAND_GET_RECEIVE_POLICY)")
@@ -47,7 +53,8 @@ fn main() {
         .allowlist_function("ast_(channel_nativeformats|format_cap_count)")
         .allowlist_function("ast_channel_setoption")
         .allowlist_function("ast_(register_application2|unregister_application|cli_unregister_multiple|cli|call|channel_tech|channel_caller|channel_uniqueid|channel_move|answer|func_read)")
-        .allowlist_function("(__ast_cli_register_multiple|__ast_channel_alloc|__ao2_unlock)")
+        .allowlist_function("ast_channel_(name|hangupsource)")
+        .allowlist_function("(__ast_cli_register_multiple|__ast_channel_alloc|__ao2_(lock|unlock))")
         .allowlist_function("localtime_r")
         .allowlist_function("ast_log")
         .allowlist_var("__LOG_(NOTICE|WARNING|ERROR)")

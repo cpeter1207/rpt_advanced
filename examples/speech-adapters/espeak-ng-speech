@@ -1,0 +1,133 @@
+#!/usr/bin/python3 -I
+"""Render literal US English through eSpeak NG as 22,050 Hz mono s16le."""
+
+import argparse
+import ctypes as c
+import re
+import sys
+
+MODEL = "/opt/rpt-advanced-tts/voices/espeak-ng-en-US"
+SAMPLE_RATE = 22050
+MAX_TEXT = 65536
+DIGITS = dict(
+    zip(
+        "0123456789",
+        [
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+        ],
+    )
+)
+SPELLING = re.compile(r"\b[a-z0-9](?:,[a-z0-9])+\b", re.IGNORECASE | re.ASCII)
+AUDIO_OUTPUT_SYNCHRONOUS = 2
+ESPEAK_INITIALIZE_DONT_EXIT = 0x8000
+ESPEAK_RATE = 1
+ESPEAK_CHARS_UTF8 = 1
+POSITION_CHARACTER = 1
+CALLBACK = c.CFUNCTYPE(c.c_int, c.POINTER(c.c_short), c.c_int, c.c_void_p)
+
+
+def prepare(raw):
+    if len(raw) > MAX_TEXT or b"\x00" in raw:
+        raise ValueError("invalid speech input")
+    text = raw.decode("utf-8")
+    text = re.sub(r"\b(node),(?=[0-9])", r"\1 ", text, flags=re.IGNORECASE)
+    text = SPELLING.sub(
+        lambda word: " ".join(DIGITS.get(x, x) for x in word[0].split(",")), text
+    )
+    if not text.strip():
+        raise ValueError("empty speech input")
+    return text.encode("utf-8")
+
+
+def say(text, rate):
+    lib = c.CDLL("libespeak-ng.so.1")
+    signatures = {
+        "espeak_Initialize": (c.c_int, c.c_int, c.c_char_p, c.c_int),
+        "espeak_SetVoiceByName": (c.c_char_p,),
+        "espeak_SetParameter": (c.c_int, c.c_int, c.c_int),
+        "espeak_Synth": (
+            c.c_char_p,
+            c.c_size_t,
+            c.c_uint,
+            c.c_int,
+            c.c_uint,
+            c.c_uint,
+            c.c_void_p,
+            c.c_void_p,
+        ),
+        "espeak_Terminate": (),
+    }
+    for name, args in signatures.items():
+        function = getattr(lib, name)
+        function.argtypes = args
+        function.restype = c.c_int
+    lib.espeak_SetSynthCallback.argtypes = (CALLBACK,)
+    lib.espeak_SetSynthCallback.restype = None
+    written = 0
+    error = False
+
+    @CALLBACK
+    def output(samples, count, _events):
+        nonlocal written, error
+        if samples and count > 0:
+            try:
+                pcm = c.string_at(samples, count * c.sizeof(c.c_short))
+                written += sys.stdout.buffer.write(pcm)
+                sys.stdout.buffer.flush()
+            except OSError:
+                error = True
+                return 1
+        return 0
+
+    actual = lib.espeak_Initialize(
+        AUDIO_OUTPUT_SYNCHRONOUS, 0, None, ESPEAK_INITIALIZE_DONT_EXIT
+    )
+    if actual != SAMPLE_RATE:
+        if actual > 0:
+            lib.espeak_Terminate()
+        raise RuntimeError("unexpected eSpeak NG sample rate")
+    try:
+        if lib.espeak_SetVoiceByName(b"en-us") != 0:
+            raise RuntimeError("en-US voice unavailable")
+        if lib.espeak_SetParameter(ESPEAK_RATE, rate, 0) != 0:
+            raise RuntimeError("eSpeak NG speaking rate rejected")
+        lib.espeak_SetSynthCallback(output)
+        result = lib.espeak_Synth(
+            text, len(text) + 1, 0, POSITION_CHARACTER, 0, ESPEAK_CHARS_UTF8, None, None
+        )
+        if result != 0 or error or written == 0:
+            raise RuntimeError("eSpeak NG returned no usable speech")
+    finally:
+        lib.espeak_Terminate()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--model", required=True, choices=(MODEL,))
+    parser.add_argument("--output_raw", action="store_true", required=True)
+    parser.add_argument("--length_scale", required=True)
+    options = parser.parse_args()
+    if not re.fullmatch(r"[0-9]{3}\.[0-9]{6}", options.length_scale):
+        raise ValueError("invalid length scale")
+    scale = int(options.length_scale.replace(".", ""))
+    if not 100_000 <= scale <= 100_000_000 or sys.byteorder != "little":
+        raise ValueError("unsupported speech request")
+    rate = min(450, max(80, (175_000_000 + scale // 2) // scale))
+    say(prepare(sys.stdin.buffer.read(MAX_TEXT + 1)), rate)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"espeak-ng-speech: {type(error).__name__}", file=sys.stderr)
+        sys.exit(1)

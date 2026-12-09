@@ -11,6 +11,7 @@ pub struct Announcement {
 
 pub(super) struct AnnouncementState {
     pub announcement: Announcement,
+    pub enabled: bool,
     pub satisfied: u64,
     pub retry_after: u64,
     pub release_pending: bool,
@@ -18,6 +19,9 @@ pub(super) struct AnnouncementState {
 
 impl AnnouncementState {
     pub fn due(&self, now: u64) -> bool {
+        if !self.enabled {
+            return false;
+        }
         if self.announcement.interval_ms == 0 {
             self.release_pending
         } else {

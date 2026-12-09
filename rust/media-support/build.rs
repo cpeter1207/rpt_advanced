@@ -8,5 +8,11 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(file_adapter)");
     println!("cargo:rustc-check-cfg=cfg(speech_adapter)");
     println!("cargo:rustc-cfg={capability}_adapter");
-    println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,librptadv_{capability}_adapter.so.1");
+    if capability == "speech" {
+        println!("cargo:rerun-if-env-changed=RPTADV_SHERPA_WORKER_PATH");
+        if let Ok(path) = std::env::var("RPTADV_SHERPA_WORKER_PATH") {
+            println!("cargo:rustc-env=RPTADV_SHERPA_WORKER_PATH={path}");
+        }
+    }
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,librptadv_{capability}_adapter.so.2");
 }

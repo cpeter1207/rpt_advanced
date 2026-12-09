@@ -1,0 +1,317 @@
+"""Run native standalone HAL reviews with in-process device substitutes."""
+
+import argparse
+import json
+import os
+import pwd
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+from contextlib import suppress
+from pathlib import Path
+
+REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
+MANAGED_CASE = "standalone-managed"
+TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
+MAINTENANCE_CASE = "native-maintenance-session"
+CASES = (
+    MANAGED_CASE,
+    "standalone-private-pending",
+    "standalone-operator-dtmf",
+    "standalone-managed-asl-activation",
+    "standalone-managed-asl-originate",
+    "standalone-managed-asl-permanent",
+    "standalone-managed-webrtc-receive-only",
+    "standalone-managed-webrtc-transceive",
+    "standalone-managed-phone-dial",
+    "standalone-managed-phone-pending",
+    "standalone-managed-phone-hangup",
+    "standalone-managed-phone-idle-rtp",
+    "standalone-managed-phone-rtp-handover",
+    "standalone-managed-phone-progress",
+    TERMINAL_CASE,
+    "standalone-managed-phone-incoming",
+    "standalone-managed-phone-prompt-clock",
+    "standalone-managed-phone-login-timers",
+    "standalone-managed-phone-login-barge",
+    "standalone-managed-phone-mix-minus",
+    "native-private-authorized",
+    "native-private-mailbox-access",
+    "native-private-mailbox-suspended",
+    "native-private-unowned-mailbox",
+    "native-private-wideband-l16",
+    "equipment-inventory",
+    "native-private-outgoing-publication-retry",
+    "native-private-auto-attach",
+    "native-private-registration-retirement",
+    "native-private-retained-vad",
+    "native-private-managed-iax",
+    "native-private-inband",
+)
+PROVIDERS = (
+    ("audio.c", "librptadv_portaudio_alsa_adapter.so.2", "-pthread"),
+    ("gpio.c", "librptadv_gpio_adapter.so.1"),
+)
+SOURCES = Path(__file__).resolve().parent
+
+
+def cargo_reviewer(cargo: str, release: bool) -> Path:
+    command = shlex.split(cargo) + [
+        "test",
+        "--locked",
+        "-p",
+        "rptadv-product",
+        "--lib",
+        "--no-run",
+        "--message-format=json",
+    ]
+    if release:
+        command.append("--release")
+    compiled = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
+    artifacts = (
+        row["executable"]
+        for row in map(json.loads, compiled.stdout.splitlines())
+        if row["reason"] == "compiler-artifact"
+        and row["target"]["name"] == "rptadv_product"
+        and row["profile"]["test"]
+        and row["executable"]
+    )
+    (executable,) = artifacts
+    return Path(executable).resolve(strict=True)
+
+
+def build_providers(directory: Path) -> None:
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    flags = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-shared",
+        "-fPIC",
+        "-fvisibility=hidden",
+        "-Wl,-z,defs",
+    ]
+    for source, soname, *options in PROVIDERS:
+        library = directory / soname
+        subprocess.run(
+            [
+                *compiler,
+                *flags,
+                *options,
+                f"-Wl,-soname,{soname}",
+                SOURCES / source,
+                "-o",
+                library,
+            ],
+            check=True,
+        )
+        library.chmod(0o755)
+
+
+def run_case(command: list[str | Path], environment: dict[str, str]) -> int:
+    with subprocess.Popen(
+        command, cwd=environment["TMPDIR"], env=environment, start_new_session=True
+    ) as child:
+        status = None
+        try:
+            status = child.wait(timeout=100)
+            return status
+        finally:
+            # A timeout, interruption, or unexpected failure can strand the foreground child.
+            if status != 0:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+
+
+def collect_profiles(work: Path, destination: Path) -> int:
+    profiles = list(work.glob("*.profraw"))
+    for profile in profiles:
+        target = destination / profile.name
+        with profile.open("rb") as source, target.open("xb") as output:
+            try:
+                shutil.copyfileobj(source, output)
+            except BaseException:
+                target.unlink()
+                raise
+    return len(profiles)
+
+
+def review(
+    reviewer: Path,
+    standalone: Path,
+    *,
+    isolated_echo: bool = False,
+    turn_fixture: Path | None = None,
+) -> int:
+    if isolated_echo and turn_fixture is not None:
+        raise ValueError("native isolated fixture choices are mutually exclusive")
+    isolated = isolated_echo or turn_fixture is not None
+    # Use a parent the dropped user can always traverse.
+    with tempfile.TemporaryDirectory(
+        prefix="rptadv-native-review-", dir="/tmp"
+    ) as temporary:
+        stage = Path(temporary)
+        providers = stage / "providers"
+        providers.mkdir()
+        providers.chmod(0o755)
+        build_providers(providers)
+        work = stage / "work"
+        work.mkdir(mode=0o700)
+        cli = os.environ.get("RPTADV_TEST_OPERATOR_CLI")
+        privilege = []
+        if os.geteuid() == 0:
+            checkout = SOURCES.parent.parent.stat()
+            uid, gid = checkout.st_uid, checkout.st_gid
+            if uid == 0 or gid == 0:
+                user = pwd.getpwnam("nobody")
+                uid, gid = user.pw_uid, user.pw_gid
+            stage.chmod(0o711)
+            os.chown(work, uid, gid)
+            privilege = [
+                "setpriv",
+                f"--reuid={uid}",
+                f"--regid={gid}",
+                "--clear-groups",
+            ]
+            source = SOURCES.parent.parent
+            paths = [
+                ("-x", reviewer),
+                ("-x", standalone),
+                ("-r", source / "rust/peer-support/tests/https-pki.sh"),
+                ("-r", source / "tests/test_sip_registration.py"),
+            ]
+            if adapters := os.environ.get("RPT_ADVANCED_LIBDIR"):
+                paths.append(("-x", Path(adapters)))
+            if cli and not isolated:
+                paths.append(("-x", Path(cli)))
+            for mode, path in paths:
+                if subprocess.run(
+                    [*privilege, "test", mode, path], check=False
+                ).returncode:
+                    raise PermissionError(
+                        f"native reviewer UID {uid} cannot access {path}"
+                    )
+        environment = os.environ.copy()
+        environment.pop("RPTADV_HAL_TEST_CHILD", None)
+        environment.pop("RPTADV_TURN_FIXTURE_DIR", None)
+        environment.update(
+            HOME=str(work),
+            TMPDIR=str(work),
+            RPTADV_TEST_STATION_EDGE=str(providers),
+            RPTADV_TEST_STANDALONE_BIN=str(standalone),
+        )
+        adapters = Path(environment.get("RPT_ADVANCED_LIBDIR", standalone.parent))
+        environment.setdefault(
+            "RPTADV_SIP_TEST_PROVIDER", str(adapters / "librptadv_sip_adapter.so.2")
+        )
+        environment.setdefault(
+            "RPTADV_JITTER_TEST_PROVIDER",
+            str(adapters / "librptadv_jitter_adapter.so.1"),
+        )
+        environment.setdefault("RPTADV_IAX_TEST_PROVIDER", "librptadviax2.so.2")
+        environment.setdefault("RPTADV_G711_TEST_PROVIDER", "librptadv_codec_g711.so.1")
+        template = environment.get("LLVM_PROFILE_FILE")
+        if template:
+            environment["LLVM_PROFILE_FILE"] = str(work / Path(template).name)
+        command = [*privilege, reviewer, "--exact", REVIEW]
+        inventory_env = {
+            **environment,
+            "LLVM_PROFILE_FILE": str(work / "inventory/list.profraw"),
+        }
+        inventory = subprocess.run(
+            [*command, "--list"],
+            env=inventory_env,
+            cwd=work,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=10,
+        )
+        if [
+            line for line in inventory.stdout.splitlines() if line.endswith(": test")
+        ] != [f"{REVIEW}: test"]:
+            raise RuntimeError(f"expected one native reviewer test: {inventory.stdout}")
+        command.append("--nocapture")
+        try:
+            statuses = []
+            if isolated_echo:
+                cases = ("standalone-managed-direct-echo",)
+            elif turn_fixture is not None:
+                cases = ("standalone-managed-webrtc-receive-only",)
+            else:
+                cases = CASES
+            if cli and not isolated:
+                cases += (MAINTENANCE_CASE,)
+            for case in cases:
+                print(f"Native standalone review {case}", flush=True)
+                case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
+                if turn_fixture is not None:
+                    case_environment["RPTADV_TURN_FIXTURE_DIR"] = str(turn_fixture)
+                if template:
+                    case_environment["LLVM_PROFILE_FILE"] = str(
+                        work / f"{case}-{Path(template).name}"
+                    )
+                if case == "equipment-inventory":
+                    previous = environment.get("LD_LIBRARY_PATH")
+                    case_environment["LD_LIBRARY_PATH"] = (
+                        os.pathsep.join((str(providers), previous))
+                        if previous
+                        else str(providers)
+                    )
+                if case == MANAGED_CASE:
+                    case_environment["RPT_ADVANCED_SERVICE_ACTIONS"] = "1"
+                if case == TERMINAL_CASE:
+                    worker = providers / "speech-worker"
+                    shutil.copyfile(SOURCES / "terminal_speech_worker.py", worker)
+                    worker.chmod(0o755)
+                    case_environment["RPTADV_SHERPA_WORKER"] = str(worker)
+                statuses.append(run_case(command, case_environment))
+        finally:
+            if template:
+                profiles = collect_profiles(work, Path(template).parent)
+                print(
+                    f"Collected {profiles} native review coverage profiles", flush=True
+                )
+        if template and not profiles:
+            raise RuntimeError(
+                "native standalone reviews produced no coverage profiles"
+            )
+        return int(any(statuses))
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("standalone", type=Path)
+    parser.add_argument("--cargo", default="cargo")
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument(
+        "--reviewer-binary", type=Path, help="use an already compiled reviewer"
+    )
+    parser.add_argument(
+        "--isolated-echo",
+        action="store_true",
+        help=(
+            "run the managed EchoLink review in a supplied loopback-only network namespace; "
+            "requires RPTADV_TEST_PARENT_NETNS and RPTADV_TEST_ECHO_PROVIDER"
+        ),
+    )
+    arguments = parser.parse_args()
+    signal.signal(signal.SIGTERM, terminate)
+    reviewer = arguments.reviewer_binary or cargo_reviewer(
+        arguments.cargo, arguments.release
+    )
+    raise SystemExit(
+        review(
+            reviewer.resolve(strict=True),
+            arguments.standalone.resolve(strict=True),
+            isolated_echo=arguments.isolated_echo,
+        )
+    )

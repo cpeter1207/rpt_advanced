@@ -1,5 +1,10 @@
 //! Bounded radio-to-control digit handoff and existing linking command policy.
 
+mod mapped;
+pub(crate) use mapped::CommandProfile;
+pub(super) use mapped::MappedCollector;
+pub use mapped::MappedInput;
+
 use crate::{
     audio::{DtmfDetector, DtmfError},
     command::{Command, CommandCollector, DtmfCommandMap, LinkAction},
@@ -88,6 +93,7 @@ impl DtmfPublisher {
 pub struct DtmfWorker {
     detector: DtmfDetector,
     publisher: DtmfPublisher,
+    receive_mute: Option<Arc<AtomicU64>>,
 }
 impl DtmfWorker {
     /// Allocate the fixed 256-event queue and return its separate control consumer.
@@ -97,9 +103,13 @@ impl DtmfWorker {
             Self {
                 detector: DtmfDetector::new(muting)?,
                 publisher,
+                receive_mute: None,
             },
             dispatcher,
         ))
+    }
+    pub(super) fn bind_receive_mute(&mut self, gate: Arc<AtomicU64>) {
+        self.receive_mute = Some(gate);
     }
     /// Decode every digit completion and publish without allocation, submission, or locks.
     pub fn process(&mut self, receiving: bool, audio: &mut [f32], now_ms: u64) {
@@ -109,8 +119,17 @@ impl DtmfWorker {
             emitted = true;
         });
         self.publisher.finish_frame(receiving, now_ms, emitted);
+        if self.receive_epoch() & 1 != 0 {
+            audio.fill(0.0);
+        }
     }
 
+    /// Snapshot the local operational gate for this receive callback.
+    pub fn receive_epoch(&self) -> u64 {
+        self.receive_mute
+            .as_ref()
+            .map_or(0, |g| g.load(Ordering::Acquire))
+    }
     /// Current receive-side muting state for the delayed PCM consumer.
     #[must_use]
     pub fn suppressing(&self) -> bool {
@@ -183,9 +202,57 @@ pub struct DigitOperation {
     /// Claimed source label for relayed commands; never an authorization identity.
     pub origin: Option<String>,
     pub(crate) admin_authorized: bool,
+    pub(super) link_type: Option<crate::link::ProtocolId>,
     pub(super) macro_permit: Option<MacroPermit>,
+    pub(super) action_permit: Option<ActionPermit>,
 }
 
+/// Retain the source's live grant and the generation across deferred domain work.
+#[derive(Clone)]
+pub struct ActionPermit {
+    pub(super) source: crate::command_language::CommandSource,
+    pub(super) receiver: bool,
+    pub(super) rf_response: bool,
+    pub(super) generation: Arc<super::GenerationWork>,
+    pub(super) grant: Option<Arc<AtomicU64>>,
+    pub(super) reply: Option<crate::link::PeerReply>,
+    pub(super) deadline: Option<u64>,
+}
+impl ActionPermit {
+    /// This action was authorized by a local RF command, not a private or management caller.
+    pub fn rf_operator(&self) -> bool {
+        self.rf_response && self.reply.is_none()
+    }
+
+    /// Exact telephone command source, or absent for a local receiver command.
+    pub fn phone_reply(&self) -> Option<&crate::link::PeerReply> {
+        self.reply
+            .as_ref()
+            .filter(|reply| reply.phone_source().is_some())
+    }
+
+    /// Recheck the generation, caller, deadline and any actual-source grant prior to submission.
+    pub fn current(&self, now: Option<u64>) -> bool {
+        self.reply.as_ref().is_none_or(|r| !r.ended())
+            && self.generation.is_current()
+            && self.grant.as_ref().is_none_or(|g| {
+                let expiry = g.load(Ordering::Acquire);
+                expiry != 0 && now.is_none_or(|t| t < expiry)
+            })
+            && self.deadline.is_none_or(|d| now.is_none_or(|t| t <= d))
+    }
+}
+impl PartialEq for ActionPermit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generation, &other.generation)
+    }
+}
+impl Eq for ActionPermit {}
+impl std::fmt::Debug for ActionPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActionPermit")
+    }
+}
 /// Shared cancellation follows copied operations into ordinary dispatch queues.
 #[derive(Clone, Debug)]
 pub(super) struct MacroPermit {
@@ -226,6 +293,8 @@ pub struct PadTestResult {
 /// Control-side interpretation; media and directory work stay outside collection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DigitOutcome {
+    /// A completed registry-bound candidate, still subject to exact-source admission.
+    Mapped(MappedInput),
     /// Source-only failure notice; expansion and credential digits are never included.
     MacroStopped {
         /// Exact originating connection, absent only for the local RF source.
@@ -239,9 +308,29 @@ pub enum DigitOutcome {
     PadTest(PadTestResult),
     /// Idle addressed peer digit eligible for configured local-TX regeneration.
     Regenerate(char),
+    /// Received signaling fenced to its original connection and mute epoch.
+    ReceivedDigit(char, crate::link::RegenerationOrigin),
 }
 
 impl DigitOperation {
+    /// Explicit RF operator authority carried from command admission.
+    pub fn rf_operator(&self) -> bool {
+        self.reply.is_none()
+            && self
+                .action_permit
+                .as_ref()
+                .is_some_and(ActionPermit::rf_operator)
+    }
+
+    /// A missing peer return path represents RF only for actual receiver-origin controls.
+    pub fn receiver_source(&self) -> bool {
+        self.reply.is_none() && self.action_permit.as_ref().is_none_or(|p| p.receiver)
+    }
+    /// Preserve voice responses only for an actual ingress.
+    pub fn audible_source(&self) -> bool {
+        self.reply.is_some() || self.receiver_source()
+    }
+
     /// Construct a non-administrative typed operation for trusted control interfaces.
     pub fn new(command: Command, digit: Option<char>) -> Self {
         Self {
@@ -251,13 +340,82 @@ impl DigitOperation {
             reply: None,
             origin: None,
             admin_authorized: false,
+            link_type: None,
             macro_permit: None,
+            action_permit: None,
         }
     }
 }
 
+/// A validated, zeroizing credential pair shared by independent source collectors.
+pub(super) struct AdminCodes {
+    unlock: zeroize::Zeroizing<String>,
+    lock: zeroize::Zeroizing<String>,
+}
+impl AdminCodes {
+    pub(super) fn checked(unlock: &str, lock: &str) -> Option<Arc<Self>> {
+        (valid_hash(unlock) && valid_hash(lock)).then(|| {
+            Arc::new(Self {
+                unlock: zeroize::Zeroizing::new(unlock.to_owned()),
+                lock: zeroize::Zeroizing::new(lock.to_owned()),
+            })
+        })
+    }
+}
+
+/// A symbol received while its collector awaits directory verification.
+pub struct HeldDigit {
+    digit: Option<char>,
+    received_at_ms: u64,
+    /// Original mute epoch for an idle digit that remains eligible for regeneration.
+    pub regeneration: Option<crate::link::RegenerationOrigin>,
+}
+impl HeldDigit {
+    fn capture(
+        event: DigitEvent,
+        regeneration: Option<crate::link::RegenerationOrigin>,
+    ) -> Option<Self> {
+        let (digit, received_at_ms) = match event {
+            DigitEvent::Digit { digit, now_ms } => (Some(digit), now_ms),
+            DigitEvent::Unkey { now_ms } => (None, now_ms),
+            DigitEvent::Lost => return None,
+        };
+        Some(Self {
+            digit,
+            received_at_ms,
+            regeneration,
+        })
+    }
+
+    /// Monotonic receipt time of the original digit or unkey.
+    pub fn received_at_ms(&self) -> u64 {
+        self.received_at_ms
+    }
+
+    pub(super) fn event(&self) -> DigitEvent {
+        let now_ms = self.received_at_ms;
+        match self.digit {
+            Some(digit) => DigitEvent::Digit { digit, now_ms },
+            None => DigitEvent::Unkey { now_ms },
+        }
+    }
+}
+impl Drop for HeldDigit {
+    fn drop(&mut self) {
+        if let Some(digit) = &mut self.digit {
+            zeroize::Zeroize::zeroize(digit);
+        }
+    }
+}
+struct SelectionInput {
+    owner: std::sync::Weak<()>,
+    buffered: Vec<HeldDigit>,
+}
+
 /// Serialized command collection; authorization/peer availability stays with link control.
 pub struct DtmfCommands {
+    selection: Option<SelectionInput>,
+    mapped: Option<MappedCollector>,
     map: DtmfCommandMap,
     collector: CommandCollector,
     last_node: String,
@@ -265,10 +423,10 @@ pub struct DtmfCommands {
     peer_source: bool,
     pad: Option<PadTestResult>,
     digit_deadline: Option<u64>,
-    admin_unlock_hash: String,
-    admin_lock_hash: String,
+    admin_codes: Option<Arc<AdminCodes>>,
     admin_timeout_ms: u64,
-    admin_until_ms: u64,
+    admin_until_ms: Arc<AtomicU64>,
+    radio_present: bool,
     remote_access: RemoteDtmfAccess,
     macros: Arc<Vec<CompiledDtmfMacro>>,
     macro_limits: DtmfMacroLimits,
@@ -277,16 +435,67 @@ pub struct DtmfCommands {
     macro_stopped: bool,
 }
 impl DtmfCommands {
+    pub(super) fn begin_selection(&mut self) -> Option<Arc<()>> {
+        if self.waiting_selection() {
+            return None;
+        }
+        let ticket = Arc::new(());
+        self.selection = Some(SelectionInput {
+            owner: Arc::downgrade(&ticket),
+            buffered: Vec::new(),
+        });
+        Some(ticket)
+    }
+    fn waiting_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|s| s.owner.strong_count() != 0)
+    }
+    pub(super) fn owns_selection(&self, ticket: &Arc<()>) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|s| std::ptr::eq(s.owner.as_ptr(), Arc::as_ptr(ticket)))
+    }
+    pub(super) fn finish_selection(&mut self, ticket: &Arc<()>) -> Option<Vec<HeldDigit>> {
+        self.owns_selection(ticket)
+            .then(|| self.selection.take().unwrap().buffered)
+    }
+    pub(super) fn hold_selection_input(
+        &mut self,
+        event: DigitEvent,
+        regeneration: Option<crate::link::RegenerationOrigin>,
+    ) -> bool {
+        if !self.waiting_selection() {
+            self.selection = None;
+            return false;
+        }
+        let pending = self.selection.as_mut().unwrap();
+        // Reserve once before storing any digit so reallocations cannot leave old symbols behind.
+        const MAX_HELD: usize = 256;
+        if let Some(held) = HeldDigit::capture(event, regeneration)
+            && pending.buffered.len() < MAX_HELD
+            && (pending.buffered.capacity() != 0
+                || pending.buffered.try_reserve_exact(MAX_HELD).is_ok())
+        {
+            pending.buffered.push(held);
+        } else {
+            self.selection = None;
+            self.feed(DigitEvent::Lost);
+        }
+        true
+    }
     /// Create independent collection and authorization state with the same resolved policy.
-    pub(super) fn for_source(&self) -> Self {
+    pub(super) fn for_source(&self, phone: Option<crate::link::PeerReply>) -> Self {
         let mut commands = Self::new(self.map.clone());
         commands.peer_source = true;
+        commands.mapped = self
+            .mapped
+            .as_ref()
+            .map(|m| MappedCollector::new(m.profile.clone(), m.generation).with_phone(phone));
         commands.remote_access = self.remote_access;
-        commands.configure_admin(
-            &self.admin_unlock_hash,
-            &self.admin_lock_hash,
-            self.admin_timeout_ms,
-        );
+        commands.radio_present = self.radio_present;
+        commands.admin_codes.clone_from(&self.admin_codes);
+        commands.admin_timeout_ms = self.admin_timeout_ms;
         commands.macros = self.macros.clone();
         commands.macro_limits = self.macro_limits;
         commands
@@ -295,6 +504,8 @@ impl DtmfCommands {
     pub fn new(map: DtmfCommandMap) -> Self {
         let collector = map.collector();
         Self {
+            selection: None,
+            mapped: None,
             map,
             collector,
             last_node: String::new(),
@@ -302,11 +513,11 @@ impl DtmfCommands {
             peer_source: false,
             pad: None,
             digit_deadline: None,
-            admin_unlock_hash: String::new(),
-            admin_lock_hash: String::new(),
+            admin_codes: None,
             admin_timeout_ms: 300_000,
-            admin_until_ms: 0,
+            admin_until_ms: Arc::new(AtomicU64::new(0)),
             remote_access: RemoteDtmfAccess::Disabled,
+            radio_present: false,
             macros: Arc::new(Vec::new()),
             macro_limits: DtmfMacroLimits::default(),
             active_macro: None,
@@ -314,7 +525,56 @@ impl DtmfCommands {
             macro_stopped: false,
         }
     }
+    pub(super) fn install_profile(&mut self, profile: Arc<CommandProfile>, generation: u64) {
+        self.cancel_macro();
+        self.selection = None;
+        self.mapped = Some(MappedCollector::new(profile, generation));
+    }
+    pub(super) fn profile(&self) -> Option<&Arc<CommandProfile>> {
+        self.mapped.as_ref().map(|m| &m.profile)
+    }
+    pub(super) fn collector_pin(&self) -> Option<Arc<()>> {
+        self.mapped.as_ref().map(|c| c.pin())
+    }
+
+    pub(super) fn apply_admin(&mut self, unlock: bool, code: Option<&str>, now_ms: u64) -> bool {
+        if !unlock && code.is_none() {
+            self.admin_until_ms.store(0, Ordering::Release);
+            return true;
+        }
+        let valid = code.is_some_and(|code| self.verify_admin(unlock, code));
+        if valid || unlock {
+            self.admin_until_ms.store(
+                if valid && unlock {
+                    now_ms.saturating_add(self.admin_timeout_ms)
+                } else {
+                    0
+                },
+                Ordering::Release,
+            );
+        }
+        valid
+    }
+    pub(super) fn node_operand(&mut self, target: &str, dtmf: bool) -> Option<String> {
+        if dtmf && target == "0" {
+            return (!self.last_node.is_empty()).then(|| self.last_node.clone());
+        }
+        if dtmf {
+            self.last_node = target.to_owned();
+        }
+        Some(target.to_owned())
+    }
+    pub(super) fn start_pad(&mut self) {
+        self.pad = Some(PadTestResult {
+            digits: String::with_capacity(127),
+            overflowed: false,
+        });
+    }
+    pub(super) fn radio_enabled(&self) -> bool {
+        self.radio_present
+    }
     /// Borrow the final remapped command namespace during candidate preparation.
+    #[cfg(test)]
     pub(crate) fn command_map(&self) -> &DtmfCommandMap {
         &self.map
     }
@@ -371,11 +631,14 @@ impl DtmfCommands {
         })
     }
 
-    fn admin_unlocked(&mut self, now_ms: u64) -> bool {
-        if now_ms >= self.admin_until_ms {
-            self.admin_until_ms = 0;
+    pub(super) fn grant_deadline(&self) -> Arc<AtomicU64> {
+        self.admin_until_ms.clone()
+    }
+    pub(super) fn admin_unlocked(&mut self, now_ms: u64) -> bool {
+        if now_ms >= self.admin_until_ms.load(Ordering::Acquire) {
+            self.admin_until_ms.store(0, Ordering::Release);
         }
-        self.admin_until_ms != 0
+        self.admin_until_ms.load(Ordering::Acquire) != 0
     }
 
     /// Advance at most one complete command without sleeping the serialized control owner.
@@ -414,7 +677,7 @@ impl DtmfCommands {
                     if self.map.mappings().iter().any(|mapping| {
                         mapping.action == LinkAction::AdminLock && mapping.digits == text
                     }) {
-                        self.admin_until_ms = 0;
+                        self.admin_until_ms.store(0, Ordering::Release);
                         return None;
                     }
                     let Some(mut operation) = self.complete_command(&text, now_ms, false) else {
@@ -427,6 +690,17 @@ impl DtmfCommands {
                 }
             }
         }
+    }
+    pub(super) fn configure_radio_owner(
+        &mut self,
+        owner: Option<&crate::remote_base_command::RemoteCommandConfiguration>,
+    ) -> Result<(), crate::command::CommandMapError> {
+        let (prefix, access) = owner.map_or(("", RemoteDtmfAccess::Disabled), |radio| {
+            (radio.prefix.as_str(), radio.access)
+        });
+        self.configure_remote(prefix, access)?;
+        self.radio_present = owner.is_some();
+        Ok(())
     }
     /// Atomically install the enabled rig's family and mutation policy. An empty
     /// prefix removes the family; invalid mappings leave the current collector intact.
@@ -457,20 +731,20 @@ impl DtmfCommands {
         self.collector = map.collector();
         self.map = map;
         self.remote_access = access;
+        self.radio_present = !prefix.is_empty();
         Ok(())
     }
     /// Install hashed DTMF credentials on control; administration stays unavailable unless both
     /// credential digests are valid Argon2id PHC strings.
     pub fn configure_admin(&mut self, unlock_hash: &str, lock_hash: &str, timeout_ms: u64) {
+        self.bind_admin(AdminCodes::checked(unlock_hash, lock_hash), timeout_ms);
+    }
+
+    pub(super) fn bind_admin(&mut self, codes: Option<Arc<AdminCodes>>, timeout_ms: u64) {
         self.cancel_macro();
-        self.admin_unlock_hash.clear();
-        self.admin_lock_hash.clear();
-        if valid_hash(unlock_hash) && valid_hash(lock_hash) && timeout_ms > 0 {
-            self.admin_unlock_hash.push_str(unlock_hash);
-            self.admin_lock_hash.push_str(lock_hash);
-            self.admin_timeout_ms = timeout_ms;
-        }
-        self.admin_until_ms = 0;
+        self.admin_codes = codes.filter(|_| timeout_ms > 0);
+        self.admin_timeout_ms = timeout_ms;
+        self.admin_until_ms.store(0, Ordering::Release);
     }
     /// Select an independently authorized direct peer after the link owner validates it.
     pub fn select_remote(&mut self, remote: &str) {
@@ -485,6 +759,16 @@ impl DtmfCommands {
     }
     /// Interpret copied events on control. Call `Lost` also after control submission rejection.
     pub fn feed(&mut self, event: DigitEvent) -> Option<DigitOutcome> {
+        if event == DigitEvent::Lost {
+            self.selection = None;
+        }
+        if self.mapped.is_some() && self.pad.is_none() && self.remote.is_empty() {
+            let grant = self.admin_unlocked(match event {
+                DigitEvent::Digit { now_ms, .. } | DigitEvent::Unkey { now_ms } => now_ms,
+                DigitEvent::Lost => 0,
+            });
+            return self.mapped.as_mut()?.feed(event, grant);
+        }
         if matches!(event, DigitEvent::Lost | DigitEvent::Digit { digit: '0'..='9' | 'A'..='D' | '*' | '#', .. })
         {
             self.cancel_macro();
@@ -537,12 +821,14 @@ impl DtmfCommands {
                     reply: None,
                     origin: None,
                     admin_authorized: false,
+                    link_type: None,
                     macro_permit: None,
+                    action_permit: None,
                 })
             });
         }
-        if now_ms >= self.admin_until_ms {
-            self.admin_until_ms = 0;
+        if now_ms >= self.admin_until_ms.load(Ordering::Acquire) {
+            self.admin_until_ms.store(0, Ordering::Release);
         }
         if self.peer_source
             && !self.collector.active()
@@ -596,7 +882,7 @@ impl DtmfCommands {
     fn complete_command(&mut self, text: &str, now_ms: u64, human: bool) -> Option<DigitOperation> {
         self.admin_unlocked(now_ms);
         if let Some(remote) = self.map.parse_remote(text) {
-            let authorized = self.admin_until_ms != 0;
+            let authorized = self.admin_until_ms.load(Ordering::Acquire) != 0;
             if !self.remote_authorized(remote.administrative(), authorized, now_ms) {
                 return None;
             }
@@ -635,28 +921,27 @@ impl DtmfCommands {
                 if !human {
                     return None;
                 }
-                self.admin_until_ms = if self.credentials_configured()
-                    && verify_hash(&self.admin_unlock_hash, &command.node)
-                {
-                    now_ms.saturating_add(self.admin_timeout_ms)
-                } else {
-                    0
-                };
+                self.admin_until_ms.store(
+                    if self.verify_admin(true, &command.node) {
+                        now_ms.saturating_add(self.admin_timeout_ms)
+                    } else {
+                        0
+                    },
+                    Ordering::Release,
+                );
                 return None;
             }
             LinkAction::AdminLock => {
                 if !human {
                     return None;
                 }
-                if self.credentials_configured()
-                    && verify_hash(&self.admin_lock_hash, &command.node)
-                {
-                    self.admin_until_ms = 0;
+                if self.verify_admin(false, &command.node) {
+                    self.admin_until_ms.store(0, Ordering::Release);
                 }
                 return None;
             }
             LinkAction::ParrotEnable | LinkAction::ParrotDisable | LinkAction::EchoTelemetry => {
-                if self.admin_until_ms == 0 {
+                if self.admin_until_ms.load(Ordering::Acquire) == 0 {
                     return None;
                 }
                 admin_authorized = true;
@@ -679,13 +964,17 @@ impl DtmfCommands {
             reply: None,
             origin: None,
             admin_authorized,
+            link_type: None,
             macro_permit: None,
+            action_permit: None,
         })
     }
 
     /// Preserve commands, selected/remembered destinations, and live administrative grants.
     pub(super) fn retains_state(&self, now_ms: u64) -> bool {
-        self.collector.active()
+        self.waiting_selection()
+            || self.mapped.as_ref().is_some_and(MappedCollector::pending)
+            || self.collector.active()
             || self.active_macro.is_some()
             || self
                 .macro_permit
@@ -694,13 +983,30 @@ impl DtmfCommands {
             || !self.remote.is_empty()
             || !self.last_node.is_empty()
             || self.pad.is_some()
-            || now_ms < self.admin_until_ms
+            || now_ms < self.admin_until_ms.load(Ordering::Acquire)
+    }
+    pub(super) fn collecting_input(&self) -> bool {
+        self.mapped
+            .as_ref()
+            .map_or_else(|| self.collector.active(), MappedCollector::active)
     }
     pub(super) fn remote_collecting(&self) -> bool {
-        self.collector.active() && self.collector.remote_family()
+        self.mapped
+            .as_ref()
+            .is_some_and(MappedCollector::peer_unkey)
+            || self.collector.active() && self.collector.remote_family()
     }
     /// Expire only this origin's pending command, without ending remote selection.
     pub(super) fn expire(&mut self, now_ms: u64) -> Option<DigitOutcome> {
+        if self.waiting_selection() {
+            return None;
+        }
+        if self.mapped.as_ref().is_some_and(MappedCollector::active) {
+            return self.feed(DigitEvent::Digit {
+                digit: '\0',
+                now_ms,
+            });
+        }
         if self
             .digit_deadline
             .is_some_and(|deadline| now_ms >= deadline)
@@ -720,9 +1026,11 @@ impl DtmfCommands {
         authorized: bool,
         now_ms: u64,
     ) -> bool {
-        let authorized = authorized && self.admin_until_ms != 0 && now_ms < self.admin_until_ms;
-        if !authorized && now_ms >= self.admin_until_ms {
-            self.admin_until_ms = 0;
+        let authorized = authorized
+            && self.admin_until_ms.load(Ordering::Acquire) != 0
+            && now_ms < self.admin_until_ms.load(Ordering::Acquire);
+        if !authorized && now_ms >= self.admin_until_ms.load(Ordering::Acquire) {
+            self.admin_until_ms.store(0, Ordering::Release);
         }
         authorized
     }
@@ -746,18 +1054,26 @@ impl DtmfCommands {
 
     /// Renew the source grant only after a successful administrative completion.
     pub(crate) fn confirm_administrative_action(&mut self, now_ms: u64) {
-        if self.admin_until_ms != 0 && now_ms < self.admin_until_ms {
-            self.admin_until_ms = now_ms.saturating_add(self.admin_timeout_ms);
+        if self.admin_until_ms.load(Ordering::Acquire) != 0
+            && now_ms < self.admin_until_ms.load(Ordering::Acquire)
+        {
+            self.admin_until_ms.store(
+                now_ms.saturating_add(self.admin_timeout_ms),
+                Ordering::Release,
+            );
         }
     }
 
-    fn credentials_configured(&self) -> bool {
-        !self.admin_unlock_hash.is_empty() && !self.admin_lock_hash.is_empty()
+    fn verify_admin(&self, unlock: bool, code: &str) -> bool {
+        self.admin_codes
+            .as_ref()
+            .is_some_and(|pair| verify_hash(if unlock { &pair.unlock } else { &pair.lock }, code))
     }
 }
 
 impl Drop for DtmfCommands {
     fn drop(&mut self) {
+        self.admin_until_ms.store(0, Ordering::Release);
         self.cancel_macro();
     }
 }
@@ -779,3 +1095,6 @@ fn verify_hash(hash: &str, code: &str) -> bool {
 #[cfg(test)]
 #[path = "dtmf_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::refuse_test_selection_allocation;

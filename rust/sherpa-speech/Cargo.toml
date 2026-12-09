@@ -1,0 +1,22 @@
+[package]
+name = "rptadv-sherpa-speech"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "sherpa-speech"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2.189"
+# Keep the FFI bindings ABI matched with the packaged shared library.
+piper-phonemize-sys = { version = "=1.5.9", default-features = false, features = ["shared"] }
+rptadv-json = { path = "../json" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sherpa-onnx = { version = "=2.0.3", default-features = false, features = ["shared"] }

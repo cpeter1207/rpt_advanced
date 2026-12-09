@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn uploaded_sound_recognizes_supported_signatures_and_preserves_bytes() {
+    for bytes in [
+        b"RIFF\x04\0\0\0WAVE".as_slice(),
+        b"ID3\x04\0",
+        b"\xff\xfb\x90\x64",
+        b"fLaC\0",
+        b"OggS\0",
+    ] {
+        let upload = UploadedSound::from_base64(&STANDARD.encode(bytes)).unwrap();
+        assert_eq!(upload.bytes(), bytes);
+        assert_eq!(format!("{upload:?}"), "UploadedSound { .. }");
+    }
+    for bytes in [b"RIFF\x04\0\0\0AVI ".as_slice(), b"\xff\x00"] {
+        assert!(UploadedSound::from_base64(&STANDARD.encode(bytes)).is_none());
+    }
+}
+
+#[test]
+fn uploaded_sound_enforces_the_decoded_limit_even_with_equal_base64_lengths() {
+    let mut bytes = vec![0; UploadedSound::MAX_BYTES];
+    bytes[..4].copy_from_slice(b"fLaC");
+    let encoded = STANDARD.encode(&bytes);
+    let upload = UploadedSound::from_base64(&encoded).unwrap();
+    assert_eq!(upload.bytes(), bytes);
+
+    bytes.push(0);
+    let one_over = STANDARD.encode(&bytes);
+    assert_eq!(one_over.len(), encoded.len());
+    assert!(UploadedSound::from_base64(&one_over).is_none());
+
+    bytes.push(0);
+    let two_over = STANDARD.encode(&bytes);
+    assert!(two_over.len() > encoded.len());
+    assert!(UploadedSound::from_base64(&two_over).is_none());
+}
+
+#[test]
 fn cancellation_is_shared_and_never_resets() {
     let cancellation = Cancellation::default();
     let worker = cancellation.clone();

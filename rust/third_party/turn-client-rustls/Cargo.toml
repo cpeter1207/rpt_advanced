@@ -1,0 +1,54 @@
+# Runtime package metadata from the published turn-client-rustls 0.2.0 crate.
+[package]
+edition = "2021"
+rust-version = "1.80.0"
+name = "turn-client-rustls"
+version = "0.2.0"
+authors = ["Matthew Waters <matthew@centricular.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "TURN protocol in a sans-IO fashion (Rustls)"
+documentation = "https://docs.rs/turn-client-rustls"
+readme = false
+keywords = ["TURN"]
+categories = ["network-programming"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ystreet/turn-proto"
+
+[features]
+default = ["std"]
+std = []
+
+[lib]
+name = "turn_client_rustls"
+path = "src/lib.rs"
+
+[dependencies.rustls]
+version = "0.23"
+features = [
+    "std",
+    "tls12",
+]
+default-features = false
+
+[dependencies.tracing]
+version = "0.1"
+features = ["attributes"]
+default-features = false
+
+[dependencies.turn-client-proto]
+version = "0.8.0"
+
+[dev-dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["ring"]
+
+[dev-dependencies.tracing]
+version = "0.1"
+default-features = false
+features = ["std"]

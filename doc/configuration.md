@@ -1297,20 +1297,15 @@ configured by default.
 
 ## Speech defaults
 
-`[speech]` supplies defaults for every node. `[speech node]` overrides it for
-that node. The `speech_model`, `speech_speed_percent`, and `speech_level_db`
-names are valid in identifier and announcement default and set sections. A
-matching `[speech]` or `[speech node]` value overrides a media-default value;
-a named-set value overrides every default.
+General telemetry settings supply the speech defaults for the site or port.
+Message Parts and named telemetry can override the inherited default using their
+`speech` object with `model`, `timing.speed`, or `level_db`.
 
-| Option | Default | Meaning |
+| Setting | Default | Meaning |
 | --- | --- | --- |
-| `voice` | `en_US-lessac-medium.onnx` | Local Piper model path. A missing model falls back to Morse. |
-| `speed_percent` | 100 | Speaking rate relative to the model default, from 1 through 1000 percent. |
-| `level_db` | 0 | Speech gain from -60 through 0 dB. It does not change sound-file or Morse level. |
-
-Named identifier and announcement sets override these with `speech_model`,
-`speech_speed_percent`, and `speech_level_db`.
+| `speech.voice` | Amy Low | Voice selected for the port. Sherpa loads compatible Piper voices and uses Amy Low for incompatible voices. |
+| `speech.timing.speed` | `medium` | One of `slow`, `medium`, or `fast`. Legacy numeric `speed_percent` is read as its nearest preset. |
+| `speech.level_db` | 0 | Speech gain from -60 through 0 dB. Sound-file and Morse levels have their own settings. |
 
 ## Morse defaults
 

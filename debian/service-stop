@@ -1,0 +1,8 @@
+#!/bin/sh
+# Only a drained, explicitly requested host reboot leaves the controller with status 76.
+if [ "${RPT_ADVANCED_SERVICE_ACTIONS:-}" = 1 ] &&
+    [ "${SERVICE_RESULT:-}" = success ] &&
+    [ "${EXIT_CODE:-}" = exited ] &&
+    [ "${EXIT_STATUS:-}" = 76 ]; then
+    exec /usr/bin/systemctl --no-block reboot
+fi

@@ -1,13 +1,11 @@
-//! Owned configuration parsing, schema validation, and inherited settings.
+//! Checked JSON resource profiles and their effective station settings.
 
-mod document;
 mod dtmf_macros;
 mod echolink;
 mod messages;
 mod parse;
 mod phone_mailboxes;
-mod schema;
-mod scope;
+pub mod resources;
 mod settings;
 mod site;
 mod tails;
@@ -18,30 +16,23 @@ pub use site::{
 pub use tails::ResolvedTailSettings;
 
 #[cfg(test)]
-mod document_tests;
-#[cfg(test)]
 mod parse_tests;
 #[cfg(test)]
-mod schema_tests;
-#[cfg(test)]
-mod scope_tests;
+mod resources_tests;
 #[cfg(test)]
 mod tests;
 
-pub use document::{ConfigDocument, ConfigEntry};
-pub use dtmf_macros::{ResolvedDtmfMacroSettings, resolve_dtmf_macros};
-pub(crate) use dtmf_macros::{compile_macros, macro_limits};
+pub use dtmf_macros::ResolvedDtmfMacroSettings;
 pub use echolink::{EchoLinkAnnouncement, EchoLinkSettings, EchoLinkTelemetry, EchoLinkTransport};
 pub(crate) use messages::selector_valid as message_selector_valid;
-pub use messages::{BindingSource, ResolvedMessageSettings};
-pub use phone_mailboxes::{PhoneMailbox, resolve_phone_mailboxes};
-pub use schema::Schema;
+pub use messages::{BindingSource, IdentitySource, ResolvedMessageSettings};
+pub use phone_mailboxes::{hash_mailbox_pin, valid_mailbox_pin_hash, verify_mailbox_pin};
+pub use settings::valid_admin_hash;
 pub use settings::{
-    LinkLookupMethod, NodeId, ResolvedAnnouncementSettings, ResolvedCourtesySettings,
-    ResolvedDtmfRegenerationSettings, ResolvedEventSettings, ResolvedIdentifierSettings,
-    ResolvedMacroSettings, ResolvedMorseSettings, ResolvedNodeSettings,
-    ResolvedPermanentLinkSettings, ResolvedRadioSettings, ResolvedScheduleSettings,
-    ResolvedSpeechSettings, ResolvedTemplateSettings, ResolvedTimeSettings,
+    ActivityIndicatorMode, ActivityIndicatorSettings, LinkLookupMethod, NodeId,
+    ResolvedAnnouncementSettings, ResolvedCourtesySettings, ResolvedDtmfRegenerationSettings,
+    ResolvedIdentifierSettings, ResolvedMorseSettings, ResolvedNodeSettings,
+    ResolvedPermanentLinkSettings, ResolvedSpeechSettings, ResolvedTimeSettings,
 };
 
 /// A recoverable unknown option or invalid value.
@@ -62,39 +53,15 @@ pub struct ConfigWarning {
 }
 
 impl ConfigWarning {
-    pub(crate) fn new(
-        line: usize,
-        section: &str,
-        key: &str,
-        value: &str,
-        message: &str,
-        fallback: &str,
-    ) -> Self {
+    /// Report a DTMF selector that exceeded the command length.
+    pub(crate) fn message_selector_too_long(section: &str, selector: &str) -> Self {
         Self {
-            line,
+            line: 0,
             section: section.to_owned(),
-            key: key.to_owned(),
-            // URLs may carry private query parameters; never echo them in diagnostics.
-            value: if key == "commands" && section.starts_with("dtmf_macro ") {
-                "<redacted command stream>".to_owned()
-            } else if section.starts_with("mailbox ")
-                || matches!(key, "directory_password" | "proxy_password")
-            {
-                "<redacted secret>".to_owned()
-            } else if matches!(key, "statpost_url" | "iax_registration_url") {
-                "<redacted URL>".to_owned()
-            } else {
-                value.to_owned()
-            },
-            message: message.to_owned(),
-            fallback: if key == "commands"
-                && section.starts_with("dtmf_macro ")
-                && fallback != "macro unavailable"
-            {
-                "<redacted command stream>".to_owned()
-            } else {
-                fallback.to_owned()
-            },
+            key: "dtmf_id".into(),
+            value: selector.to_owned(),
+            message: "selector and effective prefix exceed the command length".into(),
+            fallback: "not DTMF addressable".into(),
         }
     }
 }
@@ -108,17 +75,10 @@ pub struct Resolution<T> {
     pub warnings: Vec<ConfigWarning>,
 }
 
-/// Irrecoverable syntax or document-structure failure.
+/// Invalid configuration owner or resource relationship.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
-    /// Malformed line with its one-based source line.
-    Syntax {
-        /// One-based physical source line.
-        line: usize,
-        /// Specific syntax diagnostic.
-        message: String,
-    },
-    /// Invalid section/definition structure.
+    /// Invalid configuration relationship.
     Structure {
         /// Section whose relationships are invalid.
         section: String,
@@ -128,13 +88,6 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    pub(crate) fn syntax(line: usize, message: &str) -> Self {
-        Self::Syntax {
-            line,
-            message: message.to_owned(),
-        }
-    }
-
     pub(crate) fn structure(section: &str, message: &str) -> Self {
         Self::Structure {
             section: section.to_owned(),
@@ -146,7 +99,6 @@ impl ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Syntax { line, message } => write!(formatter, "line {line}: {message}"),
             Self::Structure { section, message } => write!(formatter, "{section}: {message}"),
         }
     }

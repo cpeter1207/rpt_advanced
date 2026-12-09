@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Real shared-object trace: reorder opaque PCM fixtures, retain a lost interval,
  * then compare native output with a directly ordered reference ring. Codec
  * decoding is separately exercised by the standalone loopback-IAX tests. */

@@ -28,7 +28,7 @@ fn peer_frame_owner_publishes_voice_and_frees_every_frame_and_channel() {
     peer.read(|_| panic!("empty voice must not publish activity"))
         .unwrap();
     peer.write(&[-2.0, 0.5, 2.0]).unwrap();
-    host(|state| assert_eq!(state.writes.last().unwrap(), &[-32768, 16384, 32767]));
+    host(|state| assert_eq!(state.writes.last().unwrap(), &[-29491, 7373, 29491]));
     peer.write(&[]).unwrap();
     host(|state| {
         assert_eq!(
@@ -334,6 +334,69 @@ fn peer_frame_validation_controls_and_output_errors_keep_one_serial_owner() {
     host(|state| state.clean());
 }
 
+#[test]
+fn native_remote_hangup_is_distinct_from_an_ended_transport() {
+    use super::peer_io::PeerIo;
+    use crate::{
+        Error,
+        fixture::{host, reset},
+    };
+    reset();
+    let mut peer = PeerIo::dial(c"radio@host/200", c"100", 8, || true).unwrap();
+    host(|state| state.failure = 31);
+    for (source, name, expected) in [
+        (None, Some(c"IAX2/test"), Error::Hangup),
+        (Some(c"IAX2/test"), None, Error::Hangup),
+        (Some(c""), Some(c"IAX2/test"), Error::Hangup),
+        (Some(c"Local/controller"), Some(c"IAX2/test"), Error::Hangup),
+        (Some(c"IAX2/test"), Some(c"IAX2/test"), Error::RemoteHangup),
+    ] {
+        host(|state| {
+            state.hangup_source = source;
+            state.channel_name = name;
+        });
+        assert_eq!(peer.ready(), Err(expected));
+        assert_eq!(peer.read(|_| panic!("ended transport")), Err(expected));
+    }
+    host(|state| state.ao2_lock_failed = true);
+    assert_eq!(peer.ready(), Err(Error::Hangup));
+    assert_eq!(peer.read(|_| panic!("ended transport")), Err(Error::Hangup));
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ast_channel_name(
+    _: *const crate::bindings::ast_channel,
+) -> *const std::ffi::c_char {
+    crate::fixture::host(|state| {
+        state
+            .channel_name
+            .map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ast_channel_hangupsource(
+    _: *const crate::bindings::ast_channel,
+) -> *const std::ffi::c_char {
+    crate::fixture::host(|state| {
+        state
+            .hangup_source
+            .map_or(std::ptr::null(), std::ffi::CStr::as_ptr)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __ao2_lock(
+    _: *mut std::ffi::c_void,
+    _: crate::bindings::ao2_lock_req,
+    _: *const std::ffi::c_char,
+    _: *const std::ffi::c_char,
+    _: std::ffi::c_int,
+    _: *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    crate::fixture::host(|state| if state.ao2_lock_failed { -1 } else { 0 })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ast_request_and_dial(
     kind: *const std::ffi::c_char,
@@ -347,11 +410,18 @@ unsafe extern "C" fn ast_request_and_dial(
     _name: *const std::ffi::c_char,
 ) -> *mut crate::bindings::ast_channel {
     assert_eq!(unsafe { std::ffi::CStr::from_ptr(kind) }, c"IAX2");
-    assert_eq!(
-        unsafe { std::ffi::CStr::from_ptr(destination) },
-        c"radio@host/200"
-    );
-    assert_eq!(unsafe { std::ffi::CStr::from_ptr(local) }, c"100");
+    let destination = unsafe { std::ffi::CStr::from_ptr(destination) }.to_bytes();
+    let local = unsafe { std::ffi::CStr::from_ptr(local) }.to_bytes();
+    crate::fixture::host(|state| {
+        let (expected_destination, expected_local) = state
+            .dial_target
+            .as_ref()
+            .map_or(("radio@host/200", "100"), |(destination, local)| {
+                (destination.as_str(), local.as_str())
+            });
+        assert_eq!(destination, expected_destination.as_bytes());
+        assert_eq!(local, expected_local.as_bytes());
+    });
     assert!((1..=20000).contains(&timeout));
     if crate::fixture::host(|state| state.failure == 39) {
         // Exercise the real shared dial deadline after one call consumes its allowance.

@@ -1,0 +1,108 @@
+#!/usr/bin/python3
+"""Render one English SLT utterance as mono 16 kHz signed little-endian PCM."""
+
+import argparse
+import ctypes as c
+import sys
+from array import array
+
+MODEL = "/opt/rpt-advanced-tts/voices/flite-slt"
+RATE = 16_000
+MAX_TEXT_BYTES = 4096
+MAX_SAMPLES = RATE * 300
+
+
+# Public struct layouts in Flite 2.2 cst_voice.h and cst_wave.h.
+class Voice(c.Structure):
+    _fields_ = [("name", c.c_void_p), ("features", c.c_void_p)]
+
+
+class Wave(c.Structure):
+    _fields_ = [
+        ("type", c.c_void_p),
+        ("sample_rate", c.c_int),
+        ("num_samples", c.c_int),
+        ("num_channels", c.c_int),
+        ("samples", c.POINTER(c.c_short)),
+    ]
+
+
+def synthesize(text, stretch):
+    flite = c.CDLL("libflite.so.1")
+    slt = c.CDLL("libflite_cmu_us_slt.so.1")
+    flite.flite_init.argtypes = ()
+    flite.flite_feat_set_float.argtypes = (c.c_void_p, c.c_char_p, c.c_float)
+    flite.flite_feat_set_float.restype = None
+    flite.flite_text_to_wave.argtypes = (c.c_char_p, c.POINTER(Voice))
+    flite.flite_text_to_wave.restype = c.POINTER(Wave)
+    flite.delete_wave.argtypes = (c.POINTER(Wave),)
+    flite.delete_wave.restype = None
+    slt.register_cmu_us_slt.argtypes = (c.c_char_p,)
+    slt.register_cmu_us_slt.restype = c.POINTER(Voice)
+    slt.unregister_cmu_us_slt.argtypes = (c.POINTER(Voice),)
+    slt.unregister_cmu_us_slt.restype = None
+
+    if flite.flite_init() != 0:
+        raise SystemExit("Flite initialization failed")
+    voice = slt.register_cmu_us_slt(None)
+    if not voice:
+        raise SystemExit("Flite SLT is unavailable")
+    try:
+        flite.flite_feat_set_float(
+            voice.contents.features, b"duration_stretch", stretch
+        )
+        wave = flite.flite_text_to_wave(text, voice)
+        if not wave:
+            raise SystemExit("Flite synthesis failed")
+        try:
+            output = wave.contents
+            if (
+                output.sample_rate != RATE
+                or output.num_channels != 1
+                or not 0 < output.num_samples <= MAX_SAMPLES
+                or not output.samples
+            ):
+                raise SystemExit("Unexpected Flite PCM format or duration")
+            pcm = c.string_at(output.samples, output.num_samples * 2)
+        finally:
+            flite.delete_wave(wave)
+    finally:
+        slt.unregister_cmu_us_slt(voice)
+
+    if sys.byteorder == "big":
+        samples = array("h")
+        samples.frombytes(pcm)
+        samples.byteswap()
+        return samples.tobytes()
+    return pcm
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, choices=(MODEL,))
+    parser.add_argument("--output_raw", action="store_true", required=True)
+    parser.add_argument("--length_scale", required=True, type=float)
+    args = parser.parse_args()
+    stretch = args.length_scale
+    if not 0.1 <= stretch <= 100:
+        parser.error("length scale is outside the controller range")
+
+    text = sys.stdin.buffer.read(MAX_TEXT_BYTES + 1)
+    if len(text) > MAX_TEXT_BYTES or b"\0" in text:
+        raise SystemExit("Invalid Flite input length or content")
+    try:
+        decoded = text.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SystemExit("Invalid UTF-8 input for Flite") from None
+    if any(character.isalnum() for character in decoded):
+        if len(text) * stretch > MAX_TEXT_BYTES:
+            raise SystemExit("Flite input is too long at the requested speed")
+        pcm = synthesize(text, stretch)
+    else:
+        # An utterance containing only space or punctuation is a brief pause.
+        pcm = b"\0" * (RATE * 2 // 100)
+    sys.stdout.buffer.write(pcm)
+
+
+if __name__ == "__main__":
+    main()

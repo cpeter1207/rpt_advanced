@@ -16,11 +16,22 @@ pub(crate) struct SpeechFixture {
     pub(crate) opened: Mutex<Vec<String>>,
     active: AtomicUsize,
     maximum: AtomicUsize,
+    fragment_sample: Option<fn(&str) -> f32>,
+}
+
+impl SpeechFixture {
+    pub(crate) fn with_fragment_samples(sample: fn(&str) -> f32) -> Self {
+        Self {
+            fragment_sample: Some(sample),
+            ..Self::default()
+        }
+    }
 }
 struct StreamFixture {
     state: Arc<SpeechFixture>,
     text: String,
     read: usize,
+    format_pending: bool,
 }
 
 pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
@@ -28,29 +39,30 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
         context: *const c_void,
         request: *const super::super::ffi::rptadv_media_speech_request,
         _: *const super::super::ffi::rptadv_media_cancellation,
-        output: *mut super::super::ffi::rptadv_media_stream,
+        output: *mut *mut c_void,
     ) -> i32 {
         let state = unsafe { &*context.cast::<Arc<SpeechFixture>>() }.clone();
         let request = unsafe { &*request };
-        assert_eq!((request.speed_percent, request.level_db), (100, -6));
+        assert_eq!(request.speed_percent, 100);
+        // Cached telemetry asks the provider for unscaled PCM. Linked text applies gain there.
+        assert!(matches!(request.level_db, -6 | 0));
         assert_eq!(unsafe { CStr::from_ptr(request.model) }, c"voice.onnx");
         let text = unsafe { CStr::from_ptr(request.text) }
             .to_str()
             .unwrap()
             .to_owned();
-        state.opened.lock().unwrap().push(text.clone());
         let active = state.active.fetch_add(1, Ordering::AcqRel) + 1;
         state.maximum.fetch_max(active, Ordering::AcqRel);
+        // Observers waiting for this publication can now count the live stream.
+        state.opened.lock().unwrap().push(text.clone());
         unsafe {
-            *output = super::super::ffi::rptadv_media_stream {
-                handle: Box::into_raw(Box::new(StreamFixture {
-                    state,
-                    text,
-                    read: 0,
-                }))
-                .cast(),
-                sample_rate_hz: 48000,
-            };
+            *output = Box::into_raw(Box::new(StreamFixture {
+                state,
+                text,
+                read: 0,
+                format_pending: true,
+            }))
+            .cast();
         }
         0
     }
@@ -59,9 +71,19 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
         cancel: *const super::super::ffi::rptadv_media_cancellation,
         output: *mut f32,
         capacity: usize,
-        count: *mut usize,
+        event: *mut super::super::ffi::rptadv_media_step,
     ) -> i32 {
         let stream = unsafe { &mut *handle.cast::<StreamFixture>() };
+        if std::mem::take(&mut stream.format_pending) {
+            unsafe {
+                *event = super::super::ffi::rptadv_media_step {
+                    kind: 1,
+                    sample_rate_hz: 48000,
+                    samples: 0,
+                };
+            }
+            return 0;
+        }
         let body = stream
             .text
             .split_once(" says: ")
@@ -71,13 +93,20 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
         }
         let cancel = unsafe { &*cancel };
         // Deterministic external-source stall, released by the test or cancellation.
-        while (body.starts_with('A') || body.starts_with('é'))
+        if (body.starts_with('A') || body.starts_with('é'))
             && !stream.state.release.load(Ordering::Acquire)
         {
             if unsafe { cancel.is_cancelled.unwrap()(cancel.context) } != 0 {
                 return -6;
             }
-            thread::park_timeout(Duration::from_millis(1));
+            unsafe {
+                *event = super::super::ffi::rptadv_media_step {
+                    kind: 0,
+                    sample_rate_hz: 0,
+                    samples: 0,
+                };
+            }
+            return 0;
         }
         let frames = if body.starts_with("empty") {
             0
@@ -86,13 +115,18 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
         } else {
             usize::from(stream.read == 0)
         };
+        let sample = match stream.state.fragment_sample {
+            Some(sample) => sample(body),
+            None if body.starts_with('B') => 0.5,
+            None => 0.25,
+        };
         unsafe {
-            *count = frames;
-            std::slice::from_raw_parts_mut(output, frames).fill(if body.starts_with('B') {
-                0.5
-            } else {
-                0.25
-            });
+            *event = super::super::ffi::rptadv_media_step {
+                kind: if frames == 0 { 3 } else { 2 },
+                sample_rate_hz: 0,
+                samples: frames,
+            };
+            std::slice::from_raw_parts_mut(output, frames).fill(sample);
         }
         stream.read += 1;
         0
@@ -107,9 +141,10 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
     let mut preparer =
         NativeMediaPreparer::new(Path::new("unused"), Path::new("unused"), 30000).unwrap();
     preparer.speech = Arc::new(super::super::Context {
+        pcm: Default::default(),
         handle: NonNull::new(Box::into_raw(Box::new(state)).cast()).unwrap(),
         destroy,
-        read_stream: read,
+        step_stream: read,
         close_stream: close,
         open_file: None,
         open_speech: Some(open),
@@ -306,7 +341,14 @@ fn text_admission_full_ring_obeys_process_budget_and_releases_quota_after_retire
         executor.admit(message(1, "B recovered".into()), speech()),
         Admission::Accepted
     );
-    until(|| reader.render(&mut output));
+    let mut observed = [0.0; 16];
+    // Existing private progress audio in the sum must never enter the public tap.
+    output.fill(0.25);
+    until(|| reader.render_observed(&mut output, Some(&mut observed)));
+    assert!(observed.iter().any(|sample| *sample != 0.0));
+    for (sum, public) in output.into_iter().zip(observed) {
+        assert_eq!(sum, 0.25 + public);
+    }
     executor.cancel(reader.origin());
     assert!(!reader.render(&mut [0.0; 16]));
     executor.stop();

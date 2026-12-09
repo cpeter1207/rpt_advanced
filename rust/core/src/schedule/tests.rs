@@ -140,7 +140,20 @@ unsafe extern "C" fn create_fault_handle(
     -1
 }
 
-unsafe extern "C" fn fail_equal(
+pub(super) unsafe extern "C" fn missing_recurrence_zone(
+    _: *const std::ffi::c_void,
+) -> *const std::ffi::c_char {
+    std::ptr::null()
+}
+
+pub(super) unsafe extern "C" fn fail_recurrence_clone(
+    _: *const std::ffi::c_void,
+    _: *mut *mut std::ffi::c_void,
+) -> i32 {
+    -1
+}
+
+pub(super) unsafe extern "C" fn fail_equal(
     _: *const std::ffi::c_void,
     _: *const std::ffi::c_void,
     _: *mut u32,

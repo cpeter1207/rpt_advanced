@@ -1,0 +1,652 @@
+//! Managed ordinary IAX transactions. Only the frontend thread owns a listener.
+use super::*;
+use crate::{
+    iax::{
+        managed::{Authority, Incoming, Listeners},
+        playout::Delays,
+    },
+    registration::{ManagedRegistrar, RegistrarIdentity, RegistrarState},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::{NonZeroU16, NonZeroU64},
+    sync::{Condvar, Mutex},
+    thread::JoinHandle,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub(super) mod peers;
+use peers::{Admission, PeerRegistry};
+fn frontend<'a>(raw: *mut c_void) -> Option<&'a Frontend> {
+    if raw.is_null() {
+        return None;
+    }
+    // The frontend field is installed before product start and remains immutable through stop.
+    unsafe { (&*ptr::addr_of!((*raw.cast::<StandaloneHostContext>()).asl)).as_ref() }
+}
+
+pub(super) static OPERATIONS: abi::rptadv_asl_provider_v2 = abi::rptadv_asl_provider_v2 {
+    struct_size: size_of::<abi::rptadv_asl_provider_v2>() as u32,
+    abi_version: 2,
+    media_kind: 1,
+    reserved: 0,
+    prepare: Some(prepare),
+    step: Some(step),
+    observe: Some(observe),
+    originate: Some(peers::originate),
+    prepare_with_codecs: Some(prepare_with_codecs),
+    peer_codec: Some(peer_codec),
+};
+
+/// Read the selected codec from the unique peer during product attachment.
+unsafe extern "C" fn peer_codec(
+    handle: *const c_void,
+    selector: *mut u8,
+    capacity: usize,
+) -> usize {
+    boundary(0, || {
+        let Some(codec) = (unsafe { iax_peer_ref(handle) }).and_then(|peer| peer.peer.codec())
+        else {
+            return 0;
+        };
+        if selector.is_null() || codec.len() > capacity {
+            return 0;
+        }
+        unsafe { ptr::copy_nonoverlapping(codec.as_ptr(), selector, codec.len()) };
+        codec.len()
+    })
+}
+
+/// Copy the product's codec orders as part of the same dormant listener selection.
+unsafe extern "C" fn prepare_with_codecs(
+    host: *mut c_void,
+    basis: u64,
+    attempt: u64,
+    rows: *const abi::rptadv_asl_account_v2,
+    count: usize,
+    product: *const abi::rptadv_asl_admission_v1,
+    policies: *const abi::rptadv_asl_codec_policy_v1,
+    policy_count: usize,
+    out: *mut *mut c_void,
+) -> i32 {
+    prepare_rows(
+        host,
+        (basis, attempt),
+        (rows, count),
+        product,
+        || unsafe { copy_codec_orders(policies, policy_count) },
+        out,
+    )
+}
+
+fn valid_policy_extent(policies: *const abi::rptadv_asl_codec_policy_v1, count: usize) -> bool {
+    !policies.is_null()
+        && policies.is_aligned()
+        && count <= isize::MAX as usize / size_of::<abi::rptadv_asl_codec_policy_v1>()
+}
+
+unsafe fn copy_codec_orders(
+    policies: *const abi::rptadv_asl_codec_policy_v1,
+    count: usize,
+) -> Option<CodecOrders> {
+    let mut orders = CodecOrders::new();
+    if count == 0 {
+        return Some(orders);
+    }
+    if !valid_policy_extent(policies, count) {
+        return None;
+    }
+    for policy in unsafe { std::slice::from_raw_parts(policies, count) } {
+        let local = NonZeroU64::new(policy.local_node)?;
+        let remote = unsafe { borrowed(policy.remote, 63) }?;
+        if !remote.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        let codecs = unsafe { borrowed(policy.codecs, isize::MAX as usize) }?
+            .split(',')
+            .map(str::to_owned)
+            .collect::<Arc<[_]>>();
+        if codecs.iter().any(String::is_empty)
+            || orders
+                .entry(local)
+                .or_default()
+                .insert(remote.into(), codecs)
+                .is_some()
+        {
+            return None;
+        }
+    }
+    Some(orders)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, sync::mpsc};
+
+    thread_local! {
+        static OBSERVING: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn before_observing_worker() {
+        OBSERVING.with(|slot| {
+            if let Some(send) = slot.take() {
+                let _ = send.send(());
+            }
+        });
+    }
+
+    #[test]
+    fn empty_provider_inputs_and_codec_policy_extents_are_checked_before_copying() {
+        assert!(frontend(ptr::null_mut()).is_none());
+        let mut selector = [b'X'; 4];
+        // SAFETY: A missing peer has no codec. The supplied output is writable.
+        assert_eq!(
+            unsafe { peer_codec(ptr::null(), selector.as_mut_ptr(), selector.len()) },
+            0
+        );
+        assert_eq!(&selector, b"XXXX");
+        // SAFETY: Both null inputs are rejected or treated as an empty table before any read.
+        assert!(
+            unsafe { copy_codec_orders(ptr::null(), 0) }
+                .unwrap()
+                .is_empty()
+        );
+        assert!(unsafe { copy_codec_orders(ptr::null(), 1) }.is_none());
+        let policy = abi::rptadv_asl_codec_policy_v1 {
+            local_node: 716701,
+            remote: abi::rptadv_peer_bytes_v1 {
+                data: ptr::null(),
+                length: 0,
+            },
+            codecs: abi::rptadv_peer_bytes_v1 {
+                data: b"ulaw".as_ptr(),
+                length: 4,
+            },
+        };
+        let start = ptr::from_ref(&policy);
+        let limit = isize::MAX as usize / std::mem::size_of_val(&policy);
+        assert!(valid_policy_extent(start, limit));
+        assert!(!valid_policy_extent(start, limit + 1));
+        assert!(!valid_policy_extent(
+            start.cast::<u8>().wrapping_add(1).cast(),
+            1
+        ));
+        // SAFETY: The sole row and its string have their advertised extents.
+        assert_eq!(unsafe { copy_codec_orders(start, 1) }.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reversing_a_registrar_change_restarts_the_published_registrar() {
+        use std::{
+            io::ErrorKind,
+            net::{Ipv4Addr, TcpListener, UdpSocket},
+            time::Instant,
+        };
+
+        unsafe extern "C" fn authorize(
+            _: *const abi::rptadv_asl_identity_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn complete(_: *mut c_void, peer: *mut c_void) -> i32 {
+            i32::from(!peer.is_null())
+        }
+        fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{description}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(authorize),
+            complete: Some(complete),
+        };
+        let reserved = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = reserved.local_addr().unwrap();
+        let incumbent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let candidate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for listener in [&incumbent, &candidate] {
+            listener.set_nonblocking(true).unwrap();
+        }
+        let local = Authority {
+            station: [1; 16],
+            account: [2; 16],
+            port: NonZeroU16::new(address.port()).unwrap(),
+            wire: NonZeroU64::new(716703).unwrap(),
+            generation: NonZeroU64::MIN,
+        };
+        let mut host = HostServicesOwner::new(None).unwrap();
+        host.install_asl().unwrap();
+        let context = host.descriptor().context;
+        let prepare_selection =
+            |basis,
+             attempt,
+             rows: &[abi::rptadv_asl_account_v2],
+             policies: &[abi::rptadv_asl_codec_policy_v1]| {
+                let mut token = ptr::dangling_mut();
+                let result = unsafe {
+                    OPERATIONS.prepare_with_codecs.unwrap()(
+                        context,
+                        basis,
+                        attempt,
+                        rows.as_ptr(),
+                        rows.len(),
+                        &admission,
+                        policies.as_ptr(),
+                        policies.len(),
+                        &mut token,
+                    )
+                };
+                (result, token)
+            };
+        let prepare = |basis, attempt, rows: &[abi::rptadv_asl_account_v2]| {
+            let (result, token) = prepare_selection(basis, attempt, rows, &[]);
+            assert_eq!(result, 0);
+            assert!(!token.is_null());
+            token
+        };
+        let span = |bytes: &[u8]| abi::rptadv_peer_bytes_v1 {
+            data: bytes.as_ptr(),
+            length: bytes.len(),
+        };
+        let registration_row = |url: &str, record_version, initial| abi::rptadv_asl_account_v2 {
+            struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
+            abi_version: 2,
+            id: identity(local),
+            jitter_min_ms: 20,
+            jitter_initial_ms: initial,
+            jitter_max_ms: 100,
+            registration_interval_s: 600,
+            registration_url: span(url.as_bytes()),
+            record_version,
+            registration_credential: span(b"fixture-only"),
+            admission_changed: 0,
+            jitter_authored: 0,
+        };
+        let prepare_registrar =
+            |basis, attempt, listener: &TcpListener, record_version, initial| {
+                let url = format!("https://{}/", listener.local_addr().unwrap());
+                let row = registration_row(&url, record_version, initial);
+                prepare(basis, attempt, &[row])
+            };
+        let complete_phase = |token, phase, expected| {
+            wait_for("managed ASL phase timed out", || {
+                let result = unsafe { OPERATIONS.step.unwrap()(context, token, phase) };
+                assert!(
+                    result == 1 || result == expected,
+                    "phase {phase} returned {result}, expected {expected}"
+                );
+                result == expected
+            });
+        };
+        let step = |token, phases: &[u32]| {
+            for &phase in phases {
+                complete_phase(token, phase, 0);
+            }
+        };
+        let observe = || {
+            let mut state = 0;
+            let result =
+                unsafe { OPERATIONS.observe.unwrap()(context, &identity(local), &mut state) };
+            (result, state)
+        };
+        let connect = |listener: &TcpListener| {
+            let mut connection = None;
+            wait_for(
+                "registrar did not attempt its HTTPS connection",
+                || match listener.accept() {
+                    Ok((stream, _)) => {
+                        connection = Some(stream);
+                        true
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+                    Err(error) => panic!("registrar witness failed: {error}"),
+                },
+            );
+            connection.unwrap()
+        };
+        let witness = |listener: &TcpListener| {
+            // Closing the loopback stream makes the real HTTPS attempt fail.
+            drop(connect(listener));
+            wait_for("published registrar did not report Retry", || {
+                observe() == (0, 4)
+            });
+        };
+        let shared = &host.context.asl.as_ref().unwrap().shared;
+        let wait_pending = |token, phase| {
+            assert_eq!(
+                unsafe { OPERATIONS.step.unwrap()(context, token, phase) },
+                1
+            );
+            wait_for(
+                "registrar withdrawal did not defer the native phase",
+                || shared.lock().pending.as_ref().and_then(|p| p.reply) == Some((phase, 1)),
+            );
+            assert_eq!(observe(), (0, 5));
+        };
+
+        // The reserved port permits preparing the selection but prevents a real bind.
+        let unavailable = prepare_registrar(0, 1, &incumbent, [3; 16], 40);
+        complete_phase(unavailable, 2, -1);
+        complete_phase(unavailable, 1, -1);
+        complete_phase(unavailable, 4, -1);
+        assert_eq!(observe(), (-1, 0));
+        assert_eq!(
+            incumbent.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        step(unavailable, &[3, 4]);
+        complete_phase(unavailable, 4, -1);
+
+        drop(reserved);
+        let first = prepare_registrar(0, 2, &incumbent, [3; 16], 40);
+        step(first, &[1]);
+        let incumbent_stream = connect(&incumbent);
+        // Retry apply while the same HTTPS request still owns the registrar.
+        step(first, &[1, 2, 4]);
+        assert_eq!(observe(), (0, 2));
+        assert_eq!(
+            incumbent.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        // Reject inconsistent snapshots without consuming the attempt or changing the live registrar.
+        let url = format!("https://{}/", incumbent.local_addr().unwrap());
+        let plain_url = format!("http://{}/", incumbent.local_addr().unwrap());
+        let row = registration_row(&url, [3; 16], 60);
+        let policy = |remote: &[u8], codecs: &[u8]| abi::rptadv_asl_codec_policy_v1 {
+            local_node: local.wire.get(),
+            remote: span(remote),
+            codecs: span(codecs),
+        };
+        let foreign = [policy(b"EchoLink/716704", b"ulaw")];
+        let empty_codec = [policy(b"716704", b"ulaw,")];
+        let duplicate = [policy(b"716704", b"ulaw"), policy(b"716704", b"alaw")];
+        for (label, policies) in [
+            ("foreign peer selector", foreign.as_slice()),
+            ("empty codec", empty_codec.as_slice()),
+            ("duplicate peer policy", duplicate.as_slice()),
+        ] {
+            assert_eq!(
+                prepare_selection(2, 3, std::slice::from_ref(&row), policies),
+                (-1, ptr::null_mut()),
+                "{label}",
+            );
+            assert_eq!(observe(), (0, 2), "{label}");
+        }
+        for (label, candidate) in [
+            (
+                "missing credential",
+                abi::rptadv_asl_account_v2 {
+                    registration_credential: span(b""),
+                    ..row
+                },
+            ),
+            (
+                "non-HTTPS registrar",
+                abi::rptadv_asl_account_v2 {
+                    registration_url: span(plain_url.as_bytes()),
+                    ..row
+                },
+            ),
+            (
+                "missing credential version",
+                abi::rptadv_asl_account_v2 {
+                    record_version: [0; 16],
+                    ..row
+                },
+            ),
+        ] {
+            assert_eq!(
+                prepare_selection(2, 3, &[candidate], &[]),
+                (-1, ptr::null_mut()),
+                "{label}",
+            );
+            assert_eq!(observe(), (0, 2), "{label}");
+        }
+
+        // A delay-only change leaves the unchanged registration in flight.
+        let retained = prepare_registrar(2, 3, &incumbent, [3; 16], 60);
+        step(retained, &[1, 2, 4]);
+        assert_eq!(observe(), (0, 2));
+        assert_eq!(
+            shared.lock().published[&local.station].delays,
+            Delays::new(20, 60, 100).unwrap()
+        );
+
+        // Cancel the staged replacement while the incumbent request is still in flight.
+        let cancelled = prepare_registrar(3, 4, &candidate, [4; 16], 60);
+        step(cancelled, &[3, 4]);
+        assert_eq!(observe(), (0, 2));
+        assert_eq!(
+            candidate.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        let interrupted = prepare_registrar(3, 5, &candidate, [4; 16], 60);
+        // HTTPS is still in flight when apply withdraws the published owner.
+        wait_pending(interrupted, 1);
+        wait_pending(interrupted, 3);
+        drop(incumbent_stream);
+        step(interrupted, &[3, 4]);
+        witness(&incumbent);
+
+        let replacement = prepare_registrar(3, 6, &candidate, [4; 16], 60);
+        step(replacement, &[1, 2]);
+        witness(&candidate);
+        step(replacement, &[3]);
+        // A late apply or publish cannot revive the reversed selection.
+        complete_phase(replacement, 1, -1);
+        complete_phase(replacement, 2, -1);
+        step(replacement, &[4]);
+        witness(&incumbent);
+        let prior_worker = {
+            let state = shared.lock();
+            Arc::clone(state.published[&local.station].worker.as_ref().unwrap())
+        };
+
+        let disabled = abi::rptadv_asl_account_v2 {
+            registration_credential: span(b""),
+            record_version: [0; 16],
+            ..row
+        };
+        step(prepare(3, 7, &[disabled]), &[1, 2, 4]);
+        assert_eq!(observe(), (0, 0));
+        {
+            let state = shared.lock();
+            let selected = &state.published[&local.station];
+            assert_eq!(selected.authority, local);
+            assert!(selected.worker.is_none());
+        }
+        assert!(UdpSocket::bind(address).is_err());
+        assert_eq!(
+            prior_worker.lock().unwrap().state(),
+            RegistrarState::Withdrawn
+        );
+        assert_eq!(
+            incumbent.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        let restarted = prepare_registrar(7, 8, &incumbent, [3; 16], 60);
+        step(restarted, &[1, 2, 4]);
+        witness(&incumbent);
+        {
+            let state = shared.lock();
+            let selected = &state.published[&local.station];
+            assert_eq!(selected.authority, local);
+            assert!(!Arc::ptr_eq(
+                &prior_worker,
+                selected.worker.as_ref().unwrap()
+            ));
+        }
+        assert!(UdpSocket::bind(address).is_err());
+        step(prepare(8, 9, &[]), &[1, 2, 4]);
+        assert_eq!(observe(), (-1, 0));
+        assert!(host.join_asl());
+
+        let mut retired = ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                OPERATIONS.prepare_with_codecs.unwrap()(
+                    context,
+                    9,
+                    10,
+                    ptr::null(),
+                    0,
+                    &admission,
+                    ptr::null(),
+                    0,
+                    &mut retired,
+                )
+            },
+            -1
+        );
+        assert!(retired.is_null());
+    }
+
+    #[test]
+    fn registrar_observation_leaves_publication_available_to_reversal() {
+        let mut host = HostServicesOwner::new(None).unwrap();
+        let shared = Arc::new(Shared {
+            state: Default::default(),
+            wake: Condvar::new(),
+            network: host.network_access(),
+        });
+        host.context.asl = Some(Frontend {
+            shared: Arc::clone(&shared),
+            thread: None,
+        });
+        let local = Authority {
+            station: [1; 16],
+            account: [2; 16],
+            port: NonZeroU16::new(4569).unwrap(),
+            wire: NonZeroU64::new(716701).unwrap(),
+            generation: NonZeroU64::MIN,
+        };
+        let registration = Registration {
+            version: [3; 16],
+            url: "https://127.0.0.1/".into(),
+            seconds: 60,
+        };
+        let id = RegistrarIdentity {
+            station: local.station,
+            account: local.account,
+            record_version: registration.version,
+            attempt: NonZeroU64::MIN,
+        };
+        let mut old = ManagedRegistrar::prepare(
+            id,
+            local.wire,
+            Some(&registration.url),
+            local.port,
+            registration.seconds,
+            Some("fixture"),
+        )
+        .unwrap();
+        assert!(old.withdraw());
+        let old = Arc::new(Mutex::new(old));
+        {
+            let mut state = shared.lock();
+            state.registrar_serial = id.attempt.get();
+            state.published.insert(
+                local.station,
+                Row {
+                    authority: local,
+                    delays: Delays::new(20, 40, 100).unwrap(),
+                    codecs: PeerCodecOrders::new(),
+                    worker: Some(old.clone()),
+                    registration: Some(registration),
+                },
+            );
+        }
+
+        let (ready, locked) = mpsc::channel();
+        let (enter, observe_started) = mpsc::channel();
+        let replacement = std::thread::spawn(move || {
+            let old = old.lock().unwrap();
+            ready.send(()).unwrap();
+            observe_started
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            // The reverse owner already holds the preceding worker. Fail promptly if
+            // publication is unavailable, releasing the worker so the observer can exit.
+            let Ok(mut state) = shared.state.try_lock() else {
+                return false;
+            };
+            let next = serial(&mut state.registrar_serial).unwrap();
+            state.published.get_mut(&local.station).unwrap().worker =
+                Some(Arc::new(Mutex::new(old.replacement(next))));
+            true
+        });
+        locked.recv_timeout(Duration::from_secs(5)).unwrap();
+        OBSERVING.with(|slot| {
+            *slot.borrow_mut() = Some(enter);
+        });
+        let mut status = 0;
+        let result = unsafe { observe(host.descriptor().context, &identity(local), &mut status) };
+        assert!(
+            replacement.join().unwrap(),
+            "observer retained publication while waiting for the selected worker"
+        );
+        assert!(
+            matches!((result, status), (0, 1) | (-1, 0)),
+            "observer exposed the withdrawn registrar"
+        );
+        // Once reversal has installed the prepared replacement, a fresh observation sees its state.
+        let result = unsafe { observe(host.descriptor().context, &identity(local), &mut status) };
+        assert_eq!((result, status), (0, 1));
+    }
+}
+
+const MEDIA_KIND: u32 = 1;
+const POLL_DELAY: Duration = Duration::from_millis(5);
+fn idle_admissions(_: &PeerRegistry) -> bool {
+    true
+}
+#[cfg(test)]
+use tests::before_observing_worker;
+fn prepare_transport(listeners: &mut Listeners, job: &Selection) -> Result<(), ()> {
+    let authorities = job
+        .next
+        .values()
+        .map(|row| row.authority)
+        .collect::<Vec<_>>();
+    let codecs = job
+        .next
+        .values()
+        .filter(|row| !row.codecs.is_empty())
+        .map(|row| (row.authority.wire, row.codecs.clone()))
+        .collect();
+    listeners
+        .prepare_with_codecs(job.basis, job.attempt, &authorities, codecs)
+        .map_err(|_| ())
+}
+
+fn apply_transport(listeners: &mut Listeners, shared: &Shared, job: &Selection) -> Result<(), ()> {
+    let ingress = shared.network.open().map_err(|_| ())?;
+    listeners
+        .apply(job.attempt, &ingress.client, |server| {
+            server.enable_async(&ingress.executor)
+        })
+        .map_err(|_| ())
+}
+fn poll_transport(
+    listeners: &mut Listeners,
+    shared: &Arc<Shared>,
+    callbacks: abi::rptadv_asl_admission_v1,
+) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32);
+    let _ = listeners.poll(now, &mut Admission::new(shared, callbacks));
+}
+include!("../../../peer-support/frontend/managed_asl.rs");

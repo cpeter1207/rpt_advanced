@@ -22,6 +22,61 @@ fn peer_snapshot_has_space_for_the_ingress_credit_observation() {
     assert_eq!(size_of::<abi::PeerObservation>(), 288);
 }
 
+#[test]
+fn echo_copies_only_the_validated_host_pcm_sink_prefix() {
+    use std::{ffi::c_void, ptr};
+
+    #[repr(C)]
+    struct HostSink {
+        prefix: abi::PcmSink,
+        credit: u32,
+    }
+
+    unsafe extern "C" fn audio(
+        context: *mut c_void,
+        _: u64,
+        _: *const f32,
+        count: usize,
+        _: u32,
+    ) -> usize {
+        unsafe { *context.cast::<usize>() += count };
+        count
+    }
+
+    // Keep the foreign record checks on the runtime path in optimized tests.
+    let copy_prefix = std::hint::black_box(
+        abi::PcmSink::from_host_prefix
+            as unsafe fn(*const c_void) -> Result<Option<abi::PcmSink>, abi::Status>,
+    );
+    assert!(unsafe { copy_prefix(ptr::null()) }.unwrap().is_none());
+    let mut transferred = 0usize;
+    let mut sink = HostSink {
+        prefix: abi::PcmSink {
+            struct_size: (size_of::<abi::PcmSink>() - 1) as u32,
+            abi_version: 1,
+            context: ptr::from_mut(&mut transferred).cast(),
+            audio: Some(audio),
+            gap: None,
+        },
+        credit: 32,
+    };
+    let read = |sink: &HostSink| unsafe { copy_prefix(ptr::from_ref(sink).cast()) };
+    assert!(matches!(read(&sink), Err(abi::Status::Invalid)));
+    sink.prefix.struct_size = size_of::<HostSink>() as u32;
+    sink.prefix.abi_version = 2;
+    assert!(matches!(read(&sink), Err(abi::Status::Invalid)));
+    sink.prefix.abi_version = 1;
+    let copied = read(&sink).unwrap().unwrap();
+    assert_eq!(copied.struct_size as usize, size_of::<abi::PcmSink>());
+    assert!(copied.gap.is_none());
+    let pcm = [0.25, -0.5];
+    assert_eq!(
+        unsafe { copied.audio.unwrap()(copied.context, 0, pcm.as_ptr(), pcm.len(), 0) },
+        2
+    );
+    assert_eq!(transferred, 2);
+}
+
 unsafe extern "C" fn create(
     _: *const abi::RuntimeConfig,
     _: *mut *mut abi::Context,

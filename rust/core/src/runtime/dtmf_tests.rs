@@ -1,5 +1,44 @@
 use super::*;
 
+thread_local! {
+    static REFUSED_SELECTION_LAYOUT: std::cell::Cell<Option<std::alloc::Layout>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn refuse_test_selection_allocation(layout: std::alloc::Layout) -> bool {
+    REFUSED_SELECTION_LAYOUT
+        .try_with(|refused| refused.get() == Some(layout) && refused.take().is_some())
+        .unwrap_or(false)
+}
+
+#[test]
+fn refused_selection_buffer_allocation_discards_only_the_current_selection() {
+    let mut commands = DtmfCommands::new(DtmfCommandMap::standard());
+    let ticket = commands.begin_selection().unwrap();
+    let digit = DigitEvent::Digit {
+        digit: '5',
+        now_ms: 10,
+    };
+    let layout = std::alloc::Layout::array::<HeldDigit>(256).unwrap();
+    REFUSED_SELECTION_LAYOUT.with(|refused| refused.set(Some(layout)));
+    let was_held = commands.hold_selection_input(digit, None);
+    assert!(
+        REFUSED_SELECTION_LAYOUT
+            .with(std::cell::Cell::take)
+            .is_none()
+    );
+    assert!(was_held);
+    assert!(commands.finish_selection(&ticket).is_none());
+    assert!(commands.feed(DigitEvent::Unkey { now_ms: 11 }).is_none());
+
+    let retry = commands.begin_selection().unwrap();
+    assert!(commands.hold_selection_input(digit, None));
+    let buffered = commands.finish_selection(&retry).unwrap();
+    assert_eq!(buffered.len(), 1);
+    assert_eq!(buffered[0].event(), digit);
+    assert!(buffered[0].regeneration.is_none());
+}
+
 fn macro_commands(stream: &str, protected: bool) -> DtmfCommands {
     let settings = crate::config::ResolvedDtmfMacroSettings {
         name: "test".into(),
@@ -48,13 +87,13 @@ fn dtmf_macro_runner_rechecks_source_grants_without_renewal() {
     let mut commands = macro_commands("*70#,*804#", true);
     feed_symbols(&mut commands, "*95");
     assert!(commands.advance_macro(1).is_none());
-    commands.admin_until_ms = 1000;
+    commands.admin_until_ms.store(1000, Ordering::Release);
     feed_symbols(&mut commands, "*95");
     let first = commands.advance_macro(1).unwrap();
-    assert_eq!(commands.admin_until_ms, 1000);
+    assert_eq!(commands.admin_until_ms.load(Ordering::Acquire), 1000);
     assert!(commands.macro_operation_current(&first, 999));
     assert!(!commands.macro_operation_current(&first, 1000));
-    let mut other = commands.for_source();
+    let mut other = commands.for_source(None);
     feed_symbols(&mut other, "*95");
     assert!(other.advance_macro(1).is_none());
     assert!(commands.advance_macro(2001).is_none());
@@ -67,10 +106,10 @@ fn dtmf_macro_runner_rechecks_source_grants_without_renewal() {
 #[test]
 fn dtmf_macro_runner_self_revoke_never_uses_a_stored_lock_credential() {
     let mut commands = macro_commands("*801#*804#", false);
-    commands.admin_until_ms = 1000;
+    commands.admin_until_ms.store(1000, Ordering::Release);
     feed_symbols(&mut commands, "*95");
     assert!(commands.advance_macro(1).is_none());
-    assert_eq!(commands.admin_until_ms, 0);
+    assert_eq!(commands.admin_until_ms.load(Ordering::Acquire), 0);
     assert!(commands.advance_macro(2).is_none());
 }
 
@@ -174,14 +213,14 @@ fn remote_dtmf_enforces_source_authorization_and_keeps_typed_payloads() {
     assert_eq!(query.command.action, LinkAction::RemoteBase);
     assert!(query.command.node.is_empty());
     assert!(feed_symbols(&mut commands, "*661#").is_empty());
-    commands.admin_until_ms = 1000;
+    commands.admin_until_ms.store(1000, Ordering::Release);
     let changed = feed_symbols(&mut commands, "*661#");
     let [DigitOutcome::Operation(changed)] = changed.as_slice() else {
         panic!("unlocked mode")
     };
     assert!(changed.admin_authorized);
     assert_eq!(changed.remote, Some(RemoteCommand::Mode(1)));
-    let mut peer = commands.for_source();
+    let mut peer = commands.for_source(None);
     assert!(feed_symbols(&mut peer, "*661#").is_empty());
     assert!(feed_symbols(&mut peer, "*651#").len() == 1);
     commands
@@ -329,7 +368,7 @@ fn pad_capture_waits_for_real_unkey() {
     feed_symbols(&mut commands, "*82ABC");
     commands.feed(DigitEvent::Lost);
     assert!(commands.feed(DigitEvent::Unkey { now_ms: 1 }).is_none());
-    let mut peer = commands.for_source();
+    let mut peer = commands.for_source(None);
     assert!(peer.feed(DigitEvent::Unkey { now_ms: 1 }).is_none());
     assert!(feed_symbols(&mut peer, "X").is_empty());
     assert!(feed_symbols(&mut peer, "*82").is_empty());
@@ -685,14 +724,14 @@ fn parrot_authorization_handles_disabled_timeout_and_deadline_boundaries() {
     assert!(enter(&mut commands, "*8001234#", 20).is_none());
     assert!(commands.consume_administrative_authorization(true, 119));
     assert!(!commands.consume_administrative_authorization(true, 120));
-    assert_eq!(commands.admin_until_ms, 0);
+    assert_eq!(commands.admin_until_ms.load(Ordering::Acquire), 0);
 
     commands.configure_admin(&unlock_hash, &lock_hash, 100);
     assert!(enter(&mut commands, "*8001234#", 30).is_none());
     commands.confirm_administrative_action(40);
-    assert_eq!(commands.admin_until_ms, 140);
+    assert_eq!(commands.admin_until_ms.load(Ordering::Acquire), 140);
     commands.confirm_administrative_action(140);
-    assert_eq!(commands.admin_until_ms, 140);
+    assert_eq!(commands.admin_until_ms.load(Ordering::Acquire), 140);
 }
 
 fn enter(commands: &mut DtmfCommands, input: &str, now_ms: u64) -> Option<DigitOperation> {

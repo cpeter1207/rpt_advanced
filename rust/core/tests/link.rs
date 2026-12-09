@@ -903,6 +903,16 @@ fn keyed_queries_reply_locally_and_relay_without_echoing_ingress_or_source() {
         hub.relay_key("200", &reply, false, 0, 0),
         vec![("400".into(), "K 400 300 1 0".into())]
     );
+    // A bridged station may use an alphanumeric wire name for a key query.
+    let named = Protocol::parse(b"K? * HUB-N 0 0").unwrap();
+    assert_eq!(
+        hub.relay_key("200", &named, false, 0, 3600),
+        vec![
+            ("200".into(), "K HUB-N 100 0 0".into()),
+            ("300".into(), "K? * HUB-N 0 0".into()),
+            ("400".into(), "K? * HUB-N 0 0".into()),
+        ]
+    );
     let reflected = Protocol::parse(b"K? * 100 0 0").unwrap();
     assert!(hub.relay_key("200", &reflected, true, 0, 0).is_empty());
 }

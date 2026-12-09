@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "include/rptadv_product.h"
 #include "../control-asterisk-adapter/include/rptadv_control_asterisk_adapter.h"
 #include "../file-adapter/include/rptadv_file_adapter.h"
@@ -8,4 +8,6 @@
 #include <rate_adjusting_pcm_ring3/rate_adjusting_pcm_ring3.h>
 #include <rptadv_samplerate_adapter/rptadv_samplerate_adapter.h>
 #include <rptadvradio/rptadvradio.h>
+#include <rptadv_gpio_adapter/rptadv_gpio_adapter.h>
+#include <rptadv_ffmpeg_adapter/rptadv_ffmpeg_adapter.h>
 #include <usbradioplus_product.h>

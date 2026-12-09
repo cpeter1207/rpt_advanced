@@ -20,6 +20,21 @@ fn message(_: &EventSpec, _: &CivilTime) -> Result<DispatchContent, SchedulerErr
 }
 
 #[test]
+fn occurrence_replacement_cancels_only_audio_that_has_not_begun() {
+    let pending = MessageOccurrence::default();
+    pending.cancel_pending();
+    assert!(pending.cancelled());
+    assert!(!pending.begin());
+    let playing = MessageOccurrence::default();
+    assert!(playing.begin());
+    playing.cancel_pending();
+    assert!(
+        !playing.cancelled(),
+        "new occurrences cannot cut off audible playback"
+    );
+}
+
+#[test]
 fn media_occurrences_keep_original_deadlines_through_replacement_and_reload() {
     let spec = EventSpec {
         trigger: "every 1 minute".parse().unwrap(),
@@ -40,7 +55,9 @@ fn media_occurrences_keep_original_deadlines_through_replacement_and_reload() {
         civil(0),
         "the older action reservation must settle first"
     );
-    assert!(obsolete.occurrence().unwrap().cancelled());
+    let obsolete_media = obsolete.occurrence().unwrap();
+    assert!(obsolete_media.cancelled());
+    assert!(!obsolete_media.begin());
     assert_eq!(obsolete.due_ms(), -50);
     assert!(scheduler.message_queued(&obsolete));
     assert!(scheduler.complete(&obsolete));

@@ -155,11 +155,46 @@ impl PeerIo {
     pub fn rate(&self) -> u32 {
         self.linear.rate()
     }
+    fn hangup_error(&self) -> Error {
+        let channel = self.channel.pointer.as_ptr();
+        let file = c"rust/asterisk/link/peer_io.rs".as_ptr();
+        let function = c"hangup_error".as_ptr();
+        let name = c"channel".as_ptr();
+        // SAFETY: This owner keeps the channel alive. The channel lock covers
+        // both Asterisk string fields while the IAX driver can update them.
+        unsafe {
+            if ffi::__ao2_lock(
+                channel.cast(),
+                ffi::AO2_LOCK_REQ_MUTEX,
+                file,
+                function,
+                0,
+                name,
+            ) != 0
+            {
+                return Error::Hangup;
+            }
+            // chan_iax2 records its own channel name when receiving a HANGUP.
+            // Transport timeouts leave the hangup source empty.
+            let source = ffi::ast_channel_hangupsource(channel);
+            let channel_name = ffi::ast_channel_name(channel);
+            let remote = !source.is_null()
+                && !channel_name.is_null()
+                && *source != 0
+                && CStr::from_ptr(source) == CStr::from_ptr(channel_name);
+            ffi::__ao2_unlock(channel.cast(), file, function, 0, name);
+            if remote {
+                Error::RemoteHangup
+            } else {
+                Error::Hangup
+            }
+        }
+    }
     /// Poll the channel without waiting so the shared peer owner can service peers fairly.
     pub fn ready(&mut self) -> Result<bool, Error> {
         // SAFETY: channel ownership is exclusive and retained throughout the wait.
         match unsafe { ffi::ast_waitfor(self.channel.pointer.as_ptr(), 0) } {
-            value if value < 0 => Err(Error::Hangup),
+            value if value < 0 => Err(self.hangup_error()),
             value => Ok(value > 0),
         }
     }
@@ -170,7 +205,8 @@ impl PeerIo {
         // SAFETY: this object is the channel's exclusive I/O owner.
         unsafe {
             let frame = Frame(
-                NonNull::new(ffi::ast_read(self.channel.pointer.as_ptr())).ok_or(Error::Hangup)?,
+                NonNull::new(ffi::ast_read(self.channel.pointer.as_ptr()))
+                    .ok_or_else(|| self.hangup_error())?,
             );
             let raw = frame.0.as_ref();
             match raw.frametype {
@@ -192,7 +228,7 @@ impl PeerIo {
                 ffi::AST_FRAME_CONTROL
                     if raw.subclass.integer == ffi::AST_CONTROL_HANGUP as i32 =>
                 {
-                    return Err(Error::Hangup);
+                    return Err(self.hangup_error());
                 }
                 ffi::AST_FRAME_VOICE => {
                     if raw.samples >= 0 && raw.datalen == 0 {
@@ -299,8 +335,9 @@ impl PeerIo {
         if audio.len() > self.output.len() {
             return Err(Error::InvalidFrame);
         }
+        let gain = pcm::peak_gain(audio);
         for (output, input) in self.output.iter_mut().zip(audio) {
-            *output = pcm::encode(*input);
+            *output = pcm::encode(*input * gain);
         }
         // SAFETY: ast_write borrows the frame and bounded samples for this call only.
         unsafe {

@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from export_rust_coverage import object_commands, reconcile
-from test_rust_product_surface import coverage
+from test_rust_product_surface import coverage, get_test_only_ranges
 
 
 def report(count, true_count=0, false_count=0):
@@ -67,6 +67,51 @@ class CoverageDecisionTests(unittest.TestCase):
             path.write_text(json.dumps(value), encoding="utf-8")
             coverage(path)
 
+    def test_cfg_function_generic_return_keeps_the_next_production_line_measured(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "mixed.rs"
+            source.write_text(
+                "fn before(x: bool) -> u8 { if x { 1 } else { 0 } }\n"
+                "#[cfg(test)]\n"
+                "pub(crate) fn helper(\n"
+                "    _arg: u8,\n"
+                ") -> Result<(), Error> {\n"
+                "    Ok(())\n"
+                "}\n"
+                "fn after() -> u8 { 1 }\n"
+                "struct Config {\n"
+                "    #[cfg(test)]\n"
+                "    trace: fn(u8, u8),\n"
+                "    live: bool,\n"
+                "}\n"
+                "enum Mode {\n"
+                "    #[cfg(test)]\n"
+                "    Fixture(u8, u8),\n"
+                "    Live,\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            name = str(source)
+            self.assertEqual(get_test_only_ranges(name), [(2, 7), (10, 11), (15, 16)])
+            value = report(1, 1, 1)
+            unit = value["data"][0]
+            unit["functions"][0]["filenames"] = [name]
+            measured = unit["files"][0]
+            measured["filename"] = name
+            measured["segments"].extend(
+                [
+                    [6, 1, 0, True, True, False],
+                    [8, 1, 1, True, True, False],
+                    [9, 1, 0, False, False, False],
+                ]
+            )
+            self.validate(value)
+            measured["segments"][-2][2] = 0
+            with self.assertRaisesRegex(
+                AssertionError, "production lines coverage below 100%"
+            ):
+                self.validate(value)
+
     def test_repeated_span_siblings_cannot_borrow_each_others_hits(self):
         value = decision_report(
             ((1, 1), (3, 1), [(1, 1), (1, 0)]),
@@ -103,7 +148,7 @@ class CoverageDecisionTests(unittest.TestCase):
     def test_partial_metadata_cannot_omit_a_reported_branch_span(self):
         value = decision_report(((1, 1), (3, 1), [(1, 1)]))
         value["data"][0]["files"][0]["branches"].append([2, 2, 2, 8, 1, 1, 0, 0, 4])
-        with self.assertRaisesRegex(ValueError, "function branch metadata"):
+        with self.assertRaisesRegex(ValueError, "1 file-only, 0 function-only"):
             self.validate(value)
 
     def test_another_same_run_object_can_supply_function_metadata(self):

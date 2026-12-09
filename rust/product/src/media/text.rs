@@ -160,7 +160,18 @@ pub struct TextExecutor {
     nodes: BTreeMap<String, Arc<AtomicUsize>>,
     node_count: usize,
 }
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_WORKER_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl TextExecutor {
+    #[cfg(test)]
+    pub(crate) fn refuse_next_worker_start() {
+        REFUSE_WORKER_START.set(true);
+    }
+
     /// Allocate checked admission storage before publishing a station generation.
     pub fn new(node_count: usize, preparer: NativeMediaPreparer) -> Result<Self, MediaError> {
         let mut executor = Self::prepare(node_count, preparer)?;
@@ -195,6 +206,10 @@ impl TextExecutor {
         }
         if !self.workers.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if REFUSE_WORKER_START.replace(false) {
+            return Err(MediaError::Io);
         }
         for index in 0..2 {
             let state = Arc::clone(&self.state);
@@ -413,9 +428,19 @@ impl TextReader {
             .expect("reserved text retirement slot");
     }
     /// Add available speech to this local-only bus; pending synthesis is not activity.
+    #[cfg(test)]
     pub fn render(&mut self, output: &mut [f32]) -> bool {
+        self.render_observed(output, None)
+    }
+
+    /// Add the rendered contribution to the observation scratch before the station combines it.
+    pub fn render_observed(
+        &mut self,
+        output: &mut [f32],
+        mut public_text: Option<&mut [f32]>,
+    ) -> bool {
         let mut active = false;
-        for sample in output {
+        for (offset, sample) in output.iter_mut().enumerate() {
             loop {
                 if self.current.is_none() {
                     self.current = self.ready.pop().ok();
@@ -438,6 +463,9 @@ impl TextReader {
                 match item.reader.render_sample() {
                     Ok(Some(value)) if item.delay == 0 => {
                         *sample += value;
+                        if let Some(text) = public_text.as_deref_mut() {
+                            text[offset] += value;
+                        }
                         active = true;
                         break;
                     }
@@ -541,9 +569,6 @@ fn produce(state: &State, job: &Job) -> Result<(), MediaError> {
     })?;
     let mut chunk = [0.0; 4096];
     let first = stream.read(&mut chunk, &cancelled)?;
-    if first == 0 {
-        return Err(MediaError::InvalidOutput);
-    }
     let rate = stream.sample_rate_hz();
     let (producer, ring) =
         InboundRing::open(rate, InboundPolicy::Media).map_err(|_| MediaError::Io)?;

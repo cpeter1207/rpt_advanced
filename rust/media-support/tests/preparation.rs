@@ -111,7 +111,7 @@ fn synthesizes_literal_text_with_speed_and_speech_only_gain() {
         (1000, "000.100000"),
         (333, "000.300300"),
     ] {
-        let model = directory.join(format!("{scale}.onnx"));
+        let model = directory.join(format!("{scale}.voice"));
         write_model_config(&model);
         let audio = adapter
             .prepare_speech(&SpeechRequest {
@@ -127,9 +127,128 @@ fn synthesizes_literal_text_with_speed_and_speech_only_gain() {
         assert!((audio.samples()[1102] - 0.0030517578).abs() < 0.000000001);
         remove_model_config(&model);
     }
+    let neural = directory.join("voice.part.onnx");
+    write_model_config(&neural);
+    let rewritten = adapter.prepare_speech(&SpeechRequest {
+        text: "Identifier; $(not a command)\n",
+        model: &neural,
+        speed_percent: 100,
+        level_db: 0,
+        cancellation: &Cancellation::default(),
+    });
+    remove_model_config(&neural);
+    assert!(
+        rewritten.is_err(),
+        "neural selector reached a non-neural helper"
+    );
+    let model = directory.join("001.000000.voice");
+    write_model_config(&model);
+    fs::write(
+        model.with_extension("voice.json"),
+        br#"{"audio":{"sample_rate":{"$serde_json::private::Number":"22050"}}}"#,
+    )
+    .unwrap();
+    let result = adapter.prepare_speech(&SpeechRequest {
+        text: "Identifier; $(not a command)\n",
+        model: &model,
+        speed_percent: 100,
+        level_db: -20,
+        cancellation: &Cancellation::default(),
+    });
+    remove_model_config(&model);
     fs::remove_file(program).unwrap();
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
     fs::remove_dir(directory).unwrap();
+    assert!(matches!(result, Err(MediaError::InvalidOutput)));
+}
+
+/// Both speech streams finish independently while their adapter owns one worker.
+#[test]
+#[cfg(all(speech_adapter, target_os = "linux"))]
+fn sequential_sherpa_streams_share_one_worker_until_adapter_drop() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    const CHILD_DIRECTORY: &str = "RPTADV_TEST_SHERPA_DIRECTORY";
+    if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
+        let directory = Path::new(&directory);
+        let adapter = MediaAdapter::new(Config {
+            piper: directory.join("unused-piper"),
+            process_timeout: Duration::from_secs(5),
+            child_reaper: None,
+        })
+        .unwrap();
+        for (text, expected) in [
+            ("first phrase", [-0.25, 0.125, 0.5]),
+            ("second phrase", [0.25, -0.125, -0.5]),
+        ] {
+            let audio = adapter
+                .prepare_speech(&SpeechRequest {
+                    text,
+                    model: &directory.join("voice.onnx"),
+                    speed_percent: 100,
+                    level_db: 0,
+                    cancellation: &Cancellation::default(),
+                })
+                .unwrap();
+            assert_eq!(audio.sample_rate_hz(), 16_000);
+            assert_eq!(audio.samples(), expected);
+        }
+
+        let pids = fs::read_to_string(directory.join("worker-pids")).unwrap();
+        let requests: Vec<_> = pids.lines().collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0], requests[1],
+            "each stream used a different worker"
+        );
+        let worker = Path::new("/proc").join(requests[0]);
+        assert!(worker.is_dir(), "worker should outlive both speech streams");
+        drop(adapter);
+        assert!(!worker.exists(), "adapter did not reap its worker");
+        return;
+    }
+
+    let directory =
+        std::env::temp_dir().join(format!("rptadv-sherpa-stream-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let program = directory.join("worker");
+    fs::write(directory.join("voice.onnx"), b"fixture model").unwrap();
+    fs::write(
+        &program,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, struct, sys
+root = pathlib.Path(__file__).parent
+for line in sys.stdin:
+    request = json.loads(line)
+    assert pathlib.Path(request["model"]) == root / "voice.onnx"
+    assert request["speed"] == 100
+    sign = {"first phrase": 1, "second phrase": -1}[request["text"]]
+    with (root / "worker-pids").open("a") as pids:
+        print(os.getpid(), file=pids)
+    reply = struct.pack("<IIffIfI", 16000, 2, -.25 * sign, .125 * sign, 1, .5 * sign, 0)
+    sys.stdout.buffer.write(reply)
+    sys.stdout.buffer.flush()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sequential_sherpa_streams_share_one_worker_until_adapter_drop",
+        ])
+        .env(CHILD_DIRECTORY, &directory)
+        .env("RPTADV_SHERPA_WORKER", &program)
+        .output()
+        .unwrap();
+    let worker_started = directory.join("worker-pids").is_file();
+    fs::remove_dir_all(directory).unwrap();
+    assert!(
+        output.status.success() && worker_started,
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 #[test]
@@ -238,7 +357,7 @@ fn failed_timed_out_and_cancelled_streams_are_reaped_without_files() {
             .success()
     );
     let marker = directory.join("child-pid");
-    let model = directory.join("002.000000.onnx");
+    let model = directory.join("002.000000.voice");
     write_model_config(&model);
     for (text, expected) in [
         ("fail", MediaError::ProcessFailed),

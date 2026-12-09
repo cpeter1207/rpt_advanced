@@ -23,30 +23,107 @@ fn finite_source_count_preserves_the_shared_ring_api_limit() {
 }
 
 #[test]
+fn incomplete_media_worker_start_can_be_retried_for_a_station() {
+    use super::text::tests::{SpeechFixture, preparer};
+    use rpt_advanced_core::runtime::NativeMediaPreparer as _;
+
+    let adapter = preparer(Arc::new(SpeechFixture::default()));
+    // Refuse the first setup worker after the cleanup workers already exist.
+    worker::Lifecycle::refuse_next_open_worker_start();
+    assert!(matches!(adapter.station("1000", 1), Err(MediaError::Io)));
+    assert!(adapter.lifecycle.lock().unwrap().is_none());
+
+    let mut station = adapter.station("1000", 1).unwrap();
+    station.start().unwrap();
+    let workers = Arc::clone(adapter.lifecycle.lock().unwrap().as_ref().unwrap());
+    let mut replacement = adapter.station("1001", 2).unwrap();
+    replacement.start().unwrap();
+    assert!(Arc::ptr_eq(
+        &workers,
+        adapter.lifecycle.lock().unwrap().as_ref().unwrap()
+    ));
+}
+
+#[test]
 fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
+    use crate::{
+        fixture::station::{LOCAL, prepare},
+        management::{Fault, speech_voices::probe},
+    };
+    use rpt_advanced_core::{config::resources::candidate::ResourceKind, media::SpeechSource};
+    use serde_json::json;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
+    static STEPS: AtomicUsize = AtomicUsize::new(0);
     static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    static WARM_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static WARM_BLOCKED: AtomicUsize = AtomicUsize::new(0);
+    static WARM_CANCELLED: AtomicUsize = AtomicUsize::new(0);
+    struct Stream {
+        rate: u32,
+        position: usize,
+        emits_pcm: bool,
+        warm_attempt: usize,
+    }
     unsafe extern "C" fn open(
         _: *const c_void,
         request: *const ffi::rptadv_media_speech_request,
         _: *const ffi::rptadv_media_cancellation,
-        stream: *mut ffi::rptadv_media_stream,
+        stream: *mut *mut c_void,
     ) -> i32 {
         let request = unsafe { &*request };
-        assert_eq!(
-            unsafe { CStr::from_ptr(request.text) },
-            c"literal ${time}; $(not a command)"
-        );
-        assert_eq!((request.speed_percent, request.level_db), (100, -6));
+        let model = unsafe { CStr::from_ptr(request.model) }.to_bytes();
+        let text = unsafe { CStr::from_ptr(request.text) };
+        let warm_attempt = if model == b"scheduler.onnx" {
+            assert!(matches!(
+                text.to_bytes(),
+                b"tick" | b"expiry" | b"successor" | b"reselected"
+            ));
+            assert_eq!(request.level_db, 0);
+            WARM_ATTEMPTS.fetch_add(1, Ordering::AcqRel) + 1
+        } else if model == b"static-scheduler.onnx" {
+            if text == c"Static notice." {
+                WARM_ATTEMPTS.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                0
+            }
+        } else if model.starts_with(b"probe-") {
+            assert_eq!(text, c"Test.");
+            assert_eq!(request.level_db, 0);
+            0
+        } else if model == b"mixed-rate.onnx" {
+            assert!(matches!(
+                text.to_bytes(),
+                b"Station ready." | b"Coverage clear."
+            ));
+            assert_eq!(request.level_db, 0);
+            0
+        } else {
+            assert_eq!(text, c"literal ${time}; $(not a command)");
+            assert!(matches!(request.level_db, -6 | 0));
+            0
+        };
+        assert_eq!(request.speed_percent, 100);
+        if model == b"probe-rejected.onnx" {
+            return -4;
+        }
+        let rate = match (model, text.to_bytes()) {
+            (b"invalid.onnx" | b"probe-invalid-rate.onnx", _) => 0,
+            (b"mixed-rate.onnx", b"Coverage clear.") => 16_000,
+            _ => 22_050,
+        };
         unsafe {
-            *stream = ffi::rptadv_media_stream {
-                handle: Box::into_raw(Box::new(0usize)).cast(),
-                sample_rate_hz: if CStr::from_ptr(request.model) == c"invalid.onnx" {
-                    0
-                } else {
-                    22050
-                },
-            };
+            *stream = Box::into_raw(Box::new(Stream {
+                rate,
+                position: 0,
+                emits_pcm: model != b"probe-empty.onnx",
+                warm_attempt,
+            }))
+            .cast();
         }
         0
     }
@@ -55,24 +132,48 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         cancel: *const ffi::rptadv_media_cancellation,
         out: *mut f32,
         _: usize,
-        count: *mut usize,
+        event: *mut ffi::rptadv_media_step,
     ) -> i32 {
         let cancel = unsafe { &*cancel };
         if unsafe { cancel.is_cancelled.unwrap()(cancel.context) } != 0 {
             return -6;
         }
-        let position = unsafe { &mut *handle.cast::<usize>() };
-        unsafe {
-            *count = usize::from(*position == 0);
-            if *position == 0 {
-                *out = 0.25;
+        STEPS.fetch_add(1, Ordering::Relaxed);
+        let stream = unsafe { &mut *handle.cast::<Stream>() };
+        if stream.position == 1 && matches!(stream.warm_attempt, 1 | 3 | 5..=8) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            WARM_BLOCKED.store(stream.warm_attempt, Ordering::Release);
+            while unsafe { cancel.is_cancelled.unwrap()(cancel.context) } == 0 {
+                if Instant::now() >= deadline {
+                    return -4;
+                }
+                thread::sleep(Duration::from_millis(1));
             }
+            WARM_CANCELLED.store(stream.warm_attempt, Ordering::Release);
+            return if stream.warm_attempt == 8 { -4 } else { -6 };
         }
-        *position += 1;
+        let (kind, sample_rate_hz, samples) = match stream.position {
+            0 => (1, stream.rate, 0),
+            1 if stream.emits_pcm => {
+                unsafe {
+                    *out = 0.25;
+                }
+                (2, 0, 1)
+            }
+            _ => (3, 0, 0),
+        };
+        unsafe {
+            *event = ffi::rptadv_media_step {
+                kind,
+                sample_rate_hz,
+                samples,
+            };
+        }
+        stream.position += 1;
         0
     }
     unsafe extern "C" fn close(handle: *mut c_void) {
-        drop(unsafe { Box::from_raw(handle.cast::<usize>()) });
+        drop(unsafe { Box::from_raw(handle.cast::<Stream>()) });
         CLOSED.fetch_add(1, Ordering::Relaxed);
     }
     unsafe extern "C" fn destroy(_: *mut c_void) {
@@ -81,23 +182,40 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     let mut preparer =
         NativeMediaPreparer::new(Path::new("unused"), Path::new("unused"), 30000).unwrap();
     preparer.speech = Arc::new(Context {
+        pcm: Default::default(),
         handle: NonNull::new(std::ptr::dangling_mut::<c_void>()).unwrap(),
         destroy,
-        read_stream: read,
+        step_stream: read,
         close_stream: close,
         open_file: None,
         open_speech: Some(open),
     });
-    let token = Cancellation::default();
+    let warm = SpeechSource {
+        text: "literal ${time}; $(not a command)".into(),
+        model: "voice.onnx".into(),
+        speed_percent: 100,
+        level_db: -6,
+    };
+    let checks = AtomicUsize::new(0);
     assert_eq!(
-        finite::read_stream(
-            &preparer.speech,
-            ptr::null_mut(),
-            &mut [],
-            &raw_cancellation(&token)
-        ),
-        Err(MediaError::InvalidRequest)
+        preparer.warm_speech(&warm, &|| checks.fetch_add(1, Ordering::Relaxed) >= 2),
+        Err(MediaError::Cancelled)
     );
+    assert_eq!(preparer.warm_speech(&warm, &|| false), Ok(()));
+    assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+    let mut quieter = warm.clone();
+    quieter.level_db = -12;
+    let cached = preparer
+        .speech
+        .render_speech(&quieter, None, 0, &|| false)
+        .unwrap();
+    assert!((cached.samples()[0] - 0.25 * 10_f32.powf(-0.6)).abs() < 1e-6);
+    assert_eq!(
+        CLOSED.load(Ordering::Relaxed),
+        2,
+        "playback reuses unscaled prewarmed PCM"
+    );
+    let token = Cancellation::default();
     assert!(matches!(
         preparer.open_speech_stream(&SpeechRequest {
             text: "literal ${time}; $(not a command)",
@@ -108,6 +226,180 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         }),
         Err(MediaError::InvalidOutput)
     ));
+    for (model, expected, closes) in [
+        ("probe-ready.onnx", Ok(()), 1),
+        ("probe-empty.onnx", Err(Fault::Invalid), 1),
+        ("probe-invalid-rate.onnx", Err(Fault::Invalid), 1),
+        ("probe-rejected.onnx", Err(Fault::Invalid), 0),
+    ] {
+        let before = CLOSED.load(Ordering::Relaxed);
+        assert_eq!(
+            probe(&preparer, Path::new(model), &|| false),
+            expected,
+            "{model}"
+        );
+        assert_eq!(CLOSED.load(Ordering::Relaxed) - before, closes, "{model}");
+    }
+    let model = Path::new("probe-ready.onnx");
+    let before = CLOSED.load(Ordering::Relaxed);
+    assert_eq!(probe(&preparer, model, &|| true), Err(Fault::Unavailable));
+    assert_eq!(CLOSED.load(Ordering::Relaxed), before);
+    let checks = AtomicUsize::new(0);
+    assert_eq!(
+        probe(&preparer, model, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 2
+        }),
+        Err(Fault::Invalid)
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 3);
+    assert_eq!(CLOSED.load(Ordering::Relaxed), before + 1);
+
+    let scheduler = prewarm::Prewarm::start(preparer.clone()).unwrap();
+    let source = |text| SpeechSource {
+        text: format!("\u{2067}{text}\u{2069}"),
+        model: "scheduler.onnx".into(),
+        speed_percent: 100,
+        level_db: 0,
+    };
+    let voice = speech_disk::DiskCache::voice_key(Path::new("scheduler.onnx"));
+    let cached = |text, window, now| {
+        let key = speech::Key::new(voice, 100, text, Some(window));
+        preparer.speech.pcm.lookup(key, now).is_some()
+    };
+    let until = |description: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{description}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    preparer.expire_speech(10);
+    scheduler.schedule(vec![(source("tick"), (0, 60))]);
+    until(
+        "scheduler did not begin warming the first clock clip",
+        &|| WARM_BLOCKED.load(Ordering::Acquire) == 1,
+    );
+    let foreground = preparer.activity.begin();
+    until(
+        "foreground activity did not cancel speculative speech",
+        &|| WARM_CANCELLED.load(Ordering::Acquire) == 1,
+    );
+    assert!(!cached("tick", (0, 60), 10));
+    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 1);
+    drop(foreground);
+    until(
+        "valid clock clip was not retried after foreground audio",
+        &|| cached("tick", (0, 60), 10),
+    );
+
+    preparer.expire_speech(60);
+    assert!(!cached("tick", (0, 60), 60));
+    assert!(!cached("tick", (0, 60), 10));
+    scheduler.schedule(vec![(source("expiry"), (60, 120))]);
+    until("scheduler did not begin the next clock clip", &|| {
+        WARM_BLOCKED.load(Ordering::Acquire) == 3
+    });
+    preparer.expire_speech(120);
+    until("invalid clock clip was not cancelled at expiry", &|| {
+        WARM_CANCELLED.load(Ordering::Acquire) == 3
+    });
+    assert!(!cached("expiry", (60, 120), 120));
+    assert!(!cached("expiry", (60, 120), 119));
+    scheduler.schedule(vec![(source("successor"), (120, 180))]);
+    until(
+        "scheduler did not advance past the expired clock clip",
+        &|| cached("successor", (120, 180), 120),
+    );
+    let replacement = crate::fixture::station::prepare(&[], &[]);
+    scheduler.schedule(vec![(source("reselected"), (120, 180))]);
+    until("clock clip did not start before reselecting", &|| {
+        WARM_BLOCKED.load(Ordering::Acquire) == 5
+    });
+    scheduler.select(Arc::clone(replacement.runtime()));
+    until(
+        "current clock clip was not retried after reselecting",
+        &|| WARM_BLOCKED.load(Ordering::Acquire) == 6,
+    );
+    assert_eq!(WARM_CANCELLED.load(Ordering::Acquire), 5);
+
+    scheduler.request_stop();
+    until("speech warm worker did not stop", &|| {
+        scheduler.is_finished()
+    });
+    drop(scheduler);
+    assert_eq!(WARM_CANCELLED.load(Ordering::Acquire), 6);
+    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 6);
+    assert!(!cached("reselected", (120, 180), 120));
+
+    let scheduler = prewarm::Prewarm::start(preparer.clone()).unwrap();
+    let configuration = prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"static-scheduler.onnx"}}),
+            ),
+            (
+                LOCAL,
+                ResourceKind::Identifier,
+                "id",
+                json!({
+                    "speech":{"text":"Static notice.","model":"static-scheduler.onnx"},
+                    "morse":{"text":"ID"}
+                }),
+            ),
+        ],
+    );
+    let model = Path::new("static-scheduler.onnx");
+    assert!(configuration.runtime().speech_prewarm().iter().any(|clip| {
+        clip.model == model && clip.speed_percent == 100 && clip.text == "Static notice."
+    }));
+    let voice = speech_disk::DiskCache::voice_key(model);
+    let key = speech::Key::new(voice, 100, "Static notice.", None);
+    scheduler.select(Arc::clone(configuration.runtime()));
+    for attempt in [7, 8] {
+        until("static identifier synthesis did not start", &|| {
+            WARM_BLOCKED.load(Ordering::Acquire) == attempt
+        });
+        let foreground = preparer.activity.begin();
+        until(
+            "foreground audio did not interrupt static synthesis",
+            &|| WARM_CANCELLED.load(Ordering::Acquire) == attempt,
+        );
+        assert!(preparer.speech.pcm.lookup(key, 120).is_none());
+        drop(foreground);
+    }
+    until("interrupted static identifier was not retried", &|| {
+        preparer.speech.pcm.lookup(key, 120).is_some()
+    });
+    assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 9);
+    drop(scheduler);
+
+    let render = |text: &str| {
+        let source = SpeechSource {
+            text: text.into(),
+            model: "mixed-rate.onnx".into(),
+            speed_percent: 100,
+            level_db: 0,
+        };
+        preparer.speech.render_speech(&source, None, 0, &|| false)
+    };
+    let before = CLOSED.load(Ordering::Relaxed);
+    assert!(matches!(
+        render("Station ready. Coverage clear."),
+        Err(MediaError::InvalidOutput)
+    ));
+    assert_eq!(CLOSED.load(Ordering::Relaxed) - before, 2);
+    for (text, rate) in [("Station ready.", 22_050), ("Coverage clear.", 16_000)] {
+        let clip = render(text).unwrap();
+        assert_eq!(clip.sample_rate_hz(), rate);
+        assert_eq!(clip.samples(), &[0.25]);
+    }
+    assert_eq!(CLOSED.load(Ordering::Relaxed) - before, 2);
+
+    let before = CLOSED.load(Ordering::Relaxed);
     let mut stream = preparer
         .open_speech_stream(&SpeechRequest {
             text: "literal ${time}; $(not a command)",
@@ -121,20 +413,27 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     assert_eq!(DESTROYED.load(Ordering::Relaxed), 0);
     assert_eq!(stream.sample_rate_hz(), 22050);
     let mut block = [0.0; 8];
+    assert_eq!(
+        stream.read(&mut [], &|| false),
+        Err(MediaError::InvalidRequest)
+    );
     assert_eq!(stream.read(&mut block, &|| false), Ok(1));
     assert_eq!(block[0], 0.25);
     assert_eq!(stream.read(&mut block, &|| false), Ok(0));
+    let steps = STEPS.load(Ordering::Relaxed);
+    assert_eq!(stream.read(&mut block, &|| false), Ok(0));
+    assert_eq!(STEPS.load(Ordering::Relaxed), steps);
     assert_eq!(
         stream.read(&mut block, &|| true),
         Err(MediaError::Cancelled)
     );
     drop(stream);
-    assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+    assert_eq!(CLOSED.load(Ordering::Relaxed), before + 1);
     assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
 }
 
 impl NativeMediaPreparer {
-    pub(super) fn new(ffmpeg: &Path, piper: &Path, timeout_ms: u32) -> Result<Self, MediaError> {
+    pub(crate) fn new(ffmpeg: &Path, piper: &Path, timeout_ms: u32) -> Result<Self, MediaError> {
         // SAFETY: the linked descriptor has a process-lifetime readable ABI prefix.
         unsafe {
             Self::from_descriptors(
@@ -143,21 +442,43 @@ impl NativeMediaPreparer {
                 ffmpeg,
                 piper,
                 timeout_ms,
-                (ast_replace_sigchld, ast_unreplace_sigchld),
+                (no_reaper, no_reaper),
             )
         }
     }
 }
 
-static ACQUIRED: AtomicUsize = AtomicUsize::new(0);
-static RELEASED: AtomicUsize = AtomicUsize::new(0);
-#[unsafe(no_mangle)]
-extern "C" fn ast_replace_sigchld() {
-    ACQUIRED.fetch_add(1, Ordering::Relaxed);
-}
-#[unsafe(no_mangle)]
-extern "C" fn ast_unreplace_sigchld() {
-    RELEASED.fetch_add(1, Ordering::Relaxed);
+extern "C" fn no_reaper() {}
+
+#[test]
+fn offline_media_resampling_preserves_peaks_without_clipping() {
+    let token = Cancellation::default();
+    let samples: Vec<_> = (0..4096)
+        .map(|i| if i % 16 < 8 { 0.9375 } else { -0.9375 })
+        .collect();
+    let quiet: Vec<_> = samples.iter().map(|sample| sample / 4.0).collect();
+    for rate in [22_050, 44_100] {
+        let actual = native(rate, &samples, &token).unwrap();
+        let reference = native(rate, &quiet, &token).unwrap();
+        let mut expected: Vec<_> = reference
+            .samples()
+            .iter()
+            .map(|sample| sample * 4.0)
+            .collect();
+        assert!(expected.iter().any(|sample| sample.abs() > 1.0));
+        let mut peak = rpt_advanced_core::audio::PeakGuard::new(48_000);
+        for block in expected.chunks_mut(960) {
+            peak.apply(block);
+        }
+        assert_eq!(actual.samples().len(), expected.len());
+        for (sample, expected) in actual.samples().iter().zip(expected) {
+            assert!(sample.abs() <= 1.0);
+            assert!(
+                (sample - expected).abs() < 1e-5,
+                "waveform changed at {rate} Hz"
+            );
+        }
+    }
 }
 
 #[test]
@@ -198,7 +519,7 @@ fn incompatible_media_tables_are_rejected_before_context_creation() {
             path,
             path,
             1,
-            (ast_replace_sigchld, ast_unreplace_sigchld),
+            (no_reaper, no_reaper),
         )
     };
     let prefix = [8_u32, ffi::RPTADV_MEDIA_ABI_VERSION];
@@ -216,7 +537,7 @@ fn incompatible_media_tables_are_rejected_before_context_creation() {
     invalid[2].create = None;
     invalid[3].destroy = None;
     invalid[4].open_file = None;
-    invalid[5].read_stream = None;
+    invalid[5].step_stream = None;
     invalid[6].close_stream = None;
     invalid[7].struct_size = 8;
     for table in invalid {
@@ -231,7 +552,7 @@ fn incompatible_media_tables_are_rejected_before_context_creation() {
     invalid[2].create = None;
     invalid[3].destroy = None;
     invalid[4].open_speech = None;
-    invalid[5].read_stream = None;
+    invalid[5].step_stream = None;
     invalid[6].close_stream = None;
     invalid[7].struct_size = 8;
     for table in invalid {
@@ -316,7 +637,7 @@ fn second_provider_creation_failure_destroys_only_the_first_owned_context() {
                 Path::new("file-only"),
                 Path::new("speech-only"),
                 1,
-                (ast_replace_sigchld, ast_unreplace_sigchld),
+                (no_reaper, no_reaper),
             )
         },
         Err(MediaError::Io)
@@ -435,6 +756,40 @@ fn finite_conversion_rejects_broken_ring_contracts_and_bounded_storage_failure()
 }
 
 #[test]
+fn cancelling_after_the_first_native_push_stops_finite_conversion() {
+    thread_local! {
+        static TOKEN: Cancellation = Cancellation::default();
+    }
+    unsafe extern "C" fn push(
+        ring: *mut ffi::rpcr3_ring,
+        samples: *const f32,
+        frames: u64,
+        accepted: *mut u64,
+    ) -> i32 {
+        // SAFETY: forward the unchanged arguments to the released ring that owns this handle.
+        let code = unsafe {
+            ((*ffi::rpcr3_descriptor()).ring_producer_push.unwrap())(
+                ring, samples, frames, accepted,
+            )
+        };
+        PUSH_CALLS.set(PUSH_CALLS.get() + 1);
+        TOKEN.with(Cancellation::cancel);
+        code
+    }
+
+    // SAFETY: the linked descriptor is immutable and the copied callback table
+    // lives through the synchronous conversion.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_producer_push = Some(push);
+    PUSH_CALLS.set(0);
+    // SAFETY: the local descriptor and its released ring callbacks are live for this call.
+    let result =
+        TOKEN.with(|token| unsafe { native_with_descriptor(22_050, &[0.25; 1024], token, &api) });
+    assert_eq!(result, Err(MediaError::Cancelled));
+    assert_eq!(PUSH_CALLS.get(), 1);
+}
+
+#[test]
 fn finite_conversion_rejects_delay_and_context_refill_failures() {
     let token = Cancellation::default();
     let convert = |api| unsafe { native_with_descriptor(48000, &[0.5], &token, api) };
@@ -486,6 +841,126 @@ fn invalid_file_and_speech_strings_fail_before_provider_dispatch() {
 }
 
 #[test]
+fn stream_preserves_provider_clock_and_rejects_invalid_sample_events() {
+    use ffi::{
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_EOF as EOF,
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_FORMAT_READY as FORMAT,
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_PENDING as PENDING,
+        rptadv_media_step_kind_RPTADV_MEDIA_STEP_SAMPLES as SAMPLES,
+    };
+    type Events = std::vec::IntoIter<ffi::rptadv_media_step>;
+    unsafe extern "C" fn step(
+        stream: *mut c_void,
+        _: *const ffi::rptadv_media_cancellation,
+        output: *mut f32,
+        _: usize,
+        event: *mut ffi::rptadv_media_step,
+    ) -> i32 {
+        // SAFETY: the stream borrows this fixture's live iterator and writable output.
+        let next = unsafe { (&mut *stream.cast::<Events>()).next() }.unwrap();
+        unsafe {
+            if next.kind == SAMPLES && next.samples != 0 {
+                *output = 0.5;
+            }
+            *event = next;
+        }
+        0
+    }
+    unsafe extern "C" fn no_op(_: *mut c_void) {}
+    let context = Arc::new(Context {
+        pcm: Default::default(),
+        handle: NonNull::dangling(),
+        destroy: no_op,
+        step_stream: step,
+        close_stream: no_op,
+        open_file: None,
+        open_speech: None,
+    });
+    let cancellation = Cancellation::default();
+    let control = raw_cancellation(&cancellation);
+    let pending = || ffi::rptadv_media_step {
+        kind: PENDING,
+        sample_rate_hz: 0,
+        samples: 0,
+    };
+    let mut block = [0.0];
+    for (kind, samples) in [(SAMPLES, 1), (EOF, 0)] {
+        let mut events = vec![
+            pending(),
+            ffi::rptadv_media_step {
+                kind,
+                sample_rate_hz: 0,
+                samples,
+            },
+        ]
+        .into_iter();
+        let mut stream = context
+            .open(|out| {
+                // SAFETY: the stream uses this live iterator only in this block.
+                unsafe { *out = std::ptr::from_mut(&mut events).cast() };
+                0
+            })
+            .unwrap();
+
+        assert_eq!(
+            stream.await_format(&control),
+            Err(MediaError::InvalidOutput)
+        );
+        assert!(stream.rate.is_none());
+        assert!(!stream.has_pcm);
+    }
+
+    for (kind, sample_rate_hz, samples) in [
+        (SAMPLES, 0, 1),
+        (SAMPLES, 24_000, 1),
+        (SAMPLES, 0, 0),
+        (FORMAT, 48_000, 0),
+    ] {
+        let mut events = vec![
+            pending(),
+            ffi::rptadv_media_step {
+                kind: FORMAT,
+                sample_rate_hz: 48_000,
+                samples: 0,
+            },
+            pending(),
+            ffi::rptadv_media_step {
+                kind,
+                sample_rate_hz,
+                samples,
+            },
+            pending(),
+            ffi::rptadv_media_step {
+                kind: EOF,
+                sample_rate_hz: 0,
+                samples: 0,
+            },
+        ]
+        .into_iter();
+        let mut stream = context
+            .open(|out| {
+                // SAFETY: the output slot and event iterator outlive the open call.
+                unsafe { *out = std::ptr::from_mut(&mut events).cast() };
+                0
+            })
+            .unwrap();
+        stream.await_format(&control).unwrap();
+        assert_eq!(stream.rate, Some(48_000));
+        if (kind, sample_rate_hz, samples) == (SAMPLES, 0, 1) {
+            assert_eq!(stream.blocking_read(&mut block, &control), Ok(1));
+            assert_eq!(block, [0.5]);
+            assert_eq!(stream.blocking_read(&mut block, &control), Ok(0));
+            assert_eq!(stream.blocking_read(&mut block, &control), Ok(0));
+        } else {
+            assert_eq!(
+                stream.blocking_read(&mut block, &control),
+                Err(MediaError::InvalidOutput)
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
     static RELEASES: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn close(handle: *mut c_void) {
@@ -497,9 +972,15 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
         _: *const ffi::rptadv_media_cancellation,
         _: *mut f32,
         _: usize,
-        count: *mut usize,
+        event: *mut ffi::rptadv_media_step,
     ) -> i32 {
-        unsafe { *count = 0 };
+        unsafe {
+            *event = ffi::rptadv_media_step {
+                kind: 3,
+                sample_rate_hz: 0,
+                samples: 0,
+            }
+        };
         0
     }
     unsafe extern "C" fn bad_count(
@@ -507,9 +988,15 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
         _: *const ffi::rptadv_media_cancellation,
         _: *mut f32,
         capacity: usize,
-        count: *mut usize,
+        event: *mut ffi::rptadv_media_step,
     ) -> i32 {
-        unsafe { *count = capacity + 1 };
+        unsafe {
+            *event = ffi::rptadv_media_step {
+                kind: 2,
+                sample_rate_hz: 0,
+                samples: capacity + 1,
+            }
+        };
         0
     }
     unsafe extern "C" fn failed_read(
@@ -517,19 +1004,20 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
         _: *const ffi::rptadv_media_cancellation,
         _: *mut f32,
         _: usize,
-        _: *mut usize,
+        _: *mut ffi::rptadv_media_step,
     ) -> i32 {
         -4
     }
     unsafe extern "C" fn destroy(_: *mut c_void) {}
-    let context = Context {
+    let mut context = Arc::new(Context {
+        pcm: Default::default(),
         handle: NonNull::new(std::ptr::dangling_mut::<c_void>()).unwrap(),
         destroy,
-        read_stream: eof,
+        step_stream: eof,
         close_stream: close,
         open_file: None,
         open_speech: None,
-    };
+    });
     let token = Cancellation::default();
     for (code, expected) in [
         (-1, MediaError::InvalidRequest),
@@ -545,8 +1033,7 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
         assert_eq!(
             context.collect_stream(&token, |output| {
                 unsafe {
-                    (*output).handle = std::ptr::dangling_mut::<c_void>();
-                    (*output).sample_rate_hz = 48000;
+                    *output = std::ptr::dangling_mut::<c_void>();
                 }
                 code
             }),
@@ -561,7 +1048,7 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
     assert_eq!(
         context.collect_stream(&token, |output| {
             unsafe {
-                (*output).handle = std::ptr::dangling_mut::<c_void>();
+                *output = std::ptr::dangling_mut::<c_void>();
             }
             0
         }),
@@ -571,22 +1058,17 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
     assert_eq!(
         context.collect_stream(&token, |output| {
             unsafe {
-                (*output).handle = std::ptr::dangling_mut::<c_void>();
-                (*output).sample_rate_hz = 48000;
+                *output = std::ptr::dangling_mut::<c_void>();
             }
             0
         }),
         Err(MediaError::InvalidOutput)
     );
-    let bad_context = Context {
-        read_stream: bad_count,
-        ..context
-    };
+    Arc::get_mut(&mut context).unwrap().step_stream = bad_count;
     assert_eq!(
-        bad_context.collect_stream(&token, |output| {
+        context.collect_stream(&token, |output| {
             unsafe {
-                (*output).handle = std::ptr::dangling_mut::<c_void>();
-                (*output).sample_rate_hz = 48000;
+                *output = std::ptr::dangling_mut::<c_void>();
             }
             0
         }),
@@ -604,15 +1086,11 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
         );
     }
     assert_eq!(RELEASES.load(Ordering::Relaxed), 12);
-    let failed_context = Context {
-        read_stream: failed_read,
-        ..bad_context
-    };
+    Arc::get_mut(&mut context).unwrap().step_stream = failed_read;
     assert_eq!(
-        failed_context.collect_stream(&token, |output| {
+        context.collect_stream(&token, |output| {
             unsafe {
-                (*output).handle = std::ptr::dangling_mut::<c_void>();
-                (*output).sample_rate_hz = 48000;
+                *output = std::ptr::dangling_mut::<c_void>();
             }
             0
         }),
@@ -623,6 +1101,15 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
 
 #[test]
 fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
+    static ACQUIRED: AtomicUsize = AtomicUsize::new(0);
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn acquire_reaper() {
+        ACQUIRED.fetch_add(1, Ordering::Relaxed);
+    }
+    extern "C" fn release_reaper() {
+        RELEASED.fetch_add(1, Ordering::Relaxed);
+    }
+
     let directory =
         std::env::temp_dir().join(format!("rptadv-native-media-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
@@ -632,8 +1119,18 @@ fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
         wave.extend_from_slice(&1000_i16.to_le_bytes());
     }
     fs::write(&path, wave).unwrap();
-    let adapter =
-        NativeMediaPreparer::new(Path::new("ffmpeg"), Path::new("missing-piper"), 30000).unwrap();
+    // SAFETY: the linked descriptors and these callbacks outlive the adapter.
+    let adapter = unsafe {
+        NativeMediaPreparer::from_descriptors(
+            rptadv_file_adapter_descriptor().cast(),
+            rptadv_speech_adapter_descriptor().cast(),
+            Path::new("ffmpeg"),
+            Path::new("missing-piper"),
+            30000,
+            (acquire_reaper, release_reaper),
+        )
+    }
+    .unwrap();
     let token = Cancellation::default();
     let audio = adapter
         .file(&FileRequest {
@@ -669,4 +1166,443 @@ fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
     fs::remove_file(path).unwrap();
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
     fs::remove_dir(directory).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+const WAVE: &str = "UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=";
+
+#[test]
+#[cfg(target_os = "linux")]
+fn uploaded_sound_can_retry_after_process_descriptor_exhaustion() {
+    use rpt_advanced_core::media::UploadedSound;
+
+    const CHILD: &str = "RPTADV_TEST_UPLOAD_FD_LIMIT";
+    const CASE: &str = "media::tests::uploaded_sound_can_retry_after_process_descriptor_exhaustion";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let upload = UploadedSound::from_base64(WAVE).unwrap();
+    let mut original = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the isolated child owns its descriptor limits and a valid rlimit value.
+    let reported = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) };
+    assert_eq!(reported, 0);
+    let limited = libc::rlimit {
+        rlim_cur: 0,
+        ..original
+    };
+    // SAFETY: change only the child's soft limit, then restore it before assertions.
+    let applied = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) };
+    assert_eq!(applied, 0);
+    let result = super::upload::with_path(&upload, |_| Ok(()));
+    // SAFETY: the original soft limit still fits within the unchanged hard limit.
+    let restored = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) };
+    assert_eq!(restored, 0);
+    assert_eq!(result, Err(MediaError::Io));
+    let uploaded =
+        super::upload::with_path(&upload, |path| fs::read(path).map_err(|_| MediaError::Io));
+    assert_eq!(uploaded.unwrap(), upload.bytes());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
+    use crate::fixture::station::{SITE, prepare};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use rpt_advanced_core::{
+        audio::PcmRead,
+        config::resources::candidate::ResourceKind,
+        media::{MediaSource, UploadedSound},
+        runtime::{NativeMediaPreparer as _, RuntimeError},
+    };
+    use serde_json::json;
+    let open = |decoder: &Path| {
+        // SAFETY: the linked descriptors and this test's reaper code outlive the adapter.
+        unsafe {
+            NativeMediaPreparer::from_descriptors(
+                rptadv_file_adapter_descriptor().cast(),
+                rptadv_speech_adapter_descriptor().cast(),
+                decoder,
+                Path::new("missing-piper"),
+                30_000,
+                (no_reaper, no_reaper),
+            )
+        }
+        .unwrap()
+    };
+    let adapter = open(Path::new("ffmpeg"));
+    let upload = UploadedSound::from_base64(WAVE).unwrap();
+    let configuration = |name| {
+        prepare(
+            &[],
+            &[(
+                SITE,
+                ResourceKind::Announcement,
+                "native-clip",
+                json!({"name": name, "file_contents": WAVE}),
+            )],
+        )
+    };
+    let accepted = configuration("Accepted clip");
+    let renamed = configuration("Renamed clip");
+    adapter
+        .validate_message_uploads(accepted.runtime(), None)
+        .unwrap();
+
+    // A misconfigured decoder is reported when a new selection needs its
+    // bytes checked. The already validated audio survives metadata-only edits.
+    let unavailable = open(Path::new("/dev/null/ffmpeg"));
+    assert_eq!(
+        unavailable.validate_uploaded_sound(&upload),
+        Err(MediaError::Io)
+    );
+    assert_eq!(
+        unavailable.validate_message_uploads(renamed.runtime(), None),
+        Err(RuntimeError::Preparation)
+    );
+    unavailable
+        .validate_message_uploads(renamed.runtime(), Some(accepted.runtime()))
+        .unwrap();
+    adapter
+        .validate_message_uploads(renamed.runtime(), None)
+        .unwrap();
+    let corrupt = UploadedSound::from_base64("ZkxhQ2ludmFsaWQgYXVkaW8=").unwrap();
+    assert!(adapter.validate_uploaded_sound(&corrupt).is_err());
+    // The encoded FLAC fits the upload limit. Admission counts the decoded source samples.
+    for (count, expected) in [(960_000, Ok(())), (960_001, Err(MediaError::InvalidOutput))] {
+        let encoded = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=8000:cl=mono",
+            ])
+            .arg("-af")
+            .arg(format!("atrim=end_sample={count}"))
+            .args(["-c:a", "flac", "-f", "flac", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(encoded.status.success(), "failed to encode {count} samples");
+        let bounded = UploadedSound::from_base64(&STANDARD.encode(encoded.stdout)).unwrap();
+        assert_eq!(
+            adapter.validate_uploaded_sound(&bounded),
+            expected,
+            "{count} samples"
+        );
+    }
+    let mut station = adapter.station("upload-fixture", 1).unwrap();
+    let mut audio = station
+        .register(MediaSource {
+            upload: Some(upload),
+            ..Default::default()
+        })
+        .unwrap();
+    station.start().unwrap();
+    audio.start();
+    let mut output = [0.0; 48];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match audio.render(&mut output) {
+            PcmRead::Samples(count) | PcmRead::FinalSamples(count) => {
+                assert!(output[..count].iter().any(|sample| sample.abs() > 0.01));
+                break;
+            }
+            PcmRead::Pending if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => panic!("uploaded sound did not render: {result:?}"),
+        }
+    }
+}
+
+// Exercises actual provider pipes using the repository's deterministic speech dispatcher executable.
+mod pending_provider {
+    use super::*;
+    use rpt_advanced_core::{
+        audio::{PcmRead, PcmStreamReader},
+        media::{MediaSource, SpeechSource, ToneSource},
+        runtime::NativeMediaPreparer as _,
+    };
+    use std::{
+        path::PathBuf,
+        process::Command,
+        sync::atomic::AtomicBool,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup(
+        name: &str,
+        reaper: (unsafe extern "C" fn(), unsafe extern "C" fn()),
+    ) -> (Scratch, Box<dyn StationMediaSession>, PathBuf) {
+        let directory = std::env::temp_dir().join(format!("rptadv-{name}-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let scratch = Scratch(directory);
+        let program = scratch.0.join("speech-helper-fixture");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../media-support/tests/fixtures/piper.rs");
+        assert!(
+            Command::new("rustc")
+                .arg("--edition=2024")
+                .arg(source)
+                .arg("-o")
+                .arg(&program)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let model = scratch.0.join("001.000000.helper");
+        fs::write(&model, b"fixture model").unwrap();
+        fs::write(
+            model.with_file_name("001.000000.helper.json"),
+            br#"{"audio":{"sample_rate":22050}}"#,
+        )
+        .unwrap();
+        // SAFETY: linked descriptors and both test callback functions live for the process.
+        let preparer = unsafe {
+            NativeMediaPreparer::from_descriptors(
+                rptadv_file_adapter_descriptor().cast(),
+                rptadv_speech_adapter_descriptor().cast(),
+                Path::new("unused-ffmpeg"),
+                &program,
+                15_000,
+                reaper,
+            )
+        }
+        .unwrap();
+        let mut station = preparer.station("1000", 1).unwrap();
+        station.start().unwrap();
+        (scratch, station, model)
+    }
+
+    fn speech(model: &Path, text: String) -> MediaSource {
+        MediaSource {
+            speech: Some(SpeechSource {
+                text,
+                model: model.to_owned(),
+                speed_percent: 100,
+                level_db: 0,
+            }),
+            ..MediaSource::default()
+        }
+    }
+
+    fn await_condition(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    fn begin_waiting(
+        station: &mut dyn StationMediaSession,
+        model: &Path,
+        path: &Path,
+    ) -> (Box<dyn PcmStreamReader>, u32) {
+        let mut first = station
+            .register_once(speech(model, format!("wait={}", path.display())))
+            .unwrap();
+        first.start();
+        let read_pid = || fs::read_to_string(path).ok()?.parse::<u32>().ok();
+        assert!(
+            await_condition(Duration::from_secs(3), || read_pid().is_some()),
+            "Speech fixture never confirmed consuming the request"
+        );
+        let pid = read_pid().unwrap();
+        assert!(Path::new("/proc").join(pid.to_string()).is_dir());
+        assert_eq!(first.render(&mut [0.0; 16]), PcmRead::Pending);
+        (first, pid)
+    }
+
+    fn hear(reader: &mut dyn PcmStreamReader, speech_pcm: bool) -> bool {
+        let mut out = [0.0; 16];
+        await_condition(Duration::from_secs(1), || match reader.render(&mut out) {
+            PcmRead::Samples(n) | PcmRead::FinalSamples(n) => out[..n].iter().any(|s| {
+                if speech_pcm {
+                    (*s - 0.03051758).abs() < 0.001
+                } else {
+                    s.abs() > 0.02
+                }
+            }),
+            PcmRead::Pending => false,
+            s => panic!("unexpected stream state before audibility: {s:?}"),
+        })
+    }
+
+    fn finish(reader: &mut dyn PcmStreamReader) -> bool {
+        let mut out = [0.0; 128];
+        await_condition(Duration::from_secs(3), || match reader.render(&mut out) {
+            PcmRead::Finished => true,
+            PcmRead::Failed => panic!("independent stream failed"),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn waiting_speech_helper_allows_an_independent_speech_stream_to_play() {
+        static ACQUIRES: AtomicUsize = AtomicUsize::new(0);
+        static RELEASES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn acquire() {
+            ACQUIRES.fetch_add(1, Ordering::Relaxed);
+        }
+        extern "C" fn release() {
+            RELEASES.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let (dir, mut station, model) = setup("pending-speech", (acquire, release));
+        let (mut first, pid) = begin_waiting(station.as_mut(), &model, &dir.0.join("waiting.pid"));
+        let mut second = station
+            .register_once(speech(&model, "Identifier; $(not a command)\n".into()))
+            .unwrap();
+        second.start();
+        let concurrent = hear(second.as_mut(), true);
+        first.cancel();
+        drop(first);
+        let valid = concurrent || hear(second.as_mut(), true);
+        let finished = finish(second.as_mut());
+        drop(second);
+        drop(station);
+        let reaped = !Path::new("/proc").join(pid.to_string()).exists();
+        let balanced =
+            ACQUIRES.load(Ordering::Relaxed) == 2 && RELEASES.load(Ordering::Relaxed) == 2;
+        assert!(
+            valid && finished && reaped && balanced,
+            "independent PCM and both owners must finish"
+        );
+        eprintln!(
+            "PENDING_SPEECH waiting_input=true concurrent_pcm={concurrent} second_valid=true first_reaped=true balanced=true"
+        );
+        assert!(
+            concurrent,
+            "waiting helper output must not delay an independent speech stream"
+        );
+    }
+
+    #[test]
+    fn cancelled_speech_helper_cleanup_allows_an_independent_station_prompt_to_play() {
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static RESUME: AtomicBool = AtomicBool::new(false);
+        static BALANCED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn acquire() {}
+        extern "C" fn release() {
+            ENTERED.store(true, Ordering::Release);
+            let _ = await_condition(Duration::from_secs(5), || RESUME.load(Ordering::Acquire));
+            BALANCED.store(true, Ordering::Release);
+        }
+
+        let (dir, mut station, model) = setup("pending-cleanup", (acquire, release));
+        let (mut first, pid) = begin_waiting(station.as_mut(), &model, &dir.0.join("waiting.pid"));
+        first.cancel();
+        drop(first);
+        assert!(
+            await_condition(Duration::from_secs(2), || ENTERED.load(Ordering::Acquire)),
+            "owned child release callback must enter"
+        );
+        let reaped = !Path::new("/proc").join(pid.to_string()).exists();
+        let mut second = station
+            .register_once(MediaSource {
+                tone: Some(ToneSource {
+                    sequence: "500/100".into(),
+                    level_db: -6,
+                }),
+                ..MediaSource::default()
+            })
+            .unwrap();
+        second.start();
+        let concurrent = hear(second.as_mut(), false) && !BALANCED.load(Ordering::Acquire);
+        RESUME.store(true, Ordering::Release);
+        let valid = concurrent || hear(second.as_mut(), false);
+        let finished = finish(second.as_mut());
+        drop(second);
+        drop(station);
+        assert!(
+            reaped && valid && finished && BALANCED.load(Ordering::Acquire),
+            "cancelled child and independent prompt must retire"
+        );
+        eprintln!(
+            "PENDING_CLEANUP first_reaped=true concurrent_pcm={concurrent} second_valid=true release_finished=true"
+        );
+        assert!(
+            concurrent,
+            "releasing a cancelled child must not delay an independent ready prompt"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn recorded_announcement_decodes_through_the_native_file_provider() {
+    let directory = std::env::temp_dir().join(format!(
+        "rptadv-announcement-media-{}",
+        rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("announcement.opus");
+    let tone = |frame: usize| (frame as f32 * std::f32::consts::FRAC_PI_4).sin();
+    let source: Vec<_> = (0..48_001).map(|frame| tone(frame) * 0.125).collect();
+    let encoded = crate::voice_storage::encode_clip(48_000, &source).unwrap();
+    crate::voice_storage::publish_recording(&directory, &path, &encoded).unwrap();
+    extern "C" fn no_reaper() {}
+    // SAFETY: the linked file and speech descriptors live for the process lifetime.
+    let adapter = unsafe {
+        NativeMediaPreparer::from_descriptors(
+            rptadv_file_adapter_descriptor().cast(),
+            rptadv_speech_adapter_descriptor().cast(),
+            Path::new("ffmpeg"),
+            Path::new("missing-piper"),
+            30_000,
+            (no_reaper, no_reaper),
+        )
+    }
+    .unwrap();
+    let result = adapter.file(&FileRequest {
+        path: &path,
+        cancellation: &Cancellation::default(),
+    });
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(directory).unwrap();
+
+    let audio = result.unwrap();
+    assert_eq!(audio.sample_rate_hz(), 48_000);
+    assert_eq!(audio.samples().len(), source.len());
+    assert!(
+        audio
+            .samples()
+            .iter()
+            .all(|value| value.is_finite() && value.abs() <= 1.0)
+    );
+    // Measure the 6 kHz tone away from the encoder's startup and tail.
+    let stable = &audio.samples()[4_800..43_200];
+    let amplitude = stable
+        .iter()
+        .enumerate()
+        .map(|(frame, sample)| tone(frame) * sample)
+        .sum::<f32>()
+        * 2.0
+        / stable.len() as f32;
+    assert!((0.10..0.15).contains(&amplitude), "amplitude {amplitude}");
 }

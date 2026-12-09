@@ -1,6 +1,6 @@
 use super::*;
 use crate::fixture::{host, reset};
-use std::mem::size_of_val;
+use std::{cell::Cell, mem::size_of_val};
 
 const DIRECT_ACK_MISSING: u8 = 41;
 const DIRECT_ACK_WRONG: u8 = 42;
@@ -14,6 +14,149 @@ const SITE_OPTION_FAILED: u8 = 49;
 const REMOTE_PENDING: u8 = 50;
 const REMOTE_ACK_MISSING: u8 = 51;
 const REMOTE_FAILED: u8 = 52;
+const FEEDBACK_ACK_MISSING: u8 = 60;
+const FEEDBACK_ACK_WRONG: u8 = 61;
+const REMOTE_TICKET_EMPTY: u8 = 62;
+const REMOTE_TICKET_WITHOUT_CONTEXT: u8 = 63;
+const REMOTE_TICKET_WITHOUT_TAKE: u8 = 64;
+const FEEDBACK_OPTION_FAILED: u8 = 65;
+
+thread_local! {
+    static PARTIAL_TICKET_DROPS: Cell<u8> = const { Cell::new(0) };
+}
+
+#[test]
+fn feedback_binding_requires_public_channel_ack_and_preserves_legacy_ownership() {
+    unsafe extern "C" fn publish(_: *mut c_void, _: *const ffi::UrpRadioFeedback) {}
+    reset();
+    let null = ptr::null_mut();
+    // SAFETY: the fixture owns the channel and the complete wrappers for each call.
+    unsafe {
+        let mut radio = null;
+        assert_eq!(radio_open(null, c"usb".as_ptr(), 3, 8, &mut radio), 0);
+        for (failure, expected) in [
+            (FEEDBACK_ACK_MISSING, -7),
+            (FEEDBACK_ACK_WRONG, -7),
+            (FEEDBACK_OPTION_FAILED, -11),
+            (0, 0),
+        ] {
+            host(|state| state.failure = failure);
+            let mut binding: ffi::rptadv_radio_feedback_binding_v1 = std::mem::zeroed();
+            binding.request.struct_size = size_of_val(&binding) as u32;
+            binding.request.abi_version = 1;
+            binding.request.operation = ffi::RPTADV_RADIO_CONTROL_BIND_FEEDBACK;
+            binding.port.struct_size = size_of_val(&binding.port) as u32;
+            binding.port.abi_version = ffi::URP_RADIO_FEEDBACK_ABI_VERSION;
+            binding.port.publish = Some(publish);
+            let request = ptr::from_mut(&mut binding).cast();
+            assert_eq!(radio_control(null, radio, request, None, null), expected);
+            assert_eq!(binding.accepted_abi_version, u32::from(expected == 0));
+        }
+        let mut physical: ffi::rptadv_radio_physical_status_v1 = std::mem::zeroed();
+        physical.request.struct_size = size_of_val(&physical) as u32;
+        physical.request.abi_version = 1;
+        physical.request.operation = ffi::RPTADV_RADIO_CONTROL_PHYSICAL_STATUS;
+        assert_eq!(
+            radio_control(null, radio, ptr::from_mut(&mut physical).cast(), None, null),
+            -7
+        );
+        assert_eq!(physical.accepted_abi_version, 0);
+        radio_destroy(null, radio);
+    }
+    host(|state| state.clean());
+}
+
+#[test]
+fn radio_control_rejects_incompatible_records_and_reports_retired_feedback_owner() {
+    type Binding = ffi::rptadv_radio_feedback_binding_v1;
+    type BindingEdit = fn(&mut Binding);
+
+    #[repr(C)]
+    struct ExtendedControl {
+        request: ffi::rptadv_radio_control_v1,
+        extension: u32,
+    }
+
+    unsafe extern "C" fn publish(_: *mut c_void, _: *const ffi::UrpRadioFeedback) {}
+
+    let incompatible: [(&str, BindingEdit); 5] = [
+        ("outer size", |record| {
+            record.request.struct_size = size_of::<ffi::rptadv_radio_control_v1>() as u32;
+        }),
+        ("reserved field", |record| record.reserved = 1),
+        ("previous acknowledgment", |record| {
+            record.accepted_abi_version = 1;
+        }),
+        ("feedback port size", |record| record.port.struct_size -= 1),
+        ("feedback port version", |record| {
+            record.port.abi_version += 1
+        }),
+    ];
+    reset();
+    let null = ptr::null_mut();
+    // SAFETY: the fixture owns the reservation and lends fully allocated, aligned records.
+    unsafe {
+        let mut radio = null;
+        assert_eq!(radio_open(null, c"usb".as_ptr(), 3, 8, &mut radio), 0);
+        let binding = || {
+            let mut record: Binding = std::mem::zeroed();
+            record.request.struct_size = size_of_val(&record) as u32;
+            record.request.abi_version = 1;
+            record.request.operation = ffi::RPTADV_RADIO_CONTROL_BIND_FEEDBACK;
+            record.port.struct_size = size_of_val(&record.port) as u32;
+            record.port.abi_version = ffi::URP_RADIO_FEEDBACK_ABI_VERSION;
+            record.port.publish = Some(publish);
+            record
+        };
+        for (description, adjust) in incompatible {
+            let mut record = binding();
+            adjust(&mut record);
+            let acknowledgment = record.accepted_abi_version;
+            assert_eq!(
+                radio_control(null, radio, ptr::from_mut(&mut record).cast(), None, null),
+                -1,
+                "{description}"
+            );
+            assert_eq!(record.accepted_abi_version, acknowledgment, "{description}");
+            assert_eq!(host(|state| state.channels), 1, "{description}");
+        }
+
+        let mut extended: ExtendedControl = std::mem::zeroed();
+        extended.request.struct_size = size_of_val(&extended) as u32;
+        extended.request.abi_version = 1;
+        extended.request.operation = 7;
+        extended.request.command.struct_size = size_of_val(&extended.request.command) as u32;
+        extended.request.command.abi_version = 1;
+        extended.request.command.command = ffi::URP_AST_COMMAND_GET_RECEIVE_POLICY;
+        extended.extension = 42;
+        let request = ptr::from_mut(&mut extended).cast();
+        assert_eq!(radio_control(null, radio, request, None, null), -1);
+        assert_eq!(extended.extension, 42);
+        extended.request.struct_size = size_of_val(&extended.request) as u32;
+        assert_eq!(
+            radio_control(null, radio, &mut extended.request, None, null),
+            0
+        );
+
+        let mut record = binding();
+        assert_eq!(
+            radio_control(null, radio, ptr::from_mut(&mut record).cast(), None, null),
+            0
+        );
+        assert_eq!(record.accepted_abi_version, 1);
+        // A declined activation releases the channel while the reservation remains owned.
+        assert_eq!(radio_activate(null, radio, None, null, None, null), -1);
+        assert_eq!(host(|state| state.channels), 0);
+        let mut record = binding();
+        assert_eq!(
+            radio_control(null, radio, ptr::from_mut(&mut record).cast(), None, null),
+            -7
+        );
+        assert_eq!(record.accepted_abi_version, 0);
+        radio_destroy(null, radio);
+    }
+    host(|state| state.clean());
+}
 
 #[test]
 fn remote_host_bridge_preserves_pending_owner_and_requires_acknowledgment() {
@@ -93,6 +236,24 @@ fn remote_submit_validates_borrows_and_transfers_the_owned_ticket() {
         );
         assert!(output.context.is_null());
         assert!(output.source.is_none() && output.take.is_none() && output.destroy.is_none());
+        PARTIAL_TICKET_DROPS.with(|drops| drops.set(0));
+        for (failure, releases) in [
+            (REMOTE_TICKET_EMPTY, 0),
+            (REMOTE_TICKET_WITHOUT_CONTEXT, 0),
+            (REMOTE_TICKET_WITHOUT_TAKE, 1),
+        ] {
+            host(|state| state.failure = failure);
+            assert_eq!(
+                radio_remote_submit(null, radio, &operation, 3, &mut output),
+                -7
+            );
+            assert_eq!(output.struct_size, 0);
+            assert!(output.context.is_null());
+            assert!(output.source.is_none() && output.take.is_none() && output.destroy.is_none());
+            assert_eq!(PARTIAL_TICKET_DROPS.with(Cell::get), releases);
+            assert_eq!(host(|state| state.channels), 1);
+        }
+
         host(|state| state.failure = 0);
         assert_eq!(
             radio_remote_submit(null, radio, &operation, 3, &mut output),
@@ -183,8 +344,14 @@ unsafe extern "C" fn ast_log(
     format: *const c_char,
     text: *const c_char,
 ) {
-    if matches!(unsafe { std::ffi::CStr::from_ptr(function) }, name if name == c"scheduler" || name == c"echolink")
-    {
+    let name = unsafe { std::ffi::CStr::from_ptr(function) };
+    if name == c"unload" {
+        crate::lifecycle::tests::record_unload_warning(
+            level,
+            unsafe { std::ffi::CStr::from_ptr(format) },
+            unsafe { std::ffi::CStr::from_ptr(text) },
+        );
+    } else if name == c"scheduler" || name == c"echolink" {
         SCHEDULER_LOGS.with(|logs| {
             logs.borrow_mut().push((
                 level,
@@ -291,6 +458,14 @@ unsafe extern "C" fn remote_ticket_destroy(context: *mut c_void) {
     unsafe { drop(Box::from_raw(context.cast::<u32>())) };
 }
 
+unsafe extern "C" fn partial_remote_ticket_destroy(context: *mut c_void) {
+    PARTIAL_TICKET_DROPS.with(|drops| drops.set(drops.get() + 1));
+    if !context.is_null() {
+        // SAFETY: only the incomplete transfer with an owned box supplies a context.
+        unsafe { remote_ticket_destroy(context) };
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ast_channel_setoption(
     channel: *mut ffi::ast_channel,
@@ -337,6 +512,24 @@ unsafe extern "C" fn ast_channel_setoption(
         }
         return 0;
     }
+    if option == ffi::URP_AST_OPTION_RADIO_FEEDBACK as i32 {
+        assert_eq!(length as usize, size_of::<ffi::UrpAstFeedbackBinding>());
+        // SAFETY: this fixture receives the writable, full-sized option envelope.
+        let binding = unsafe { &mut *data.cast::<ffi::UrpAstFeedbackBinding>() };
+        assert_eq!(
+            binding.abi_version,
+            ffi::URP_AST_FEEDBACK_OPTION_ABI_VERSION
+        );
+        assert_eq!(binding.accepted_abi_version, 0);
+        assert!(binding.port.publish.is_some());
+        binding.accepted_abi_version = match host(|state| state.failure) {
+            FEEDBACK_ACK_MISSING => 0,
+            FEEDBACK_ACK_WRONG => 2,
+            FEEDBACK_OPTION_FAILED => return -11,
+            _ => ffi::URP_AST_FEEDBACK_OPTION_ABI_VERSION,
+        };
+        return 0;
+    }
     if option == ffi::URP_AST_OPTION_REMOTE_CONTROL as i32 {
         assert_eq!(length as usize, size_of::<ffi::UrpAstRemoteControl>());
         // SAFETY: this fixture is passed a complete exclusive control envelope.
@@ -365,13 +558,27 @@ unsafe extern "C" fn ast_channel_setoption(
                 if failure == REMOTE_FAILED {
                     return -123;
                 }
+                if failure == REMOTE_TICKET_EMPTY {
+                    return 0;
+                }
+                let context = if failure == REMOTE_TICKET_WITHOUT_CONTEXT {
+                    ptr::null_mut()
+                } else {
+                    Box::into_raw(Box::new(0_u32)).cast()
+                };
+                let destroy: unsafe extern "C" fn(*mut c_void) = match failure {
+                    REMOTE_TICKET_WITHOUT_CONTEXT | REMOTE_TICKET_WITHOUT_TAKE => {
+                        partial_remote_ticket_destroy
+                    }
+                    _ => remote_ticket_destroy,
+                };
                 request.ticket = ffi::UrpRemoteTicket {
                     struct_size: size_of::<ffi::UrpRemoteTicket>() as u32,
                     abi_version: 1,
-                    context: Box::into_raw(Box::new(0_u32)).cast(),
+                    context,
                     source: Some(remote_ticket_source),
-                    take: Some(remote_ticket_take),
-                    destroy: Some(remote_ticket_destroy),
+                    take: (failure != REMOTE_TICKET_WITHOUT_TAKE).then_some(remote_ticket_take),
+                    destroy: Some(destroy),
                 };
                 0
             }
@@ -577,7 +784,7 @@ fn clock_notice_and_panic_boundaries_reject_invalid_inputs() {
         command_notice(null, c"100".as_ptr(), 3, 0);
     }
     assert_eq!(boundary(-1, || panic!("callback fault")), -1);
-    assert_eq!(descriptor().abi_version, 10);
+    assert_eq!(descriptor().abi_version, 11);
 }
 
 #[test]
@@ -791,6 +998,16 @@ fn peer_services_validate_buffers_dispatch_borrowed_events_and_release_once() {
         assert_eq!(peer_write(null, peer, ptr::null(), 1), -1);
         assert_eq!(peer_write(null, peer, ptr::null(), 0), 0);
         assert_eq!(peer_write(null, peer, [0.5].as_ptr(), 1), 0);
+
+        // A transport ending without its own channel's hangup source is a failure.
+        host(|state| state.failure = 31);
+        for (source, expected) in [(c"", -1), (c"IAX2/test", ffi::RPTADV_PEER_REMOTE_HANGUP)] {
+            host(|state| state.hangup_source = Some(source));
+            assert_eq!(peer_ready(null, peer), expected);
+            assert_eq!(peer_read(null, peer, Some(event), context), expected);
+        }
+        assert_eq!(received, [(3, 2), (2, 1), (1, 4)]);
+        host(|state| state.failure = 0);
         peer_destroy(null, peer);
         peer_destroy(null, null);
     }

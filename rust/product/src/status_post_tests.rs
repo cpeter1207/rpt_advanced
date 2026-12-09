@@ -1,3 +1,7 @@
+fn configure(service: &mut super::StatusPostService, rows: Vec<super::PostConfig>) {
+    service.configure_bound(rows.into_iter().map(|row| (row.node.clone(), row)));
+}
+
 use super::{StatusSnapshot, request_url};
 use rpt_advanced_core::link::{LinkStatus, Mode};
 use std::{
@@ -202,6 +206,36 @@ fn unkeyed_status_refresh_uses_the_configured_interval() {
 }
 
 #[test]
+fn blank_status_urls_neither_start_a_worker_nor_keep_an_old_destination() {
+    let mut service = super::StatusPostService::default();
+    let disabled = super::PostConfig {
+        node: "1000".into(),
+        url: String::new(),
+        interval_seconds: 60,
+    };
+    configure(&mut service, vec![disabled.clone()]);
+    assert!(service.worker.is_none());
+    assert!(service.schedules.is_empty());
+
+    let enabled = super::PostConfig {
+        url: "http://127.0.0.1:1/status".into(),
+        ..disabled.clone()
+    };
+    configure(&mut service, vec![enabled]);
+    {
+        let worker = service.worker.as_ref().unwrap();
+        let mailbox = worker.mailbox.0.lock().unwrap();
+        assert_eq!(mailbox.destinations["1000"].generation, service.generation);
+    }
+    configure(&mut service, vec![disabled]);
+    assert!(service.schedules.is_empty());
+    service.observe("1000", 1000, 1, true, Vec::new());
+    let mailbox = service.worker.as_ref().unwrap().mailbox.0.lock().unwrap();
+    assert!(mailbox.destinations.is_empty());
+    assert!(mailbox.pending.is_empty());
+}
+
+#[test]
 fn worker_posts_to_a_local_http_endpoint() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -244,6 +278,45 @@ fn worker_discards_snapshots_from_replaced_config_generations() {
         }],
     );
     assert!(!worker.submit(1, &StatusSnapshot::new("1000", 123, 1, false, Vec::new()),));
+}
+
+#[test]
+fn managed_station_measurements_publish_the_numeric_wire_identity() {
+    let station = "19847c42-9f16-41ff-beef-facade000001";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/status", listener.local_addr().unwrap());
+    let (send, receive) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 2048];
+        let n = stream.read(&mut request).unwrap();
+        send.send(String::from_utf8_lossy(&request[..n]).into_owned())
+            .unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let mut service = super::StatusPostService::default();
+    service.configure_bound([(
+        station.into(),
+        super::PostConfig {
+            node: "716701".into(),
+            url,
+            interval_seconds: 60,
+        },
+    )]);
+    service.observe("716701", 0, 90, false, Vec::new());
+    service.observe(
+        station,
+        1,
+        91,
+        true,
+        vec![link("716702", Mode::TRANSCEIVE, true)],
+    );
+    let request = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(request.starts_with("GET /status?node=716701&time=91&seqno=1&keyed=1&nodes=T716702 "));
+    assert!(!request.contains(station));
+    server.join().unwrap();
 }
 
 #[test]
@@ -302,11 +375,14 @@ fn status_service_stop_without_a_worker_is_a_noop() {
 #[test]
 fn status_service_stops_a_live_worker() {
     let mut service = super::StatusPostService::default();
-    service.configure(vec![super::PostConfig {
-        node: "1000".into(),
-        url: "http://127.0.0.1:1/status".into(),
-        interval_seconds: 60,
-    }]);
+    configure(
+        &mut service,
+        vec![super::PostConfig {
+            node: "1000".into(),
+            url: "http://127.0.0.1:1/status".into(),
+            interval_seconds: 60,
+        }],
+    );
     let worker = service.worker.as_ref().unwrap();
 
     service.request_stop();
@@ -327,11 +403,14 @@ fn service_does_not_advance_a_snapshot_when_worker_creation_is_unavailable() {
         worker_creation_unavailable: true,
         ..super::StatusPostService::default()
     };
-    service.configure(vec![super::PostConfig {
-        node: "1000".into(),
-        url: "http://127.0.0.1:1/status".into(),
-        interval_seconds: 60,
-    }]);
+    configure(
+        &mut service,
+        vec![super::PostConfig {
+            node: "1000".into(),
+            url: "http://127.0.0.1:1/status".into(),
+            interval_seconds: 60,
+        }],
+    );
 
     service.observe("1000", 0, 10, false, Vec::new());
 
@@ -437,13 +516,13 @@ fn reload_preserves_sequence_and_empty_url_disables_publication() {
             interval_seconds: 60,
         }]
     };
-    service.configure(config());
+    configure(&mut service, config());
     service.observe("1000", 0, 10, false, Vec::new());
     assert_eq!(service.sequences.get("1000"), Some(&1));
-    service.configure(config());
+    configure(&mut service, config());
     service.observe("1000", 1, 11, false, Vec::new());
     assert_eq!(service.sequences.get("1000"), Some(&2));
-    service.configure(Vec::new());
+    configure(&mut service, Vec::new());
     assert!(service.schedules.is_empty());
     assert!(service.worker.is_some());
     assert!(
@@ -463,11 +542,14 @@ fn reload_preserves_sequence_and_empty_url_disables_publication() {
 #[test]
 fn service_retries_a_status_if_nonblocking_submission_is_busy() {
     let mut service = super::StatusPostService::default();
-    service.configure(vec![super::PostConfig {
-        node: "1000".into(),
-        url: "http://127.0.0.1:1/status".into(),
-        interval_seconds: 60,
-    }]);
+    configure(
+        &mut service,
+        vec![super::PostConfig {
+            node: "1000".into(),
+            url: "http://127.0.0.1:1/status".into(),
+            interval_seconds: 60,
+        }],
+    );
     let mailbox = service.worker.as_ref().unwrap().mailbox.clone();
     let guard = mailbox.0.lock().unwrap_or_else(|error| error.into_inner());
     service.observe("1000", 0, 10, false, Vec::new());
@@ -480,11 +562,14 @@ fn service_retries_a_status_if_nonblocking_submission_is_busy() {
 #[test]
 fn service_recreates_a_worker_if_initial_thread_creation_was_unavailable() {
     let mut service = super::StatusPostService::default();
-    service.configure(vec![super::PostConfig {
-        node: "1000".into(),
-        url: "http://127.0.0.1:1/status".into(),
-        interval_seconds: 60,
-    }]);
+    configure(
+        &mut service,
+        vec![super::PostConfig {
+            node: "1000".into(),
+            url: "http://127.0.0.1:1/status".into(),
+            interval_seconds: 60,
+        }],
+    );
     drop(service.worker.take());
 
     service.observe("1000", 0, 10, false, Vec::new());

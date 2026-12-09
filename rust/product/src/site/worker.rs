@@ -1,9 +1,16 @@
 //! Bounded serial physical-device acquisition, never an audio or station-policy owner.
-use super::backends::{
-    SiteBackends,
-    endpoint::{Direction, Endpoint, Sample},
+use super::{
+    backends::{
+        SiteBackends,
+        endpoint::{Direction, Endpoint, Sample},
+    },
+    digital_bank::Bank,
 };
-use rpt_advanced_core::{config::SiteEndpoint, runtime::GenerationWork, site::ReadingQuality};
+use rpt_advanced_core::{
+    config::{SiteBackend, SiteEndpoint, resources::profiles::devices::EquipmentDevice},
+    runtime::GenerationWork,
+    site::ReadingQuality,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     sync::{
@@ -37,6 +44,7 @@ struct Request {
 
 /// Replacement queues cross the device boundary once, while ordinary work is fenced.
 struct Handoff {
+    options: Option<EquipmentDevice>,
     settings: Vec<(SiteEndpoint, Direction)>,
     requests: Consumer<Request>,
     replies: Producer<Reply>,
@@ -77,6 +85,7 @@ pub struct DeviceWorker {
     replies: Consumer<Reply>,
     pending: Vec<bool>,
     identity: SiteEndpoint,
+    direct: bool,
     handoffs: Producer<Handoff>,
     staged: Option<Staged>,
     fence: Arc<Fence>,
@@ -84,7 +93,17 @@ pub struct DeviceWorker {
 }
 impl DeviceWorker {
     /// Prepare changed bindings while paused, retaining unchanged physical contexts.
+    #[cfg(test)]
     pub fn stage(&mut self, settings: Vec<(SiteEndpoint, Direction)>) -> bool {
+        self.stage_configured(settings, None)
+    }
+
+    /// Prepare a replacement using the new shared options for this physical device.
+    pub fn stage_configured(
+        &mut self,
+        settings: Vec<(SiteEndpoint, Direction)>,
+        options: Option<EquipmentDevice>,
+    ) -> bool {
         if self.barrier().is_none()
             || self.thread.is_none()
             || self.pending.iter().any(|pending| *pending)
@@ -98,6 +117,7 @@ impl DeviceWorker {
         assert!(
             self.handoffs
                 .push(Handoff {
+                    options,
                     settings,
                     requests: input,
                     replies: output
@@ -143,6 +163,7 @@ impl DeviceWorker {
             return Err(ReadingQuality::Fault);
         }
         let identity = first.clone();
+        let direct = is_direct(&backends, identity.backend);
         let (requests, input) = RingBuffer::new(settings.len());
         let (output, replies) = RingBuffer::new(settings.len());
         let (handoffs, changes) = RingBuffer::new(1);
@@ -163,12 +184,18 @@ impl DeviceWorker {
             replies,
             pending,
             identity,
+            direct,
             handoffs,
             staged: None,
             fence,
             thread: Some(thread),
         })
     }
+    /// Whether this worker retains a complete shared digital bank.
+    pub fn direct(&self) -> bool {
+        self.direct
+    }
+
     /// Queue one read (`None`) or normalized write without waiting for device I/O.
     pub fn submit(&mut self, index: usize, demand: Option<f64>, work: GenerationWork) -> bool {
         if self.thread.is_none()
@@ -274,6 +301,14 @@ impl Drop for DeviceWorker {
     }
 }
 
+fn is_direct(backends: &SiteBackends, backend: SiteBackend) -> bool {
+    backends.direct
+        && matches!(
+            backend,
+            SiteBackend::Serial | SiteBackend::Parallel | SiteBackend::Cm119
+        )
+}
+
 fn acquire(
     backends: Arc<SiteBackends>,
     mut settings: Vec<(SiteEndpoint, Direction)>,
@@ -285,6 +320,12 @@ fn acquire(
 ) {
     // Contexts are constructed, used, and destroyed only on this device owner.
     let mut endpoints: Vec<Option<Endpoint>> = (0..settings.len()).map(|_| None).collect();
+    let mut bank: Option<Bank> = None;
+    let direct = is_direct(&backends, settings[0].0.backend);
+    let mut options = backends
+        .devices
+        .get(&(settings[0].0.backend, settings[0].0.device.clone()))
+        .cloned();
     let mut seen = RUN;
     let mut prepared: Option<Handoff> = None;
     // An incompatible provider must not clear a failed committed metadata update
@@ -312,6 +353,7 @@ fn acquire(
                 .collect();
             endpoints = retained; // Only safely retired old contexts are dropped.
             settings = next.settings;
+            options = next.options;
             requests = next.requests;
             replies = next.replies;
         }
@@ -332,10 +374,14 @@ fn acquire(
                     for endpoint in endpoints.iter_mut().flatten() {
                         failed |= endpoint.safe().is_err();
                     }
+                    failed |= close_bank(&mut bank).is_err();
                 }
                 match request & KIND {
                     PREPARE => {
                         let next = changes.pop().expect("stage publishes before its fence");
+                        if direct && (settings != next.settings || options != next.options) {
+                            failed |= close_bank(&mut bank).is_err();
+                        }
                         for (binding, endpoint) in settings.iter().zip(&mut endpoints) {
                             if !next.settings.iter().any(|next| same_binding(binding, next)) {
                                 if let Some(endpoint) = endpoint {
@@ -360,13 +406,53 @@ fn acquire(
         }
         if request & KIND == RUN {
             if let Ok(operation) = requests.pop() {
-                let result = perform(&backends, &settings, &mut endpoints, &operation);
+                let result = if direct {
+                    perform_bank(
+                        &backends,
+                        &settings,
+                        options.as_ref(),
+                        &mut bank,
+                        &operation,
+                    )
+                } else {
+                    perform(&backends, &settings, &mut endpoints, &operation)
+                };
                 respond(&mut replies, operation, result, epoch);
                 continue;
             }
         }
         thread::park();
     }
+}
+
+fn close_bank(bank: &mut Option<Bank>) -> Result<(), ReadingQuality> {
+    if let Some(owner) = bank {
+        owner.close()?;
+        *bank = None;
+    }
+    Ok(())
+}
+
+fn perform_bank(
+    backends: &SiteBackends,
+    settings: &[(SiteEndpoint, Direction)],
+    options: Option<&EquipmentDevice>,
+    bank: &mut Option<Bank>,
+    request: &Request,
+) -> Result<Outcome, ReadingQuality> {
+    if !request.work.is_current() {
+        return Err(ReadingQuality::Unavailable);
+    }
+    if bank.is_none() {
+        *bank = Some(Bank::open(backends, settings, options)?);
+    }
+    // Physical open can block, so never service a retired generation afterward.
+    if !request.work.is_current() {
+        return Err(ReadingQuality::Unavailable);
+    }
+    bank.as_mut()
+        .expect("successful acquisition retains one bank")
+        .perform(&settings[request.index], request.demand)
 }
 
 fn perform(
