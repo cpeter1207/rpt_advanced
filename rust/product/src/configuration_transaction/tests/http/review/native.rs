@@ -4,6 +4,10 @@ use crate::{fixture, lifecycle::Engine, management::native::NativeRuntime};
 #[path = "maintenance_session.rs"]
 mod maintenance_session;
 
+use crate as product;
+#[path = "../../../../../tests/support/read_only_runtime.rs"]
+mod read_only_runtime;
+
 struct ConfirmationProbe {
     engine: std::sync::Weak<Engine>,
     revision: String,
@@ -592,6 +596,16 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                         |lease| {
                             let grant = coordinator.fixture_maintenance_grant(port_id, lease);
                             assert!(grant.valid());
+                            let commands = counters.maintenance.lock().unwrap().len();
+                            assert!(matches!(
+                                read_only_runtime::ReadOnlyHost.maintenance(
+                                    Arc::clone(&grant),
+                                    admitted_query(&grant.revision)
+                                ),
+                                Effect::Rejected
+                            ));
+                            assert!(grant.valid());
+                            assert_eq!(counters.maintenance.lock().unwrap().len(), commands);
                             let intent = admitted_query(&grant.revision);
                             assert_eq!(intent.context.generation.id(), grant.generation);
                             intent
