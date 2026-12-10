@@ -1,3 +1,9 @@
+rpt-advanced (0.1.0~alpha26-1) unstable; urgency=medium
+
+  * Grant the controller account access to supported CM119B USB adapters.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 10 Dec 2026 22:31:50 +0000
+
 rpt-advanced (0.1.0~alpha25-2) unstable; urgency=medium
 
   * Add portable factory defaults and five standard roles for fresh installs.

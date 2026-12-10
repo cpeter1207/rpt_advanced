@@ -145,13 +145,16 @@ def test_standalone_requires_current_radio_adapters() -> None:
 def test_standalone_package_grants_service_user_cm119_usb_access() -> None:
     rules = (ROOT / "debian/rpt-advanced.udev").read_text(encoding="utf-8")
     assert 'ATTR{idVendor}=="0d8c"' in rules
-    assert 'ATTR{idProduct}=="013c"' in rules
+    assert [line.split('ATTR{idProduct}=="')[1].split('"')[0]
+            for line in rules.splitlines() if 'ATTR{idProduct}==' in line] == ["0013", "013c"]
     assert 'GROUP="rpt-advanced"' in rules
     assert 'MODE="0660"' in rules
 
     postinst = (ROOT / "debian/rpt-advanced.postinst").read_text(encoding="utf-8")
     assert "udevadm control --reload-rules" in postinst
     assert "udevadm trigger --action=change --subsystem-match=usb" in postinst
+    assert "for product in 0013 013c; do" in postinst
+    assert '--attr-match=idProduct="$product"' in postinst
     assert "udevadm settle --timeout=10" in postinst
 
 
