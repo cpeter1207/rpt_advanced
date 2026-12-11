@@ -104,6 +104,27 @@ fn pin(setting: &mut Value, pin: Option<&str>) {
     }
 }
 
+fn transmit_routes(
+    playback_channels: Option<u32>,
+    output: radio::ToneOutput,
+    signaling: bool,
+) -> Result<(&'static str, &'static str), Fault> {
+    use radio::ToneOutput::{A, B, Shared};
+
+    let mono = playback_channels == Some(1);
+    Ok(match (mono, output, signaling) {
+        // Mono playback averages A and B. Give both lanes the calibrated signal.
+        (true, Shared, true) => ("composite", "composite"),
+        (true, Shared, false) => ("voice", "voice"),
+        (true, A | B, _) => return Err(Fault::Invalid),
+        (false, Shared, true) => ("composite", "disabled"),
+        (false, A, true) => ("tone", "voice"),
+        (false, B, true) => ("voice", "tone"),
+        (false, A, false) => ("disabled", "voice"),
+        (false, Shared | B, false) => ("voice", "disabled"),
+    })
+}
+
 pub(super) fn stage_sections(
     graph: &mut Graph<'_>,
     id: Id,
@@ -197,12 +218,12 @@ pub(super) fn stage_sections(
     )?;
 
     let signaling = (ctcss || dcs) && settings.tx_tone_enabled;
-    let (output_a, output_b) = match (signaling, settings.tone_output) {
-        (true, radio::ToneOutput::Shared) => ("composite", "disabled"),
-        (true, radio::ToneOutput::A) => ("tone", "voice"),
-        (true, radio::ToneOutput::B) => ("voice", "tone"),
-        (false, _) => ("voice", "disabled"),
-    };
+    let playback_channels = hardware
+        .selected
+        .audio
+        .as_ref()
+        .map(|pair| pair.playback_channels);
+    let (output_a, output_b) = transmit_routes(playback_channels, settings.tone_output, signaling)?;
     // Slope from the 3 kHz reference. Leave 0.6 kHz for signaling when it is enabled.
     let peak_khz = if signaling { 4.4_f64 } else { 5.0_f64 };
     let ceiling = -10.5 + 20.0 * (peak_khz / 3.0).log10();
@@ -733,4 +754,33 @@ fn owned<'a>(
         return Err(Fault::Gone);
     }
     Ok(lease)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radio::ToneOutput::{A, B, Shared};
+
+    #[test]
+    fn commissioning_reference_and_signaling_keep_the_same_voice_lane() {
+        assert_eq!(
+            transmit_routes(Some(2), A, false),
+            Ok(("disabled", "voice"))
+        );
+        assert_eq!(transmit_routes(Some(2), A, true), Ok(("tone", "voice")));
+        assert_eq!(
+            transmit_routes(Some(2), B, false),
+            Ok(("voice", "disabled"))
+        );
+        assert_eq!(transmit_routes(Some(2), B, true), Ok(("voice", "tone")));
+        assert_eq!(
+            transmit_routes(Some(1), Shared, false),
+            Ok(("voice", "voice"))
+        );
+        assert_eq!(
+            transmit_routes(Some(1), Shared, true),
+            Ok(("composite", "composite"))
+        );
+        assert_eq!(transmit_routes(Some(1), B, true), Err(Fault::Invalid));
+    }
 }
