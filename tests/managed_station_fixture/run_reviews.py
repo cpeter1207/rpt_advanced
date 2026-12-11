@@ -57,11 +57,15 @@ PROVIDERS = (
 SOURCES = Path(__file__).resolve().parent
 
 
-def cargo_reviewer(cargo: str, release: bool) -> Path:
-    if release and os.environ.get("RPTADV_REUSE_WORKSPACE_TESTS") == "1":
-        # Match the coverage pass's unified feature set rather than recompiling
-        # this package and its dependencies with a narrower selection.
+def cargo_reviewer(cargo: str, release: bool, *, workspace: bool = False) -> Path:
+    """Find the product reviewer, reusing the pinned coverage binary if given."""
+    if workspace:
         selection = ["--workspace", "--all-targets"]
+    elif release and (pinned := os.environ.get("RPTADV_COVERAGE_REVIEWER")):
+        executable = Path(pinned).resolve(strict=True)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError(f"not an executable coverage reviewer: {executable}")
+        return executable
     else:
         selection = ["-p", "rptadv-product", "--lib"]
     command = shlex.split(cargo) + [

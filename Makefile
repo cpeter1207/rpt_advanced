@@ -179,6 +179,12 @@ rust-coverage: | build
 		export LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH"; \
 		integration_status=0; \
 		$(CARGO) test --locked --release --workspace --all-targets --no-fail-fast || integration_status=$$?; \
+		reviewer=$$(PYTHONPATH=tests/managed_station_fixture python3 -B -c \
+			'import sys; from run_reviews import cargo_reviewer; print(cargo_reviewer(sys.argv[1], release=True, workspace=True))' \
+			"$(CARGO)") || integration_status=$$?; \
+		if [ -n "$$reviewer" ]; then \
+			printf 'Pinned workspace coverage reviewer: '; sha256sum "$$reviewer"; \
+		fi; \
 		if [ -n "$${RPTADV_TURN_COVERAGE_RUNNER:-}" ]; then \
 			python3 rust/peer-support/tests/fixtures/run-webrtc-turn.py \
 				--coverage "$(CARGO)" "$$RPTADV_TURN_COVERAGE_RUNNER" || integration_status=$$?; \
@@ -186,10 +192,12 @@ rust-coverage: | build
 		$(CARGO) test --locked --release --workspace --all-targets \
 			webrtc::opus::tests::released_opus_negotiates_and_exports_frames_and_provenance \
 			-- --ignored --exact || integration_status=$$?; \
-		export RPTADV_REUSE_WORKSPACE_TESTS=1; \
-		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
-		if [ -n "$${RPTADV_ECHO_COVERAGE_RUNNER:-}" ]; then \
-			sh "$$RPTADV_ECHO_COVERAGE_RUNNER" "$(CARGO)" || integration_status=$$?; \
+		if [ -n "$$reviewer" ]; then \
+			export RPTADV_COVERAGE_REVIEWER="$$reviewer"; \
+			$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
+			if [ -n "$${RPTADV_ECHO_COVERAGE_RUNNER:-}" ]; then \
+				sh "$$RPTADV_ECHO_COVERAGE_RUNNER" "$(CARGO)" || integration_status=$$?; \
+			fi; \
 		fi; \
 		if [ "$$integration_status" -ne 0 ]; then echo "Exporting partial coverage after integration failure" >&2; fi; \
 		python3 tests/export_rust_coverage.py $(CARGO) llvm-cov report --release \
