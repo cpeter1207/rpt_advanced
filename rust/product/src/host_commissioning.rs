@@ -8,7 +8,7 @@ use crate::{
         TestSignal, ToneFamily,
     },
     commissioning_calibration::{ctcss_gain_delta, fit_dtmf, voice_gain_delta},
-    commissioning_hardware,
+    commissioning_hardware, commissioning_presets,
     lifecycle::Engine,
     radio_feedback::{FRESH_MS, PhysicalTransmit},
     services::{Radio, StationBinding, StationFinish, StationStage},
@@ -19,9 +19,7 @@ use rpt_advanced_core::{
     config::FanMode,
     config::resources::{
         candidate::{ResourceId, ResourceScope},
-        profiles::radio::{
-            AudioBackend, OutputRoute, RadioPortProfile, SignalSource, TurnoffMode, WiringProfile,
-        },
+        profiles::radio::{AudioBackend, OutputRoute, RadioPortProfile, SignalSource, TurnoffMode},
     },
     runtime::RuntimeError,
 };
@@ -1165,10 +1163,32 @@ impl ProvisionalRadio {
 }
 
 fn physical_interface(info: commissioning_hardware::AudioInterface) -> Interface {
+    let control_note = info
+        .identity
+        .as_ref()
+        .and_then(commissioning_presets::separate_control);
+    let separate_control = control_note.is_some();
+    let recommended = info
+        .identity
+        .as_ref()
+        .filter(|_| !separate_control)
+        .and_then(commissioning_presets::recommend);
+    let label = recommended
+        .map(|preset| preset.describe().name.to_owned())
+        .unwrap_or_else(|| {
+            format!(
+                "{} ({})",
+                info.identity
+                    .as_ref()
+                    .and_then(|identity| identity.product.as_deref())
+                    .unwrap_or("USB radio"),
+                info.device_identifier
+            )
+        });
     Interface {
         id: format!("usb:{}", info.device_identifier),
-        label: format!("USB radio {}", info.device_identifier),
-        available: true,
+        label,
+        available: !separate_control,
         location: Some(info.usb_interface_path),
         serial: info.serial,
         device_identifier: info.device_identifier,
@@ -1177,16 +1197,23 @@ fn physical_interface(info: commissioning_hardware::AudioInterface) -> Interface
             capture_gain: info.mixers.adc_gain,
             tx_a_gain: info.mixers.dac_a_gain,
             tx_b_gain: info.mixers.dac_b_gain,
-            cos: true,
-            ptt: true,
+            cos: !separate_control,
+            external_ctcss: !separate_control,
+            ptt: !separate_control,
             dsp_squelch: true,
             dsp_ctcss: true,
             dcs: true,
         },
-        control_pins: (1..=8)
-            .filter(|pin| WiringProfile::DudeUsb.ordinary_pin(*pin))
-            .map(|pin| pin.to_string())
-            .collect(),
+        control_pins: Vec::new(),
+        usb_identity: info.identity,
+        presets: if separate_control {
+            Vec::new()
+        } else {
+            commissioning_presets::choices(recommended)
+        },
+        recommended_preset: recommended,
+        selected_preset: None,
+        control_note,
     }
 }
 
@@ -1200,7 +1227,11 @@ fn public_pair(pair: commissioning_hardware::AudioPair) -> setup::AudioPair {
     }
 }
 
-fn hardware(interface: Interface, usb: bool) -> PortHardware {
+fn hardware(
+    mut interface: Interface,
+    usb: bool,
+    selected: Option<setup::PresetId>,
+) -> PortHardware {
     let backend = if usb { "radio_interface" } else { "alsa" };
     let pair = interface.audio.as_ref().expect("bound audio pair");
     let mut audio = json!({
@@ -1213,9 +1244,19 @@ fn hardware(interface: Interface, usb: bool) -> PortHardware {
     if let Some(serial) = &interface.serial {
         audio["usb_serial"] = json!(serial);
     }
+    let mut fields = Map::from_iter([("audio".into(), audio)]);
+    if let Some(preset) = selected {
+        let wiring = preset.wiring();
+        fields.insert("gpio".into(), json!({"wiring_profile": wiring}));
+        interface.selected_preset = Some(preset);
+        interface.capabilities.external_ctcss = preset.dedicated_ctcss();
+        if preset == setup::PresetId::DingotelSph {
+            interface.control_pins.push("3".into());
+        }
+    }
     PortHardware {
         selected: interface,
-        interface: Map::from_iter([("audio".into(), audio)]),
+        interface: fields,
     }
 }
 
@@ -1288,6 +1329,7 @@ impl Host {
                             })
                     {
                         interface.available = false;
+                        interface.control_note = None;
                     }
                 }
             }
@@ -1301,6 +1343,7 @@ impl Host {
                         .is_some_and(|other| pair.alsa_card == other.alsa_card)
                     {
                         interface.available = false;
+                        interface.control_note = None;
                     }
                 }
             }
@@ -1310,7 +1353,7 @@ impl Host {
 
     fn bind_commissioning(&self, selection: &Selection) -> Result<PortHardware, RuntimeError> {
         let selector = match selection {
-            Selection::Discovered { interface_id } => interface_id,
+            Selection::Discovered { interface_id, .. } => interface_id,
             Selection::Manual { manual } if manual.backend == setup::Backend::Usb => {
                 &manual.device_identifier
             }
@@ -1332,8 +1375,13 @@ impl Host {
                         ..Capabilities::default()
                     },
                     control_pins: Vec::new(),
+                    usb_identity: None,
+                    presets: Vec::new(),
+                    recommended_preset: None,
+                    selected_preset: None,
+                    control_note: None,
                 };
-                return Ok(hardware(entry, false));
+                return Ok(hardware(entry, false, None));
             }
         };
         let entry = self
@@ -1348,7 +1396,15 @@ impl Host {
         if !entry.available {
             return Err(RuntimeError::Busy);
         }
-        Ok(hardware(entry, true))
+        let requested = match selection {
+            Selection::Discovered { preset, .. } => *preset,
+            Selection::Manual { .. } => None,
+        };
+        let selected = requested.or(entry.recommended_preset);
+        if selected.is_some_and(|id| !entry.presets.iter().any(|preset| preset.id == id)) {
+            return Err(RuntimeError::Rejected);
+        }
+        Ok(hardware(entry, true, selected))
     }
 
     fn open_commissioning(

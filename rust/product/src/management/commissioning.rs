@@ -176,12 +176,18 @@ pub(super) fn stage_sections(
     let external = settings.rx_ctcss_source == radio::CtcssSource::External;
     let ctcss = settings.tone_family == radio::ToneFamily::Ctcss;
     let dcs = settings.tone_family == radio::ToneFamily::Dcs;
+    if external
+        && ctcss
+        && settings.rx_tone_enabled
+        && !hardware.selected.capabilities.external_ctcss
+    {
+        return Err(Fault::Invalid);
+    }
     let mut rx_ctcss = json!({"enabled":ctcss && settings.rx_tone_enabled,
         "frequency_hz":settings.rx_ctcss_hz,"gain_db":settings.ctcss_gain_db,
         "source": if external {"radio_interface_gpio"} else {"dsp"}});
     if external {
-        rx_ctcss["inverted"] = json!(settings.cos_inverted);
-        pin(&mut rx_ctcss, settings.cos_pin.as_deref());
+        rx_ctcss["inverted"] = json!(settings.rx_ctcss_inverted);
     } else if ctcss && settings.rx_tone_enabled {
         rx_ctcss["tones_hz"] = json!([settings.rx_ctcss_hz]);
     }
@@ -573,7 +579,7 @@ impl<R: Runtime> Backend<R> {
                 .browser_authority(principal)?
                 .permits(access::Permission::SiteAdministration, None);
         let multiport = Self::commissioning_multiport(&snapshot)?;
-        let settings = Settings {
+        let mut settings = Settings {
             multiport,
             cos_source: if !hardware.selected.capabilities.dsp_squelch
                 && hardware.selected.capabilities.cos
@@ -584,6 +590,9 @@ impl<R: Runtime> Backend<R> {
             },
             ..Settings::default()
         };
+        if let Some(preset) = hardware.selected.selected_preset {
+            preset.seed(&mut settings);
+        }
         let profile = self.compile_commissioning(id, &snapshot.revision, &settings, &hardware)?;
         let reading = self.runtime.commissioning_open(
             id,

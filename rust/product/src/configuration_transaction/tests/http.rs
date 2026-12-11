@@ -126,6 +126,11 @@ impl RuntimeFixture {
                     ..Default::default()
                 },
                 control_pins: Vec::new(),
+                usb_identity: None,
+                presets: Vec::new(),
+                recommended_preset: None,
+                selected_preset: None,
+                control_note: None,
             },
             interface: serde_json::Map::from_iter([(
                 "audio".into(),
@@ -229,11 +234,10 @@ impl Runtime for RuntimeFixture {
     ) -> Result<commissioning_fixture::PortHardware, Fault> {
         let hardware = Self::commissioning_hardware();
         match selection {
-            commissioning_fixture::Selection::Discovered { interface_id }
-                if *interface_id == hardware.selected.id =>
-            {
-                Ok(hardware)
-            }
+            commissioning_fixture::Selection::Discovered {
+                interface_id,
+                preset: None,
+            } if *interface_id == hardware.selected.id => Ok(hardware),
             _ => Err(Fault::Missing),
         }
     }

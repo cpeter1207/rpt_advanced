@@ -865,7 +865,9 @@ pub(super) fn response_document(route: &Route) -> Value {
 pub(super) fn document(route: &Route, create: bool) -> Value {
     let mut schema = match route.target {
         Target::Commissioning => json!({"oneOf":[
-            {"type":"object","properties":{"interface_id":{"type":"string","minLength":1,"maxLength":128}},
+            {"type":"object","properties":{
+                "interface_id":{"type":"string","minLength":1,"maxLength":128},
+                "preset":{"enum":crate::commissioning::PresetId::ALL}},
              "required":["interface_id"],"additionalProperties":false},
             {"type":"object","properties":{"manual":{"type":"object","properties":{
                 "backend":{"enum":["alsa","usb"]},"device_identifier":{"type":"string","minLength":1,"maxLength":128}},

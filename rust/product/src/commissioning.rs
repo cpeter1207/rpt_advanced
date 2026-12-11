@@ -1,6 +1,7 @@
 //! Shared wire and native types for an isolated radio setup session.
 
-use crate::management::Fault;
+pub use crate::commissioning_presets::{InterfacePreset, PresetId};
+use crate::{commissioning_hardware::UsbIdentity, management::Fault};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -21,6 +22,8 @@ pub struct Capabilities {
     pub tx_b_gain: bool,
     /// A native COS signal can be sampled.
     pub cos: bool,
+    /// A dedicated hardware CTCSS input can be selected independently of COS.
+    pub external_ctcss: bool,
     /// The test owner can request bounded, interlocked PTT.
     pub ptt: bool,
     /// The receive path can evaluate DSP carrier squelch.
@@ -65,8 +68,23 @@ pub struct Interface {
     pub audio: Option<AudioPair>,
     /// Control features of this interface and host.
     pub capabilities: Capabilities,
-    /// Ordinary radio-interface control pins that can be considered by a wizard.
+    /// Numbered COS inputs supported by the selected wiring, if any.
     pub control_pins: Vec<String>,
+    /// Identity read from the same USB device as the verified pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usb_identity: Option<UsbIdentity>,
+    /// Wiring choices the selected provider can actually apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<InterfacePreset>,
+    /// Product-specific suggestion, when the device reports a recognizable identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_preset: Option<PresetId>,
+    /// Wiring selected before opening this provisional radio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_preset: Option<PresetId>,
+    /// Guidance for a recognized interface whose actuator is outside this USB provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_note: Option<&'static str>,
 }
 
 /// Explicit selector when a user cannot identify their device in inventory.
@@ -97,6 +115,8 @@ pub enum Selection {
     Discovered {
         /// Exact advertised identifier.
         interface_id: String,
+        /// Optional wiring choice advertised for this exact interface.
+        preset: Option<PresetId>,
     },
     /// Bind an explicit audio selector.
     Manual {
@@ -108,7 +128,7 @@ pub enum Selection {
 impl Selection {
     pub(crate) fn valid(&self) -> bool {
         let selector = match self {
-            Self::Discovered { interface_id } => interface_id,
+            Self::Discovered { interface_id, .. } => interface_id,
             Self::Manual { manual } => &manual.device_identifier,
         };
         if selector.is_empty()
@@ -253,6 +273,8 @@ pub struct Settings {
     pub tx_dcs_code: String,
     /// Receive CTCSS decoder implementation.
     pub rx_ctcss_source: CtcssSource,
+    /// Invert the dedicated external CTCSS input independently of COS.
+    pub rx_ctcss_inverted: bool,
     /// Route of the transmit signaling audio.
     pub tone_output: ToneOutput,
 }
@@ -286,6 +308,7 @@ impl Default for Settings {
             rx_dcs_code: "023N".into(),
             tx_dcs_code: "023N".into(),
             rx_ctcss_source: CtcssSource::Dsp,
+            rx_ctcss_inverted: false,
             tone_output: ToneOutput::Shared,
         }
     }

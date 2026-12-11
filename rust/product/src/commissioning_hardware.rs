@@ -4,13 +4,17 @@ use rpt_advanced_core::runtime::RuntimeError;
 use serde::Serialize;
 use std::{
     ffi::{CStr, CString, c_char},
+    fs::{self, OpenOptions},
+    io::Read,
     mem::{offset_of, size_of, size_of_val},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 const AUDIO_ABI: u32 = 2;
 const VOLUME: u32 = 1; // RPTADV_AUDIO_CM119_MIXER_PATH_VOLUME
 const DEFAULT_CHANNELS: u32 = 1;
+const MAX_USB_ATTRIBUTE_BYTES: usize = 256;
 
 /// Resolved physical endpoints for the requested channel layout. Indexes are
 /// observational and are resolved again before acquiring the radio.
@@ -39,6 +43,19 @@ pub struct MixerCapabilities {
     pub dac_b_gain: bool,
 }
 
+/// Descriptors reported by the USB device behind the verified ALSA card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UsbIdentity {
+    /// USB vendor ID, as reported by the device.
+    pub vendor_id: u16,
+    /// USB product ID, as reported by the device.
+    pub product_id: u16,
+    /// Optional, bounded USB manufacturer descriptor.
+    pub manufacturer: Option<String>,
+    /// Optional, bounded USB product descriptor.
+    pub product: Option<String>,
+}
+
 /// One audio pair verified against the discovered CM119 HID topology.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AudioInterface {
@@ -48,6 +65,8 @@ pub struct AudioInterface {
     pub usb_interface_path: String,
     /// USB serial when provided by the physical device.
     pub serial: Option<String>,
+    /// Passive USB identity evidence for this exact ALSA device.
+    pub identity: Option<UsbIdentity>,
     /// Verified capture and playback pair.
     pub audio: AudioPair,
     /// Mixer capabilities reported for the same USB interface.
@@ -108,6 +127,83 @@ fn component<const N: usize>(field: &[c_char; N]) -> Option<String> {
     )
 }
 
+fn usb_interface_device(name: &str) -> Option<&str> {
+    let (device, interface) = name.split_once(':')?;
+    let (bus, route) = device.split_once('-')?;
+    let (configuration, number) = interface.split_once('.')?;
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(bus) && route.split('.').all(digits) && digits(configuration) && digits(number))
+        .then_some(device)
+}
+
+fn usb_attribute(device: &Path, name: &str) -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(device.join(name))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut value = String::new();
+    file.take((MAX_USB_ATTRIBUTE_BYTES + 1) as u64)
+        .read_to_string(&mut value)
+        .ok()?;
+    if value.len() > MAX_USB_ATTRIBUTE_BYTES {
+        return None;
+    }
+    let text = value.trim_end_matches(['\r', '\n']).trim_matches(' ');
+    (!text.is_empty()
+        && !text.chars().any(|character| {
+            character.is_control()
+                || matches!(character, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }))
+    .then(|| text.to_owned())
+}
+
+fn usb_identity(
+    sysfs: &Path,
+    topology: &str,
+    usb_interface: &str,
+    card: u32,
+) -> Option<UsbIdentity> {
+    if usb_interface_device(usb_interface)? != topology {
+        return None;
+    }
+    let bus = sysfs.join("bus/usb/devices");
+    let device = fs::canonicalize(bus.join(topology)).ok()?;
+    let interface = fs::canonicalize(bus.join(usb_interface)).ok()?;
+    let sound = fs::canonicalize(sysfs.join(format!("class/sound/card{card}/device"))).ok()?;
+    let nearest_interface = sound.ancestors().find(|path| {
+        path.file_name()
+            .and_then(|name| usb_interface_device(name.to_str()?))
+            .is_some()
+    })?;
+    // Bind descriptors to the direct parent of the card's nearest USB interface.
+    // Never borrow identity from an upstream hub, sibling interface, or a reused card number.
+    if device.file_name()?.to_str()? != topology
+        || interface.file_name()?.to_str()? != usb_interface
+        || interface.parent()? != device
+        || nearest_interface != interface
+        || !device.starts_with(fs::canonicalize(sysfs.join("devices")).ok()?)
+    {
+        return None;
+    }
+    let id = |name| {
+        let text = usb_attribute(&device, name)?;
+        if text.len() != 4 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(&text, 16).ok()
+    };
+    Some(UsbIdentity {
+        vendor_id: id("idVendor")?,
+        product_id: id("idProduct")?,
+        manufacturer: usb_attribute(&device, "manufacturer"),
+        product: usb_attribute(&device, "product"),
+    })
+}
+
 fn usb_match(
     topology: &str,
     value: &abi::rptadv_audio_usb_device_match,
@@ -117,14 +213,14 @@ fn usb_match(
         return None;
     }
     let path = component(&value.usb_interface_path)?;
-    let (device, _) = path.split_once(':')?;
-    if topology != device {
+    if usb_interface_device(&path)? != topology {
         return None;
     }
     Some(AudioInterface {
         device_identifier: topology.to_owned(),
         usb_interface_path: path,
         serial: component(&value.usb_serial).filter(|serial| !serial.is_empty()),
+        identity: None,
         audio: pair(&value.selection, DEFAULT_CHANNELS, playback_channels)?,
         mixers: MixerCapabilities::default(),
     })
@@ -192,6 +288,12 @@ pub fn inventory() -> Result<Vec<AudioInterface>, RuntimeError> {
                 }
             }
             let mut interface = usb_match(&topology, &matched, request.output_device_channels)?;
+            interface.identity = usb_identity(
+                Path::new("/sys"),
+                &interface.device_identifier,
+                &interface.usb_interface_path,
+                interface.audio.alsa_card_index,
+            );
             if let Some(probe) = mixers {
                 let native_path = CString::new(interface.usb_interface_path.as_str()).ok()?;
                 // SAFETY: Initialized caller-sized POD and the borrowed selector
@@ -233,6 +335,94 @@ pub fn resolve_manual(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::symlink, path::PathBuf, process::Command};
+
+    struct Sysfs(PathBuf);
+
+    impl Sysfs {
+        fn fixture() -> Self {
+            let directory = Command::new("mktemp").arg("-d").output().unwrap();
+            assert!(directory.status.success());
+            let root = PathBuf::from(String::from_utf8(directory.stdout).unwrap().trim());
+            for directory in [
+                "bus/usb/devices",
+                "class/sound/card2",
+                "devices/usb1/1-2/1-2:1.0/sound",
+                "devices/usb1/1-3/1-3:1.0",
+            ] {
+                fs::create_dir_all(root.join(directory)).unwrap();
+            }
+            for (symlink_name, target) in [
+                ("bus/usb/devices/1-2", "devices/usb1/1-2"),
+                ("bus/usb/devices/1-2:1.0", "devices/usb1/1-2/1-2:1.0"),
+                ("class/sound/card2/device", "devices/usb1/1-2/1-2:1.0/sound"),
+            ] {
+                symlink(root.join(target), root.join(symlink_name)).unwrap();
+            }
+            let fixture = Self(root);
+            fixture.write("idVendor", b"0d8c\n");
+            fixture.write("idProduct", b"0013\n");
+            fixture
+        }
+
+        fn write(&self, name: &str, value: &[u8]) {
+            fs::write(self.0.join("devices/usb1/1-2").join(name), value).unwrap();
+        }
+    }
+
+    impl Drop for Sysfs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn usb_identity_preserves_generic_and_branded_descriptors_as_evidence() {
+        let sysfs = Sysfs::fixture();
+        sysfs.write("manufacturer", b"C-Media Electronics Inc.\n");
+        sysfs.write("product", b"USB Audio Device\n");
+        let generic = usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).unwrap();
+        assert_eq!((generic.vendor_id, generic.product_id), (0x0d8c, 0x0013));
+        assert_eq!(
+            generic.manufacturer.as_deref(),
+            Some("C-Media Electronics Inc.")
+        );
+        assert_eq!(generic.product.as_deref(), Some("USB Audio Device"));
+
+        sysfs.write("manufacturer", b"Masters Communications\n");
+        sysfs.write("product", b"RA-35\n");
+        let branded = usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).unwrap();
+        assert_eq!(
+            (branded.vendor_id, branded.product_id),
+            (generic.vendor_id, generic.product_id)
+        );
+        assert_eq!(
+            branded.manufacturer.as_deref(),
+            Some("Masters Communications")
+        );
+        assert_eq!(branded.product.as_deref(), Some("RA-35"));
+    }
+
+    #[test]
+    fn usb_identity_requires_the_same_audio_interface_and_bounds_optional_strings() {
+        let sysfs = Sysfs::fixture();
+        assert!(usb_identity(&sysfs.0, "1-3", "1-2:1.0", 2).is_none());
+        assert!(usb_identity(&sysfs.0, "1-2", "../1-2:1.0", 2).is_none());
+        assert!(usb_identity(&sysfs.0, "1-2", "1-2:1.0", 3).is_none());
+        let card = sysfs.0.join("class/sound/card2/device");
+        fs::remove_file(&card).unwrap();
+        symlink(sysfs.0.join("devices/usb1/1-3/1-3:1.0"), &card).unwrap();
+        assert!(usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).is_none());
+        fs::remove_file(&card).unwrap();
+        symlink(sysfs.0.join("devices/usb1/1-2/1-2:1.0"), &card).unwrap();
+        sysfs.write("manufacturer", b"one\ntwo\n");
+        sysfs.write("product", &[b'x'; 1024]);
+        let safe = usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).unwrap();
+        assert_eq!(safe.manufacturer, None);
+        assert_eq!(safe.product, None);
+        sysfs.write("idProduct", b"+013\n");
+        assert!(usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).is_none());
+    }
 
     #[test]
     fn usb_pair_requires_both_native_directions_and_the_selected_hid_topology() {

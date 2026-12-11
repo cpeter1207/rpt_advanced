@@ -14,6 +14,8 @@ mod commissioning_calibration;
 #[cfg(target_os = "linux")]
 pub mod commissioning_hardware;
 #[cfg(target_os = "linux")]
+mod commissioning_presets;
+#[cfg(target_os = "linux")]
 pub mod configuration_capture;
 #[cfg(target_os = "linux")]
 pub mod configuration_manifest;

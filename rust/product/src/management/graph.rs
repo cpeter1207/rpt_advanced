@@ -589,7 +589,8 @@ mod factory_profile_tests {
     #[test]
     fn commissioning_profiles_use_the_reserved_id_and_resolve_both_audio_paths() {
         use crate::commissioning::{
-            Capabilities, Interface, Mode, PortHardware, Settings, ToneFamily, ToneOutput,
+            Capabilities, CosSource, CtcssSource, Interface, Mode, PortHardware, Settings,
+            ToneFamily, ToneOutput,
         };
         use rpt_advanced_core::config::resources::profiles::radio::{
             DuplexMode, OutputRoute, SignalSource,
@@ -622,10 +623,12 @@ mod factory_profile_tests {
             selected: Interface {
                 id: "usb:1-1".into(), label: "Fixture".into(), available: true,
                 device_identifier: "1-1".into(), serial: None, location: None, audio: None,
-                capabilities: Capabilities { ptt: true, ..Capabilities::default() }, control_pins: Vec::new(),
+                capabilities: Capabilities { ptt: true, external_ctcss: true, ..Capabilities::default() }, control_pins: Vec::new(),
+                usb_identity: None, presets: Vec::new(), recommended_preset: None, selected_preset: None,
+                control_note: None,
             },
             interface: json!({"audio":{"backend":"radio_interface","device_selection":"exact","device_identifier":"1-1",
-                "input_device_channels":1,"output_device_channels":2}}).as_object().unwrap().clone(),
+                "input_device_channels":1,"output_device_channels":2}, "gpio":{"wiring_profile":"sphusb"}}).as_object().unwrap().clone(),
         };
         let settings = Settings {
             name: "Hilltop repeater".into(),
@@ -635,12 +638,17 @@ mod factory_profile_tests {
             rx_tone_enabled: true,
             tx_tone_enabled: true,
             tone_output: ToneOutput::B,
+            cos_source: CosSource::Hardware,
+            cos_pin: Some("3".into()),
+            cos_inverted: true,
+            rx_ctcss_source: CtcssSource::External,
+            rx_ctcss_inverted: false,
             deemphasis: false,
             squelch_level: 844,
             rx_gain_db: -2.0,
             dtmf_gain_db: 3.0,
             ctcss_gain_db: 4.0,
-            ptt_pin: Some("3".into()),
+            ptt_pin: Some("4".into()),
             ..Settings::default()
         };
         crate::management::commissioning::stage_sections(&mut graph, id, &settings, &hardware)
@@ -660,6 +668,10 @@ mod factory_profile_tests {
         assert!(!profile.rx_audio.deemphasis.enabled);
         assert_eq!(profile.rx_audio.input_gain_db, -2.0);
         assert_eq!(profile.signals.rx.squelch.level, 844);
+        assert_eq!(profile.signals.rx.squelch.binding.pins.len(), 1);
+        assert!(profile.signals.rx.squelch.binding.inverted);
+        assert!(profile.signals.rx.ctcss.binding.pins.is_empty());
+        assert!(!profile.signals.rx.ctcss.binding.inverted);
         assert_eq!(profile.signals.rx.dtmf_gain_db, 3.0);
         assert_eq!(profile.signals.rx.ctcss.gain_db, 4.0);
         assert!(profile.signals.tx.ctcss.enabled);
