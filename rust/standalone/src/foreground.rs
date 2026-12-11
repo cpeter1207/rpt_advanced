@@ -1,10 +1,14 @@
 //! Standalone process startup, SIGHUP reload, and graceful signal shutdown.
 
 #[cfg(target_os = "linux")]
+#[path = "pcm_recovery.rs"]
+mod pcm_recovery;
+
+#[cfg(target_os = "linux")]
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -52,7 +56,22 @@ pub fn run_managed(path: &Path) -> Result<std::process::ExitCode, ForegroundErro
     install_signal_handlers()?;
     let (runtime, started) = crate::runtime::ProductRuntime::start_management(&provisioning)
         .map_err(ForegroundError::Runtime)?;
-    supervise(runtime, started, &STOP, &RELOAD)
+    let mut radio = pcm_recovery::PcmRecovery::new(Instant::now());
+    let managed = service_actions_enabled();
+    supervise(runtime, started, &STOP, &RELOAD, || {
+        managed
+            && radio.restart_due(
+                Instant::now(),
+                Path::new("/proc/self/fd"),
+                Path::new("/sys/class/sound"),
+                Path::new("/dev/snd"),
+            )
+    })
+}
+
+/// Whether an external service manager owns restart and stop requests.
+pub(crate) fn service_actions_enabled() -> bool {
+    std::env::var_os("RPT_ADVANCED_SERVICE_ACTIONS").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 /// Process the active runtime and drain retained owners before reporting the exit.
@@ -62,7 +81,9 @@ pub(crate) fn supervise(
     started: bool,
     stop: &AtomicBool,
     reload: &AtomicBool,
+    mut radio_restart_due: impl FnMut() -> bool,
 ) -> Result<std::process::ExitCode, ForegroundError> {
+    let mut recovering_radio = false;
     let result = if started {
         eprintln!("rpt-advanced management service started");
         let mut exit = std::process::ExitCode::SUCCESS;
@@ -70,6 +91,16 @@ pub(crate) fn supervise(
         while !stop.load(Ordering::Acquire) {
             if let Some(requested) = runtime.service_exit() {
                 exit = requested;
+                break;
+            }
+            if radio_restart_due() && !stop.load(Ordering::Acquire) {
+                eprintln!("rpt-advanced: disconnected radio PCM device returned; restarting");
+                // The normal drain gets the same grace as systemd's default stop
+                // timeout. A blocked native stop must not prevent the restart.
+                // SAFETY: this process does not otherwise use SIGALRM.
+                unsafe { libc::alarm(90) };
+                recovering_radio = true;
+                exit = std::process::ExitCode::FAILURE;
                 break;
             }
             if pending || reload.swap(false, Ordering::AcqRel) {
@@ -93,6 +124,10 @@ pub(crate) fn supervise(
     // failure. DSO/context ownership survives each unsuccessful drain attempt.
     while runtime.stop().is_err() {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if recovering_radio {
+        // SAFETY: cancel the recovery-only process timer after the drain.
+        unsafe { libc::alarm(0) };
     }
     result
 }
