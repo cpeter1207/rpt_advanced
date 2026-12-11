@@ -408,12 +408,19 @@ fn sdp_offer() -> Value {
         "description":"Session description in SDP. The decoded size may not exceed 64 KiB."})
 }
 
+pub(super) fn has_site_defaults(route: &Route) -> bool {
+    route.path.starts_with("/configuration/site/")
+        && matches!(route.target, Target::Section(kind) if super::factory_defaults::SITE_SECTIONS.contains(&kind))
+}
+
 pub(super) fn name(route: &Route, create: bool) -> String {
-    if create {
-        format!("{}-create", route.profile)
+    let prefix = if has_site_defaults(route) {
+        "site-"
     } else {
-        route.profile.clone()
-    }
+        ""
+    };
+    let suffix = if create { "-create" } else { "" };
+    format!("{prefix}{}{suffix}", route.profile)
 }
 
 pub(super) fn response_name(route: &Route) -> String {

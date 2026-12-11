@@ -1780,6 +1780,29 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             create_schema.body["properties"]["configuration"]["properties"]["inherit_from"]
                 .is_object()
         );
+        let site_radio = client.get("/api/v1/configuration/site/radio/");
+        let radio_profile = client.get(
+            site_radio.body["_links"]["profile"]["href"]
+                .as_str()
+                .unwrap(),
+        );
+        let reset_schema = client.get(
+            radio_profile.body["_links"]["describedby"]["href"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(reset_schema.code, 200);
+        assert_eq!(
+            reset_schema.body["properties"]["configuration"]["x-factory-defaults"]["duplex_mode"],
+            "half"
+        );
+        let port_schema = client.get("/api/v1/schemas/radio/");
+        assert_eq!(port_schema.code, 200);
+        assert!(
+            port_schema.body["properties"]["configuration"]
+                .get("x-factory-defaults")
+                .is_none()
+        );
         let event = client.get("/api/v1/schemas/event/");
         assert!(event.body["properties"]["start"].is_object());
         assert!(event.body["properties"].get("configuration").is_none());
