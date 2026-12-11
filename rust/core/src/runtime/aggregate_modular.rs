@@ -279,6 +279,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             };
             let (mut receive, digits) = DtmfWorker::new(generation_id, settings.dtmf_muting)
                 .map_err(|_| RuntimeError::Preparation)?;
+            receive.set_input_gain(settings.dtmf_gain_db, bounds.receive_maximum);
             receive.bind_receive_mute(telemetry.rx_mute().clone());
             let activity = controller.activity();
             let generation = RuntimeGeneration::prepare(

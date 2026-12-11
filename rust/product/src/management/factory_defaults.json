@@ -27,6 +27,9 @@
       },
       "dcs": {
         "enabled": false
+      },
+      "dtmf": {
+        "gain_db": 0
       }
     },
     "tx-audio": {

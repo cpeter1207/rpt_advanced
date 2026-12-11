@@ -33,6 +33,7 @@ impl RuntimeConfiguration {
             enabled: scope.metadata.enabled,
             full_duplex: radio.general.full_duplex(),
             dtmf_muting: scope.policy.muting,
+            dtmf_gain_db: radio.signals.rx.dtmf_gain_db,
             dtmf_regeneration: scope.policy.regeneration,
             parrot_enabled: radio.general.parrot_enabled,
             squelch_delay_ms: radio.signals.rx.squelch_delay_ms.into(),

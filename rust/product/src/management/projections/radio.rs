@@ -61,6 +61,7 @@ fn rx_signals(s: &RxSignals) -> Value {
     ctcss["override"] = json!(s.ctcss.override_enabled);
     json!({"squelch":squelch,"ctcss":ctcss,"vad":{"enabled":s.vad_enabled,"mode":s.vad_mode.as_str(),"timing":{"hang_ms":s.vad_hang_ms}},
         "dcs":{"enabled":s.dcs.enabled,"source":s.dcs.source.as_str(),"code":digital(s.dcs.code)},
+        "dtmf":{"gain_db":s.dtmf_gain_db},
         "timing":{"on_delay_ms":s.on_delay_ms,"squelch_delay_ms":s.squelch_delay_ms,"kerchunk_max_ms":s.kerchunk_max_ms}})
 }
 fn tx_signals(s: &TxSignals) -> Value {

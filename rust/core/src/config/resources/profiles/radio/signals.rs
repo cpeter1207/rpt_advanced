@@ -120,6 +120,8 @@ pub struct RxSignals {
     pub ctcss: RxCtcss,
     /// DCS qualification.
     pub dcs: RxDcs,
+    /// Input gain in dB for the local RF DTMF detector.
+    pub dtmf_gain_db: f64,
     /// Effective public RX-on delay in milliseconds.
     pub on_delay_ms: u32,
     /// Delay before opening receive in 20-ms blocks.
@@ -290,6 +292,7 @@ impl RxSignals {
                 source: SignalSource::read(v.text(&["dcs", "source"], "dsp")),
                 code: DigitalCode::read(v),
             },
+            dtmf_gain_db: v.number(&["dtmf", "gain_db"], 0.0),
             on_delay_ms,
             on_delay_blocks: on_delay_ms.div_ceil(20),
             squelch_delay_ms: v.uint(&["timing", "squelch_delay_ms"], 0),

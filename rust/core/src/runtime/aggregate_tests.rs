@@ -4887,6 +4887,81 @@ fn runtime_can_be_transferred_to_its_serialized_executor_owner() {
 }
 
 #[test]
+fn rf_dtmf_gain_changes_detection_without_changing_unmuted_programme() {
+    use super::dtmf::DigitEvent;
+
+    let cases = [
+        (None, false, 0.001, false),
+        (Some(24.0), false, 0.001, true),
+        (Some(24.0), true, 0.001, true),
+        (Some(-24.0), false, 0.031, false),
+        (Some(31.0), false, 0.001, false),
+    ];
+    for (gain_db, muting, amplitude, decodes) in cases {
+        let mut resources = [(PORT, ResourceKind::Command, "", json!({"muting": muting}))].to_vec();
+        if let Some(gain_db) = gain_db {
+            resources.push((
+                PORT,
+                ResourceKind::RxSignaling,
+                "",
+                json!({"dtmf": {"gain_db": gain_db}}),
+            ));
+        }
+        let configuration = station_fixture::configuration(&[(PORT, "radio")], &resources);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = station_fixture::start(
+            configuration.clone(),
+            &Media,
+            adapter,
+            |_, _| Ok(Box::new(Device(log.clone()))),
+            clock(),
+        )
+        .unwrap();
+        let port = runtime.node(PORT).unwrap();
+        let (mut rx, _tx) = port.register_audio().unwrap();
+        for block in 0..7 {
+            let input = std::array::from_fn::<_, 612, _>(|offset| {
+                if block >= 4 {
+                    return 0.0;
+                }
+                let phase = std::f32::consts::TAU * (block * 612 + offset) as f32 / 48_000.0;
+                amplitude * ((phase * 697.0).sin() + (phase * 1209.0).sin())
+            });
+            let mut output = input;
+            let mut generation = rx.acquire().unwrap();
+            generation
+                .state()
+                .process(true, &mut output, (block as u64 + 1) * 13);
+            if muting && block == 2 {
+                assert!(generation.state().suppressing());
+                assert_eq!(output, [0.0; 612]);
+            } else if !muting {
+                assert_eq!(output, input, "{gain_db:?} dB changed programme PCM");
+            }
+        }
+        rx.acquire().unwrap().state().process(false, &mut [], 92);
+        let mut events = port.drain_digits();
+        assert_eq!(events.pop(), Some(DigitEvent::Unkey { now_ms: 92 }));
+        let digits: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                DigitEvent::Digit { digit, .. } => Some(digit),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            digits,
+            if decodes { vec!['1'] } else { vec![] },
+            "{gain_db:?} dB"
+        );
+        assert_eq!(
+            configuration.radio.warnings().len(),
+            usize::from(gain_db == Some(31.0))
+        );
+    }
+}
+
+#[test]
 fn control_views_and_real_radio_digit_drain_share_one_current_node() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let document = station_fixture::configuration(

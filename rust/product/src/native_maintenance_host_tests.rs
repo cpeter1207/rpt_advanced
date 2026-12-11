@@ -454,14 +454,24 @@ fn effective_preview_recovery_restores_same_station_before_durable_adoption() {
     let same = configuration("usb", &[]);
     let disabled = stations(&[(LOCAL, "1000", "usb", json!({"enabled":false}))], &[]);
     let link_dsp = configuration("usb", &[(Kind::PeerAudio, "", json!({"input_gain_db":-6}))]);
-    let preview = configuration("usb", &[(Kind::RxAudio, "", json!({"output_gain_db":-6}))]);
+    let dtmf_gain = configuration(
+        "usb",
+        &[(Kind::RxSignaling, "", json!({"dtmf":{"gain_db":6}}))],
+    );
+    let preview = configuration(
+        "usb",
+        &[
+            (Kind::RxAudio, "", json!({"output_gain_db":-6})),
+            (Kind::RxSignaling, "", json!({"dtmf":{"gain_db":0}})),
+        ],
+    );
     calls.lock().unwrap().operations.clear();
     assert!(
         open_preview(&mut host, Some(same.runtime()))
             .unwrap()
             .is_none()
     );
-    for rejected in [&disabled, &link_dsp] {
+    for rejected in [&disabled, &link_dsp, &dtmf_gain] {
         assert!(matches!(
             open_preview(&mut host, Some(rejected.runtime())),
             Err(RuntimeError::Rejected)

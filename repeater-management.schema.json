@@ -766,6 +766,19 @@
             },
             "dcs": {
               "$ref": "#/$defs/rxDcs"
+            },
+            "dtmf": {
+              "type": "object",
+              "properties": {
+                "gain_db": {
+                  "type": "number",
+                  "minimum": -30,
+                  "maximum": 30,
+                  "default": 0,
+                  "description": "Input gain in dB for the local RF DTMF detector."
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false
