@@ -1,2 +1,3 @@
-# CM119 HID control interface used for PTT, COR, and GPIO.
+# Supported CM119 USB interfaces for PTT, COR, and GPIO.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0d8c", ATTR{idProduct}=="0013", GROUP="rpt-advanced", MODE="0660"
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0d8c", ATTR{idProduct}=="013c", GROUP="rpt-advanced", MODE="0660"
