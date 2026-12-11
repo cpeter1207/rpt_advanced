@@ -1,4 +1,4 @@
-rpt-advanced (0.1.0~alpha26+defaultsqa1-1) UNRELEASED; urgency=medium
+rpt-advanced (0.1.0~alpha26+defaultsqa2-1) UNRELEASED; urgency=medium
 
   * Preview the shipped-defaults split on a disposable ARM64 machine only.
 

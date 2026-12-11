@@ -1,4 +1,4 @@
-# Template for the temporary preview branch only; replace 97b10bf2648d218d1a206bb5a1cfc431124d8de8
+# Template for the temporary preview branch only; replace cdef324913042ff8e98f0ddce2885cfd6b30544c
 # with the exact pushed companion commit. Keep the production caller unchanged.
 name: Required quality
 on:
@@ -21,7 +21,7 @@ jobs:
     uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@main
   defaults-arm64-review:
     if: github.event_name == 'workflow_dispatch' && inputs.defaults_arm64_review_only && startsWith(github.ref, 'refs/heads/codex/defaults-qa-')
-    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@97b10bf2648d218d1a206bb5a1cfc431124d8de8
+    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@cdef324913042ff8e98f0ddce2885cfd6b30544c
     with:
       defaults_arm64_review_only: true
-      defaults_review_tools_ref: 97b10bf2648d218d1a206bb5a1cfc431124d8de8
+      defaults_review_tools_ref: cdef324913042ff8e98f0ddce2885cfd6b30544c
