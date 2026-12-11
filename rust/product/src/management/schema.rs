@@ -982,7 +982,7 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
 }
 
 fn resource(kind: Kind, route: &Route, create: bool) -> Value {
-    use super::factory_defaults::{self, PortProfile};
+    use super::factory_defaults::{Catalog, PortProfile};
     let port = route.path.contains("{port}");
     let mut cfg = field_schema(kind, kind == Kind::Metadata && (create || port));
     if create {
@@ -995,15 +995,22 @@ fn resource(kind: Kind, route: &Route, create: bool) -> Value {
                 });
             }
             Kind::Identifier => {
-                cfg["properties"]["timing"]["properties"]["interval_ms"]["default"] =
-                    factory_defaults::identifier_interval().clone();
+                if let Some(catalog) = Catalog::load() {
+                    cfg["properties"]["timing"]["properties"]["interval_ms"]["default"] =
+                        catalog.identifier_interval().clone();
+                }
             }
             Kind::Courtesy => {
-                cfg["x-factory-courtesy-tones"] = factory_defaults::courtesy().clone()
+                if let Some(catalog) = Catalog::load() {
+                    cfg["x-factory-courtesy-tones"] = catalog.courtesy().clone();
+                }
             }
             _ => {}
         }
-    } else if !port && let Some(defaults) = factory_defaults::site(kind) {
+    } else if !port
+        && let Some(catalog) = Catalog::load()
+        && let Some(defaults) = catalog.site(kind)
+    {
         cfg["x-factory-defaults"] = defaults.clone();
     }
     let mut s = if kind == Kind::Event {

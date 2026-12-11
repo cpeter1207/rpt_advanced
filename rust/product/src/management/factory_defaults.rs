@@ -2,24 +2,80 @@
 
 use rpt_advanced_core::config::resources::candidate::ResourceKind as Kind;
 use serde_json::{Map, Value, json};
-use std::sync::LazyLock;
+use std::{fs::File, io::Read, path::Path};
 
-static CATALOG: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("factory_defaults.json")).expect("canonical factory defaults")
-});
+/// Stable provisionable site sections shared by the first-publication proof.
+pub(crate) const SITE_SECTIONS: [Kind; 7] = [
+    Kind::Radio,
+    Kind::RxAudio,
+    Kind::RxSignaling,
+    Kind::TxAudio,
+    Kind::TxSignaling,
+    Kind::PeerAudio,
+    Kind::TelemetrySettings,
+];
 
-/// Standalone settings staged when an empty site is provisioned.
-pub(crate) fn site_sections() -> impl Iterator<Item = (Kind, &'static Value)> {
-    Kind::catalog().filter_map(|kind| {
-        CATALOG["site"]
-            .get(kind.as_str())
-            .map(|fields| (kind, fields))
-    })
-}
+const MAX_BYTES: u64 = 64 * 1024;
 
-/// Values used by site-scoped Reset to Defaults alongside inherited settings.
-pub(super) fn site(kind: Kind) -> Option<&'static Value> {
-    CATALOG["site"].get(kind.as_str())
+/// One immutable view of the shipped defaults for an authoring operation.
+pub(crate) struct Catalog(Value);
+
+impl Catalog {
+    /// Read the package-owned catalog, never the operator's working files.
+    pub(crate) fn load() -> Option<Self> {
+        #[cfg(not(test))]
+        const PATH: &str = "/usr/share/rpt-advanced/factory-defaults-v1.json";
+        #[cfg(test)]
+        const PATH: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/management/factory_defaults.fixture.json"
+        );
+        Self::load_at(Path::new(PATH))
+    }
+
+    fn load_at(path: &Path) -> Option<Self> {
+        let mut bytes = Vec::new();
+        File::open(path)
+            .ok()?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return None;
+        }
+        let catalog = rptadv_json::decode_value(&bytes).ok()?;
+        let fields = catalog.as_object()?;
+        let groups = [fields.get("site")?, fields.get("port")?];
+        if !groups.iter().all(|group| group.is_object())
+            || !fields.get("new_identifier_interval_ms")?.is_u64()
+            || !fields.get("courtesy_tones")?.is_object()
+        {
+            return None;
+        }
+        Some(Self(catalog))
+    }
+
+    /// Standalone settings staged when an empty site is provisioned.
+    pub(crate) fn site_sections(&self) -> impl Iterator<Item = (Kind, &Value)> {
+        SITE_SECTIONS
+            .into_iter()
+            .filter_map(|kind| self.site(kind).map(|fields| (kind, fields)))
+    }
+
+    /// Values used by site-scoped Reset to Defaults alongside inherited settings.
+    pub(super) fn site(&self, kind: Kind) -> Option<&Value> {
+        self.0["site"].get(kind.as_str())
+    }
+
+    /// Applicable AllStarLink runtime default, materialized only for new members.
+    pub(super) fn identifier_interval(&self) -> &Value {
+        &self.0["new_identifier_interval_ms"]
+    }
+
+    /// Stock tone shapes offered on creation. A preset grants no automatic route.
+    pub(super) fn courtesy(&self) -> &Value {
+        &self.0["courtesy_tones"]
+    }
 }
 
 /// Radio behavior selected during creation. A selector never becomes port metadata.
@@ -52,25 +108,29 @@ impl PortProfile {
     }
 
     /// Authored section overrides keeping duplex and transmitter timing together.
-    pub(super) fn sections(self) -> impl Iterator<Item = (Kind, Map<String, Value>)> {
-        let values = &CATALOG["port"][self.as_str()];
+    pub(super) fn sections(
+        self,
+        catalog: &Catalog,
+    ) -> impl Iterator<Item = (Kind, Map<String, Value>)> {
+        let values = &catalog.0["port"][self.as_str()];
         Kind::catalog().filter_map(move |kind| {
             values
                 .get(kind.as_str())
-                .map(|fields| (kind, fields.as_object().expect("factory section").clone()))
+                .and_then(Value::as_object)
+                .map(|fields| (kind, fields.clone()))
         })
     }
 }
 
 /// Seed optional fields only while creating a new identifier or generated courtesy.
-pub(super) fn new_member(kind: Kind, fields: &mut Map<String, Value>) {
+pub(super) fn new_member(catalog: &Catalog, kind: Kind, fields: &mut Map<String, Value>) {
     match kind {
         Kind::Identifier => {
             let timing = fields.entry("timing").or_insert_with(|| json!({}));
             if let Some(timing) = timing.as_object_mut() {
                 timing
                     .entry("interval_ms")
-                    .or_insert_with(|| identifier_interval().clone());
+                    .or_insert_with(|| catalog.identifier_interval().clone());
             }
         }
         Kind::Courtesy
@@ -81,7 +141,7 @@ pub(super) fn new_member(kind: Kind, fields: &mut Map<String, Value>) {
             if let Some(tone) = fields
                 .get("input")
                 .and_then(Value::as_str)
-                .and_then(|input| courtesy().get(input))
+                .and_then(|input| catalog.courtesy().get(input))
             {
                 fields.insert("tone".into(), json!({"sequence":tone}));
             }
@@ -90,23 +150,62 @@ pub(super) fn new_member(kind: Kind, fields: &mut Map<String, Value>) {
     }
 }
 
-/// Applicable AllStarLink runtime default, materialized only for new members.
-pub(super) fn identifier_interval() -> &'static Value {
-    &CATALOG["new_identifier_interval_ms"]
-}
-
-/// Stock tone shapes offered on creation. A preset grants no automatic route.
-pub(super) fn courtesy() -> &'static Value {
-    &CATALOG["courtesy_tones"]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rpt_advanced_core::management::routes::{Target, inventory};
 
     #[test]
+    fn catalog_read_is_bounded_and_tracks_package_replacement() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "rptadv-defaults-{}",
+            rptadv_peer_support::working_files::transaction::new_identity().unwrap()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let file = root.join("factory-defaults-v1.json");
+        assert!(Catalog::load_at(&file).is_none());
+        for invalid in [
+            "null",
+            "{",
+            r#"{"site":{},"site":{}}"#,
+            r#"{"port":{}}"#,
+            r#"{"site":{},"port":[],"new_identifier_interval_ms":1,"courtesy_tones":{}}"#,
+            r#"{"site":{},"port":{},"new_identifier_interval_ms":null,"courtesy_tones":{}}"#,
+            r#"{"site":{},"port":{},"new_identifier_interval_ms":1,"courtesy_tones":[]}"#,
+        ] {
+            fs::write(&file, invalid).unwrap();
+            assert!(Catalog::load_at(&file).is_none());
+        }
+        fs::write(&file, vec![b' '; MAX_BYTES as usize + 1]).unwrap();
+        assert!(Catalog::load_at(&file).is_none());
+
+        let old = Catalog::load().unwrap();
+        fs::write(&file, serde_json::to_vec(&old.0).unwrap()).unwrap();
+        let selected = Catalog::load_at(&file).unwrap();
+        let mut update = old.0;
+        update["new_identifier_interval_ms"] = json!(240_000);
+        let next = root.join("next");
+        fs::write(&next, serde_json::to_vec(&update).unwrap()).unwrap();
+        fs::rename(next, &file).unwrap();
+        assert_eq!(selected.identifier_interval(), &json!(300_000));
+        assert_eq!(
+            Catalog::load_at(&file).unwrap().identifier_interval(),
+            &json!(240_000)
+        );
+    }
+
+    #[test]
     fn setup_schema_and_seed_share_portable_defaults() {
+        let catalog = Catalog::load().unwrap();
         let routes = inventory();
         let ports = &routes["/configuration/ports/"];
         let create = super::super::schema::document(ports, true);
@@ -133,29 +232,29 @@ mod tests {
         let schema = super::super::schema::document(site_radio, false);
         assert_eq!(
             &schema["properties"]["configuration"]["x-factory-defaults"],
-            site(Kind::Radio).unwrap()
+            catalog.site(Kind::Radio).unwrap()
         );
 
         let mut id = Map::new();
-        new_member(Kind::Identifier, &mut id);
+        new_member(&catalog, Kind::Identifier, &mut id);
         assert_eq!(id["timing"]["interval_ms"], 300_000);
         for timing in [Value::Null, json!({"interval_ms":120_000})] {
             let mut authored = Map::from_iter([("timing".into(), timing.clone())]);
-            new_member(Kind::Identifier, &mut authored);
+            new_member(&catalog, Kind::Identifier, &mut authored);
             assert_eq!(authored["timing"], timing);
         }
 
         let mut untargeted = Map::new();
-        new_member(Kind::Courtesy, &mut untargeted);
+        new_member(&catalog, Kind::Courtesy, &mut untargeted);
         assert!(untargeted.is_empty());
         let mut tone = json!({"input":"receiver"}).as_object().unwrap().clone();
-        new_member(Kind::Courtesy, &mut tone);
+        new_member(&catalog, Kind::Courtesy, &mut tone);
         assert_eq!(tone["tone"]["sequence"], "660Hz+880Hz / 150ms");
         let mut speech = json!({"input":"receiver","speech":{"text":"Ready"}})
             .as_object()
             .unwrap()
             .clone();
-        new_member(Kind::Courtesy, &mut speech);
+        new_member(&catalog, Kind::Courtesy, &mut speech);
         assert!(!speech.contains_key("tone"));
     }
 }

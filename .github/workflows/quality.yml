@@ -1,8 +1,15 @@
+# Template for the temporary preview branch only; replace 97b10bf2648d218d1a206bb5a1cfc431124d8de8
+# with the exact pushed companion commit. Keep the production caller unchanged.
 name: Required quality
 on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      defaults_arm64_review_only:
+        description: Build only the unpublished ARM64 defaults migration candidate
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -10,5 +17,11 @@ jobs:
     if: github.event_name == 'push'
     uses: cpeter1207/rpt_advanced-workflows/.github/workflows/preflight.yml@main
   quality:
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && !inputs.defaults_arm64_review_only
     uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@main
+  defaults-arm64-review:
+    if: github.event_name == 'workflow_dispatch' && inputs.defaults_arm64_review_only && startsWith(github.ref, 'refs/heads/codex/defaults-qa-')
+    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@97b10bf2648d218d1a206bb5a1cfc431124d8de8
+    with:
+      defaults_arm64_review_only: true
+      defaults_review_tools_ref: 97b10bf2648d218d1a206bb5a1cfc431124d8de8

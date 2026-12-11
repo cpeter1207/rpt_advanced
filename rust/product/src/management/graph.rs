@@ -250,7 +250,8 @@ impl<'a> Graph<'a> {
         scope: Scope,
         profile: super::factory_defaults::PortProfile,
     ) -> Result<(), Fault> {
-        for (kind, fields) in profile.sections() {
+        let catalog = super::factory_defaults::Catalog::load().ok_or(Fault::Unavailable)?;
+        for (kind, fields) in profile.sections(&catalog) {
             let binding = self.ensure_section(scope, kind)?;
             self.replace(binding, fields)?;
         }

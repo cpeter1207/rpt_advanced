@@ -986,8 +986,11 @@ impl<R: Runtime> Backend<R> {
                             })
                         });
                         graph.seed_port(b.scope, profile.unwrap_or_default())?;
-                    } else if !inherited_member {
-                        factory_defaults::new_member(kind, &mut edit.fields);
+                    } else if !inherited_member && matches!(kind, Kind::Identifier | Kind::Courtesy)
+                    {
+                        let catalog =
+                            factory_defaults::Catalog::load().ok_or(Fault::Unavailable)?;
+                        factory_defaults::new_member(&catalog, kind, &mut edit.fields);
                     }
                     created = Some(b.id);
                     b
