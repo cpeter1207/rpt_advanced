@@ -784,7 +784,11 @@ mod factory_seed_tests {
             .public_fields();
         assert_eq!(link["agc"]["enabled"], true);
         assert_eq!(link["peak_limiter"]["enabled"], true);
-        assert_eq!(link["peak_limiter"]["ceiling_dbfs"].as_f64(), Some(-2.0));
+        assert_eq!(link["peak_limiter"]["ceiling_dbfs"].as_f64(), Some(-10.5));
+        assert_eq!(
+            link["compressor"]["mid"]["makeup_gain_db"].as_f64(),
+            Some(5.0)
+        );
         assert_eq!(radio.site().signals.tx.hang_ms, 0);
         assert_eq!(radio.site().signals.tx.settle_ms, 0);
     }

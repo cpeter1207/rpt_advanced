@@ -72,6 +72,15 @@ impl Catalog {
         &self.0["new_identifier_interval_ms"]
     }
 
+    /// Optional in a v1 catalog so older controller/package pairings remain valid.
+    pub(super) fn station_identifier(&self) -> Option<[Map<String, Value>; 2]> {
+        let row = self.0.get("station_identifier")?;
+        Some([
+            row.get("morse_message")?.as_object()?.clone(),
+            row.get("identifier")?.as_object()?.clone(),
+        ])
+    }
+
     /// Stock tone shapes offered on creation. A preset grants no automatic route.
     pub(super) fn courtesy(&self) -> &Value {
         &self.0["courtesy_tones"]
@@ -85,11 +94,19 @@ pub(super) enum PortProfile {
     Simplex,
     Repeater,
     Sa818Simplex,
+    UsbSimplex,
+    UsbRepeater,
 }
 
 impl PortProfile {
     /// Stable request enum and factory catalog key order.
-    pub(super) const ALL: [Self; 3] = [Self::Simplex, Self::Repeater, Self::Sa818Simplex];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Simplex,
+        Self::Repeater,
+        Self::Sa818Simplex,
+        Self::UsbSimplex,
+        Self::UsbRepeater,
+    ];
 
     /// Read the requested choice without retaining malformed input.
     pub(super) fn read(value: &Value) -> Option<Self> {
@@ -104,6 +121,8 @@ impl PortProfile {
             Self::Simplex => "simplex",
             Self::Repeater => "repeater",
             Self::Sa818Simplex => "sa818-simplex",
+            Self::UsbSimplex => "usb-simplex",
+            Self::UsbRepeater => "usb-repeater",
         }
     }
 
@@ -112,7 +131,14 @@ impl PortProfile {
         self,
         catalog: &Catalog,
     ) -> impl Iterator<Item = (Kind, Map<String, Value>)> {
-        let values = &catalog.0["port"][self.as_str()];
+        // A v1 catalog from before the USB choices still supplies the requested topology.
+        let fallback = match self {
+            Self::UsbSimplex => Self::Simplex,
+            Self::UsbRepeater => Self::Repeater,
+            other => other,
+        };
+        let port = &catalog.0["port"];
+        let values = port.get(self.as_str()).unwrap_or(&port[fallback.as_str()]);
         Kind::catalog().filter_map(move |kind| {
             values
                 .get(kind.as_str())
@@ -120,6 +146,21 @@ impl PortProfile {
                 .map(|fields| (kind, fields.clone()))
         })
     }
+}
+
+/// An explicit blank port callsign overrides a nonempty site callsign.
+pub(super) fn has_station_callsign(fields: &Map<String, Value>, site: Option<&str>) -> bool {
+    fields
+        .get("callsign")
+        .and_then(Value::as_str)
+        .filter(|call| call.chars().count() <= 63)
+        .or(site)
+        .is_some_and(|call| {
+            !call.is_empty()
+                && call
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-'))
+        })
 }
 
 /// Seed optional fields only while creating a new identifier or generated courtesy.
@@ -204,6 +245,29 @@ mod tests {
     }
 
     #[test]
+    fn station_callsign_respects_site_and_port_metadata_overrides() {
+        let fields = |v: Value| v.as_object().unwrap().clone();
+        assert!(!has_station_callsign(&Map::new(), None));
+        assert!(has_station_callsign(&Map::new(), Some("N0SITE")));
+        assert!(!has_station_callsign(
+            &fields(json!({"callsign":""})),
+            Some("N0SITE")
+        ));
+        assert!(has_station_callsign(
+            &fields(json!({"callsign":"K9PORT/R"})),
+            None
+        ));
+        assert!(!has_station_callsign(
+            &fields(json!({"callsign":" " })),
+            Some("N0SITE")
+        ));
+        assert!(has_station_callsign(
+            &fields(json!({"callsign":"A".repeat(64)})),
+            Some("N0SITE")
+        ));
+    }
+
+    #[test]
     fn setup_schema_and_seed_share_portable_defaults() {
         let catalog = Catalog::load().unwrap();
         let routes = inventory();
@@ -212,7 +276,13 @@ mod tests {
         let field = &create["properties"]["configuration"]["properties"]["factory_profile"];
         assert_eq!(
             field["enum"],
-            json!(["simplex", "repeater", "sa818-simplex"])
+            json!([
+                "simplex",
+                "repeater",
+                "sa818-simplex",
+                "usb-simplex",
+                "usb-repeater"
+            ])
         );
         assert_eq!(field["default"], "simplex");
         let metadata =

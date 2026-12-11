@@ -249,11 +249,32 @@ impl<'a> Graph<'a> {
         &mut self,
         scope: Scope,
         profile: super::factory_defaults::PortProfile,
+        has_callsign: bool,
     ) -> Result<(), Fault> {
-        let catalog = super::factory_defaults::Catalog::load().ok_or(Fault::Unavailable)?;
+        use super::factory_defaults as defaults;
+        let catalog = defaults::Catalog::load().ok_or(Fault::Unavailable)?;
         for (kind, fields) in profile.sections(&catalog) {
             let binding = self.ensure_section(scope, kind)?;
             self.replace(binding, fields)?;
+        }
+        let site = Scope::Site(self.site);
+        let morse_key = "factory-station-callsign-morse";
+        if has_callsign
+            && self.members(site, Kind::Identifier).is_empty()
+            && !self.members.iter().any(|(id, key)| {
+                let b = self.rows[id].binding;
+                b.kind == Kind::Message && b.scope == site && key.as_str() == morse_key
+            })
+            && let Some([morse, mut station]) = catalog.station_identifier()
+        {
+            defaults::new_member(&catalog, Kind::Identifier, &mut station);
+            for (kind, key, fields) in [
+                (Kind::Message, morse_key, morse),
+                (Kind::Identifier, "station-id", station),
+            ] {
+                let binding = self.create(scope, kind, Some(PortKey::new(key)))?;
+                self.replace(binding, fields)?;
+            }
         }
         Ok(())
     }
@@ -584,6 +605,8 @@ mod factory_profile_tests {
             (PortProfile::Simplex, DuplexMode::Half, 0, 0),
             (PortProfile::Repeater, DuplexMode::Full, 5_000, 0),
             (PortProfile::Sa818Simplex, DuplexMode::Half, 0, 750),
+            (PortProfile::UsbSimplex, DuplexMode::Half, 0, 0),
+            (PortProfile::UsbRepeater, DuplexMode::Full, 5_000, 0),
         ] {
             let mut graph = Graph {
                 site,
@@ -607,6 +630,13 @@ mod factory_profile_tests {
                         .clone(),
                 )
                 .unwrap();
+            let catalog = super::super::factory_defaults::Catalog::load().unwrap();
+            for (kind, fields) in catalog.site_sections() {
+                let binding = graph.ensure_section(owner, kind).unwrap();
+                graph
+                    .replace(binding, fields.as_object().unwrap().clone())
+                    .unwrap();
+            }
             let port = graph
                 .create(owner, Kind::Metadata, Some(PortKey::new("radio")))
                 .unwrap();
@@ -619,7 +649,8 @@ mod factory_profile_tests {
                         .clone(),
                 )
                 .unwrap();
-            graph.seed_port(port.scope, profile).unwrap();
+            graph.seed_port(port.scope, profile, false).unwrap();
+            assert!(graph.members(port.scope, Kind::Identifier).is_empty());
             let manifest = graph.manifest(fresh().unwrap()).unwrap();
 
             assert_eq!(
@@ -642,10 +673,129 @@ mod factory_profile_tests {
             assert_eq!(effective.signals.tx.hang_ms, hang_ms);
             assert_eq!(effective.signals.tx.settle_ms, settle_ms);
             assert_eq!(effective.signals.tx.ptt.source, SignalSource::NoActuator);
+            let usb = matches!(profile, PortProfile::UsbSimplex | PortProfile::UsbRepeater);
+            assert_eq!(
+                effective.signals.rx.squelch.binding.source,
+                if usb {
+                    SignalSource::SoundChipGpio
+                } else {
+                    SignalSource::Dsp
+                }
+            );
+            assert_eq!(effective.signals.rx.squelch.binding.inverted, usb);
+            assert!(effective.signals.rx.squelch.binding.pins.is_empty());
+            assert!(effective.signals.rx.squelch.enabled);
+            if usb {
+                assert!(!effective.signals.rx.vad_enabled);
+            }
+            assert!(!effective.signals.rx.ctcss.enabled);
+            assert!(!effective.signals.tx.ctcss.enabled);
+            assert!(!effective.signals.rx.dcs.enabled);
+            assert!(!effective.signals.tx.dcs.enabled);
+            assert!(effective.signals.rx.ctcss.binding.pins.is_empty());
+            assert_eq!(effective.signals.rx.ctcss.binding.inverted, usb);
+            assert_eq!(effective.rx_audio.deemphasis.enabled, !usb);
+            assert_eq!(effective.tx_audio.preemphasis.enabled, !usb);
+            let audio = &effective.interface.audio;
+            assert!(audio.device_identifier.is_empty() && audio.usb_serial.is_empty());
+            assert_eq!(
+                (
+                    audio.input_gain_db,
+                    audio.output_a_gain_db,
+                    audio.output_b_gain_db
+                ),
+                (None, None, None)
+            );
+
+            let roles = &effective.processing;
+            let rx = roles.local.as_ref().unwrap().public_fields();
+            let tx = roles.voice_telemetry.as_ref().unwrap().public_fields();
+            let peer = roles.link.as_ref().unwrap().public_fields();
+            assert_eq!(
+                rx["bandpass"],
+                json!({"enabled":true,"highpass_hz":50.0,"lowpass_hz":6000.0})
+            );
+            assert_eq!(
+                tx["bandpass"],
+                json!({"enabled":true,"highpass_hz":300.0,"lowpass_hz":3000.0})
+            );
+            assert_eq!(rx["ctcss_filter"]["mode"], "notch");
+            for role in [&rx, &tx, &peer] {
+                assert_eq!(role["input_gain_db"].as_f64(), Some(0.0));
+                assert_eq!(role["output_gain_db"].as_f64(), Some(0.0));
+                assert_eq!(role["agc"]["target_lufs"].as_f64(), Some(-23.0));
+                assert_eq!(role["peak_limiter"]["enabled"], true);
+                assert_eq!(role["peak_limiter"]["ceiling_dbfs"].as_f64(), Some(-10.5));
+                assert_eq!(role["compressor"]["enabled"], false);
+                assert_eq!(role["multiband_limiter"]["enabled"], false);
+                for band in ["low", "mid", "high"] {
+                    assert_eq!(role["equalizer"][band]["gain_db"].as_f64(), Some(0.0));
+                    assert_eq!(
+                        role["compressor"][band]["threshold_dbfs"].as_f64(),
+                        Some(-24.0)
+                    );
+                    assert_eq!(
+                        role["compressor"][band]["makeup_gain_db"].as_f64(),
+                        Some(5.0)
+                    );
+                    assert_eq!(
+                        role["multiband_limiter"][band]["threshold_dbfs"].as_f64(),
+                        Some(-10.5)
+                    );
+                }
+            }
             assert!(effective.metadata.callsign.is_empty());
             assert!(graph.slot(port.scope, Kind::Allstarlink).is_none());
             assert!(graph.slot(port.scope, Kind::Echolink).is_none());
             assert!(graph.slot(port.scope, Kind::PhonePatch).is_none());
+        }
+    }
+
+    #[test]
+    fn factory_identifier_does_not_replace_inherited_identifiers_or_message_keys() {
+        use super::super::factory_defaults::PortProfile;
+        for collision in [None, Some(Kind::Identifier), Some(Kind::Message)] {
+            let site = fresh().unwrap();
+            let scope = Scope::Site(site);
+            let mut graph = Graph {
+                site,
+                ports: Vec::new(),
+                members: Vec::new(),
+                rows: BTreeMap::new(),
+            };
+            let custom = collision.map(|kind| {
+                let key = if kind == Kind::Identifier {
+                    "custom"
+                } else {
+                    "factory-station-callsign-morse"
+                };
+                let extra = graph.create(scope, kind, Some(PortKey::new(key))).unwrap();
+                graph
+                    .replace(
+                        extra,
+                        json!({"content":"Custom"}).as_object().unwrap().clone(),
+                    )
+                    .unwrap();
+                extra
+            });
+            let port = graph
+                .create(scope, Kind::Metadata, Some(PortKey::new("port")))
+                .unwrap();
+            let authored = custom.map(|b| graph.rows[&b.id].envelope.clone());
+            graph
+                .seed_port(port.scope, PortProfile::Simplex, true)
+                .unwrap();
+            assert_eq!(
+                graph.members(port.scope, Kind::Identifier).len(),
+                usize::from(collision.is_none())
+            );
+            assert_eq!(
+                graph.members(port.scope, Kind::Message).len(),
+                usize::from(collision.is_none())
+            );
+            if let Some(b) = custom {
+                assert_eq!(Some(graph.rows[&b.id].envelope.clone()), authored);
+            }
         }
     }
 }
