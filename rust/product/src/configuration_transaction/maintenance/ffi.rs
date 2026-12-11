@@ -218,18 +218,22 @@ fn initial_publication(selected: &Selected) -> Result<&ManifestRef, MaintenanceE
     let registry = graph.manifest().registry();
     let site = registry.site_id();
     let scope = ResourceScope::Site(site);
-    let sections = if registry.bindings().len() == 1 {
-        Vec::new()
-    } else {
-        factory_defaults::site_sections()
-            .map(|(kind, fields)| {
-                let binding = registry
-                    .binding(scope, kind)
-                    .ok_or(MaintenanceError::Conflict)?;
-                Ok((binding, fields.clone()))
-            })
-            .collect::<Result<Vec<_>, MaintenanceError>>()?
-    };
+    // Defaults may have been upgraded since the selector was committed.
+    // Reconstruct only from this manifest's already verified immutable bytes.
+    let sections = graph
+        .verified_objects()
+        .filter(|(id, _)| *id != site)
+        .map(|(id, bytes)| {
+            let binding = registry
+                .by_id(id)
+                .filter(|b| b.scope == scope && factory_defaults::SITE_SECTIONS.contains(&b.kind))
+                .ok_or(MaintenanceError::Conflict)?;
+            let mut envelope =
+                rptadv_json::decode_value(bytes).map_err(|_| MaintenanceError::Conflict)?;
+            let fields = std::mem::take(&mut envelope["configuration"]);
+            Ok((binding, fields))
+        })
+        .collect::<Result<Vec<_>, MaintenanceError>>()?;
     let seed = seed_manifest(site, &revision.to_string(), sections)?;
     if seed.manifest.encode().as_slice() != graph.manifest_bytes()
         || seed.objects.len() != journal.changes.len()
@@ -280,7 +284,9 @@ fn initialize(
         };
         let site = id()?;
         let scope = ResourceScope::Site(site);
-        let sections = factory_defaults::site_sections()
+        let catalog = factory_defaults::Catalog::load().ok_or(MaintenanceError::InvalidGraph)?;
+        let sections = catalog
+            .site_sections()
             .map(|(kind, fields)| {
                 Ok((
                     ResourceBinding {
@@ -657,6 +663,76 @@ mod factory_seed_tests {
     }
 
     #[test]
+    fn interrupted_seed_replays_selected_bytes_after_catalog_changes() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let next_id = || {
+            new_identity()
+                .unwrap()
+                .to_string()
+                .parse::<ResourceId>()
+                .unwrap()
+        };
+        let store = next_id();
+        let site = next_id();
+        let scope = ResourceScope::Site(site);
+        let root = std::env::temp_dir().join(format!("rptadv-defaults-seed-{store}"));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let owner = WorkingFiles::provision(&root, store.uuid()).unwrap();
+        let guard = owner.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        let catalog = factory_defaults::Catalog::load().unwrap();
+        let sections = catalog.site_sections().map(|(kind, fields)| {
+            let binding = ResourceBinding {
+                id: next_id(),
+                scope,
+                kind,
+            };
+            let mut fields = fields.clone();
+            if kind == ResourceKind::Radio {
+                fields["duplex_mode"] = json!("full");
+            }
+            (binding, fields)
+        });
+        let seed = seed_manifest(site, &next_id().to_string(), sections).unwrap();
+        let objects = seed
+            .objects
+            .iter()
+            .map(|(id, bytes)| (*id, bytes.as_slice()))
+            .collect::<Vec<_>>();
+        tx.commit(
+            Admission::Provision { store },
+            &tx.inventory().unwrap(),
+            &seed.manifest,
+            &objects,
+            next_id(),
+        )
+        .unwrap();
+
+        let interrupted = tx.inspect().unwrap();
+        assert_eq!(
+            initial_publication(&interrupted),
+            Ok(&interrupted.state.desired)
+        );
+        tx.reconcile().unwrap();
+        let completed = tx.inspect().unwrap();
+        assert!(completed.state.journal.is_none());
+        assert_eq!(completed.state.desired, interrupted.state.desired);
+        let bytes = fs::read(root.join("working/site/radio.json")).unwrap();
+        assert_eq!(
+            rptadv_json::decode_value(&bytes).unwrap()["configuration"]["duplex_mode"],
+            "full"
+        );
+    }
+
+    #[test]
     fn seed_is_single_port_and_has_only_portable_site_configuration() {
         let id = |last| {
             format!("00000000-0000-4000-8000-{last:012}")
@@ -665,18 +741,19 @@ mod factory_seed_tests {
         };
         let site = id(1);
         let revision = id(2);
-        let sections =
-            factory_defaults::site_sections()
-                .enumerate()
-                .map(|(index, (kind, fields))| {
-                    let scope = ResourceScope::Site(site);
-                    let binding = ResourceBinding {
-                        id: id(index + 3),
-                        scope,
-                        kind,
-                    };
-                    (binding, fields.clone())
-                });
+        let catalog = factory_defaults::Catalog::load().unwrap();
+        let sections = catalog
+            .site_sections()
+            .enumerate()
+            .map(|(index, (kind, fields))| {
+                let scope = ResourceScope::Site(site);
+                let binding = ResourceBinding {
+                    id: id(index + 3),
+                    scope,
+                    kind,
+                };
+                (binding, fields.clone())
+            });
         let seed = seed_manifest(site, &revision.to_string(), sections).unwrap();
         let registry = seed.manifest.registry();
         let captures = seed
@@ -707,7 +784,11 @@ mod factory_seed_tests {
             .public_fields();
         assert_eq!(link["agc"]["enabled"], true);
         assert_eq!(link["peak_limiter"]["enabled"], true);
-        assert_eq!(link["peak_limiter"]["ceiling_dbfs"].as_f64(), Some(-2.0));
+        assert_eq!(link["peak_limiter"]["ceiling_dbfs"].as_f64(), Some(-10.5));
+        assert_eq!(
+            link["compressor"]["mid"]["makeup_gain_db"].as_f64(),
+            Some(5.0)
+        );
         assert_eq!(radio.site().signals.tx.hang_ms, 0);
         assert_eq!(radio.site().signals.tx.settle_ms, 0);
     }

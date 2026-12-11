@@ -985,9 +985,25 @@ impl<R: Runtime> Backend<R> {
                                 None
                             })
                         });
-                        graph.seed_port(b.scope, profile.unwrap_or_default())?;
-                    } else if !inherited_member {
-                        factory_defaults::new_member(kind, &mut edit.fields);
+                        let site = snapshot.views.result.as_ref().ok().and_then(|views| {
+                            Some(
+                                views
+                                    .runtime()
+                                    .scopes
+                                    .get(&scope)?
+                                    .metadata
+                                    .callsign
+                                    .as_str(),
+                            )
+                        });
+                        let has_callsign =
+                            factory_defaults::has_station_callsign(&edit.fields, site);
+                        graph.seed_port(b.scope, profile.unwrap_or_default(), has_callsign)?;
+                    } else if !inherited_member && matches!(kind, Kind::Identifier | Kind::Courtesy)
+                    {
+                        let catalog =
+                            factory_defaults::Catalog::load().ok_or(Fault::Unavailable)?;
+                        factory_defaults::new_member(&catalog, kind, &mut edit.fields);
                     }
                     created = Some(b.id);
                     b

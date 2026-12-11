@@ -167,7 +167,7 @@ impl Api {
         live: &super::Observed,
         page: Option<(usize, usize)>,
     ) -> Result<Value, Fault> {
-        let mut links = self.links(relative, &r.profile);
+        let mut links = self.links(relative, &super::schema::name(r, false));
         let mut body = json!({});
         if r.view == Some(View::Configuration)
             && p.port.is_some()
@@ -204,7 +204,12 @@ impl Api {
                 let subject = self
                     .routes
                     .values()
-                    .find(|v| v.profile == profile && (!create || v.methods.contains(&"POST")))
+                    .find(|v| {
+                        (v.profile == profile
+                            || (super::schema::has_site_defaults(v)
+                                && profile.strip_prefix("site-") == Some(v.profile.as_str())))
+                            && (!create || v.methods.contains(&"POST"))
+                    })
                     .ok_or(Fault::Missing)?;
                 if r.target == Target::Schema {
                     return Ok(super::schema::document(subject, create));

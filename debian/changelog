@@ -1,3 +1,11 @@
+rpt-advanced (0.1.0~alpha27-1) unstable; urgency=medium
+
+  * Move shipped factory settings into the independently released defaults package.
+  * Offer default station IDs and common USB simplex and repeater setup profiles.
+  * Preserve existing settings on upgrade and expose catalog values for explicit resets.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 11 Dec 2026 16:00:00 +0000
+
 rpt-advanced (0.1.0~alpha26-1) unstable; urgency=medium
 
   * Grant the controller account access to supported CM119B USB adapters.
